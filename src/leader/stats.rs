@@ -72,7 +72,7 @@ pub struct Live<'a> {
 }
 
 /// One bucket of a [`Spread`]: when it started and what it measured.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct SpreadPoint {
     bucket_millis: i64,
@@ -83,7 +83,7 @@ struct SpreadPoint {
 /// oldest first. The bucket holding "now" is left out: it is still filling, and a rate read off a part of a bucket
 /// is low by however much of the bucket is left. A bucket nothing wrote is absent here as it is in the store, so the
 /// mean is over the buckets present.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct Spread {
     min: f64,
@@ -109,7 +109,7 @@ impl Spread {
 }
 
 /// One route out of a source, and how much of that source it took.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct RouteShare {
     /// `RouteConfig::id`: minted, so it is a key rather than something to show.
@@ -125,7 +125,7 @@ struct RouteShare {
 }
 
 /// A source's window: everything it read, and where that went.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct SourceStats {
     /// Rows read from the source over the window -- the denominator of the one exact ratio.
@@ -157,7 +157,7 @@ struct SourceStats {
 }
 
 /// One step of a pipeline, and what it did to the rows that reached it.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct StepShare {
     /// The step's own id, as its author wrote it (`PipelineConfig::step_ids`).
@@ -171,7 +171,7 @@ struct StepShare {
 }
 
 /// A pipeline's window: what reached it, what left, and where the work went.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct PipelineStats {
     /// Rows handed to this pipeline: every route naming it, summed. Exact -- a route's matched mask is the batch
@@ -197,7 +197,7 @@ struct PipelineStats {
 
 /// Rows one source had refused by this destination. The only count carrying both ends: `smeltr_rows_sent_total` names the
 /// destination alone, so what *arrived* cannot be split by source, and refusals can.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct SourceRefusals {
     source: String,
@@ -213,7 +213,7 @@ struct SourceRefusals {
 /// Carried by the freshest heartbeat, but read before it: the egress thread samples its own queue
 /// (`runtime::egress::note_queue`), and it stops sampling while it sits out a retry backoff. A queue nobody is draining
 /// only grows, so a figure from a stalling destination is the least it was holding, not the most.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct QueueFill {
     /// The worker holding it. A destination has one queue per worker running it, each with its own budget.
@@ -228,7 +228,7 @@ pub(crate) struct QueueFill {
 }
 
 /// A destination's window: what it took, what it would not, and what it cost to hand over.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct DestinationStats {
     /// Rows handed to this destination's buffer. Counted before dispatch and before any acknowledgment -- not
@@ -269,7 +269,7 @@ struct DestinationStats {
 /// One object's counts. Its envelope is not `ok` for a subject this cannot answer for -- one the group does not
 /// declare, or a kind whose stats are not built yet -- and says which, rather than answering with zeroes that read
 /// as "nothing happened".
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Stats {
     group: String,
@@ -357,7 +357,7 @@ pub fn build(
     match kind {
         NodeKind::Source => {
             let Some(source) = system.topology.sources.iter().find(|s| s.name == id) else {
-                return Stats::failed(group, kind, id, Refusal::not_found(undeclared(group, "source", id)));
+                return Stats::failed(group, kind, id, undeclared(group, "source", id));
             };
             let at = [("source", id)];
             let polled = totals(ROWS_IN_METRIC);
@@ -403,18 +403,13 @@ pub fn build(
         }
         NodeKind::Pipeline => {
             let Some(index) = system.pipeline_ids.iter().position(|p| p == id) else {
-                return Stats::failed(group, kind, id, Refusal::not_found(undeclared(group, "pipeline", id)));
+                return Stats::failed(group, kind, id, undeclared(group, "pipeline", id));
             };
             answer.pipeline = Some(pipeline_stats(system, index, group, &totals, &shape));
         }
         NodeKind::Destination => {
             if !system.topology.destinations.iter().any(|d| d.name == id) {
-                return Stats::failed(
-                    group,
-                    kind,
-                    id,
-                    Refusal::not_found(undeclared(group, "destination", id)),
-                );
+                return Stats::failed(group, kind, id, undeclared(group, "destination", id));
             }
             answer.destination = Some(destination_stats(group, id, &totals, &live, &shape));
         }
@@ -438,8 +433,8 @@ pub fn build(
     answer
 }
 
-fn undeclared(group: &str, kind: &str, id: &str) -> String {
-    format!("worker group {group:?} declares no {kind} {id:?}")
+fn undeclared(group: &str, kind: &str, id: &str) -> Refusal {
+    Refusal::not_found(format!("worker group {group} declares no {kind} {id}"))
 }
 
 /// The pipeline at `index`, its steps in the order they run.
@@ -495,7 +490,7 @@ fn pipeline_stats(
     PipelineStats {
         rows_out: (rows_in - steps.iter().map(|s| s.dropped).sum::<f64>()).max(0.0),
         rows_in,
-        micros_per_row: (rows_in > 0.0).then(|| spent / rows_in),
+        micros_per_row: (rows_in > 0.0).then_some(spent / rows_in),
         steps,
         rate: shape.rate(&rows_by_bucket),
         per_row: shape.per_row(&spent_by_bucket, &rows_by_bucket),

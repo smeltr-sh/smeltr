@@ -24,7 +24,7 @@ use super::{BatchId, IoError, Meta, PAYLOAD_RESERVE, Progress, RecordChunkBuilde
 use crate::io::http::said;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::ApiSourceConfig;
-use crate::memory_bank::{Claim, MemoryAccount, MemoryBank, MemoryGrant, Refused};
+use crate::memory_bank::{Claim, GrowingGrant, MemoryAccount, MemoryBank, MemoryGrant, Refused};
 
 /// How long one request may take, connecting and reading the answer included. Long enough to read an answer of
 /// [`PAYLOAD_RESERVE`] at about 1 MiB/s.
@@ -115,7 +115,7 @@ pub(crate) struct Page {
 trait Fetch: Send {
     /// Its answer to `url`, its body taken into `held` as it is read, twice over: once read and once handed over to the
     /// reader. What `claim` was granted is taken first.
-    fn ask(&mut self, url: &str, held: &mut MemoryGrant, claim: &mut Option<Claim>) -> Result<Answer, Unanswered>;
+    fn ask(&mut self, url: &str, held: &mut GrowingGrant, claim: &mut Option<Claim>) -> Result<Answer, Unanswered>;
 }
 
 /// Why a request got no answer to read.
@@ -209,7 +209,7 @@ impl UreqFetch {
         &self,
         url: &str,
         auth: &[(String, String)],
-        held: &mut MemoryGrant,
+        held: &mut GrowingGrant,
         claim: &mut Option<Claim>,
     ) -> Result<Answer, Unanswered> {
         let sent = match (self.post, &self.body) {
@@ -266,7 +266,7 @@ impl UreqFetch {
 }
 
 impl Fetch for UreqFetch {
-    fn ask(&mut self, url: &str, held: &mut MemoryGrant, claim: &mut Option<Claim>) -> Result<Answer, Unanswered> {
+    fn ask(&mut self, url: &str, held: &mut GrowingGrant, claim: &mut Option<Claim>) -> Result<Answer, Unanswered> {
         let Some(mut sign_in) = self.sign_in.take() else {
             return self.send(url, &[], held, claim);
         };
@@ -283,7 +283,7 @@ impl UreqFetch {
         &self,
         sign_in: &mut Box<dyn Authorize>,
         url: &str,
-        held: &mut MemoryGrant,
+        held: &mut GrowingGrant,
         claim: &mut Option<Claim>,
     ) -> Result<Answer, Unanswered> {
         let mut refusals = 0;
@@ -487,7 +487,7 @@ impl<A: Api, F: Fetch> Poller<A, F> {
             }
         }
         let url = self.request.clone().expect("a request");
-        let mut held = self.account.grant();
+        let mut held = self.account.growing_grant();
         let answer = self.fetch.ask(&url, &mut held, &mut self.claim);
         // Its body is held, or it is asked again: what the claim was granted past it goes back.
         if !matches!(answer, Err(Unanswered::NoRoom { .. })) {
@@ -551,12 +551,11 @@ impl<A: Api, F: Fetch> Poller<A, F> {
         if page.cursor.is_some() {
             self.cursor.clone_from(&page.cursor);
         }
-        let url = Arc::from(url.as_str());
-        self.reads.open(Arc::clone(&url), page.cursor);
+        self.reads.open(page.cursor);
         self.current = Some(Current {
-            url,
+            url: Arc::from(url.as_str()),
             records: page.records,
-            _held: held,
+            _held: held.finished(),
             held_back: None,
             next: page.next,
         });
@@ -676,6 +675,10 @@ impl<A: Api, F: Fetch> Source for Poller<A, F> {
         self.reads.waiting()
     }
 
+    fn wanted(&self, down: bool) -> bool {
+        self.account.wanted(down)
+    }
+
     /// The page being handed out, which is held whole until its last record goes, and the record it held back.
     fn held_bytes(&self) -> Option<u64> {
         let held = self
@@ -787,7 +790,7 @@ mod tests {
     }
 
     impl Fetch for Scripted {
-        fn ask(&mut self, url: &str, held: &mut MemoryGrant, claim: &mut Option<Claim>) -> Result<Answer, Unanswered> {
+        fn ask(&mut self, url: &str, held: &mut GrowingGrant, claim: &mut Option<Claim>) -> Result<Answer, Unanswered> {
             self.asked.lock().push(url.to_string());
             let answer = self.answers.pop_front().unwrap_or_else(|| Ok(ok("")))?;
             held.try_grow_from(claim.as_mut(), HELD_PER_BYTE * answer.body.len())?;
@@ -851,10 +854,21 @@ mod tests {
         )
     }
 
-    /// A poll whose deadline passes before its first step returns empty, so a deadline a busy machine can overrun
-    /// in one preemption would make a page arrive a poll late.
+    /// How long a test's poll may take steps. It is above zero so that the test catches a poll that asks for a page when
+    /// it should not.
+    const POLL: Duration = Duration::from_millis(10);
+
     fn poll<A: Api>(p: &mut Poller<A, Scripted>) -> Batches {
-        crate::fake::poll(p, 100, 1 << 20, Duration::from_millis(200)).unwrap()
+        poll_within(p, 100, 1 << 20)
+    }
+
+    /// Asks for a page if `p` has none, then polls for [`POLL`]. A poll takes no step once its deadline has passed, so
+    /// on a busy machine a poll on its own could return without its page.
+    fn poll_within<A: Api>(p: &mut Poller<A, Scripted>, max_rows: usize, max_bytes: usize) -> Batches {
+        if p.current.is_none() {
+            p.step(Instant::now());
+        }
+        crate::fake::poll(p, max_rows, max_bytes, POLL).unwrap()
     }
 
     fn commit<A: Api>(p: &mut Poller<A, Scripted>, polled: &Batches) {
@@ -1054,22 +1068,9 @@ mod tests {
     #[test]
     fn an_empty_page_ends_a_poll_that_links_onward() {
         let (mut p, asked) = onward(vec![ok("a"), ok(""), ok("never")]);
-        assert_eq!(
-            crate::fake::poll(&mut p, 100, 1 << 20, Duration::from_millis(10))
-                .unwrap()
-                .len(),
-            1
-        );
-        assert!(
-            crate::fake::poll(&mut p, 100, 1 << 20, Duration::from_millis(10))
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            crate::fake::poll(&mut p, 100, 1 << 20, Duration::from_millis(10))
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(poll(&mut p).len(), 1);
+        assert!(poll(&mut p).is_empty());
+        assert!(poll(&mut p).is_empty());
         assert_eq!(*asked.lock(), ["http://api/1", "http://api/1x"]);
     }
 
@@ -1077,7 +1078,7 @@ mod tests {
     fn a_start_fixed_before_reading_is_progress_at_once() {
         let (mut p, _) = onward(Vec::new());
         p.fetch.answers.push_back(Err(IoError::transient("down")));
-        crate::fake::poll(&mut p, 100, 1 << 20, Duration::from_millis(10)).unwrap();
+        poll(&mut p);
         assert_eq!(p.take_progress().and_then(|p| p.cursor).as_deref(), Some("T0"));
     }
 
@@ -1140,9 +1141,9 @@ mod tests {
     #[test]
     fn a_batch_keeps_to_its_limits() {
         let (mut p, _) = poller(vec![Ok(ok("aaaa\nbbbb\ncccc"))]);
-        let batch = crate::fake::poll(&mut p, 100, 6, Duration::from_millis(10)).unwrap();
+        let batch = poll_within(&mut p, 100, 6);
         assert_eq!(batch.len(), 1);
-        let batch = crate::fake::poll(&mut p, 1, 1 << 20, Duration::from_millis(10)).unwrap();
+        let batch = poll_within(&mut p, 1, 1 << 20);
         assert_eq!(batch.len(), 1);
         assert_eq!(poll(&mut p).len(), 1);
     }
@@ -1151,7 +1152,7 @@ mod tests {
     fn a_poller_holds_the_page_until_its_last_record_goes() {
         let (mut p, _) = poller(vec![Ok(ok("aaaa\nbbbb\ncccc"))]);
         assert_eq!(p.held_bytes(), Some(0));
-        crate::fake::poll(&mut p, 100, 6, Duration::from_millis(10)).unwrap();
+        poll_within(&mut p, 100, 6);
         // `Lines` ends every line it keeps.
         let page = "aaaa\nbbbb\ncccc\n".len() as u64;
         assert_eq!(
@@ -1159,7 +1160,7 @@ mod tests {
             Some(page + "bbbb".len() as u64),
             "the page, and the record it held back"
         );
-        crate::fake::poll(&mut p, 100, 1 << 20, Duration::from_millis(10)).unwrap();
+        poll(&mut p);
         assert_eq!(p.held_bytes(), Some(0));
     }
 
@@ -1167,7 +1168,8 @@ mod tests {
     fn a_blocked_poller_asks_nothing() {
         let (mut p, asked) = poller(vec![Ok(ok("a"))]);
         p.block().unwrap();
-        assert!(poll(&mut p).is_empty());
+        let polled = crate::fake::poll(&mut p, 100, 1 << 20, POLL).unwrap();
+        assert!(polled.is_empty());
         assert!(asked.lock().is_empty());
         p.release().unwrap();
         assert_eq!(poll(&mut p).len(), 1);

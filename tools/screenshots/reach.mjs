@@ -32,6 +32,8 @@ export async function reachable(open, base) {
     const page = await open(hash);
     try {
       await page.goto(`${base}${hash}`, { waitUntil: 'networkidle', timeout: LOAD_MS });
+      // The GUI draws its shell and the page together, once the leader has said who is signed in.
+      await page.locator('nav').first().waitFor({ timeout: LOAD_MS });
       await settle(page);
       const links = await page.$$eval('a[href^="#/"]', (as) =>
         as.map((a) => a.getAttribute('href')),

@@ -7,14 +7,16 @@
 //!                  └──── extended while held ◄──── deleted once every object is committed ◄─┘
 //! ```
 //!
-//! Each read of an object is its own partition, and a record's offset is its place in the object (`io::reads`). An
+//! Several objects are fetched at once, and the reader takes whichever chunk of records comes first. So the records of
+//! different objects interleave, and each object's own come in order. A record's offset is its place in the object. An
 //! object is finished once it is read to the end and every batch holding its records is done, whatever the others do
-//! (each on its own). The cloud is the [`Queue`]'s business and the bucket's store's;
-//! everything here holds for every cloud.
+//! (`io::pending`, each on its own). The cloud is the [`Queue`]'s business and the bucket's store's; everything here
+//! holds for every cloud.
 
 use crate::sync::{Condvar, Mutex, MutexGuard};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -36,7 +38,7 @@ use crate::io::compact::{By, Input, Reading};
 use crate::io::framing::{Framed, Framer, Framing, unreadable};
 use crate::io::objects::Objects;
 use crate::io::pacer::Backoff;
-use crate::io::reads::Reads;
+use crate::io::pending::Pending;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{AfterCommit, ListPlace, ObjectQueue, ObjectSourceConfig, Tls};
 use crate::io::values::chunk;
@@ -45,7 +47,7 @@ use crate::io::{
     SourceRecord, TopicPartition,
 };
 use crate::logs::Relog;
-use crate::memory_bank::{Claim, MemoryAccount, MemoryBank, MemoryGrant, Refused};
+use crate::memory_bank::{Claim, GrowingGrant, MemoryAccount, MemoryBank, MemoryGrant, Refused};
 
 /// How much of an object one GET fetches: what the source holds of an object at most, before decompression.
 const CHUNK: u64 = 8 * 1024 * 1024;
@@ -55,7 +57,7 @@ const READ_AHEAD: usize = 64 * 1024;
 
 /// The most objects fetched, decompressed and cut ahead of the one being read, each on a thread of its own, so round
 /// trips, decompression and framing overlap the reader and each other. A source starts with one and fetches more only
-/// while its reader waits for the next object (`ObjectSource::ahead_target`).
+/// while its reader waits for records (`ObjectSource::ahead_target`).
 const AHEAD: usize = 8;
 
 /// The bytes of records an object fetched ahead holds before its fetch waits for the reader. It always holds at least
@@ -373,27 +375,6 @@ impl Held {
     }
 }
 
-/// The object being read now.
-struct Current {
-    object: ObjectRef,
-    fetched: Fetched,
-    /// The rows of the chunk its fetch sent last.
-    rows: Option<ChunkRows>,
-}
-
-impl Current {
-    /// Whether a row is ready in `rows`, waiting on the fetch for one; `false` at the end of the object.
-    fn ready(&mut self) -> Result<bool, String> {
-        while self.rows.as_ref().is_none_or(ChunkRows::is_done) {
-            match self.fetched.recv()? {
-                Fetch::Rows(chunk, _) => self.rows = Some(ChunkRows::new(chunk)),
-                Fetch::End => return Ok(false),
-            }
-        }
-        Ok(true)
-    }
-}
-
 /// One call to the queue under way on a thread of its own, so the reader never waits on the queue: when it started,
 /// and where its answer arrives. A call that panics ends the process, so every call answers.
 type Call<T> = (Instant, Receiver<T>);
@@ -489,20 +470,27 @@ pub struct ObjectSource {
     next_message: u64,
     /// Objects received and not yet fetched, with the message that named each.
     waiting: VecDeque<(u64, ObjectRef)>,
-    /// Objects being fetched, in the order they are read, with the message that named each.
-    ahead: VecDeque<(u64, ObjectRef, Fetched)>,
+    /// The objects being fetched, by the number of their reads. The oldest counts as the one being read: its fetch
+    /// takes memory from `account`, and the fetches ahead of it take theirs from `room`.
+    fetching: BTreeMap<u64, Fetched>,
+    /// The channel every fetch sends its chunks on: the sender each fetch gets a copy of, and the reader's end.
+    fetches: (Sender<FromFetch>, Receiver<FromFetch>),
+    next_read: u64,
+    /// The rows of the chunk taken last, and the number of its read.
+    rows: Option<(u64, ChunkRows)>,
     /// The room the objects fetched ahead share, a bank of their own: what they hold never waits on another source.
     room: Arc<MemoryAccount>,
     /// What the object being read holds: its reserve, and what it borrows of the sources' bank.
     account: Arc<MemoryAccount>,
-    /// How many objects to fetch ahead, from 1 to [`AHEAD`]. When an object is opened it doubles if that object had
-    /// nothing ready for the reader, and falls by one if its fetch had to wait for the reader.
+    /// How many objects to fetch ahead, from 1 to [`AHEAD`]. It doubles when no fetch has records ready for the reader,
+    /// and falls by one at the end of an object whose fetch had to wait for the reader.
     ahead_target: usize,
-    current: Option<Current>,
-    /// Each object being read, finished once read to the end and every batch holding its records is done, whatever
-    /// the others do. It carries its message.
-    reads: Reads<u64>,
+    /// Each object being fetched or read, finished once read to the end and every batch holding its records is done,
+    /// whatever the others do. It carries its message.
+    reads: Pending<u64, u64>,
     blocked: bool,
+    /// Its deployment is stopping: it receives nothing more and starts no fetch.
+    stopping: bool,
     /// Objects and messages this source could not read since it opened, carried by each report of one.
     unreadable: u64,
     /// Why the last receive failed, until one succeeds.
@@ -560,14 +548,17 @@ impl ObjectSource {
             messages_finished: 0,
             next_message: 0,
             waiting: VecDeque::new(),
-            ahead: VecDeque::new(),
+            fetching: BTreeMap::new(),
+            fetches: std::sync::mpsc::channel(),
+            next_read: 0,
+            rows: None,
             room: MemoryBank::new(ROOM as usize).open(0),
             // A reserve fits in `usize` wherever a record of it could be held.
             account: sources.open(usize::try_from(reading(reserved_record)).unwrap_or(usize::MAX)),
             ahead_target: 1,
-            current: None,
-            reads: Reads::each_on_its_own(),
+            reads: Pending::default(),
             blocked: false,
+            stopping: false,
             unreadable: 0,
             receive_error: None,
             received_none: false,
@@ -581,7 +572,7 @@ impl ObjectSource {
 
     /// Answers once it has handed out every record of what its queue held. Err names an object it could not read.
     pub(crate) fn read_once(&self) -> Option<Result<(), String>> {
-        let read = self.received_none && self.current.is_none() && self.waiting.is_empty() && self.ahead.is_empty();
+        let read = self.received_none && self.waiting.is_empty() && self.fetching.is_empty();
         read.then(|| self.gave_up.clone().map_or(Ok(()), Err))
     }
 
@@ -650,7 +641,7 @@ impl ObjectSource {
     /// Takes what the receive under way answers within `timeout` into `held` and `waiting`, starting one first if
     /// `ask` and none is.
     fn receive(&mut self, timeout: Duration, ask: bool) -> Result<(), IoError> {
-        if self.receiving.is_none() && ask {
+        if self.receiving.is_none() && ask && !self.stopping {
             let (queue, visibility) = (self.queue.clone(), self.visibility);
             let receive = move || queue.receive(RECEIVE_MAX, RECEIVE_WAIT, visibility);
             self.receiving = Some(call("object-source-receive", receive)?);
@@ -710,52 +701,75 @@ impl ObjectSource {
         Ok(())
     }
 
-    /// Starts fetching waiting objects until `ahead_target` are being fetched. One whose fetch cannot be started gives
-    /// up its message; one whose fetch fails is unreadable when its turn comes.
+    /// Starts fetching waiting objects until `ahead_target` are being fetched beside the one being read. One whose fetch
+    /// cannot be started gives up its message.
     fn fetch_ahead(&mut self) {
-        while self.ahead.len() < self.ahead_target
+        while !self.stopping
+            && self.fetching.len() <= self.ahead_target
             && let Some((message, object)) = self.waiting.pop_front()
         {
             if !self.held.lock().contains_key(&message) {
                 continue;
             }
-            match self.start_fetch(&object) {
-                Ok(fetched) => self.ahead.push_back((message, object, fetched)),
+            match self.start_fetch(message, &object) {
+                Ok(fetched) => {
+                    self.reads.open(self.next_read, message);
+                    self.fetching.insert(self.next_read, fetched);
+                    self.next_read += 1;
+                }
                 Err(why) => self.give_up(message, &object, &why),
             }
         }
+        if let Some((_, first)) = self.fetching.first_key_value() {
+            first.shared.make_current();
+        }
     }
 
-    /// Opens the next object fetched as `current`.
-    fn open_next(&mut self) -> bool {
-        self.fetch_ahead();
-        while let Some((message, object, fetched)) = self.ahead.pop_front() {
-            self.ahead_target = if fetched.shared.stalled.load(Ordering::Relaxed) {
-                self.ahead_target.saturating_sub(1).max(1)
-            } else if fetched.shared.queued() == 0 {
-                (self.ahead_target * 2).min(AHEAD)
-            } else {
-                self.ahead_target
-            };
+    /// Takes into `rows` the next chunk any fetch sent, waiting until `deadline`. False when none came, or no object is
+    /// left to fetch.
+    fn next_rows(&mut self, deadline: Instant) -> bool {
+        loop {
             self.fetch_ahead();
-            // Its message was given up meanwhile: dropping `fetched` ends its fetch.
-            if !self.held.lock().contains_key(&message) {
-                continue;
-            }
-            fetched.shared.make_current();
-            (self.reads).open(Arc::from(format!("{}/{}", object.bucket, object.key)), message);
-            self.current = Some(Current {
-                object,
-                fetched,
-                rows: None,
+            let sent = self.fetches.1.try_recv().or_else(|_| {
+                if self.fetching.is_empty() {
+                    return Err(RecvTimeoutError::Timeout);
+                }
+                self.ahead_target = (self.ahead_target * 2).min(AHEAD);
+                self.fetch_ahead();
+                let wait = deadline.saturating_duration_since(Instant::now());
+                self.fetches.1.recv_timeout(wait)
             });
-            return true;
+            let Ok((read, fetch)) = sent else {
+                return false;
+            };
+            // Its message was given up meanwhile.
+            let Some(fetched) = self.fetching.get(&read) else {
+                continue;
+            };
+            match fetch {
+                Ok(Fetch::Rows(chunk, size)) => {
+                    fetched.shared.take_queued(size as u64);
+                    self.rows = Some((read, ChunkRows::new(chunk)));
+                    return true;
+                }
+                Ok(Fetch::End) => {
+                    if fetched.shared.stalled.load(Ordering::Relaxed) {
+                        self.ahead_target = self.ahead_target.saturating_sub(1).max(1);
+                    }
+                    self.fetching.remove(&read);
+                    self.reads.end(read);
+                    self.settle();
+                }
+                Err(why) => {
+                    let (message, object) = (fetched.message, fetched.object.clone());
+                    self.give_up(message, &object, &why);
+                }
+            }
         }
-        false
     }
 
     /// Starts fetching `object` on a thread of its own, which also cuts it into records.
-    fn start_fetch(&mut self, object: &ObjectRef) -> Result<Fetched, String> {
+    fn start_fetch(&mut self, message: u64, object: &ObjectRef) -> Result<Fetched, String> {
         let store = match self.built.get(&object.bucket) {
             Some(store) => store.clone(),
             None => {
@@ -774,17 +788,29 @@ impl ObjectSource {
             }
             Kind::Table(files) => Cutting::Table(files.clone()),
         };
-        let (tx, blocks) = std::sync::mpsc::channel();
         let shared = Arc::new(Shared::new(self.room.clone(), self.account.clone()));
-        let (runtime, object, counted) = (self.runtime.clone(), object.clone(), shared.clone());
+        let fetched = Fetched {
+            message,
+            object: object.clone(),
+            shared: shared.clone(),
+        };
+        let (runtime, object) = (self.runtime.clone(), object.clone());
+        let (tx, read) = (self.fetches.0.clone(), self.next_read);
         std::thread::Builder::new()
             .name("object-source-fetch".to_string())
-            .spawn(move || fetch(store, runtime, &object, cutting, &tx, counted))
+            .spawn(move || {
+                let send = |sent| tx.send((read, sent)).is_ok();
+                let fetched = AssertUnwindSafe(|| fetch(store, runtime, &object, cutting, &send, shared));
+                if catch_unwind(fetched).is_err() {
+                    send(Err("its fetch stopped before the end of the object".to_string()));
+                }
+            })
             .map_err(|e| format!("could not start its fetch: {e}"))?;
-        Ok(Fetched { blocks, shared })
+        Ok(fetched)
     }
 
-    /// Reports `object` unreadable and lets its message go back to the queue: no longer extended, never deleted.
+    /// Reports `object` unreadable and lets its message go back to the queue: no longer extended, never deleted. Every
+    /// fetch of an object the message names ends.
     fn give_up(&mut self, message: u64, object: &ObjectRef, why: &str) {
         self.unreadable += 1;
         tracing::warn!(
@@ -797,18 +823,14 @@ impl ObjectSource {
         );
         self.gave_up = Some(format!("{} could not be read: {why}", object.key));
         self.held.lock().remove(&message);
-    }
-
-    /// Ends `current`: read to the end, so finished once every batch holding its records is done.
-    fn end_current(&mut self) {
-        self.current = None;
-        self.reads.end();
-        self.settle();
+        for (read, _) in self.fetching.extract_if(.., |_, fetched| fetched.message == message) {
+            self.reads.remove(read);
+        }
     }
 
     /// Drops each finished object's read, and finishes its message if that was its last open object.
     fn settle(&mut self) {
-        for message in self.reads.take() {
+        for (_, message) in self.reads.take_each() {
             let mut held = self.held.lock();
             if let Some(h) = held.get_mut(&message) {
                 h.open -= 1;
@@ -974,48 +996,41 @@ impl Source for ObjectSource {
             return Ok(Vec::new());
         }
         // Receive again before the waiting objects run out, so the next ones arrive while these are fetched and read.
-        if self.waiting.len() + self.ahead.len() < AHEAD {
+        if self.waiting.len() + self.fetching.len() <= AHEAD {
             self.receive(Duration::ZERO, true)?;
         }
         let mut records = Vec::new();
         let mut bytes = 0;
         while records.len() < max_rows && (records.is_empty() || Instant::now() < deadline) {
-            if self.current.is_none() && !self.open_next() {
-                if !records.is_empty() || !self.waiting.is_empty() || Instant::now() >= deadline {
+            let Some((read, rows)) = self.rows.as_mut().filter(|(_, rows)| !rows.is_done()) else {
+                if self.next_rows(deadline) {
+                    continue;
+                }
+                if !records.is_empty() || !self.waiting.is_empty() || self.stopping || Instant::now() >= deadline {
                     break;
                 }
                 self.receive(deadline.saturating_duration_since(Instant::now()), true)?;
                 continue;
+            };
+            let size = rows.next_size();
+            if !records.is_empty() && bytes + size > max_bytes {
+                break;
             }
-            let current = self.current.as_mut().expect("current");
-            match current.ready() {
-                Ok(true) => {
-                    let rows = current.rows.as_mut().expect("a row ready");
-                    let size = rows.next_size();
-                    if !records.is_empty() && bytes + size > max_bytes {
-                        break;
-                    }
-                    // A batch of typed records is decoded from the one chunk they are all in.
-                    if matches!(self.contents.0, Kind::Table(_)) && records.last().is_some_and(|r| !rows.are_of(r)) {
-                        break;
-                    }
-                    self.reads.hand_out(batch);
-                    records.push(rows.take());
-                    bytes += size;
-                }
-                Ok(false) => self.end_current(),
-                Err(why) => {
-                    let Current { object, .. } = self.current.take().expect("current");
-                    let (_, message) = self.reads.remove_newest();
-                    self.give_up(message, &object, &why);
-                }
+            // A batch of typed records is decoded from the one chunk they are all in.
+            if matches!(self.contents.0, Kind::Table(_)) && records.last().is_some_and(|r| !rows.are_of(r)) {
+                break;
             }
+            self.reads.hold(batch, *read);
+            records.push(rows.take());
+            bytes += size;
         }
         Ok(records)
     }
 
     fn commit(&mut self, done: &[BatchId]) -> Result<(), IoError> {
-        self.reads.commit(done);
+        for &batch in done {
+            self.reads.done(batch);
+        }
         self.settle();
         self.tend();
         Ok(())
@@ -1031,6 +1046,13 @@ impl Source for ObjectSource {
         Ok(())
     }
 
+    /// Answers true until it has handed out every record of the objects it had started to fetch. The messages of the
+    /// other objects show again on the queue after the source is dropped.
+    fn stop_taking(&mut self) -> bool {
+        self.stopping = true;
+        !self.fetching.is_empty()
+    }
+
     fn keep_membership(&mut self, _timeout: Duration) -> Result<(), IoError> {
         self.tend();
         Ok(())
@@ -1040,20 +1062,16 @@ impl Source for ObjectSource {
         self.receive_error.clone()
     }
 
-    /// What the objects hold outside their readers: for the one being read, the rows its reader has not yet handed out;
-    /// for it and each fetched ahead, what its fetch has queued and holds besides.
+    fn wanted(&self, down: bool) -> bool {
+        self.account.wanted(down)
+    }
+
+    /// What the objects hold outside their readers: the rows the reader has not yet handed out, and what each fetch has
+    /// queued and holds besides.
     fn held_bytes(&self) -> Option<u64> {
-        let untaken = self
-            .current
-            .as_ref()
-            .and_then(|c| c.rows.as_ref())
-            .map_or(0, ChunkRows::untaken) as u64;
-        let fetches = self
-            .current
-            .iter()
-            .map(|c| &c.fetched)
-            .chain(self.ahead.iter().map(|(_, _, f)| f));
-        Some(untaken + fetches.map(|f| f.shared.waiting().held()).sum::<u64>())
+        let untaken = self.rows.as_ref().map_or(0, |(_, rows)| rows.untaken()) as u64;
+        let fetches = self.fetching.values().map(|f| f.shared.waiting().held());
+        Some(untaken + fetches.sum::<u64>())
     }
 
     /// The queue's depth, as its sampler last measured it. Never a call to the queue on this thread.
@@ -1078,6 +1096,9 @@ impl Source for ObjectSource {
         self.queue.resume(from)
     }
 }
+
+/// What a fetch sent, with the number of its read. Err says why the object is unreadable.
+type FromFetch = (u64, Result<Fetch, String>);
 
 /// What a fetch sends its reader, in order: an object's records, cut.
 enum Fetch {
@@ -1150,16 +1171,16 @@ impl std::fmt::Display for Stop {
 
 impl std::error::Error for Stop {}
 
-/// Reads `object` to its end, decompressed, frames it as `cutting` says and sends it into `tx`, each record with its
+/// Reads `object` to its end, decompressed, frames it as `cutting` says and hands it to `tell`, each record with its
 /// bucket, key and place in the object, counting in `shared` the bytes sent and not yet taken, whether it waited for
 /// the reader, and what it holds besides. An error, after the records before it, says why it is unreadable. Ends early
-/// once the receiver of `tx` is dropped.
+/// once `tell` answers that the reader is gone.
 fn fetch(
     store: Arc<dyn ObjectStore>,
     runtime: Arc<tokio::runtime::Runtime>,
     object: &ObjectRef,
     cutting: Cutting,
-    tx: &Sender<Result<Fetch, String>>,
+    tell: &impl Fn(Result<Fetch, String>) -> bool,
     shared: Arc<Shared>,
 ) {
     let records_sent = Sent::default();
@@ -1184,7 +1205,7 @@ fn fetch(
             }
             Fetch::End => Fetch::End,
         };
-        tx.send(Ok(fetch)).map_err(|_| Stop::ReaderGone)
+        tell(Ok(fetch)).then_some(()).ok_or(Stop::ReaderGone)
     };
     let hold = {
         let (shared, runtime) = (shared.clone(), runtime.clone());
@@ -1226,7 +1247,9 @@ fn fetch(
     match cut {
         Ok(()) => drop(send(Fetch::End)),
         Err(Stop::ReaderGone) => {}
-        Err(stop @ (Stop::Unreadable(_) | Stop::NoRoom { .. })) => drop(tx.send(Err(stop.to_string()))),
+        Err(stop @ (Stop::Unreadable(_) | Stop::NoRoom { .. })) => {
+            tell(Err(stop.to_string()));
+        }
     }
 }
 
@@ -1381,7 +1404,6 @@ fn rows(
         runtime: runtime.clone(),
         stall_after: GET_TIMEOUT,
         memory: shared.reading.clone(),
-        room: None,
     };
     let mut held = 0;
     let hold = |bytes: usize| {
@@ -1530,7 +1552,7 @@ struct Waiting {
     /// taken.
     ahead: MemoryGrant,
     /// What it took once its object was the one read.
-    reading: MemoryGrant,
+    reading: GrowingGrant,
     /// The claim that holds the source's place in line for room past its reserve, from a read that got none until its
     /// object is read whole.
     claim: Option<Claim>,
@@ -1563,7 +1585,7 @@ impl Shared {
                 bytes: 0,
                 gone: false,
                 ahead: ahead.grant(),
-                reading: reading.grant(),
+                reading: reading.growing_grant(),
                 claim: None,
             }),
             taken: Condvar::default(),
@@ -1577,11 +1599,6 @@ impl Shared {
 
     fn waiting(&self) -> MutexGuard<'_, Waiting> {
         self.waiting.lock()
-    }
-
-    /// The bytes of records sent and not yet taken.
-    fn queued(&self) -> u64 {
-        self.waiting().bytes
     }
 
     /// Takes `bytes` more, waiting on `runtime` until they fit: while its object is fetched ahead, in the room ahead;
@@ -1689,8 +1706,9 @@ impl Shared {
 
     /// Its object is the one being read now, so it takes of its reserve and the sources' bank.
     fn make_current(&self) {
-        self.current.store(true, Ordering::Relaxed);
-        self.changed.notify_waiters();
+        if !self.current.swap(true, Ordering::Relaxed) {
+            self.changed.notify_waiters();
+        }
     }
 
     /// The reader took `bytes` of records it sent.
@@ -1755,7 +1773,7 @@ impl Shared {
         waiting.gone = true;
         waiting.bytes = 0;
         waiting.ahead = self.ahead.grant();
-        waiting.reading = self.reading.grant();
+        waiting.reading = self.reading.growing_grant();
         waiting.claim = None;
         drop(waiting);
         self.changed.notify_waiters();
@@ -1763,25 +1781,11 @@ impl Shared {
     }
 }
 
-/// An object as its fetch sends it, cut into records.
+/// An object being fetched, and the message that named it.
 struct Fetched {
-    blocks: Receiver<Result<Fetch, String>>,
+    message: u64,
+    object: ObjectRef,
     shared: Arc<Shared>,
-}
-
-impl Fetched {
-    /// What its fetch sent next, waiting for it. Err says why the object is unreadable.
-    fn recv(&self) -> Result<Fetch, String> {
-        // A fetch gone without sending its end panicked: what it sent is not the whole object.
-        let fetch = self
-            .blocks
-            .recv()
-            .unwrap_or_else(|_| Err("its fetch stopped before the end of the object".to_string()))?;
-        if let Fetch::Rows(_, size) = &fetch {
-            self.shared.take_queued(*size as u64);
-        }
-        Ok(fetch)
-    }
 }
 
 impl Drop for Fetched {
@@ -2201,13 +2205,23 @@ mod tests {
         }
     }
 
-    /// A source of one [`table`] of `files` whose queue announces the objects `keys`, and the queue.
+    /// A source of one [`table`] of `files` whose queue announces the objects `keys`, each in a message of its own, and
+    /// the queue.
     fn table_source(files: &[(&str, RecordBatch)], keys: &[&str]) -> (ObjectSource, Arc<Announced>) {
-        let (store, runtime, table) = table(files);
+        let messages: Vec<&[&str]> = keys.chunks(1).collect();
+        source_of(table(files), &messages)
+    }
+
+    /// A source of `table` whose queue announces `messages`, each the keys of its objects and named by the first, and
+    /// the queue.
+    fn source_of(
+        (store, runtime, table): (Arc<dyn ObjectStore>, Arc<tokio::runtime::Runtime>, TableFiles),
+        messages: &[&[&str]],
+    ) -> (ObjectSource, Arc<Announced>) {
         let queue = Arc::new(Announced::default());
-        queue.messages.lock().extend(keys.iter().map(|key| Message {
-            handle: key.to_string(),
-            objects: Ok(vec![lake_object(key)]),
+        queue.messages.lock().extend(messages.iter().map(|keys| Message {
+            handle: keys[0].to_string(),
+            objects: Ok(keys.iter().map(|key| lake_object(key)).collect()),
         }));
         let source = ObjectSource::new(
             queue.clone(),
@@ -2297,7 +2311,16 @@ mod tests {
         let (mut records, mut untaken, mut refused) = (Vec::new(), 0, false);
         std::thread::scope(|threads| {
             let shared_by = shared.clone();
-            threads.spawn(move || fetch(store.clone(), runtime.clone(), object, cutting, &tx, shared_by));
+            threads.spawn(move || {
+                fetch(
+                    store.clone(),
+                    runtime.clone(),
+                    object,
+                    cutting,
+                    &|sent| tx.send(sent).is_ok(),
+                    shared_by,
+                )
+            });
             loop {
                 match rx.recv_timeout(QUIET) {
                     Ok(Ok(Fetch::Rows(chunk, size))) => {
@@ -2390,6 +2413,136 @@ mod tests {
         source.commit(&[]).unwrap();
         assert!(!queue.deleted.lock().contains(&"gone.parquet".to_string()));
         assert_eq!(source.unreadable, 1);
+    }
+
+    /// [`table`] of `files`. Calls `first` with a file's key before reading the file.
+    fn table_after(
+        files: &[(&str, RecordBatch)],
+        first: impl Fn(&str) + Send + Sync + 'static,
+    ) -> (Arc<dyn ObjectStore>, Arc<tokio::runtime::Runtime>, TableFiles) {
+        let (store, runtime, table) = table(files);
+        let after = move |object: &ObjectRef| {
+            first(&object.key);
+            table(object)
+        };
+        (store, runtime, Arc::new(after))
+    }
+
+    #[test]
+    fn a_files_records_are_handed_out_while_the_one_before_it_has_none_ready() {
+        let files = [("a.parquet", table_rows(4, 0)), ("b.parquet", table_rows(5, 0))];
+        let (go, held) = std::sync::mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let table = table_after(&files, move |key| {
+            if key == "a.parquet" {
+                let _ = held.lock().recv();
+            }
+        });
+        let (mut source, _) = source_of(table, &[&["a.parquet"], &["b.parquet"]]);
+        let ids = |read: Vec<(i64, String)>| read.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(ids(read_table(&mut source, 3)), [0, 3, 4], "the second file's rows");
+        let waited = crate::fake::poll(&mut source, 1, 1 << 20, SETTLE).unwrap();
+        assert!(
+            waited.is_empty(),
+            "a poll ends at its deadline while every fetch still works"
+        );
+        go.send(()).unwrap();
+        assert_eq!(ids(read_table(&mut source, 2)), [0, 3], "the first file's rows");
+    }
+
+    #[test]
+    fn an_unreadable_file_ends_every_fetch_of_its_message() {
+        // More rows than a fetch queues, so `a.parquet` is still being fetched when the other file fails.
+        let files = [("a.parquet", table_rows(20_000, 1000))];
+        let (go, held) = std::sync::mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let table = table_after(&files, move |key| {
+            if key == "gone.parquet" {
+                let _ = held.lock().recv();
+            }
+        });
+        let (mut source, queue) = source_of(table, &[&["a.parquet", "gone.parquet"]]);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let poll = |source: &mut ObjectSource| {
+            assert!(Instant::now() < deadline, "the source never got there");
+            let batch = crate::fake::poll(source, 1, 1 << 20, Duration::from_millis(50)).unwrap();
+            source.commit(&batch.ids).unwrap();
+        };
+        while source.fetching.is_empty() {
+            poll(&mut source);
+        }
+        let fetch = Arc::downgrade(&source.fetching[&0].shared);
+        while source.fetching[&0].shared.waiting().bytes < QUEUED {
+            assert!(
+                Instant::now() < deadline,
+                "the first file's fetch did not queue its fill"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        go.send(()).unwrap();
+        while source.unreadable == 0 {
+            poll(&mut source);
+        }
+        while fetch.strong_count() > 0 {
+            poll(&mut source);
+        }
+        poll(&mut source);
+        assert!(source.fetching.is_empty(), "a fetch of the message given up goes on");
+        assert!(
+            source.fetches.1.try_recv().is_err(),
+            "what a fetch given up sent is kept"
+        );
+        assert_eq!(source.room.held(), 0, "what a fetch given up held is not given back");
+        assert!(queue.deleted.lock().is_empty());
+    }
+
+    #[test]
+    fn a_stopping_source_hands_out_the_files_it_started_and_no_other() {
+        let keys: Vec<String> = (0..12).map(|i| format!("{i}.parquet")).collect();
+        // More rows than a fetch queues, so the files started are still being fetched when the source stops.
+        let files: Vec<(&str, RecordBatch)> = keys.iter().map(|k| (k.as_str(), table_rows(6000, 1000))).collect();
+        let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let (mut source, queue) = table_source(&files, &keys);
+        let poll = |source: &mut ObjectSource| {
+            let batch = crate::fake::poll(source, 1000, 1 << 20, Duration::from_millis(50)).unwrap();
+            source.commit(&batch.ids).unwrap();
+            batch.records.len()
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut read = 0;
+        while read == 0 {
+            assert!(Instant::now() < deadline, "no row came");
+            read = poll(&mut source);
+        }
+        let started = source.fetching.len();
+        assert!((1..keys.len()).contains(&started), "{started} files started");
+        while source.stop_taking() {
+            assert!(
+                Instant::now() < deadline,
+                "the files started were not read to their end"
+            );
+            read += poll(&mut source);
+        }
+        // Row 1 of each file is deleted and row 2 not kept.
+        assert_eq!(read, started * 5998);
+        assert_eq!(poll(&mut source), 0, "it starts no other file");
+        drop(source);
+        assert_eq!(queue.deleted.lock().len(), started, "only the files read are finished");
+    }
+
+    #[test]
+    fn a_fetch_that_panics_leaves_its_message_and_the_next_is_read() {
+        let table = table_after(&[("b.parquet", table_rows(4, 0))], |key| {
+            assert_ne!(key, "bad.parquet", "a fetch panics");
+        });
+        let (mut source, queue) = source_of(table, &[&["bad.parquet"], &["b.parquet"]]);
+        assert_eq!(read_table(&mut source, 2).len(), 2);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while source.unreadable == 0 {
+            assert!(Instant::now() < deadline, "the file was not given up");
+            crate::fake::poll(&mut source, 1000, 1 << 20, Duration::from_millis(50)).unwrap();
+        }
+        assert!(!queue.deleted.lock().contains(&"bad.parquet".to_string()));
     }
 
     /// How long a fetch is given to show it does not wait, or that it does.
@@ -2835,7 +2988,7 @@ mod tests {
                 key: "object".into(),
                 version: None,
             };
-            std::thread::spawn(move || fetch(store, runtime, &object, cutting, &tx, second))
+            std::thread::spawn(move || fetch(store, runtime, &object, cutting, &|sent| tx.send(sent).is_ok(), second))
         };
         let deadline = Instant::now() + REACH;
         while second.waiting().held() <= before {

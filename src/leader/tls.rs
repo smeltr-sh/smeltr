@@ -13,7 +13,7 @@
 //!   served.json  the list entry and version served, and the root a worker is given for it
 //! ```
 //!
-//! The certificate and key served are read from the list each time the socket loads them. The leader issues a new
+//! The certificate and key served are read from the list each time one is served. The leader issues a new
 //! version of its own entry at a start where it cannot serve the newest, or where the names it is reached by
 //! changed, and renews it as it renews every certificate it issues.
 //!
@@ -31,6 +31,7 @@ use rcgen::{
 };
 use time::OffsetDateTime;
 
+use super::resolver::{self, Resolver};
 use super::store::{Issued, Kept, Store};
 use crate::disk::{self, Readers, write_whole};
 
@@ -192,22 +193,42 @@ pub fn ensure(dir: &Path, sans: Vec<String>, validity: Duration, required: &[Str
     disk::create_private_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     recover_rotation(dir)?;
     let _replacing = changing();
-    let (own, authority_created) = match own_entry(dir, &sans, validity) {
+    with_held(dir, |held| held.stand_in = None);
+    choose(dir, &sans, validity, required)
+}
+
+/// Makes again the choice that [`ensure`] made at the start, and puts it on the socket. For a renewal while a stand-in
+/// is in force, when the certificate standing in has a newer version or the encryption key opens again. On an error
+/// the stand-in stays.
+pub(crate) fn choose_again(dir: &Path, sans: &[String], validity: Duration, required: &[String]) -> Result<(), String> {
+    let _replacing = changing();
+    let before = with_held(dir, |held| held.stand_in.take());
+    let chosen = choose(dir, sans, validity, required)
+        .and_then(|_| to_serve_held(dir))
+        .and_then(|(chain, key)| resolver::read(&chain, &key))
+        .inspect_err(|_| with_held(dir, |held| held.stand_in = before))?;
+    if let Some(socket) = with_held(dir, |held| held.socket.clone()) {
+        socket.present(chosen);
+    }
+    Ok(())
+}
+
+/// Chooses what to serve: the entry named in [`SERVED`], or a stand-in where that one cannot be served. For a caller
+/// that holds [`CHANGING`] and has first cleared the stand-in.
+fn choose(dir: &Path, sans: &[String], validity: Duration, required: &[String]) -> Result<Materials, String> {
+    let (own, authority_created) = match own_entry(dir, sans, validity) {
         Ok(own) => {
             // Where an earlier build kept its own certificate, its key unsealed. The list holds it now.
             let _ = (
                 remove_file_durably(&dir.join("key.pem")),
                 remove_file_durably(&dir.join("cert.pem")),
             );
-            if temporary(dir).is_some() {
-                replaced_what_is_served(dir);
-            }
             own
         }
-        Err(e) => return serve_temporary(dir, &sans, validity, e),
+        Err(e) => return serve_temporary(dir, sans, validity, e),
     };
     let why = match served(dir)? {
-        Some(entry) if entry.name != OWN_ENTRY => match entry_serves(dir, &entry, &sans, required) {
+        Some(entry) if entry.name != OWN_ENTRY => match entry_serves(dir, &entry, sans, required) {
             Ok(()) => return current_held(dir),
             Err(e) => format!(
                 "This leader is serving a \"Leader issued\" certificate instead of {:?}, which cannot be served \
@@ -231,11 +252,7 @@ pub fn ensure(dir: &Path, sans: Vec<String>, validity: Duration, required: &[Str
         }
     };
     tracing::warn!(name: "unserved", target: "certificates", why = %why, "the leader could not serve the certificate chosen for it, so it serves a stand-in until that one can be served");
-    // Parted until something is served again: everything that reads what is in force waits for that.
-    with_generations(dir, |held| {
-        held.disk += 1;
-        held.unserved = Some(why);
-    });
+    with_held(dir, |held| held.stand_in = Some(StandIn { why, temporary: None }));
     Ok(Materials {
         authority_created,
         ..current_held(dir)?
@@ -268,55 +285,35 @@ fn serve_temporary(dir: &Path, sans: &[String], validity: Duration, failed: Stri
          it serves the certificate \"{OWN_ENTRY}\" again."
     );
     tracing::warn!(name: "unserved", target: "certificates", why = %why, "the leader is not serving its own certificate");
-    with_generations(dir, |held| {
-        held.disk += 1;
-        held.unserved = Some(why);
-        held.temporary = Some(Temporary {
-            entry,
-            chain,
-            key: key.into_bytes(),
-        });
+    let temporary = Some(Temporary {
+        entry,
+        chain,
+        key: key.into_bytes(),
     });
+    with_held(dir, |held| held.stand_in = Some(StandIn { why, temporary }));
     current_held(dir)
 }
 
 /// The certificate [`serve_temporary`] holds, if it holds one.
 fn temporary(dir: &Path) -> Option<Temporary> {
-    let held = GENERATIONS.lock();
-    held.as_ref()
-        .and_then(|all| all.get(dir))
-        .and_then(|held| held.temporary.clone())
+    with_held(dir, |held| held.stand_in.as_ref()?.temporary.clone())
 }
 
-/// What an admin is told while the list entry this leader serves is not what its socket presents, since the start
-/// that found it could not serve it: why, and what to do. Cleared by the next replacement of what is served.
+/// What an admin is told while the socket presents a stand-in for the list entry named to be served: why, and what to
+/// do. Set by a start ([`ensure`]). A renewal ([`choose_again`]) sets it again or clears it, and the next replacement
+/// of what is served clears it.
 pub fn unserved(dir: &Path) -> Option<String> {
-    let held = GENERATIONS.lock();
-    held.as_ref()
-        .and_then(|all| all.get(dir))
-        .and_then(|held| held.unserved.clone())
+    with_held(dir, |held| Some(held.stand_in.as_ref()?.why.clone()))
 }
 
 /// Reads the certificate list for `dir`, which a served [`Entry`] is a version of. Registered by whatever opened
 /// the list, before [`ensure`].
 pub fn read_list(dir: &Path, list: std::sync::Arc<Store>) {
-    LISTS
-        .lock()
-        .get_or_insert_with(Default::default)
-        .insert(dir.to_path_buf(), list);
+    with_held(dir, |held| held.list = Some(list));
 }
 
-/// Per directory, the certificate list its entries come from. A process holding several leaders, as a test binary
-/// does, holds one each.
-static LISTS: crate::sync::Mutex<Option<std::collections::HashMap<PathBuf, std::sync::Arc<Store>>>> =
-    crate::sync::Mutex::new(None);
-
 fn list_of(dir: &Path) -> Result<std::sync::Arc<Store>, String> {
-    LISTS
-        .lock()
-        .as_ref()
-        .and_then(|all| all.get(dir).cloned())
-        .ok_or_else(|| format!("no certificate list is open for {}", dir.display()))
+    with_held(dir, |held| held.list.clone()).ok_or_else(|| format!("no certificate list is open for {}", dir.display()))
 }
 
 /// The chain `entry` serves, PEM, without its root.
@@ -603,33 +600,23 @@ pub fn dir_of(data_dir: &Path) -> std::path::PathBuf {
 /// alone (`leader::lock`), so one lock in this process covers every reader and writer of it.
 static CHANGING: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
 
-/// Which state of a TLS directory's files is on disk, and which one the socket serving them loaded.
-///
-/// A replacement changes files under [`CHANGING`]; the socket takes them on a reload that has to be awaited, and
-/// so cannot be held under that lock. Nothing that flips on one side of that gap can say which state of the other
-/// side it refers to -- so a reader is told the two agree while a replacement is in flight, or a reload that
-/// finishes late reports success for material two changes old. A number each says exactly that, and equality is
-/// the whole of the question.
-///
-/// Kept per directory, because that is what the pair describes: these files, and the socket presenting them. One
-/// leader serves one directory, so in a running leader there is one entry -- but a process holding several, as a
-/// test binary does, has one leader's replacement otherwise telling another's readers that what they hold is
-/// stale. The key is the path as its caller spells it, which every path here takes from `dir_of` or passes down
-/// unchanged.
-///
-/// A directory nothing has replaced has no entry and agrees: a leader serving plain HTTP replaces nothing and
-/// builds no socket, and needs nothing to notice that it has no socket at all.
-static GENERATIONS: crate::sync::Mutex<Option<Generations>> = crate::sync::Mutex::new(None);
+/// What this process holds for each TLS directory, by the path as its caller spells it: from [`dir_of`], or passed
+/// down unchanged. A leader serves one directory; a test binary runs several leaders.
+static HELD: crate::sync::Mutex<Option<std::collections::HashMap<PathBuf, Held>>> = crate::sync::Mutex::new(None);
 
-type Generations = std::collections::HashMap<PathBuf, Held>;
-
-/// Per directory: the state its files are in, the state of them the socket loaded, and why the two parted at a
-/// start that could not serve the list entry named.
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct Held {
-    disk: u64,
-    socket: u64,
-    unserved: Option<String>,
+    /// The certificate list the directory's entries come from.
+    list: Option<std::sync::Arc<Store>>,
+    /// What the leader's socket presents, once [`socket`] made it.
+    socket: Option<std::sync::Arc<Resolver>>,
+    stand_in: Option<StandIn>,
+}
+
+/// What a start serves in place of the entry named in [`SERVED`]: the leader's own entry, or a temporary certificate.
+struct StandIn {
+    /// Why the entry named could not be served, and what to do.
+    why: String,
     temporary: Option<Temporary>,
 }
 
@@ -642,123 +629,33 @@ struct Temporary {
     key: Vec<u8>,
 }
 
-/// The state of `dir` on disk, and the state of it the socket loaded.
-fn generations(dir: &Path) -> (u64, u64) {
-    let held = GENERATIONS.lock();
-    held.as_ref()
-        .and_then(|all| all.get(dir))
-        .map_or((0, 0), |held| (held.disk, held.socket))
+fn with_held<T>(dir: &Path, act: impl FnOnce(&mut Held) -> T) -> T {
+    let mut held = HELD.lock();
+    act(held
+        .get_or_insert_with(Default::default)
+        .entry(dir.to_path_buf())
+        .or_default())
 }
 
-fn with_generations<T>(dir: &Path, change: impl FnOnce(&mut Held) -> T) -> T {
-    let mut held = GENERATIONS.lock();
-    change(
-        held.get_or_insert_with(Default::default)
-            .entry(dir.to_path_buf())
-            .or_default(),
-    )
-}
-
-/// The state of `dir` the socket would have to load to agree.
-pub fn disk_generation(dir: &Path) -> u64 {
-    generations(dir).0
-}
-
-/// Whether what this leader presents is what `dir` holds.
+/// Whether workers cannot verify what this leader presents, which is so when a stand-in is under another root than
+/// the entry named in [`SERVED`]. For a caller holding [`CHANGING`].
 ///
-/// False from the moment a replacement reaches the disk until a reload reports having loaded it. Everything answering
-/// "what is this leader's authority" has to ask, because in between the disk describes a certificate no handshake
-/// presents: a page that reads as settled, an enrollment code pinning a worker to a root it will never be offered.
-pub fn socket_has_what_is_on_disk(dir: &Path) -> bool {
-    let (disk, socket) = generations(dir);
-    socket == disk
-}
-
-/// Whether a replacement of what is served has reached the disk and the socket has not yet taken it.
-///
-/// A start serving a stand-in under another root leaves the two parted too, with nothing on its way to the socket.
-/// That parting stops nothing an operator does: one who knows their fleet trusts what they are moving to may rotate
-/// away from the stand-in and cut over, past the confirmation that says who that strands. What waits for the fleet
-/// still waits on [`socket_has_what_is_on_disk`].
-fn reload_pending(dir: &Path) -> bool {
-    !socket_has_what_is_on_disk(dir) && unserved(dir).is_none()
-}
-
-/// Whether the socket a start builds presents the root workers verify by, so that building it brings the socket
-/// and the disk together.
-///
-/// Workers verify by the root of the entry named in `served.json`. A stand-in under that same root -- the
-/// temporary certificate, which the leader's own authority signs, in place of the leader's own entry -- is one
-/// every worker already verifies. A stand-in under another root, or one with no entry named to compare against,
-/// is not.
-pub fn start_agrees(dir: &Path) -> bool {
-    let _reading = changing();
+/// Workers verify by the root of the entry named. The temporary certificate in place of the leader's own entry is
+/// under that same root, so every worker already verifies it. A stand-in with no entry named, or whose root cannot
+/// be read, counts as under another root.
+fn unverifiable(dir: &Path) -> bool {
     if unserved(dir).is_none() {
-        return true;
-    }
-    let Ok(Some(named)) = served(dir) else {
         return false;
-    };
-    let Ok(presented) = current_held(dir) else {
-        return false;
-    };
-    match (
-        describe(named.ca.as_bytes(), "the root workers verify by"),
-        signing_root(&presented.ca_pem, &presented.served),
-    ) {
-        (Ok(named), Ok(presented)) => named.fingerprint == presented.fingerprint,
-        _ => false,
     }
-}
-
-/// How to make the socket serve what is on disk, registered by whatever built it.
-static RELOAD: std::sync::OnceLock<Reload> = std::sync::OnceLock::new();
-
-/// How to make the socket serving a directory take what that directory holds.
-type Reload = Box<dyn Fn(&Path) + Send + Sync>;
-
-/// Says how to make the socket serve what is on disk, for the paths that replace a certificate from outside the
-/// layer holding it. The same seam as [`socket_took`], in the other direction.
-///
-/// It is told which directory was replaced. A leader holds one and can ignore it; a process holding several has
-/// no other way to tell which socket it is being asked about.
-pub fn on_reload(reload: impl Fn(&Path) + Send + Sync + 'static) {
-    let _ = RELOAD.set(Box::new(reload));
-}
-
-/// Makes the socket serving `dir` take what is on disk. Does nothing where nothing registered a way to, which is
-/// a leader serving plain HTTP and having no socket to reload.
-pub(crate) fn reload(dir: &Path) {
-    if let Some(reload) = RELOAD.get() {
-        reload(dir);
-    }
-}
-
-/// Records that the socket serving `dir` loaded `generation`.
-///
-/// The generation that was read, never "the disk as it is now": the disk can be replaced again while a reload is
-/// awaited, and claiming the latest would report the socket holding material it never saw. A reload that failed
-/// says nothing at all, leaving the socket on the older state it still serves.
-pub fn socket_took(dir: &Path, generation: u64) {
-    with_generations(dir, |held| held.socket = generation);
-    tracing::trace!(name: "listener_loaded", target: "certificates", generation, "the leader's listener loaded its certificate");
-}
-
-/// Says what this leader presents has been replaced, and asks for the socket to catch up.
-///
-/// Called by every path that replaces one of these files, while it holds [`CHANGING`]. Unconditional: a start
-/// bumps this before any socket exists and the reload is a no-op, which the explicit hand-over after the socket is
-/// built then settles. Asking for the reload here is what makes the two numbers meet again -- without it a
-/// replacement could leave the leader refusing every authority read with nothing scheduled to put it right.
-fn replaced_what_is_served(dir: &Path) {
-    let generation = with_generations(dir, |held| {
-        held.disk += 1;
-        held.unserved = None;
-        held.temporary = None;
-        held.disk
-    });
-    tracing::trace!(name: "replaced", target: "certificates", generation, "the leader's certificate was replaced, so its listener reloads");
-    reload(dir);
+    let same_root = || -> Result<bool, String> {
+        let Some(named) = served(dir)? else {
+            return Ok(false);
+        };
+        let presented = current_held(dir)?;
+        let named = describe(named.ca.as_bytes(), "the root workers verify by")?;
+        Ok(named.fingerprint == signing_root(&presented.ca_pem, &presented.served)?.fingerprint)
+    };
+    !same_root().unwrap_or(false)
 }
 
 fn changing() -> crate::sync::MutexGuard<'static, ()> {
@@ -795,43 +692,45 @@ pub(crate) fn current_and_rotation(dir: &Path) -> Result<(Materials, Option<Rota
     Ok((current_held(dir)?, rotation(dir)?))
 }
 
-/// What is in force, and nothing at all while the socket is not presenting it.
+/// What is in force, refused while workers cannot verify what this leader presents.
 ///
-/// One answer rather than two. A caller that asks whether the socket agrees and then reads what is in force can be
-/// told yes, have a replacement land underneath, and hand back an authority no handshake presents -- which is a
-/// worker pinning a root its next request refuses. Both come from inside the lock a replacement takes.
+/// One answer, from inside the lock a replacement takes: a caller that asked and then read could be handed a
+/// different certificate's authority than the one it asked about.
 pub fn current_if_agreed(dir: &Path) -> Result<Materials, Refused> {
     let _reading = changing();
-    presenting_what_is_read(dir)?;
+    if unverifiable(dir) {
+        // Not the reason itself: a public route answers with this, and the reason names certificates and files.
+        return Err(Refused::Conflict(
+            "Workers cannot verify the certificate this leader is serving in place of the one chosen. Admin → System → \
+             Leader certificate says why and what to do."
+                .to_string(),
+        ));
+    }
     current_held(dir).map_err(Refused::Unavailable)
 }
 
-/// What the socket should load, as a chain and its private key, and the state of the disk it belongs to.
-///
-/// The two together, under the lock, because what comes back is what [`socket_took`] will be told the socket has.
-/// Read apart, a replacement landing between them pairs one state's number with another's certificate, and the
-/// socket is recorded as holding material it never saw.
-pub fn to_serve(dir: &Path) -> Result<(u64, Vec<u8>, Vec<u8>), String> {
+/// The leader's socket for `dir`, presenting what is in force. Each later replacement reaches it before the call
+/// that made the replacement returns.
+pub fn socket(dir: &Path) -> Result<std::sync::Arc<Resolver>, String> {
     let _reading = changing();
-    let generation = disk_generation(dir);
-    let (chain, key) = match temporary(dir) {
-        Some(held) => (held.chain, held.key),
-        None => entry_pair(dir, &presented(dir)?)?,
-    };
-    Ok((generation, chain, key))
+    let (chain, key) = to_serve_held(dir)?;
+    let socket = Resolver::load(&chain, &key)?;
+    with_held(dir, |held| held.socket = Some(socket.clone()));
+    Ok(socket)
 }
 
-/// The same condition [`socket_agrees`] asks, answered for somebody reading what is in force rather than moving a
-/// rotation: what they would be handed is not what a handshake would show them, and the remedy is the same.
-fn presenting_what_is_read(dir: &Path) -> Result<(), Refused> {
-    if socket_has_what_is_on_disk(dir) {
-        return Ok(());
+/// The chain in force and its private key, both PEM.
+pub fn to_serve(dir: &Path) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let _reading = changing();
+    to_serve_held(dir)
+}
+
+/// [`to_serve`], for a caller holding [`CHANGING`].
+fn to_serve_held(dir: &Path) -> Result<(Vec<u8>, Vec<u8>), String> {
+    match temporary(dir) {
+        Some(held) => Ok((held.chain, held.key)),
+        None => entry_pair(dir, &presented(dir)?),
     }
-    Err(Refused::Conflict(
-        "this leader is still presenting a certificate other than the one on disk, so this does not describe \
-         what a client would be shown. Restart this leader, then ask again."
-            .to_string(),
-    ))
 }
 
 /// Settles a rotation interrupted between any two of its steps.
@@ -954,14 +853,26 @@ pub fn serve(dir: &Path, entry: &Entry, names: &[String], required: &[String]) -
     write_served(dir, entry)
 }
 
-/// Names `entry` as what is served, for a caller holding [`CHANGING`]. One file written whole, so a crash leaves
-/// what was served or what replaces it.
+/// Names `entry` as what is served and puts it on the socket, for a caller holding [`CHANGING`]. On an error,
+/// either both have moved to `entry` or neither has.
 fn write_served(dir: &Path, entry: &Entry) -> Result<(), String> {
-    // What is served starts moving here. Everything before it changed nothing a handshake reaches.
-    replaced_what_is_served(dir);
+    // Loaded before the write, so nothing after the write can fail.
+    let (chain, key) = entry_pair(dir, entry)?;
+    let loaded = resolver::read(&chain, &key)?;
     let path = dir.join(SERVED);
     let json = serde_json::to_vec_pretty(entry).map_err(|e| e.to_string())?;
-    write_whole(&path, &json, Readers::Anyone).map_err(|e| format!("{}: {e}", path.display()))
+    let written = write_whole(&path, &json, Readers::Anyone).map_err(|e| format!("{}: {e}", path.display()));
+    // A write that fails after its rename has still named the entry.
+    if written.is_ok() || served(dir).is_ok_and(|named| named.as_ref() == Some(entry)) {
+        with_held(dir, |held| {
+            held.stand_in = None;
+            if let Some(socket) = &held.socket {
+                socket.present(loaded);
+            }
+        });
+        tracing::trace!(name: "replaced", target: "certificates", certificate = %entry.name, version = entry.version, "the leader's certificate was replaced");
+    }
+    written
 }
 
 /// Everything a list entry has to satisfy to be served. Run when it is chosen, and again at every start and at a
@@ -1184,15 +1095,6 @@ pub fn rotation_may_begin(dir: &Path, installs: Installs) -> Result<(), Refused>
         return Err(Refused::Conflict(
             "this leader serves a certificate an operator supplied, so the authority workers verify \
              against is not this leader's to rotate. Choose \"Leader issued\" under Source first."
-                .to_string(),
-        ));
-    }
-    // What the socket presents is not what `ca.pem` describes, so the root a rotation would move away from is not
-    // the one any worker is verifying by. Minting against the file would publish an overlap the fleet never sees.
-    if reload_pending(dir) {
-        return Err(Refused::Conflict(
-            "this leader is presenting a certificate other than the one on disk, so what its workers verify by \
-             is not what a rotation would move them off. Restart it first."
                 .to_string(),
         ));
     }
@@ -1510,7 +1412,7 @@ pub fn begin_supplied_rotation(
 /// reads as ready over nothing at all, which is the one answer this must never give by accident. The deadline
 /// still governs, because it is what an operator set for exactly the case where waiting is not working.
 ///
-/// Answers whether it cut over, so a caller with a socket to reload knows whether the certificate moved.
+/// Answers whether it cut over, so a caller knows whether the certificate moved.
 pub fn cut_over_if_due(
     dir: &Path,
     sans: Vec<String>,
@@ -1529,13 +1431,12 @@ pub fn cut_over_if_due(
     }
     // No worker has been handed the incoming root while this holds: `leader::registry::authority_to_hand` withholds the
     // bundle for exactly the same reason, so the deadline would otherwise sign under a root nobody in the fleet
-    // could have. Held open rather than cut over, and the aging warning comes back to say so.
-    //
-    // Scoped: [`cut_over`] takes the same lock, and asks again there where the answer decides something.
-    if !{
+    // could have. An operator may still cut over.
+    let withheld = {
         let _reading = changing();
-        socket_has_what_is_on_disk(dir)
-    } {
+        unverifiable(dir)
+    };
+    if withheld {
         return Ok(false);
     }
     let fleet_ready = holders.is_some_and(|holders| holders.iter().all(|held| held.contains(&state.incoming)));
@@ -1587,11 +1488,6 @@ pub fn cut_over(dir: &Path, incoming: &str, sans: Vec<String>, validity: Duratio
                 // the outgoing key, and an incoming root that can no longer vouch for a certificate leaves this
                 // leader with no key that can sign one.
                 still_signs(&state, now_millis())?;
-                // Re-asked here, under the lock, because that is the only place the answer holds still: a reissue
-                // can replace and fail to reload between a caller's check and this one, and a cutover reached
-                // that way promotes a root while [`leader::registry::authority_to_hand`] is withholding it from every
-                // worker.
-                socket_agrees(dir)?;
                 let next_key_path = dir.join(NEXT_CA_KEY);
                 disk::check_private(&next_key_path, "the incoming authority's private key")?;
                 rename_durably(&next_key_path, &dir.join(CA_KEY))?;
@@ -1610,7 +1506,6 @@ pub fn cut_over(dir: &Path, incoming: &str, sans: Vec<String>, validity: Duratio
         }
         Installs::Supplied => {
             if !promoted(dir, &state)? {
-                socket_agrees(dir)?;
                 let entry = incoming_serves(dir, &state)?;
                 entry_serves(dir, &entry, &sans, &[]).map_err(|e| {
                     format!("the certificate this leader was switching to cannot be served because {e}. Choose Abandon switch, then choose the certificate again under Source.")
@@ -1725,7 +1620,6 @@ pub fn cut_over_is_possible(dir: &Path) -> Result<(), Refused> {
     if promoted(dir, &state).map_err(Refused::Unavailable)? {
         return Ok(());
     }
-    socket_agrees(dir).map_err(Refused::Conflict)?;
     match state.installs {
         Installs::NextKey => {
             parked_under_supplied(dir).map_err(Refused::Conflict)?;
@@ -1738,22 +1632,6 @@ pub fn cut_over_is_possible(dir: &Path) -> Result<(), Refused> {
         }
         Installs::Supplied => incoming_serves(dir, &state).map(|_| ()).map_err(Refused::Conflict),
     }
-}
-
-/// Refuses while a replacement of what is served is on its way to the socket ([`reload_pending`]).
-///
-/// A rotation is a promise carried on the heartbeat, and [`leader::registry::authority_to_hand`] withholds the bundle for
-/// as long as the two are parted -- so no worker can have been handed the incoming root, and a cutover reached
-/// past a replacement in flight would move the rotation past a fleet that never saw it.
-fn socket_agrees(dir: &Path) -> Result<(), String> {
-    if !reload_pending(dir) {
-        return Ok(());
-    }
-    Err(
-        "this leader is presenting a certificate other than the one on disk, so no worker has been handed the \
-         authority it is rotating to. Restart it first."
-            .to_string(),
-    )
 }
 
 /// Refuses an incoming root that has run out of the room a certificate needs.
@@ -1984,7 +1862,7 @@ fn rustls_config(chain: &[u8], key: &[u8]) -> Result<rustls::ServerConfig, Strin
 }
 
 /// What a certificate says about itself, for somebody deciding whether to act on it.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Described {
     /// The subject's common name, or the whole distinguished name when it carries no common name.
@@ -2304,7 +2182,6 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn scratch(tag: &str) -> PathBuf {
-        socket_follows();
         let dir = std::env::temp_dir().join(format!("smeltr-tls-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let dir = dir.join("tls");
@@ -2375,26 +2252,14 @@ pub(crate) mod tests {
         begin_supplied_rotation(dir, &listed(dir, chain, key, ca), names, required, now_ms)
     }
 
-    /// A stand-in socket that takes every replacement the moment it is made.
-    ///
-    /// These tests replace certificates constantly and share one process, so without something playing the socket
-    /// every test would leave every other one reading a leader whose disk has moved past what it presents. It
-    /// runs inside [`replaced_what_is_served`], under [`CHANGING`], which is why no test can catch another
-    /// between the two numbers -- the same lock every reader of them takes.
-    ///
-    /// Registered from `scratch` because every test that writes one of these files starts there.
-    fn socket_follows() {
-        on_reload(|dir| socket_took(dir, disk_generation(dir)));
-    }
-
     /// The certificate the socket in `dir` presents, without its root.
     fn served_cert(dir: &Path) -> Result<Vec<u8>, String> {
-        Ok(to_serve(dir)?.1)
+        Ok(to_serve(dir)?.0)
     }
 
     /// The private key of [`served_cert`].
     fn served_key(dir: &Path) -> Result<Vec<u8>, String> {
-        Ok(to_serve(dir)?.2)
+        Ok(to_serve(dir)?.1)
     }
 
     /// A new version of the leader's own entry, served, as the renewal pass issues one.
@@ -2950,10 +2815,10 @@ pub(crate) mod tests {
             "nothing reads what is served"
         );
         assert!(
-            !socket_has_what_is_on_disk(&dir),
-            "what workers are given is not what the socket presents"
+            matches!(current_if_agreed(&dir), Err(Refused::Conflict(why)) if !why.contains("supplied")),
+            "workers were handed a root that does not verify the stand-in"
         );
-        let (_, presented, _) = to_serve(&dir).unwrap();
+        let (presented, _) = to_serve(&dir).unwrap();
         assert_eq!(presented, served_cert(&dir).unwrap());
 
         install(&dir, &chain, &key, &ca, &names(), &[]).expect("served again");
@@ -2975,7 +2840,7 @@ pub(crate) mod tests {
         assert!(!materials.supplied);
         assert_eq!(materials.ca_pem, own.ca_pem, "workers keep the root they verify by");
         assert!(unserved(&dir).is_some_and(|why| why.contains("temporary")));
-        let (_, chain, key_pem) = to_serve(&dir).unwrap();
+        let (chain, key_pem) = to_serve(&dir).unwrap();
         is_pair(&chain, &key_pem).expect("the temporary key is its certificate's");
         assert_ne!(chain, own.served, "the stored version was served");
         assert_eq!(chain, current(&dir).unwrap().served);
@@ -2986,12 +2851,12 @@ pub(crate) mod tests {
         std::fs::rename(&kept, &key).unwrap();
         ensure(&dir, names(), A_YEAR, &[]).expect("a start with its key back");
         assert!(unserved(&dir).is_none());
-        let (_, chain, _) = to_serve(&dir).unwrap();
+        let (chain, _) = to_serve(&dir).unwrap();
         assert_eq!(chain, own.served, "the stored version is served again");
     }
 
     /// The temporary certificate is signed by the leader's own authority, in place of the leader's own entry, so it
-    /// is under the root every worker verifies by: the socket a start builds for it agrees with the disk.
+    /// is under the root every worker verifies by, and what is in force is still handed out.
     #[test]
     fn a_temporary_certificate_is_under_the_root_workers_verify_by() {
         let dir = scratch("key-lost-agrees");
@@ -3001,15 +2866,12 @@ pub(crate) mod tests {
         ensure(&dir, names(), A_YEAR, &[]).expect("a start with its key lost");
         assert!(unserved(&dir).is_some_and(|why| why.contains("temporary")));
 
-        assert!(
-            start_agrees(&dir),
-            "the temporary certificate read as under another root"
-        );
+        current_if_agreed(&dir).expect("the temporary certificate read as under another root");
         rotation_may_begin(&dir, Installs::Supplied).expect("an order under another root may rotate away from it");
     }
 
-    /// A stand-in under another root than the entry named stays parted, so nothing waiting for the fleet moves. An
-    /// operator may still rotate away from it and cut over.
+    /// Workers cannot verify a stand-in under another root than the entry named, so nothing waiting for the
+    /// fleet moves. An operator may still rotate away from it and cut over.
     #[test]
     fn an_operator_may_rotate_away_from_a_stand_in_under_another_root() {
         let dir = scratch("stand-in-rotates");
@@ -3021,8 +2883,10 @@ pub(crate) mod tests {
             .delete_secret_version(&gone.name, gone.version, None)
             .unwrap();
         ensure(&dir, names(), A_YEAR, &[]).expect("a start with its entry gone");
-        assert!(!start_agrees(&dir), "workers verify by the root of the entry named");
-        assert!(!socket_has_what_is_on_disk(&dir));
+        assert!(
+            matches!(current_if_agreed(&dir), Err(Refused::Conflict(_))),
+            "workers verify by the root of the entry named"
+        );
 
         let (chain, key, ca) = elsewhere("stand-in-next", names());
         let next = listed(&dir, &chain, &key, &ca);
@@ -3037,31 +2901,7 @@ pub(crate) mod tests {
         cut_over(&dir, &open_incoming(&dir), names(), A_YEAR).expect("the operator's cutover");
         assert_eq!(served(&dir).unwrap(), Some(next));
         assert!(unserved(&dir).is_none());
-        assert!(socket_has_what_is_on_disk(&dir));
-    }
-
-    /// A replacement the socket has not yet taken still refuses a rotation, and a cutover: what is on disk is not
-    /// what any worker has been shown.
-    #[test]
-    fn a_replacement_in_flight_refuses_a_rotation() {
-        let dir = scratch("in-flight");
-        ensure(&dir, names(), A_YEAR, &[]).expect("an authority");
-        let (loading, _, _) = to_serve(&dir).expect("what the socket would load");
-        renew(&dir).expect("a replacement during the reload");
-        socket_took(&dir, loading);
-
-        assert!(matches!(
-            rotation_may_begin(&dir, Installs::Supplied),
-            Err(Refused::Conflict(_))
-        ));
-        socket_took(&dir, disk_generation(&dir));
-        let (chain, key, ca) = elsewhere("in-flight-next", names());
-        let next = listed(&dir, &chain, &key, &ca);
-        begin_supplied_rotation(&dir, &next, &names(), &[], NOW).expect("a rotation");
-        let (loading, _, _) = to_serve(&dir).expect("what the socket would load");
-        renew(&dir).expect("a replacement during the reload");
-        socket_took(&dir, loading);
-        assert!(matches!(cut_over_is_possible(&dir), Err(Refused::Conflict(_))));
+        current_if_agreed(&dir).expect("in force");
     }
 
     /// A certificate supplied as files before the list is not served, and the start says where it goes.
@@ -3077,7 +2917,7 @@ pub(crate) mod tests {
         assert_eq!(materials.ca_pem, own.ca_pem);
         assert!(unserved(&dir).is_some_and(|why| why.contains("is not in the certificate list")));
         assert!(
-            !socket_has_what_is_on_disk(&dir),
+            matches!(current_if_agreed(&dir), Err(Refused::Conflict(_))),
             "workers were handed the leader's own root"
         );
     }
@@ -3964,49 +3804,145 @@ pub(crate) mod tests {
         );
     }
 
-    /// Every replacement asks for the reload that brings the two back together. Without it, a write leaves every
-    /// answer about this leader's authority refusing, with nothing scheduled to put it right.
-    #[test]
-    fn a_replacement_asks_for_the_reload_that_settles_it() {
-        let dir = scratch("settles");
-        ensure(&dir, names(), A_YEAR, &[]).expect("an authority");
-        assert!(socket_has_what_is_on_disk(&dir), "a start left the two parted");
-
-        renew(&dir).expect("a renewal");
-        assert!(socket_has_what_is_on_disk(&dir), "a renewal left the two parted");
-
-        let own = std::fs::read(dir.join(CA_CERT)).expect("the authority");
-        let chain = served_cert(&dir).expect("the certificate");
-        let key = served_key(&dir).expect("the key");
-        install(&dir, &chain, &key, &own, &names(), &[]).expect("supplied in force");
-        assert!(socket_has_what_is_on_disk(&dir), "an upload left the two parted");
-
-        give_back(&dir).expect("withdrawn");
-        assert!(socket_has_what_is_on_disk(&dir), "a withdrawal left the two parted");
+    /// Whether the socket of `dir` presents what is in force there.
+    pub(super) fn socket_presents_what_is_in_force(dir: &Path) -> bool {
+        let socket = with_held(dir, |held| held.socket.clone()).expect("a socket");
+        socket.presented() == ders(&served_cert(dir).expect("in force"), "the certificate").unwrap()
     }
 
-    /// What the socket loaded is the state of the disk it read, never the state the disk reached while it was
-    /// loading. A replacement landing during a reload is the two parting, and recording the latest instead would
-    /// report the socket holding material it never saw.
-    ///
-    /// Holds the lock throughout, so no replacement elsewhere moves these numbers mid-test.
+    /// Every way what is served is replaced reaches the socket before the call that replaced it returns.
     #[test]
-    fn the_socket_holds_what_it_loaded_and_not_what_arrived_since() {
-        let dir = scratch("loaded");
+    fn every_replacement_reaches_the_socket() {
+        let dir = scratch("reaches");
         ensure(&dir, names(), A_YEAR, &[]).expect("an authority");
+        let presented = socket(&dir).expect("a socket");
+        let mut before = presented.presented();
+        let mut moved = |how: &str| {
+            assert!(socket_presents_what_is_in_force(&dir), "{how} did not reach the socket");
+            let now = presented.presented();
+            assert_ne!(
+                std::mem::replace(&mut before, now.clone()),
+                now,
+                "{how} replaced nothing"
+            );
+        };
 
-        // What a reload is handed, and what lands while it is still awaited.
-        let (loading, _, _) = to_serve(&dir).expect("what the socket would load");
-        renew(&dir).expect("a replacement during the reload");
+        renew(&dir).expect("a renewal");
+        moved("a renewal");
 
-        socket_took(&dir, loading);
+        let now_ms = now_millis();
+        begin_rotation(&dir, A_DECADE, KeyType::default(), now_ms, now_ms).expect("a rotation");
+        cut_over(&dir, &open_incoming(&dir), names(), A_YEAR).expect("a cutover");
+        moved("a cutover to the leader's next key");
+
+        let (chain, key, ca) = elsewhere("reaches-theirs", names());
+        rotate_to(&dir, &chain, &key, &ca, &names(), &[], now_ms).expect("a switch");
+        assert!(cut_over_if_due(&dir, names(), A_YEAR, Some(&[]), now_ms).expect("due"));
+        moved("a cutover to a supplied certificate");
+    }
+
+    /// A certificate whose key does not open is refused before anything moves.
+    #[test]
+    fn a_certificate_that_cannot_be_loaded_changes_nothing() {
+        let dir = scratch("unloadable");
+        ensure(&dir, names(), A_YEAR, &[]).expect("an authority");
+        socket(&dir).expect("a socket");
+        let named = served(&dir).unwrap();
+        let (chain, key, ca) = elsewhere("unloadable-theirs", names());
+        let entry = listed(&dir, &chain, &key, &ca);
+        let key = dir.with_extension("key");
+        let kept = key.with_extension("kept");
+        std::fs::rename(&key, &kept).expect("the secrets key");
+
+        write_served(&dir, &entry).expect_err("a key that does not open");
+        std::fs::rename(&kept, &key).unwrap();
+        assert_eq!(served(&dir).unwrap(), named);
+        assert!(socket_presents_what_is_in_force(&dir));
+    }
+
+    /// A write that fails before it names the entry leaves the stand-in on the socket, and still said to be one.
+    #[test]
+    fn a_write_that_fails_leaves_the_stand_in_in_force() {
+        let dir = scratch("write-fails");
+        ensure(&dir, names(), A_YEAR, &[]).expect("the leader's own");
+        let (chain, key, ca) = elsewhere("write-fails-theirs", names());
+        let gone = listed(&dir, &chain, &key, &ca);
+        serve(&dir, &gone, &names(), &[]).expect("served");
+        list_in(&dir)
+            .delete_secret_version(&gone.name, gone.version, None)
+            .unwrap();
+        ensure(&dir, names(), A_YEAR, &[]).expect("a start with its entry gone");
+        let presented = socket(&dir).expect("a socket");
+        let before = presented.presented();
+
+        // A directory where the write puts its file beside the one it replaces.
+        let beside = dir.join(format!("{SERVED}.new"));
+        std::fs::create_dir(&beside).unwrap();
+        let next = listed(&dir, &chain, &key, &ca);
+        serve(&dir, &next, &names(), &[]).expect_err("a write that cannot be made");
+        assert_eq!(served(&dir).unwrap(), Some(gone));
+        assert_eq!(presented.presented(), before);
         assert!(
-            !socket_has_what_is_on_disk(&dir),
-            "a state that arrived while the socket was loading was reported as the one it holds"
+            unserved(&dir).is_some(),
+            "the stand-in was forgotten while it was presented"
         );
 
-        socket_took(&dir, disk_generation(&dir));
-        assert!(socket_has_what_is_on_disk(&dir), "the socket loaded what is on disk");
+        std::fs::remove_dir(&beside).unwrap();
+        serve(&dir, &next, &names(), &[]).expect("served");
+        assert!(unserved(&dir).is_none());
+        assert!(socket_presents_what_is_in_force(&dir));
+    }
+
+    /// A choice made again that fails leaves the stand-in on the socket, and still said to be one: forgotten, workers
+    /// would be handed the root of the entry named while the socket presents another.
+    #[test]
+    fn a_choice_that_fails_leaves_the_stand_in_in_force() {
+        let dir = scratch("choice-fails");
+        ensure(&dir, names(), A_YEAR, &[]).expect("the leader's own");
+        let (chain, key, ca) = elsewhere("choice-fails-theirs", names());
+        let gone = listed(&dir, &chain, &key, &ca);
+        serve(&dir, &gone, &names(), &[]).expect("served");
+        list_in(&dir)
+            .delete_secret_version(&gone.name, gone.version, None)
+            .unwrap();
+        ensure(&dir, names(), A_YEAR, &[]).expect("a start with its entry gone");
+        let presented = socket(&dir).expect("a socket");
+        let (before, why) = (presented.presented(), unserved(&dir));
+
+        let named = std::fs::read(dir.join(SERVED)).unwrap();
+        std::fs::write(dir.join(SERVED), "{").unwrap();
+        choose_again(&dir, &names(), A_YEAR, &[]).expect_err("nothing says what is named");
+        std::fs::write(dir.join(SERVED), named).unwrap();
+        assert_eq!(presented.presented(), before);
+        assert_eq!(unserved(&dir), why);
+        assert!(matches!(current_if_agreed(&dir), Err(Refused::Conflict(_))));
+    }
+
+    /// A write can replace the file and then fail to make that durable. The entry is named by then, so the socket
+    /// presents it: a cutover tried again finds the entry in place and finishes without serving it a second time.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_that_fails_once_the_entry_is_named_reaches_the_socket() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("sync-fails");
+        ensure(&dir, names(), A_YEAR, &[]).expect("the leader's own");
+        socket(&dir).expect("a socket");
+        let (chain, key, ca) = elsewhere("sync-fails-theirs", names());
+        let next = listed(&dir, &chain, &key, &ca);
+
+        // Files in it can be replaced, and the directory itself cannot be opened to sync it.
+        let mode = |mode| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o300);
+        if std::fs::File::open(&dir).is_ok() {
+            mode(0o700);
+            eprintln!("skipped: this user opens a directory whatever its mode says");
+            return;
+        }
+        let written = write_served(&dir, &next);
+        mode(0o700);
+        written.expect_err("a directory that cannot be synced");
+        assert_eq!(served(&dir).unwrap(), Some(next));
+        assert!(socket_presents_what_is_in_force(&dir));
     }
 
     // -- switching source ------------------------------------
@@ -4484,7 +4420,7 @@ pub(crate) mod tests {
 mod certificate_fuzz {
     use super::tests::{
         A_WEEK_OUT, A_YEAR, NOW, back_changes_root, back_to_own, elsewhere, give_back, install, lose_entry, names,
-        rotate_to, scratch, torn_cutover,
+        rotate_to, scratch, socket_presents_what_is_in_force, torn_cutover,
     };
     use super::*;
     use crate::fuzz::{Coverage, Rng, run};
@@ -4547,10 +4483,13 @@ mod certificate_fuzz {
             .collect())
     }
 
-    /// What must hold after every step: what is served verifies against what workers are handed, and an open
-    /// rotation hands them both roots.
+    /// What must hold after every step: the socket presents what is served, which verifies against what workers are
+    /// handed, and an open rotation hands them both roots.
     fn serves(dir: &Path) -> Result<(), String> {
         let materials = current(dir)?;
+        if !socket_presents_what_is_in_force(dir) {
+            return Err("the socket presents a certificate other than the one in force".to_string());
+        }
         verify(&materials.ca_pem, &materials.served, "localhost")?;
         if let Some(state) = rotation(dir)? {
             let bundle = published(dir)?;
@@ -4593,6 +4532,7 @@ mod certificate_fuzz {
 
     fn restart(dir: &Path) -> Result<(), String> {
         ensure(dir, names(), A_YEAR, &[]).map_err(|e| format!("a start refused: {e}"))?;
+        socket(dir)?;
         settled(dir)
     }
 
@@ -4610,7 +4550,7 @@ mod certificate_fuzz {
                     if supplied {
                         rng.pick(pkis).issue()
                     } else {
-                        let (_, chain, key) = to_serve(dir)?;
+                        let (chain, key) = to_serve(dir)?;
                         (chain, key, current(dir)?.ca_pem)
                     }
                 } else {
@@ -4885,6 +4825,7 @@ mod certificate_fuzz {
                 if !unserved(dir).is_some_and(|why| why.contains("temporary")) {
                     return Err("a start with its key lost did not say it serves a temporary certificate".to_string());
                 }
+                socket(dir)?;
                 serves(dir)?;
                 std::fs::rename(&aside, &key).map_err(|e| e.to_string())?;
                 restart(dir)?;

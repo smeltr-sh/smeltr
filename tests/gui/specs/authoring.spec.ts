@@ -22,7 +22,8 @@ import { drag } from '../moves/docs';
 import { openSettings, pill, pillDests, routeFrom, showExceptions } from '../moves/routes';
 import { REPO } from '../demo';
 import { onScreen } from '../onscreen';
-import type { Download, Page } from '@playwright/test';
+import { freePort } from '../ports';
+import type { Download, Page, Request } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -400,6 +401,345 @@ test('A1: a viewer captures a deployed source from the map and downloads it', as
   );
   await viewer.getByRole('button', { name: 'Run' }).click();
   await expect(viewer.locator('.tile', { hasText: 'unrouted' })).toContainText('3');
+});
+
+// A1, an author with unsaved edits in one pipeline opens another: the edits are not offered there, and are back when
+// they return.
+test('A1: unsaved edits stay with their pipeline when another is opened', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  for (const id of ['tidy', 'sort'])
+    await api.put(`/api/areas/shared/pipelines/${id}${ON}`, { id, name: id, steps: [] });
+  await goto(admin, leader, '#/build/pipelines/tidy');
+  const name = admin.getByRole('textbox', { name: 'pipeline name' });
+  await expect(name).toHaveValue('tidy');
+  await name.fill('mine');
+  const unsaved = admin.getByRole('button', { name: /Unsaved/ });
+  await expect(unsaved).toContainText('mine');
+
+  await goto(admin, leader, '#/build/pipelines/sort');
+  await expect(name).toHaveValue('sort');
+  await settled(admin);
+  await expect(admin.getByRole('button', { name: 'Bring my edits back' })).toBeHidden();
+  await expect(unsaved).not.toContainText('mine, mine');
+
+  await admin.goBack();
+  await expect(name).toHaveValue('mine');
+});
+
+/** Holds back each answer to a request that `match` picks. `asked` resolves once the leader has answered one.
+ * `answer` lets that answer reach the page and waits for the page to take it. */
+async function holdAnswers(page: Page, match: (r: Request) => boolean) {
+  let release = () => {};
+  let reached = () => {};
+  const asked = new Promise<void>((done) => (reached = done));
+  const released = new Promise<void>((done) => (release = done));
+  await page.route('**/api/**', async (route) => {
+    if (!match(route.request())) return route.fallback();
+    const response = await route.fetch();
+    reached();
+    await released;
+    await route.fulfill({ response });
+  });
+  const answer = async () => {
+    const late = page.waitForEvent('requestfinished', match);
+    release();
+    await late;
+    await settled(page);
+  };
+  return { asked, answer };
+}
+
+const savesPipeline = (r: Request) =>
+  r.method() === 'PUT' && new URL(r.url()).pathname.includes('/pipelines/');
+const readsPipeline = (id: string) => (r: Request) =>
+  r.method() === 'GET' && new URL(r.url()).pathname.endsWith(`/pipelines/${id}`);
+
+// A1, an author follows a link from a new pipeline to a saved one, and goes back before the saved one has loaded.
+test('A1: a pipeline that answers late leaves the new one gone back to as it was', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  await api.put(`/api/areas/shared/pipelines/tidy${ON}`, { id: 'tidy', name: 'tidy', steps: [] });
+  await goto(admin, leader, '#/build/pipelines/new');
+  const name = admin.getByRole('textbox', { name: 'pipeline name' });
+  await name.fill('mine');
+
+  const { asked, answer } = await holdAnswers(admin, readsPipeline('tidy'));
+  await goto(admin, leader, '#/build/pipelines/tidy');
+  await asked;
+  await admin.goBack();
+  await expect(name).toHaveValue('mine');
+  await answer();
+  await expect(name).toHaveValue('mine');
+
+  // Saving "mine" adds a pipeline and does not overwrite "tidy".
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect
+    .poll(async () =>
+      (await api.get(`/api/areas/shared/pipelines${ON}`)).pipelines
+        .map((p: { name: string }) => p.name)
+        .sort(),
+    )
+    .toEqual(['mine', 'tidy']);
+});
+
+// A1, an author saves a new pipeline and opens another before the save answers: they stay on the one they opened.
+for (const json of [false, true])
+  test(`A1: a save that answers late${json ? ' from Raw JSON' : ''} leaves the pipeline opened since on screen`, async ({
+    admin,
+    api,
+    leader,
+  }) => {
+    await api.put(`/api/areas/shared/pipelines/tidy${ON}`, { id: 'tidy', name: 'tidy', steps: [] });
+    await goto(admin, leader, '#/build/pipelines/new');
+    const name = admin.getByRole('textbox', { name: 'pipeline name' });
+    await name.fill('mine');
+    if (json) await admin.getByRole('button', { name: 'Raw JSON' }).click();
+
+    const { asked, answer } = await holdAnswers(admin, savesPipeline);
+    await admin.getByRole('button', { name: 'Save', exact: true }).click();
+    await asked;
+    await goto(admin, leader, '#/build/pipelines/tidy');
+    await expect(name).toHaveValue('tidy');
+    await name.fill('edited since');
+    await answer();
+    await expect(admin).toHaveURL(/#\/build\/pipelines\/tidy$/);
+    await expect(name).toHaveValue('edited since');
+  });
+
+// A1, an author saves, types more, and opens another pipeline before the save answers: what they typed is still there
+// when they come back.
+for (const id of ['mine', 'new'])
+  test(`A1: what is typed after saving ${id === 'new' ? 'a new' : 'a'} pipeline is kept when another is opened`, async ({
+    admin,
+    api,
+    leader,
+  }) => {
+    await api.put(`/api/areas/shared/pipelines/tidy${ON}`, { id: 'tidy', name: 'tidy', steps: [] });
+    await api.put(`/api/areas/shared/pipelines/mine${ON}`, { id: 'mine', name: 'mine', steps: [] });
+    await goto(admin, leader, `#/build/pipelines/${id}`);
+    const name = admin.getByRole('textbox', { name: 'pipeline name' });
+    await settled(admin);
+    await name.fill('saved');
+    const { asked, answer } = await holdAnswers(admin, savesPipeline);
+    await admin.getByRole('button', { name: 'Save', exact: true }).click();
+    await asked;
+    await name.fill('typed since');
+    await goto(admin, leader, '#/build/pipelines/tidy');
+    await expect(name).toHaveValue('tidy');
+    await answer();
+
+    const { pipelines } = await api.get(`/api/areas/shared/pipelines${ON}`);
+    const saved = pipelines.find((p: { name: string }) => p.name === 'saved');
+    await goto(admin, leader, `#/build/pipelines/${saved.id}`);
+    await expect(name).toHaveValue('typed since');
+    await expect(admin.getByText('while your edits were waiting')).toHaveCount(0);
+  });
+
+// A1, an author adds a pipeline, leaves for the list before its save answers, and adds another: both are saved.
+test('A1: two pipelines added one after the other are both saved', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  const name = admin.getByRole('textbox', { name: 'pipeline name' });
+  const save = admin.getByRole('button', { name: 'Save', exact: true });
+  const saved = async () =>
+    (await api.get(`/api/areas/shared/pipelines${ON}`)).pipelines
+      .map((p: { name: string }) => p.name)
+      .sort();
+  await goto(admin, leader, '#/build/pipelines/new');
+  await name.fill('first');
+  const { asked, answer } = await holdAnswers(admin, savesPipeline);
+  await save.click();
+  await asked;
+  await goto(admin, leader, '#/build/pipelines');
+  await answer();
+  await goto(admin, leader, '#/build/pipelines/new');
+  await name.fill('second');
+  await save.click();
+  await expect.poll(saved).toEqual(['first', 'second']);
+});
+
+// A1, an author adds a pipeline and is writing the next one when the first one's save answers: they stay on the one
+// they are writing, and each is saved as its own.
+for (const json of [false, true])
+  test(`A1: a save that answers late${json ? ' from Raw JSON' : ''} leaves the next new pipeline as it is`, async ({
+    admin,
+    api,
+    leader,
+  }) => {
+    const name = admin.getByRole('textbox', { name: 'pipeline name' });
+    const save = admin.getByRole('button', { name: 'Save', exact: true });
+    await goto(admin, leader, '#/build/pipelines/new');
+    await name.fill('first');
+    if (json) await admin.getByRole('button', { name: 'Raw JSON' }).click();
+    const { asked, answer } = await holdAnswers(admin, savesPipeline);
+    await save.click();
+    await asked;
+    await goto(admin, leader, '#/build/pipelines');
+    await goto(admin, leader, '#/build/pipelines/new');
+    await name.fill('second');
+    await answer();
+    await expect(admin).toHaveURL(/#\/build\/pipelines\/new$/);
+    await expect(name).toHaveValue('second');
+    await save.click();
+    await expect
+      .poll(async () =>
+        (await api.get(`/api/areas/shared/pipelines${ON}`)).pipelines
+          .map((p: { name: string }) => p.name)
+          .sort(),
+      )
+      .toEqual(['first', 'second']);
+  });
+
+// A1, an author presses Save straight from a code field and opens another pipeline before the field's layout comes
+// back: the save still goes to the pipeline it was pressed in.
+test('A1: a save that waits for a layout is not written to the pipeline opened since', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  await api.put(`/api/areas/shared/pipelines/mine${ON}`, {
+    id: 'mine',
+    name: 'mine',
+    steps: [{ type: 'code', id: 'c1', filter: 'true', disabled: false, body: 'x = 1;' }],
+  });
+  await api.put(`/api/areas/shared/pipelines/tidy${ON}`, { id: 'tidy', name: 'tidy', steps: [] });
+  await goto(admin, leader, '#/build/pipelines/mine');
+  await admin
+    .locator('.card-head')
+    .getByRole('button', { name: /line\(s\) of code/ })
+    .click();
+  await admin.locator('textarea').last().fill('x = 2;');
+  const { asked, answer } = await holdAnswers(admin, (r) => r.url().endsWith('/preview/format'));
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await asked;
+  await goto(admin, leader, '#/build/pipelines/tidy');
+  await expect(admin.getByRole('textbox', { name: 'pipeline name' })).toHaveValue('tidy');
+  await answer();
+  const read = async (id: string) =>
+    (await api.get(`/api/areas/shared/pipelines/${id}${ON}`)).pipeline;
+  await expect.poll(async () => (await read('mine')).steps[0].body).toBe('x = 2;');
+  expect(await read('tidy')).toMatchObject({ name: 'tidy', steps: [] });
+});
+
+// W9, an author comes back to a pipeline that changed since they edited it, and saves it as it is now without
+// answering what to do with those edits. Coming back again does not put them on screen unasked.
+test('W9: edits left unanswered do not come back after a save', async ({ admin, api, leader }) => {
+  await api.put(`/api/areas/shared/pipelines/mine${ON}`, { id: 'mine', name: 'mine', steps: [] });
+  await api.put(`/api/areas/shared/pipelines/tidy${ON}`, { id: 'tidy', name: 'tidy', steps: [] });
+  const name = admin.getByRole('textbox', { name: 'pipeline name' });
+  await goto(admin, leader, '#/build/pipelines/mine');
+  await expect(name).toHaveValue('mine');
+  await name.fill('old edit');
+  await goto(admin, leader, '#/build/pipelines/tidy');
+  await expect(name).toHaveValue('tidy');
+  await api.put(`/api/areas/shared/pipelines/mine${ON}`, { id: 'mine', name: 'theirs', steps: [] });
+  await goto(admin, leader, '#/build/pipelines/mine');
+  await expect(admin.getByText('while your edits were waiting')).toBeVisible();
+  await name.fill('saved');
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByText('Saved.', { exact: true })).toBeVisible();
+  await goto(admin, leader, '#/build/pipelines/tidy');
+  await expect(name).toHaveValue('tidy');
+  await goto(admin, leader, '#/build/pipelines/mine');
+  await expect(name).toHaveValue('saved');
+});
+
+// A1, an author's save is refused because the branch moved, after they opened another pipeline: they are still told.
+test('A1: a save refused after another pipeline was opened is reported', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  for (const id of ['mine', 'tidy'])
+    await api.put(`/api/areas/shared/pipelines/${id}${ON}`, { id, name: id, steps: [] });
+  await goto(admin, leader, '#/build/pipelines/mine');
+  const name = admin.getByRole('textbox', { name: 'pipeline name' });
+  await expect(name).toHaveValue('mine');
+  await settled(admin);
+  await name.fill('edited');
+  await api.put(`/api/areas/shared/pipelines/mine${ON}`, { id: 'mine', name: 'theirs', steps: [] });
+  const { asked, answer } = await holdAnswers(admin, savesPipeline);
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await asked;
+  await goto(admin, leader, '#/build/pipelines/tidy');
+  await expect(name).toHaveValue('tidy');
+  await answer();
+  await expect(admin.locator('.error-bar')).toContainText('moved');
+});
+
+// A1, an author's save is refused because the branch moved, and they open another pipeline.
+test('A1: a refused save is not shown over the next pipeline', async ({ admin, api, leader }) => {
+  for (const id of ['mine', 'tidy'])
+    await api.put(`/api/areas/shared/pipelines/${id}${ON}`, { id, name: id, steps: [] });
+  await goto(admin, leader, '#/build/pipelines/mine');
+  const name = admin.getByRole('textbox', { name: 'pipeline name' });
+  await expect(name).toHaveValue('mine');
+  await settled(admin);
+  await name.fill('edited');
+  await api.put(`/api/areas/shared/pipelines/mine${ON}`, { id: 'mine', name: 'theirs', steps: [] });
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  const refused = admin.getByText('This branch moved while you were editing.');
+  await expect(refused).toBeVisible();
+  await goto(admin, leader, '#/build/pipelines/tidy');
+  await expect(name).toHaveValue('tidy');
+  await expect(refused).toHaveCount(0);
+});
+
+// A1, an author goes from a called pipeline to the pipeline that calls it. While the caller loads, the page already
+// shows its name.
+test('A1: a caller opened from the pipeline it calls shows its own name and runs', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  await api.put(`/api/areas/shared/pipelines/p1${ON}`, { id: 'p1', name: 'called', steps: [] });
+  await api.put(`/api/areas/shared/pipelines/p2${ON}`, {
+    id: 'p2',
+    name: 'calls',
+    steps: [{ type: 'call', id: 'c1', pipeline: 'p1' }],
+  });
+  await goto(admin, leader, '#/build/pipelines/p1');
+  const name = admin.getByRole('textbox', { name: 'pipeline name' });
+  await expect(name).toHaveValue('called');
+  await settled(admin);
+  const { asked, answer } = await holdAnswers(admin, readsPipeline('p2'));
+  await goto(admin, leader, '#/build/pipelines/p2');
+  await asked;
+  await expect(admin.getByText('called', { exact: true })).toHaveCount(0);
+  await answer();
+  await expect(name).toHaveValue('calls');
+  await expect(admin.locator('.builder').getByText('called', { exact: true })).toBeVisible();
+  await expect(admin.getByText('Load failed')).toHaveCount(0);
+});
+
+// A1, an author undoes a pipeline's changes and opens another before the undo answers: they stay on the one they
+// opened.
+test('A1: an undo that answers late leaves the pipeline opened since on screen', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  for (const id of ['mine', 'tidy'])
+    await api.put(`/api/areas/shared/pipelines/${id}${ON}`, { id, name: id, steps: [] });
+  await goto(admin, leader, '#/build/pipelines/mine');
+  await settled(admin);
+  const { asked, answer } = await holdAnswers(admin, (r) => r.url().includes('/undo?'));
+  await admin.getByRole('button', { name: 'Undo changes' }).click();
+  await admin.getByRole('dialog').getByRole('button', { name: 'Undo changes' }).click();
+  await asked;
+  await goto(admin, leader, '#/build/pipelines/tidy');
+  const name = admin.getByRole('textbox', { name: 'pipeline name' });
+  await expect(name).toHaveValue('tidy');
+  await answer();
+  await expect(admin).toHaveURL(/#\/build\/pipelines\/tidy$/);
+  await expect(name).toHaveValue('tidy');
 });
 
 // A1, a viewer: they capture a source feeding a pipeline from its editor's sample menu and run the pipeline over it,
@@ -1364,17 +1704,6 @@ test('A1: a receiver is captured as sent, warned of, and downloaded', async ({
   expect(lines[0].__source.transport).toBe('tcp');
 });
 
-/** A TCP port nothing listens on. */
-async function freePort(): Promise<number> {
-  const net = await import('node:net');
-  return new Promise((resolve) => {
-    const server = net.createServer().listen(0, '127.0.0.1', () => {
-      const { port } = server.address() as { port: number };
-      server.close(() => resolve(port));
-    });
-  });
-}
-
 /** Write `text` to `port` on one connection, and close it. */
 async function send(port: number, text: string): Promise<void> {
   const net = await import('node:net');
@@ -1385,6 +1714,46 @@ async function send(port: number, text: string): Promise<void> {
 }
 
 // A1, at a destination: the same form, wherever it is opened, offers sources and destinations.
+test('A1: a capture filter at a destination suggests what follows a dot and says when no route can use it', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await jsonPipeline(api, 'orders', [{ name: 'id', type: 'i64' }], {
+    id: 'orders-sample',
+    name: 'orders',
+    records: ORDERS,
+  });
+  await api.put(`/api/areas/shared/destinations${ON}`, [
+    { id: 'es-web', type: 'elasticsearch', url: 'http://127.0.0.1:9', defaultIndex: 'web' },
+  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [{ id: 'storefront', type: 'logs' }],
+    routes: [
+      { id: 'all', source: 'storefront', pipeline: 'orders', deliver: [{ to: ['es-web'] }] },
+    ],
+  });
+
+  await goto(admin, leader, '#/build');
+  await admin.getByRole('button', { name: 'Add sample' }).click();
+  await admin.getByRole('dialog').getByRole('button', { name: 'Capture' }).click();
+  const dialog = admin.getByRole('dialog', { name: /capture/i });
+  await dialog.getByRole('combobox', { name: /^Capture target/ }).selectOption({ label: 'es-web' });
+  const filter = dialog.getByRole('textbox', { name: /Keep records where/ });
+  await filter.click();
+  await filter.pressSequentially('id.');
+  const sign = admin.getByRole('option').filter({ hasText: 'sign()' });
+  await expect(sign).toBeVisible();
+  await expect(sign).not.toHaveClass(/misfit/);
+  await admin.screenshot({ path: 'results/capture-filter-completions.png' });
+
+  await filter.fill('id.toLowerCase() == "a"');
+  await expect(dialog.getByText('No route can use this filter')).toBeVisible();
+  await admin.screenshot({ path: 'results/capture-filter-warning.png' });
+  await filter.fill('id > 1');
+  await expect(dialog.getByText('No route can use this filter')).toHaveCount(0);
+});
+
 test('A1: a capture from the pipeline page can target a destination', async ({
   admin,
   leader,
@@ -2707,6 +3076,46 @@ test('◎ pauses the records after a step', async ({ admin, leader, api }) => {
   await expect(lock).toHaveAccessibleDescription('Save or discard your changes first.');
   await admin.getByRole('button', { name: 'Discard' }).click();
   await expect(lock).toBeEnabled();
+});
+
+// The steps up to a point are previewed for a Remove step's fields and for a pause. A field the bloom filters name can
+// come from a step after that point.
+test('a Remove step lists its fields, and ◎ pauses, before a step that makes a field the bloom filters name', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  const set = (id: string, target: string, expr: string) => ({
+    type: 'eval',
+    id,
+    assignments: [{ target, expr }],
+  });
+  await api.put(`/api/areas/shared/pipelines/orders${ON}`, {
+    id: 'orders',
+    name: 'orders',
+    steps: [
+      set('filters', '__destination.bloomFilters', '["client"]'),
+      { type: 'remove', id: 'trim', fields: [] },
+      set('client', 'client', '"10.0.0.1"'),
+    ],
+  });
+  await api.put(`/api/areas/shared/samples/orders-sample${ON}`, {
+    id: 'orders-sample',
+    name: 'orders',
+    ...pasted(ORDERS.map((raw) => ({ _raw: raw }))),
+  });
+
+  await goto(admin, leader, '#/build/pipelines/orders/for/orders-sample');
+  const row = admin.getByRole('table').getByRole('row', { name: /^row 0 / });
+  await expect(row).toContainText('10.0.0.1');
+  const trim = admin.locator('#step-trim');
+  await trim.getByRole('button', { name: /^Remove/ }).click();
+  await expect(trim.getByRole('checkbox', { name: '_raw', exact: true })).toBeVisible();
+
+  await trim.getByRole('button', { name: 'Pause the records after this step' }).click();
+  await expect(admin.getByLabel('Paused')).toHaveText(/◉ After step 2 · REMOVE/);
+  await expect(row).toBeVisible();
+  await expect(row).not.toContainText('10.0.0.1');
 });
 
 // A3, which step did it. Once typing settles, a field carries the sign of the step that last touched it, held it
@@ -4989,6 +5398,18 @@ test('A10: a Delta destination is added from its form and saved as the leader ac
   const partitions = dialog.getByRole('group', { name: /^partition by/ }).getByRole('textbox');
   await partitions.fill('host');
   await partitions.press('Enter');
+  const sortOrder = dialog.getByRole('group', { name: /^sort order/ }).getByRole('textbox');
+  await sortOrder.fill('host');
+  await sortOrder.press('Enter');
+  await expect(dialog.getByText('Sort by host only if this destination')).toBeVisible();
+  await admin.setViewportSize({ width: 1920, height: 1080 });
+  await admin.screenshot({ path: test.info().outputPath('delta-sort-order.png') });
+  const aboutSortOrder = dialog.getByRole('button', { name: 'About sort order', exact: true });
+  await aboutSortOrder.click();
+  await expect(admin.getByText(/Name only text, number and time columns/)).toBeVisible();
+  await expect(admin.getByText(/check every other tool that writes to the table/)).toBeVisible();
+  await admin.screenshot({ path: test.info().outputPath('delta-sort-order-help.png') });
+  await aboutSortOrder.click();
   await expect(dialog.getByRole('switch', { name: 'auto-create' })).toBeChecked();
   const evolve = dialog.getByRole('switch', { name: 'evolve schema' });
   await expect(evolve).toBeChecked();
@@ -4997,7 +5418,10 @@ test('A10: a Delta destination is added from its form and saved as the leader ac
   await expect(dialog.getByRole('switch', { name: 'count distinct values' })).toHaveCount(0);
   const maintain = dialog.getByRole('switch', { name: 'maintain table' });
   await expect(maintain).toBeChecked();
+  const cluster = dialog.getByRole('textbox', { name: /^sorted file cluster size/ });
+  await cluster.fill('8 GiB');
   await maintain.click();
+  await expect(cluster).toHaveCount(0);
   const about = dialog.getByRole('button', { name: 'About maintain table', exact: true });
   await about.click();
   await expect(admin.getByText(/another tool\s+maintains the table/)).toBeVisible();
@@ -5017,6 +5441,7 @@ test('A10: a Delta destination is added from its form and saved as the leader ac
       type: 'delta',
       location: 's3://lake/tables/web',
       partitionBy: ['host'],
+      sortOrder: ['host'],
       evolveSchema: false,
       maintainTable: false,
     },
@@ -5197,6 +5622,18 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
   const version = dialog.getByRole('combobox', { name: /^format version/ });
   await expect(version).toHaveValue('2');
   await version.selectOption('3');
+  const sortOrder = dialog.getByRole('group', { name: /^sort order/ }).getByRole('textbox');
+  for (const column of ['host', 'time']) {
+    await sortOrder.fill(column);
+    await sortOrder.press('Enter');
+  }
+  const aboutSortOrder = dialog.getByRole('button', { name: 'About sort order', exact: true });
+  await admin.setViewportSize({ width: 1920, height: 1080 });
+  await aboutSortOrder.click();
+  await expect(admin.getByText(/Put first the column that\s+most of your/)).toBeVisible();
+  await expect(admin.getByText(/Name only text, number and time columns/)).toHaveCount(0);
+  await admin.screenshot({ path: test.info().outputPath('iceberg-sort-order-help.png') });
+  await aboutSortOrder.click();
   // The counts are a switch of their own, on until the form turns it off.
   const counts = dialog.getByRole('switch', { name: 'count distinct values' });
   await expect(counts).toBeChecked();
@@ -5211,7 +5648,49 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
     path: test.info().outputPath('iceberg-count-distinct-values-help.png'),
   });
   await aboutCounts.click();
+  const cluster = dialog.getByRole('textbox', { name: /^sorted file cluster size/ });
+  await expect(cluster).toHaveValue('');
+  await cluster.fill('256 MiB');
+  await expect(dialog.getByText('At least 512 MiB.')).toBeVisible();
+  await cluster.fill('8 GiB');
+  await cluster.blur();
+  await admin.setViewportSize({ width: 1920, height: 1080 });
+  // Only table maintenance merges files, so the field goes with the switch, and its value with it.
+  const maintain = dialog.getByRole('switch', { name: 'maintain table' });
+  await maintain.click();
+  await expect(cluster).toHaveCount(0);
+  await maintain.scrollIntoViewIfNeeded();
+  await admin.screenshot({ path: test.info().outputPath('iceberg-maintain-table-off.png') });
+  await maintain.click();
+  await expect(cluster).toHaveValue('');
+  await cluster.fill('8 GiB');
+  await cluster.blur();
+  await cluster.scrollIntoViewIfNeeded();
+  await admin.screenshot({ path: test.info().outputPath('iceberg-sorted-file-cluster-size.png') });
+  const aboutCluster = dialog.getByRole('button', {
+    name: 'About sorted file cluster size',
+    exact: true,
+  });
+  await aboutCluster.click();
+  await expect(admin.getByText('The default is 100 GiB.')).toBeVisible();
+  await admin.screenshot({
+    path: test.info().outputPath('iceberg-sorted-file-cluster-size-help.png'),
+  });
+  await aboutCluster.click();
   await dialog.screenshot({ path: test.info().outputPath('iceberg-form.png') });
+  // Maintain table turns off once the form looks like S3 Tables, and the admin can turn it back on.
+  await expect(maintain).toBeChecked();
+  const warehouse = dialog.getByRole('textbox', { name: /^warehouse/ });
+  await warehouse.fill('123456789012:s3tablescatalog/lake');
+  await expect(maintain).not.toBeChecked();
+  await expect(cluster).toHaveCount(0);
+  const aboutMaintain = dialog.getByRole('button', { name: 'About maintain table', exact: true });
+  await aboutMaintain.click();
+  await expect(admin.getByRole('link', { name: /^Amazon S3 Tables/ })).toBeVisible();
+  await admin.screenshot({ path: test.info().outputPath('iceberg-s3-tables.png') });
+  await aboutMaintain.click();
+  await maintain.click();
+  await expect(maintain).toBeChecked();
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
   await admin.getByRole('button', { name: 'Save', exact: true }).click();
@@ -5224,7 +5703,7 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
       id: 'lake-ice',
       type: 'iceberg',
       catalog: 'https://polaris.example.com/api/catalog',
-      warehouse: 'analytics',
+      warehouse: '123456789012:s3tablescatalog/lake',
       namespace: 'web',
       table: 'access_log',
       clientId: 'smeltr',
@@ -5233,7 +5712,10 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
       scope: 'PRINCIPAL_ROLE:ALL',
       region: 'eu-west-1',
       formatVersion: 3,
+      sortOrder: ['host', 'time'],
+      maintainTable: true,
       countDistinctValues: false,
+      sortedFileClusterBytes: '8 GiB',
     },
   ]);
 });
@@ -5796,6 +6278,68 @@ test('A10: an Elasticsearch destination sends from each zone to its own address,
       defaultIndex: 'logs',
       sniff: true,
       zoneAttribute: 'rack',
+    },
+  ]);
+});
+
+test('an Elasticsearch destination that creates data streams names their templates', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await goto(admin, leader, '#/build/destinations');
+  await admin.getByRole('button', { name: '+ Add destination' }).click();
+  const dialog = admin.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'Elasticsearch', exact: true }).click();
+  await dialog.getByRole('textbox', { name: /^id/ }).fill('logs');
+  await dialog.getByRole('textbox', { name: /^url/ }).fill('https://es.internal:9200');
+  await dialog.getByRole('textbox', { name: /^default index/ }).fill('logs-app-prod');
+  await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
+
+  const creates = dialog.getByRole('switch', { name: 'auto-create' });
+  const components = dialog
+    .getByRole('group', { name: /^component templates/ })
+    .getByRole('textbox');
+  const priority = dialog.getByRole('spinbutton', { name: /^template priority/ });
+  await expect(creates).not.toBeChecked();
+  await expect(components).toHaveCount(0);
+  await expect(priority).toHaveCount(0);
+  await creates.click();
+  await components.fill('logs-ilm');
+  await components.press('Enter');
+  await components.fill('logs-settings');
+  await components.press('Enter');
+  await priority.fill('2000');
+  await priority.blur();
+  await dialog.screenshot({ path: test.info().outputPath('elasticsearch-auto-create.png') });
+
+  // Data streams take no `index`, so choosing it takes the settings away, and they come back empty.
+  const action = dialog.getByRole('combobox', { name: /^bulk action/ });
+  await action.selectOption('index');
+  await expect(creates).toHaveCount(0);
+  await expect(priority).toHaveCount(0);
+  await action.selectOption('create');
+  await expect(creates).not.toBeChecked();
+  await creates.click();
+  await components.fill('logs-ilm');
+  await components.press('Enter');
+  await priority.fill('2000');
+  await priority.blur();
+  await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+
+  const saved = await api.get(`/api/areas/shared${ON}`);
+  expect(saved.config.destinations).toEqual([
+    {
+      id: 'logs',
+      type: 'elasticsearch',
+      url: 'https://es.internal:9200',
+      defaultIndex: 'logs-app-prod',
+      autoCreate: true,
+      componentTemplates: ['logs-ilm'],
+      templatePriority: 2000,
     },
   ]);
 });
@@ -6542,6 +7086,162 @@ test("a pipeline's columns drag, and keep their width", async ({ admin, api, lea
   expect(end!.width).toBeGreaterThanOrEqual(200);
 });
 
+// The editor warns about text too long for Elasticsearch to index once a route sends the pipeline to a destination that
+// creates data streams.
+test('a pipeline whose data stream would not find long text is told which field to map', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  const pipeline = {
+    id: 'app',
+    name: 'app',
+    steps: [
+      {
+        type: 'eval',
+        id: 'e',
+        assignments: [{ target: '["@timestamp"]', expr: 'now()' }],
+      },
+    ],
+  };
+  await api.put(`/api/areas/shared/pipelines/app${ON}`, pipeline);
+  await api.put(`/api/areas/shared/samples/app${ON}`, {
+    id: 'app',
+    name: 'app',
+    ...pasted([{ _raw: 'stack trace '.repeat(100) }]),
+  });
+  const warning = admin.getByText('Choose an Elasticsearch type');
+  await goto(admin, leader, '#/build/pipelines/app/for/app');
+  await expect(admin.getByText('stack trace').first()).toBeVisible();
+  await expect(warning, 'no route sends it to Elasticsearch').toHaveCount(0);
+
+  await api.put(`/api/areas/shared/destinations${ON}`, [
+    {
+      id: 'es',
+      type: 'elasticsearch',
+      url: 'https://es.internal:9200',
+      defaultIndex: 'logs-app-prod',
+      autoCreate: true,
+    },
+  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [{ id: 'k', type: 'kafka', brokers: '127.0.0.1:9', topics: ['a'], groupId: 'g' }],
+    routes: [{ id: 'k', source: 'k', pipeline: 'app', deliver: [{ to: ['es'] }] }],
+  });
+  await admin.reload();
+  await expect(warning).toContainText('_raw');
+  await warning.scrollIntoViewIfNeeded();
+  await admin.screenshot({ path: test.info().outputPath('long-text-warning.png') });
+});
+
+// Smeltr records no lowest or highest value for these columns in a Delta table, so the step that sorts by one says so,
+// where the pipeline reaches Delta.
+test('a step that sorts a Delta table by a bool or bytes column is warned of', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await api.put(`/api/areas/shared/pipelines/access${ON}`, {
+    id: 'access',
+    name: 'access',
+    steps: [
+      { type: 'code', id: 'fields', body: 'host = "web-1"; ok = true;' },
+      {
+        type: 'code',
+        id: 'sort',
+        body: '__destination.sortOrder = ["host", "ok"];',
+      },
+    ],
+  });
+  await api.put(`/api/areas/shared/samples/access${ON}`, {
+    id: 'access',
+    name: 'access',
+    ...pasted([{ _raw: 'GET /' }]),
+  });
+  await api.put(`/api/areas/shared/destinations${ON}`, [
+    { id: 'lake', type: 'delta', location: 's3://lake/access', region: 'us-east-1' },
+  ]);
+  const warning = admin.getByText('Remove ok from __destination.sortOrder');
+  await goto(admin, leader, '#/build/pipelines/access/for/access');
+  await expect(admin.getByText('web-1').first()).toBeVisible();
+  await expect(warning, 'no route sends it to the lake').toHaveCount(0);
+
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [
+      { id: 'web', type: 'kafka', brokers: '127.0.0.1:9', topics: ['access'], groupId: 'g' },
+    ],
+    routes: [{ id: 'web', source: 'web', pipeline: 'access', deliver: [{ to: ['lake'] }] }],
+  });
+  await admin.reload();
+  await expect(warning).toBeVisible();
+  await admin.screenshot({ path: test.info().outputPath('delta-sort-warning.png') });
+});
+
+// Every row in a partition has the same value for a column that partitions the table by its own value, so the step that
+// sorts by one says so. The values of a column under a transform can differ within a partition, so that one is not named.
+test('a step that sorts by a column that partitions a table it reaches is warned of', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await admin.setViewportSize({ width: 1920, height: 1080 });
+  await api.put(`/api/areas/shared/pipelines/access${ON}`, {
+    id: 'access',
+    name: 'access',
+    steps: [
+      { type: 'code', id: 'fields', body: 'host = "web-1"; user = "ana"; ok = true;' },
+      {
+        type: 'code',
+        id: 'sort',
+        body: '__destination.sortOrder = ["host", "user", "ok"];',
+      },
+    ],
+  });
+  await api.put(`/api/areas/shared/samples/access${ON}`, {
+    id: 'access',
+    name: 'access',
+    ...pasted([{ _raw: 'GET /' }]),
+  });
+  await api.put(`/api/areas/shared/destinations${ON}`, [
+    {
+      id: 'lake',
+      type: 'delta',
+      location: 's3://lake/access',
+      region: 'us-east-1',
+      partitionBy: ['host', 'ok'],
+    },
+    {
+      id: 'tables',
+      type: 'iceberg',
+      catalog: 'http://127.0.0.1:9',
+      namespace: 'logs',
+      table: 'access',
+      partitionBy: ['host', 'bucket(16, user)'],
+    },
+  ]);
+  const warning = admin.getByText('Sort by host only if');
+  await goto(admin, leader, '#/build/pipelines/access/for/access');
+  await expect(admin.getByText('web-1').first()).toBeVisible();
+  await expect(warning, 'no route sends it to a table').toHaveCount(0);
+
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [
+      { id: 'web', type: 'kafka', brokers: '127.0.0.1:9', topics: ['access'], groupId: 'g' },
+    ],
+    routes: [
+      { id: 'web', source: 'web', pipeline: 'access', deliver: [{ to: ['lake', 'tables'] }] },
+    ],
+  });
+  await admin.reload();
+  await expect(warning).toBeVisible();
+  await expect(warning).toContainText('for lake and tables are partitioned by host');
+  await expect(admin.getByText('Sort by user only if')).toHaveCount(0);
+  await expect(admin.getByText('Remove ok from __destination.sortOrder')).toBeVisible();
+  await expect(admin.getByText('Sort by ok only if'), 'one warning is enough').toHaveCount(0);
+  await warning.scrollIntoViewIfNeeded();
+  await admin.screenshot({ path: test.info().outputPath('partition-sort-warning.png') });
+});
+
 // The fields whose sampled values people search for one exact value are offered as bloom filters, where the pipeline
 // reaches a destination that writes them.
 test('a pipeline that reaches Iceberg is offered bloom filters, which Add writes', async ({
@@ -6593,7 +7293,7 @@ test('a pipeline that reaches Iceberg is offered bloom filters, which Add writes
       table: 'access_log',
     },
   ]);
-  const suggestion = admin.getByRole('status').filter({ hasText: 'Add bloom filters' });
+  const suggestion = admin.locator('.recommended-note').filter({ hasText: 'Add bloom filters' });
   await goto(admin, leader, '#/build/pipelines/access/for/access');
   await expect(admin.getByText('10.1.2.3').first()).toBeVisible();
   await expect(suggestion, 'no route sends it to the lake').toBeHidden();
@@ -6622,3 +7322,107 @@ test('a pipeline that reaches Iceberg is offered bloom filters, which Add writes
     { target: '__destination.bloomFilters', expr: '["account", "source.ip", "user.name"]' },
   ]);
 });
+
+// The author picks what a table is sorted by, among the fields whose sampled values would let a filter skip files.
+for (const [kind, table] of [
+  [
+    'Iceberg',
+    {
+      type: 'iceberg',
+      catalog: 'https://catalog.example.com',
+      namespace: 'security',
+      table: 'logins',
+    },
+  ],
+  ['Delta', { type: 'delta', location: 's3://lake/logins', region: 'us-east-1' }],
+] as const)
+  test(`a pipeline that reaches ${kind} is offered a sort order, which Add writes`, async ({
+    admin,
+    leader,
+    api,
+  }) => {
+    await admin.setViewportSize({ width: 1920, height: 1080 });
+    const field = (name: string, type = 'str') => ({ name, type });
+    await api.put(`/api/areas/shared/pipelines/logins${ON}`, {
+      id: 'logins',
+      name: 'Windows logins',
+      steps: [
+        {
+          type: 'parser',
+          id: 'body',
+          input: '_raw',
+          kind: { type: 'json' },
+          declared: [
+            field('host'),
+            field('account'),
+            field('event_code', 'i64'),
+            field('source_ip'),
+            field('status'),
+          ],
+        },
+      ],
+    });
+    await api.put(`/api/areas/shared/samples/logins${ON}`, {
+      id: 'logins',
+      name: 'logins',
+      ...pasted(
+        Array.from({ length: 60 }, (_, i) => ({
+          _raw: JSON.stringify({
+            host: `ws-${(i * 7) % 12}`,
+            account: `user${(i * 11) % 17}`,
+            event_code: [4624, 4625, 4634, 4672][i % 4],
+            source_ip: `10.1.2.${(i * 5) % 23}`,
+            status: i % 5 ? 'success' : 'failure',
+          }),
+        })),
+      ),
+    });
+    const lake = (settings: object) =>
+      api.put(`/api/areas/shared/destinations${ON}`, [{ id: 'lake', ...table, ...settings }]);
+    await lake({ sortOrder: ['host'] });
+    await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+      sources: [
+        { id: 'events', type: 'kafka', brokers: '127.0.0.1:9', topics: ['logins'], groupId: 'g' },
+      ],
+      routes: [{ id: 'events', source: 'events', pipeline: 'logins', deliver: [{ to: ['lake'] }] }],
+    });
+    const suggestion = admin.locator('.recommended-note').filter({ hasText: 'Sort the table' });
+    await goto(admin, leader, '#/build/pipelines/logins/for/logins');
+    await expect(admin.getByText('10.1.2.5').first()).toBeVisible();
+    await expect(admin.getByText('destination lake')).toBeVisible();
+    await expect(suggestion, 'the destination has a default sort order').toBeHidden();
+
+    await lake({ partitionBy: ['event_code'] });
+    await admin.reload();
+    await expect(suggestion).toBeVisible();
+    const shot = (name: string) =>
+      admin.screenshot({ path: test.info().outputPath(`sort-order-${name}.png`) });
+    await shot('suggested');
+    await suggestion.getByRole('button', { name: 'Sort order' }).click();
+    await shot('help');
+    await admin.keyboard.press('Escape');
+
+    const add = suggestion.getByRole('button', { name: 'Add', exact: true });
+    await expect(add, 'no field is chosen').toBeDisabled();
+    const options = admin.getByRole('option');
+    await suggestion.getByLabel('sort by').click();
+    await expect(
+      options,
+      'event_code partitions the table, and most records have one status',
+    ).toHaveText(['account', 'host', 'source_ip']);
+    await options.getByText('host').click();
+    await suggestion.getByLabel('then by').click();
+    await expect(options).toHaveText(['no second field', 'account', 'source_ip']);
+    await shot('second-field');
+    await options.getByText('account').click();
+    await shot('chosen');
+    await add.click();
+    await expect(suggestion).toBeHidden();
+    await shot('added');
+    await admin.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+    const saved = await api.get(`/api/areas/shared/pipelines/logins${ON}`);
+    expect(saved.pipeline.steps.at(-1).assignments).toEqual([
+      { target: '__destination.sortOrder', expr: '["host", "account"]' },
+    ]);
+  });

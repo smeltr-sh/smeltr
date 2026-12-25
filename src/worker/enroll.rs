@@ -567,16 +567,14 @@ mod tests {
         let data_dir = temp_dir("fetch-tls-e2e");
         std::fs::create_dir_all(&data_dir).unwrap();
         let tls_dir = data_dir.join("tls");
-        // `ensure` twice, the way a real leader's own startup does across a restart, so `socket_took` below can say the
-        // certificate this process is about to serve is the one now on disk -- minting an enrollment code checks that.
+        // `ensure` twice, the way a real leader's own startup does across a restart.
         let names = vec!["127.0.0.1".to_string()];
         let validity = Duration::from_secs(3600);
         crate::leader::tls::tests::listing(&tls_dir);
         let first = crate::leader::tls::ensure(&tls_dir, names.clone(), validity, &[]).expect("an authority, created");
         let ca_pem = first.ca_pem.clone();
         crate::leader::tls::ensure(&tls_dir, names, validity, &[]).expect("a certificate, reissued");
-        crate::leader::tls::socket_took(&tls_dir, crate::leader::tls::disk_generation(&tls_dir));
-        let (_, cert_pem, key_pem) = crate::leader::tls::to_serve(&tls_dir).unwrap();
+        let socket = crate::leader::tls::socket(&tls_dir).unwrap();
 
         let sealing_dir = temp_dir("fetch-tls-e2e-sealing");
         std::fs::create_dir_all(&sealing_dir).unwrap();
@@ -607,9 +605,7 @@ mod tests {
                     log_levels: Default::default(),
                     data_dir: data_dir_for_leader,
                 };
-                let tls = axum_server::tls_rustls::RustlsConfig::from_pem(cert_pem, key_pem)
-                    .await
-                    .unwrap();
+                let tls = axum_server::tls_rustls::RustlsConfig::from_config(socket.server_config().unwrap());
                 let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
                 listener.set_nonblocking(true).unwrap();
                 let addr = listener.local_addr().unwrap();
@@ -627,7 +623,7 @@ mod tests {
         let agent = crate::heartbeat::agent_trusting(Some(&ca_pem), true, crate::heartbeat::REQUEST_BUDGET).unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            if agent.get(format!("{base}/api/health")).call().is_ok() {
+            if agent.get(format!("{base}/api/workers")).call().is_ok() {
                 break;
             }
             assert!(Instant::now() < deadline, "{base} never answered");

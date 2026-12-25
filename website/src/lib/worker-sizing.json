@@ -129,6 +129,15 @@
       "most": "the shared memory for destinations",
       "each": "destination",
       "what": "Rows not yet uploaded, and as much again for the open files encoding and uploading them. One batch is reserved for it. More borrows from the shared memory for destinations."
+    },
+    {
+      "id": "maintenance",
+      "part": "Table maintenance",
+      "kinds": ["iceberg", "delta"],
+      "least": "none",
+      "most": "the [shared memory for table maintenance](#share-memory)",
+      "each": "worker with a destination that has maintain table on",
+      "what": "The table files that maintenance reads and rewrites. Destinations cannot use this memory, even while the worker maintains no table."
     }
   ]
 }

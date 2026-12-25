@@ -323,7 +323,7 @@ impl Drop for Cleared<'_> {
 }
 
 /// `settings_writes`, saying so when it has to wait: an order writes only once issued, under the lock every
-/// change to the settings takes.
+/// change to the certificate settings takes.
 async fn settings_writes<'a>(auth: &'a Auth, progress: &acme::Progress) -> tokio::sync::MutexGuard<'a, ()> {
     match auth.settings_writes.try_lock() {
         Ok(held) => held,
@@ -336,8 +336,8 @@ async fn settings_writes<'a>(auth: &'a Auth, progress: &acme::Progress) -> tokio
 }
 
 /// One order, start to finish, under `serving.ordering`'s one at a time: ordered, then under `settings_writes`
-/// recorded, stored in the list, and where `serve` says to, served or rotated to, with the socket reloaded where it
-/// is served at once. A failure is recorded in the state the page reads. Its steps are said as it goes.
+/// recorded, stored in the list, and where `serve` says to, served or rotated to. A failure is recorded in the state
+/// the page reads. Its steps are said as it goes.
 async fn run(
     auth: &Auth,
     serving: &Arc<Tls>,
@@ -416,11 +416,7 @@ async fn order_once(
     } else if serve {
         tls::serve(&serving.dir, &entry, &serving.names, required)?;
     }
-    acme::succeeded(&serving.dir, settings, &issued, now_ms)?;
-    if serve && !issued.rotates {
-        api::certificates::reload_socket(serving)?;
-    }
-    Ok(())
+    acme::succeeded(&serving.dir, settings, &issued, now_ms)
 }
 
 /// How often a renewal is looked for. A certificate is renewed two thirds through its life, which is weeks away

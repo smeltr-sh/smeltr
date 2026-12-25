@@ -229,7 +229,7 @@ impl From<&crate::logs::Value> for FieldValueDto {
 }
 
 /// One metric sample on the wire: owned strings, no borrow of the registry.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct MetricSampleDto {
     pub metric: String,
@@ -237,7 +237,7 @@ pub struct MetricSampleDto {
     pub value: MetricValueDto,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum MetricValueDto {
     Counter(u64),
@@ -320,7 +320,7 @@ pub(crate) fn commit_for_heartbeat(metrics: &Metrics, sent: &[MetricSample]) {
 
 /// A topic-partition a worker thread currently owns, reported so the leader's health view shows ownership without a
 /// consumer of its own.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PartitionRef {
     pub topic: String,
     pub partition: i32,
@@ -328,7 +328,7 @@ pub struct PartitionRef {
 
 /// What a reporting thread does. Each stage is sized by something the others cannot influence (design doc, Runtime
 /// stages), so a worker's thread count is three numbers rather than one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum ThreadKind {
     /// Ingest: one per source, holding the shards the source's protocol gave it.
@@ -345,7 +345,7 @@ pub enum ThreadKind {
 /// What a worker's supervisor is doing, as distinct from what its deployment is doing. A heartbeat proves the
 /// supervisor is healthy and says nothing about whether anything is processing, so these are the facts that tell
 /// a worker running its target from one that cannot reach it.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Supervising {
     /// The newest commit discovery has seen. Ahead of the running commit while a deployment is in flight, and
@@ -384,7 +384,7 @@ pub struct Supervising {
 }
 
 /// One receiver's address, as its worker listens on it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Listening {
     /// The source the receiver is.
@@ -397,7 +397,7 @@ pub(crate) struct Listening {
 /// What this worker -- its supervisor and the runtime it runs -- is spending against what it is
 /// allowed to run in (`resources.rs`). Worker-level, like [`Supervising`]: CPU and memory belong
 /// to the whole worker, not to one of its threads.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ResourceReport {
     /// `None` on a worker's first heartbeat: a rate needs a previous reading, and reporting zero
@@ -455,7 +455,7 @@ impl From<crate::resources::ResourceUsage> for ResourceReport {
 }
 
 /// One worker thread's report, as of this heartbeat.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadHeartbeat {
     pub thread_id: String,
@@ -598,7 +598,7 @@ pub struct SourceKey {
 #[serde(rename_all = "camelCase")]
 pub struct TableKey {
     pub(crate) destination: String,
-    pub(crate) place: String,
+    pub place: String,
 }
 
 /// What an assignment is for: a single-worker source to read, or a table to maintain. Kept in an assignment's key
@@ -1098,7 +1098,7 @@ pub(crate) struct Directive {
 }
 
 /// What a directive asks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum DirectiveAction {
     /// End the deployment and start it again, in the same process.
@@ -1308,7 +1308,7 @@ pub struct CaptureReport {
 }
 
 /// The key an SFTP server offered.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct HostKey {
     /// As OpenSSH writes it, `ssh-ed25519 AAAA…`: what `hostKey` takes.
@@ -1318,7 +1318,7 @@ pub struct HostKey {
 }
 
 /// One field an Avro writer's schema declares: a leaf, a nested record's named with dots.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AvroField {
     pub(crate) name: String,
@@ -1330,7 +1330,7 @@ pub struct AvroField {
 
 /// What a capture found out about an SQL source's query or a source's table: its columns, and what the database plans
 /// for a poll of a query.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SqlRun {
     pub columns: Vec<SqlColumn>,
@@ -1340,7 +1340,7 @@ pub struct SqlRun {
 }
 
 /// One column of a query's result or of a table.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SqlColumn {
     pub name: String,
@@ -1357,7 +1357,7 @@ pub struct SqlColumn {
 }
 
 /// What the database plans for a poll's statement.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", tag = "type")]
 pub enum SqlVerdict {
     /// Every relation is reached through an index, or is small. Both fields default, so a verdict from a build that
@@ -1374,7 +1374,7 @@ pub enum SqlVerdict {
     FullScan { relation: String, rows: u64 },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 /// Which bound ended a worker's capture. Named for the bound so the leader can say why a sample is the size it is.
 pub enum CaptureEnd {
@@ -1398,7 +1398,7 @@ pub enum CaptureEnd {
 ///
 /// On the wire a column whose value is the same on every row is sent once, with its name, and its rows carry nothing
 /// for it (`WireBatch`). In memory every row holds every value.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(into = "WireBatch", try_from = "WireBatch")]
 pub struct CaptureBatch {
     pub columns: Vec<CaptureColumn>,
@@ -1413,7 +1413,8 @@ pub struct CaptureColumn {
     pub ty: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(rename = "Row")]
 pub struct CapturedRow {
     /// One per column, in column order. A field the row does not have is null.
     pub values: Vec<serde_json::Value>,
@@ -1592,13 +1593,14 @@ impl CapturedRow {
 
 /// A batch as it travels: a column that is the same on every row carries that `value`, and is left out of every row's
 /// `values`. A batch of one row sends nothing as constant: there is nothing to save.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, schemars::JsonSchema)]
 struct WireBatch {
     columns: Vec<WireColumn>,
     rows: Vec<CapturedRow>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(rename = "Column")]
 struct WireColumn {
     name: String,
     #[serde(rename = "type")]

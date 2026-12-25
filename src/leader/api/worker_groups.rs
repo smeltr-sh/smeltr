@@ -7,28 +7,82 @@
 //! caller's own branch holds now. Each one is marked deployed when `main` holds it too. It also names `shared`'s
 //! hue. `shared` is not a group.
 //!
-//! A group's color lives in `Store`, not its manifest: `PUT /api/worker-groups/{id}/hue` sets it directly, for any
-//! id, unbranched and undeployed, alongside the git-backed identity and name every other route here manages.
+//! A group's color lives in `Store`, not its manifest: `PUT /api/worker-groups/{id}/hue` sets it directly, unbranched
+//! and undeployed, alongside the git-backed identity and name every other route here manages.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use axum::Json;
 use axum::extract::{Extension, Query};
-use axum::http::HeaderMap;
 
 use crate::config_file::{self, FileConfig, FileSet};
 use crate::leader::access::{Access, Level};
+use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::store::Actor;
 use crate::leader::{AppState, blocking, blocking_answer, git, tree};
 use crate::startup_config::leader_data_dir;
 
 use crate::leader::envelope::{Empty, Envelope, Refusal};
 
-use crate::leader::api;
-use crate::leader::api::config::{Save, UNNAMED_BRANCH, Writing};
+use crate::leader::api::config::{BaseCommit, BranchQuery, Save, UNNAMED_BRANCH, Writing};
 
-#[derive(serde::Deserialize, Default)]
+pub(crate) fn routes() -> Routes<AppState> {
+    Routes::new()
+        .route(
+            "/api/worker-groups",
+            Methods::new()
+                .get(
+                    "List the worker groups on a branch, or the deployed ones",
+                    "Leave out `branch` to read main. Set `deployed=true` to list the \
+                     groups that the workers run now, whatever the branch. The answer \
+                     includes only the groups you can view. To save on a branch, list \
+                     that branch first, and send its `commit` as the base commit. \
+                     `sharedHue` is the map color of the shared area.",
+                    list_worker_groups,
+                )
+                .post(
+                    "Create a worker group on a branch",
+                    "Name a work branch in `branch`. Main cannot be edited directly. \
+                     Deploy the branch to start using the group. Create the group \
+                     before you save anything in its area. `hue` is the group's map \
+                     color, from 0 to 359 degrees. Leave it out to get one of 12 \
+                     default colors, one that no other group has, while any are left. \
+                     An ID that is already taken is refused with 409.",
+                    create_worker_group,
+                ),
+        )
+        .route(
+            "/api/worker-groups/{id}",
+            Methods::new()
+                .put(
+                    "Change a worker group's display name on a branch",
+                    "Name a work branch in `branch`. Main cannot be edited directly. \
+                     The group's ID stays the same.",
+                    update_worker_group,
+                )
+                .delete(
+                    "Delete a worker group and its configuration on a branch",
+                    "Name a work branch in `branch`. Main cannot be edited directly. \
+                     Before you deploy the branch, move the group's workers to another \
+                     group or shut them down. Workers still in the group stop their \
+                     pipelines and wait.",
+                    delete_worker_group,
+                ),
+        )
+        .route(
+            "/api/worker-groups/{id}/hue",
+            Methods::new().put(
+                "Change a worker group's map color",
+                "The change applies at once, without a branch or a deploy. `hue` is \
+                 from 0 to 359 degrees. Use `shared` as the ID to change the color of \
+                 the shared area.",
+                set_group_hue,
+            ),
+        )
+}
+
+#[derive(serde::Deserialize, Default, schemars::JsonSchema)]
 pub(crate) struct WorkerGroupQuery {
     branch: Option<String>,
     /// When true, the listing is of the groups the fleet runs, read at the deployed commit rather than on the branch.
@@ -51,7 +105,7 @@ fn repo_at(data_dir: &Path) -> Result<PathBuf, String> {
 
 // -- GET /api/worker-groups -------------------------------------------------
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WorkerGroupOut {
     pub id: String,
@@ -66,7 +120,7 @@ pub(crate) struct WorkerGroupOut {
     pub hue: Option<u16>,
 }
 
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WorkerGroups {
     groups: Vec<WorkerGroupOut>,
@@ -108,8 +162,7 @@ fn next_hue(taken: &[u16]) -> u16 {
 /// `list_groups_in` and the commit the listing hands back for a later write to base itself on.
 fn resolve_branch_commit(repo: &Path, branch: &str) -> Result<String, Refusal> {
     if git::branch_exists(repo, branch)? {
-        git::branch_tip(repo, branch)
-            .ok_or_else(|| Refusal::not_found(format!("there is no branch {branch:?} to read")))
+        git::branch_tip(repo, branch).ok_or_else(|| Refusal::not_found(format!("Branch {branch:?} does not exist")))
     } else {
         git::main_head(repo).ok_or_else(|| Refusal::internal(format!("{} has no commit", git::MAIN_BRANCH)))
     }
@@ -196,7 +249,7 @@ fn list_branch_groups_at(
         .collect())
 }
 
-pub(crate) async fn list_worker_groups(
+async fn list_worker_groups(
     axum::extract::State(state): axum::extract::State<AppState>,
     Extension(access): Extension<Access>,
     Query(q): Query<WorkerGroupQuery>,
@@ -234,16 +287,16 @@ fn held(groups: Vec<WorkerGroupOut>, access: &Access) -> Vec<WorkerGroupOut> {
 
 // -- POST /api/worker-groups ------------------------------------------------
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct CreateWorkerGroupRequest {
     id: String,
     name: String,
-    /// The hue to draw the group in, in degrees. Absent takes the first default no group holds. Any hue is accepted --
-    /// an admin choosing one has something specific in mind, and picking again is the whole cost of getting it
-    /// wrong.
+    /// The hue to draw the group in, in degrees. When it is absent, the group takes the first default that no group
+    /// uses.
     #[serde(default)]
-    hue: Option<u16>,
+    #[schemars(range(min = 0, max = 359))]
+    hue: Option<i64>,
 }
 
 /// What a group's `system.json` holds: the bundle format's version, and a display name when one was given. A group
@@ -266,13 +319,6 @@ fn new_manifest(name: Option<String>) -> FileConfig {
         name,
         schemas: vec![],
     }
-}
-
-/// Whether `id` is a group at the commit `writing` is based on: whether its subtree there holds a file. The listing
-/// reads the same function, so what lists and what a write finds are one rule.
-fn group_held(writing: &Writing, id: &str) -> Result<bool, String> {
-    let ids = tree::groups_at(writing.repo(), &writing.parent).map_err(|e| e.to_string())?;
-    Ok(ids.iter().any(|g| g == id))
 }
 
 /// The group a fresh install starts with, written into `main`'s first commit. Answers whether this call was the one
@@ -349,13 +395,16 @@ fn create_group_in(
         Ok(w) => w,
         Err(e) => return Save::refused(e),
     };
-    match group_held(&writing, &req.id) {
+    match tree::has_group(writing.repo(), &writing.parent, &req.id) {
         Ok(false) => {}
         Ok(true) => return Envelope::refused(Refusal::conflict(format!("worker group {:?} already exists", req.id))),
-        Err(e) => return Envelope::refused(Refusal::internal(e)),
+        Err(e) => return Envelope::refused(e),
     }
 
-    let hue = req.hue.unwrap_or_else(|| next_hue(&taken));
+    let hue = match req.hue.map_or_else(|| Ok(next_hue(&taken)), on_the_wheel) {
+        Ok(hue) => hue,
+        Err(e) => return Envelope::refused(e),
+    };
     let edit = git::FileEdit {
         path: "system.json".to_string(),
         content: Some(group_manifest(Some(req.name))),
@@ -378,7 +427,8 @@ fn create_group_in(
     }
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct UpdateWorkerGroupRequest {
     name: String,
 }
@@ -400,7 +450,7 @@ fn update_group_in(
         return Envelope::refused(Refusal::invalid(config_file::unsafe_group_name(&req.name)));
     }
 
-    let writing = match Writing::open_in(data_dir, branch, base, id) {
+    let writing = match Writing::open_in(data_dir, branch, base, id).and_then(Writing::of_existing_area) {
         Ok(w) => w,
         Err(e) => return Save::refused(e),
     };
@@ -413,8 +463,8 @@ fn update_group_in(
                 )));
             }
         },
-        Ok(None) if matches!(group_held(&writing, id), Ok(true)) => new_manifest(None),
-        _ => return Envelope::refused(Refusal::not_found(format!("there is no worker group {id:?} to edit"))),
+        Ok(None) => new_manifest(None),
+        Err(e) => return Envelope::refused(Refusal::internal(e.to_string())),
     };
 
     let amended = FileConfig {
@@ -445,45 +495,61 @@ fn delete_group_in(data_dir: &Path, branch: &str, base: Option<&str>, id: &str, 
     if let Err(e) = config_file::group_subtree(id) {
         return Envelope::refused(Refusal::invalid(e));
     }
-    let writing = match Writing::open_in(data_dir, branch, base, id) {
+    let writing = match Writing::open_in(data_dir, branch, base, id).and_then(Writing::of_existing_area) {
         Ok(w) => w,
         Err(e) => return Save::refused(e),
     };
-    match group_held(&writing, id) {
-        Ok(true) => {}
-        Ok(false) => {
-            return Envelope::refused(Refusal::not_found(format!("there is no worker group {id:?} to delete")));
-        }
-        Err(e) => return Envelope::refused(Refusal::internal(e)),
-    }
-
     match writing.remove_scope(&format!("delete worker group {id}"), author) {
         Ok(commit) => Save::done(commit),
         Err(e) => Save::refused(e),
     }
 }
 
-pub(crate) async fn delete_worker_group(
+async fn delete_worker_group(
     Extension(actor): Extension<Actor>,
     axum::extract::Path(id): axum::extract::Path<String>,
-    Query(q): Query<WorkerGroupQuery>,
-    headers: HeaderMap,
+    Query(q): Query<BranchQuery>,
+    BaseCommit(base): BaseCommit,
 ) -> Envelope<Save> {
-    let (branch, base) = (q.name().to_string(), api::config::base_commit(&headers));
+    let branch = q.name().to_string();
     blocking_answer(move || delete_group_in(&leader_data_dir(), &branch, base.as_deref(), &id, &actor)).await
 }
 
 // -- PUT /api/worker-groups/{id}/hue -----------------------------------------
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct SetGroupHueRequest {
-    hue: u16,
+    #[schemars(range(min = 0, max = 359))]
+    hue: i64,
 }
 
-/// Sets `id`'s color directly in the store: immediate, unbranched, and never gated on `id` naming a real group --
-/// `shared`'s hue is set the same way, and a color set for an id that never becomes a group, or one later
-/// abandoned on an unmerged branch, is an orphan row that costs nothing.
-pub(crate) async fn set_group_hue(
+/// Refuses a hue outside 0 to 359, the degrees of the color wheel.
+fn on_the_wheel(hue: i64) -> Result<u16, Refusal> {
+    match u16::try_from(hue) {
+        Ok(hue @ 0..360) => Ok(hue),
+        _ => Err(Refusal::invalid(format!("hue is {hue}; send a number from 0 to 359"))),
+    }
+}
+
+/// Refuses an id that is neither `shared` nor a worker group on any branch. Any branch counts, because a group takes its
+/// color before it is deployed.
+fn takes_a_color(data_dir: &Path, id: &str) -> Result<(), Refusal> {
+    let repo = git::repo_path(data_dir);
+    let mut groups = vec![config_file::SHARED_DIR.to_string()];
+    for tip in git::branch_tips(&repo)?.values() {
+        groups.extend(tree::groups_at(&repo, tip)?);
+    }
+    match groups.iter().any(|group| group == id) {
+        true => Ok(()),
+        false => Err(Refusal::not_found(format!(
+            "there is no worker group {id} on any branch"
+        ))),
+    }
+}
+
+/// Sets `id`'s color directly in the store: immediate and unbranched. `shared`'s hue is set the same way.
+async fn set_group_hue(
     axum::extract::State(state): axum::extract::State<AppState>,
     Extension(actor): Extension<Actor>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -491,29 +557,32 @@ pub(crate) async fn set_group_hue(
 ) -> Envelope {
     let store = state.store.clone();
     let event = crate::leader::accounts::event_for(&actor, "group-hue", &format!("{id}: {}", req.hue), "ok");
-    let set = blocking(move || store.set_group_hue(&id, req.hue, Some(&event))).await;
-    set.map(|()| Empty).into()
+    let set = blocking(move || -> Result<(), Refusal> {
+        takes_a_color(&leader_data_dir(), &id)?;
+        Ok(store.set_group_hue(&id, on_the_wheel(req.hue)?, Some(&event))?)
+    });
+    set.await.map(|()| Empty).into()
 }
 
-pub(crate) async fn update_worker_group(
+async fn update_worker_group(
     Extension(actor): Extension<Actor>,
     axum::extract::Path(id): axum::extract::Path<String>,
-    Query(q): Query<WorkerGroupQuery>,
-    headers: HeaderMap,
+    Query(q): Query<BranchQuery>,
+    BaseCommit(base): BaseCommit,
     Json(req): Json<UpdateWorkerGroupRequest>,
 ) -> Envelope<Save> {
-    let (branch, base) = (q.name().to_string(), api::config::base_commit(&headers));
+    let branch = q.name().to_string();
     blocking_answer(move || update_group_in(&leader_data_dir(), &branch, base.as_deref(), &id, req, &actor)).await
 }
 
-pub(crate) async fn create_worker_group(
+async fn create_worker_group(
     axum::extract::State(state): axum::extract::State<AppState>,
     Extension(actor): Extension<Actor>,
-    Query(q): Query<WorkerGroupQuery>,
-    headers: HeaderMap,
+    Query(q): Query<BranchQuery>,
+    BaseCommit(base): BaseCommit,
     Json(req): Json<CreateWorkerGroupRequest>,
 ) -> Envelope<Save> {
-    let (branch, base) = (q.name().to_string(), api::config::base_commit(&headers));
+    let branch = q.name().to_string();
     let store = state.store.clone();
     blocking_answer(move || {
         create_group_in(
@@ -634,7 +703,7 @@ mod tests {
     }
 
     /// A group created with the color an admin picked rather than the next default.
-    fn request_hued(id: &str, name: &str, hue: u16) -> CreateWorkerGroupRequest {
+    fn request_hued(id: &str, name: &str, hue: i64) -> CreateWorkerGroupRequest {
         CreateWorkerGroupRequest {
             id: id.to_string(),
             name: name.to_string(),

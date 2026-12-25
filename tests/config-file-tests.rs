@@ -1078,7 +1078,7 @@ fn a_destination_delivers_its_refusals_to_other_destinations() {
         (r#"["nope"]"#, r#""drop""#, "unknown destination \"nope\""),
         (r#"[]"#, r#""drop""#, "delivers to no destination"),
         (r#"["q","q"]"#, r#""drop""#, "names destination \"q\" twice"),
-        (r#"["q"]"#, r#"{"deliver":["d"]}"#, "lead back to it (d → q → d)"),
+        (r#"["q"]"#, r#"{"deliver":["d"]}"#, "leads back to itself (d → q → d)"),
     ] {
         let err = load_str(&cfg(&dests(to, q_answer), EMPTY_PIPELINE, ROUTE)).expect_err(says);
         assert!(err.to_string().contains(says), "{says}: {err}");
@@ -1514,6 +1514,7 @@ fn a_missing_credential_environment_variable_is_refused_at_construction() {
         id_field: None,
         in_flight: 4,
         max_bulk_bytes: 5 * 1024 * 1024,
+        creates: None,
     });
     let destination = crate::harness::destination(kind);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "test");
@@ -4845,6 +4846,8 @@ fn an_event_hubs_source_without_its_settings_is_refused() {
     assert!(e.contains("names no namespace"), "{e}");
     let e = refusal(&event_hubs_config("sb://acme.servicebus.windows.net/", ""));
     assert!(e.contains("without a scheme or a path"), "{e}");
+    let e = refusal(&event_hubs_config("me@acme", ""));
+    assert!(e.contains("without a scheme or a path"), "{e}");
     let e = refusal(&event_hubs_config("acme", "").replace(r#"["insights-logs"]"#, "[]"));
     assert!(e.contains("reads no event hubs"), "{e}");
     let e = refusal(&event_hubs_config("acme", "").replace(r#""consumerGroup":"smeltr""#, r#""consumerGroup":" ""#));
@@ -4907,6 +4910,8 @@ fn an_event_hubs_destination_without_its_settings_or_with_a_codec_it_refuses_is_
     let e = refusal(&event_hubs_destination_config("", ""));
     assert!(e.contains("names no namespace"), "{e}");
     let e = refusal(&event_hubs_destination_config("sb://acme.servicebus.windows.net/", ""));
+    assert!(e.contains("without a scheme or a path"), "{e}");
+    let e = refusal(&event_hubs_destination_config("me@acme", ""));
     assert!(e.contains("without a scheme or a path"), "{e}");
     let e = refusal(&event_hubs_destination_config("acme", "").replace(r#""alerts""#, r#"" ""#));
     assert!(e.contains("no default event hub"), "{e}");
@@ -7105,5 +7110,36 @@ fn a_postgres_destination_names_its_table_and_takes_no_column_for_each_key() {
         ),
     ] {
         assert!(refused_at(&json, field, says), "{json}: {}", refusal(&json));
+    }
+}
+
+/// The settings of the templates smeltr creates are refused where it creates none, and creating data streams is
+/// refused with the action they do not take.
+#[test]
+fn an_elasticsearch_destination_takes_template_settings_only_where_it_creates_data_streams() {
+    let loaded = |extra: &str| load_str(&bounded_cfg("", &elastic_out(extra)));
+    let creates = |extra: &str| elastic(&loaded(extra).unwrap(), 0).creates.clone();
+    assert_eq!(creates(""), None);
+    let set = creates(r#","autoCreate":true"#).unwrap();
+    assert_eq!((set.component_templates.len(), set.template_priority), (0, 1000));
+    let set = creates(r#","autoCreate":true,"componentTemplates":["ilm"," tuned "],"templatePriority":2000"#).unwrap();
+    assert_eq!(
+        (set.component_templates, set.template_priority),
+        (vec!["ilm".to_string(), "tuned".to_string()], 2000)
+    );
+    for (extra, why) in [
+        (
+            r#","autoCreate":true,"action":"index""#,
+            "take only the bulk action `create`",
+        ),
+        (r#","componentTemplates":["ilm"]"#, "sets `component templates`"),
+        (r#","templatePriority":5"#, "sets `template priority`"),
+        (
+            r#","autoCreate":true,"componentTemplates":[" "]"#,
+            "blank component template",
+        ),
+    ] {
+        let e = loaded(extra).unwrap_err().to_string();
+        assert!(e.contains(why), "{extra}: {e}");
     }
 }

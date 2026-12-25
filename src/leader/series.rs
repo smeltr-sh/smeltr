@@ -1918,7 +1918,7 @@ impl RegistryStore {
 
 /// One Parser's shape as the leader has accumulated it (`heartbeat::ParserShape`, summed over every heartbeat of
 /// every worker of the group), with when it was first and last reported.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StoredParserShape {
     pub(crate) group_id: String,
@@ -1934,7 +1934,7 @@ pub(crate) struct StoredParserShape {
 }
 
 /// One field of a [`StoredParserShape`] (`heartbeat::FieldShape`).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct StoredFieldShape {
     name: String,
@@ -1956,7 +1956,7 @@ struct StoredFieldShape {
 
 /// The rows of one source no route took, by stream, as the leader has accumulated them
 /// (`heartbeat::UnmatchedStreams`).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StoredUnmatched {
     pub(crate) group_id: String,
@@ -1969,7 +1969,7 @@ pub(crate) struct StoredUnmatched {
 }
 
 /// One stream of a [`StoredUnmatched`] (`heartbeat::StreamKey`).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StoredStreamKey {
     pub(crate) key: String,

@@ -111,6 +111,10 @@ groups that give it change. At least one enabled local account holds it: it is
 the way in when the provider is down or misconfigured. An administrator makes
 local and key accounts.
 
+Only an account with a role in at least one area has a session. A local
+account that has none is refused at sign-in and told why. An account that
+loses its last area loses its session at its next request.
+
 A local account holds a username and a password the leader verifies. An OIDC account is one identity at one
 provider, named by the issuer and the subject the provider gives it and
 never by a name or an address. It holds no password. It is created the
@@ -118,16 +122,15 @@ first time the provider vouches for the person, and records the groups the
 provider names at each sign-in and at each refresh. While a session lives the
 leader refreshes it at the provider every few minutes with the refresh token
 the sign-in gave, held in memory with the session. The session ends at the
-first refresh when the provider refuses, when the fresh ID token no longer
-names a group that gives a role, or when OIDC is turned off or is configured
-with another provider or client. Only a person holding a group that gives
-some role is let in; anyone else who can sign up at the provider would
-otherwise hold a session that gives nothing. A refused sign-in is logged
-with the groups the provider sent, since those are the names a role's groups
-must match before anybody has been let in. The sign-in is the authorization code
-flow with PKCE, bound to the browser that started it, and the ID token's
-signature is checked in the module that performs all the leader's other
-cryptography.
+first refresh when the provider refuses, when the fresh ID token's groups no
+longer give a role in any area, or when OIDC is turned off or is configured with
+another provider or client. A person whose groups give no role in any area is
+refused, so signing up at the provider is not enough to get in. A refused
+sign-in is logged with the groups the provider sent, since those are the names a
+role's groups must match before anybody has been let in. The sign-in is the
+authorization code flow with PKCE, bound to the browser that started it, and the
+ID token's signature is checked in the module that performs all the leader's
+other cryptography.
 
 ```mermaid
 sequenceDiagram
@@ -368,15 +371,16 @@ STARTTLS or TLS only.
 **A bundle names a credential and never carries one.** A committed value
 would sit in history forever, appear in every review and travel to every
 worker that fetched the tree. So a credential is declared once, by name, and
-the declaration says where the value lives. A named credential a worker cannot
-obtain refuses the deploy and leaves the running one alone.
+the declaration says where the value lives. A source or
+destination whose credential the worker does not have does not open, and the
+rest of the deployment runs.
 
 Two custodies. **Worker-local**: an environment variable on the worker's own
 host; the leader learns the name and nothing else, which is how an operator
 declines to hand smeltr a credential at all. **Leader-stored**: the value is
 sealed in the leader's store and the bundle holds a name and a version. The
-version is exact: a deployment runs the version its bundle quotes or does not
-run, so rotation is two steps, storing a value and then committing the bundle
+version is exact: a source or destination opens with the version its bundle
+quotes or does not open, so rotation is two steps, storing a value and then committing the bundle
 that quotes it, reviewed like any other change. A value is never readable
 back; an admin may ask whether a candidate matches, bounded and logged. Each
 version keeps its format beside it -- text, a private key or a service
@@ -455,17 +459,13 @@ halves cannot drift apart: the list refuses a chain and a key that do not
 belong together, and one version holds both. A new version keeps every
 purpose the newest version has, server or client, as its Extended Key Usage
 says. A connector naming the entry may present it from either side it is
-usable from, and a worker that could not present a new version refuses to
-restart onto it and keeps presenting the old one. A new version the leader
-stores itself, renewing an entry it keeps, is not checked this way; a worker
-refusing one is raised as Not deploying its target, naming why.
+usable from. A new version the leader stores itself, renewing an entry it
+keeps, is not checked this way.
 
-A worker is sent the entry's chain with its key. Before it tears down what it
-runs, it refuses a certificate it could not present the way its bundle
-presents it: connecting out, or serving a receiver's senders. A new version it
-refuses leaves the running deployment running on the version it was started
-with, and the worker reports why. The worker keeps only the newest version, so
-a runtime that exits after that starts on nothing until the entry is replaced.
+A worker is sent the entry's chain with its key, and keeps only the newest
+version. A source or destination does not open with a certificate it could not
+present the way it needs to: connecting out, or serving a receiver's senders.
+The leader raises an issue that says why, and a usable new version opens it.
 
 An entry is uploaded, issued by the leader under the authority it already
 holds, for the names and the lifetime an admin gives, so a sender verifies it

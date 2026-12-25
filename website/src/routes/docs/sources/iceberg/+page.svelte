@@ -45,7 +45,8 @@
         >retention policy</a
       >, such as its <code>history.expire.max-snapshot-age-ms</code> property. An
       <a href="/docs/destinations/iceberg#maintenance">Iceberg destination with maintenance on</a>
-      follows it.
+      follows it. If the table gets frequent commits, set that property on it. Without it, the destination
+      that maintains the table can keep less than five days of snapshots.
     </li>
     <li>Any other tool that maintains the table.</li>
   </ul>

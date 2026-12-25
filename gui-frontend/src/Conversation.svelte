@@ -27,7 +27,6 @@
   import ModelPicker from './ModelPicker.svelte';
   import ContextGauge from './ContextGauge.svelte';
   import { ask } from './Confirm.svelte';
-  import { reported } from './errors.svelte';
   import InlineError from './InlineError.svelte';
   import {
     currentBranch,
@@ -119,6 +118,7 @@
   function take(answer: { got: Awaited<ReturnType<typeof getConversation>>; since: number }) {
     if (refused(answer.got)) return;
     const latest = answer.got.conversation;
+    if (latest.id !== open) return;
     const opened = !shown;
     if (running && !latest.running) onchanged?.();
     shown =
@@ -200,12 +200,8 @@
       });
       if (!sure) return;
     }
-    try {
-      if (refused(await restartConversation(open, summarize))) return;
-      conversation.now();
-    } catch (e) {
-      reported(e);
-    }
+    if (refused(await restartConversation(open, summarize))) return;
+    conversation.now();
   }
 
   /** Each call with the result it came back with, beside what was said. */

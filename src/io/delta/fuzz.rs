@@ -16,7 +16,9 @@
 //! - every identity value a file of this writer's holds is on its column's grid, within the mark its commit leaves,
 //!   and no other row's, this writer's or another's, and a row past a long's range is refused;
 //! - a column the record does not write whose default is a literal of its type is written as that value, a partition
-//!   column's in its partition value too, and any other default refuses the table.
+//!   column's in its partition value too, and any other default refuses the table;
+//! - a table is given a sort order only where it has none, is not clustered, and may change, a file of a clustered
+//!   table is tagged only with its clustering columns, and each file tagged with an order holds its rows in it.
 //!
 //! It draws from `crate::fuzz`: a failure names its seed, `SMELTR_FUZZ_SEED=n` replays seed `n`, and the run fails
 //! when its seeds leave a data type, protocol feature, table property or fault in `COVERED` unreached.
@@ -28,24 +30,31 @@ use ::parquet::arrow::ArrowWriter;
 use ::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use arrow_array::cast::AsArray;
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, Float64Array, Int64Array, ListArray, RecordBatch, StringArray,
-    StructArray, TimestampMicrosecondArray, new_null_array,
+    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float64Array, Int32Array, Int64Array,
+    ListArray, RecordBatch, StringArray, StructArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+    new_null_array,
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType as Arrow, Fields};
 use object_store::path::Path;
-use object_store::{ObjectStore, PutMode, PutPayload};
+use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutPayload};
+use tokio_util::bytes::Bytes;
 
-use super::tests::{Fault, Table, str_col};
+use super::tests::{Table, config, str_col};
 use super::*;
 use crate::core::buffer::BufferPool;
 use crate::core::column::Column;
 use crate::core::time::now_millis;
+use crate::delta_read_back;
 use crate::format::bytes_text::BytesForm;
 use crate::format::record::RecordView;
 use crate::fuzz::{self, Coverage, Rng};
-use crate::io::delta::log::{DeletionVector, FileAction, Name, file_key};
+use crate::io::delta::fake_store::Fault;
+use crate::io::delta::log::{
+    DeletionVector, FileAction, Name, compacted_name, each_sidecar, each_since, file_key, reconciled,
+};
 use crate::io::parquet::{Chunk, Columns};
+use crate::io::sort::{SortKey, SortOrder, Sorter};
 use crate::plan::config::OtherKeys;
 
 /// The seeds a run takes.
@@ -54,6 +63,12 @@ const SEEDS: std::ops::Range<u64> = 1..1201;
 /// What a run must reach over its seeds: every data type, protocol version and feature, table property, fault, other
 /// writer's change and commit outcome it draws.
 const COVERED: &[&str] = &[
+    "read back by delta_kernel",
+    "rows read back by delta_kernel",
+    "deletion vector read back by delta_kernel",
+    "compacted commit read back by delta_kernel",
+    "another writer's table refused by delta_kernel",
+    "far partition year refused by delta_kernel",
     "type null",
     "type bool",
     "type i64",
@@ -125,6 +140,7 @@ const COVERED: &[&str] = &[
     "reader timestampNtz",
     "reader typeWidening",
     "reader variantType",
+    "enableVariantShredding",
     "variant written as variant",
     "variant written as text",
     "mapping none",
@@ -145,10 +161,16 @@ const COVERED: &[&str] = &[
     "mapping name without maxColumnId",
     "mapping without maxColumnId written",
     "mapping unsupported",
+    "mapping ignored",
     "check constraint",
     "checkpointInterval",
     "writeStatsAsJson",
     "writeStatsAsStruct",
+    "checkpointPolicy",
+    "compression codec",
+    "page version",
+    "page version refused",
+    "writePartitionColumnsToParquet",
     "logRetentionDuration",
     "enableExpiredLogCleanup",
     "dataSkippingNumIndexedCols",
@@ -162,6 +184,8 @@ const COVERED: &[&str] = &[
     "type widening enabled",
     "type widening disabled",
     "widened",
+    "date widened to a time",
+    "date kept without timestampNtz",
     "type changes kept",
     "other widen",
     "partition on a key",
@@ -215,6 +239,7 @@ const COVERED: &[&str] = &[
     "in-commit timestamps checked",
     "orc",
     "fault Lost",
+    "fault Resent",
     "fault Dropped",
     "fault Late",
     "late landed",
@@ -238,16 +263,38 @@ const COVERED: &[&str] = &[
     "open refused",
     "restart",
     "checkpoint checked",
+    "checkpoint by maintenance",
+    "V2 checkpoint checked",
+    "sidecar in two checkpoints",
+    "named sidecar kept",
     "log cleaned",
+    "commits compacted",
+    "other compacted commit",
+    "compacted commit checked",
+    "table read from a compacted commit",
     "files compacted",
     "other deletion vector",
     "compacted after a deletion vector",
+    "one file compacted for its deleted rows",
     "several groups in one commit",
     "orphans removed",
     "old file the table names kept",
     "orphans kept, the table not maintained here",
     "table maintenance off",
+    "sorted file cluster size",
     "table not assigned",
+    "created with a sort order",
+    "sort order set",
+    "sort order kept",
+    "sort order on a clustered table",
+    "created clustered",
+    "file sorted by the clustering columns",
+    "file clustered by compaction",
+    "other sort order",
+    "other sort order unreadable",
+    "other sort order removed",
+    "sorted file checked",
+    "sorted file compacted",
 ];
 
 thread_local! {
@@ -367,6 +414,27 @@ fn top_level(record: &DataType, other_keys: &OtherKeys) -> Vec<(String, DataType
         columns.push((name.to_string(), DataType::Str));
     }
     columns
+}
+
+/// One or two columns of `record` to sort a table by, each of one value.
+fn sort_order(rng: &mut Rng, record: &DataType) -> Vec<String> {
+    fn walk(fields: &[(String, DataType)], path: &str, out: &mut Vec<String>) {
+        for (name, t) in fields {
+            match t {
+                DataType::Struct(fields, _) => walk(fields, &format!("{path}{name}."), out),
+                DataType::Null | DataType::Variant | DataType::Array(_) => {}
+                _ => out.push(format!("{path}{name}")),
+            }
+        }
+    }
+    let DataType::Struct(fields, _) = record else {
+        return Vec::new();
+    };
+    let mut columns = Vec::new();
+    walk(fields, "", &mut columns);
+    (0..1 + rng.below(2))
+        .filter_map(|_| Some(columns.remove(rng.index(columns.len())?)))
+        .collect()
 }
 
 /// The `commitInfo` another writer's commit on `snapshot` opens with.
@@ -504,14 +572,52 @@ fn protocol(rng: &mut Rng) -> (Value, bool) {
     (p, refused)
 }
 
+/// The features that the protocol requires both readers and writers to implement.
+const READER_WRITER_FEATURES: [&str; 8] = [
+    "columnMapping",
+    "deletionVectors",
+    "typeWidening",
+    "timestampNtz",
+    "v2Checkpoint",
+    "vacuumProtocolCheck",
+    "variantShredding",
+    "variantType",
+];
+
+/// Makes `protocol` one the Delta protocol allows: under the versions that have feature lists, each reader feature is
+/// listed for writers too, and each feature for both is listed for readers.
+fn conform(protocol: &mut Value) {
+    if protocol["minReaderVersion"].as_i64() > Some(3) || protocol["minWriterVersion"].as_i64() > Some(7) {
+        return;
+    }
+    let listed = |of: &str| protocol[of].as_array().cloned().unwrap_or_default();
+    let (mut readers, mut writers) = (listed("readerFeatures"), listed("writerFeatures"));
+    let both = |f: &&Value| READER_WRITER_FEATURES.contains(&f.as_str().unwrap());
+    if protocol["minReaderVersion"] != 3 && !writers.iter().any(|f| both(&f)) {
+        return;
+    }
+    if protocol["minReaderVersion"] == 2 {
+        readers.push(json!("columnMapping"));
+    }
+    readers.extend(writers.iter().filter(both).cloned().collect::<Vec<_>>());
+    writers.extend(readers.iter().cloned());
+    for features in [&mut readers, &mut writers] {
+        let mut seen = BTreeSet::new();
+        features.retain(|f| seen.insert(f.to_string()));
+    }
+    *protocol = json!({"minReaderVersion": 3, "minWriterVersion": 7,
+                       "readerFeatures": readers, "writerFeatures": writers});
+}
+
 /// Random table properties, and whether the writer must refuse them. An `iceberg` table is IcebergCompatV2, and
-/// mostly maps its columns as one must.
+/// mostly maps its columns as one must. A mode is ignored where the table's `protocol` maps no columns.
 fn configuration(
     rng: &mut Rng,
     metadata: &mut Value,
     record: &DataType,
     other_keys: &OtherKeys,
     iceberg: bool,
+    maps: bool,
 ) -> bool {
     let mut refused = false;
     let set = |metadata: &mut Value, key: &str, value: &str| {
@@ -565,15 +671,15 @@ fn configuration(
         }
         3 => {
             set(metadata, "delta.columnMapping.mode", rng.pick(&["ID", "Name", "other"]));
-            reach("mapping unsupported");
-            refused = true;
+            reach(if maps { "mapping unsupported" } else { "mapping ignored" });
+            refused = maps;
         }
         _ => {}
     }
     if iceberg {
         set(metadata, "delta.enableIcebergCompatV2", "true");
         reach("iceberg enabled");
-        if !matches!(draw, 1..=3) {
+        if !maps || !matches!(draw, 1..=3) {
             reach("iceberg unmapped");
             refused = true;
         }
@@ -591,13 +697,11 @@ fn configuration(
         );
     }
     if rng.chance(4) {
-        let value = *rng.pick(&["true", "TRUE", "false"]);
-        refused |= value == "false";
+        let value = rng.pick(&["true", "TRUE", "false"]);
         set(metadata, "delta.checkpoint.writeStatsAsJson", value);
     }
     if rng.chance(4) {
-        let value = *rng.pick(&["false", "False", "true"]);
-        refused |= value == "true";
+        let value = rng.pick(&["false", "False", "true"]);
         set(metadata, "delta.checkpoint.writeStatsAsStruct", value);
     }
     if rng.chance(2) {
@@ -658,7 +762,10 @@ fn narrow(rng: &mut Rng, apart: &mut Rng, metadata: &mut Value, record: &DataTyp
             continue;
         }
         if let DataType::Struct(..) | DataType::Variant = t {
-            if !partitions.contains(&column["name"]) && rng.chance(3) {
+            // A struct with an identity below the top level stays one, so the writer must still refuse the table.
+            let identity = (column["type"]["fields"].as_array().into_iter().flatten())
+                .any(|f| f["metadata"].get("delta.identity.step").is_some());
+            if !partitions.contains(&column["name"]) && rng.chance(3) && !identity {
                 column["type"] = json!({"type": "map", "keyType": "string", "valueType": "string",
                     "valueContainsNull": true});
                 reach(format!(
@@ -715,9 +822,48 @@ fn narrow(rng: &mut Rng, apart: &mut Rng, metadata: &mut Value, record: &DataTyp
     mapped
 }
 
+/// Makes `actions` create a table that lets its columns widen, has no feature for a time without a zone, and
+/// has as a date each top-level column in which `record` has a time, partition columns aside. The writer must keep them
+/// dates.
+fn hold_times_as_dates(actions: &mut [Value], record: &DataType) {
+    let DataType::Struct(fields, _) = record else {
+        unreachable!("a record is a struct")
+    };
+    let metadata = (actions.iter_mut().find_map(|a| a.get_mut("metaData"))).expect("a create holds metaData");
+    let mut schema: Value = serde_json::from_str(metadata["schemaString"].as_str().unwrap()).unwrap();
+    let mut held = false;
+    for column in schema["fields"].as_array_mut().unwrap() {
+        let time = (fields.iter()).any(|(name, t)| column["name"] == name.as_str() && *t == DataType::DateTime);
+        let partition = (metadata["partitionColumns"].as_array()).is_some_and(|p| p.contains(&column["name"]));
+        if time && !partition && column["type"] == "timestamp" {
+            column["type"] = json!("date");
+            held = true;
+        }
+    }
+    if !held {
+        return;
+    }
+    metadata["schemaString"] = json!(schema.to_string());
+    metadata["configuration"]["delta.enableTypeWidening"] = json!("true");
+    let protocol = (actions.iter_mut().find_map(|a| a.get_mut("protocol"))).expect("a create holds a protocol");
+    if !protocol["readerFeatures"].is_array() {
+        // The features of the protocol versions that have no feature lists.
+        let mapped = protocol["minReaderVersion"] == 2;
+        let readers = if mapped { vec!["columnMapping"] } else { Vec::new() };
+        let writers = [&readers[..], &["appendOnly", "invariants", "identityColumns"]].concat();
+        *protocol = json!({"minReaderVersion": 3, "minWriterVersion": 7,
+                           "readerFeatures": readers, "writerFeatures": writers});
+    }
+    for list in ["readerFeatures", "writerFeatures"] {
+        let features = protocol[list].as_array_mut().unwrap();
+        features.retain(|f| f != "timestampNtz" && f != "typeWidening");
+        features.push(json!("typeWidening"));
+    }
+}
+
 /// The domain an engine that clusters the table writes, over one or two of `metadata`'s top-level primitive columns
-/// that do not partition it, and those columns' physical names. None when it has no such column.
-fn clustering(rng: &mut Rng, metadata: &Value) -> Option<(Value, Vec<String>)> {
+/// that do not partition it, and those columns' physical paths. None when it has no such column.
+fn clustering(rng: &mut Rng, metadata: &Value) -> Option<(Value, Vec<Vec<String>>)> {
     let schema: Value = serde_json::from_str(metadata["schemaString"].as_str()?).ok()?;
     let partitions = metadata["partitionColumns"].as_array()?;
     let mut columns: Vec<String> = (schema["fields"].as_array()?.iter())
@@ -732,9 +878,9 @@ fn clustering(rng: &mut Rng, metadata: &Value) -> Option<(Value, Vec<String>)> {
     }
     let mut chosen = Vec::new();
     for _ in 0..1 + rng.below(2).min(columns.len() - 1) {
-        chosen.push(columns.remove(rng.below(columns.len())));
+        chosen.push(vec![columns.remove(rng.below(columns.len()))]);
     }
-    let configuration = json!({"clusteringColumns": chosen.iter().map(|c| vec![c]).collect::<Vec<_>>()});
+    let configuration = json!({"clusteringColumns": chosen});
     let domain = json!({"domainMetadata": {"domain": "delta.clustering", "configuration": configuration.to_string(),
                                            "removed": false}});
     Some((domain, chosen))
@@ -769,6 +915,22 @@ fn type_changes(field: &Value) -> Vec<Value> {
         .as_array()
         .cloned()
         .unwrap_or_default()
+}
+
+/// Moves each field out of `ty`, a type in a schema's JSON, into `out` by its path, at any depth of structs and of
+/// arrays' elements. A struct's own type is then the same whatever its fields.
+fn fields_by_path(ty: &mut Value, path: &str, out: &mut BTreeMap<String, Value>) {
+    if ty["type"] == "array" {
+        fields_by_path(&mut ty["elementType"], &format!("{path}[]"), out);
+    }
+    let Some(Value::Array(fields)) = ty.get_mut("fields").map(Value::take) else {
+        return;
+    };
+    for mut field in fields {
+        let path = crate::io::parquet::at(path, field["name"].as_str().expect("a field has a name"));
+        fields_by_path(&mut field["type"], &path, out);
+        out.insert(path, field);
+    }
 }
 
 /// The domain that holds a row-tracking table's highest row id, `high`.
@@ -1439,7 +1601,9 @@ fn array(rng: &mut Rng, t: &Arrow, nullable: bool, rows: usize) -> ArrayRef {
         Arrow::Int64 => Arc::new(Int64Array::from(each(rng, &valid, odd_i64))),
         Arrow::Float64 => Arc::new(Float64Array::from(each(rng, &valid, odd_f64))),
         Arrow::Timestamp(_, tz) => {
-            Arc::new(TimestampMicrosecondArray::from(each(rng, &valid, odd_micros)).with_timezone_opt(tz.clone()))
+            // arrow-json writes no time past the year 262143, and the rows are compared as JSON.
+            let micros = |r: &mut Rng| odd_micros(r).clamp(-8_000_000_000_000_000_000, 8_000_000_000_000_000_000);
+            Arc::new(TimestampMicrosecondArray::from(each(rng, &valid, micros)).with_timezone_opt(tz.clone()))
         }
         Arrow::Utf8 => Arc::new(StringArray::from(each(rng, &valid, odd_string))),
         Arrow::Binary => Arc::new(BinaryArray::from_iter(each(rng, &valid, |r| {
@@ -1461,8 +1625,24 @@ fn array(rng: &mut Rng, t: &Arrow, nullable: bool, rows: usize) -> ArrayRef {
                 .collect();
             Arc::new(StructArray::new(fields.clone(), children, nulls))
         }
+        Arrow::Int8 | Arrow::Int16 | Arrow::Int32 | Arrow::Float32 | Arrow::Date32 => {
+            let small = |(row, &v): (usize, &bool)| v.then_some((row % 100) as i32);
+            let numbers = Int32Array::from_iter(valid.iter().enumerate().map(small));
+            arrow_cast::cast(&numbers, t).expect("each holds a small number")
+        }
         other => new_null_array(other, rows),
     }
+}
+
+/// The schema of `committer`'s files, with no null in a column that is not nullable in the table: the writer fills such
+/// a column's default, and random rows would not.
+fn random_rows_schema(committer: &DeltaCommitter) -> Arc<ArrowSchema> {
+    let required = |name: &str| (committer.schema.fields.iter()).any(|c| c.physical_name() == name && !c.nullable);
+    let fields = (committer.written.fields().iter()).map(|f| match required(f.name()) {
+        true => f.as_ref().clone().with_nullable(false),
+        false => f.as_ref().clone(),
+    });
+    Arc::new(ArrowSchema::new(fields.collect::<Vec<_>>()))
 }
 
 /// A Parquet file of `rows` random rows of `schema`, and its footer.
@@ -1476,6 +1656,26 @@ fn parquet_file(rng: &mut Rng, schema: &Arc<ArrowSchema>, rows: usize) -> (Vec<u
     writer.write(&batch).unwrap();
     let footer = Arc::new(writer.close().unwrap());
     (bytes, footer)
+}
+
+/// `file` with its rows in `order`; None when they cannot be sorted so.
+fn sorted_file(file: &[u8], order: &SortOrder) -> Option<(Vec<u8>, Arc<ParquetMetaData>)> {
+    order.applied()?;
+    let rows = rows_of(file.to_vec().into());
+    let sorter = Sorter::new(order, &rows.schema()).ok()?;
+    let mut bytes = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut bytes, rows.schema(), None).unwrap();
+    sorter.sort(&[rows], |batch| writer.write(&batch).unwrap()).unwrap();
+    let footer = Arc::new(writer.close().unwrap());
+    Some((bytes, footer))
+}
+
+/// The rows of a Parquet file.
+fn rows_of(file: Bytes) -> RecordBatch {
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
+    let schema = reader.schema().clone();
+    let batches: Vec<RecordBatch> = reader.build().unwrap().map(|batch| batch.unwrap()).collect();
+    arrow_select::concat::concat_batches(&schema, &batches).unwrap()
 }
 
 /// A column of `rows` random values of `t`, or None for a type no row is built of here.
@@ -1532,8 +1732,10 @@ struct Replay {
     metadata: Option<Value>,
     /// Each application's last transaction.
     txns: BTreeMap<String, i64>,
-    /// Each file's key, and whether its last action adds it.
-    files: BTreeMap<String, bool>,
+    /// Each domain the table has.
+    domains: BTreeMap<String, String>,
+    /// Each file's key, whether its last action adds it, and the row count of the statistics it is added with.
+    files: BTreeMap<String, (bool, Option<i64>)>,
 }
 
 impl Replay {
@@ -1544,12 +1746,48 @@ impl Replay {
             Action::Txn(t) => {
                 self.txns.insert(t.app_id, t.version);
             }
+            Action::Domain(d) if d.removed => {
+                self.domains.remove(&d.domain);
+            }
+            Action::Domain(d) => {
+                self.domains.insert(d.domain, d.configuration);
+            }
             Action::File(f) => {
-                self.files.insert(f.key, f.add);
+                let action: Value = serde_json::from_str(f.json.get()).unwrap();
+                self.files
+                    .insert(f.key, (f.add, records(&action["stats"]).filter(|_| f.add)));
             }
             _ => {}
         }
     }
+}
+
+impl Replay {
+    /// Whether the table's checkpoints are V2.
+    fn asks_v2(&self) -> bool {
+        let feature = |p: &Value| {
+            p["readerFeatures"]
+                .as_array()
+                .is_some_and(|f| f.contains(&json!("v2Checkpoint")))
+        };
+        self.protocol.as_ref().is_some_and(feature)
+            && (self.metadata.as_ref()).is_some_and(|m| m["configuration"]["delta.checkpointPolicy"] == "v2")
+    }
+}
+
+/// Whether the checkpoints of a table in the state `replay` hold statistics as JSON, and typed.
+fn statistics_as(replay: &Replay) -> (bool, bool) {
+    let metadata = replay.metadata.as_ref().expect("a table has metadata");
+    let set = |key: &str| metadata["configuration"][key].as_str().map(str::to_lowercase);
+    (
+        set("delta.checkpoint.writeStatsAsJson").as_deref() != Some("false"),
+        set("delta.checkpoint.writeStatsAsStruct").as_deref() == Some("true"),
+    )
+}
+
+/// The row count in `stats`, an add's statistics as JSON's text.
+fn records(stats: &Value) -> Option<i64> {
+    serde_json::from_str::<Value>(stats.as_str()?).ok()?["numRecords"].as_i64()
 }
 
 /// What one of this writer's files must be added as.
@@ -1557,8 +1795,8 @@ struct Expected {
     /// The add's path, its escapes undone.
     relative: String,
     partition_values: Value,
-    /// The physical names of the clustering columns its stats must count.
-    clustering: Vec<String>,
+    /// The physical paths of the clustering columns its stats must count.
+    clustering: Vec<Vec<String>>,
     records: u64,
     /// The values of each identity column it generates, by the column's physical name.
     identity: Vec<(String, Vec<i64>)>,
@@ -1570,18 +1808,22 @@ struct Run {
     /// A random stream of its own for a move added after the seeds were chosen, so the seeds still reach what they
     /// reached before the move existed.
     apart: Rng,
+    /// What sort orders are drawn from, apart for the same reason.
+    sorts: Rng,
     table: Table,
     log: Log,
     record: DataType,
-    other_keys: OtherKeys,
-    partition_by: Vec<String>,
-    /// What the writer may change of the table.
-    changes: TableChanges,
+    /// The destination's config: its other keys, partition columns, and what the writer may change of the table.
+    config: DeltaDestinationConfig,
     committer: Option<DeltaCommitter>,
     /// Every commit the bucket has held, by version, as first read.
     history: BTreeMap<i64, Vec<u8>>,
     /// The checkpoints already held to the commits.
     checked: BTreeSet<String>,
+    /// The first and the last version of each compacted commit already held to the commits.
+    compacted: BTreeSet<(i64, i64)>,
+    /// The sidecars those name.
+    sidecars: BTreeSet<String>,
     /// Files whose commit failed, to be committed again.
     pending: Option<Vec<DataFile>>,
     /// The keys of files a commit acknowledged.
@@ -1595,14 +1837,14 @@ struct Run {
     other_txn: i64,
     /// A column another writer dropped, to add again.
     dropped: Option<schema::StructField>,
-    /// The physical names of the table's clustering columns.
-    clustering: Vec<String>,
+    /// The physical paths of the table's clustering columns.
+    clustering: Vec<Vec<String>>,
     /// The identity values of another writer's files, by file key and column name.
     other_identity: BTreeMap<String, Vec<(String, Vec<i64>)>>,
     /// The table's column the record does not write that has a default.
     default: Option<Defaulting>,
-    /// Whether another writer changed that default since the writer last opened.
-    default_changed: bool,
+    /// That column's default as it was when the writer last opened.
+    opened_default: Option<ArrayRef>,
     /// Whether the leader gives this worker the table, so this worker maintains it.
     assigned: bool,
 }
@@ -1620,27 +1862,47 @@ fn run(seed: u64) -> Result<(), String> {
         auto_create: !apart.chance(5),
         evolve_schema: !apart.chance(5),
         maintain_table: !apart.chance(5),
+        // By the seed, not a draw, so the seeds' other draws stay as they were.
+        sorted_file_cluster_bytes: seed.is_multiple_of(2).then_some(1 << 20),
     };
+    if changes.sorted_file_cluster_bytes.is_some() {
+        reach("sorted file cluster size");
+    }
     if !changes.auto_create {
         reach("auto-create off");
     }
     if !changes.evolve_schema {
         reach("evolve schema off");
     }
+    let mut sorts = Rng::seeded(seed.rotate_left(41));
+    let sort_order = match sorts.chance(3) {
+        true => Some(sort_order(&mut sorts, &record)),
+        false => None,
+    };
     let table = Table::new();
     let log = table.log();
     let mut run = Run {
         rng,
         apart,
+        sorts,
         log,
         table,
         record,
-        other_keys,
-        partition_by,
-        changes,
+        config: DeltaDestinationConfig {
+            other_keys,
+            partition_by,
+            changes,
+            listed: ListedColumns {
+                sort_order,
+                ..ListedColumns::default()
+            },
+            ..config(&[])
+        },
         committer: None,
         history: BTreeMap::new(),
         checked: BTreeSet::new(),
+        compacted: BTreeSet::new(),
+        sidecars: BTreeSet::new(),
         pending: None,
         acked: BTreeSet::new(),
         ours: BTreeMap::new(),
@@ -1651,7 +1913,7 @@ fn run(seed: u64) -> Result<(), String> {
         clustering: Vec::new(),
         other_identity: BTreeMap::new(),
         default: None,
-        default_changed: false,
+        opened_default: None,
         // Drawn from a seed of its own, so it varies independently of the other options.
         assigned: !Rng::seeded(seed.rotate_left(29)).chance(5),
     };
@@ -1664,11 +1926,18 @@ fn run(seed: u64) -> Result<(), String> {
     if must_refuse {
         return Err("the writer opened a table it must refuse".into());
     }
+    // Drawn apart too.
+    let mut compacting = Rng::seeded(seed.rotate_left(37));
     for _ in 0..STEPS {
         match run.rng.below(20) {
             0..=8 => run.commit()?,
             9 | 10 => run.land(),
-            11..=15 => run.other_commit()?,
+            11..=15 => {
+                run.other_commit()?;
+                if compacting.chance(4) {
+                    run.other_compacted_commit(&mut compacting)?;
+                }
+            }
             16 => run.other_checkpoint()?,
             17 => run.maintain()?,
             _ => {
@@ -1686,18 +1955,20 @@ fn run(seed: u64) -> Result<(), String> {
 }
 
 impl Run {
-    /// Runs maintenance on the table once, as the assigned worker does every hour and every day.
+    /// Runs maintenance on the table once, as the assigned worker does every day, every hour and every minute.
     fn maintain(&mut self) -> Result<(), String> {
-        let before = self.latest();
-        let maintenance = if self.rng.chance(2) {
-            Maintenance::Daily
-        } else {
-            Maintenance::Hourly
-        };
-        crate::io::table::maintain_now(maintenance);
+        let (before, checked, compacted) = (self.latest(), self.checked.len(), self.compacted.len());
+        let maintenance = *(self.rng).pick(&[Maintenance::Daily, Maintenance::Hourly, Maintenance::EveryMinute]);
+        crate::io::table::maintain_now(maintenance, &crate::memory_bank::ample());
         self.harvest()?;
         if self.latest() > before {
             reach("files compacted");
+        }
+        if self.compacted.len() > compacted {
+            reach("commits compacted");
+        }
+        if self.checked.len() > checked {
+            reach("checkpoint by maintenance");
         }
         Ok(())
     }
@@ -1715,8 +1986,7 @@ impl Run {
         let Some(root) = self.committer.as_ref().map(|c| c.root.clone()) else {
             return Ok(());
         };
-        let faulty = self.table.store.clone();
-        let store = &faulty.inner;
+        let store = self.table.store.clone();
         let runtime = self.table.runtime.clone();
         let keys = || -> Result<BTreeSet<String>, String> {
             let listed = runtime.block_on(store.inner.list(None).try_collect::<Vec<_>>());
@@ -1763,11 +2033,19 @@ impl Run {
             .collect::<Result<_, _>>()?;
         let named_old = (named.iter()).any(|k| before.contains(k) && store.aged.lock().get(k).is_some_and(|d| *d > 7));
 
-        crate::io::table::maintain_now(Maintenance::Daily);
+        crate::io::table::maintain_now(Maintenance::Daily, &crate::memory_bank::ample());
         self.harvest()?;
 
         let after = keys()?;
-        let maintains = self.changes.maintain_table && self.assigned;
+        each_sidecar(&self.log, |sidecar| {
+            let key = self.log.path(&checkpoint::sidecar_name(&sidecar.path))?;
+            reach("named sidecar kept");
+            match after.contains(key.as_ref()) {
+                true => Ok(()),
+                false => Err(format!("maintenance deleted {key}, which a checkpoint names")),
+            }
+        })?;
+        let maintains = self.config.changes.maintain_table && self.assigned;
         for key in named
             .iter()
             .filter(|k| before.contains(*k))
@@ -1811,22 +2089,31 @@ impl Run {
             return Ok(());
         };
         let before = self.latest();
-        let Some(committer) = self.committer.as_mut().filter(|_| self.other_keys == OtherKeys::Each) else {
+        let no_max = self.ids_without_max().is_some();
+        let Some(committer) = self
+            .committer
+            .as_mut()
+            .filter(|_| self.config.other_keys == OtherKeys::Each)
+        else {
             return Ok(());
         };
         let mut widened = fields.clone();
         widened.push(("zz_new_key".into(), DataType::Variant));
         match committer.widen(&DataType::Struct(widened, true)).map_err(String::from) {
-            Ok(_) if self.changes.evolve_schema && committer.schema.fields.iter().any(|f| f.name == "zz_new_key") => {
+            Ok(_)
+                if self.config.changes.evolve_schema
+                    && committer.schema.fields.iter().any(|f| f.name == "zz_new_key") =>
+            {
                 reach("new key added")
             }
-            Err(why) if !self.changes.evolve_schema && why.contains("has no columns for: zz_new_key.") => {
+            Err(why) if !self.config.changes.evolve_schema && why.contains("has no columns for: zz_new_key.") => {
                 if self.latest() != before {
                     return Err(format!("refusing a new key ({why}) appended commits"));
                 }
                 reach("new key refused");
             }
             Ok(_) => return Err("a new key added its column with evolve schema off".into()),
+            Err(why) if no_max && why.contains("lacks `delta.columnMapping.maxColumnId`") => {}
             // Another writer's change refuses any row first.
             Err(why) if why.starts_with("another ") => {}
             Err(why) => return Err(format!("a new key was refused: {why}")),
@@ -1836,10 +2123,10 @@ impl Run {
 
     /// Whether the writer must refuse to make a table of its partitioning.
     fn partitioning_refused(&self) -> bool {
-        let refused = partitioning_refused(&self.record, &self.other_keys, &self.partition_by);
+        let refused = partitioning_refused(&self.record, &self.config.other_keys, &self.config.partition_by);
         match refused {
             true => reach("partitioning refused"),
-            false if !self.partition_by.is_empty() => reach("partitioned"),
+            false if !self.config.partition_by.is_empty() => reach("partitioned"),
             false => {}
         }
         refused
@@ -1853,8 +2140,11 @@ impl Run {
             return Ok(self.partitioning_refused());
         }
         let earlier = earlier(rng, &self.record);
-        let by = partition_by(rng, &earlier);
-        let Ok(body) = create(&earlier, &self.other_keys, &by) else {
+        let earlier_config = DeltaDestinationConfig {
+            partition_by: partition_by(rng, &earlier),
+            ..self.config.clone()
+        };
+        let Ok(body) = create(&earlier, &earlier_config) else {
             reach("new table");
             return Ok(self.partitioning_refused());
         };
@@ -1862,6 +2152,9 @@ impl Run {
         let mut actions: Vec<Value> = body.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         let mut refused = false;
         let mut iceberg = false;
+        let mut maps = false;
+        // Some draws leave an earlier writer's protocol that the Delta protocol does not allow.
+        let conforms = !Rng::seeded(self.apart.0.rotate_left(7)).chance(4);
         for action in &mut actions {
             if let Some(p) = action.get_mut("protocol") {
                 let (mut random, refuses) = protocol(rng);
@@ -1872,11 +2165,27 @@ impl Run {
                     }
                     iceberg = features.contains(&json!("icebergCompatV2")) && !rng.chance(4);
                 }
+                // Most tables map columns by a protocol that lets them. Drawn from a copy, so the seeds reach what they
+                // reached before the move existed.
+                if !Rng::seeded(self.apart.0).chance(4) {
+                    if let Some(features) = random.get_mut("readerFeatures").and_then(Value::as_array_mut) {
+                        if !features.contains(&json!("columnMapping")) {
+                            features.push(json!("columnMapping"));
+                        }
+                    } else if random["minReaderVersion"] == 1 {
+                        random["minReaderVersion"] = json!(2);
+                    }
+                }
+                if conforms {
+                    conform(&mut random);
+                }
+                let read: Protocol = serde_json::from_value(random.clone()).unwrap();
+                maps = read.min_reader_version == 2 || read.reads("columnMapping");
                 *p = random;
                 refused |= refuses;
             }
             if let Some(m) = action.get_mut("metaData") {
-                refused |= configuration(rng, m, &earlier, &self.other_keys, iceberg);
+                refused |= configuration(rng, m, &earlier, &self.config.other_keys, iceberg, maps);
             }
         }
         // A table of writer features knows type widening and identity columns more often than the protocol draw alone
@@ -1894,6 +2203,9 @@ impl Run {
                     features.push(json!("inCommitTimestamp"));
                 }
             }
+            if let Some(p) = action.get_mut("protocol").filter(|_| conforms) {
+                conform(p);
+            }
         }
         let features: Vec<Value> = (actions.iter())
             .find_map(|a| a["protocol"]["writerFeatures"].as_array().cloned())
@@ -1906,17 +2218,17 @@ impl Run {
             .find_map(|a| a.get_mut("metaData"))
             .expect("a create holds metaData");
         if (writer == 6 || features.contains(&json!("identityColumns"))) && self.rng.chance(2) {
-            refused |= identity_column(&mut self.rng, metadata, &self.record, &self.other_keys);
+            refused |= identity_column(&mut self.rng, metadata, &self.record, &self.config.other_keys);
         }
         if self.rng.chance(8) {
             refused |= unhonoured(&mut self.rng, metadata);
         }
         // Under `each`, a column with a default may be one a row's key fills, and a partition on that column reads the
         // key.
-        let drawn = self.rng.chance(4) || (self.other_keys == OtherKeys::Each && self.rng.chance(2));
+        let drawn = self.rng.chance(4) || (self.config.other_keys == OtherKeys::Each && self.rng.chance(2));
         // A field that never holds a value writes no column, so a column of its name takes the default. The draw uses
         // the stream of its own, so the seeds reach what they reached before the move existed.
-        let top = top_level(&self.record, &self.other_keys);
+        let top = top_level(&self.record, &self.config.other_keys);
         let valueless: Vec<&str> = (top.iter())
             .filter(|(_, t)| !parquet::holds_values(t))
             .map(|(n, _)| n.as_str())
@@ -1925,7 +2237,7 @@ impl Run {
             (!drawn && !valueless.is_empty() && !self.apart.chance(3)).then(|| *self.apart.pick(&valueless));
         if drawn || valueless.is_some() {
             let rng = if drawn { &mut self.rng } else { &mut self.apart };
-            let (default, refuses) = default_column(rng, metadata, valueless, &self.record, &self.other_keys);
+            let (default, refuses) = default_column(rng, metadata, valueless, &self.record, &self.config.other_keys);
             if valueless.is_some() && default.is_some() {
                 reach("default on a valueless field");
             }
@@ -1963,6 +2275,51 @@ impl Run {
                 reach("iceberg deletion vectors");
                 refused = true;
             }
+        }
+        // Drawn from a copy, so that this draw does not change what each seed reaches.
+        if let Some(policy) = Rng::seeded(self.apart.0).pick(&[None, Some("classic"), Some("v2"), Some("v2")]) {
+            metadata["configuration"]["delta.checkpointPolicy"] = json!(policy);
+            reach("checkpointPolicy");
+        }
+        // Drawn from a copy, as the policy is.
+        if features.contains(&json!("variantShredding")) && Rng::seeded(self.apart.0.rotate_left(19)).chance(2) {
+            metadata["configuration"]["delta.enableVariantShredding"] = json!("true");
+            reach("enableVariantShredding");
+        }
+        // Drawn from a copy, as the policy is.
+        let mut written = Rng::seeded(self.apart.0.rotate_left(37));
+        if written.chance(2) {
+            let codecs = [
+                "uncompressed",
+                "SNAPPY",
+                "gzip",
+                "lz4",
+                "lz4_raw",
+                "zstd",
+                "brotli",
+                "odd",
+            ];
+            metadata["configuration"]["delta.parquet.compression.codec"] = json!(written.pick(&codecs));
+            reach("compression codec");
+        }
+        if written.chance(3) {
+            let valid = !written.chance(8);
+            let version = if valid {
+                *written.pick(&["1.0.0", "2.12.0"])
+            } else {
+                "1.2.0"
+            };
+            metadata["configuration"]["delta.parquet.format.version"] = json!(version);
+            reach(if valid { "page version" } else { "page version refused" });
+            refused |= !valid;
+        }
+        if written.chance(2) {
+            metadata["configuration"]["delta.writePartitionColumnsToParquet"] = json!(written.chance(3).to_string());
+            reach("writePartitionColumnsToParquet");
+        }
+        // Every file is then full-size, and compacted only for its deleted rows.
+        if features.contains(&json!("deletionVectors")) && self.apart.chance(4) {
+            metadata["configuration"]["delta.targetFileSize"] = json!("1");
         }
         if features.contains(&json!("rowTracking")) {
             match self.rng.below(3) {
@@ -2008,6 +2365,16 @@ impl Run {
                 }
             }
         }
+        // This writer's code made these actions, but they stand for a table that another writer made, so commit 0 names
+        // that writer.
+        for info in actions.iter_mut().filter_map(|action| action.get_mut("commitInfo")) {
+            info["engineInfo"] = json!(OTHER);
+        }
+        // Too few seeds draw a table whose dates the writer must not widen. The draws are from copies, so they do not
+        // change what each seed reaches.
+        if !refused && !iceberg && conforms && !Rng::seeded(self.apart.0.rotate_left(13)).chance(4) {
+            hold_times_as_dates(&mut actions, &earlier);
+        }
         self.put(0, &actions);
         // Another writer's commit could make a table the writer must refuse one it may write.
         if !refused && self.rng.chance(3) {
@@ -2022,8 +2389,13 @@ impl Run {
     /// Writes commit `version` of `actions` where none is, as another writer. False when one is.
     fn put(&self, version: i64, actions: &[Value]) -> bool {
         let body = actions.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
-        let path = Path::from(format!("tbl/_delta_log/{}", commit_name(version)));
-        let put = (self.table.store.inner).put_opts(&path, PutPayload::from(body.into_bytes()), PutMode::Create.into());
+        self.create(&commit_name(version), body.into_bytes())
+    }
+
+    /// Writes the log's file `name` where none is, as another writer. False when one is.
+    fn create(&self, name: &str, bytes: Vec<u8>) -> bool {
+        let path = Path::from(format!("tbl/_delta_log/{name}"));
+        let put = (self.table.store.inner).put_opts(&path, PutPayload::from(bytes), PutMode::Create.into());
         match self.table.runtime.block_on(put) {
             Ok(_) => true,
             Err(object_store::Error::AlreadyExists { .. }) => false,
@@ -2036,6 +2408,18 @@ impl Run {
         self.history.keys().next_back().copied().unwrap_or(-1)
     }
 
+    /// The table's column ids, when it maps columns and has no `maxColumnId`.
+    fn ids_without_max(&self) -> Option<Vec<i64>> {
+        let snapshot = self.load().ok()?;
+        let mapped = matches!(
+            schema::mapping_mode(&snapshot.protocol, &snapshot.metadata),
+            "name" | "id"
+        );
+        let counted = (snapshot.metadata.property("delta.columnMapping.maxColumnId")).is_some();
+        let schema = StructType::parse(&snapshot.metadata.schema_string).ok()?;
+        (mapped && !counted).then(|| ids(&schema))
+    }
+
     /// Opens the writer, as a destination start does, or reads the table again for the writer `from`, as the file
     /// writer does after a commit is refused as unfit. It arms a fault now and then, and returns whether it opened; a
     /// refusal must leave the log as it was.
@@ -2046,16 +2430,12 @@ impl Run {
         // A restart writes the batches again in files of their own.
         self.pending = None;
         let before = self.latest();
-        let no_max = self.load().is_ok_and(|s| {
-            matches!(s.metadata.property("delta.columnMapping.mode"), Some("name" | "id"))
-                && s.metadata.property("delta.columnMapping.maxColumnId").is_none()
-        });
+        let no_max = self.ids_without_max();
         let missing = self.load().is_err();
-        let by: Vec<&str> = self.partition_by.iter().map(String::as_str).collect();
         let opened = match from {
-            Some(mut committer) => committer.reopen(&self.partition_by).map(|()| committer),
+            Some(mut committer) => committer.reopen().map(|()| committer),
             None => (self.table)
-                .open_changing(&self.record, &by, &self.other_keys, self.changes)
+                .open_as(&self.record, &self.config)
                 .map_err(|e| e.to_string()),
         };
         // As the leader answers once the worker lists the table.
@@ -2067,7 +2447,7 @@ impl Run {
         self.harvest()?;
         match opened {
             // A table it may not change keeps its log, and one it may not create is refused for that.
-            _ if missing && !self.changes.auto_create => {
+            _ if missing && !self.config.changes.auto_create => {
                 let Err(why) = opened else {
                     return Err("the writer opened a missing table with auto-create off".into());
                 };
@@ -2081,22 +2461,22 @@ impl Run {
                 self.committer = None;
                 Ok(false)
             }
-            Ok(_) if !missing && !self.changes.evolve_schema && self.latest() != before => {
+            Ok(_) if !missing && !self.config.changes.evolve_schema && self.latest() != before => {
                 Err("the writer changed the table's schema with evolve schema off".into())
             }
             Err(why) if why.contains("`evolve schema` is off") => {
-                if self.changes.evolve_schema {
+                if self.config.changes.evolve_schema {
                     return Err(format!("refused for evolve schema, which is on: {why}"));
                 }
                 reach("evolve schema refused");
                 self.committer = None;
                 Ok(false)
             }
-            Ok(_) if no_max && self.latest() != before => {
+            Ok(_) if no_max.is_some() && self.ids_without_max() != no_max => {
                 Err("the writer gave a new column an id in a table without maxColumnId".to_string())
             }
             Ok(committer) => {
-                if no_max {
+                if no_max.is_some() {
                     reach("mapping without maxColumnId written");
                 }
                 written_as_held(&committer)?;
@@ -2107,8 +2487,10 @@ impl Run {
                 if let Some(default) = &self.default {
                     default.written(&committer)?;
                 }
-                self.default_changed = false;
+                self.opened_default = self.default_value();
+                self.date_kept(&committer)?;
                 self.committer = Some(committer);
+                self.ask(missing)?;
                 Ok(true)
             }
             Err(why) if self.latest() != before => Err(format!(
@@ -2125,8 +2507,61 @@ impl Run {
         }
     }
 
+    /// Reaches a table that lets its columns widen and has no feature for a time without a zone, opened for a time in a
+    /// column it has as a date.
+    fn date_kept(&self, committer: &DeltaCommitter) -> Result<(), String> {
+        let snapshot = self.load()?;
+        let DataType::Struct(fields, _) = &self.record else {
+            unreachable!("a record is a struct")
+        };
+        let kept = committer.schema.fields.iter().any(|column| {
+            matches!(&column.data_type, schema::Type::Primitive(p) if p == "date")
+                && !snapshot.metadata.partition_columns.contains(&column.name)
+                && fields
+                    .iter()
+                    .any(|(name, t)| *name == column.name && *t == DataType::DateTime)
+        });
+        let widens = snapshot.protocol.writes("typeWidening")
+            && snapshot.metadata.flag("delta.enableTypeWidening") == Some(true);
+        let iceberg = snapshot.metadata.flag("delta.enableIcebergCompatV2") == Some(true);
+        if kept && widens && !iceberg && self.config.changes.evolve_schema && !snapshot.protocol.reads("timestampNtz") {
+            reach("date kept without timestampNtz");
+        }
+        Ok(())
+    }
+
+    /// Asks the open table for the sort order that the rows name. `created` says whether the open made the table.
+    fn ask(&mut self, created: bool) -> Result<(), String> {
+        let columns = self.config.listed.sort_order.as_deref().unwrap_or_default();
+        if columns.is_empty() {
+            return Ok(());
+        }
+        let before = self.latest();
+        let committer = self.committer.as_mut().expect("the table is open");
+        if created && committer.order.applied().is_some() {
+            reach("created with a sort order");
+            self.clustering = clustering_columns(&committer.snapshot).unwrap();
+            if !self.clustering.is_empty() {
+                reach("created clustered");
+            }
+        }
+        let said = crate::logs::said(|| committer.ask(columns));
+        if said.iter().any(|(_, _, name, _)| name == "sort_order_set") {
+            reach("sort order set");
+        }
+        if said.iter().any(|(_, _, name, _)| name == "sort_order_kept") {
+            reach("sort order kept");
+        }
+        if !self.config.changes.evolve_schema && self.latest() != before {
+            return Err("the writer gave the table a sort order with evolve schema off".into());
+        }
+        self.harvest()
+    }
+
     fn arm(&mut self) {
-        let fault = *self.rng.pick(&[Fault::Lost, Fault::Dropped, Fault::Late]);
+        let fault = *self
+            .rng
+            .pick(&[Fault::Lost, Fault::Resent, Fault::Dropped, Fault::Late]);
         reach(format!("fault {fault:?}"));
         self.table.arm(fault);
     }
@@ -2148,6 +2583,11 @@ impl Run {
                 Err(e) => panic!("{e}"),
             }
         }
+    }
+
+    /// The value of the default of the column the record does not write.
+    fn default_value(&self) -> Option<ArrayRef> {
+        self.default.as_ref().map(|default| default.value.clone())
     }
 
     /// Commits the files that failed, or new ones, a fault armed now and then.
@@ -2172,7 +2612,11 @@ impl Run {
         *self.table.store.taken.lock() = None;
         self.harvest()?;
         // Files that leave out the default another writer gave a column no longer fit the table.
-        if committed.is_ok() && self.default_changed && self.latest() > before {
+        if committed.is_ok()
+            && !files.is_empty()
+            && self.default_value() != self.opened_default
+            && self.latest() > before
+        {
             return Err("a commit landed after another writer changed a column's default".into());
         }
         reach(match &committed {
@@ -2190,6 +2634,8 @@ impl Run {
                 for file in &files {
                     self.acked.insert(key(file));
                 }
+                // As the file writer does.
+                self.committer.as_mut().expect("checked above").ask(&[]);
             }
             // As the file writer does, but the fuzzer has no files to delete: the table is read again, and the batches
             // are written again.
@@ -2208,15 +2654,19 @@ impl Run {
     /// refused; any other must be taken.
     fn files(&mut self) -> Result<Vec<DataFile>, String> {
         let committer = self.committer.as_ref().expect("a writer is open");
+        // The file writer would refuse every row, because a file would have no column.
+        if committer.written.fields().is_empty() {
+            return Ok(Vec::new());
+        }
         let rows = 1 + self.rng.below(3);
-        let columns = top_level(&self.record, &self.other_keys);
+        let columns = top_level(&self.record, &self.config.other_keys);
         let mut pool = BufferPool::new();
         let mut built: Vec<(String, Column)> = Vec::new();
         let mut types: Vec<(String, DataType)> = Vec::new();
         for partition in &committer.partitions {
             let Some((name, t)) = columns
                 .iter()
-                .find(|(n, _)| *n == partition.name && self.other_keys != OtherKeys::Column(n.as_str().into()))
+                .find(|(n, _)| *n == partition.name && self.config.other_keys != OtherKeys::Column(n.as_str().into()))
             else {
                 continue;
             };
@@ -2232,7 +2682,7 @@ impl Run {
         // a string.
         let keyed = (self.default.as_ref())
             .filter(|d| d.delta == "string" && committer.partitions.iter().any(|p| p.name == d.name))
-            .filter(|_| self.other_keys == OtherKeys::Each && matches!(self.record, DataType::Struct(_, true)))
+            .filter(|_| self.config.other_keys == OtherKeys::Each && matches!(self.record, DataType::Struct(_, true)))
             .filter(|d| !columns.iter().any(|(n, _)| *n == d.name))
             .map(|d| d.name.clone());
         let mut keys: Vec<Option<&str>> = vec![None; rows];
@@ -2285,6 +2735,13 @@ impl Run {
                 Ok(p) => p,
                 Err(why) if why.contains("a key may hold") => {
                     reach("partition key too long");
+                    continue;
+                }
+                // This happens with a column that is not nullable and whose default is an empty string.
+                Err(why)
+                    if why.contains("Delta reads an empty partition value as null")
+                        && committer.partitions.iter().any(|p| !p.nullable) =>
+                {
                     continue;
                 }
                 // A value of the record's wider type that the table's narrower column cannot hold.
@@ -2373,9 +2830,13 @@ impl Run {
                 for _ in 0..record_count {
                     match computed.iter().try_for_each(|c| c.admit(&any)) {
                         Ok(()) => admitted += 1,
-                        Err(why) if why.contains("no value left in a long's range") => reach("identity exhausted"),
-                        Err(why) if why.contains("changed the identity column") => reach("identity changed refused"),
-                        Err(why) => return Err(format!("a row was refused its identity: {why}")),
+                        Err(Refused::Row(why)) if why.contains("no value left in a long's range") => {
+                            reach("identity exhausted")
+                        }
+                        Err(Refused::Unfit(why)) if why.contains("changed the identity column") => {
+                            reach("identity changed refused")
+                        }
+                        Err(why) => return Err(format!("a row was refused its identity: {why:?}")),
                     }
                 }
                 if admitted == 0 {
@@ -2395,7 +2856,10 @@ impl Run {
                 }
             }
             // The file is put, for compaction to read; its footer is given to the commit or not, by the draw.
-            let (bytes, footer) = parquet_file(&mut self.rng, &committer.written, record_count as usize);
+            let (bytes, footer) = parquet_file(&mut self.rng, &random_rows_schema(committer), record_count as usize);
+            let sorted = sorted_file(&bytes, &committer.order);
+            let sort_order = sorted.is_some().then(|| committer.order.clone());
+            let (bytes, footer) = sorted.unwrap_or((bytes, footer));
             let size_bytes = bytes.len() as u64;
             let object = Path::parse(&path).map_err(|e| e.to_string())?;
             let put = (self.table.store.inner).put_opts(&object, PutPayload::from(bytes), PutMode::Create.into());
@@ -2419,7 +2883,7 @@ impl Run {
                 record_count,
                 metadata,
                 sketches: Vec::new(),
-                sort_order: None,
+                sort_order,
             };
             self.ours.insert(
                 key(&file),
@@ -2427,7 +2891,7 @@ impl Run {
                     relative: file.path.trim_start_matches("tbl/").to_string(),
                     partition_values: Value::Object(partition_values),
                     clustering: (self.clustering.iter())
-                        .filter(|c| committer.written.field_with_name(c).is_ok())
+                        .filter(|c| committer.written.field_with_name(&c[0]).is_ok())
                         .cloned()
                         .collect(),
                     records: record_count,
@@ -2450,11 +2914,11 @@ impl Run {
     fn other_commit(&mut self) -> Result<(), String> {
         let snapshot = self.load()?;
         let mut metadata = snapshot.metadata.clone();
-        let mut schema = StructType::parse(&metadata.schema_string)?;
+        let mut schema = StructType::of(&snapshot.protocol, &metadata)?;
         let rng = &mut self.rng;
         let mut lines = vec![other_info(&snapshot)];
         // A column another writer may widen: one not partitioning a table that knows type widening.
-        let knows = (snapshot.protocol.writer_features.iter().flatten()).any(|f| f == "typeWidening");
+        let knows = snapshot.protocol.writes("typeWidening");
         let widenable = schema.fields.iter().position(|f| {
             let schema::Type::Primitive(p) = &f.data_type else {
                 return false;
@@ -2471,13 +2935,34 @@ impl Run {
                 .iter()
                 .position(|f| f.name == d.name && f.data_type == d.data_type())
         });
-        let vectors = (snapshot.protocol.writer_features.iter().flatten()).any(|f| f == "deletionVectors");
+        let vectors = snapshot.protocol.writes("deletionVectors");
         // A file whose rows took identity values is left out, since adding it again would give those values a second
         // time.
         let deletable: Vec<usize> = (0..self.other_files.len())
             .filter(|&i| !self.other_identity.contains_key(&file_key(&self.other_files[i], None)))
             .collect();
+        let sorts = self.config.listed.sort_order.is_some();
         match rng.below(12) {
+            _ if sorts && self.sorts.chance(8) => {
+                reach("other sort order");
+                let columns: Vec<&str> = schema.fields.iter().map(|f| f.physical_name()).collect();
+                let order = match self.sorts.below(6) {
+                    0 => {
+                        reach("other sort order unreadable");
+                        "a".to_string()
+                    }
+                    1 => {
+                        reach("other sort order removed");
+                        "[]".to_string()
+                    }
+                    2 if columns.len() > 1 => {
+                        json!([[self.sorts.pick(&columns)], [self.sorts.pick(&columns)]]).to_string()
+                    }
+                    _ => json!([[self.sorts.pick(&columns)]]).to_string(),
+                };
+                metadata.configuration.insert(sort::SORT_ORDER.into(), order);
+                lines.push(json!({"metaData": metadata}));
+            }
             // Drawn from a seed of its own, so the seeds reach what they reached before this move existed.
             _ if vectors && !deletable.is_empty() && self.apart.chance(3) => {
                 reach("other deletion vector");
@@ -2493,7 +2978,7 @@ impl Run {
                 let mut bytes = vec![1];
                 bytes.extend((vector.len() as u32).to_be_bytes());
                 bytes.extend(&vector);
-                bytes.extend([0; 4]);
+                bytes.extend(crc32fast::hash(&vector).to_be_bytes());
                 let name = format!("dv-{}.bin", crate::io::objects::object_id());
                 let key = Path::from(format!("tbl/{name}"));
                 let put = (self.table.store.inner).put_opts(&key, PutPayload::from(bytes), PutMode::Create.into());
@@ -2508,10 +2993,7 @@ impl Run {
             _ if defaulted.is_some() && rng.chance(8) => {
                 reach("other default change");
                 let field = &mut schema.fields[defaulted.expect("checked above")];
-                let was = self.default.as_ref().expect("checked above");
-                let changed = Defaulting::of(rng, &was.delta);
-                // A literal of the same value, `7` for `7S`, changes no row.
-                self.default_changed |= changed.value.to_data() != was.value.to_data();
+                let changed = Defaulting::of(rng, &self.default.as_ref().expect("checked above").delta);
                 field.metadata.insert("CURRENT_DEFAULT".into(), json!(changed.sql));
                 // A column another writer leaves null where the record writes no value can no longer be not nullable.
                 field.nullable = true;
@@ -2525,7 +3007,13 @@ impl Run {
             _ if identity.is_some() && rng.chance(10) => {
                 reach("other identity change");
                 let field = &mut schema.fields[identity.expect("checked above")];
-                field.metadata.insert("delta.identity.step".into(), json!(3));
+                // Keep the step's sign: with the other sign, the column would repeat values it already gave.
+                let step = field.metadata["delta.identity.step"]
+                    .as_i64()
+                    .expect("a step is a long");
+                field
+                    .metadata
+                    .insert("delta.identity.step".into(), json!(3 * step.signum()));
                 metadata.schema_string = schema.to_json();
                 lines.push(json!({"metaData": metadata}));
             }
@@ -2605,7 +3093,7 @@ impl Run {
                     nullable: true,
                     metadata: Map::new(),
                 };
-                if let Ok(Mapping::Name { max_column_id, .. }) = mapping(&metadata) {
+                if let Ok(Mapping::Name { max_column_id, .. }) = mapping(&snapshot.protocol, &metadata) {
                     // A table without maxColumnId has its highest id in its schema, as this other writer drops none.
                     let id = max_column_id.max(ids(&schema).into_iter().max().unwrap_or(0)) + 1;
                     field.metadata.insert("delta.columnMapping.id".into(), json!(id));
@@ -2689,15 +3177,80 @@ impl Run {
         Ok(())
     }
 
+    /// Another writer's compacted commit of some of the commits in the log.
+    fn other_compacted_commit(&mut self, rng: &mut Rng) -> Result<(), String> {
+        let latest = self.latest();
+        let commits: Vec<i64> = (self.history.keys().copied())
+            .filter(|&v| v < latest && matches!(self.log.get(&commit_name(v)), Ok(Some(_))))
+            .collect();
+        if commits.is_empty() {
+            return Ok(());
+        }
+        let first = *rng.pick(&commits);
+        // `below(n)` is less than n, so the last version is at most the newest.
+        let last = first + 1 + rng.below((latest - first) as usize) as i64;
+        if self.create(&compacted_name(first, last), reconciled(&self.log, first, last)?.0) {
+            reach("other compacted commit");
+        }
+        self.harvest()
+    }
+
     /// Another writer's checkpoint of the table as it reads it now.
     fn other_checkpoint(&mut self) -> Result<(), String> {
         let snapshot = self.load()?;
         // A checkpoint the table's properties keep from being written is no concern here: the log reads without it.
         // That checkpoint cleans no log, so a log cleaned is this writer's doing, and `finish` can tell whether it may
         // have been.
-        reach("other checkpoint");
-        let _ = checkpoint::write(&self.log, &snapshot);
+        // Its sidecars are full at once, so its next checkpoint can keep them.
+        if let Ok(written) = checkpoint::write_split(&self.log, &snapshot, self.config.compression, 1) {
+            reach("other checkpoint");
+            self.put_unknown_fields(&written.files[0].name)?;
+        }
         Ok(())
+    }
+
+    /// Adds to the actions of the checkpoint `name` a field the protocol does not name. Adds typed statistics and
+    /// partition values too, of types this writer does not write, where the checkpoint has none.
+    fn put_unknown_fields(&self, name: &str) -> Result<(), String> {
+        let (bytes, _held) = self.log.get(name)?.ok_or_else(|| format!("{name} is gone"))?;
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
+            .and_then(|b| b.build())
+            .map_err(|e| format!("{name}: {e}"))?;
+        let mut writer: Option<ArrowWriter<Vec<u8>>> = None;
+        for batch in reader {
+            let batch = batch.map_err(|e| format!("{name}: {e}"))?;
+            let rows = batch.num_rows();
+            let typed: Vec<(&str, ArrayRef)> = vec![
+                ("at", Arc::new(TimestampMillisecondArray::from(vec![1; rows]))),
+                ("day", Arc::new(Date32Array::from(vec![1; rows]))),
+                ("price", Arc::new(Decimal128Array::from(vec![1; rows]))),
+                ("ratio", Arc::new(Float64Array::from(vec![1.5; rows]))),
+            ];
+            let typed: ArrayRef = Arc::new(StructArray::try_from(typed).unwrap());
+            let schema = batch.schema();
+            let columns = schema.fields().iter().zip(batch.columns()).map(|(action, column)| {
+                let (fields, mut values, nulls) = column.as_struct().clone().into_parts();
+                let mut fields = fields.to_vec();
+                let unknown: &[&str] = match action.name().as_str() {
+                    "add" => &["stats_parsed", "partitionValues_parsed", "unknown"],
+                    _ => &["unknown"],
+                };
+                for name in unknown
+                    .iter()
+                    .filter(|name| column.as_struct().column_by_name(name).is_none())
+                {
+                    fields.push(Arc::new(Field::new(*name, typed.data_type().clone(), true)));
+                    values.push(typed.clone());
+                }
+                let wider: ArrayRef = Arc::new(StructArray::new(fields.into(), values, nulls));
+                (action.name().clone(), wider, true)
+            });
+            let wider = RecordBatch::try_from_iter_with_nullable(columns).unwrap();
+            let writer = writer.get_or_insert_with(|| ArrowWriter::try_new(Vec::new(), wider.schema(), None).unwrap());
+            writer.write(&wider).unwrap();
+        }
+        let bytes = writer.expect("a checkpoint has a row").into_inner().unwrap();
+        self.log.put(name, bytes).map(drop)
     }
 
     /// Reads what the log holds now: each new commit is kept, each kept one must be unchanged, and each new
@@ -2726,12 +3279,34 @@ impl Run {
             }
         }
         for entry in &entries {
+            if let Name::Compacted(first, last) = Name::of(&entry.name)
+                && self.compacted.insert((first, last))
+            {
+                reach("compacted commit checked");
+                let mut read = self.replay(first - 1)?;
+                self.log.lines(&entry.name, |line| {
+                    read.apply(Action::parse(line)?);
+                    Ok(())
+                })?;
+                let replayed = self.replay(last)?;
+                if read != replayed {
+                    return Err(format!(
+                        "{} gives {read:?}, and the commits to {last} replay to {replayed:?}",
+                        entry.name
+                    ));
+                }
+            }
+        }
+        for entry in &entries {
             if let Name::Checkpoint(version) = Name::of(&entry.name)
                 && self.checked.insert(entry.name.clone())
             {
                 reach("checkpoint checked");
                 let read = self.read_checkpoint(&entry.name, entry.size)?;
-                let replayed = self.replay(version)?;
+                let mut replayed = self.replay(version)?;
+                if statistics_as(&replayed) == (false, false) {
+                    replayed.files.values_mut().for_each(|(_, records)| *records = None);
+                }
                 if read != replayed {
                     return Err(format!(
                         "checkpoint {version} holds {read:?}, and the commits to it replay to {replayed:?}"
@@ -2757,27 +3332,57 @@ impl Run {
         Ok(replay)
     }
 
-    /// The state a classic checkpoint holds.
-    fn read_checkpoint(&self, name: &str, size: u64) -> Result<Replay, String> {
+    /// The state a checkpoint has, in its one top-level file and its sidecars.
+    fn read_checkpoint(&mut self, name: &str, size: u64) -> Result<Replay, String> {
         let mut replay = Replay::default();
+        let (mut files, mut v2) = (vec![name.to_string()], false);
         for action in checkpoint::top_level(&self.log, name, size)? {
-            replay.apply(action);
+            match action {
+                Action::Sidecar(sidecar) => files.push(checkpoint::sidecar_name(&sidecar.path)),
+                Action::CheckpointMetadata(_) => v2 = true,
+                action => replay.apply(action),
+            }
         }
-        let (bytes, _held) = self.log.get(name)?.ok_or_else(|| format!("{name} is gone"))?;
-        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
-            .and_then(|b| b.build())
-            .map_err(|e| format!("{name}: {e}"))?;
-        for batch in reader {
+        if v2 != replay.asks_v2() {
+            return Err(format!("{name} is a V2 checkpoint: {v2}"));
+        }
+        if v2 {
+            reach("V2 checkpoint checked");
+        }
+        if files[1..].iter().any(|sidecar| !self.sidecars.insert(sidecar.clone())) {
+            reach("sidecar in two checkpoints");
+        }
+        let mut batches = Vec::new();
+        for file in &files {
+            let (bytes, _held) = self.log.get(file)?.ok_or_else(|| format!("{file} is gone"))?;
+            let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
+                .and_then(|b| b.build())
+                .map_err(|e| format!("{file}: {e}"))?;
+            batches.extend(reader);
+        }
+        for batch in batches {
             let batch = batch.map_err(|e| format!("{name}: {e}"))?;
             for (column, add) in [("add", true), ("remove", false)] {
                 let Some(actions) = batch.column_by_name(column) else {
                     continue;
                 };
-                for row in (0..batch.num_rows()).filter(|&row| actions.is_valid(row)) {
-                    let action = checkpoint::to_json(actions, row)?;
+                let unknown = actions.as_struct().column_by_name("unknown").is_some();
+                let holds = |name: &str| actions.as_struct().column_by_name(name).is_some();
+                let form = (holds("stats"), holds("stats_parsed"));
+                if add && !unknown && form != statistics_as(&replay) {
+                    return Err(format!("{name} holds statistics as JSON and typed: {form:?}"));
+                }
+                for action in checkpoint::to_json(actions)?.iter().filter(|action| !action.is_null()) {
                     let path = action["path"].as_str().ok_or("a file action has no path")?;
                     let dv: Option<DeletionVector> = serde_json::from_value(action["deletionVector"].clone()).ok();
-                    replay.files.insert(file_key(path, dv.as_ref()), add);
+                    let typed = action["stats_parsed"]["numRecords"].as_i64();
+                    let records = match (records(&action["stats"]), typed) {
+                        (Some(json), Some(typed)) if json != typed => {
+                            return Err(format!("{name} adds {path} with {json} rows and with {typed}"));
+                        }
+                        (json, typed) => json.or(typed).filter(|_| add),
+                    };
+                    replay.files.insert(file_key(path, dv.as_ref()), (add, records));
                 }
             }
         }
@@ -2867,6 +3472,83 @@ impl Run {
         Ok(())
     }
 
+    /// This writer gives a sort order only to a table that has none and is not clustered, and only with evolve schema on.
+    /// Each file it tags holds its rows in the order its tag names.
+    fn check_sort_order(&self) -> Result<(), String> {
+        let mut held: Option<Value> = None;
+        for (version, bytes) in &self.history {
+            let actions: Vec<Value> = (std::str::from_utf8(bytes).unwrap().lines())
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            let ours = actions.iter().any(|a| a["commitInfo"]["engineInfo"] == "smeltr");
+            if let Some(metadata) = actions.iter().find_map(|a| a.get("metaData")) {
+                let order = metadata["configuration"].get(sort::SORT_ORDER).cloned();
+                if ours && *version > 0 && order != held {
+                    let allowed = held.is_none() && self.clustering.is_empty() && self.config.changes.evolve_schema;
+                    if !allowed {
+                        return Err(format!("commit {version} changes the sort order {held:?} to {order:?}"));
+                    }
+                }
+                held = order;
+            }
+            if held.is_some() && !self.clustering.is_empty() {
+                reach("sort order on a clustered table");
+            }
+            if !self.clustering.is_empty() {
+                let by = json!(self.clustering).to_string();
+                for add in actions.iter().filter_map(|a| a.get("add")) {
+                    // Another writer's copy of a file keeps what the file's add action said.
+                    if ours && add["clusteringProvider"] == sort::CLUSTERING_PROVIDER {
+                        if add["dataChange"] != false || add["tags"][sort::SORT_ORDER] != by {
+                            return Err(format!("commit {version} names itself the clustering provider: {add}"));
+                        }
+                        reach("file clustered by compaction");
+                    }
+                    match add["tags"].get(sort::SORT_ORDER) {
+                        Some(tag) if *tag == by => reach("file sorted by the clustering columns"),
+                        Some(tag) => return Err(format!("commit {version} sorts a table clustered by {by} by {tag}")),
+                        None => {}
+                    }
+                }
+            }
+            for add in actions.iter().filter_map(|a| a.get("add")) {
+                let Some(tag) = add["tags"].get(sort::SORT_ORDER) else {
+                    continue;
+                };
+                let paths: Vec<Vec<String>> =
+                    serde_json::from_str(tag.as_str().unwrap_or_default()).map_err(|e| format!("{tag}: {e}"))?;
+                let key = |names| SortKey {
+                    names,
+                    options: arrow_schema::SortOptions::new(false, true),
+                    transform: None,
+                };
+                let order = SortOrder {
+                    id: 0,
+                    keys: paths.into_iter().map(key).collect(),
+                };
+                let relative = decoded(add["path"].as_str().unwrap_or_default(), false).unwrap_or_default();
+                let path = Path::parse(format!("tbl/{relative}")).map_err(|e| e.to_string())?;
+                let file = (self.table.runtime)
+                    .block_on(async { self.table.store.inner.get(&path).await?.bytes().await })
+                    .map_err(|e| e.to_string())?;
+                let rows = rows_of(file);
+                // Sorting keeps rows of one key as they were, so it changes nothing only where the rows are in order.
+                let mut sorted = Vec::new();
+                Sorter::new(&order, &rows.schema())?.sort(std::slice::from_ref(&rows), |batch| sorted.push(batch))?;
+                if arrow_select::concat::concat_batches(&rows.schema(), &sorted).unwrap() != rows {
+                    return Err(format!(
+                        "commit {version} adds {relative}, which is not in its order {tag}"
+                    ));
+                }
+                reach("sorted file checked");
+                if add["dataChange"] == json!(false) {
+                    reach("sorted file compacted");
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Each schema this writer commits keeps every column's earlier type changes, and changes a column's type only
     /// where the table lets it widen: to a type the protocol allows, recorded after the earlier changes.
     fn check_type_changes(&self) -> Result<(), String> {
@@ -2877,20 +3559,26 @@ impl Run {
                 .collect();
             let ours = actions.iter().any(|a| a["commitInfo"]["engineInfo"] == "smeltr");
             let changed = actions.iter().find_map(|a| a.get("metaData"));
-            if let (true, Some(changed), Some(before)) = (ours, changed, metadata["schemaString"].as_str()) {
+            if let (true, Some(changed), true) = (ours, changed, metadata.is_object()) {
+                // Without the physical names and ids that a table which maps no columns ignores, and a commit drops.
+                let before = StructType::of(
+                    &serde_json::from_value(protocol.clone()).unwrap(),
+                    &serde_json::from_value(metadata.clone()).unwrap(),
+                )?
+                .to_json();
                 let fields = |schema: &str| {
-                    let schema: Value = serde_json::from_str(schema).unwrap();
-                    schema["fields"].as_array().cloned().unwrap_or_default()
+                    let mut fields = BTreeMap::new();
+                    fields_by_path(&mut serde_json::from_str(schema).unwrap(), "", &mut fields);
+                    fields
                 };
                 let widens = (protocol["writerFeatures"].as_array())
                     .is_some_and(|f| f.contains(&json!("typeWidening")))
                     && metadata["configuration"]["delta.enableTypeWidening"] == "true";
                 let after = fields(changed["schemaString"].as_str().unwrap());
-                for old in fields(before) {
-                    let Some(new) = after.iter().find(|f| f["name"] == old["name"]) else {
-                        continue;
+                for (name, old) in fields(&before) {
+                    let Some(new) = after.get(&name) else {
+                        return Err(format!("commit {version} drops {name}"));
                     };
-                    let name = &old["name"];
                     let (was, kept) = (type_changes(&old), type_changes(new));
                     if !kept.starts_with(&was) {
                         return Err(format!("commit {version} loses {name}'s type changes {was:?}"));
@@ -2911,9 +3599,13 @@ impl Run {
                             _ => return Err(format!("commit {version} changes {name} from {from} to {to}")),
                         },
                     };
-                    let partition = (metadata["partitionColumns"].as_array()).is_some_and(|p| p.contains(name));
+                    let partition = (metadata["partitionColumns"].as_array()).is_some_and(|p| p.contains(&json!(name)));
                     let iceberg = metadata["configuration"]["delta.enableIcebergCompatV2"] == "true";
-                    if !widens || partition || !widens_to(from, to) || (iceberg && from == "date") {
+                    let lists = |features: &str| {
+                        (protocol[features].as_array()).is_some_and(|f| f.contains(&json!("timestampNtz")))
+                    };
+                    let unlisted = to == "timestamp_ntz" && !(lists("readerFeatures") && lists("writerFeatures"));
+                    if !widens || partition || !widens_to(from, to) || (iceberg && from == "date") || unlisted {
                         return Err(format!("commit {version} changes {name} from {from} to {to}"));
                     }
                     let mut change = json!({"fromType": from, "toType": to});
@@ -2927,6 +3619,9 @@ impl Run {
                         ));
                     }
                     reach("widened");
+                    if from == "date" {
+                        reach("date widened to a time");
+                    }
                 }
             }
             for action in &actions {
@@ -2977,7 +3672,7 @@ impl Run {
     /// row's, and this writer's files hold one for each column the record does not write. This writer's commits never
     /// lower a mark.
     fn check_identity(&self) -> Result<(), String> {
-        let written: Vec<String> = (top_level(&self.record, &self.other_keys).into_iter())
+        let written: Vec<String> = (top_level(&self.record, &self.config.other_keys).into_iter())
             .map(|(n, _)| n)
             .collect();
         let mut seen: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
@@ -3082,7 +3777,7 @@ impl Run {
             held += matches!(Name::of(&e.name), Name::Commit(_)) as i64;
             true
         })?;
-        match (held <= latest, self.changes.maintain_table && self.assigned) {
+        match (held <= latest, self.config.changes.maintain_table && self.assigned) {
             (true, false) => return Err("the log was cleaned, and this worker may not maintain the table".into()),
             (true, true) => reach("log cleaned"),
             (false, false) if !self.assigned => reach("table not assigned"),
@@ -3098,6 +3793,7 @@ impl Run {
         }
         self.check_row_ids()?;
         self.check_type_changes()?;
+        self.check_sort_order()?;
         self.check_identity()?;
         self.check_in_commit_timestamps()?;
         let replayed = self.replay(latest)?;
@@ -3105,10 +3801,37 @@ impl Run {
             protocol: Some(serde_json::to_value(&snapshot.protocol).unwrap()),
             metadata: Some(serde_json::to_value(&snapshot.metadata).unwrap()),
             txns: snapshot.txns.iter().map(|(app, t)| (app.clone(), t.version)).collect(),
+            domains: (snapshot.domains.iter())
+                .map(|(name, d)| (name.clone(), d.configuration.clone()))
+                .collect(),
             files: replayed.files.clone(),
         };
         if loaded != replayed {
             return Err(format!("the log loads as {loaded:?}, and replays to {replayed:?}"));
+        }
+        if !snapshot.compacted.0.is_empty() {
+            reach("table read from a compacted commit");
+        }
+        let live: BTreeSet<&String> = (replayed.files.iter())
+            .filter(|(_, (add, _))| *add)
+            .map(|(key, _)| key)
+            .collect();
+        // Each file's last action since the checkpoint, and then the checkpoint's files that none of them is of.
+        let mut last = BTreeMap::new();
+        each_since(&self.log, &snapshot, |action| {
+            last.insert(action.key.clone(), action.add);
+            Ok(())
+        })?;
+        checkpoint::for_each_live(&self.log, &snapshot, |file, _| {
+            last.entry(file_key(&file.path, file.deletion_vector.as_ref()))
+                .or_insert(true);
+            Ok(())
+        })?;
+        let read: BTreeSet<&String> = last.iter().filter(|(_, add)| **add).map(|(key, _)| key).collect();
+        if read != live {
+            return Err(format!(
+                "the table reads the files {read:?}, and its commits replay to {live:?}"
+            ));
         }
 
         let mut added: BTreeMap<String, usize> = BTreeMap::new();
@@ -3133,10 +3856,11 @@ impl Run {
                             }
                             if let Some(stats) = add["stats"].as_str() {
                                 let stats: Value = serde_json::from_str(stats).unwrap();
-                                if let Some(c) = (expected.clustering.iter()).find(|c| stats["nullCount"][c].is_null())
+                                if let Some(c) = (expected.clustering.iter())
+                                    .find(|c| c.iter().fold(&stats["nullCount"], |at, name| &at[name]).is_null())
                                 {
                                     return Err(format!(
-                                        "commit {version} adds {key} with no stats for its clustering column {c}"
+                                        "commit {version} adds {key} with no stats for its clustering column {c:?}"
                                     ));
                                 }
                                 if !expected.clustering.is_empty() {
@@ -3174,8 +3898,9 @@ impl Run {
             }
         }
         self.check_compacted_rows()?;
+        self.read_back(&snapshot, &replayed)?;
         for key in &self.acked {
-            let live = replayed.files.get(key) == Some(&true) || compacted.contains(key);
+            let live = matches!(replayed.files.get(key), Some((true, _))) || compacted.contains(key);
             if added.get(key) != Some(&1) || !live {
                 return Err(format!("{key} was acknowledged and is not in the table once"));
             }
@@ -3198,7 +3923,7 @@ impl Run {
                 .collect();
             // Each partition's rows before the compaction less those after it.
             let mut lost: BTreeMap<String, i64> = BTreeMap::new();
-            let mut groups = 0;
+            let (mut groups, mut removed) = (0, BTreeMap::<String, (usize, usize)>::new());
             for line in &lines {
                 if let Some(remove) = line.get("remove").filter(|r| r["dataChange"] == json!(false)) {
                     let path = remove["path"].as_str().unwrap_or_default();
@@ -3210,6 +3935,9 @@ impl Run {
                         reach("compacted after a deletion vector");
                     }
                     *lost.entry(remove["partitionValues"].to_string()).or_default() += rows - deleted;
+                    let (files, worn) = removed.entry(remove["partitionValues"].to_string()).or_default();
+                    *files += 1;
+                    *worn += (deleted > 0) as usize;
                 }
                 if let Some(add) = line.get("add").filter(|a| a["dataChange"] == json!(false)) {
                     let rows =
@@ -3220,6 +3948,10 @@ impl Run {
             }
             if groups > 1 {
                 reach("several groups in one commit");
+            }
+            // One file is rewritten alone for its deleted rows, or to sort it.
+            if removed.values().any(|files| *files == (1, 1)) {
+                reach("one file compacted for its deleted rows");
             }
             if let Some((partition, rows)) = lost.iter().find(|(_, rows)| **rows != 0) {
                 return Err(format!("commit {version} compacts {partition} and loses {rows} rows"));
@@ -3234,6 +3966,243 @@ impl Run {
         }
         Ok(())
     }
+}
+
+impl Run {
+    /// Delta's own reader reads the table as the commits leave it, through its newest checkpoint and the compacted
+    /// commits after it, and from the commits alone. It may refuse the table only for a reason
+    /// that `refused_by_delta` knows.
+    fn read_back(&self, snapshot: &Snapshot, replayed: &Replay) -> Result<(), String> {
+        let through_checkpoint = self.table.store.objects();
+        let from_commits = self.without_checkpoints(&through_checkpoint);
+        for (how, store) in [
+            ("through its checkpoint", &through_checkpoint),
+            ("from its commits", &from_commits),
+        ] {
+            let read = match delta_read_back::read(store, "s3://b/tbl/", snapshot.version) {
+                Ok(read) => read,
+                Err(why) => return self.refused_by_delta(&from_commits, snapshot.version, &why),
+            };
+            let err = |why: String| format!("delta_kernel reads the table {how}, and {why}");
+            let schema: Value = serde_json::from_str(&snapshot.metadata.schema_string).unwrap();
+            if read.schema != schema {
+                return Err(err(format!("its schema is {}, not {schema}", read.schema)));
+            }
+            let mut live: BTreeMap<&str, Option<i64>> = (replayed.files.iter())
+                .filter(|(_, (add, _))| *add)
+                .map(|(key, (_, records))| (key.split('\0').next().unwrap_or_default(), *records))
+                .collect();
+            // A checkpoint may leave the statistics out.
+            if statistics_as(replayed) == (false, false) {
+                for (path, records) in &mut live {
+                    *records = records.filter(|_| read.files.get(*path).is_some_and(Option::is_some));
+                }
+            }
+            let files: BTreeMap<&str, Option<i64>> = (read.files.iter())
+                .map(|(path, records)| (path.as_str(), *records))
+                .collect();
+            if files != live {
+                return Err(err(format!(
+                    "its live files and their rows are {files:?}, not {live:?}"
+                )));
+            }
+            let expected = self.rows(snapshot)?;
+            let rows = kernel_rows(&read.rows, &StructType::of(&snapshot.protocol, &snapshot.metadata)?)?;
+            if rows != expected {
+                let extra: Vec<_> = rows.iter().filter(|r| !expected.contains(r)).take(3).collect();
+                let lost: Vec<_> = expected.iter().filter(|r| !rows.contains(r)).take(3).collect();
+                return Err(err(format!(
+                    "it has {} rows, not {}: {extra:?} and not {lost:?}",
+                    rows.len(),
+                    expected.len()
+                )));
+            }
+            reach("read back by delta_kernel");
+            if !rows.is_empty() {
+                reach("rows read back by delta_kernel");
+            }
+            if replayed.files.iter().any(|(key, (add, _))| *add && key.contains('\0')) {
+                reach("deletion vector read back by delta_kernel");
+            }
+        }
+        if !snapshot.compacted.0.is_empty() {
+            reach("compacted commit read back by delta_kernel");
+        }
+        Ok(())
+    }
+
+    /// The table's files in `objects`, with every commit the log ever had and no checkpoint.
+    fn without_checkpoints(&self, objects: &BTreeMap<String, Bytes>) -> BTreeMap<String, Bytes> {
+        let files = (objects.iter())
+            .filter(|(key, _)| !key.contains("_delta_log/"))
+            .map(|(key, bytes)| (key.clone(), bytes.clone()));
+        let commits = (self.history.iter()).map(|(version, bytes)| {
+            (
+                format!("tbl/_delta_log/{}", commit_name(*version)),
+                Bytes::from(bytes.clone()),
+            )
+        });
+        files.chain(commits).collect()
+    }
+
+    /// Err unless `delta_kernel` refuses the table for a reason known here: a gap in `delta_kernel`, or something
+    /// another writer did that the Delta protocol does not allow.
+    fn refused_by_delta(&self, commits: &BTreeMap<String, Bytes>, latest: i64, why: &str) -> Result<(), String> {
+        // The versions after the last one that `delta_kernel` reads. The oldest is the commit it refuses.
+        let blamed = (0..=latest).rev().map_while(|version| {
+            let refusal = delta_read_back::read(commits, "s3://b/tbl/", version).err()?;
+            Some((version, refusal))
+        });
+        let Some((version, first)) = blamed.last() else {
+            return Err(format!(
+                "delta_kernel reads the commits, and not the newest checkpoint: {why}"
+            ));
+        };
+        let commit = String::from_utf8_lossy(&self.history[&version]);
+        let ours = !commit.contains(&format!(r#""engineInfo":"{OTHER}""#));
+        reach(match () {
+            _ if delta_read_back::far_year(&first) => "far partition year refused by delta_kernel",
+            _ if !ours && first.contains("does not have any columns") => "table of no columns refused by delta_kernel",
+            _ if !ours && delta_read_back::not_allowed(&first) => "another writer's table refused by delta_kernel",
+            _ => return Err(format!("delta_kernel refuses commit {version}: {first}")),
+        });
+        Ok(())
+    }
+
+    /// Every row of the table's live files, each as its columns' JSON, in order.
+    fn rows(&self, snapshot: &Snapshot) -> Result<Vec<String>, String> {
+        use object_store::ObjectStoreExt;
+        let mut live: BTreeMap<String, Value> = BTreeMap::new();
+        for commit in self.history.values() {
+            for line in std::str::from_utf8(commit).unwrap().lines() {
+                if let Action::File(f) = Action::parse(line)? {
+                    match f.add {
+                        true => live.insert(f.key, serde_json::from_str(f.json.get()).unwrap()),
+                        false => live.remove(&f.key),
+                    };
+                }
+            }
+        }
+        let schema = StructType::of(&snapshot.protocol, &snapshot.metadata)?;
+        let mut rows = Vec::new();
+        for add in live.values() {
+            let path = decoded(add["path"].as_str().unwrap(), false).ok_or("an add's path is no URL")?;
+            let store = &self.table.store.inner;
+            let bytes = (self.table.runtime).block_on(async {
+                store
+                    .get(&Path::parse(format!("tbl/{path}")).unwrap())
+                    .await?
+                    .bytes()
+                    .await
+            });
+            let bytes = bytes.map_err(|e| format!("{path}: {e}"))?;
+            let mut kept = Vec::new();
+            for held in delta_read_back::file_rows(bytes).map_err(|e| format!("{path}: {e}"))? {
+                let mut row = Map::new();
+                for field in &schema.fields {
+                    let name = field.physical_name();
+                    if snapshot.metadata.partition_columns.contains(&field.name) {
+                        let text = add["partitionValues"][name].as_str().unwrap_or_default();
+                        row.insert(field.name.clone(), partition_json(&field.data_type, text));
+                    } else if let Some(value) = held.get(name) {
+                        let value = as_read(value, &field.data_type, StructField::physical_name);
+                        row.insert(field.name.clone(), value);
+                    }
+                }
+                kept.push(row);
+            }
+            // The file with a deletion vector is another writer's, whose rows are all alike.
+            kept.truncate(kept.len() - add["deletionVector"]["cardinality"].as_u64().unwrap_or(0) as usize);
+            rows.extend(kept.into_iter().map(row_text));
+        }
+        rows.sort();
+        Ok(rows)
+    }
+}
+
+/// The rows `delta_kernel` read from the table with `schema`, as [`Run::rows`] gives them.
+fn kernel_rows(read: &[Map<String, Value>], schema: &StructType) -> Result<Vec<String>, String> {
+    let mut rows = Vec::new();
+    for row in read {
+        let mut held = Map::new();
+        for field in &schema.fields {
+            let value = (row.get(&field.name)).ok_or_else(|| format!("delta_kernel reads no {}", field.name))?;
+            held.insert(field.name.clone(), as_read(value, &field.data_type, |f| &f.name));
+        }
+        rows.push(row_text(held));
+    }
+    rows.sort();
+    Ok(rows)
+}
+
+/// A row as text, without its nulls.
+fn row_text(mut row: Map<String, Value>) -> String {
+    row.retain(|_, value| !value.is_null());
+    Value::Object(row).to_string()
+}
+
+/// `value`, whose struct fields go by `name`, as a value of the table's type `t` under the table's own names. A value
+/// that a file has in a narrower type equals the same value in the wider type.
+fn as_read(value: &Value, t: &schema::Type, name: fn(&StructField) -> &str) -> Value {
+    match (value, t) {
+        (Value::Object(object), schema::Type::Struct(of)) => {
+            let fields = of.fields.iter().filter_map(|f| {
+                let value = object.get(name(f)).filter(|v| !v.is_null())?;
+                Some((f.name.clone(), as_read(value, &f.data_type, name)))
+            });
+            Value::Object(fields.collect())
+        }
+        (Value::Object(object), schema::Type::Map { value: of, .. }) => {
+            Value::Object(object.iter().map(|(k, v)| (k.clone(), as_read(v, of, name))).collect())
+        }
+        (Value::Array(items), schema::Type::Array { element, .. }) => {
+            items.iter().map(|v| as_read(v, element, name)).collect()
+        }
+        (Value::Null, _) => Value::Null,
+        (value, schema::Type::Primitive(p)) => primitive_as_read(p, value),
+        (value, _) => value.clone(),
+    }
+}
+
+/// `value` of the type `p`, one JSON for each value.
+fn primitive_as_read(p: &str, value: &Value) -> Value {
+    match (p, value) {
+        // A 32-bit float's JSON is the shortest text that reads as it, and differs from that of the same value as a
+        // 64-bit float: a number with such a text is taken as the 32-bit float a file had before its column widened.
+        ("float" | "double", Value::Number(n)) => {
+            let (wide, narrow) = (n.as_f64().unwrap_or_default(), n.as_f64().unwrap_or_default() as f32);
+            json!(if narrow.to_string() == wide.to_string() {
+                f64::from(narrow)
+            } else {
+                wide
+            })
+        }
+        ("timestamp" | "timestamp_ntz", Value::String(text)) => {
+            let time = text.trim_end_matches('Z').replace(' ', "T");
+            match time.split_once('.') {
+                Some((seconds, fraction)) => {
+                    json!(format!("{seconds}.{}", fraction.trim_end_matches('0')).trim_end_matches('.'))
+                }
+                None if time.contains('T') => json!(time),
+                None => json!(format!("{time}T00:00:00")),
+            }
+        }
+        _ => value.clone(),
+    }
+}
+
+/// The value of the partition column of type `t` whose text in the log is `text`.
+fn partition_json(t: &schema::Type, text: &str) -> Value {
+    let schema::Type::Primitive(p) = t else {
+        unreachable!("a partition column is primitive")
+    };
+    let value = match p.as_str() {
+        _ if text.is_empty() => Value::Null,
+        "string" | "date" | "timestamp" | "timestamp_ntz" => json!(text),
+        "float" | "double" => text.parse::<f64>().map_or(Value::Null, |v| json!(v)),
+        _ => serde_json::from_str(text).unwrap_or(json!(text)),
+    };
+    primitive_as_read(p, &value)
 }
 
 /// The key the log knows `file` by.

@@ -268,7 +268,6 @@ fn pebble_issues_over_tls_alpn_01_and_renews_over_http_01() {
             .iter()
             .any(|n| n == NAME)
     );
-    assert_eq!(certificates["restartRequired"], false);
     let issuing = certificates["authority"]["fingerprint"].as_str().unwrap().to_string();
     let first = certificates["served"]["fingerprint"].as_str().unwrap().to_string();
     let (_, acme) = leader.call("GET", "/api/settings/tls/acme", None);
@@ -414,8 +413,6 @@ fn pebble_issues_over_dns_01_and_every_record_is_removed() {
         &[],
     )
     .unwrap();
-    // No socket here: what is on disk is taken as served, as a leader's socket would have taken it.
-    tls::socket_took(&tls_dir, tls::disk_generation(&tls_dir));
     let settings = acme::Settings {
         enabled: true,
         directory: pebble.directory.clone(),

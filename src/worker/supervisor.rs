@@ -7,6 +7,7 @@ use crate::config_file::LoadedSystem;
 use crate::core::time::now_millis;
 use crate::format::bytes_text::BytesForm;
 use crate::heartbeat::{self, HeartbeatClient, HeartbeatRequest};
+use crate::io::secrets::Named;
 use crate::leader::git::{ContentId, content_id};
 use crate::metrics::Metrics;
 use crate::sync::{Condvar, Mutex};
@@ -36,10 +37,6 @@ const IDLE_POLL: Duration = Duration::from_millis(250);
 /// nothing about it.
 const REDEPLOY_RETRY_MIN: Duration = Duration::from_secs(1);
 const REDEPLOY_RETRY_MAX: Duration = Duration::from_secs(60);
-
-/// How long a target may go on being refused before the refusal is logged at error. Long enough for a secret version
-/// a commit names to reach this worker, which a rotation races.
-const REFUSAL_ERROR_AFTER: Duration = Duration::from_secs(30);
 
 /// What a worker is, apart from whatever it happens to be running.
 ///
@@ -99,7 +96,8 @@ pub(crate) struct Supervisor {
     resources: Mutex<crate::resources::Sampler>,
     /// What the leader lists, and the invitations waiting for the deployer. With a runtime running, the runtime
     /// decides -- it is what knows which sources it reads, and a second consumer opened here against one would be
-    /// two on one source -- except for a session this process still holds, which stays here.
+    /// two on one source -- except for a session this process still holds, which stays here. While the runtime stops, a
+    /// new capture that reads its source itself is served here.
     invitations: Mutex<Invitations>,
     /// Capture reports waiting for the leader.
     outbox: Mutex<super::outbox::Outbox>,
@@ -121,11 +119,11 @@ pub(crate) struct Supervisor {
     enrolled_again_at: Mutex<Option<Instant>>,
     /// The last directive this worker took, by id. Every beat names it, so the leader stops repeating it.
     took: Mutex<Option<String>>,
-    /// Set by the heartbeat when the leader asks for a restart, or when a certificate the running deployment
-    /// presents arrives at a new version, and acted on by the deployer, for the reason `offline_stop` is.
+    /// Set by the heartbeat when the leader asks for a restart, or when a credential or certificate the running
+    /// deployment names arrives, and acted on by the deployer, for the reason `offline_stop` is.
     restart_due: AtomicBool,
-    /// The certificates the running deployment presents, by name: a new version of one restarts it.
-    presenting: Mutex<Vec<String>>,
+    /// The credentials and certificates the running deployment names. One of them arriving restarts it.
+    named: Mutex<Named>,
     /// The single-worker sources the leader assigns to this worker, and what the running runtime was told of them.
     /// Shared with the thread fetching their ledgers.
     assignments: Arc<Mutex<Assignments>>,
@@ -140,13 +138,13 @@ pub(crate) struct Supervisor {
 const ASSIGNMENT_RETRY_MIN: Duration = Duration::from_secs(5);
 const ASSIGNMENT_RETRY_MAX: Duration = Duration::from_secs(300);
 
-/// What the leader last sent of a setting the runtime keeps too, whole on every answer, and whether the running
-/// runtime has it.
+/// What the leader last sent of a setting the runtime keeps too, whole on every answer, and what the running runtime
+/// was last told of it: `None` for one that has just started.
 #[derive(Default)]
-pub(crate) struct Relayed<T>(Mutex<(T, bool)>);
+pub(crate) struct Relayed<T>(Mutex<(T, Option<T>)>);
 
 impl<T: Clone + PartialEq> Relayed<T> {
-    fn held(&self) -> crate::sync::MutexGuard<'_, (T, bool)> {
+    fn held(&self) -> crate::sync::MutexGuard<'_, (T, Option<T>)> {
         self.0.lock()
     }
 
@@ -156,13 +154,13 @@ impl<T: Clone + PartialEq> Relayed<T> {
         if held.0 == *value {
             return false;
         }
-        *held = (value.clone(), false);
+        held.0 = value.clone();
         true
     }
 
     /// A runtime has started, which holds nothing yet.
     fn restarted(&self) {
-        self.held().1 = false;
+        self.held().1 = None;
     }
 
     /// Hand the running runtime what was kept, with `send`, when it does not have it. Returns whether the control pipe
@@ -176,14 +174,14 @@ impl<T: Clone + PartialEq> Relayed<T> {
         let Some(handle) = running else { return false };
         let value = {
             let held = self.held();
-            if held.1 {
+            if held.1.as_ref() == Some(&held.0) {
                 return false;
             }
             held.0.clone()
         };
-        match send(handle, value) {
+        match send(handle, value.clone()) {
             Ok(()) => {
-                self.held().1 = true;
+                self.held().1 = Some(value);
                 false
             }
             Err(e) => {
@@ -263,7 +261,7 @@ impl Assignments {
         granted: &[heartbeat::SourceKey],
         applied: u64,
         now: Instant,
-    ) -> Option<Vec<(heartbeat::Assignment, Offer)>> {
+    ) -> Option<Vec<(assigned::Granted, Offer)>> {
         let listed = |key: &heartbeat::SourceKey| self.listed.iter().any(|h| &h.key == key);
         let mut due = self.listed.len() != self.told.len()
             || self.listed.iter().any(|h| !self.told.contains_key(&h.key))
@@ -280,7 +278,11 @@ impl Assignments {
                     Some(_) => Offer::Grant,
                 };
                 due |= offer == Offer::Grant;
-                (assignment.clone(), offer)
+                let granted = assigned::Granted {
+                    assignment: assignment.clone(),
+                    ledger_file: None,
+                };
+                (granted, offer)
             })
             .collect();
         due.then_some(planned)
@@ -365,11 +367,7 @@ impl Invitations {
 
 /// What the supervisor learned by loading a target it is about to run.
 struct Validated {
-    named: Vec<crate::io::secrets::NamedSecret>,
-    /// Every certificate the target names, which it runs at the version this worker holds.
-    presented: Vec<crate::io::secrets::NamedCertificate>,
-    /// The version of each certificate in `presented` that was checked, by name.
-    checked: std::collections::HashMap<String, i64>,
+    named: Named,
     /// Every source the target reads. A cold capture this process opened against one of them ends when the
     /// runtime starts, or it would go on consuming beside the runtime's own reader.
     sources: Vec<String>,
@@ -379,15 +377,6 @@ struct Validated {
     listens: Vec<crate::io::settings::Listen>,
     /// The same, by the source each is, as the heartbeat reports it once the target runs.
     listening: Vec<heartbeat::Listening>,
-}
-
-/// Whether `delivered` holds a certificate at another version than the one `checked` names: one that arrived after
-/// the check, which nothing has checked.
-pub(crate) fn arrived_unchecked(
-    checked: &std::collections::HashMap<String, i64>,
-    delivered: &[heartbeat::SecretDelivery],
-) -> bool {
-    (delivered.iter()).any(|d| d.chain.is_some() && checked.get(&d.name) != Some(&d.version))
 }
 
 /// `read`'s answer, with a panic in it answered as an error that says so. The deployer is the only thread that
@@ -417,13 +406,7 @@ struct Schedule {
     acted: Option<u64>,
     retry_at: Option<Instant>,
     failures: u32,
-    /// When this target was first refused. A commit can name a secret version a moment before the version reaches
-    /// this worker, so a refusal is only worth logging at error once it has lasted.
-    refused_since: Option<Instant>,
     incarnation: u64,
-    /// The commit the last runtime that started was built from, and what it was built of. A commit that will
-    /// not start is answered by starting this again, so it does not cost the deployment that was working.
-    last_good: Option<(String, ContentId)>,
     /// Since when the slot has been blocked.
     blocked_since: Option<Instant>,
 }
@@ -502,19 +485,17 @@ impl Supervisor {
             enrolled_again_at: Mutex::new(None),
             took: Mutex::new(None),
             restart_due: AtomicBool::new(false),
-            presenting: Mutex::new(Vec::new()),
+            named: Mutex::new(Named::default()),
             assignments: Arc::new(Mutex::new(Assignments::default())),
             receiver_sockets: Mutex::new(crate::io::receiver::Sockets::default()),
             heartbeat_interval_ms: AtomicU64::new(u64::try_from(heartbeat_interval.as_millis()).unwrap_or(u64::MAX)),
             config,
         }
     }
-    /// Whether `commit` will run here, and what credentials it names. Loading and compiling are this process's
-    /// own work against the object store, so this refuses before anything is torn down.
+    /// What `commit` names, or why this worker cannot read it. Nothing is torn down for a commit it cannot read.
     fn validate(&self, commit: &str) -> Result<Validated, String> {
         let lookup_files = self.fetch_lookup_files(commit)?;
-        let held = self.secrets.lock().clone();
-        let (system, _, _) = load_target(&self.repo_dir, commit, &self.config.group_id, &held)?;
+        let system = load_target(&self.repo_dir, commit, &self.config.group_id)?;
         let listening: Vec<heartbeat::Listening> = system
             .topology
             .sources
@@ -528,11 +509,10 @@ impl Supervisor {
             })
             .collect();
         Ok(Validated {
-            named: system.topology.named_secrets.clone(),
-            presented: system.topology.named_certificates.clone(),
-            checked: (system.topology.named_certificates.iter())
-                .filter_map(|c| Some((c.name.clone(), held.certificate_version(&c.name)?)))
-                .collect(),
+            named: Named {
+                secrets: system.topology.named_secrets,
+                certificates: system.topology.named_certificates,
+            },
             sources: system.topology.sources.iter().map(|s| s.name.clone()).collect(),
             lookup_files,
             listens: listening
@@ -583,9 +563,7 @@ impl Supervisor {
 
     /// Takes the authority the leader is serving now, for a worker running inside that leader's own process.
     fn follow_replaced_authority(&self, dir: &Path) {
-        // Asked as one answer. The disk moving while the socket has not followed describes a leader this worker
-        // cannot reach, and adopting it would replace trust that works with trust that does not, over a change no
-        // client has seen -- and asking that separately from the read lets a replacement happen between the two.
+        // Refused while the leader presents a stand-in under another root: this worker keeps the trust it has.
         let materials = match crate::leader::tls::current_if_agreed(dir) {
             Ok(materials) => materials,
             Err(crate::leader::tls::Refused::Conflict(_)) => return,
@@ -730,32 +708,15 @@ impl Supervisor {
                     std::thread::park();
                 }
             }
-            *self.deployed_cue.lock() = answered.as_ref().ok().and_then(|resp| resp.deployed.clone());
+            if answered.is_err() {
+                *self.deployed_cue.lock() = None;
+            }
             match answered {
                 Ok(resp) => {
                     self.heartbeat_answered(&resp);
+                    self.take_secrets(resp.secrets, resp.deployed, &req.secret_versions);
                     *self.last_contact.lock() = Some(Instant::now());
                     self.window_answered();
-
-                    // Whatever this worker's group needs and did not hold. An empty answer is the steady state and
-                    // leaves what it has; a rotation is a handful of beats where it is not empty. A secret's
-                    // arrival redeploys nothing -- the bundle's version is what says a deployment wants the new
-                    // value. A certificate runs at its newest version, so a new version of one the deployment
-                    // presents restarts it, which is how a replacement reaches the fleet
-                    // (`docs/architecture/security.md`, A certificate travels with its key).
-                    let replaced = self.secrets.lock().take(resp.secrets);
-                    let presenting = self.presenting.lock();
-                    let renewed: Vec<&String> = replaced.iter().filter(|c| presenting.contains(c)).collect();
-                    if !renewed.is_empty() {
-                        tracing::info!(
-                            name: "renewed", target: "certificates",
-                            certificates = %renewed.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(", "),
-                            "a certificate this worker uses has a new version, so it restarts what uses it"
-                        );
-                        self.restart_due.store(true, Ordering::Relaxed);
-                        self.arrived.notify_all();
-                    }
-                    drop(presenting);
 
                     // The leader is rotating its authority and this worker does not hold what it is rotating to.
                     // Sent only in that window, and only to a worker whose trust the leader is the source of: one
@@ -798,6 +759,40 @@ impl Supervisor {
             let _ = self
                 .exit_changed
                 .wait_timeout_while(exit, self.heartbeat_interval(), |exit| *exit < Exit::Notice);
+        }
+    }
+
+    /// Takes the credentials and certificates of an answer, then the commit it says the leader deploys: discovery hands
+    /// on only a commit an answer has named, so a deployment starts with everything the leader had for it.
+    ///
+    /// One the running deployment names restarts it: a certificate's new version, or a credential the leader did not
+    /// have when the deployment started (`docs/architecture/security.md`, Secrets boundary). `asked_with` is what the
+    /// heartbeat said this worker held. An answer leaves those out, so one dropped since is missing from it, and the
+    /// commit waits for the next answer.
+    fn take_secrets(
+        &self,
+        delivered: Vec<heartbeat::SecretDelivery>,
+        deployed: Option<String>,
+        asked_with: &[(String, i64)],
+    ) {
+        // Both locks at once, as `begin` takes them: what arrives either goes to the runtime or restarts it, never both.
+        let named = self.named.lock();
+        let mut held = self.secrets.lock();
+        let versions = held.versions();
+        *self.deployed_cue.lock() = deployed.filter(|_| asked_with.iter().all(|v| versions.contains(v)));
+        let arrived = held.take(delivered);
+        let awaited: Vec<&str> = (arrived.iter())
+            .filter(|(name, version)| named.secret(name, *version) || named.certificate(name))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if !awaited.is_empty() {
+            tracing::info!(
+                name: "arrived", target: "secrets",
+                secrets = %awaited.join(", "),
+                "a credential or certificate required by this worker's deployment has arrived; restarting deployment"
+            );
+            self.restart_due.store(true, Ordering::Relaxed);
+            self.arrived.notify_all();
         }
     }
 
@@ -1003,16 +998,22 @@ impl Supervisor {
         outbox.keep_listed(&listed);
 
         let inv = &mut *held;
-        if inv.listed != listed {
-            inv.listed = listed;
-            inv.changed = true;
-        }
+        let listed_before = std::mem::replace(&mut inv.listed, listed);
+        inv.changed |= listed_before != inv.listed;
+        let stopping = self.supervising.lock().phase.as_deref() == Some("stopping");
         inv.answered.retain(|s| inv.listed.contains(s));
         let queued = std::mem::take(&mut inv.queued);
         inv.queued = queued.into_iter().filter(|i| inv.wants(&i.session)).collect();
         let mut unreadable = Vec::new();
         for invitation in invited {
             match invitation {
+                // Served here while the deployer waits for the runtime to stop. A capture that an earlier answer from the
+                // leader listed is left alone, because that runtime may be filling it.
+                crate::heartbeat::Invited::Readable(invitation)
+                    if stopping && invitation.reads_source_itself() && !listed_before.contains(&invitation.session) =>
+                {
+                    self.serve_here(*invitation);
+                }
                 crate::heartbeat::Invited::Readable(invitation) => {
                     if inv.wants(&invitation.session) && !inv.queued.iter().any(|q| q.session == invitation.session) {
                         inv.queued.push(*invitation);
@@ -1313,7 +1314,7 @@ impl Supervisor {
         loop {
             // What the leader deploys is this worker's to follow only once it has checked in. After that this schedule is its own:
             // a heartbeat that fails cancels no discovery.
-            if self.contacted() && self.cue_confirms_fetched() {
+            if self.contacted() && self.confirmed_commit().is_some() {
                 let mut supervising = self.supervising.lock();
                 supervising.attempted_ms = Some(now_millis());
                 supervising.discovered_ms = supervising.attempted_ms;
@@ -1338,7 +1339,7 @@ impl Supervisor {
                         // nothing, and only one of these two moves while that is true.
                         let mut supervising = self.supervising.lock();
                         supervising.discovered_ms = Some(now_millis());
-                        supervising.desired_commit = Some(head.clone());
+                        supervising.desired_commit = Some(head);
                         drop(supervising);
                         if let Err(e) = merge_packs(&self.repo_dir) {
                             tracing::warn!(
@@ -1347,8 +1348,6 @@ impl Supervisor {
                                 "the clone's packs could not be merged, so it is tried again after the next fetch"
                             );
                         }
-                        // Before the build that reads the clone starts, so no pack goes from under it.
-                        self.publish(head);
                     }
                     Err(e) => {
                         let cause = without_timings(&e);
@@ -1363,16 +1362,20 @@ impl Supervisor {
                     }
                 }
             }
+            // After the packs are merged, so none goes from under the build that reads the clone.
+            if let Some(commit) = self.confirmed_commit() {
+                self.publish(commit);
+            }
             std::thread::sleep(self.heartbeat_interval());
         }
     }
 
-    /// Whether the leader's last answer names the commit discovery last fetched, so a fetch would learn nothing. A
+    /// The commit discovery last fetched, when the leader's last answer names it too, so a fetch would learn nothing. A
     /// fetch is a new connection to the leader, and this is what keeps one off every interval of a fleet that is not
     /// being deployed to.
-    fn cue_confirms_fetched(&self) -> bool {
+    fn confirmed_commit(&self) -> Option<String> {
         let cue = self.deployed_cue.lock().clone();
-        cue.is_some() && cue == self.supervising.lock().desired_commit
+        cue.filter(|cue| self.supervising.lock().desired_commit.as_ref() == Some(cue))
     }
 
     /// Record `commit` as the newest thing seen, and wake the deployer. Only a commit that differs from the last
@@ -1432,7 +1435,6 @@ impl Supervisor {
                 // last target fail says nothing about this one, so it gets a first attempt rather than
                 // inheriting how far the last one had backed off.
                 s.failures = 0;
-                s.refused_since = None;
             }
             s.acted = Some(target.generation);
             s.retry_at = None;
@@ -1452,6 +1454,7 @@ impl Supervisor {
             Slot::Vacant(_) => return slot,
             Slot::Running { handle, inbox, .. } | Slot::Blocked { handle, inbox } => (handle, inbox),
         };
+        self.phase("stopping");
         match self.end(handle, &inbox) {
             Ok(vacant) => {
                 self.retired(&inbox);
@@ -1473,7 +1476,6 @@ impl Supervisor {
     fn succeeded(&self, s: &mut Schedule) {
         self.note_failure(None);
         s.failures = 0;
-        s.refused_since = None;
     }
 
     /// Reports `commit` as what the running runtime represents, and holds it against garbage collection.
@@ -1593,8 +1595,8 @@ impl Supervisor {
         std::process::exit(BLOCKED_EXIT);
     }
 
-    /// Restarts the deployment when asked: by an operator, or by a certificate the deployment presents arriving at a
-    /// new version. The same target starts again in a fresh runtime.
+    /// Restarts the deployment when asked: by an operator, or by a credential or certificate it names arriving. The same
+    /// target starts again in a fresh runtime.
     fn restart_if_asked(&self, mut slot: Slot, s: &mut Schedule) -> Slot {
         if !self.restart_due.swap(false, Ordering::Relaxed) {
             return slot;
@@ -1607,19 +1609,7 @@ impl Supervisor {
             );
         }
         if let Slot::Running { handle, .. } = &slot {
-            // A restart starts the same commit with the certificates held now, so it is checked against them
-            // before anything stops: a new version it would refuse leaves running what runs.
-            if let Err(why) = unpanicked(|| self.validate(&handle.commit)) {
-                tracing::warn!(
-                    name: "restart_refused", target: "processes",
-                    error = %why,
-                    "this worker keeps running as it was, because restarting with the certificates it holds now would fail"
-                );
-                self.note_failure(Some(&why));
-                return slot;
-            }
             tracing::info!(name: "restarting", target: "processes", subject = %handle.commit, "restarting the deployment");
-            self.phase("stopping");
             slot = self.stop(slot);
         }
         s.acted = None;
@@ -1643,14 +1633,7 @@ impl Supervisor {
         let arriving = match unpanicked(|| content_id(&self.repo_dir, &target.commit, &self.config.group_id)) {
             Ok(arriving) => arriving,
             Err(why) => {
-                tracing::warn!(
-                    name: "commit_unreadable", target: "deploy",
-                    subject = %target.commit,
-                    error = %why,
-                    "a commit could not be read, so this worker keeps running what it has"
-                );
-                self.note_failure(Some(&why));
-                s.back_off();
+                self.refuse(s, target, &why);
                 return slot;
             }
         };
@@ -1659,7 +1642,6 @@ impl Supervisor {
         {
             // Same configuration under a new commit: what this worker represents moves, and nothing restarts.
             tracing::debug!(name: "commit_represented", target: "deploy", subject = %target.commit, "a new commit holds what this worker already runs, so nothing restarts");
-            s.last_good = Some((target.commit.clone(), arriving));
             self.represent(s, &target.commit);
             return slot;
         }
@@ -1670,34 +1652,13 @@ impl Supervisor {
         let validated = match unpanicked(|| self.validate(&target.commit)) {
             Ok(validated) => validated,
             Err(why) => {
-                let since = *s.refused_since.get_or_insert_with(Instant::now);
-                if since.elapsed() >= REFUSAL_ERROR_AFTER {
-                    tracing::error!(
-                        name: "commit_refused", target: "deploy",
-                        subject = %target.commit,
-                        error = %why,
-                        "a commit was fetched but will not run"
-                    );
-                } else {
-                    tracing::debug!(
-                        name: "commit_refused", target: "deploy",
-                        subject = %target.commit,
-                        error = %why,
-                        "a commit was fetched but will not run yet, so this worker keeps running what it has \
-                         and tries again"
-                    );
-                }
-                self.note_failure(Some(&why));
-                s.back_off();
+                self.refuse(s, target, &why);
                 return slot;
             }
         };
 
         // Nothing may start while something might still be consuming, so the old runtime is confirmed dead
         // before the new one is asked to exist.
-        if matches!(slot, Slot::Running { .. }) {
-            self.phase("stopping");
-        }
         match self.stop(slot) {
             // A process asked to end while the old runtime stopped starts nothing it would only stop again.
             Slot::Vacant(vacant) if self.exiting() => Slot::Vacant(vacant),
@@ -1711,7 +1672,19 @@ impl Supervisor {
         }
     }
 
-    /// Starts `target` in `vacant`. When `target` will not start, starts the last commit that started.
+    /// Reports why `target` cannot run, and tries it again after a backoff. What runs keeps running.
+    fn refuse(&self, s: &mut Schedule, target: &Target, why: &str) {
+        tracing::error!(
+            name: "commit_refused", target: "deploy",
+            subject = %target.commit,
+            error = %why,
+            "a commit was fetched but will not run"
+        );
+        self.note_failure(Some(why));
+        s.back_off();
+    }
+
+    /// Starts `target` in `vacant`.
     fn start(
         &self,
         vacant: Vacant,
@@ -1721,70 +1694,21 @@ impl Supervisor {
         validated: Validated,
     ) -> Slot {
         s.incarnation += 1;
-        let mut inbox = Arc::new(child::RuntimeInbox::default());
-        let mut begun = self.begin(vacant, target, &validated, s.incarnation, &inbox);
-        let mut started = (target.commit.clone(), arriving, validated);
-        let mut restored = false;
-        if let Begun::Refused(vacant) = begun {
-            let last_good = s
-                .last_good
-                .clone()
-                .filter(|(was, _)| *was != target.commit && !self.exiting());
-            begun = match last_good {
-                None => Begun::Refused(vacant),
-                Some((was, was_content)) => {
-                    // Once, and only for a commit that started here before. What the leader is told is still why
-                    // the target did not start, since the target is what this worker is not running.
-                    let why = self.supervising.lock().failure.clone();
-                    tracing::warn!(
-                        name: "restoring", target: "deploy",
-                        subject = %was,
-                        refused = %target.commit,
-                        "a commit would not start, so this worker starts again the one it ran before"
-                    );
-                    self.retired(&inbox);
-                    let begun = match unpanicked(|| self.validate(&was)) {
-                        Ok(again) => {
-                            s.incarnation += 1;
-                            inbox = Arc::new(child::RuntimeInbox::default());
-                            let restoring = Target {
-                                generation: target.generation,
-                                commit: was.clone(),
-                            };
-                            let begun = self.begin(vacant, &restoring, &again, s.incarnation, &inbox);
-                            started = (was, was_content, again);
-                            restored = true;
-                            begun
-                        }
-                        Err(e) => {
-                            tracing::error!(
-                                name: "restore_refused", target: "deploy",
-                                subject = %was,
-                                error = %e,
-                                "the commit this worker ran before will not run either, so it is running nothing"
-                            );
-                            Begun::Refused(vacant)
-                        }
-                    };
-                    self.note_failure(why.as_deref());
-                    begun
-                }
-            };
-        }
-        let (commit, arriving, validated) = started;
-        match begun {
+        let inbox = Arc::new(child::RuntimeInbox::default());
+        let commit = &target.commit;
+        match self.begin(vacant, target, &validated, s.incarnation, &inbox) {
             Begun::Started(handle) => {
-                tracing::info!(name: "deployed", target: "deploy", subject = %commit, incarnation = s.incarnation, restored, "the runtime is running the commit");
+                tracing::info!(name: "deployed", target: "deploy", subject = %commit, incarnation = s.incarnation, "the runtime is running the commit");
                 // What this process itself may have opened a capture against, it no longer may. Its sources
                 // are all it needs: this process's own registry labels no subject.
                 self.captures.set_deployed(&Arc::new(crate::metrics::Subjects {
-                    sources: validated.sources.clone(),
+                    sources: validated.sources,
                     ..Default::default()
                 }));
                 {
                     let mut supervising = self.supervising.lock();
                     supervising.incarnation = Some(s.incarnation);
-                    supervising.listens = validated.listening.clone();
+                    supervising.listens = validated.listening;
                 }
                 // It has nothing assigned yet. Its first turn tells it what the leader assigns here, each ledger
                 // fetched afresh: the last runtime's reports have moved them since.
@@ -1792,25 +1716,20 @@ impl Supervisor {
                 self.log_levels.restarted();
                 self.sender_fields.restarted();
                 self.tables.restarted();
-                s.last_good = Some((commit.clone(), arriving.clone()));
-                *self.commit.lock() = Some(commit.clone());
-                hold_running(&self.repo_dir, &commit);
+                self.represent(s, commit);
                 // What the runtime that started names and nothing else: a version it does not quote is of no
                 // further use here, and a worker that kept everything it had ever been sent would hold a
-                // growing pile of dead credentials.
-                self.secrets.lock().keep_only(&validated.named, &validated.presented);
+                // growing pile of dead credentials. Not while the leader deploys another commit, whose credentials
+                // arrive before it starts.
+                let mut secrets = self.secrets.lock();
+                if self.deployed_cue.lock().as_ref() == Some(commit) {
+                    secrets.keep_only(&validated.named);
+                }
+                drop(secrets);
                 // The runtime it replaced is gone, so nothing maps a file this one does not name.
                 crate::lookup::store::keep_only(&self.repo_dir, &validated.lookup_files);
                 // Nor listens on an address this one does not.
                 self.receiver_sockets.lock().keep_only(&validated.listens);
-                if restored {
-                    // The target is not retried on a timer: a commit that would not start fails the same way
-                    // next time, and each try would stop the deployment that works. A new target or a restart
-                    // is what tries again.
-                    s.failures = s.failures.saturating_add(1);
-                } else {
-                    self.succeeded(s);
-                }
                 Slot::Running {
                     handle,
                     inbox,
@@ -1819,12 +1738,12 @@ impl Supervisor {
             }
             Begun::Refused(vacant) => {
                 self.retired(&inbox);
-                self.presenting.lock().clear();
+                *self.named.lock() = Named::default();
                 // Nothing runs, so nothing may look as if it listens: a sender is refused at once rather than
                 // left waiting in a queue nobody takes from. The retry binds again.
                 self.receiver_sockets.lock().keep_only(&[]);
-                // The same target again once the backoff has run: a broker that was not up and a secret that
-                // had not arrived are both answered by asking again, not by waiting for another deploy.
+                // The same target again once the backoff has run: a process that ended before it was ready may start
+                // the next time.
                 s.back_off();
                 tracing::debug!(name: "retry_scheduled", target: "deploy", subject = %target.commit, failures = s.failures, retry_in_secs = backoff(s.failures).as_secs(), "the deploy is tried again after a backoff");
                 Slot::Vacant(vacant)
@@ -1848,9 +1767,9 @@ impl Supervisor {
     ) -> Begun {
         tracing::info!(name: "runtime_starting", target: "processes", subject = %target.commit, "starting a runtime for a commit");
         self.phase("starting");
-        // Before the runtime is handed its certificates, so a new version arriving while it starts restarts it
-        // rather than leaving it on the one it was handed.
-        *self.presenting.lock() = validated.presented.iter().map(|c| c.name.clone()).collect();
+        // Held until the runtime's credentials are chosen, so one that arrives while it starts restarts it.
+        let mut named = self.named.lock();
+        named.clone_from(&validated.named);
         let spec = child::StartSpec {
             state_dir: self.config.state_dir.clone(),
             repo_dir: self.repo_dir.clone(),
@@ -1858,21 +1777,15 @@ impl Supervisor {
             group_id: self.config.group_id.clone(),
             thread_limit: self.config.thread_limit,
             memory: self.config.memory,
+            memory_weights: self.config.memory_weights,
             heartbeat_interval: self.heartbeat_interval(),
             worker_id: self.worker_id.clone(),
             // Only what this commit quotes. A runtime is not handed credentials its own bundle does not name,
             // and never the pile of every version this worker has been sent since it started.
-            secrets: self
-                .secrets
-                .lock()
-                .deliveries_for(&validated.named, &validated.presented),
+            secrets: self.secrets.lock().deliveries_for(&named),
             incarnation,
         };
-        // A version that arrived between the check and `presenting` above restarted nothing, and was not checked:
-        // the restart checks it, and keeps this one running if it would fail.
-        if arrived_unchecked(&validated.checked, &spec.secrets) {
-            self.restart_due.store(true, Ordering::Relaxed);
-        }
+        drop(named);
         let mut sockets = self.receiver_sockets.lock();
         sockets.hold(&validated.listens);
         // Only what this target serves: a socket a runtime adopts stays open for its life.
@@ -2084,10 +1997,7 @@ impl Supervisor {
     /// that is ending anyway.
     fn end_for_exit(&self, slot: Slot) -> ! {
         let _held = match slot {
-            running @ Slot::Running { .. } => {
-                self.phase("stopping");
-                self.stop(running)
-            }
+            running @ Slot::Running { .. } => self.stop(running),
             slot => slot,
         };
         self.phase("stopped");
@@ -2149,6 +2059,12 @@ impl Supervisor {
                 true
             }
         }
+    }
+
+    /// Serves a capture in this process. The caller holds the invitations lock.
+    fn serve_here(&self, invitation: crate::heartbeat::CaptureInvitation) {
+        let secrets = self.secrets.lock().clone();
+        serve_capture(&self.captures, invitation, &self.registry, &secrets);
     }
 
     /// Hand each waiting invitation to the runtime, or serve it here when none is running. A worker with nothing
@@ -2226,10 +2142,7 @@ impl Supervisor {
                         wedged = true;
                     }
                 }
-                None => {
-                    let secrets = self.secrets.lock().clone();
-                    serve_capture(&self.captures, invitation, &self.registry, &secrets);
-                }
+                None => self.serve_here(invitation),
             }
         }
         if !requeue.is_empty() {
@@ -2275,21 +2188,10 @@ impl Supervisor {
                         return false;
                     };
                     if plan.iter().any(|(_, offer)| *offer == Offer::Grant) {
-                        assignments.fetching = Some(assignments.epoch);
-                        self.fetch_ledgers(assignments.epoch, plan);
+                        assignments.fetching = self.fetch_ledgers(assignments.epoch, plan);
                         return false;
                     }
-                    plan.into_iter()
-                        .map(|(assignment, offer)| {
-                            (
-                                assigned::Granted {
-                                    assignment,
-                                    ledger_file: None,
-                                },
-                                offer,
-                            )
-                        })
-                        .collect()
+                    plan
                 }
             };
             assignments.seq += 1;
@@ -2414,56 +2316,50 @@ impl Supervisor {
     /// Fetch the ledger of each source `plan` grants, on a thread of its own, and leave the frame for the deployer.
     /// A ledger that could not be fetched leaves its source kept rather than granted, and so offered again after its
     /// backoff. A frame whose epoch has moved on by the time it is ready is thrown away with its files.
-    fn fetch_ledgers(&self, epoch: u64, plan: Vec<(heartbeat::Assignment, Offer)>) {
+    ///
+    /// Returns the epoch it fetches for, or `None` when the thread did not start. The caller holds the lock on
+    /// `assignments`, so this must not take it.
+    fn fetch_ledgers(&self, epoch: u64, mut plan: Vec<(assigned::Granted, Offer)>) -> Option<u64> {
         let assignments = self.assignments.clone();
         let client = self.client.lock().clone();
         let dir = self.config.state_dir.join("ledgers");
-        let spawned =
-            std::thread::Builder::new()
-                .name("smeltr-ledger-fetch".to_string())
-                .spawn(move || {
-                    let frame: Vec<(assigned::Granted, Offer)> = plan
-                    .into_iter()
-                    .map(|(assignment, offer)| {
-                        if offer == Offer::Keep {
-                            return (assigned::Granted { assignment, ledger_file: None }, offer);
-                        }
-                        match fetch_ledger(&client, &dir, &assignment.key, epoch) {
-                            Ok(file) => (assigned::Granted { assignment, ledger_file: Some(file) }, offer),
-                            Err(e) => {
-                                tracing::warn!(
-                                    name: "ledger_not_fetched", target: "deploy",
-                                    subject = %assignment.key.source,
-                                    error = %e,
-                                    "could not fetch the ledger of a source the leader assigns to this worker, so it \
-                                     is not read until it is fetched"
-                                );
-                                // Offered all the same, so the backoff counts this try.
-                                (assigned::Granted { assignment, ledger_file: None }, offer)
-                            }
-                        }
-                    })
-                    .collect();
-                    let mut assigned = assignments.lock();
-                    if assigned.fetching == Some(epoch) {
-                        assigned.fetching = None;
+        let spawned = std::thread::Builder::new()
+            .name("smeltr-ledger-fetch".to_string())
+            .spawn(move || {
+                for (granted, _) in plan.iter_mut().filter(|(_, offer)| *offer == Offer::Grant) {
+                    match fetch_ledger(&client, &dir, &granted.assignment.key, epoch) {
+                        Ok(file) => granted.ledger_file = Some(file),
+                        // Offered all the same, so the backoff counts this try.
+                        Err(e) => tracing::warn!(
+                            name: "ledger_not_fetched", target: "deploy",
+                            subject = %granted.assignment.key.source,
+                            error = %e,
+                            "could not fetch the ledger of a source the leader assigns to this worker, so it is not \
+                             read until it is fetched"
+                        ),
                     }
-                    if assigned.epoch == epoch {
-                        assigned.fetched = Some((epoch, frame));
-                    } else {
-                        for (granted, _) in frame {
-                            granted.discard_ledger();
-                        }
+                }
+                let mut assigned = assignments.lock();
+                if assigned.fetching == Some(epoch) {
+                    assigned.fetching = None;
+                }
+                if assigned.epoch == epoch {
+                    assigned.fetched = Some((epoch, plan));
+                } else {
+                    for (granted, _) in plan {
+                        granted.discard_ledger();
                     }
-                });
+                }
+            });
         if let Err(e) = spawned {
             tracing::warn!(
                 name: "ledger_fetch_not_started", target: "deploy",
                 error = %e,
                 "could not start the thread that fetches ledgers, so the sources waiting on one are not read yet"
             );
-            self.assignments.lock().fetching = None;
+            return None;
         }
+        Some(epoch)
     }
 
     /// Hand the leader whatever captures a runtime finished. They arrive on the runtime's pipe and leave on the
@@ -2552,17 +2448,11 @@ pub(crate) fn backoff(failures: u32) -> Duration {
     capped + crate::crypto::random_up_to(capped / 4)
 }
 
-/// Load and compile what `group_id` runs at `commit`. Everything here is this process's own CPU and the object
-/// store: nothing is opened, nothing is consumed, and a refusal costs nothing that was running.
-fn load_target(
-    repo_dir: &Path,
-    commit: &str,
-    group_id: &str,
-    secrets: &crate::io::secrets::HeldSecrets,
-) -> Result<(LoadedSystem, Arc<crate::topology::CompiledTopology>, ContentId), String> {
+/// Load what `group_id` runs at `commit`, not yet compiled. A refusal costs nothing that was running.
+fn load_target(repo_dir: &Path, commit: &str, group_id: &str) -> Result<LoadedSystem, String> {
     // Whether the commit holds this group at all, which is what tells an unauthored group from an unreadable one.
     let content = content_id(repo_dir, commit, group_id)?;
-    let mut system = match crate::leader::tree::load_group_at(repo_dir, commit, group_id) {
+    let mut system = match crate::leader::tree::resolve_group_at(repo_dir, commit, group_id) {
         Ok(s) => s,
         // A commit carries every group, so it holds this one before anybody authors it and after somebody deletes
         // it. Nothing to run is a state, not a failure.
@@ -2584,24 +2474,7 @@ fn load_target(
             _ => {}
         }
     }
-    let missing = system.topology.missing_secrets(secrets);
-    if !missing.is_empty() {
-        return Err(format!(
-            "it names credentials this host does not have: {}",
-            missing.join("; ")
-        ));
-    }
-    let unusable = system.topology.certificate_errors(secrets);
-    if !unusable.is_empty() {
-        return Err(unusable.join("; "));
-    }
-    let topology = system.compile_topology().map(Arc::new).map_err(|errs| {
-        (errs.into_iter())
-            .map(|e| system.describe(e))
-            .collect::<Vec<_>>()
-            .join("; ")
-    })?;
-    Ok((system, topology, content))
+    Ok(system)
 }
 
 /// `commit`'s committer time, in unix seconds.
@@ -2623,9 +2496,10 @@ fn committer_time(repo_dir: &Path, commit: &str) -> Result<i64, String> {
 }
 
 /// Load a commit and start running it, in the process that will run it. Every refusal here happens before
-/// anything is consumed: the supervisor keeps whatever was running and retries the latest target.
+/// anything is consumed, and the supervisor tries the latest target again.
 pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime) -> Result<Deployment, String> {
-    let (mut system, topology, _) = load_target(&spec.repo_dir, &spec.commit, &spec.group_id, &runtime.secrets)?;
+    let mut system = load_target(&spec.repo_dir, &spec.commit, &spec.group_id)?;
+    let topology = system.compile_runnable();
     // What differs between the workers of a group, which the bundle they all run cannot say.
     let zone = crate::startup_config::worker_zone();
     for source in &mut system.topology.sources {
@@ -2648,12 +2522,13 @@ pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime
         spec.memory,
         spec.thread_limit,
         crate::startup_config::stated_memory_budget_bytes(),
+        spec.memory_weights,
     );
     tracing::debug!(name: "memory_fitted", target: "processes", columnar_bytes = fitted.columnar, "the deployment was sized to this worker's memory");
     process_memory_budget().set_limit(fitted.columnar);
     deploy(
         &system,
-        topology,
+        Arc::new(topology),
         spec.thread_limit,
         spec.heartbeat_interval,
         fitted,
@@ -2662,8 +2537,9 @@ pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime
     .map_err(|e| e.to_string())
 }
 
-/// The captures the supervisor serves itself, while no runtime runs. They are charged to the memory a runtime would
-/// otherwise be sized to, which is idle while none runs.
+/// The captures the supervisor serves itself, while no runtime runs or while the runtime stops. They are charged to the
+/// memory a runtime would otherwise be sized to. A stopping runtime still uses its own, so the two together can use
+/// more than that.
 fn own_captures(memory: usize) -> Arc<capture::session::Captures> {
     let captures = capture::session::Captures::default();
     captures.charge_to(
@@ -2773,9 +2649,8 @@ fn expires(pem: &[u8]) -> Option<i64> {
     }
 }
 
-/// How long a runtime has to load, compile, open its connectors and say so. Kafka alone gives a client thirty
-/// seconds to set itself up, and a bundle may name several, so this is generous: what it bounds is a startup that
-/// will never finish, not one that is merely slow.
+/// How long a runtime has to load, compile and report that it is ready. This is generous: what it bounds is a startup
+/// that will never finish, not one that is merely slow.
 const STARTUP_BUDGET: Duration = Duration::from_secs(180);
 
 /// How often a worker its leader no longer knows tries its enrollment code again.
@@ -2793,6 +2668,7 @@ const BLOCKED_EXIT: i32 = 75;
 mod tests {
 
     use crate::core::id::DestId;
+    use crate::port::free_loopback;
     use crate::worker::deploy::reader_depth;
     use crate::worker::deploy::stop_deployment;
     use crate::worker::report::DEPLOY_LABEL;
@@ -2916,6 +2792,7 @@ mod tests {
             },
             dlq_of: std::collections::HashMap::from([(DestId::new(1), vec![DestId::new(2)])]),
             records: std::collections::HashMap::new(),
+            mappings: Default::default(),
             native_variants: Default::default(),
             payloads: std::collections::HashMap::new(),
             id_fields: Vec::new(),
@@ -3104,79 +2981,89 @@ mod tests {
         );
     }
 
-    /// A restart starts the same commit with the certificates held now, so the check it runs first refuses a new
-    /// version the commit's receiver could not serve, and what runs keeps running.
-    #[test]
-    fn a_restart_s_check_refuses_a_certificate_version_its_receiver_could_not_serve() {
-        let mut supervisor = supervisor_for(temp_dir("restart-check"));
-        let dir = repo("restart-check-repo");
-        write(&dir, "groups/g/system.json", r#"{"version":1}"#);
-        write(
-            &dir,
-            "groups/g/sources.json",
-            r#"[{"id":"syslog","type":"socketReceiver","framing":"syslog","port":1514,"allowFrom":["10.0.0.0/8"],"certificate":"rx"}]"#,
-        );
-        let head = commit(&dir, "a receiver serving rx");
-        supervisor.repo_dir = dir;
-        let deliver = |version, purpose| {
-            let key = rcgen::KeyPair::generate().unwrap();
-            let mut params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
-            params.extended_key_usages = vec![purpose];
-            heartbeat::SecretDelivery {
-                name: "rx".to_string(),
-                version,
-                value: key.serialize_pem(),
-                chain: Some(params.self_signed(&key).unwrap().pem()),
-            }
+    /// The credential `pw` at version 1, as the leader sends it, and a supervisor whose deployment names it.
+    fn naming_pw(name: &str) -> (Supervisor, heartbeat::SecretDelivery) {
+        let supervisor = supervisor_for(temp_dir(name));
+        *supervisor.named.lock() = Named {
+            secrets: vec![crate::io::secrets::NamedSecret {
+                reference: crate::io::settings::SecretRef::LeaderStored {
+                    name: "pw".to_string(),
+                    version: 1,
+                },
+                owner: crate::io::secrets::Owner::Destination("d".to_string()),
+                field: "auth",
+            }],
+            ..Default::default()
         };
-
-        supervisor
-            .secrets
-            .lock()
-            .take([deliver(1, rcgen::ExtendedKeyUsagePurpose::ServerAuth)]);
-        let checked = supervisor.validate(&head).expect("a server certificate serves");
-        assert_eq!(checked.checked.get("rx"), Some(&1));
-
-        supervisor
-            .secrets
-            .lock()
-            .take([deliver(2, rcgen::ExtendedKeyUsagePurpose::ClientAuth)]);
-        let Err(refused) = supervisor.validate(&head) else {
-            panic!("a client certificate cannot serve")
+        let delivery = heartbeat::SecretDelivery {
+            name: "pw".to_string(),
+            version: 1,
+            value: "secret".to_string(),
+            chain: None,
         };
-        assert!(refused.contains("Extended Key Usage"), "{refused}");
+        (supervisor, delivery)
     }
 
-    /// A commit that will not run is logged at error once its refusal has lasted, and at debug before then: a
-    /// secret version it names may still be on its way.
+    /// A deployment that started without a credential it names restarts once when it arrives. One it does not name,
+    /// such as the next commit's, restarts nothing.
     #[test]
-    fn a_commit_that_will_not_run_says_so_at_error_once_its_refusal_has_lasted() {
+    fn a_late_credential_restarts_the_deployment_that_names_it() {
+        let (supervisor, pw) = naming_pw("late-credential");
+        let restarts = |delivery: heartbeat::SecretDelivery| {
+            supervisor.take_secrets(vec![delivery], Some("abc".to_string()), &[]);
+            supervisor.restart_due.swap(false, Ordering::Relaxed)
+        };
+        let next = heartbeat::SecretDelivery {
+            version: 2,
+            ..pw.clone()
+        };
+        assert!(!restarts(next), "the next commit's credential");
+        assert!(restarts(pw.clone()), "the one the deployment lacks");
+        assert!(!restarts(pw), "the same one again");
+    }
+
+    /// A commit is deployed only once an answer that names it has brought its credentials, so it never starts without
+    /// one the leader has and restarts for it.
+    #[test]
+    fn a_commit_waits_for_the_answer_that_brings_its_credentials() {
+        let (supervisor, pw) = naming_pw("commit-waits");
+        supervisor.supervising.lock().desired_commit = Some("abc".to_string());
+        assert_eq!(
+            supervisor.confirmed_commit(),
+            None,
+            "fetched before any answer named it"
+        );
+
+        let held = vec![("pw".to_string(), 1)];
+        supervisor.take_secrets(vec![], Some("abc".to_string()), &held);
+        assert_eq!(
+            supervisor.confirmed_commit(),
+            None,
+            "the answer left out a credential this worker no longer holds"
+        );
+        supervisor.take_secrets(vec![pw], Some("abc".to_string()), &[]);
+        assert_eq!(supervisor.confirmed_commit().as_deref(), Some("abc"));
+        assert_eq!(supervisor.secrets.lock().versions(), held);
+    }
+
+    /// A commit this worker cannot read is refused at error at once, and leaves the worker as it was.
+    #[test]
+    fn a_commit_that_cannot_be_read_is_refused_at_error() {
         let mut supervisor = supervisor_for(temp_dir("refused-commit"));
         let dir = repo("refused-commit-repo");
-        write(&dir, "groups/g/system.json", r#"{"version":1}"#);
-        write(
-            &dir,
-            "groups/g/sources.json",
-            r#"[{"id":"syslog","type":"socketReceiver","framing":"syslog","port":1514,"allowFrom":["10.0.0.0/8"],"certificate":"rx"}]"#,
-        );
+        write(&dir, "groups/g/system.json", "not json");
         let target = Target {
             generation: 1,
-            commit: commit(&dir, "a receiver serving a certificate this worker does not hold"),
+            commit: commit(&dir, "a group that is not JSON"),
         };
         supervisor.repo_dir = dir;
-        let refused_at = |s: &mut Schedule| {
-            let said = crate::logs::said(|| {
-                supervisor.attempt(Slot::Vacant(Vacant::at_startup()), s, &target);
-            });
-            said.into_iter()
-                .find(|(_, _, name, _)| name == "commit_refused")
-                .map(|(level, ..)| level)
-        };
-
         let mut s = Schedule::default();
-        assert_eq!(refused_at(&mut s), Some(tracing::Level::DEBUG));
-        s.refused_since = Instant::now().checked_sub(REFUSAL_ERROR_AFTER);
-        assert_eq!(refused_at(&mut s), Some(tracing::Level::ERROR));
+        let said = crate::logs::said(|| {
+            supervisor.attempt(Slot::Vacant(Vacant::at_startup()), &mut s, &target);
+        });
+        let refused = said.into_iter().find(|(_, _, name, _)| name == "commit_refused");
+        assert_eq!(refused.map(|(level, ..)| level), Some(tracing::Level::ERROR));
+        assert!(s.retry_at.is_some(), "it is tried again");
     }
 
     /// Discovery fetches only to learn something: not while the leader's answer names the commit already fetched,
@@ -3185,15 +3072,15 @@ mod tests {
     fn a_fetch_waits_on_a_cue_that_names_something_new() {
         let supervisor = supervisor_for(temp_dir("deployed-cue"));
         let cue = |c: Option<&str>| *supervisor.deployed_cue.lock() = c.map(str::to_string);
-        assert!(!supervisor.cue_confirms_fetched(), "nothing fetched yet");
+        assert!(supervisor.confirmed_commit().is_none(), "nothing fetched yet");
         supervisor.supervising.lock().desired_commit = Some("abc".to_string());
         cue(None);
-        assert!(!supervisor.cue_confirms_fetched(), "no answer");
+        assert!(supervisor.confirmed_commit().is_none(), "no answer");
         cue(Some("def"));
-        assert!(!supervisor.cue_confirms_fetched(), "the pointer moved");
+        assert!(supervisor.confirmed_commit().is_none(), "the pointer moved");
         cue(Some("abc"));
         assert!(
-            supervisor.cue_confirms_fetched(),
+            supervisor.confirmed_commit().is_some(),
             "the pointer is where the last fetch found it"
         );
     }
@@ -3335,6 +3222,31 @@ mod tests {
         let held = supervisor.invitations.lock();
         let sessions: Vec<&str> = held.queued.iter().map(|i| i.session.as_str()).collect();
         assert_eq!(sessions, vec!["s1", "s2"], "a repeated invitation was queued again");
+    }
+
+    /// While a runtime stops, the deployer takes nothing from the queue. A new capture that reads its source itself is
+    /// still served at once. One that taps the deployment waits for the next runtime. So does one listed before the
+    /// stop, which the stopping runtime may be filling.
+    #[test]
+    fn a_capture_that_reads_its_source_itself_is_served_while_the_runtime_stops() {
+        let supervisor = supervisor_for(temp_dir("invitation-stopping"));
+        let reads_itself = |session: &str| {
+            crate::heartbeat::Invited::Readable(Box::new(crate::heartbeat::CaptureInvitation {
+                start: Some(crate::config_file::StartPositionDto::Earliest {}),
+                ..capture_invitation(session)
+            }))
+        };
+        supervisor.follow_captures(vec![reads_itself("before")]);
+
+        supervisor.phase("stopping");
+        for _ in 0..2 {
+            supervisor.follow_captures(vec![reads_itself("before"), invited("taps"), reads_itself("new")]);
+        }
+
+        assert!(supervisor.captures.holds("new"), "a new capture waited for the stop");
+        for waiting in ["before", "taps"] {
+            assert!(!supervisor.captures.holds(waiting), "{waiting} was served here");
+        }
     }
 
     /// The leader lists every capture it still wants on every answer, and wants nothing more of a session it leaves
@@ -4237,8 +4149,8 @@ mod tests {
             listed: vec![assignment_of("a", "c1")],
             ..Default::default()
         };
-        let offers = |plan: Option<Vec<(heartbeat::Assignment, Offer)>>| {
-            plan.map(|p| p.into_iter().map(|(h, o)| (h.key.source, o)).collect::<Vec<_>>())
+        let offers = |plan: Option<Vec<(assigned::Granted, Offer)>>| {
+            plan.map(|p| (p.into_iter().map(|(g, o)| (g.assignment.key.source, o))).collect::<Vec<_>>())
         };
         assert_eq!(
             offers(assignments.plan(&[], 0, t0)),
@@ -4399,6 +4311,24 @@ mod tests {
         supervisor.log_levels.restarted();
         assert!(!supervisor.route_log_levels(Some(&mut handle)));
         assert_eq!(frames(3).len(), 3, "a runtime that restarted is told again");
+    }
+
+    /// A setting that arrives while the one before it is being sent is sent too.
+    #[test]
+    fn a_setting_that_changes_while_it_is_sent_is_sent_again() {
+        static SETTING: Relayed<u32> = Relayed(Mutex::new((1, None)));
+        static SENT: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        fn send(_: &mut child::RuntimeHandle, value: u32) -> std::io::Result<()> {
+            SENT.lock().push(value);
+            // The leader's next answer, heard before the send returns.
+            SETTING.follow(&2);
+            Ok(())
+        }
+        let mut handle = dead_pipe_runtime(&Arc::new(child::RuntimeInbox::default()));
+        for _ in 0..3 {
+            assert!(!SETTING.route(Some(&mut handle), send, "the setting"));
+        }
+        assert_eq!(*SENT.lock(), [1, 2]);
     }
 
     #[test]
@@ -4688,11 +4618,7 @@ mod tests {
     #[test]
     fn a_fitted_deployment_reports_each_memory_part_by_what_it_is_and_whose() {
         let dir = repo("memory-parts");
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = free_loopback().port();
         let head = receiver_into_elasticsearch(&dir, port);
         let spec = child::StartSpec {
             state_dir: dir.clone(),
@@ -4701,6 +4627,7 @@ mod tests {
             group_id: "west".to_string(),
             thread_limit: 1,
             memory: 1024 * 1024 * 1024,
+            memory_weights: Default::default(),
             heartbeat_interval: Duration::from_secs(1),
             worker_id: "w1".to_string(),
             secrets: vec![],
@@ -4801,9 +4728,7 @@ mod tests {
         );
     }
 
-    /// A commit that will not run is refused before anything is torn down, so whatever was running stays. Loading
-    /// and compiling happen in the runtime process, before it says it is ready; a refusal is a `Failed` frame and
-    /// the supervisor keeps what it has.
+    /// A runtime handed a commit that does not load starts nothing and says why.
     #[test]
     fn a_commit_that_does_not_load_is_refused_rather_than_started() {
         let dir = repo("no-compile");
@@ -4818,6 +4743,7 @@ mod tests {
             group_id: "west".to_string(),
             thread_limit: 1,
             memory: 4 << 30,
+            memory_weights: Default::default(),
             heartbeat_interval: Duration::from_secs(1),
             worker_id: "w1".to_string(),
             secrets: vec![],
@@ -4855,39 +4781,97 @@ mod tests {
         );
     }
 
-    /// A bundle naming a credential this host cannot obtain is refused, and named. The refusal is the runtime's
-    /// because the runtime is what reads the bundle, but it happens before a connector is opened.
+    /// Anything wrong with one source or destination keeps only it from opening, and the deployment still starts: a
+    /// setting a save would refuse, a pipeline's error for the source feeding it, a certificate this worker lacks for
+    /// the source serving it, and a credential it lacks for the destination signing in with it.
     #[test]
-    fn a_commit_naming_a_credential_this_host_lacks_is_refused_by_name() {
-        let dir = repo("missing-secret");
+    fn what_is_wrong_with_a_source_or_a_destination_keeps_only_it_from_opening() {
+        let dir = repo("one-part-broken");
+        write(
+            &dir,
+            "groups/west/sources.json",
+            r#"[{"id":"unset","type":"kafka","brokers":"","topics":["t"],"groupId":"g"},
+                {"id":"broken","type":"metrics","bucketSeconds":1},
+                {"id":"receiver","type":"socketReceiver","framing":"syslog","port":1514,"allowFrom":["10.0.0.0/8"],"certificate":"rx"},
+                {"id":"works","type":"metrics","bucketSeconds":1}]"#,
+        );
         write(
             &dir,
             "groups/west/destinations.json",
-            r#"[{"id":"d","type":"kafka","brokers":"b:9092","defaultTopic":"t",
-                 "properties":{"security.protocol":"SASL_SSL"},"credentials":{"sasl.password":{"secret":"pw","version":3}}}]"#,
+            r#"[{"id":"d","type":"http","url":"http://127.0.0.1:9",
+                 "credentials":{"X-Key":{"secret":"pw","version":3}}}]"#,
         );
-        let head = commit(&dir, "a destination quoting a stored secret");
-        let Err(refused) = start_deployment(
-            &child::StartSpec {
-                state_dir: dir.clone(),
-                repo_dir: dir.clone(),
-                commit: head,
-                group_id: "west".to_string(),
-                thread_limit: 1,
-                memory: 4 << 30,
-                heartbeat_interval: Duration::from_secs(1),
-                worker_id: "w1".to_string(),
-                secrets: vec![],
-                incarnation: 1,
-            },
-            &child::Runtime::default(),
-        ) else {
-            panic!("a credential this host does not hold cannot be deployed against")
+        write(
+            &dir,
+            "groups/west/pipelines/bad.json",
+            r#"{"id":"bad","name":"Bad","steps":[{"id":"s","type":"code","body":"x = nope;"}]}"#,
+        );
+        write(
+            &dir,
+            "groups/west/pipelines/good.json",
+            r#"{"id":"good","name":"Good","steps":[]}"#,
+        );
+        write(
+            &dir,
+            "groups/west/routes.json",
+            r#"[{"id":"r1","source":"broken","pipeline":"bad","deliver":[{"to":["d"]}]},
+                {"id":"r2","source":"works","pipeline":"good"},
+                {"id":"r3","source":"receiver","pipeline":"good","deliver":[{"to":["d"]}]}]"#,
+        );
+        let head = commit(&dir, "a source, a pipeline and a destination that cannot run");
+        let spec = child::StartSpec {
+            state_dir: dir.clone(),
+            repo_dir: dir.clone(),
+            commit: head,
+            group_id: "west".to_string(),
+            thread_limit: 1,
+            memory: 4 << 30,
+            memory_weights: Default::default(),
+            heartbeat_interval: Duration::from_secs(1),
+            worker_id: "w1".to_string(),
+            secrets: vec![],
+            incarnation: 1,
+        };
+        let runtime = child::Runtime::default();
+        let deployment = start_deployment(&spec, &runtime).unwrap_or_else(|e| panic!("{e}"));
+
+        let errors = || -> Vec<Option<String>> {
+            (deployment.readers.iter())
+                .map(|r| {
+                    let error = r.report.lock().connection_error.clone()?;
+                    match error.value {
+                        heartbeat::MetricValueDto::Text(why) => Some(why.to_string()),
+                        _ => None,
+                    }
+                })
+                .collect()
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        // No record reaches the destination, so only its opening can mark it down.
+        let destination_down = || {
+            (runtime.registry.snapshot().iter()).any(|s| {
+                s.key.name == "smeltr_destination_healthy"
+                    && matches!(s.value, crate::metrics::MetricValue::Gauge(v) if v == 0.0)
+            })
+        };
+        while (errors().iter().flatten().count() < 3 || !destination_down()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (errors, destination_down) = (errors(), destination_down());
+        stop_deployment(deployment);
+        assert!(destination_down, "the destination lacks its credential");
+        let [Some(unset), Some(broken), Some(receiver), None] = &errors[..] else {
+            panic!("only the three that cannot open report an error: {errors:?}")
         };
         assert!(
-            refused.contains("pw"),
-            "the refusal should name what is missing: {refused}"
+            unset.contains("source \"unset\"") && unset.contains("brokers"),
+            "{unset}"
         );
+        assert!(
+            broken.contains("pipeline Bad, step s") && broken.contains("nope"),
+            "{broken}"
+        );
+        assert!(receiver.contains("certificate \"rx\""), "{receiver}");
     }
 
     /// The same failure on its next try reads the same, and a different status code does not.
@@ -5039,6 +5023,67 @@ mod tests {
         assert_eq!(fetches.load(Ordering::SeqCst), 2, "the regrant fetched no ledger");
     }
 
+    /// A worker that cannot start the thread that fetches ledgers offers the source again on a later turn. The limit
+    /// on memory that stops the thread is the whole process's, so this test needs a process of its own, as nextest
+    /// gives it.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_ledger_fetch_that_cannot_start_is_tried_again() {
+        /// Less than a thread's stack, and enough for what else runs here to allocate.
+        const LEFT: u64 = 1 << 20;
+        let limit_memory = |soft: Option<u64>| {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: `limit` is a valid `rlimit` for the call to fill.
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut limit) }, 0);
+            limit.rlim_cur = soft.unwrap_or(limit.rlim_max);
+            // SAFETY: `limit` is a valid `rlimit`.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) }, 0);
+        };
+        let dir = temp_dir("ledger-fetch-not-started");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("frames");
+        let mut handle = recording_runtime(&file, &Arc::new(child::RuntimeInbox::default()));
+        let supervisor = supervisor_for(dir.join("supervisor"));
+        supervisor.follow_assignments(vec![assignment_of("a", "c1")]);
+
+        // Freed at once, for the allocator to hand out again while the limit lets it take no more.
+        let set_aside = || drop(std::hint::black_box(vec![1u8; 4 << 20]));
+        let (routed, turn) = std::sync::mpsc::channel();
+        let (ready, is_ready) = std::sync::mpsc::channel();
+        let (limited, go) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            set_aside();
+            ready.send(()).unwrap();
+            go.recv().unwrap();
+            let wedged = supervisor.route_assignments(Some(&mut handle));
+            routed.send((wedged, supervisor, handle)).ok();
+        });
+        is_ready.recv().unwrap();
+        set_aside();
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let held = (status.lines().find_map(|l| l.strip_prefix("VmSize:")))
+            .and_then(|l| l.trim().strip_suffix(" kB")?.parse::<u64>().ok())
+            .expect("the memory this process has");
+        limit_memory(Some(held * 1024 + LEFT));
+        // A thread that ended leaves its stack for the next one, so those are taken first.
+        while std::thread::Builder::new().spawn(std::thread::park).is_ok() {}
+        limited.send(()).unwrap();
+        let turn = turn.recv_timeout(RUNTIME_WRITES_WITHIN);
+        limit_memory(None);
+
+        let (wedged, supervisor, mut handle) = turn.expect("the turn deadlocked");
+        assert!(!wedged);
+        assert_eq!(
+            supervisor.assignments.lock().fetching,
+            None,
+            "a fetch that never started is waited for"
+        );
+        routed_until(&supervisor, &mut handle, &file, 1);
+    }
+
     /// Returns a supervisor that trusts no authority yet, with its git copy of the leader's roots at the path
     /// `git_roots` gives from the state directory.
     fn trusting_nothing_yet(name: &str, git_roots: impl FnOnce(&Path) -> PathBuf) -> Supervisor {
@@ -5106,6 +5151,7 @@ mod tests {
                 group_id: "g".to_string(),
                 thread_limit: 1,
                 memory: 4 << 30,
+                memory_weights: Default::default(),
                 state_dir,
                 enrollment_code: None,
                 stop_after_unreachable_secs: None,

@@ -51,7 +51,8 @@ use serde_json::{Value, json};
 
 use clock::{Gauge, Paced, Ran, Speed, Sweep, ran_out_at};
 use engines::results;
-use harness::receiver::{free_loopback, free_port};
+use harness::port::{free_loopback, free_port};
+use harness::s2s::{Forwarder, V4};
 use table::{Ended, Run, Subject};
 
 /// One source or destination, as a row of the table.
@@ -67,9 +68,13 @@ enum Leg {
     /// Seeds `rows` records of the corpus where the source reads them, under a name unique to this run, and returns
     /// the source's declaration and the corpus record it reads first. `None` when its service is not configured.
     Source(fn(run: &str, rows: u64) -> Option<(Value, u64)>),
+    /// Grows the table `name` to at least `rows` rows. Returns the declaration of a source that reads it, and the
+    /// number of rows it then has. The table is kept, and every run of that source reads it. `None` when its service is
+    /// not configured.
+    TableSource(fn(name: &str, rows: u64) -> Option<(Value, u64)>),
     /// Seeds a table under a name unique to this run, each row with its line in a column of its own rather than in
     /// `_raw`, and returns the declaration of a source that reads it in laps, so it never runs out.
-    TableSource(fn(run: &str, laps: &sql::Laps) -> Option<Value>),
+    SqlSource(fn(run: &str, laps: &sql::Laps) -> Option<Value>),
     /// The destination's declaration, writing under a name unique to this run. `None` when its service is not
     /// configured.
     Destination(fn(run: &str) -> Option<Value>),
@@ -83,12 +88,14 @@ enum Leg {
 
 /// How the harness sends a receiver the corpus.
 enum Sending {
-    /// Requests whose records each hold their line in `_raw`.
+    /// Requests whose records each have their line in `_raw`.
     Requests(Push),
     /// Requests whose records are of the protocol's own shape, with no `_raw`.
     Records(Push),
     /// Syslog lines on connections held open.
     Syslog,
+    /// Forwarders' connections held open, whose records each have their line in `_raw`.
+    Forwarders(Push),
 }
 
 const CASES: &[Case] = &[
@@ -101,6 +108,11 @@ const CASES: &[Case] = &[
         name: "s3 list source",
         services: &["seaweedfs"],
         leg: Leg::Source(s3::list_source),
+    },
+    Case {
+        name: "s3 sqs source",
+        services: &["objects", "seaweedfs", "elasticmq"],
+        leg: Leg::Source(s3::sqs_source),
     },
     Case {
         name: "gcs list source",
@@ -130,17 +142,27 @@ const CASES: &[Case] = &[
     Case {
         name: "postgres source",
         services: &["postgres"],
-        leg: Leg::TableSource(sql::postgres),
+        leg: Leg::SqlSource(sql::postgres),
     },
     Case {
         name: "mysql source",
         services: &["mysql"],
-        leg: Leg::TableSource(sql::mysql),
+        leg: Leg::SqlSource(sql::mysql),
     },
     Case {
         name: "mariadb source",
         services: &["mariadb"],
-        leg: Leg::TableSource(sql::mariadb),
+        leg: Leg::SqlSource(sql::mariadb),
+    },
+    Case {
+        name: "delta source",
+        services: &["trino", "polaris", "seaweedfs"],
+        leg: Leg::TableSource(tables::delta),
+    },
+    Case {
+        name: "iceberg source",
+        services: &["trino", "polaris", "seaweedfs"],
+        leg: Leg::TableSource(tables::iceberg),
     },
     Case {
         name: "http receiver",
@@ -151,6 +173,11 @@ const CASES: &[Case] = &[
         name: "hec receiver",
         services: &[],
         leg: Leg::Receiver(receivers::hec, Sending::Requests(receivers::HEC)),
+    },
+    Case {
+        name: "s2s receiver",
+        services: &[],
+        leg: Leg::Receiver(receivers::s2s, Sending::Forwarders(receivers::S2S)),
     },
     Case {
         name: "elastic receiver",
@@ -223,6 +250,11 @@ const CASES: &[Case] = &[
         name: "delta destination",
         services: &["seaweedfs"],
         leg: Leg::Destination(s3::delta),
+    },
+    Case {
+        name: "postgres destination",
+        services: &["postgres"],
+        leg: Leg::Destination(sql::postgres_destination),
     },
     Case {
         name: "otlp destination",
@@ -1331,9 +1363,14 @@ fn wait_for(what: &str, want: u64, count: impl Fn() -> u64, mut each: impl FnMut
 fn time_row(case: &'static Case, run: &str, rows: u64, link: Link, cores: &Cores) -> Option<Ran<Measured>> {
     match case.leg {
         Leg::Source(seed) => {
-            seed(run, rows).map(|(decl, first)| time_source(run, decl, Some(first), rows, case, cores))
+            seed(run, rows).map(|(decl, first)| time_source(run, decl, Some(first), rows, rows, case, cores))
         }
-        Leg::TableSource(seed) => seed(run, &sql::LAPS).map(|decl| time_source(run, decl, None, rows, case, cores)),
+        Leg::TableSource(seed) => {
+            seed(tables::CORPUS, rows).map(|(decl, holds)| time_source(run, decl, None, holds, rows, case, cores))
+        }
+        Leg::SqlSource(seed) => {
+            seed(run, &sql::LAPS).map(|decl| time_source(run, decl, None, u64::MAX, rows, case, cores))
+        }
         Leg::Destination(declare) | Leg::LineDestination(declare) => declare(run).map(|decl| {
             let feed = (receivers::http as Receiver, &receivers::HTTP);
             let first = matches!(case.leg, Leg::Destination(_)).then_some(0);
@@ -1420,9 +1457,17 @@ fn timed(
     })
 }
 
-/// Reads what `decl` seeded and delivers it to a sink on this host. `first` is the corpus record it reads first, `None`
-/// for a table read in laps, whose records do not hold `_raw`.
-fn time_source(run: &str, decl: Value, first: Option<u64>, rows: u64, case: &Case, cores: &Cores) -> Ran<Measured> {
+/// Reads what `decl` seeded, `seeded` records, and delivers it to a sink on this host. `first` is the corpus record it
+/// reads first, `None` for a table's rows, which have no `_raw`.
+fn time_source(
+    run: &str,
+    decl: Value,
+    first: Option<u64>,
+    seeded: u64,
+    rows: u64,
+    case: &Case,
+    cores: &Cores,
+) -> Ran<Measured> {
     let sink = Sink::start();
     let pipeline = pipeline(first, rows);
     let worker = Smeltr::start(run, cores);
@@ -1441,7 +1486,7 @@ fn time_source(run: &str, decl: Value, first: Option<u64>, rows: u64, case: &Cas
         kept: pipeline.kept,
         refused: None,
     };
-    let most = first.map_or(u64::MAX, |_| (rows as f64 * pipeline.kept).round() as u64);
+    let most = (seeded as f64 * pipeline.kept).round() as u64;
     timed(run, &worker, &peer, rows, most, &counts, None)
 }
 
@@ -1504,7 +1549,8 @@ fn time_receiver(
     let sink = Sink::start();
     let port = free_loopback().port();
     // A syslog record is the whole message, not a line in `_raw`.
-    let pipeline = pipeline(matches!(sending, Sending::Requests(_)).then_some(0), rows);
+    let in_raw = matches!(sending, Sending::Requests(_) | Sending::Forwarders(_));
+    let pipeline = pipeline(in_raw.then_some(0), rows);
     let worker = Smeltr::start(run, cores);
     worker.deploy(
         declare(port),
@@ -1514,7 +1560,7 @@ fn time_receiver(
     worker.wait_for_receiver(run, port);
     let relay = Relay::start(port, link, cores);
     let peer = std::slice::from_ref(&relay.container);
-    // Requests are pushed and never run out; a stream of lines holds `rows`.
+    // Requests and forwarders' events are pushed and never run out; a stream of syslog lines has `rows`.
     let (sender, most) = match sending {
         Sending::Requests(push) | Sending::Records(push) => (
             Some(Sender::start(
@@ -1532,14 +1578,18 @@ fn time_receiver(
             stream_syslog(relay.port, 0, rows);
             (None, rows)
         }
+        Sending::Forwarders(push) => {
+            stream_s2s(relay.port, &bodies(push, line), usize::MAX);
+            (None, u64::MAX)
+        }
     };
-    let syslog_bytes = mean_bytes(syslog_line);
+    let streamed_bytes = mean_bytes(if in_raw { line } else { syslog_line });
     let counts = Counts {
         records: &|| sink.rows(),
-        // A stream of syslog lines counts the lines for the records read.
+        // A stream counts the lines for the records read.
         bytes_in: &|| match &sender {
             Some(sender) => sender.bytes(),
-            None => (sink.rows() as f64 / pipeline.kept * syslog_bytes) as u64,
+            None => (sink.rows() as f64 / pipeline.kept * streamed_bytes) as u64,
         },
         bytes_out: Some(&|| sink.bytes()),
         kept: pipeline.kept,
@@ -1583,11 +1633,27 @@ impl Relay {
             .lines()
             .find_map(|l| l.rsplit_once(':').and_then(|(_, p)| p.trim().parse().ok()))
             .expect("the relay's port");
+        // Docker takes connections before the relay does, and resets them. One that stays open has reached `to`.
+        let deadline = Instant::now() + PATIENCE;
+        while !stays_open(port) {
+            container.check("the relay");
+            assert!(Instant::now() < deadline, "the relay never took a connection");
+            std::thread::sleep(Duration::from_millis(100));
+        }
         if link == Link::Shaped {
             shape(&["on", &format!("inside:{}", container.id)]);
         }
         Relay { container, port }
     }
+}
+
+/// Whether a connection to `port` is still open a quarter of a second after it is made.
+fn stays_open(port: u16) -> bool {
+    let Ok(mut stream) = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)) else {
+        return false;
+    };
+    stream.set_read_timeout(Some(Duration::from_millis(250))).unwrap();
+    matches!(stream.read(&mut [0]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
 }
 
 /// `bench/bench-network.sh ARGS`.
@@ -1741,7 +1807,10 @@ impl Smeltr {
     /// Panics with the worker's reason when it refuses the deployment or has exited.
     fn check(&self, run: &str) {
         let console = std::fs::read_to_string(self.data_dir.join("console.log")).unwrap_or_default();
-        if let Some(refused) = console.lines().find(|l| l.contains("does not load")) {
+        if let Some(refused) = console
+            .lines()
+            .find(|l| l.contains("does not load") || l.contains("source error") && l.contains("pipeline "))
+        {
             panic!("{run}: the worker refused the deployment: {refused}");
         }
         assert!(running(self.process.id()), "{run}: the worker exited: {console}");
@@ -2258,6 +2327,9 @@ impl Doc<'_> {
 /// it carries.
 const SENDERS: usize = 256;
 
+/// Forwarders sending to the S2S receiver at once.
+const FORWARDERS: usize = 64;
+
 /// Records in one request, 2,000 unless `ENGINE_PER_REQUEST` says otherwise.
 fn per_request() -> u64 {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -2469,6 +2541,33 @@ fn stream_syslog(port: u16, from: u64, to: u64) {
     }
 }
 
+/// Connects `FORWARDERS` forwarders to `port`. Each sends `count` of `bodies`, starting at its own and going round them,
+/// without acks, a forwarder's default. Panics when one cannot connect. A forwarder stops early when its connection
+/// closes.
+fn stream_s2s(port: u16, bodies: &Arc<Vec<Vec<u8>>>, count: usize) {
+    for forwarder in 0..FORWARDERS {
+        let mut to = Forwarder::connect((Ipv4Addr::LOCALHOST, port).into());
+        to.open(false, false);
+        to.info(Some(RECEIVER_TOKEN), false);
+        let bodies = bodies.clone();
+        std::thread::spawn(move || {
+            let mut opening = V4::default();
+            opening.timezone().channel(
+                1,
+                "source::/var/log/app.log",
+                &format!("host::host-{forwarder}"),
+                "sourcetype::app",
+            );
+            let events = bodies.iter().cycle().skip(forwarder).take(count);
+            for body in std::iter::once(&opening.0).chain(events) {
+                if to.stream.write_all(body).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+}
+
 /// Record `i` of the corpus as a syslog message (RFC 5424) carries it.
 fn syslog_line(i: u64) -> String {
     format!(
@@ -2504,6 +2603,7 @@ fn remove(services: &[&str], run: &str) {
                 ],
                 b"",
             ),
+            "elasticmq" => engines::announced::delete_queue(run),
             "seaweedfs" => {
                 if let Some(at) = live::seaweedfs(&name) {
                     remove_bucket(&at, run);
@@ -2555,7 +2655,7 @@ fn remove(services: &[&str], run: &str) {
                     "-d",
                     "smeltr",
                     "-c",
-                    &format!("DROP TABLE IF EXISTS {table}"),
+                    &format!("DROP TABLE IF EXISTS {table}; DROP FUNCTION IF EXISTS {table}"),
                 ],
                 b"",
             ),
@@ -2599,6 +2699,19 @@ fn remove(services: &[&str], run: &str) {
             // A second node of a cluster: the first node's arm removes what the run made, so these have nothing of
             // their own to remove.
             "kafka-2" | "elasticsearch-2" => {}
+            // It passes requests on to SeaweedFS and ElasticMQ, whose arms remove what the run made there.
+            "objects" => {}
+            // Each table it fills is in Polaris or SeaweedFS, whose arms remove it. Its record of a Delta table's place
+            // is its own.
+            "trino" => {
+                if let Some(trino) = live::trino(&name) {
+                    live::trino_query(
+                        &trino,
+                        &format!("DROP TABLE IF EXISTS delta.{}.{table}", tables::SCHEMA),
+                    )
+                    .unwrap();
+                }
+            }
             other => panic!("no cleanup for {other}: add an arm to `remove`"),
         }
     }
@@ -2789,23 +2902,24 @@ fn underscored(run: &str) -> String {
 
 mod s3 {
     use super::*;
+    use engines::announced;
 
     fn keys(at: &str) -> Value {
         json!({"region": "us-east-1", "endpoint": at, "accessKeyId": "SM_AWS_ID", "secretAccessKey": "SM_AWS_KEY"})
     }
 
     /// `decl` with the keys and endpoint every S3 declaration carries.
-    fn with_keys(mut decl: Value, at: &str) -> Value {
+    pub fn with_keys(mut decl: Value, at: &str) -> Value {
         decl.as_object_mut()
             .unwrap()
             .extend(keys(at).as_object().unwrap().clone());
         decl
     }
 
-    fn put(at: &str, bucket: &str, rows: u64) {
+    fn put(at: &str, bucket: &str, rows: u64) -> Vec<String> {
         put_files(rows, |key, body| {
             ok("PUT", &format!("{at}/{bucket}/{key}"), &[], body);
-        });
+        })
     }
 
     /// An `s3List` source reading a bucket that holds the corpus.
@@ -2815,6 +2929,16 @@ mod s3 {
         put(&at, run, rows);
         let decl = json!({"id": "in", "type": "s3List", "bucket": run, "pollIntervalSecs": 1});
         Some((with_keys(decl, &at), 0))
+    }
+
+    /// An `s3Sqs` source reading a bucket that holds the corpus, from a queue that announces each file.
+    pub fn sqs_source(run: &str, rows: u64) -> Option<(Value, u64)> {
+        let at = live::seaweedfs(&named(run))?;
+        live::bucket(&at, run);
+        let queue = announced::queue(run);
+        announced::announce(&queue, run, &put(&at, run, rows));
+        let decl = json!({"id": "in", "type": "s3Sqs", "queueUrl": queue});
+        Some((with_keys(decl, announced::URL), 0))
     }
 
     pub fn destination(run: &str) -> Option<Value> {
@@ -3143,8 +3267,119 @@ mod sftp {
     }
 }
 
+/// Deploys the source `seed` declares for a run of `case`, with no pipeline, waits until `rows` records arrive, and
+/// returns what arrived. `None` when its service is not configured.
+fn delivered(case: &Case, rows: u64, seed: impl FnOnce(&str) -> Option<Value>) -> Option<Vec<Value>> {
+    let run = format!("cs-test-{}-{}", case.name.replace(' ', "-"), std::process::id());
+    let source = seed(&run)?;
+    let sink = Sink::keeping();
+    let cores = engines::cores_by_cpu();
+    let threads = cores[0].len();
+    let worker = Smeltr::start(&run, &Cores::of(cores, threads));
+    worker.deploy(
+        source,
+        json!({"id": "out", "type": "http", "url": format!("http://127.0.0.1:{}/", sink.port)}),
+        json!([]),
+    );
+    wait_for(&run, rows, || sink.rows(), || worker.check(&run));
+    drop(worker);
+    try_remove(case.services, &run);
+    let kept = std::mem::take(&mut *sink.kept.as_ref().unwrap().lock().unwrap());
+    Some(kept)
+}
+
+/// The S3 SQS row's source reads each record of the corpus that the row seeds, once.
+#[test]
+fn the_s3_sqs_row_reads_each_record_it_seeds_once() {
+    let rows = FILE_ROWS + 7;
+    let case = CASES.iter().find(|c| c.name == "s3 sqs source").unwrap();
+    let Some(kept) = delivered(case, rows, |run| Some(s3::sqs_source(run, rows)?.0)) else {
+        return;
+    };
+    let mut read: Vec<&str> = kept.iter().map(|row| row["_raw"].as_str().unwrap()).collect();
+    let mut want: Vec<String> = (0..rows).map(line).collect();
+    read.sort_unstable();
+    want.sort_unstable();
+    assert!(read == want, "the source did not read each record once");
+}
+
+/// A table gives each of its rows once after it has grown, and after Trino forgot a table whose files are still there.
+#[test]
+fn a_grown_table_gives_each_row_once() {
+    let rows = 2 * tables::LINES + 7;
+    for case in CASES {
+        let Leg::TableSource(seed) = case.leg else { continue };
+        let Some(kept) = delivered(case, rows, |run| {
+            seed(run, 1)?;
+            // Dropping a Delta table made at a location leaves its files.
+            let catalog = case.name.split(' ').next().unwrap();
+            let drop = format!("DROP TABLE {catalog}.{}.{}", tables::SCHEMA, underscored(run));
+            live::trino_query(&live::trino(&named(run))?, &drop).expect("the table is dropped");
+            seed(run, rows / 2)?;
+            assert_eq!(seed(run, rows)?.1, rows, "{} did not grow", case.name);
+            let (decl, holds) = seed(run, 1)?;
+            assert_eq!(holds, rows, "{} lost rows", case.name);
+            Some(decl)
+        }) else {
+            continue;
+        };
+        // A row's line follows a hash and a space.
+        let mut read: Vec<(u64, &str)> = (kept.iter())
+            .map(|row| (row["id"].as_u64().unwrap(), &row["line"].as_str().unwrap()[33..]))
+            .collect();
+        read.sort_unstable();
+        let lines: Vec<String> = (0..tables::LINES).map(line).collect();
+        let want: Vec<(u64, &str)> = (0..rows)
+            .map(|id| (id, lines[(id % tables::LINES) as usize].as_str()))
+            .collect();
+        assert!(read == want, "{} did not give each row once", case.name);
+    }
+}
+
+/// Forwarders that each send one body deliver every line once, whichever chunk holds it.
+#[test]
+fn forwarders_send_the_corpus_s_lines() {
+    let case = CASES.iter().find(|c| c.name == "s2s receiver").unwrap();
+    let port = free_loopback().port();
+    let rows = FORWARDERS as u64 * per_request();
+    let bodies: Vec<Vec<u8>> = (0..FORWARDERS as u64)
+        .map(|b| (receivers::S2S.body)(line, b * per_request(), per_request()))
+        .collect();
+    let kept = delivered(case, rows, |_| {
+        // The forwarders connect once the receiver listens.
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + PATIENCE;
+            while std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err() {
+                assert!(Instant::now() < deadline, "the receiver never listened");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            stream_s2s(port, &Arc::new(bodies), 1);
+        });
+        Some(receivers::s2s(port))
+    })
+    .unwrap();
+    let mut arrived: Vec<&str> = kept.iter().map(|row| row["_raw"].as_str().unwrap()).collect();
+    let mut sent: Vec<String> = (0..rows).map(line).collect();
+    arrived.sort_unstable();
+    sent.sort_unstable();
+    assert!(arrived == sent, "the lines did not each arrive once");
+}
+
 mod sql {
     use super::*;
+
+    /// Runs the SQL given after it as the owner of the database, and fails when it fails.
+    const PSQL: &[&str] = &[
+        "psql",
+        "-q",
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-U",
+        "smeltr",
+        "-d",
+        "smeltr",
+        "-c",
+    ];
 
     /// A table read in laps.
     pub struct Laps {
@@ -3206,17 +3441,7 @@ mod sql {
         let table = underscored(run);
         seed(
             "postgres",
-            &[
-                "psql",
-                "-q",
-                "-v",
-                "ON_ERROR_STOP=1",
-                "-U",
-                "smeltr",
-                "-d",
-                "smeltr",
-                "-c",
-            ],
+            PSQL,
             // An unlogged table loads faster than a logged one.
             &format!(
                 "CREATE UNLOGGED TABLE {table} (id bigint PRIMARY KEY, \
@@ -3229,6 +3454,24 @@ mod sql {
             laps,
         );
         Some(decl("postgres", host, port, &table, laps))
+    }
+
+    /// A destination writing json_app's record to a table that keeps no row, so the benchmark does not time PostgreSQL's
+    /// disk.
+    pub fn postgres_destination(run: &str) -> Option<Value> {
+        let (host, port) = live::postgres(&named(run))?;
+        let table = underscored(run);
+        let create = format!(
+            "CREATE TABLE {table} (\"@timestamp\" timestamptz, _raw text, message jsonb, event jsonb, log jsonb, \
+             labels jsonb, error jsonb, \"user\" jsonb, latency_ms double precision, smeltr jsonb, rest jsonb); \
+             CREATE FUNCTION {table}() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'; \
+             CREATE TRIGGER discard BEFORE INSERT ON {table} FOR EACH ROW EXECUTE FUNCTION {table}()"
+        );
+        exec("postgres", &[PSQL, &[&create]].concat(), b"");
+        Some(
+            json!({"id": "out", "type": "postgres", "host": host, "port": port, "database": "smeltr",
+                    "user": "smeltr", "password": "SM_SQL_PW", "tls": "disable", "table": table}),
+        )
     }
 
     /// MySQL and MariaDB share their SQL. Neither needs a GRANT: `smeltr_reader` already has SELECT on the whole
@@ -3272,35 +3515,121 @@ mod sql {
     fn a_table_read_in_laps_gives_each_row_once_a_lap() {
         let laps = Laps { batch: 100, polls: 10 };
         for case in CASES {
-            let Leg::TableSource(seed) = case.leg else { continue };
-            let run = format!("cs-laps-{}-{}", case.name.replace(' ', "-"), std::process::id());
-            let Some(source) = seed(&run, &laps) else { continue };
-            let sink = Sink::keeping();
-            let cores = engines::cores_by_cpu();
-            let threads = cores[0].len();
-            let worker = Smeltr::start(&run, &Cores::of(cores, threads));
-            worker.deploy(
-                source,
-                json!({"id": "out", "type": "http", "url": format!("http://127.0.0.1:{}/", sink.port)}),
-                json!([]),
-            );
+            let Leg::SqlSource(seed) = case.leg else { continue };
             // Requests arrive in any order, so this waits for more laps than it checks.
             let checked = 3 * laps.rows();
-            wait_for(&run, 2 * checked, || sink.rows(), || worker.check(&run));
-            drop(worker);
-            let kept = sink.kept.as_ref().unwrap().lock().unwrap();
+            let Some(kept) = delivered(case, 2 * checked, |run| seed(run, &laps)) else {
+                continue;
+            };
             let mut read: Vec<u64> = (kept.iter())
                 .map(|row| row["lap"].as_u64().unwrap() * laps.rows() + row["id"].as_u64().unwrap())
                 .filter(|&row| row < checked)
                 .collect();
             read.sort_unstable();
-            try_remove(case.services, &run);
             assert!(
                 read.into_iter().eq(0..checked),
                 "{}: a lap skipped or repeated rows",
                 case.name
             );
         }
+    }
+}
+
+/// Delta and Iceberg tables, which Trino fills.
+mod tables {
+    use super::*;
+
+    /// The table every run reads.
+    pub const CORPUS: &str = "cs-corpus";
+
+    /// Trino's schema of the Delta tables.
+    pub const SCHEMA: &str = "connector_speed";
+
+    /// The corpus lines a table repeats, kept few enough to fit in one query.
+    pub const LINES: u64 = 1_000;
+
+    /// Grows the table `name` of `schema` to at least `rows` rows, and returns the number of rows it then has. Its
+    /// files are at `at`, a bucket and a path. A row is an `id`, an `at` that follows from it, and a `line` that starts
+    /// with a hash of it. Without the hash, the repeated lines compress so well that a file holds millions of rows.
+    /// `with` and the session set Trino's target file size to 16 MB, so that every thread has files to read.
+    fn grow(name: &str, schema: &str, at: &str, with: &str, rows: u64) -> Option<u64> {
+        let trino = live::trino(&named(name))?;
+        let ask =
+            |sql: &str| live::trino_query_with(&trino, "delta.target_max_file_size=16MB", sql).expect("Trino answers");
+        let name = underscored(name);
+        let table = format!("{schema}.{name}");
+        if ask(&format!("SHOW TABLES FROM {schema} LIKE '{name}'")).is_empty() {
+            // SeaweedFS keeps its files when its container is made again, and Trino and Polaris forget their tables.
+            // Trino does not create a table at a location that has files.
+            exec(
+                "seaweedfs",
+                &["weed", "shell"],
+                format!("fs.rm -rf /buckets/{at}\n").as_bytes(),
+            );
+            ask(&format!(
+                "CREATE TABLE {table} WITH (location = 's3://{at}'{with}) AS {} WITH NO DATA",
+                select(0, 0)
+            ));
+        }
+        let holds = ask(&format!("SELECT count(*) FROM {table}"))[0][0]
+            .as_u64()
+            .expect("a count");
+        if holds < rows {
+            ask(&format!("INSERT INTO {table} {}", select(holds, rows)));
+        }
+        Some(holds.max(rows))
+    }
+
+    /// The query that makes the rows with an `id` from `from` until `to`.
+    fn select(from: u64, to: u64) -> String {
+        let lines: Vec<String> = (0..LINES)
+            .map(|i| format!("({i}, '{}')", line(i).replace('\'', "\'\'")))
+            .collect();
+        // A sequence holds at most 10,000 numbers, so two of them count the repeats.
+        format!(
+            "SELECT id, timestamp '2026-10-01 00:00:00.000 UTC' + id * interval '0.001' second AS at, \
+                    to_hex(md5(to_utf8(cast(id AS varchar)))) || ' ' || line AS line \
+             FROM (SELECT (a * 1000 + b) * {LINES} + i AS id, line \
+                   FROM UNNEST(sequence({}, {})) AS a(a) CROSS JOIN UNNEST(sequence(0, 999)) AS b(b) \
+                   CROSS JOIN (VALUES {}) AS lines(i, line)) \
+             WHERE id >= {from} AND id < {to}",
+            from / (1_000 * LINES),
+            to / (1_000 * LINES),
+            lines.join(", ")
+        )
+    }
+
+    /// `decl` with what every table source here declares.
+    fn source(mut decl: Value) -> Value {
+        decl["id"] = "in".into();
+        decl["pollIntervalSecs"] = 1.into();
+        decl["fields"] = json!([{"name": "id", "type": "i64"}, {"name": "at", "type": "datetime"},
+                                {"name": "line", "type": "str"}]);
+        decl
+    }
+
+    pub fn delta(name: &str, rows: u64) -> Option<(Value, u64)> {
+        let trino = live::trino(&named(name))?;
+        let s3 = live::seaweedfs(&named(name))?;
+        live::bucket(&s3, name);
+        let schema = format!("delta.{SCHEMA}");
+        live::trino_query(&trino, &format!("CREATE SCHEMA IF NOT EXISTS {schema}")).expect("a schema");
+        let at = format!("{name}/table");
+        let holds = grow(name, &schema, &at, "", rows)?;
+        let decl = source(json!({"type": "delta", "location": format!("s3://{at}")}));
+        Some((s3::with_keys(decl, &s3), holds))
+    }
+
+    pub fn iceberg(name: &str, rows: u64) -> Option<(Value, u64)> {
+        let polaris = live::polaris(&named(name))?;
+        let namespace = [ICEBERG_NAMESPACE.to_string()];
+        polaris.make_namespace(&namespace);
+        let at = format!("{}/{ICEBERG_NAMESPACE}/{name}", live::POLARIS_BUCKET);
+        let with = ", target_max_file_size = '16MB'";
+        let holds = grow(name, &format!("iceberg.{ICEBERG_NAMESPACE}"), &at, with, rows)?;
+        let mut decl = source(polaris.source(live::POLARIS_ROOT.0, &namespace, &underscored(name)));
+        decl["clientSecret"] = "SM_POLARIS_SECRET".into();
+        Some((s3::with_keys(decl, &polaris.s3), holds))
     }
 }
 
@@ -3398,6 +3727,9 @@ type Receiver = fn(port: u16) -> Value;
 mod receivers {
     use super::*;
 
+    /// Lines in one chunk of a file: under the 64 KB a universal forwarder reads at once.
+    const CHUNK_LINES: usize = 190;
+
     fn tokens() -> Value {
         json!({"bench": "SM_RECEIVER_TOKEN"})
     }
@@ -3431,6 +3763,25 @@ mod receivers {
                         .into_bytes()
                 })
                 .collect()
+        },
+    };
+
+    pub fn s2s(port: u16) -> Value {
+        json!({"id": "in", "type": "s2sReceiver", "port": port, "tokens": tokens()})
+    }
+
+    /// A v4 stream of events, each a chunk of a file's lines on channel 1, as large as a universal forwarder reads.
+    pub const S2S: Push = Push {
+        path: "",
+        authorization: "",
+        headers: &[],
+        body: |line, first, count| {
+            let mut events = V4::default();
+            for from in (first..first + count).step_by(CHUNK_LINES) {
+                let to = (from + CHUNK_LINES as u64).min(first + count);
+                events.chunk(1, from, &lines(line, from, to - from), false);
+            }
+            events.0
         },
     };
 
@@ -3676,8 +4027,10 @@ fn every_row_names_services_live_up_runs_and_what_they_depend_on() {
 #[test]
 #[ignore = "needs Docker"]
 fn a_relay_is_removed_with_its_harness_s_containers() {
+    // The relay keeps a connection open only while the address it forwards to accepts one.
+    let to = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
     let relay = Relay::start(
-        free_loopback().port(),
+        to.local_addr().unwrap().port(),
         Link::Bare,
         &Cores::of(engines::cores_by_cpu(), 1),
     );
@@ -3702,9 +4055,10 @@ fn a_run_stops_what_dead_harnesses_left_running() {
             .unwrap()
     };
     let (mut orphan, mut live) = (start(gone.id()), start(std::process::id()));
-    stop_processes(&|harness| harness == gone.id().to_string());
     let deadline = Instant::now() + Duration::from_secs(5);
     while orphan.try_wait().unwrap().is_none() {
+        // Linux can show a process that has just started with no environment yet, so one look may miss it.
+        stop_processes(&|harness| harness == gone.id().to_string());
         assert!(Instant::now() < deadline, "the dead harness's process still runs");
         std::thread::sleep(Duration::from_millis(10));
     }

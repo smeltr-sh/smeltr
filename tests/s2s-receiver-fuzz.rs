@@ -27,6 +27,7 @@ use smeltr::plan::fields::SourceMeta;
 use crate::harness::docker::{Container, Hook, Scratch, share};
 use crate::harness::fake;
 use crate::harness::fuzz::{self, Coverage, Rng};
+use crate::harness::port;
 use crate::harness::receiver::{self, Pki, Presents, Tls, commit};
 use crate::harness::sender::{self, Speaks};
 
@@ -82,7 +83,7 @@ const RECEIVER_LIMITS: &[(usize, &str)] = &[
 
 fn random_settings(rng: &mut Rng, ipv6: bool) -> Settings {
     let (listen, connect) = receiver::random_addresses(rng, ipv6);
-    let port = receiver::free_port(connect);
+    let port = port::free_port(connect);
     let tls = receiver::random_tls(rng);
     let tokens = receiver::random_tokens(rng, tls, |rng, i| format!("tok{i}-{:x}", rng.next_u64()));
     let sourcetypes = [Breaking::Xml, Breaking::Dated]
@@ -600,13 +601,18 @@ impl<'a> Stream<'a> {
                 format!("{blank}{tag} {word}{filler}{end}")
             }
             Breaking::Xml => {
-                let inner = *rng.pick(&["", "\n  inner", "\r\n"]);
+                let inner = rng.pick(&["", "\n  inner ", "\r\n"]);
+                let inner = if inner.is_empty() {
+                    String::new()
+                } else {
+                    format!("{inner}{tag}")
+                };
                 let between = *rng.pick(&["", " ", "\n", "\r\n\t "]);
                 format!("<e>{tag} {word}{inner}{filler}</e>{between}")
             }
             Breaking::Dated => {
                 let continued: String = (0..rng.below(3))
-                    .map(|i| format!("\n  at x.Y{i}(Y.java:{i})"))
+                    .map(|i| format!("\n  at x.Y{i}(Y.java:{i}) {tag}"))
                     .collect();
                 let end = *rng.pick(&["\n", "\r\n", "\n\n"]);
                 format!("2026-10-14 {tag} {word}{continued}{filler}{end}")
@@ -2285,7 +2291,7 @@ fn live_plan(seed: u64) -> LivePlan {
         .collect();
     // A forwarder's frames carry up to 64 KiB of a file.
     let max_request_bytes = (128 << 10) + rng.below(896 << 10);
-    let port = receiver::free_port(Ipv4Addr::UNSPECIFIED.into());
+    let port = port::free_port(Ipv4Addr::UNSPECIFIED.into());
     let listen = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port);
     let settings = Settings {
         listen,

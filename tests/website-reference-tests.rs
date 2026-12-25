@@ -21,7 +21,7 @@ use smeltr::plan::fields::{Placement, SourceMeta};
 use smeltr::plan::output::{run_to_json, run_to_json_marked};
 
 use crate::harness;
-use crate::harness::receiver::free_loopback;
+use crate::harness::port::free_loopback;
 
 #[derive(serde::Deserialize)]
 struct Reference {
@@ -299,7 +299,7 @@ fn the_openapi_file_matches_the_route_list() {
 }
 
 /// `file` of the website holds `want`, or with `write` set in the environment, is written to.
-fn matches_the_code(file: &str, want: serde_json::Value, write: &str, recipe: &str) {
+pub(crate) fn matches_the_code(file: &str, want: serde_json::Value, write: &str, recipe: &str) {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("website/src/lib")
         .join(file);
@@ -311,7 +311,12 @@ fn matches_the_code(file: &str, want: serde_json::Value, write: &str, recipe: &s
     let have = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     // Values, not bytes: a Windows checkout has CRLF line endings.
     let have: serde_json::Value = serde_json::from_str(&have).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    assert_eq!(have, want, "{} is stale; run `{recipe}`", path.display());
+    let entries = |value: &serde_json::Value| value.as_object().cloned().unwrap_or_default();
+    let (held, wanted) = (entries(&have), entries(&want));
+    let stale: std::collections::BTreeSet<_> = (held.keys().chain(wanted.keys()))
+        .filter(|name| held.get(*name) != wanted.get(*name))
+        .collect();
+    assert!(have == want, "{} is stale at {stale:?}; run `{recipe}`", path.display());
 }
 
 fn functions(r: &Reference) -> impl Iterator<Item = &Function> {
@@ -2038,6 +2043,15 @@ fn every_startup_example_is_read() {
         }),
         ("worker.runtime.thread_limit", || c::worker_thread_limit().to_string()),
         ("worker.runtime.memory", || format!("{:?}", c::worker_memory_bytes())),
+        ("worker.runtime.sources_weight", || {
+            format!("{:?}", c::worker_memory_weights().sources)
+        }),
+        ("worker.runtime.destinations_weight", || {
+            format!("{:?}", c::worker_memory_weights().destinations)
+        }),
+        ("worker.runtime.maintenance_weight", || {
+            format!("{:?}", c::worker_memory_weights().maintenance)
+        }),
         ("worker.runtime.exit_after_blocked_secs", || {
             format!("{:?}", c::worker_exit_after_blocked_secs())
         }),
@@ -2167,6 +2181,9 @@ fn the_startup_settings_match_the_engine() {
     use smeltr::startup_config as c;
     let some = |v: String| Some(v);
     let path = |p: std::path::PathBuf| Some(p.display().to_string());
+    let weight = |weight: smeltr::worker::Weight, documented: &str| {
+        (Ok(weight) == documented.parse()).then(|| documented.to_string())
+    };
     let cores = std::thread::available_parallelism().unwrap().get();
     let engine: std::collections::BTreeMap<&str, Option<String>> = [
         ("leader.http.port", some(c::gui_port().to_string())),
@@ -2208,6 +2225,18 @@ fn the_startup_settings_match_the_engine() {
                 .map(|n| n.to_string()),
         ),
         ("worker.runtime.memory", c::worker_memory_bytes().map(|n| n.to_string())),
+        (
+            "worker.runtime.sources_weight",
+            weight(c::worker_memory_weights().sources, "1"),
+        ),
+        (
+            "worker.runtime.destinations_weight",
+            weight(c::worker_memory_weights().destinations, "2"),
+        ),
+        (
+            "worker.runtime.maintenance_weight",
+            weight(c::worker_memory_weights().maintenance, "3"),
+        ),
         (
             "worker.runtime.exit_after_blocked_secs",
             c::worker_exit_after_blocked_secs().map(|n| n.to_string()),
@@ -2316,6 +2345,7 @@ fn the_worker_sizing_table_matches_the_engine() {
         ("buffer", (None, None)),
         ("senders", (Some(m::SENDER_BYTES), None)),
         ("objectBuffer", (None, None)),
+        ("maintenance", (None, None)),
     ]
     .into_iter()
     .collect();

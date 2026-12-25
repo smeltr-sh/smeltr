@@ -14,7 +14,7 @@ use super::sample::SampleDto;
 use super::test::TestDto;
 
 /// The kinds of object an export holds. An id is unique only within its kind.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Part {
     Pipeline,
@@ -29,7 +29,7 @@ pub enum Part {
 }
 
 /// One object, by its kind and id, that an import or an export leaves out.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PartId {
     pub part: Part,
@@ -48,7 +48,7 @@ pub struct Objects {
 }
 
 /// How an imported object stands beside the importing area.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Standing {
     /// No object of its kind here has its id.
@@ -60,7 +60,7 @@ pub enum Standing {
 }
 
 /// One imported object, how it stands, and, when taken, both versions as JSON text.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Listed {
     pub part: Part,
@@ -79,7 +79,7 @@ pub struct Listed {
 }
 
 /// The importer's answer for a taken id.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", tag = "keep", content = "as")]
 pub enum Keep {
     /// The imported object replaces the one here.
@@ -91,7 +91,7 @@ pub enum Keep {
 }
 
 /// A secret or certificate the import names, and what names it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Credential {
     pub name: String,

@@ -12,8 +12,9 @@
 //!
 //! `"version"` is required and must be `1`.
 //!
-//! Every write path calls [`validate`], so what is stored is always runnable: the GUI save through `validation_errors`,
-//! the bundle upload and standalone seeding through the bundle loaders.
+//! Every write path calls [`validate`] and reports what it finds. The GUI save calls it through `validation_errors`. The
+//! bundle upload and standalone seeding call it through the bundle loaders. A worker does not: it runs what it can of a
+//! configuration with errors, through [`LoadedSystem::compile_runnable`].
 
 mod bundle;
 pub mod bytes;
@@ -47,9 +48,11 @@ use std::sync::Arc;
 use crate::core::column::DataType;
 use crate::core::error::ExceptionKind;
 use crate::core::id::{DestId, FunctionId};
-use crate::io::settings::{DestinationKind, RecordOf, Records};
+use crate::io::elastic_mapping::Mapped;
+use crate::io::settings::{DestinationConfig, DestinationKind, Mappings, RecordOf, Records};
+use crate::plan::compile::column_misfit;
 use crate::plan::config::{Answer, CompileError, PipelineConfig};
-use crate::plan::fields::Placement;
+use crate::plan::fields::{ColumnList, Placement};
 use crate::topology::{CompiledTopology, TopologyConfig};
 
 pub use bundle::{
@@ -112,12 +115,7 @@ pub(crate) fn validate_over(
     declared_at: &load::DeclaredAt,
     known: &Resolved,
 ) -> Result<LoadedSystem, LoadError> {
-    let mut system = load::from_file_config_at(file, declared_at, known)?;
-    let compiled = system
-        .compile_topology()
-        .map_err(|errs| LoadError::Validation(errs.into_iter().map(|e| system.to_validation_error(e)).collect()))?;
-    system.compiled = Some(compiled);
-    Ok(system)
+    load::from_file_config_at(file, declared_at, known)?.validated()
 }
 
 /// A pipeline's rows breaking a schema it produces, or a destination it delivers to accepting none it does; or, where
@@ -146,6 +144,9 @@ pub struct LoadedSystem {
     pub(crate) pipeline_ids: Vec<String>,
     /// The schemas each pipeline produces, by `PipelineConfig::id`.
     produces: Vec<Vec<Arc<crate::schema::Schema>>>,
+    /// What loading found wrong. Each source and destination these affect is refused (`SourceConfig::refused`,
+    /// `DestinationConfig::refused`).
+    errors: Vec<ValidationError>,
     /// What `validate` compiled; `None` for a system loaded without validating it.
     pub compiled: Option<CompiledTopology>,
 }
@@ -159,8 +160,81 @@ struct CheckedRoute<'a> {
 }
 
 impl LoadedSystem {
+    /// This system compiled, or every compile error.
+    pub(crate) fn validated(self) -> Result<Self, LoadError> {
+        let mut system = self.without_errors()?;
+        let compiled = system
+            .compile_topology()
+            .map_err(|errs| LoadError::Validation(errs.into_iter().map(|e| system.to_validation_error(e)).collect()))?;
+        system.compiled = Some(compiled);
+        Ok(system)
+    }
+
+    /// This system, or every error loading it found.
+    pub(crate) fn without_errors(self) -> Result<Self, LoadError> {
+        match self.errors.is_empty() {
+            true => Ok(self),
+            false => Err(LoadError::Validation(self.errors)),
+        }
+    }
+
     /// Compile every pipeline and route. Expression errors surface here, as a `CompileError` naming the function.
     pub fn compile_topology(&self) -> Result<CompiledTopology, Vec<CompileError>> {
+        let (compiled, refused) = self.compile_routes()?;
+        if refused.is_empty() { Ok(compiled) } else { Err(refused) }
+    }
+
+    /// Compiles what a worker can run. A source whose route or pipeline has an error is refused whole and loses its
+    /// routes: its other pipelines would commit records the broken one never took. A destination that cannot write its
+    /// records is refused alone. A pipeline no route names is left out, so what is wrong with it breaks nothing.
+    pub(crate) fn compile_runnable(&mut self) -> CompiledTopology {
+        loop {
+            let routes = &self.topology.routes;
+            self.pipelines.retain(|p| routes.iter().any(|r| r.pipeline == p.id));
+            let (compiled, errors) = match self.compile_routes() {
+                Ok((compiled, errors)) => (Some(compiled), errors),
+                Err(errors) => (None, errors),
+            };
+            for e in errors {
+                let why = self.describe(e.clone());
+                self.refuse(&self.to_validation_error(e), &why);
+            }
+            if let Some(compiled) = compiled {
+                return compiled;
+            }
+            let routes = self.topology.routes.len();
+            self.drop_refused_routes();
+            assert!(
+                self.topology.routes.len() < routes,
+                "a compile error names its route or pipeline"
+            );
+        }
+    }
+
+    /// Refuses, because of `why`, each source and destination that `e` affects: the one it is about, or the sources
+    /// that feed its route or pipeline.
+    fn refuse(&mut self, e: &ValidationError, why: &str) {
+        let topology = &mut self.topology;
+        let feeds = |s: &crate::io::settings::SourceConfig| {
+            (topology.routes.iter().filter(|r| r.source == s.id))
+                .any(|r| e.is_about("routes", &r.id) || e.is_in_pipeline(&self.pipeline_ids[r.pipeline]))
+        };
+        for s in (topology.sources.iter_mut()).filter(|s| e.is_about("sources", &s.name) || feeds(s)) {
+            s.refused.insert(why.to_string());
+        }
+        for d in (topology.destinations.iter_mut()).filter(|d| e.is_about("destinations", &d.name)) {
+            d.refused.insert(why.to_string());
+        }
+    }
+
+    /// Drops the routes of every refused source, so each route left names a pipeline that loaded.
+    fn drop_refused_routes(&mut self) {
+        let TopologyConfig { sources, routes, .. } = &mut self.topology;
+        routes.retain(|r| (sources.iter()).any(|s| s.id == r.source && s.refused.is_empty()));
+    }
+
+    /// Every pipeline and route compiled, with what the destinations cannot write of their records.
+    fn compile_routes(&self) -> Result<(CompiledTopology, Vec<CompileError>), Vec<CompileError>> {
         let metas = self.topology.sources.iter().map(|s| (s.id, s.meta())).collect();
         let mut compiled = crate::topology::compile_topology_with(
             &self.topology.routes,
@@ -180,8 +254,14 @@ impl LoadedSystem {
             .map(|&d| (d, crate::io::settings::dlq_chain(&named, d)))
             .collect();
         let mut errors = self.check_bytes_fields(&compiled);
-        let (records, refused) = self.parquet_records(&compiled);
+        let mut records = self.written_records(&compiled);
+        let refused = self.check_parquet_records(&compiled, &records);
+        let (mappings, unfit) = self.elastic_mappings(&compiled, &records);
+        // Transform makes the chunks of each destination listed here from its record types.
+        records.retain(|d, _| !mappings.contains_key(d));
         compiled.records = records;
+        compiled.mappings = mappings;
+        errors.extend(unfit);
         compiled.native_variants = (self.topology.destinations.iter())
             .filter(|d| d.kind.holds_native_variants())
             .map(|d| d.id)
@@ -199,7 +279,7 @@ impl LoadedSystem {
             .filter_map(|d| d.kind.id_field().map(|f| (d.id, f.to_string())))
             .collect();
         errors.extend(refused);
-        if errors.is_empty() { Ok(compiled) } else { Err(errors) }
+        Ok((compiled, errors))
     }
 
     /// A `CompileError`'s `pipeline` and `function` are the compiler's indices; this is what a caller reports, keyed
@@ -244,7 +324,9 @@ impl LoadedSystem {
     /// `e` as one line for a log or a refusal that carries no fields: a step's error after its pipeline's name and its
     /// step.
     pub(crate) fn describe(&self, e: CompileError) -> String {
-        let pipeline = e.pipeline.and_then(|at| Some(&self.pipelines.get(at)?.name));
+        let pipeline = e
+            .pipeline
+            .and_then(|at| Some(&self.pipelines.iter().find(|p| p.id == at)?.name));
         let e = self.to_validation_error(e);
         match (pipeline, e.step) {
             (Some(p), Some(s)) => format!("pipeline {p}, step {s}: {}", e.message),
@@ -395,31 +477,24 @@ impl LoadedSystem {
         out
     }
 
-    /// What each destination that writes the route's record type writes, route by route, and an error for each record
-    /// type it cannot hold. A destination writing Parquet, Iceberg or Delta holds it as columns; one writing Avro or CSV
-    /// writes each row against it (`io::avro`, `io::csv`).
-    fn parquet_records(&self, compiled: &CompiledTopology) -> (HashMap<DestId, Records>, Vec<CompileError>) {
-        let parquet: Vec<_> = (self.topology.destinations.iter())
-            .filter(|d| d.kind.other_keys().is_some())
-            .collect();
+    /// The record types each destination that needs them writes, route by route and source by source.
+    fn written_records(&self, compiled: &CompiledTopology) -> HashMap<DestId, Records> {
         let mut records: HashMap<DestId, Records> = HashMap::new();
+        let typed: HashSet<DestId> = (self.topology.destinations.iter())
+            .filter(|d| d.kind.other_keys().is_some() || d.kind.creates_data_streams())
+            .map(|d| d.id)
+            .collect();
         let mut write = |dests: Vec<DestId>, of: RecordOf, record: &DataType| {
-            for dest in dests.into_iter().filter(|d| parquet.iter().any(|p| p.id == *d)) {
+            for dest in dests.into_iter().filter(|d| typed.contains(d)) {
                 records.entry(dest).or_default().insert(of, record.clone());
             }
         };
-        // The routes whose rows go to the table they name rather than the default one. `Placement::Table as usize`
-        // indexes `placement_slots` because `Placement::ALL` lists the placements in declaration order.
-        let mut sets_table = HashSet::new();
         for (r, route) in compiled.routes.iter().enumerate() {
             let Some(plan) = compiled.plan_for(route.source, route.pipeline) else {
                 continue; // `compile_topology` already reported this
             };
             let record = crate::plan::dictionary::record_type(plan, &route.on_exception.tag_field);
             write(compiled.written_by(route), RecordOf::Route(r as u32), &record);
-            if plan.placement_slots[Placement::Table as usize].is_some() {
-                sets_table.insert(RecordOf::Route(r as u32));
-            }
         }
         // The group's answers deliver a record no pipeline ran on with its source's record type
         // (`runtime::encode::Arrived::form`).
@@ -436,6 +511,28 @@ impl LoadedSystem {
                 &record,
             );
         }
+        records
+    }
+
+    /// An error for each record type that a destination writing it cannot store. A destination writing Parquet, Iceberg or
+    /// Delta stores it as columns; one writing Avro or CSV writes each row against it (`io::avro`, `io::csv`).
+    fn check_parquet_records(
+        &self,
+        compiled: &CompiledTopology,
+        records: &HashMap<DestId, Records>,
+    ) -> Vec<CompileError> {
+        let parquet: Vec<_> = (self.topology.destinations.iter())
+            .filter(|d| d.kind.other_keys().is_some())
+            .collect();
+        // The routes whose rows go to the table they name rather than the default one. `Placement::Table as usize`
+        // indexes `placement_slots` because `Placement::ALL` lists the placements in declaration order.
+        let sets_table: HashSet<RecordOf> = (compiled.routes.iter().enumerate())
+            .filter(|(_, route)| {
+                (compiled.plan_for(route.source, route.pipeline))
+                    .is_some_and(|plan| plan.placement_slots[Placement::Table as usize].is_some())
+            })
+            .map(|(r, _)| RecordOf::Route(r as u32))
+            .collect();
         let mut errors = parquet
             .iter()
             .flat_map(|d| {
@@ -470,13 +567,66 @@ impl LoadedSystem {
             })
             .collect::<Vec<_>>();
         for d in &parquet {
-            if let Some((field, why)) = records.get(&d.id).and_then(|r| d.kind.table_refusal(r, &sets_table)) {
+            let refusal = (records.get(&d.id)).and_then(|r| d.kind.table_refusal(r, &sets_table));
+            let refusal = refusal.or_else(|| Some((Some("sortOrder"), sort_refusal(compiled, d)?)));
+            if let Some((field, why)) = refusal {
                 errors.push(
                     CompileError::new(None, format!("destination `{}`: {why}", d.name)).on_destination(d.id, field),
                 );
             }
         }
-        (records, errors)
+        errors
+    }
+
+    /// What each Elasticsearch destination that creates data streams maps its records to, and an error for each record
+    /// type no data stream takes. A field takes its mapping from the schemas its pipeline produces.
+    fn elastic_mappings(
+        &self,
+        compiled: &CompiledTopology,
+        records: &HashMap<DestId, Records>,
+    ) -> (HashMap<DestId, Arc<Mappings>>, Vec<CompileError>) {
+        let mut mappings = HashMap::new();
+        let mut errors = Vec::new();
+        for d in self
+            .topology
+            .destinations
+            .iter()
+            .filter(|d| d.kind.creates_data_streams())
+        {
+            let mut of = Mappings::default();
+            for (&from, record) in records.get(&d.id).into_iter().flatten() {
+                let (mapped, writer) = match from {
+                    RecordOf::Route(r) => {
+                        let pipeline = compiled.routes[r as usize].pipeline;
+                        let mapped = crate::schema::mapped(self.produced_by(pipeline).iter().map(|s| &**s));
+                        let name = self.pipelines.iter().find(|p| p.id == pipeline).map_or("", |p| &p.name);
+                        (mapped, format!("pipeline `{name}`"))
+                    }
+                    RecordOf::Source(id) => {
+                        let source = self.topology.sources.iter().find(|s| s.id == id);
+                        let name = source.map_or("", |s| s.name.as_str());
+                        (
+                            Mapped::new(),
+                            format!("source `{name}`, whose unmatched or unprocessable records go there,"),
+                        )
+                    }
+                };
+                match crate::io::elastic_mapping::data_stream(record, &mapped) {
+                    Ok(properties) => {
+                        of.insert(from, properties);
+                    }
+                    Err(why) => errors.push(
+                        CompileError::new(
+                            None,
+                            format!("destination `{}`: {why}, and {writer} gives none", d.name),
+                        )
+                        .on_destination(d.id, Some("autoCreate")),
+                    ),
+                }
+            }
+            mappings.insert(d.id, Arc::new(of));
+        }
+        (mappings, errors)
     }
 
     /// Every destination writing a field's bytes, and every DLQ down its chain, takes that field from each source
@@ -503,11 +653,29 @@ impl LoadedSystem {
                     format!(
                         "source `{name}` reaches destination `{dest_name}`, which writes the bytes of `{field}`, {why}"
                     ),
-                ));
+                )
+                .on_destination(dest.id, None));
             }
         }
         errors
     }
+}
+
+/// Why the `sortOrder` of the table destination `d` does not fit the record of a pipeline that writes to `d` and names
+/// no sort order. `None` when it fits every such record.
+fn sort_refusal(compiled: &CompiledTopology, d: &DestinationConfig) -> Option<String> {
+    (compiled.routes.iter())
+        .filter(|route| compiled.written_by(route).contains(&d.id))
+        .filter_map(|route| compiled.plan_for(route.source, route.pipeline))
+        .filter(|plan| plan.column_list_slots[ColumnList::SortOrder as usize].is_none())
+        .find_map(|plan| {
+            let why = (d.kind.sort_order().iter()).find_map(|name| column_misfit(plan, ColumnList::SortOrder, name))?;
+            Some(format!(
+                "`sort order` {why}; correct it, or set `{}` in pipeline `{}`",
+                ColumnList::SortOrder.field(),
+                plan.name
+            ))
+        })
 }
 
 /// Route `at` as every screen and message names it: its `source`, then its `pipeline`, and `(n)` when another route
@@ -674,6 +842,217 @@ mod tests {
         )
     }
 
+    /// Each error of each refused source and destination, paired with the id it refuses.
+    fn refused(system: &LoadedSystem) -> Vec<String> {
+        let sources = (system.topology.sources.iter()).map(|s| (&s.name, &s.refused));
+        let destinations = (system.topology.destinations.iter()).map(|d| (&d.name, &d.refused));
+        (sources.chain(destinations))
+            .flat_map(|(name, why)| why.iter().map(move |why| format!("{name}: {why}")))
+            .collect()
+    }
+
+    /// A worker runs everything but what each error affects, and a save still refuses the file.
+    #[test]
+    fn an_error_in_loading_refuses_only_what_it_affects() {
+        let sound = serde_json::json!({
+          "version": CURRENT_VERSION,
+          "sources": [{ "id": "a", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g" },
+                      { "id": "b", "type": "kafka", "brokers": "b:9092", "topics": ["u"], "groupId": "g" },
+                      { "id": "files", "type": "s3List", "bucket": "logs", "region": "us-east-1", "framing": "lines" }],
+          "destinations": [{ "id": "x", "type": "kafka", "brokers": "b:9092", "defaultTopic": "t" },
+                           { "id": "y", "type": "http", "url": "https://y.example.com" }],
+          "pipelines": [{ "id": "p", "name": "P", "steps": [{ "id": "s", "type": "eval",
+                                                              "assignments": [{ "target": "n", "expr": "1" }] }] },
+                        { "id": "q", "name": "Q", "steps": [] },
+                        { "id": "unrouted", "name": "U", "steps": [] }],
+          "routes": [{ "id": "r1", "source": "a", "pipeline": "p", "deliver": [{ "to": ["x"] }] },
+                     { "id": "r2", "source": "b", "pipeline": "q", "deliver": [{ "to": ["x", "y"] }] },
+                     { "id": "r3", "source": "files", "pipeline": "q", "deliver": [{ "to": ["x"] }] }]
+        });
+        let load = |file: &serde_json::Value| {
+            let file = serde_json::from_value(file.clone()).unwrap();
+            load::from_file_config_at(file, &load::DeclaredAt::new(), &Resolved::default())
+        };
+        assert_eq!(refused(&load(&sound).unwrap()), [""; 0]);
+        load(&sound).unwrap().validated().unwrap();
+
+        let answers = |to: &str| serde_json::json!({ "kinds": { "Refused": { "deliver": [to] } } });
+        // For each error: where the test writes it, what it writes, and what it refuses.
+        let one_owner: [(&str, serde_json::Value, &[&str]); 14] = [
+            ("/sources/0/brokers", "".into(), &["a"]),
+            ("/sources/2/framing", "fixed".into(), &["files"]),
+            ("/destinations/1/url", "nope".into(), &["y"]),
+            ("/destinations/1/exceptions", answers("gone"), &["y"]),
+            ("/destinations/1/exceptions", answers("y"), &["y"]),
+            ("/routes/0/pipeline", "gone".into(), &["a"]),
+            ("/routes/1/deliver/0/to", serde_json::json!(["gone"]), &["b"]),
+            ("/pipelines/0/steps/0/assignments/0/target", "".into(), &["a"]),
+            ("/pipelines/1/produces", serde_json::json!(["gone"]), &["b", "files"]),
+            (
+                "/pipelines/1/steps",
+                serde_json::json!([{ "id": "c", "type": "call", "pipeline": "gone" }]),
+                &["b", "files"],
+            ),
+            (
+                "/pipelines/2/steps",
+                serde_json::json!([{ "id": "c", "type": "call", "pipeline": "gone" }]),
+                &[],
+            ),
+            (
+                "/pipelines",
+                serde_json::json!([{ "id": "p", "name": "P", "steps": [] },
+                                   { "id": "q", "name": "Q", "steps": [{ "id": "c", "type": "call", "pipeline": "called" }] },
+                                   { "id": "called", "name": "C", "steps": [
+                                       { "id": "s", "type": "eval", "assignments": [{ "target": "", "expr": "1" }] }] }]),
+                &["b", "files"],
+            ),
+            (
+                "/pipelines",
+                serde_json::json!([{ "id": "p", "name": "P", "steps": [] },
+                                   { "id": "q", "name": "Q", "steps": [
+                                       { "id": "c", "type": "call", "pipeline": "called", "disabled": true }] },
+                                   { "id": "called", "name": "C", "steps": [
+                                       { "id": "s", "type": "eval", "assignments": [{ "target": "", "expr": "1" }] }] }]),
+                &[],
+            ),
+            (
+                "/schemas",
+                serde_json::json!([{ "id": "s", "title": "S", "fields": [{ "field": "", "type": "nope" }] }]),
+                &[],
+            ),
+        ];
+        let with = |at: &str, value: &serde_json::Value| {
+            let mut file = sound.clone();
+            let (parent, key) = at.rsplit_once('/').unwrap();
+            let parent = file.pointer_mut(parent).unwrap();
+            match key.parse::<usize>() {
+                Ok(index) => parent[index] = value.clone(),
+                Err(_) => parent[key] = value.clone(),
+            }
+            file
+        };
+        for (at, value, affected) in one_owner {
+            let file = with(at, &value);
+            let mut system = load(&file).unwrap_or_else(|e| panic!("{at}: {e}"));
+            assert!(load(&file).unwrap().validated().is_err(), "a save reports {at}");
+            let compiled = system.compile_runnable();
+            let said = refused(&system);
+            let mut names: Vec<_> = said.iter().map(|why| why.split_once(": ").unwrap().0).collect();
+            names.dedup();
+            assert_eq!(names, affected, "{at}: {said:?}");
+            assert!(said.iter().all(|why| !why.ends_with(": ")), "{at}: {said:?}");
+            let running: Vec<_> = compiled.routes.iter().map(|r| r.id.as_str()).collect();
+            let expected: Vec<_> = (file["routes"].as_array().unwrap().iter())
+                .filter(|r| !affected.contains(&r["source"].as_str().unwrap()))
+                .map(|r| r["id"].as_str().unwrap())
+                .collect();
+            assert_eq!(running, expected, "{at}");
+        }
+
+        // The schema is there, so the reason must not say only that it does not exist.
+        let mut file = with("/pipelines/1/produces", &serde_json::json!(["s"]));
+        file["schemas"] = serde_json::json!([{ "id": "s", "title": "S", "fields": [{ "field": "", "type": "nope" }] }]);
+        let why = r#"pipeline "q" produces schema "s", which does not exist or has an error"#;
+        assert_eq!(
+            refused(&load(&file).unwrap()),
+            [format!("b: {why}"), format!("files: {why}")]
+        );
+
+        for (at, value) in [
+            ("/sources/1/id", "a".into()),
+            ("/routes/1/id", "r1".into()),
+            ("/routes/0/source", "gone".into()),
+            ("/exceptions", answers("gone")),
+            ("/grokPatterns", serde_json::json!([{ "id": "WORD", "pattern": "x" }])),
+        ] {
+            assert!(load(&with(at, &value)).is_err(), "{at} affects the whole worker group");
+        }
+    }
+
+    /// A refused OTLP receiver keeps its port, so its senders are told to retry, unless another kind of receiver has
+    /// it.
+    #[test]
+    fn a_refused_otlp_receiver_keeps_only_a_port_it_may_share() {
+        let listens = |first: &str| {
+            let json = format!(
+                r#"{{ "version": {CURRENT_VERSION},
+                     "sources": [{first},
+                                 {{ "id": "traces", "type": "otlpReceiver", "signal": "traces", "port": 4318,
+                                    "tokens": {{ "t": "" }} }}],
+                     "destinations": [], "pipelines": [], "routes": [] }}"#
+            );
+            let file = serde_json::from_str(&json).unwrap();
+            let system = load::from_file_config_at(file, &load::DeclaredAt::new(), &Resolved::default()).unwrap();
+            let traces = &system.topology.sources[1];
+            assert!(!traces.refused.is_empty(), "{traces:?}");
+            traces.kind.listens().is_some()
+        };
+        let token = r#""tokens": { "t": "TOKEN" }"#;
+        assert!(listens(&format!(
+            r#"{{ "id": "logs", "type": "otlpReceiver", "port": 4318, {token} }}"#
+        )));
+        assert!(!listens(&format!(
+            r#"{{ "id": "http", "type": "httpReceiver", "framing": "lines", "port": 4318, {token} }}"#
+        )));
+    }
+
+    /// Two sources through one pipeline each, `a` through one that contains an error and `b` through one that compiles. `a` also
+    /// feeds `b`'s, and an unrouted pipeline does not compile either.
+    #[test]
+    fn a_source_with_an_error_is_broken_and_the_rest_compile() {
+        let json = r#"{
+          "version": 1,
+          "sources": [{ "id": "a", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g" },
+                      { "id": "b", "type": "kafka", "brokers": "b:9092", "topics": ["u"], "groupId": "g" }],
+          "destinations": [{ "id": "out", "type": "kafka", "brokers": "b:9092", "defaultTopic": "t" }],
+          "pipelines": [{ "id": "unrouted", "name": "Unrouted", "steps": [{ "id": "s", "type": "code", "body": "x = nope;" }] },
+                        { "id": "bad", "name": "Bad", "steps": [{ "id": "s", "type": "code", "body": "x = nope;" }] },
+                        { "id": "good", "name": "Good", "steps": [] }],
+          "routes": [{ "id": "r1", "source": "a", "pipeline": "bad", "deliver": [{ "to": ["out"] }] },
+                     { "id": "r2", "source": "a", "pipeline": "good", "deliver": [{ "to": ["out"] }] },
+                     { "id": "r3", "source": "b", "pipeline": "good", "deliver": [{ "to": ["out"] }] }]
+        }"#;
+        let mut system = load_str(json).unwrap();
+        let compiled = system.compile_runnable();
+        let refused = refused(&system);
+        assert!(
+            refused.len() == 1 && refused[0].starts_with("a: pipeline Bad, step s: "),
+            "{refused:?}"
+        );
+        let routes: Vec<_> = compiled.routes.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(routes, ["r3"], "a's other pipeline does not run without its broken one");
+    }
+
+    /// A route's condition and a rule's `when` are its source's to answer for, both at once.
+    #[test]
+    fn a_route_that_does_not_compile_breaks_its_source() {
+        for json in [route_json("nope(", "true"), route_json("true", "nope(")] {
+            let mut system = load_str(&json).unwrap();
+            let compiled = system.compile_runnable();
+            assert_eq!(refused(&system).len(), 1, "{:?}", refused(&system));
+            assert!(compiled.routes.is_empty());
+        }
+    }
+
+    /// What a destination cannot write is why that destination does not open, and its sources are read.
+    #[test]
+    fn a_destination_that_cannot_write_its_records_is_broken_alone() {
+        let json = r#"{
+          "version": 1,
+          "sources": [{ "id": "k", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g" }],
+          "destinations": [{ "id": "table", "type": "delta", "location": "s3://bucket/access", "partitionBy": ["nope"] },
+                           { "id": "out", "type": "kafka", "brokers": "b:9092", "defaultTopic": "t" }],
+          "pipelines": [{ "id": "p", "name": "p", "steps": [] }],
+          "routes": [{ "id": "r", "source": "k", "pipeline": "p", "deliver": [{ "to": ["table", "out"] }] }]
+        }"#;
+        let mut system = load_str(json).unwrap();
+        assert!(system.compile_topology().is_err(), "a save reports it");
+        let compiled = system.compile_runnable();
+        let refused = refused(&system);
+        assert!(refused.len() == 1 && refused[0].starts_with("table: "), "{refused:?}");
+        assert_eq!(compiled.routes.len(), 1);
+    }
+
     #[test]
     fn a_pipelines_schema_findings_are_at_its_steps() {
         let json = r#"{
@@ -828,6 +1207,66 @@ mod tests {
                     "{errors:?}"
                 ),
                 (got, _) => panic!("{table} {partition_by}: {:?}", got.err()),
+            }
+        }
+    }
+
+    /// Every table a destination writes is sorted by its `sortOrder` unless the pipeline names another, so a column that
+    /// a record naming none lacks is an error of the destination.
+    #[test]
+    fn a_table_is_sorted_by_what_its_record_holds_unless_its_pipeline_names_the_order() {
+        let destinations = [
+            r#""type": "iceberg", "catalog": "https://catalog.example/api", "namespace": "logs", "table": "t""#,
+            r#""type": "delta", "location": "s3://bucket/t""#,
+        ];
+        let own = r#"__destination.table = \"audit\"; __destination.sortOrder = [\"b\"];"#;
+        let other = r#"__destination.table = \"audit\";"#;
+        let cases = [
+            (r#"["a", "o.n"]"#, own, None),
+            (r#"["o"]"#, own, Some(("which is not text", "main"))),
+            (r#"["a", "o.x"]"#, own, Some(("which is not a field", "main"))),
+            (r#"["b"]"#, own, Some(("which is not a field", "main"))),
+            (r#"["a"]"#, other, Some(("which is not a field", "audit"))),
+            // Neither pipeline's record has it, and the first route's is named.
+            (r#"["z"]"#, other, Some(("which is not a field", "main"))),
+            ("[]", other, None),
+        ];
+        for destination in destinations {
+            for (sort_order, audit, refused) in cases {
+                // Delta reads no `__destination.table`, so its one table takes one record.
+                if destination.contains("delta") && audit == other {
+                    continue;
+                }
+                let audit_to = if destination.contains("delta") {
+                    ""
+                } else {
+                    r#""table""#
+                };
+                let compiled = load_str(&format!(
+                    r#"{{
+                      "version": 1,
+                      "sources": [{{ "id": "k", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g" }}],
+                      "destinations": [{{ "id": "table", {destination}, "sortOrder": {sort_order} }}],
+                      "pipelines": [{{ "id": "main", "name": "main",
+                                       "steps": [{{ "id": "s", "type": "code", "body": "$.a = \"x\"; $.o.n = 1;" }}] }},
+                                    {{ "id": "audit", "name": "audit",
+                                       "steps": [{{ "id": "s", "type": "code", "body": "$.b = \"x\"; {audit}" }}] }}],
+                      "routes": [{{ "id": "r", "source": "k", "pipeline": "main", "deliver": [{{ "to": ["table"] }}] }},
+                                 {{ "id": "q", "source": "k", "pipeline": "audit", "deliver": [{{ "to": [{audit_to}] }}] }}]
+                    }}"#
+                ))
+                .unwrap()
+                .compile_topology();
+                match (compiled, refused) {
+                    (Ok(_), None) => {}
+                    (Err(errors), Some((why, pipeline))) => assert!(
+                        (errors.iter()).any(|e| e.message.starts_with("destination `table`: `sort order` names")
+                            && e.message.contains(why)
+                            && e.message.ends_with(&format!("in pipeline `{pipeline}`"))),
+                        "{errors:?}"
+                    ),
+                    (got, _) => panic!("{destination} {sort_order} {audit}: {:?}", got.err()),
+                }
             }
         }
     }
@@ -1198,5 +1637,85 @@ mod tests {
         assert_eq!(k.fetch_bytes, crate::io::settings::DEFAULT_FETCH_BYTES);
         let refused = load_str(&bundle(CURRENT_VERSION)).expect_err("this version names neither");
         assert!(refused.to_string().contains("unknown field"), "{refused}");
+    }
+
+    /// A bundle whose two pipelines set `fields` and write the `es` destination with `extra` settings.
+    fn creating(extra: &str, first: &str, second: &str) -> String {
+        format!(
+            r#"{{
+              "version": 1,
+              "sources": [{{ "id": "k", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g" }}],
+              "schemas": [{{ "id": "net", "title": "Net", "fields": [
+                {{ "field": "client", "type": "str", "elasticsearch": {{ "type": "ip" }} }},
+                {{ "field": "host.ip", "type": "str", "elasticsearch": {{ "type": "ip" }} }}] }}],
+              "destinations": [{{ "id": "es", "type": "elasticsearch", "url": "http://es:9200", "defaultIndex": "i"{extra} }}],
+              "pipelines": [
+                {{ "id": "p", "name": "p", "produces": ["net"], "steps": [{{ "id": "s", "type": "code", "body": {first:?} }}] }},
+                {{ "id": "q", "name": "q", "steps": [{{ "id": "s", "type": "code", "body": {second:?} }}] }}],
+              "routes": [
+                {{ "id": "r", "source": "k", "pipeline": "p", "deliver": [{{ "to": ["es"] }}] }},
+                {{ "id": "t", "source": "k", "pipeline": "q", "deliver": [{{ "to": ["es"] }}] }}]
+            }}"#
+        )
+    }
+
+    const TIMED: &str = r#"$["@timestamp"] = now();"#;
+
+    #[test]
+    fn a_destination_that_creates_data_streams_maps_each_pipelines_records() {
+        let first = format!(r#"{TIMED} $.client = "10.0.0.1"; $["host.ip"] = "10.0.0.2";"#);
+        let second = format!("{TIMED} $.took = 1;");
+        let compiled = load_str(&creating(r#", "autoCreate": true"#, &first, &second))
+            .unwrap()
+            .compile_topology()
+            .unwrap();
+        let mappings = compiled.mappings.values().next().expect("the one destination's");
+        let [of_first, of_second] = [0, 1].map(|route| &mappings[&RecordOf::Route(route)]);
+        assert_eq!(of_first["client"]["type"], "ip", "the type its schema gives");
+        let host = &of_first["host"]["properties"];
+        assert_eq!(
+            host["ip"]["type"], "ip",
+            "also where the record has `host.ip` as one key"
+        );
+        assert!(of_second.contains_key("took") && !of_first.contains_key("took"));
+
+        let off = load_str(&creating("", &first, &second))
+            .unwrap()
+            .compile_topology()
+            .unwrap();
+        assert!(off.mappings.is_empty());
+    }
+
+    #[test]
+    fn a_save_refuses_a_pipeline_with_no_time_where_data_streams_are_created() {
+        let compiled = |extra: &str| {
+            load_str(&creating(extra, TIMED, "$.took = 1;"))
+                .unwrap()
+                .compile_topology()
+        };
+        assert!(compiled("").is_ok(), "an index needs no time");
+        let errors = compiled(r#", "autoCreate": true"#).unwrap_err();
+        assert!(
+            errors.len() == 1
+                && errors[0].message.contains("`@timestamp`, and pipeline `q` gives none")
+                && errors[0].field == Some("autoCreate"),
+            "{errors:?}"
+        );
+    }
+
+    /// The group's answers send on records no pipeline ran on, with the fields their source gives.
+    #[test]
+    fn data_streams_are_mapped_for_the_records_no_pipeline_ran_on() {
+        let answers = r#""exceptions": {"kinds": {"Unmatched": {"deliver": ["es"]}}}, "version": 1"#;
+        let compiled = |first: &str, extra: &str| {
+            let bundle = creating(extra, first, TIMED).replacen(r#""version": 1"#, answers, 1);
+            load_str(&bundle).unwrap().compile_topology()
+        };
+        assert!(compiled(TIMED, "").is_ok(), "an index needs no time");
+        let errors = compiled(TIMED, r#", "autoCreate": true"#).unwrap_err();
+        assert!(
+            errors.len() == 1 && errors[0].message.contains("`@timestamp`, and source `k`"),
+            "{errors:?}"
+        );
     }
 }

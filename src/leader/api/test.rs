@@ -16,15 +16,100 @@ use axum::extract::{Extension, Path as AxPath, Query};
 
 use crate::config_file::{self, Impact, Lock, Locked, TestDto, TestSummary, Verdict};
 use crate::leader::access::{Access, Level};
+use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::deploy_checks::FailingTest;
 use crate::leader::envelope::{ApiError, Envelope, Refusal};
 use crate::leader::preview::{TestResult, lock_test, run_test};
 use crate::leader::store::Actor;
-use crate::leader::{blocking, blocking_answer};
+use crate::leader::{AppState, blocking, blocking_answer};
 use crate::startup_config::leader_data_dir;
 
 use crate::leader::api;
 use crate::leader::api::config::{Addressed, BranchQuery, ConfigQuery, Save};
+
+pub(crate) fn routes() -> Routes<AppState> {
+    Routes::new()
+        .route(
+            "/api/areas/{area}/tests",
+            Methods::new().get(
+                "List an area's tests",
+                "Leave out `branch` to read main. The answer says what each test checks, not \
+                 whether it passes. To run the tests, send `POST /api/areas/{area}/test-runs`. \
+                 If a file cannot be read, the answer is 500. `errors` then names the file, and \
+                 the tests from the other files are still listed.",
+                list_tests,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/tests/{id}",
+            Methods::new()
+                .get(
+                    "Read a test and the output it expects",
+                    "Leave out `branch` to read main. Set `at` to read a specific commit. \
+                     `table` is the output that the test expects, in the form a sample's \
+                     records have.",
+                    get_test,
+                )
+                .put(
+                    "Create or replace a test on a branch",
+                    "Name a work branch in `branch`. Main cannot be edited directly. Save the \
+                     pipeline and the sample on the branch first. The leader runs the \
+                     branch's configuration over the sample and saves the output as what the \
+                     test expects. `sample` and `pipeline` are IDs. Leave out `pipeline` to \
+                     send the sample through the routes instead. The sample must then have a \
+                     `source`. `fields` names the output fields to check. `rows` lists the \
+                     rows to check, counted from 0. Leave them out to check everything. Check \
+                     the spelling of each field, because the leader does not refuse a field \
+                     or row that the output does not have. It saves the field or row as \
+                     missing, and the test then fails if it appears.",
+                    put_test,
+                )
+                .delete(
+                    "Delete a test on a branch",
+                    "Name a work branch in `branch`. Main cannot be edited directly.",
+                    delete_test,
+                ),
+        )
+        .route(
+            "/api/areas/{area}/test-runs",
+            Methods::new().post(
+                "Run an area's tests",
+                "Leave out `branch` to run them on main. Nothing is saved. `ids` names the \
+                 tests to run. Leave it out to run them all. Set `touched` to true to run only \
+                 the tests that the branch's changes affect. The answer's `touched` then lists \
+                 each pipeline and route the changes affect, and why. The request succeeds even \
+                 when tests fail, so check every result. `verdict.passed` says whether the test \
+                 passed, and `error` says why it could not run.",
+                run_tests,
+            ),
+        )
+        .route(
+            "/api/branches/{name}/tests",
+            Methods::new().get(
+                "List the tests of every area a branch changes",
+                "A change to `shared` also lists the tests of every worker group. The answer \
+                 says what each test checks, not whether it passes. To run the tests, send \
+                 `POST /api/branches/{name}/test-runs`. If a file cannot be read, the answer is \
+                 500. `errors` then names the file, and the tests from the other files are \
+                 still listed.",
+                list_change_tests,
+            ),
+        )
+        .route(
+            "/api/branches/{name}/test-runs",
+            Methods::new().post(
+                "Run the tests of every area a branch changes",
+                "A change to `shared` also runs the tests of every worker group. Nothing is \
+                 saved. `ids` names the tests to run. Leave it out to run them all. Set \
+                 `touched` to true to run only the tests that the branch's changes affect. The \
+                 answer's `touched` then lists each pipeline and route the changes affect, and \
+                 why. The request succeeds even when tests fail, so check every result. \
+                 `verdict.passed` says whether the test passed, and `error` says why it could \
+                 not run.",
+                run_change_tests,
+            ),
+        )
+}
 
 /// Which tests a list or a run covers: one area's, the same as every other config call, or -- what a review asks
 /// for -- every area the branch's own change reaches (`api::branch::scopes_touched`), since the branch under review
@@ -63,7 +148,7 @@ fn resolve_scopes(
 /// collision a group-scoped `Warning::subject_id` or `MapNode::author_id` already carries a group to
 /// resolve (`src/leader/warnings.rs`, `src/leader/map.rs`) -- necessary here once a review can run more
 /// than one area's tests in a single answer.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AreaTestSummary {
     pub area: String,
@@ -71,14 +156,14 @@ pub(crate) struct AreaTestSummary {
     pub summary: TestSummary,
 }
 
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Tests {
     tests: Vec<AreaTestSummary>,
 }
 
 /// One area's tests.
-pub(crate) async fn list_tests(
+async fn list_tests(
     Extension(access): Extension<Access>,
     AxPath(area): AxPath<String>,
     Query(q): Query<BranchQuery>,
@@ -87,10 +172,7 @@ pub(crate) async fn list_tests(
 }
 
 /// The tests of every area the change on branch `{name}` reaches.
-pub(crate) async fn list_change_tests(
-    Extension(access): Extension<Access>,
-    AxPath(branch): AxPath<String>,
-) -> Envelope<Tests> {
+async fn list_change_tests(Extension(access): Extension<Access>, AxPath(branch): AxPath<String>) -> Envelope<Tests> {
     blocking_answer(move || list_in(&leader_data_dir(), &branch, &Covers::Change, &access)).await
 }
 
@@ -126,17 +208,14 @@ fn list_in(data_dir: &Path, branch: &str, covers: &Covers, access: &Access) -> E
     }
 }
 
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Test {
     test: Option<TestDto>,
 }
 
 /// A test at the branch's tip, or at the commit `at` names.
-pub(crate) async fn get_test(
-    AxPath((area, id)): AxPath<(String, String)>,
-    Query(q): Query<ConfigQuery>,
-) -> Envelope<Test> {
+async fn get_test(AxPath((area, id)): AxPath<(String, String)>, Query(q): Query<ConfigQuery>) -> Envelope<Test> {
     let read = blocking(move || {
         let reading = q.open_in(&leader_data_dir(), &area)?;
         config_file::read_test(&mut reading.files(), &id).map_err(|e| Refusal::internal(e.to_string()))
@@ -155,7 +234,7 @@ pub(crate) async fn get_test(
 /// the editor saved before it locks, over the sample's instant, as the preview ran. What it expects is
 /// committed, which is what makes "change the config or change the test" a decision a reviewer sees rather than a
 /// silent edit.
-pub(crate) async fn put_test(
+async fn put_test(
     Extension(actor): Extension<Actor>,
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
@@ -207,7 +286,7 @@ fn check_lockable(files: &mut dyn config_file::FileSet, sample: &str) -> Result<
     }
 }
 
-pub(crate) async fn delete_test(
+async fn delete_test(
     Extension(actor): Extension<Actor>,
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
@@ -223,7 +302,7 @@ pub(crate) async fn delete_test(
 
 // -- running ------------------------------------------------------------
 
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Run {
     /// One per test run, in the order they were named, across every scope this run covered.
@@ -238,7 +317,7 @@ pub(crate) struct Run {
 
 /// One area's `Impact`, tagged with the area: `Reached.id` is unique only within an area, the same
 /// collision `AreaTestSummary`'s doc names.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AreaImpact {
     pub area: String,
@@ -251,8 +330,8 @@ fn impact_is_empty(impact: &Impact) -> bool {
     impact.pipelines.is_empty() && impact.routes.is_empty()
 }
 
-#[derive(serde::Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[derive(serde::Deserialize, Default, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct RunRequest {
     /// Which tests to run. Empty runs every test on the branch, which is what a review asks for.
     #[serde(default)]
@@ -269,7 +348,7 @@ pub(crate) struct RunRequest {
 /// Nothing is written. A result is this answer and nothing else: the next caller runs them again, because the
 /// config, the sample and the test can each have moved, and because an output is not a function of the commit
 /// alone.
-pub(crate) async fn run_tests(
+async fn run_tests(
     Extension(access): Extension<Access>,
     AxPath(area): AxPath<String>,
     Query(q): Query<BranchQuery>,
@@ -280,7 +359,7 @@ pub(crate) async fn run_tests(
 }
 
 /// [`run_tests`] over every area the change on branch `{name}` reaches.
-pub(crate) async fn run_change_tests(
+async fn run_change_tests(
     Extension(access): Extension<Access>,
     AxPath(branch): AxPath<String>,
     Json(req): Json<RunRequest>,
@@ -721,6 +800,7 @@ mod tests {
             name: id.to_string(),
             source: source.map(str::to_string),
             table: crate::heartbeat::CaptureBatch::pasted(vec![crate::io::raw_object("{}".to_string())]),
+            unknown: Default::default(),
         }
     }
 

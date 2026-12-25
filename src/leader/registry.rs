@@ -72,7 +72,7 @@ impl WorkerFacts {
 }
 
 /// One thread's last report, and when it arrived. The report is the worker's own `ThreadHeartbeat`: the leader adds
-/// arrival time and nothing else, so a field added to the wire type reaches `/api/health` without a hop to teach.
+/// arrival time and nothing else, so a field added to the wire type reaches `/api/workers` without a hop to teach.
 struct ThreadState {
     report: ThreadHeartbeat,
     /// What this thread's worker process said about itself, copied onto every thread it reports -- the same way
@@ -81,9 +81,9 @@ struct ThreadState {
     last_seen: Instant,
 }
 
-/// One thread as `GET /api/health` serves it: the thread's own report, plus what is about the worker process behind
+/// One thread as `GET /api/workers` serves it: the thread's own report, plus what is about the worker process behind
 /// it rather than the thread -- which worker sent it, how long ago, what it was started with, and what it runs.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadHealth {
     pub(crate) worker_id: String,
@@ -127,7 +127,7 @@ pub struct ThreadHealth {
 }
 
 /// Where a worker stands, as `GET /api/workers` serves it and `workerSilent` raises it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum WorkerStatus {
     Revoked,
@@ -895,8 +895,6 @@ pub(crate) fn authority_to_hand(data_dir: &std::path::Path, held: &[String], tak
         return None;
     }
     let dir = tls::dir_of(data_dir);
-    // Agreement and the bundle as one answer. Asked separately, a beat can be told the socket agrees and then be
-    // handed a set an upload swapped in underneath -- a worker pinning what nothing presents.
     let materials = tls::current_if_agreed(&dir).ok()?;
     let published: std::collections::HashSet<String> = tls::describe_each(&materials.ca_pem, tls::CA_CERT)
         .ok()?
@@ -1010,7 +1008,6 @@ pub async fn cut_over_if_due(state: &AppState, now_ms: i64) {
         }
     };
     if cut_over {
-        tls::reload(&dir);
         // Nobody asked for this one: it is the deadline arriving, or the fleet ready. The operator's own button
         // records itself, before it acts; this one is recorded after, because it is known only once it happened.
         accounts::record_async(

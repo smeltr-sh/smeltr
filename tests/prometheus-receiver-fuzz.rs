@@ -21,6 +21,7 @@ use smeltr::io::settings::{ConnectionLimits, Receiver};
 use crate::harness::docker::{Container, Hook, share};
 use crate::harness::fake;
 use crate::harness::fuzz::{self, Coverage, Rng};
+use crate::harness::port;
 use crate::harness::receiver::{self, Answer, Pki, Presents, Request, Tls, commit};
 
 use crate::harness::remote_write;
@@ -690,7 +691,7 @@ const RECEIVER_LIMITS: &[(usize, &str)] = &[
 
 fn random_settings(rng: &mut Rng, ipv6: bool) -> Settings {
     let (listen, connect) = receiver::random_addresses(rng, ipv6);
-    let port = receiver::free_port(connect);
+    let port = port::free_port(connect);
     let tls = receiver::random_tls(rng);
     let tokens = receiver::random_tokens(rng, tls, |rng, i| format!("tok{i}-{:x}", rng.next_u64()));
     Settings {
@@ -928,11 +929,15 @@ fn random_request(rng: &mut Rng, settings: &Settings, cov: &mut Coverage) -> Sen
         // The receiver decompresses it, and transform decodes it: one that does not decode is one record that says so.
         match prometheus::decompressed_len(&body) {
             Ok(len) if body.len().saturating_add(len) > INBOX_BYTES => refused(413),
-            Ok(_) if prometheus::decompress(&body).is_ok() => Expected {
-                status: 202,
-                records: decode(&body, version.unwrap(), INBOX_BYTES).unwrap_or(1),
+            Ok(_) => match prometheus::decompress(&body) {
+                Ok(proto) if prometheus::taken(&proto, version.unwrap(), INBOX_BYTES).is_err() => refused(413),
+                Ok(_) => Expected {
+                    status: 202,
+                    records: decode(&body, version.unwrap(), INBOX_BYTES).unwrap_or(1),
+                },
+                Err(_) => refused(400),
             },
-            _ => refused(400),
+            Err(_) => refused(400),
         }
     };
     Sent {
@@ -1246,7 +1251,7 @@ fn live_prometheus_remote_writes_under_random_configurations() {
     }));
 
     let endpoint = Endpoint::serve();
-    let web = receiver::free_loopback();
+    let web = port::free_loopback();
     let dir = std::env::temp_dir().join(format!("smeltr-prometheus-fuzz-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let config_file = dir.join("prometheus.yml");

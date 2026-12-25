@@ -16,9 +16,10 @@ use crate::core::error::{ErrorSink, ExceptionKind};
 use crate::core::id::{DestId, FunctionId, Id, SlotId};
 use crate::core::time::DateTime;
 use crate::format::record::RecordView;
+use crate::io::delta::schema;
 use crate::leader::envelope::{ApiError, Envelope, Refusal};
 use crate::plan;
-use crate::plan::compile::Plan;
+use crate::plan::compile::{Plan, column_misfit, column_type};
 use crate::plan::config::CompileError;
 use crate::plan::fields::{ColumnList, SourceMeta};
 use crate::plan::output::{RowFilter, run_to_json_marked};
@@ -27,7 +28,7 @@ use crate::plan::tree;
 use crate::schema::Schema;
 use axum::http::StatusCode;
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 pub struct PreviewRequest {
     /// A single-file `config_file` JSON document.
     pub config: String,
@@ -48,6 +49,10 @@ pub struct PreviewRequest {
     /// field's every value for the whole run and compares them, which costs about one more run.
     #[serde(default)]
     pub attribution: bool,
+    /// The pipeline has more steps than `config` includes. The fields that `__destination.bloomFilters` and
+    /// `__destination.sortOrder` name are then not checked, because a later step can make them.
+    #[serde(default)]
+    pub stops_early: bool,
     /// Also return these rows and fields of the output as a sample holds them (`Preview::as_sample`), to be saved as
     /// one.
     #[serde(default)]
@@ -56,14 +61,6 @@ pub struct PreviewRequest {
     /// mapping.
     #[serde(default)]
     pub dictionary: bool,
-    /// What may follow a `.` in an expression of the config. Asked, the preview answers it instead of running the
-    /// sample, and `Preview::after_dot` holds the answer.
-    #[serde(default)]
-    pub after_dot: Option<AfterDotRequest>,
-    /// A capture filter at a destination, checked against each route delivering there. Asked, the preview answers it
-    /// instead of running the sample, and `Preview::capture_filter` holds the answer.
-    #[serde(default)]
-    pub capture_filter: Option<CaptureFilterRequest>,
     /// A test of this pipeline over this sample, by id: the preview compares its rows against what the test locked
     /// (`Preview::verdict`).
     #[serde(default)]
@@ -75,7 +72,8 @@ pub struct PreviewRequest {
 }
 
 /// The fields and rows on screen: what a saved sample keeps of the output.
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ShownCut {
     /// Leaf names, as the records grid names its columns. `None` keeps every field the rows hold.
     #[serde(default)]
@@ -84,22 +82,24 @@ pub struct ShownCut {
     rows: Vec<u32>,
 }
 
-/// A capture filter's text, and the destination, by its id, it would run at.
-#[derive(serde::Deserialize)]
+/// A capture filter's text, and the id of the destination in `config` where it would run.
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CaptureFilterRequest {
-    text: String,
-    destination: String,
+    pub config: String,
+    pub text: String,
+    pub destination: String,
 }
 
 /// The routes delivering to a destination a capture filter there passes over, each with why: it does not compile
 /// against that route's output (`runtime`). `reads` is how many it runs on.
-#[derive(Default, serde::Serialize)]
-struct CaptureFilterCheck {
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+pub struct CaptureFilterCheck {
     reads: usize,
     skips: Vec<RouteSkip>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 struct RouteSkip {
     /// The route's name (`LoadedSystem::route_names`).
     route: String,
@@ -108,17 +108,25 @@ struct RouteSkip {
 
 /// A `.` an author has just typed: the expression's text, the dot's byte offset in it, and where the expression sits,
 /// which decides what its names read.
-#[derive(serde::Deserialize)]
-pub struct AfterDotRequest {
-    text: String,
-    dot: usize,
-    at: DotAt,
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CompletionsRequest {
+    pub config: String,
+    /// The id of the pipeline that has the step `at` names.
+    #[serde(default)]
+    pub pipeline: Option<String>,
+    /// The id of the saved sample that pipeline runs over. The names in a step read its columns.
+    #[serde(default)]
+    pub sample: Option<String>,
+    pub text: String,
+    pub dot: usize,
+    pub at: DotAt,
 }
 
 /// Where an expression sits: its names read the record as it is there.
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
-enum DotAt {
+pub enum DotAt {
     /// At the start of a step of the request's pipeline, by the step's id.
     Step(String),
     /// A source's record as it arrives, by the source's id: a route's condition, or a capture filter at the source.
@@ -131,8 +139,10 @@ enum DotAt {
 
 /// What may follow a `.`: the type of what it follows where it sits, as the engine spells it, an object's fields, and
 /// each function a call there may name. `ty` is absent where it does not resolve.
-#[derive(serde::Serialize)]
-struct AfterDot {
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+pub struct Completions {
+    /// False where the dot follows no value: it is in a string, a comment or a number.
+    value: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     ty: Option<String>,
     fields: Vec<(String, String)>,
@@ -141,7 +151,7 @@ struct AfterDot {
 
 /// A field a schema the pipeline produces types otherwise than the rows hold it: what its warning says, the field's
 /// path, and the type the schemas agree on, which a declaration of it can take.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 struct SchemaFix {
     message: String,
     path: String,
@@ -149,7 +159,7 @@ struct SchemaFix {
     pub(crate) ty: config_file::DataTypeDto,
 }
 
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 pub struct Preview {
     pub stage: Option<&'static str>,
     /// Every pipeline name in the config, even on a compile failure.
@@ -170,6 +180,11 @@ pub struct Preview {
     /// What compiles but is likely a mistake (`Plan::warnings`), each placed at its step as an error is.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ApiError>,
+    /// Each column that a step names in `__destination.sortOrder`: the step's id, the column, and its type where a
+    /// Delta table's files have no lowest or highest value for it. The request's config need not have the pipeline's
+    /// destinations, so the caller decides which columns to warn of.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sort_columns: Vec<(String, String, Option<String>)>,
     /// How many of `warnings` are where the rows break the schemas the pipeline produces.
     #[serde(skip_serializing_if = "is_zero")]
     pub schema_findings: u32,
@@ -180,16 +195,15 @@ pub struct Preview {
     /// as columns.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing: Vec<crate::schema::Missing>,
-    /// The fields the rows show to be worth a bloom filter (`bloom_filter_fields`).
+    /// The fields the rows show to be worth a bloom filter (`suggested_columns`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bloom_filters: Vec<String>,
-    /// The answer to `PreviewRequest::after_dot`. Absent where the dot follows no value: it is in a string, a comment
-    /// or a number.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    after_dot: Option<AfterDot>,
-    /// The answer to `PreviewRequest::capture_filter`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    capture_filter: Option<CaptureFilterCheck>,
+    /// The fields the rows show to be worth sorting a table by (`suggested_columns`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sort_fields: Vec<String>,
+    /// The fields with a value in the rows that is too long to search in Elasticsearch (`find_long_text`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub long_text: Vec<String>,
     /// Answers `PreviewRequest::as_sample`.
     #[serde(skip_serializing_if = "Option::is_none")]
     as_sample: Option<crate::heartbeat::CaptureBatch>,
@@ -200,14 +214,14 @@ pub struct Preview {
 
 /// The record by its compiled types alone, and with the sample's output filling what only a row knows. `sampled` is
 /// absent with no sample.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct DictionaryOut {
     compiled: Dictionary,
     pub sampled: Option<Dictionary>,
 }
 
 /// One record type, as its fields with their types spelled, and as an Elasticsearch mapping.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct Dictionary {
     pub fields: Vec<(String, String)>,
     elasticsearch: serde_json::Value,
@@ -225,7 +239,7 @@ impl Dictionary {
 
 /// One parser step's fields, in the order they were bound: declared first, then discovered in the order the rows
 /// introduced them.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct ParserOut {
     fields: Vec<FieldOut>,
@@ -233,7 +247,7 @@ struct ParserOut {
 
 /// One field the parse produced. `present` of `rows` is coverage; `kinds` is what the rows disagreed about, and is
 /// why `suggested` is what it is.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct FieldOut {
     name: String,
@@ -259,20 +273,22 @@ fn is_zero(n: &u32) -> bool {
 }
 
 /// A line breaker as it is typed into a sourcetype's row.
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct LineBreakerRequest {
     pub pattern: String,
 }
 
 /// Pipeline code as it is typed into a step's field.
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct FormatRequest {
     pub code: String,
     pub kind: crate::expr::pretty::Kind,
 }
 
 /// The code laid out in the style (`expr::pretty`), or null where it does not parse yet.
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 pub struct Formatted {
     pub code: Option<String>,
 }
@@ -308,7 +324,7 @@ impl Preview {
     }
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct RowOut {
     pub row: u32,
     /// `None` when the row did not survive the pipeline.
@@ -323,7 +339,7 @@ pub struct RowOut {
     pub dropped_by: Option<String>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct ExceptionOut {
     /// The answer the exception's kind takes: `ignore`, `tag`, `drop`, `deliver` or `block`.
     pub(crate) answer: &'static str,
@@ -344,7 +360,7 @@ pub struct ExceptionOut {
 // out, with no source identity and no delivery. Routing selects on a source, so this one needs the source the
 // records stand for, named by the sample or else by the request, and that one must not have it.
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 pub struct RoutePreviewRequest {
     /// A whole-bundle `config_file` JSON document: sources, destinations, routes and pipelines.
     pub config: String,
@@ -361,7 +377,7 @@ pub struct RoutePreviewRequest {
     pub test: Option<String>,
 }
 
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 pub struct RoutePreview {
     /// The pipeline each route dispatches to, by route index. A `RouteConfig` has no name of its own, and what a
     /// reader needs of a matched route is where it sent the row.
@@ -386,7 +402,7 @@ pub struct RoutePreview {
     pub verdict: Option<config_file::Verdict>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct RoutePreviewRow {
     row: usize,
     /// Every route whose condition selected this record.
@@ -398,7 +414,7 @@ pub struct RoutePreviewRow {
     refused: Option<String>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct RoutePreviewThrough {
     route: usize,
     /// What this route made of the record. More than one when the pipeline unrolls an array; none when it was
@@ -409,13 +425,13 @@ pub struct RoutePreviewThrough {
     answer: &'static str,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 struct RoutePreviewException {
     kind: &'static str,
     message: String,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct RoutePreviewDocument {
     pub document: String,
     destinations: Vec<DestId>,
@@ -630,11 +646,12 @@ fn route_plan(
 }
 
 /// What a capture filter at a destination makes of each route delivering there, as a worker compiles it.
-fn capture_filter(
+pub fn check_capture_filter(
     asked: &CaptureFilterRequest,
-    system: &config_file::LoadedSystem,
-) -> Result<CaptureFilterCheck, String> {
-    let (compiled, dest) = at_destination(system, &asked.destination)?;
+    declared_at: &config_file::DeclaredAt,
+) -> Result<CaptureFilterCheck, Refusal> {
+    let system = load(&asked.config, declared_at)?;
+    let (compiled, dest) = at_destination(&system, &asked.destination).map_err(Refusal::invalid)?;
     let mut check = CaptureFilterCheck::default();
     let names = system.route_names();
     for (idx, filter) in compiled.capture_filters(dest, &asked.text) {
@@ -649,19 +666,27 @@ fn capture_filter(
     Ok(check)
 }
 
+/// The answer to `asked`. `columns` are those of its sample.
+pub fn completions(
+    asked: &CompletionsRequest,
+    declared_at: &config_file::DeclaredAt,
+    columns: &[crate::heartbeat::CaptureColumn],
+) -> Result<Completions, Refusal> {
+    completions_in(asked, &load(&asked.config, declared_at)?, columns).map_err(Refusal::invalid)
+}
+
 /// The answer to `asked` against `system`. A step's names read the record its pipeline's sample was captured under, as
 /// a preview of that pipeline does; a source's, the record the source gives; a `when`'s, the route's pipeline's output
 /// for that source. `Err` names an id `system` does not hold.
-fn after_dot(
-    asked: &AfterDotRequest,
+fn completions_in(
+    asked: &CompletionsRequest,
     system: &config_file::LoadedSystem,
-    pipeline: Option<&str>,
     columns: &[crate::heartbeat::CaptureColumn],
-) -> Result<Option<AfterDot>, String> {
+) -> Result<Completions, String> {
     use plan::dot::{Before, before_dot, fields_of, methods_for, type_in};
     use plan::resolve::SymbolTable;
     let expr = match before_dot(&asked.text, asked.dot) {
-        Before::Nothing => return Ok(None),
+        Before::Nothing => return Ok(Completions::default()),
         Before::Unread => None,
         Before::Value(e) => Some(e),
     };
@@ -676,7 +701,7 @@ fn after_dot(
     };
     let ty = match &asked.at {
         DotAt::Step(step) => {
-            let p = pipeline
+            let p = (asked.pipeline.as_deref())
                 .and_then(|id| system.pipeline(id))
                 .ok_or("this config has no such pipeline")?;
             let step = p
@@ -708,18 +733,27 @@ fn after_dot(
                 .reduce(|a, b| plan::dictionary::meet(a, &b))
         }
     };
-    Ok(Some(match ty {
-        None => AfterDot {
-            ty: None,
-            fields: Vec::new(),
-            methods: Vec::new(),
-        },
-        Some(ty) => AfterDot {
-            fields: fields_of(&ty).iter().map(|(k, t)| (k.clone(), t.spell())).collect(),
-            methods: methods_for(&ty),
-            ty: Some(ty.spell()),
-        },
-    }))
+    Ok(Completions {
+        value: true,
+        fields: (ty.iter().flat_map(fields_of))
+            .map(|(k, t)| (k.clone(), t.spell()))
+            .collect(),
+        methods: ty.as_ref().map(methods_for).unwrap_or_default(),
+        ty: ty.map(|ty| ty.spell()),
+    })
+}
+
+/// `config` loaded, or every problem that stops it.
+fn load(config: &str, declared_at: &config_file::DeclaredAt) -> Result<config_file::LoadedSystem, Refusal> {
+    config_file::load_str_at(config, declared_at).map_err(|e| match e {
+        // One error per problem found, some of them attributed to a step; folding them into one joined string here
+        // would lose both the attribution and the count.
+        config_file::LoadError::Validation(errs) => Refusal::all(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            errs.iter().map(ApiError::from_validation).collect(),
+        ),
+        e => Refusal::invalid(e.to_string()),
+    })
 }
 
 pub fn run_preview(
@@ -727,42 +761,12 @@ pub fn run_preview(
     declared_at: config_file::DeclaredAt,
     table: &crate::heartbeat::CaptureBatch,
 ) -> Envelope<Preview> {
-    let system = match config_file::load_str_at(&req.config, &declared_at) {
+    let system = match load(&req.config, &declared_at) {
         Ok(system) => system,
-        // `Validation` is one error per problem found, some of them attributed to a step; folding them into one
-        // joined string here would lose both the attribution and the count.
-        Err(config_file::LoadError::Validation(errs)) => {
-            let errors = errs.iter().map(ApiError::from_validation).collect();
-            return Preview::failed("load", errors, vec![]);
-        }
-        Err(e) => {
-            return Preview::failed("load", vec![ApiError::new(e.to_string())], vec![]);
-        }
+        Err(refusal) => return Preview::failed("load", refusal.errors, vec![]),
     };
 
     let pipeline_names: Vec<String> = system.pipelines.iter().map(|p| p.name.clone()).collect();
-
-    if let Some(asked) = &req.capture_filter {
-        return match capture_filter(asked, &system) {
-            Ok(check) => Envelope::ok(Preview {
-                pipeline_names,
-                capture_filter: Some(check),
-                ..Preview::default()
-            }),
-            Err(e) => Preview::failed("config", vec![ApiError::new(e)], pipeline_names),
-        };
-    }
-
-    if let Some(asked) = &req.after_dot {
-        return match after_dot(asked, &system, req.pipeline.as_deref(), &table.columns) {
-            Ok(after_dot) => Envelope::ok(Preview {
-                pipeline_names,
-                after_dot,
-                ..Preview::default()
-            }),
-            Err(e) => Preview::failed("config", vec![ApiError::new(e)], pipeline_names),
-        };
-    }
 
     let pipeline_cfg = match &req.pipeline {
         Some(id) => system.pipeline(id),
@@ -794,7 +798,7 @@ pub fn run_preview(
         Ok(read) => read,
         Err(e) => return Preview::failed("sample", vec![ApiError::new(e)], pipeline_names),
     };
-    let mut plan = match plan::compile::compile(pipeline_cfg, &meta) {
+    let mut plan = match plan::compile::compile_steps(pipeline_cfg, &meta, req.stops_early) {
         Ok(plan) => plan,
         Err(errs) => {
             // `compile` runs one pipeline in isolation and so never sets `CompileError::pipeline`; the pipeline
@@ -846,8 +850,6 @@ pub fn run_preview(
         return Envelope::ok(Preview {
             stage: None,
             pipeline_names,
-            after_dot: None,
-            capture_filter: None,
             as_sample: None,
             verdict: None,
             rows: vec![],
@@ -859,10 +861,13 @@ pub fn run_preview(
                 sampled: None,
             }),
             warnings,
+            sort_columns: sort_columns(&plan),
             schema_findings: found.len() as u32,
             fixes,
             missing,
             bloom_filters: vec![],
+            sort_fields: vec![],
+            long_text: vec![],
         });
     }
 
@@ -999,7 +1004,15 @@ pub fn run_preview(
     }
     let (found, fixes, missing) = schema_warnings(produces, &plan, &sampled, first);
     warnings.extend(found.iter().map(warn));
-    let bloom_filters = bloom_filter_fields(&plan, rows.iter().filter_map(|(r, _)| r.json.as_ref()));
+    let suggested = |list| suggested_columns(&plan, list, rows.iter().filter_map(|(r, _)| r.json.as_ref()));
+    let bloom_filters = suggested(ColumnList::BloomFilters);
+    let sort_fields = suggested(ColumnList::SortOrder);
+    let compiled = Dictionary::of(&record, &mapped);
+    let mut long_text = BTreeSet::new();
+    for row in rows.iter().filter_map(|(r, _)| r.json.as_ref()) {
+        let mapping = &compiled.elasticsearch["mappings"];
+        find_long_text(row, mapping, &mut Vec::new(), &mapped, &mut long_text);
+    }
     let unfiltered = filter.as_ref().map(|_| rows.len() as u32);
     let rows = rows
         .into_iter()
@@ -1008,10 +1021,8 @@ pub fn run_preview(
     Envelope::ok(Preview {
         stage: None,
         pipeline_names,
-        after_dot: None,
-        capture_filter: None,
         dictionary: req.dictionary.then(|| DictionaryOut {
-            compiled: Dictionary::of(&record, &mapped),
+            compiled,
             sampled: Some(Dictionary::of(&sampled, &mapped)),
         }),
         rows,
@@ -1019,10 +1030,13 @@ pub fn run_preview(
         parsers,
         parsed_fields: parsed_fields(&plan),
         warnings,
+        sort_columns: sort_columns(&plan),
         schema_findings: found.len() as u32,
         fixes,
         missing,
         bloom_filters,
+        sort_fields,
+        long_text: long_text.into_iter().collect(),
         as_sample,
         verdict,
     })
@@ -1156,13 +1170,37 @@ fn schema_warnings(
     (warned, fixes, crate::schema::missing(produces, &findings))
 }
 
-/// The fewest records that must have a field before its values show whether it is worth a bloom filter.
-const BLOOM_FILTER_SAMPLE: usize = 20;
+/// Each column that a step of `plan` names in `__destination.sortOrder`: the step's id, the column, and its type where
+/// a Delta table's files have no lowest or highest value for it.
+fn sort_columns(plan: &Plan) -> Vec<(String, String, Option<String>)> {
+    (plan.listed_columns.iter())
+        .filter(|(_, list, _)| *list == ColumnList::SortOrder)
+        .filter_map(|(step, list, name)| {
+            // `primitive` takes only the type of a column that a sort order can name.
+            let unbounded = (column_type(plan, name).flatten())
+                .filter(|_| column_misfit(plan, *list, name).is_none())
+                .filter(|ty| !schema::has_bounds(schema::primitive(ty)));
+            Some((
+                plan.step_ids.get(*step)?.clone(),
+                name.clone(),
+                unbounded.map(|ty| ty.spell().to_string()),
+            ))
+        })
+        .collect()
+}
 
-/// The text and whole-number fields of `plan`'s record that people are likely to search for one exact value, by the
-/// values in `rows`. Empty where the pipeline sets `__destination.bloomFilters` itself.
-fn bloom_filter_fields<'a>(plan: &Plan, rows: impl Iterator<Item = &'a serde_json::Value> + Clone) -> Vec<String> {
-    if plan.column_list_slots[ColumnList::BloomFilters as usize].is_some() {
+/// The fewest records that must have a field before `suggested_columns` judges it by its values.
+const SUGGESTION_SAMPLE: usize = 20;
+
+/// The text and whole-number fields of `plan`'s record that are worth naming in `list`, by the values in `rows`: for
+/// bloom filters, those that people are likely to search by one exact value, and for a sort order, those that a table
+/// can be sorted by to let a filter skip files. Empty where the pipeline sets the list itself.
+fn suggested_columns<'a>(
+    plan: &Plan,
+    list: ColumnList,
+    rows: impl Iterator<Item = &'a serde_json::Value> + Clone,
+) -> Vec<String> {
+    if plan.column_list_slots[list as usize].is_some() {
         return Vec::new();
     }
     let worth_one = |name: &str| {
@@ -1176,21 +1214,70 @@ fn bloom_filter_fields<'a>(plan: &Plan, rows: impl Iterator<Item = &'a serde_jso
             Some(text).filter(|text| !text.is_empty())
         };
         let values: Vec<String> = rows.clone().filter_map(value).collect();
-        // A filter lets a reader skip nothing for a value that most of a file's row groups contain, so the values must
-        // vary. An address qualifies even when the sample has few different ones.
-        let vary = values.iter().collect::<HashSet<_>>().len() * 2 >= values.len();
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for value in &values {
+            *counts.entry(value).or_default() += 1;
+        }
         // This leaves out sentences and JSON, such as a raw record.
         let one_word = values
             .iter()
             .all(|v| !v.contains(|c: char| c.is_whitespace() || c == '"'));
-        values.len() >= BLOOM_FILTER_SAMPLE
-            && (values.iter().all(|v| v.parse::<std::net::IpAddr>().is_ok()) || (vary && one_word))
+        values.len() >= SUGGESTION_SAMPLE
+            && match list {
+                // A filter lets a reader skip nothing for a value that most of a file's row groups contain, so the
+                // values must vary. An address qualifies even when the sample has few different ones.
+                ColumnList::BloomFilters => {
+                    values.iter().all(|v| v.parse::<std::net::IpAddr>().is_ok())
+                        || (counts.len() * 2 >= values.len() && one_word)
+                }
+                // Sorted rows with one value fill as many of the files as their share of the table, and a filter on
+                // that value reads all of those.
+                ColumnList::SortOrder => counts.values().all(|n| n * 2 <= values.len()) && one_word,
+            }
     };
     (plan.tree.without_internal().leaves().into_iter())
         .filter(|(_, slot)| matches!(plan.slot_layout[*slot], DataType::Str | DataType::I64))
         .map(|(name, _)| name)
-        .filter(|name| plan::compile::column_misfit(plan, ColumnList::BloomFilters, name).is_none() && worth_one(name))
+        .filter(|name| plan::compile::column_misfit(plan, list, name).is_none() && worth_one(name))
         .collect()
+}
+
+/// Adds to `found` the name of each field in `value` whose text is longer than its Elasticsearch mapping indexes.
+/// `mapping` is that mapping, and `keys` is where `value` is in the record. A field that `mapped` names is left out,
+/// because its author chose its mapping.
+fn find_long_text(
+    value: &serde_json::Value,
+    mapping: &serde_json::Value,
+    keys: &mut Vec<String>,
+    mapped: &crate::io::elastic_mapping::Mapped,
+    found: &mut BTreeSet<String>,
+) {
+    use serde_json::Value;
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                find_long_text(item, mapping, keys, mapped, found);
+            }
+        }
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                if let Some(mapping) = mapping["properties"].get(key) {
+                    keys.push(key.clone());
+                    find_long_text(value, mapping, keys, mapped, found);
+                    keys.pop();
+                }
+            }
+        }
+        Value::String(text) => {
+            // Elasticsearch counts the length in UTF-16 units, not characters.
+            let long = |limit| text.encode_utf16().count() as u64 > limit;
+            let path = keys.join(".");
+            if mapping["ignore_above"].as_u64().is_some_and(long) && !mapped.contains_key(path.as_str()) {
+                found.insert(path);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Clear every `reuse` that would hand away a binding of a name, so `touched` can read each binding after the run.
@@ -1429,7 +1516,7 @@ fn leaves(record: &serde_json::Value) -> BTreeSet<String> {
 }
 
 /// What one test made of the config on a branch.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TestResult {
     pub id: String,
@@ -1524,10 +1611,9 @@ pub fn run_pipeline_actual(
             show_internal: true,
             filter: None,
             attribution: false,
+            stops_early: false,
             as_sample: None,
             dictionary: true,
-            after_dot: None,
-            capture_filter: None,
             test: None,
             locked: None,
         },
@@ -1693,10 +1779,9 @@ mod tests {
                 show_internal: false,
                 filter: None,
                 attribution: false,
+                stops_early: false,
                 as_sample: None,
                 dictionary: true,
-                after_dot: None,
-                capture_filter: None,
                 test: None,
                 locked: None,
             },
@@ -1708,6 +1793,17 @@ mod tests {
 
     /// The fields `code` makes of `n` that a preview over `records` numbered records suggests bloom filters for.
     fn filters_suggested(records: usize, code: &str) -> Vec<String> {
+        previewed_numbers(records, code).bloom_filters
+    }
+
+    /// The fields, made by `code` from `n`, that a preview over `records` records numbered from 0 suggests sorting a table
+    /// by.
+    fn sort_suggested(records: usize, code: &str) -> Vec<String> {
+        previewed_numbers(records, code).sort_fields
+    }
+
+    /// A preview over `records` records numbered from 0 in `n`, which `code` runs on.
+    fn previewed_numbers(records: usize, code: &str) -> Preview {
         let config = serde_json::json!({"version": 1, "pipelines": [{"id": "p", "name": "P", "steps": [
             {"id": "read", "type": "parser", "input": "_raw", "kind": {"type": "json"},
              "declared": [{"name": "n", "type": "i64"}]},
@@ -1718,7 +1814,41 @@ mod tests {
         let preview = previewed_over(config.to_string(), &table);
         assert_eq!(preview.stage, None);
         assert_eq!(preview.rows.len(), records);
-        preview.bloom_filters
+        preview
+    }
+
+    #[test]
+    fn a_sort_order_is_suggested_of_words_and_whole_numbers_that_no_one_value_fills() {
+        let suggested = |value: &str| sort_suggested(20, &format!("x = {value};")).contains(&"x".to_string());
+        assert!(
+            suggested(r#"`host${n % 3}`"#),
+            "few values, each in about a third of the records"
+        );
+        assert!(
+            suggested(r#"n < 10 ? "a" : `b${n}`"#),
+            "one value in half of the records"
+        );
+        assert!(!suggested(r#"n < 11 ? "a" : `b${n}`"#), "one value in more than half");
+        assert!(!suggested(r#""10.0.0.1""#), "one address");
+        assert!(suggested("n % 3"), "a whole number");
+        assert!(!suggested("n + 0.5"), "a number with a fraction");
+        assert!(!suggested(r#"`user ${n}`"#), "more than one word");
+        assert!(!suggested("n % 3 == 0"), "true or false");
+    }
+
+    #[test]
+    fn a_sort_order_is_suggested_by_the_records_that_hold_a_field_once_there_are_enough() {
+        let code = r#"if (n < 20) { host = `h${n % 4}`; } if (n < 19) { rare = `r${n}`; }"#;
+        assert_eq!(sort_suggested(40, code), ["host", "n"]);
+    }
+
+    #[test]
+    fn a_pipeline_that_sets_its_own_sort_order_is_suggested_none() {
+        for own in [r#" = ["n"]"#, " = [] as array<str>"] {
+            let preview = previewed_numbers(20, &format!("__destination.sortOrder{own};"));
+            assert_eq!(preview.sort_fields, Vec::<String>::new(), "{own}");
+            assert_eq!(preview.bloom_filters, ["n"], "{own}");
+        }
     }
 
     #[test]
@@ -1749,6 +1879,31 @@ mod tests {
         assert_eq!(filters_suggested(40, code), ["n", "source.ip", "user"]);
     }
 
+    /// The columns come back whether or not there are records, and bloom filter columns are left out. Only a `bool` or
+    /// `bytes` column comes with its type.
+    #[test]
+    fn each_sort_column_comes_back_with_its_step() {
+        let config = serde_json::json!({"version": 1, "pipelines": [{"id": "p", "name": "P", "steps": [
+            {"id": "write", "type": "code",
+             "body": r#"seen = { ok: true, hash: "x" as bytes }; n = 1; user = "u";"#},
+            {"id": "sort", "type": "code",
+             "body": r#"__destination.sortOrder = ["n", "seen.ok", "seen.hash"]; __destination.bloomFilters = ["user"];"#},
+        ]}]});
+        let record = serde_json::from_value(serde_json::json!({"_raw": "x"})).unwrap();
+        for rows in [vec![], vec![record]] {
+            let preview = previewed_over(config.to_string(), &crate::heartbeat::CaptureBatch::pasted(rows));
+            assert_eq!(preview.stage, None);
+            assert_eq!(
+                serde_json::json!(preview.sort_columns),
+                serde_json::json!([
+                    ["sort", "n", null],
+                    ["sort", "seen.hash", "bytes"],
+                    ["sort", "seen.ok", "bool"]
+                ])
+            );
+        }
+    }
+
     #[test]
     fn a_pipeline_that_sets_its_own_bloom_filters_is_suggested_none() {
         let written = "a = `u${n}`; b = `v${n}`;";
@@ -1757,6 +1912,25 @@ mod tests {
             let code = format!("{written} __destination.bloomFilters{own};");
             assert_eq!(filters_suggested(20, &code), Vec::<String>::new(), "{own}");
         }
+    }
+
+    #[test]
+    fn text_past_what_a_keyword_indexes_is_told_where_no_schema_maps_it() {
+        let config = producing(r#"["stamped"]"#)
+            .replace(
+                r#"{"field":"@timestamp","type":"datetime"}"#,
+                r#"{"field":"chosen.text","type":"str","elasticsearch":{"type":"wildcard"}}"#,
+            )
+            .replace(
+                r#""body":"x = 1;""#,
+                r#""body":"let long = \"é\".repeat(1025); event.original = long; tags = [\"a\", long]; emoji = \"😀\".repeat(513); $[\"chosen.text\"] = long; $[\"host.name\"] = long; fits = \"é\".repeat(1024); events = [{message: \"a\"}, {message: long}];""#,
+            );
+        let row = serde_json::from_value(serde_json::json!({"_raw": "x"})).unwrap();
+        let table = crate::heartbeat::CaptureBatch::pasted(vec![row]);
+        assert_eq!(
+            previewed_over(config, &table).long_text,
+            ["emoji", "event.original", "events.message", "host.name", "tags"]
+        );
     }
 
     #[test]
@@ -1924,10 +2098,9 @@ mod tests {
                 show_internal: true,
                 filter: None,
                 attribution: false,
+                stops_early: false,
                 as_sample: shown(&["x", "u.path", "__source.bytes"], &[0]),
                 dictionary: false,
-                after_dot: None,
-                capture_filter: None,
                 test: None,
                 locked: None,
             },
@@ -1983,10 +2156,9 @@ mod tests {
                 show_internal: true,
                 filter: None,
                 attribution: true,
+                stops_early: false,
                 as_sample: None,
                 dictionary: false,
-                after_dot: None,
-                capture_filter: None,
                 test: None,
                 locked: None,
             },
@@ -2068,10 +2240,9 @@ mod tests {
                 show_internal: true,
                 filter: None,
                 attribution: false,
+                stops_early: false,
                 as_sample: shown(&["x", "__source.headers.trace"], &[0]),
                 dictionary: false,
-                after_dot: None,
-                capture_filter: None,
                 test: None,
                 locked: None,
             },
@@ -2117,10 +2288,9 @@ mod tests {
                     show_internal: false,
                     filter: None,
                     attribution: false,
+                    stops_early: false,
                     as_sample: shown(&["time", "user.name", "other"], &[0, 1]),
                     dictionary: false,
-                    after_dot: None,
-                    capture_filter: None,
                     test: None,
                     locked: None,
                 },
@@ -2177,10 +2347,9 @@ mod tests {
                 show_internal: false,
                 filter: None,
                 attribution: false,
+                stops_early: false,
                 as_sample: shown(&["x"], &[0]),
                 dictionary: false,
-                after_dot: None,
-                capture_filter: None,
                 test: None,
                 locked: None,
             },
@@ -2222,10 +2391,9 @@ mod tests {
             show_internal: false,
             filter: None,
             attribution: false,
+            stops_early: false,
             as_sample,
             dictionary: false,
-            after_dot: None,
-            capture_filter: None,
             test: None,
             locked: None,
         };
@@ -2279,49 +2447,30 @@ mod tests {
         assert_eq!(row["event"], serde_json::json!({"category": "network"}));
     }
 
-    fn after(text: &str, at: DotAt) -> Option<AfterDot> {
+    fn after(text: &str, at: DotAt) -> Completions {
         let config = match at {
             DotAt::Destination(_) => compiling(),
             _ => BUNDLE.into(),
         };
-        let previewed = run_preview(
-            PreviewRequest {
-                config,
-                pipeline: Some("p".into()),
-                sample: None,
-                show_internal: false,
-                filter: None,
-                attribution: false,
-                as_sample: None,
-                dictionary: false,
-                after_dot: Some(AfterDotRequest {
-                    dot: text.len() - 1,
-                    text: text.into(),
-                    at,
-                }),
-                capture_filter: None,
-                test: None,
-                locked: None,
-            },
-            Default::default(),
-            &Default::default(),
-        );
-        assert!(
-            previewed.succeeded(),
-            "{:?}",
-            previewed.errors.iter().map(|e| &e.message).collect::<Vec<_>>()
-        );
-        previewed.body.after_dot
+        let asked = CompletionsRequest {
+            config,
+            pipeline: Some("p".into()),
+            sample: None,
+            dot: text.len() - 1,
+            text: text.into(),
+            at,
+        };
+        completions(&asked, &Default::default(), &[]).unwrap_or_else(|e| panic!("{:?}", e.errors))
     }
 
-    fn method<'a>(answer: &'a AfterDot, name: &str) -> &'a plan::dot::Method {
+    fn method<'a>(answer: &'a Completions, name: &str) -> &'a plan::dot::Method {
         answer.methods.iter().find(|m| m.name == name).unwrap()
     }
 
     /// A step reads what the steps before it wrote, though the step itself does not compile yet.
     #[test]
     fn a_step_reads_the_record_the_steps_before_it_wrote() {
-        let answer = after("x = u.", DotAt::Step("s".into())).unwrap();
+        let answer = after("x = u.", DotAt::Step("s".into()));
         assert!(
             answer.ty.as_deref().is_some_and(|t| t.starts_with('{')),
             "{:?}",
@@ -2339,71 +2488,52 @@ mod tests {
     /// A code step reads the names its own statements before the dot bind, `let`s among them.
     #[test]
     fn a_step_reads_what_its_own_statements_before_the_dot_bind() {
-        let local = after("let v = parseUrl(_raw); w = v.path.", DotAt::Step("s".into())).unwrap();
+        let local = after("let v = parseUrl(_raw); w = v.path.", DotAt::Step("s".into()));
         assert_eq!(local.ty.as_deref(), Some("str"));
-        let inner = after("if (n == 1) { let v = [1]; x = v.", DotAt::Step("s".into())).unwrap();
+        let inner = after("if (n == 1) { let v = [1]; x = v.", DotAt::Step("s".into()));
         assert_eq!(inner.ty.as_deref(), Some("array<i64>"));
     }
 
     /// A source's record is what it gives as it arrives; a `when`, and a destination's filter, the pipeline's output.
     #[test]
     fn a_source_and_a_when_read_their_own_record() {
-        let raw = after("_raw.", DotAt::Source("in".into())).unwrap();
+        let raw = after("_raw.", DotAt::Source("in".into()));
         assert_eq!(raw.ty.as_deref(), Some("str"));
         assert!(method(&raw, "toLowerCase").fits);
         assert_eq!(method(&raw, "sign").takes, "i64/f64");
         assert!(!method(&raw, "sign").fits);
 
-        let n = after("n.", DotAt::When("r".into())).unwrap();
+        let n = after("n.", DotAt::When("r".into()));
         assert_eq!(n.ty.as_deref(), Some("i64"));
         // A capture filter at a destination reads what the routes delivering there give it.
-        assert_eq!(
-            after("n.", DotAt::Destination("out".into())).unwrap().ty.as_deref(),
-            Some("i64")
-        );
-        assert!(after("n.", DotAt::Source("in".into())).unwrap().ty.is_none());
+        assert_eq!(after("n.", DotAt::Destination("out".into())).ty.as_deref(), Some("i64"));
+        let unread = after("n.", DotAt::Source("in".into()));
+        assert!(unread.value && unread.ty.is_none());
     }
 
     /// A destination fed by routes of different types reads what any of them gives.
     #[test]
     fn a_destination_reads_what_any_route_delivering_there_gives() {
         let at = || DotAt::Destination("both".into());
-        assert_eq!(after("n.", at()).unwrap().ty.as_deref(), Some("f64"));
-        let u = after("u.", at()).unwrap();
+        assert_eq!(after("n.", at()).ty.as_deref(), Some("f64"));
+        let u = after("u.", at());
         assert!(u.fields.contains(&("path".into(), "str".into())), "{:?}", u.fields);
         assert!(u.fields.contains(&("domain".into(), "str".into())), "{:?}", u.fields);
         assert!(u.fields.contains(&("seen".into(), "bool".into())), "{:?}", u.fields);
-        assert_eq!(after("x.", at()).unwrap().ty.as_deref(), Some("i64"));
-        assert_eq!(after("nope.", at()).unwrap().ty, None);
+        assert_eq!(after("x.", at()).ty.as_deref(), Some("i64"));
+        assert_eq!(after("nope.", at()).ty, None);
     }
 
     /// A capture filter at a destination runs on the routes it compiles on and names each it passes over.
     #[test]
     fn a_capture_filter_at_a_destination_names_the_routes_it_skips() {
         let check = |text: &str| {
-            let previewed = run_preview(
-                PreviewRequest {
-                    config: compiling(),
-                    pipeline: None,
-                    sample: None,
-                    show_internal: false,
-                    filter: None,
-                    attribution: false,
-                    as_sample: None,
-                    dictionary: false,
-                    after_dot: None,
-                    capture_filter: Some(CaptureFilterRequest {
-                        text: text.into(),
-                        destination: "both".into(),
-                    }),
-                    test: None,
-                    locked: None,
-                },
-                Default::default(),
-                &Default::default(),
-            );
-            assert!(previewed.succeeded());
-            previewed.body.capture_filter.unwrap()
+            let asked = CaptureFilterRequest {
+                config: compiling(),
+                text: text.into(),
+                destination: "both".into(),
+            };
+            check_capture_filter(&asked, &Default::default()).unwrap_or_else(|e| panic!("{:?}", e.errors))
         };
         let both = check("n > 1");
         assert_eq!((both.reads, both.skips.len()), (2, 0));
@@ -2420,30 +2550,16 @@ mod tests {
     /// A dot in a string follows no value; an id the bundle does not hold fails.
     #[test]
     fn a_dot_that_follows_no_value_has_no_answer() {
-        assert!(after(r#"x == "a."#, DotAt::Source("in".into())).is_none());
-        let previewed = run_preview(
-            PreviewRequest {
-                config: BUNDLE.into(),
-                pipeline: None,
-                sample: None,
-                show_internal: false,
-                filter: None,
-                attribution: false,
-                as_sample: None,
-                dictionary: false,
-                after_dot: Some(AfterDotRequest {
-                    text: "_raw.".into(),
-                    dot: 4,
-                    at: DotAt::Source("nope".into()),
-                }),
-                capture_filter: None,
-                test: None,
-                locked: None,
-            },
-            Default::default(),
-            &Default::default(),
-        );
-        assert!(!previewed.succeeded());
+        assert!(!after(r#"x == "a."#, DotAt::Source("in".into())).value);
+        let asked = CompletionsRequest {
+            config: BUNDLE.into(),
+            pipeline: None,
+            sample: None,
+            text: "_raw.".into(),
+            dot: 4,
+            at: DotAt::Source("nope".into()),
+        };
+        assert!(completions(&asked, &Default::default(), &[]).is_err());
     }
 
     /// An unroll copies none of a record's payload into the rows it makes: a large record, its bulk deleted, unrolls
@@ -2470,10 +2586,9 @@ mod tests {
                 show_internal: true,
                 filter: None,
                 attribution: false,
+                stops_early: false,
                 as_sample: None,
                 dictionary: false,
-                after_dot: None,
-                capture_filter: None,
                 test: None,
                 locked: None,
             },

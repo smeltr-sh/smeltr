@@ -118,7 +118,8 @@ service:
     <dd>
       Check that the port is open on every worker and that the sender's address reaches them. A
       receiver with <code>trustedAuthorities</code> refuses a connection without a certificate that chains
-      to one of them.
+      to one of them. A receiver with a Source error on the Issues page takes no connections until you
+      fix the error.
     </dd>
     <dt><strong>Every request gets code 2, 3 or 4</strong></dt>
     <dd>
@@ -248,8 +249,9 @@ service:
   <h2 id="answers">Responses and errors</h2>
   <p>
     The receiver answers in HEC's JSON, <code>{'{"text": ..., "code": ...}'}</code>. The receiver
-    answers success as soon as a request is received, so the sender never waits on a destination. If
-    the worker crashes before its records are delivered, they are lost. With
+    answers success as soon as a request is received, so the sender never waits on a destination.
+    The records are lost if the worker crashes, or frees their memory in a long outage, before it
+    delivers them. With
     <code>answerAfterDelivery</code> on, it answers success only once every destination has the request's
     records, so a sender that retries an unanswered request loses nothing.
   </p>

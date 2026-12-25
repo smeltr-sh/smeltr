@@ -27,7 +27,6 @@
   import ChipPicker from './ChipPicker.svelte';
   import { count } from './time';
   import { downloadRecords } from './download';
-  import { reported } from './errors.svelte';
   import { type Declared } from './recordDiff';
   import {
     sampleSource,
@@ -252,14 +251,10 @@
   let savingOpen = $state(false);
 
   async function downloadOutput(rows: number[]) {
-    try {
-      downloadRecords(
-        `${pipelineId}-output`,
-        tableRecords(await outputOf(rows)).map((held) => held.record),
-      );
-    } catch (e) {
-      reported(e);
-    }
+    downloadRecords(
+      `${pipelineId}-output`,
+      tableRecords(await outputOf(rows)).map((held) => held.record),
+    );
   }
 </script>
 

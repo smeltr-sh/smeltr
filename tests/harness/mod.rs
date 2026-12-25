@@ -18,8 +18,10 @@ pub mod iceberg_read_back;
 
 pub mod destination;
 pub mod docker;
+pub mod elastic;
 pub mod http;
 pub mod leader_tls;
+pub mod port;
 pub mod receiver;
 pub mod table_source;
 // The crate's unit tests use items of this file that the integration tests do not.
@@ -27,6 +29,7 @@ pub mod table_source;
 pub mod registry;
 pub mod remote_write;
 pub mod routes;
+pub mod s2s;
 pub mod sender;
 pub mod tick;
 pub mod wait;
@@ -51,6 +54,14 @@ use smeltr::plan::output::run_to_json;
 // What `src/fake.rs` reaches the library through.
 use smeltr::{io, plan, sync};
 
+/// The threads in `workers`, an answer of the leader's `/api/workers`. Each has sent a heartbeat.
+pub fn threads(workers: &serde_json::Value) -> Vec<serde_json::Value> {
+    let workers = workers["workers"].as_array();
+    (workers.into_iter().flatten())
+        .flat_map(|worker| worker["threads"].as_array().cloned().unwrap_or_default())
+        .collect()
+}
+
 /// A name no earlier run used, fit for a bucket, a queue or a directory: lowercase letters, digits and `-`.
 pub fn unique(prefix: &str) -> String {
     // The count keeps apart two names asked for within one tick of a coarse clock.
@@ -67,6 +78,7 @@ pub fn unique(prefix: &str) -> String {
 /// one.
 pub fn source(kind: SourceKind) -> SourceConfig {
     SourceConfig {
+        refused: Default::default(),
         id: SourceId::new(0),
         name: "s".into(),
         kind,
@@ -101,6 +113,7 @@ pub fn captures() -> std::sync::Arc<smeltr::worker::capture::session::Captures> 
 /// settings sets them over this one.
 pub fn destination(kind: DestinationKind) -> DestinationConfig {
     DestinationConfig {
+        refused: Default::default(),
         id: DestId::new(0),
         name: "d".into(),
         kind,

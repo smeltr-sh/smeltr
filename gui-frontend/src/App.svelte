@@ -24,6 +24,7 @@
   import CrossIcon from './CrossIcon.svelte';
   import { store, stored } from './stored';
   import ErrorBar from './ErrorBar.svelte';
+  import { uncaught } from './errors.svelte';
   import WhyDisabled from './WhyDisabled.svelte';
   import { heldAreas, isAdministrator, levelIn, settleScope } from './access';
   import { pages, preload } from './pages.svelte';
@@ -52,6 +53,7 @@
   import AgentPanel from './AgentPanel.svelte';
   import DocsPanel from './DocsPanel.svelte';
   import { docs, docsFor, provideDocs } from './docs.svelte';
+  import { mintPipelineId } from './ids';
   import ChatIcon from './ChatIcon.svelte';
   import PersonIcon from './PersonIcon.svelte';
   import {
@@ -232,6 +234,7 @@
   onBranchNeeded(
     (suggested) =>
       new Promise<string | null>((resolve) => {
+        if (branchAsk) return resolve(null);
         branchAsk = { suggested, resolve };
       }),
   );
@@ -382,7 +385,7 @@
   });
 </script>
 
-<svelte:window onkeydown={leaveOnEscape} />
+<svelte:window onkeydown={leaveOnEscape} onunhandledrejection={uncaught} />
 <WhyDisabled />
 
 {#if shellShown}
@@ -683,16 +686,22 @@
         />
       {/if}
     {:else if route.page === 'pipeline'}
+      {@const opened = route.id}
+      <!-- A new pipeline has its id before its first save, so that save does not start the editor over. -->
+      {@const pipelineId = opened === 'new' ? mintPipelineId() : opened}
       {#if pages.pipeline}
         {@const PipelineEditor = pages.pipeline}
-        <PipelineEditor
-          id={route.id}
-          showJson={route.json}
-          sample={route.sample}
-          for={route.for}
-          back={route.back}
-          test={route.test}
-        />
+        {#key pipelineId}
+          <PipelineEditor
+            {pipelineId}
+            id={route.id}
+            showJson={route.json}
+            sample={route.sample}
+            for={route.for}
+            back={route.back}
+            test={route.test}
+          />
+        {/key}
       {/if}
     {:else if route.page === 'file'}
       {#if pages.file}

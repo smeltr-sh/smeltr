@@ -2,8 +2,42 @@
 
 use crate::config_file;
 use crate::core::time::now_millis;
+use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::envelope::{Envelope, Refusal};
-use crate::leader::{api, blocking};
+use crate::leader::{AppState, api, blocking};
+
+pub(crate) fn routes() -> Routes<AppState> {
+    Routes::new()
+        .route(
+            "/api/map",
+            Methods::new().get(
+                "Read the topology of sources, pipelines and destinations",
+                "Leave out `branch` to read main. The answer includes only the worker groups you can \
+                 view.",
+                get_map,
+            ),
+        )
+        .route(
+            "/api/map/measurements",
+            Methods::new().get(
+                "Read live measurements for nodes on the map",
+                "If `commit` is not the commit of the map you read, read the map again. Leave out \
+                 `branch` to read main. The answer includes only the worker groups you can view.",
+                get_map_measurements,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/stats",
+            Methods::new().get(
+                "Read the recent counts of one source, pipeline or destination",
+                "The area is the ID of a worker group. `id` is the ID of the source, \
+                 pipeline or destination. `windowMinutes` can be from 1 to 43200, which \
+                 is 30 days. The answer has `source`, `pipeline` or `destination`, \
+                 whichever `kind` names. Leave out `branch` to read main.",
+                get_stats,
+            ),
+        )
+}
 
 // -- topology map ---------------------------------------------------------
 //
@@ -15,7 +49,7 @@ use crate::leader::{api, blocking};
 // that view rather than a mode that hides the rest"). The gate let in anyone viewing somewhere, so the groups are
 // the ones the caller holds (`map::visible_groups`).
 
-pub(crate) async fn get_map(
+async fn get_map(
     axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     axum::Extension(access): axum::Extension<crate::leader::access::Access>,
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
@@ -68,7 +102,7 @@ pub(crate) async fn get_map(
 // (`leader::measurements`). The branch is read only for its commit: that is how the page learns
 // the topology it drew is out of date.
 
-pub(crate) async fn get_map_measurements(
+async fn get_map_measurements(
     axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     axum::Extension(access): axum::Extension<crate::leader::access::Access>,
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
@@ -135,7 +169,7 @@ pub(crate) async fn get_map_measurements(
 // than every group's, which `/api/map` needs and this does not: the question is about one object, and the group it
 // runs in is part of naming it.
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StatsQuery {
     /// Branch only, the same as the map's: stats are about what the fleet runs, never about an editor's buffer.
@@ -151,7 +185,7 @@ fn default_stats_window_minutes() -> i64 {
     10
 }
 
-pub(crate) async fn get_stats(
+async fn get_stats(
     axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     axum::extract::Path(group): axum::extract::Path<String>,
     axum::extract::Query(q): axum::extract::Query<StatsQuery>,
@@ -169,7 +203,9 @@ pub(crate) async fn get_stats(
         move || -> Result<Envelope<crate::leader::stats::Stats>, Refusal> {
             let loaded = api::config::Reading::open(&branch, &group).and_then(|reading| {
                 let repo = crate::leader::git::repo_path(&crate::startup_config::leader_data_dir());
-                crate::leader::tree::load_group_at(&repo, &reading.commit, &group)
+                crate::leader::tree::known_group_at(&repo, &reading.commit, &group)?
+                    .ok_or_else(|| Refusal::not_found(format!("there is no worker group {group:?}")))?
+                    .without_errors()
                     .map_err(|e| Refusal::internal(e.to_string()))
             });
             Ok(match loaded {

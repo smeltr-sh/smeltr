@@ -1,6 +1,7 @@
 //! The git host the leader follows: its settings, a sync now, and overwriting a branch the host moved.
 
 use crate::core::time::now_millis;
+use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::remote::{
     MAX_POLL, MIN_POLL, PushFailure, Remote, SyncState, TOKEN_KEY, check_url, configured, forget, host_branch,
@@ -12,8 +13,24 @@ use axum::Json;
 use axum::extract::State;
 use std::time::Duration;
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+pub(crate) fn routes() -> Routes<AppState> {
+    Routes::new().route(
+        "/api/branches/{name}/overwrite",
+        Methods::new().post(
+            "Replace a branch on the Git remote with the leader's",
+            "This discards the commits that only the remote's branch has. Use it if \
+             `push.state` of the branch in `GET /api/branches` is `refused`. Send the \
+             branch's `head` as `tip` and its `push.hostTip` as `hostTip`. If \
+             `push.hostTip` is left out, leave out `hostTip` too. If either branch has \
+             moved since, the request is refused with 409. Read `GET /api/branches` again \
+             before you retry.",
+            overwrite,
+        ),
+    )
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Overwrite {
     /// The branch's tip the admin was shown and chose to push. A save since is not pushed unseen.
     pub(crate) tip: String,
@@ -46,7 +63,7 @@ pub(crate) async fn overwrite(
     let push = crate::leader::blocking(move || {
         if git::branch_tip(&repo, &name).as_deref() != Some(request.tip.as_str()) {
             return Err(Refusal::conflict(format!(
-                "{name} was saved again since it was shown: look at it again before overwriting"
+                "{name} has been updated since it was viewed; review the branch before overwriting"
             )));
         }
         match push_branch(&repo, &remote, &name, Some(&request.tip), request.host_tip.as_deref())

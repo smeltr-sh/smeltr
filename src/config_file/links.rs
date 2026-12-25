@@ -13,7 +13,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::dto::{AnswerDto, FileConfig, OnExceptionDto, StepDto};
 
 /// The kinds of object a bundle declares. An id is unique only within its kind.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub enum Kind {
     Source,

@@ -43,7 +43,7 @@ const POISON_WINDOW_BUCKETS: i64 = 2;
 
 /// The column a node draws in (design doc "The map"), and what a request naming one object says it is
 /// (`leader::stats`) -- an author id is unique only within its own kind, so the kind is part of naming the object.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum NodeKind {
     Source,
@@ -52,7 +52,7 @@ pub enum NodeKind {
 }
 
 /// The system behind a source or destination -- what its glyph on the map says. A pipeline has none.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum System {
     Kafka,
@@ -104,6 +104,7 @@ impl From<&crate::io::settings::SourceKind> for System {
             },
             SourceKind::Delta(_) => System::Delta,
             SourceKind::Iceberg(_) => System::Iceberg,
+            SourceKind::Refused => unreachable!("the map draws only a group without errors"),
         }
     }
 }
@@ -131,6 +132,7 @@ impl From<&crate::io::settings::DestinationKind> for System {
             DestinationKind::Iceberg(_) => System::Iceberg,
             DestinationKind::Delta(_) => System::Delta,
             DestinationKind::Postgres(_) => System::Postgres,
+            DestinationKind::Refused => unreachable!("the map draws only a group without errors"),
         }
     }
 }
@@ -138,7 +140,7 @@ impl From<&crate::io::settings::DestinationKind> for System {
 /// One source, pipeline or destination, compiled inside one worker group. `author_id` and `name` coincide for a
 /// source or destination -- neither has a display name apart from the id its author gave it
 /// (`config_file::load::to_source`'s doc); a pipeline's differ.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct MapNode {
     /// Which group this instance runs in. An author id is unique only within one group plus `shared/`, never across
@@ -164,7 +166,7 @@ pub struct MapNode {
 }
 
 /// A source→pipeline edge: one `RouteConfig`, inside one group.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RouteEdge {
     group: String,
@@ -181,7 +183,7 @@ pub struct RouteEdge {
 /// A pipeline→destination edge: one destination out of one `DeliverRule` on one route, inside one group. A rule
 /// naming several destinations is several edges, since a graph edge has one destination; all share the rule's own
 /// `when`.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DeliverEdge {
     group: String,
@@ -198,7 +200,7 @@ pub struct DeliverEdge {
 ///
 /// Drawn from configuration: an unmatched row is an ongoing answer, so the path exists whether or not anything
 /// is on it right now.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct UnmatchedEdge {
     group: String,
@@ -210,7 +212,7 @@ pub struct UnmatchedEdge {
 /// with deliver; from a destination, for what it refuses.
 ///
 /// Drawn from configuration, like [`UnmatchedEdge`]: the path exists whether or not anything is on it right now.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ExceptionEdge {
     group: String,
@@ -232,7 +234,7 @@ pub struct ExceptionEdge {
 /// so configuration says "all of them", and every source in a deployment lined up against one node says nothing.
 /// A poisoned batch is an event, and this edge says it happened -- to the destination that was running when it did,
 /// which a branch edited since need not still name.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PoisonEdge {
     group: String,
@@ -245,7 +247,7 @@ pub struct PoisonEdge {
 
 /// Why one group has no graph: it names the group and every problem `validate` or an unreadable file raised for
 /// it, the same wording an all-in-one-scope bundle would have raised on its own (`config_file` load errors).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupError {
     group: String,
@@ -255,7 +257,7 @@ pub struct GroupError {
 /// The fleet's map. Its envelope is not `ok` only for a problem that stopped every group from being read at all --
 /// the repository, the branch, or `shared/` itself; one group failing to compile does not clear `nodes`, it is
 /// reported in `group_errors` while every other group still draws (module doc).
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Map {
     pub nodes: Vec<MapNode>,

@@ -1,10 +1,11 @@
 use super::super::clouds::AccessDto;
 use super::super::shared::*;
 use super::DestinationSpec;
+use crate::config_file::dto;
 use serde::{Deserialize, Serialize};
 
 /// Where a Delta table is. How its storage is reached is flattened beside it (see `NoUnknownKeys`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DeltaTableDto {
     /// The table's root, `s3://bucket/path`, `gs://bucket/path` or
@@ -63,14 +64,17 @@ impl DeltaTableDto {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DeltaDestinationDto {
     #[serde(flatten)]
     table: DeltaTableDto,
     /// The columns a created table is partitioned by, each a top-level column of the record.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    partition_by: Vec<String>,
+    pub(crate) partition_by: Vec<String>,
+    /// The columns to sort a table by when its rows name no sort order, the most important first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) sort_order: Vec<String>,
     /// With none of its fields set, it takes the host's.
     #[serde(flatten)]
     pub(crate) access: S3AccessDto,
@@ -100,7 +104,10 @@ pub struct DeltaDestinationDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     other_keys_column: Option<String>,
     #[serde(flatten)]
-    changes: TableChangesDto,
+    pub(crate) changes: TableChangesDto,
+    /// Whether the destination maintains the table. Absent is on.
+    #[serde(default = "dto::on", skip_serializing_if = "dto::is_on")]
+    maintain_table: bool,
     #[serde(flatten, default)]
     unknown: NoUnknownKeys,
 }
@@ -113,6 +120,7 @@ impl DestinationSpec for DeltaDestinationDto {
             unknown: _,
             table,
             partition_by,
+            sort_order: _,
             access,
             tls,
             compression,
@@ -124,6 +132,7 @@ impl DestinationSpec for DeltaDestinationDto {
             other_keys,
             other_keys_column,
             changes: _,
+            maintain_table: _,
         } = self;
         let id = d.id.as_str();
         check_compression_level(id, *compression, *compression_level, Compressor::Parquet, errors);
@@ -172,6 +181,7 @@ impl DestinationSpec for DeltaDestinationDto {
             unknown: _,
             table,
             partition_by,
+            sort_order,
             access,
             tls: _,
             compression,
@@ -183,16 +193,19 @@ impl DestinationSpec for DeltaDestinationDto {
             other_keys,
             other_keys_column,
             changes,
+            maintain_table,
         } = self;
         DestinationKind::Delta(DeltaDestinationConfig {
             table: table.to_plan(access),
             partition_by: partition_by.clone(),
+            sort_order: sort_order.clone(),
             compression: compression.to_plan(*compression_level, Compressor::Parquet),
             in_flight: in_flight.0,
             max_object_bytes: max_object_bytes.0,
             file_interval: std::time::Duration::from_secs(file_interval_secs.0),
             other_keys: to_other_keys(*other_keys, other_keys_column),
-            changes: changes.to_plan(),
+            changes: changes.to_plan(*maintain_table),
+            listed: Default::default(),
         })
     }
 

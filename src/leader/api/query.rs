@@ -1,13 +1,40 @@
 //! The series and metrics the charts draw, read back from the registry.
 
 use crate::core::time::now_millis;
+use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::query::{Draw, SeriesAnswer, StoredMetric, answer, metrics};
 use crate::leader::{AppState, access};
 use axum::extract::{Query, State};
 
+pub(crate) fn routes() -> Routes<AppState> {
+    Routes::new()
+        .route(
+            "/api/series",
+            Methods::new().get(
+                "Query a metric across a time window",
+                "Take `metric` from `GET /api/series/metrics`. `filter` takes label:value pairs, \
+                 separated by commas. `by` takes the labels to split the answer by, separated by commas. \
+                 Leave out `by` to add everything into one series. `windowMinutes` is at most 43200, \
+                 which is 30 days. `agoMinutes` ends the window that many minutes before now. A counter \
+                 is drawn as a rate. Set `draw=totals` to read what each minute, hour or day added up to \
+                 instead. `utcOffsetMinutes` sets where those hours and days begin.",
+                get_series,
+            ),
+        )
+        .route(
+            "/api/series/metrics",
+            Methods::new().get(
+                "List the stored metrics and their label values",
+                "Use a metric's name and labels to build a `GET /api/series` query. `counter` says \
+                 whether the metric only counts up. The `group` label is the worker group.",
+                get_metrics,
+            ),
+        )
+}
+
 /// `GET /api/series`'s query.
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SeriesQuery {
     pub(crate) metric: String,
@@ -34,13 +61,13 @@ fn default_window_minutes() -> i64 {
 }
 
 /// What `GET /api/series/metrics` answers.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct MetricList {
     metrics: Vec<StoredMetric>,
 }
 
 /// `GET /api/series`. The gate lets in anyone viewing somewhere; the answer holds only the caller's groups.
-pub(crate) async fn get_series(
+async fn get_series(
     State(state): State<AppState>,
     axum::Extension(access): axum::Extension<access::Access>,
     Query(query): Query<SeriesQuery>,
@@ -57,7 +84,7 @@ pub(crate) async fn get_series(
 }
 
 /// `GET /api/series/metrics`.
-pub(crate) async fn get_metrics(
+async fn get_metrics(
     State(state): State<AppState>,
     axum::Extension(access): axum::Extension<access::Access>,
 ) -> Result<Envelope<MetricList>, Refusal> {

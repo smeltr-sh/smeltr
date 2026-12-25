@@ -28,7 +28,7 @@
 //!    holds stops the source. A file that lapsed [`MAX_LAPSES`] times is unreadable: it counts as read, and a log line
 //!    says so.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -103,10 +103,10 @@ pub(crate) trait TableLog: Send + Sync {
     /// reached yet.
     fn start(&self) -> Result<Option<Read>, String>;
 
-    /// Calls `each` with every file `read` is of that holds rows to send, and the path that names the file in the
-    /// table. Answers the table's id, or None when the log has no such commit yet. Err when the log no longer holds
-    /// what `read` needs.
-    fn files(&self, read: Read, each: &mut dyn FnMut(&str, Self::File)) -> Result<Option<String>, String>;
+    /// Calls `each` with every file of `read` that has rows to send, and with the path that names the file in the
+    /// table. Answers the table's id, with false when the log does not have the commit yet. Err when the log no longer
+    /// has what `read` needs.
+    fn files(&self, read: Read, each: &mut dyn FnMut(&str, Self::File)) -> Result<(String, bool), String>;
 
     /// How the table reads `file`.
     fn open(&self, file: &Self::File) -> Result<TableFile, String>;
@@ -225,7 +225,9 @@ struct State<F> {
     open: BTreeMap<i64, Open>,
     /// Each by its name ([`file_of`]).
     found: VecDeque<(String, F)>,
-    in_flight: HashMap<String, InFlight<F>>,
+    /// Sorted by name, so lapsed files are offered again in the same order every run, and a fuzzer's failing seed
+    /// replays exactly.
+    in_flight: BTreeMap<String, InFlight<F>>,
     /// The table's id as of the last read, or before that as of the first look at the table. Empty before both.
     id: String,
     /// The files committed since the last receive, which puts them into the ledger.
@@ -306,7 +308,7 @@ impl<L: TableLog> TableQueue<L> {
                 next: None,
                 open: BTreeMap::new(),
                 found: VecDeque::new(),
-                in_flight: HashMap::new(),
+                in_flight: BTreeMap::new(),
                 id: String::new(),
                 read: Unkept::default(),
                 ended: None,
@@ -461,7 +463,7 @@ impl<L: TableLog> TableQueue<L> {
         };
         let version = read.version();
         let (mut files, mut more, mut unread) = (Vec::new(), false, None);
-        let id = {
+        let (id, there) = {
             let ledger = self.ledger.lock();
             self.log.files(read, &mut |path, file| {
                 let name = format!("{version}/{path}");
@@ -476,11 +478,12 @@ impl<L: TableLog> TableQueue<L> {
         if let Some(why) = unread {
             return Err(why);
         }
-        let there = id.is_some();
-        let mut state = self.state();
-        if let Some(id) = id {
-            state.id = id;
+        let before = self.state().id.clone();
+        if !before.is_empty() && before != id && self.replaced(&before, read)? {
+            return Err("another table replaced it".to_string());
         }
+        let mut state = self.state();
+        state.id = id;
         if state.next.is_none() {
             // The start is fixed from here on, whichever worker holds the source.
             state.begin(read);
@@ -642,7 +645,7 @@ pub(crate) mod tests {
     const HOUR: Duration = Duration::from_secs(3600);
 
     /// How long a test waits for rows it expects.
-    const DEADLINE: Duration = Duration::from_secs(30);
+    pub(crate) const DEADLINE: Duration = Duration::from_secs(30);
 
     /// How often a test's source looks for a new commit.
     pub(crate) const POLL: Duration = Duration::from_millis(20);
@@ -665,7 +668,7 @@ pub(crate) mod tests {
                 ids.push(id);
             }
             source.commit(&batch.ids).unwrap();
-            if ids.len() >= rows {
+            if ids.len() >= rows && source.read_once().is_some() {
                 quiet.get_or_insert(Instant::now() + QUIET);
             }
         }
@@ -707,6 +710,21 @@ pub(crate) mod tests {
                 return why.message;
             }
         }
+    }
+
+    /// The names of the files a source of `log` finds from `from` on, until it finds no more or cannot read on.
+    pub(crate) fn found(log: impl TableLog, from: Progress) -> Vec<String> {
+        let ledgers = crate::io::ledger::tests::folder("table-found");
+        let queue = TableQueue::new("t", log, POLL, &MemoryBank::new(1 << 28), &ledgers);
+        let mut found = Vec::new();
+        if queue.resume(from).is_ok() {
+            while let Ok(received) = queue.receive(10, POLL, HOUR)
+                && !received.is_empty()
+            {
+                found.extend(received.into_iter().map(|message| message.handle));
+            }
+        }
+        found
     }
 
     /// The progress of a source of `log` whose files each lapse until it gives them up.
@@ -752,17 +770,17 @@ pub(crate) mod tests {
             Ok(Some(Read::Table(0)))
         }
 
-        fn files(&self, read: Read, each: &mut dyn FnMut(&str, ())) -> Result<Option<String>, String> {
+        fn files(&self, read: Read, each: &mut dyn FnMut(&str, ())) -> Result<(String, bool), String> {
             let files = match read {
                 Read::Table(_) => self.whole,
                 Read::Commit(_) if self.refused.load(Ordering::Relaxed) => return Err("refused".to_string()),
                 Read::Commit(version) => match self.commits.lock().get(usize::try_from(version).unwrap() - 1) {
                     Some(&files) => files,
-                    None => return Ok(None),
+                    None => return Ok(("t".to_string(), false)),
                 },
             };
             (0..files).for_each(|at| each(&format!("part/{at}"), ()));
-            Ok(Some("t".to_string()))
+            Ok(("t".to_string(), true))
         }
 
         fn open(&self, _: &()) -> Result<TableFile, String> {
@@ -874,6 +892,14 @@ pub(crate) mod tests {
         assert_eq!(cursor.as_deref(), Some(r#"{"commit":1,"id":"t"}"#));
     }
 
+    #[test]
+    fn lapsed_files_are_offered_again_in_order() {
+        let queue = queue(10, &commits(&[]));
+        let first = receive(&queue, 10, Duration::ZERO);
+        assert_eq!(first.len(), 10);
+        assert_eq!(receive(&queue, 10, Duration::ZERO), first);
+    }
+
     /// The store answers for none of the lapsed files, or for the first of them only.
     #[test]
     fn a_store_that_does_not_answer_for_every_file_uses_up_no_tries() {
@@ -922,19 +948,32 @@ pub(crate) mod tests {
     }
 
     /// The queue's offline fuzzer: commits of any number of files arrive while files are handed out, committed in any
-    /// order, lapse, and move to another worker with what the leader last heard. Every file is committed, and none is
-    /// handed out again once the leader has heard of it.
+    /// order or left to lapse, and while the source moves to another worker with what the leader last heard. Every file
+    /// is committed or, once it has lapsed [`MAX_LAPSES`] times, given up. None is handed out again once the leader has
+    /// heard of it.
     #[test]
     fn a_table_fuzz_reads_every_file_across_workers() {
         use crate::fuzz::{Coverage, Rng};
-        let mut coverage = Coverage::new(["lapsed", "moved", "moved unheard", "empty commit", "finished late"]);
+        let mut coverage = Coverage::new([
+            "lapsed",
+            "given up",
+            "moved",
+            "moved unheard",
+            "moved past a file given up",
+            "empty commit",
+            "finished late",
+        ]);
         crate::fuzz::run(0..200, |seed| {
             let mut rng = Rng::seeded(seed);
             let whole = rng.below(6);
+            // In some seeds the fourth file of each read cannot be read, so it lapses until it is given up.
+            let unreadable = rng.chance(4).then_some("part/3");
             let commits = commits(&[]);
             let mut queue = queue(whole, &commits);
             let mut leader = Progress::default();
             let (mut held, mut read, mut heard): (Vec<String>, BTreeSet<String>, BTreeSet<String>) = Default::default();
+            // How many times each file lapsed on the source's assigned worker.
+            let mut lapses: BTreeMap<String, u32> = BTreeMap::new();
             let mut expected: BTreeSet<String> = (0..whole).map(|at| format!("0/part/{at}")).collect();
             let mut committing = true;
             for step in 0.. {
@@ -955,18 +994,19 @@ pub(crate) mod tests {
                         expected.extend((0..files).map(|at| format!("{version}/part/{at}")));
                         commits.lock().push(files);
                     }
-                    1 | 2 if !held.is_empty() => {
+                    1..=3 if !held.is_empty() => {
                         let handle = held.swap_remove(rng.below(held.len()));
+                        if unreadable == Some(file_of(&handle).1) || rng.chance(9) {
+                            coverage.reach("lapsed");
+                            queue.extend(std::slice::from_ref(&handle), Duration::ZERO);
+                            *lapses.entry(handle).or_default() += 1;
+                            continue;
+                        }
                         if held.iter().any(|h| file_of(h) < file_of(&handle)) {
                             coverage.reach("finished late");
                         }
                         queue.record(&handle);
                         read.insert(handle);
-                    }
-                    3 if !held.is_empty() && rng.chance(4) => {
-                        coverage.reach("lapsed");
-                        let handle = held.swap_remove(rng.below(held.len()));
-                        queue.extend(&[handle], Duration::ZERO);
                     }
                     4 => {
                         keep(&mut leader, queue.take_progress());
@@ -974,9 +1014,13 @@ pub(crate) mod tests {
                     }
                     5 if rng.chance(6) => {
                         coverage.reach(if heard == read { "moved" } else { "moved unheard" });
+                        if heard.iter().any(|file| lapses.get(file) == Some(&MAX_LAPSES)) {
+                            coverage.reach("moved past a file given up");
+                        }
                         queue = super::tests::queue(whole, &commits);
                         queue.resume(leader.clone()).unwrap();
                         held.clear();
+                        lapses.clear();
                         // What the leader never heard of is read again.
                         read = heard.clone();
                     }
@@ -988,7 +1032,19 @@ pub(crate) mod tests {
                             if held.contains(&handle) {
                                 return Err(format!("{handle} is in flight, and was handed out again"));
                             }
+                            if lapses.get(&handle) == Some(&MAX_LAPSES) {
+                                return Err(format!("{handle} lapsed {MAX_LAPSES} times, and was handed out again"));
+                            }
                             held.push(handle);
+                        }
+                        // A receive may leave a lapsed file for the next receive, so only the queue knows when it gave
+                        // one up.
+                        let in_flight = &queue.state().in_flight;
+                        for (file, _) in lapses.iter().filter(|&(_, &times)| times == MAX_LAPSES) {
+                            if !in_flight.contains_key(file) {
+                                coverage.reach("given up");
+                                read.insert(file.clone());
+                            }
                         }
                     }
                 }

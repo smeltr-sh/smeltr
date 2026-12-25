@@ -23,6 +23,7 @@ use smeltr::plan::fields::SourceMeta;
 
 use crate::harness::docker::{Container, Hook, Scratch, container_logs, share};
 use crate::harness::fuzz::{self, Coverage, Rng};
+use crate::harness::port;
 use crate::harness::receiver::{self, Pki, Presents, Tls};
 
 /// One receiver's settings, as an operator could save them.
@@ -99,7 +100,7 @@ fn random_settings(rng: &mut Rng, ipv6: bool, labels: &mut Vec<String>) -> Setti
     let (listen, connect) = receiver::random_addresses(rng, ipv6);
     let transport = *rng.pick(&[Transport::Tcp, Transport::Udp]);
     let port = loop {
-        let port = receiver::free_port(connect);
+        let port = port::free_port(connect);
         if transport == Transport::Tcp || UdpSocket::bind((connect, port)).is_ok() {
             break port;
         }
@@ -796,7 +797,7 @@ fn live_misbehaving_senders_never_get_a_record_invented_or_lost() {
         };
         let connect: SocketAddr = (Ipv4Addr::LOCALHOST, 0).into();
         let port = loop {
-            let port = receiver::free_port(connect.ip());
+            let port = port::free_port(connect.ip());
             if transport == Transport::Tcp || UdpSocket::bind((connect.ip(), port)).is_ok() {
                 break port;
             }

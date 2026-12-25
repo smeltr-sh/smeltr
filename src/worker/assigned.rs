@@ -29,7 +29,7 @@ use std::time::Duration;
 use crate::heartbeat::{
     Assignment, LedgerEntry, MAX_CURSOR, MAX_LEDGER_ENTRY, MAX_LEDGER_ITEM, SourceKey, SourceProgress,
 };
-use crate::io::{BatchId, IoError, Opener, PartitionLag, Progress, Source, SourceRecord};
+use crate::io::{BatchId, GivenBack, IoError, Opener, PartitionLag, Progress, Source, SourceRecord};
 
 /// One assignment as the supervisor hands it to its runtime: what the leader said, and where the supervisor wrote the
 /// ledger it fetched for it. With no file, the source is only kept reading where it already is, never granted:
@@ -443,12 +443,9 @@ struct Assignee {
 }
 
 impl DeployedSource {
-    /// A source every worker reads. It is opened here, so a deployment that has started listens on its ports. If it
-    /// cannot be opened, the first poll tries again and reports why.
+    /// A source every worker reads.
     pub(crate) fn unassigned(open: Opener<dyn Source>) -> DeployedSource {
-        let mut source = DeployedSource::new(None, open, Some(Progress::default()));
-        let _ = source.open_due();
-        source
+        DeployedSource::new(None, open, Some(Progress::default()))
     }
 
     fn new(assignee: Option<Assignee>, open: Opener<dyn Source>, resume_from: Option<Progress>) -> DeployedSource {
@@ -491,6 +488,25 @@ impl DeployedSource {
         self.resume_from = None;
         self.inner = Some(source);
         Ok(true)
+    }
+
+    /// Acts on what the open source answered to being asked for its memory or to read again. One to open again is closed
+    /// here, with its batches in flight never committing. The next poll opens it from its transport's progress. A
+    /// single-worker source gives up its assignment instead, and the supervisor grants it again with the progress the
+    /// leader holds.
+    fn given_back(&mut self, answer: GivenBack) -> GivenBack {
+        if answer != GivenBack::Reopen {
+            return answer;
+        }
+        self.hand_over_progress();
+        self.inner = None;
+        match &self.assignee {
+            // One revoked or granted since is `follow`'s to act on.
+            Some(assignee) if assignee.slot.generation() == assignee.seen => assignee.slot.revoke(),
+            Some(_) => {}
+            None => self.resume_from = Some(Progress::default()),
+        }
+        GivenBack::Lost(0)
     }
 
     /// Moves what the open source has delivered since it was last asked into the outbox for the leader.
@@ -567,7 +583,23 @@ impl Source for DeployedSource {
     }
 
     fn stop_taking(&mut self) -> bool {
-        self.inner.as_mut().is_some_and(|s| s.stop_taking())
+        // With the backlog full, no poll reads the source, so it hands nothing over.
+        let paused = self.assignee.as_ref().is_some_and(|a| a.outbox.paused());
+        !paused && self.inner.as_mut().is_some_and(|s| s.stop_taking())
+    }
+
+    fn wanted(&self, down: bool) -> bool {
+        self.inner.as_ref().is_some_and(|s| s.wanted(down))
+    }
+
+    fn give_back(&mut self) -> Result<GivenBack, IoError> {
+        let answer = self.inner.as_mut().map(|s| s.give_back()).transpose()?;
+        Ok(self.given_back(answer.unwrap_or(GivenBack::Lost(0))))
+    }
+
+    fn read_again(&mut self, given_up: &[(BatchId, u64)]) -> Result<GivenBack, IoError> {
+        let answer = self.inner.as_mut().map(|s| s.read_again(given_up)).transpose()?;
+        Ok(self.given_back(answer.unwrap_or(GivenBack::Lost(0))))
     }
 
     fn take_dropped(&mut self) -> u64 {
@@ -680,8 +712,16 @@ mod tests {
             Ok(())
         }
 
+        fn block(&mut self) -> Result<(), IoError> {
+            self.records.block()
+        }
+
         fn held_bytes(&self) -> Option<u64> {
             Some(3)
+        }
+
+        fn stop_taking(&mut self) -> bool {
+            true
         }
     }
 
@@ -1200,6 +1240,8 @@ mod tests {
         source.commit(&[BATCH]).expect("a commit");
         assert_eq!(fake.records.committed().len(), 1, "a full backlog stopped a commit");
 
+        assert!(!source.stop_taking(), "a stop waits for a source no poll reads");
+
         // Taken down to between the marks: still paused, so a backlog at the bound does not flap.
         assert_eq!(assigned.take_progress(1).len(), 1);
         assert!(poll(&mut source).is_empty(), "the read resumed above the lower mark");
@@ -1234,5 +1276,57 @@ mod tests {
             "progress that is only a cursor weighed nothing"
         );
         assert_eq!(backlog(&cursors), 3 * backlog(&cursors[..1]));
+    }
+
+    /// A single-worker source that gives back its memory gives up its assignment, hands over what it had delivered,
+    /// and reads again from the next grant. It stays blocked across it.
+    #[test]
+    fn an_assigned_source_reads_again_from_its_next_grant() {
+        let assigned = Assigned::default();
+        let fake = Ledgered {
+            records: FakeSource::new([record(1), record(2)]),
+            ..Default::default()
+        };
+        let (mut source, opened) = assigned_source(&assigned, &fake);
+        assigned.apply(1, vec![assignment(None)]);
+        assert_eq!(poll(&mut source), vec![1, 2]);
+        source.block().unwrap();
+
+        assert_eq!(source.read_again(&[(BATCH, 2)]).unwrap(), GivenBack::Lost(0));
+        assert!(
+            assigned.granted().is_empty(),
+            "the supervisor sees it is to be granted again"
+        );
+        source.commit(&[BATCH]).unwrap();
+        assert!(fake.records.committed().is_empty(), "what was given up never commits");
+        assert_eq!(
+            source.give_back().unwrap(),
+            GivenBack::Lost(0),
+            "closed, it holds nothing"
+        );
+
+        assigned.apply(2, vec![assignment(Some("again"))]);
+        assert!(source.poll_batch(2, 10, 1 << 20, Duration::ZERO).unwrap().is_empty());
+        assert_eq!(*opened.lock(), 2);
+        assert_eq!(fake.resumed.lock().last().unwrap().cursor.as_deref(), Some("again"));
+        assert!(fake.records.is_blocked());
+    }
+
+    /// A source every worker reads is opened again at the next poll.
+    #[test]
+    fn an_unassigned_source_that_gives_back_is_opened_again() {
+        let (opened, fake) = (Arc::new(Mutex::new(0)), FakeSource::new([record(1)]));
+        let mut source = DeployedSource::unassigned({
+            let (opened, fake) = (opened.clone(), fake.clone());
+            Box::new(move || {
+                *opened.lock() += 1;
+                Ok(Box::new(fake.clone()) as Box<dyn Source>)
+            })
+        });
+        assert_eq!(poll(&mut source), vec![1]);
+        assert_eq!(source.give_back().unwrap(), GivenBack::Lost(0));
+        fake.requeue([record(1)]);
+        assert_eq!(poll(&mut source), vec![1]);
+        assert_eq!(*opened.lock(), 2);
     }
 }

@@ -21,14 +21,13 @@ use super::log::{
     Action, FileAction, Live, Log, Metadata, Protocol, Snapshot, commit_name, commits, each_since, in_commit_timestamp,
     passed,
 };
-use super::schema::{StructField, StructType, file_field};
-use super::table::partition_value;
+use super::schema::{StructField, StructType, file_field, reads_changes};
 use super::unity::Operation;
 use super::{checkpoint, table};
 use crate::core::column::DataType;
 use crate::io::IoError;
 use crate::io::arrow_values;
-use crate::io::compact::{By, Inherited};
+use crate::io::compact::Inherited;
 use crate::io::object_source::TableFile;
 use crate::io::objects::{Location, Objects};
 use crate::io::secrets::HeldSecrets;
@@ -39,8 +38,8 @@ use crate::memory_bank::MemoryBank;
 use crate::plan::fields::SourceMeta;
 use crate::sync::Mutex;
 
-/// The reader features the source supports.
-const READER_FEATURES: [&str; 7] = [
+/// The reader features Smeltr supports.
+const READER_FEATURES: [&str; 8] = [
     "columnMapping",
     "deletionVectors",
     "timestampNtz",
@@ -48,6 +47,7 @@ const READER_FEATURES: [&str; 7] = [
     "v2Checkpoint",
     "vacuumProtocolCheck",
     "variantType",
+    "variantShredding",
 ];
 
 /// A Delta table's log, read for the source `config` describes.
@@ -62,19 +62,28 @@ pub(crate) struct DeltaLog {
 /// The table as of `version`.
 struct Table {
     version: i64,
-    protocol: Protocol,
-    metadata: Metadata,
     columns: Arc<Columns>,
     /// While the table is read whole, what its files are listed from.
     whole: Option<Snapshot>,
-    /// When the commit the source read last was written. It tells another table's log from this one.
-    made: Option<i64>,
+    /// The last commit the source read. Its time tells another table's log from this one.
+    made: Made,
+}
+
+/// A commit's `version`, and when it was written (`at`, in milliseconds since the epoch). `at` is None when the log does
+/// not have the commit.
+#[derive(PartialEq)]
+struct Made {
+    version: i64,
+    at: Option<i64>,
 }
 
 /// How the source's fields are read from the table's files.
 struct Columns {
     /// The table's column for each of the source's fields.
     fields: Vec<StructField>,
+    /// The table protocol and metadata that `fields` were taken from.
+    protocol: Protocol,
+    metadata: Metadata,
     /// The column that holds the version of the commit that last changed each row, in a table that tracks rows.
     row_version: Option<String>,
 }
@@ -105,7 +114,7 @@ impl DeltaLog {
             .ok_or_else(|| format!("there is no Delta table at {}", self.config.table.name()))
     }
 
-    fn table(&self, snapshot: Snapshot) -> Result<Table, String> {
+    fn table(&self, made: Made, snapshot: Snapshot) -> Result<Table, String> {
         Ok(Table {
             version: snapshot.version,
             columns: Arc::new(Columns::of(
@@ -113,17 +122,15 @@ impl DeltaLog {
                 &snapshot.metadata,
                 &self.config.fields,
             )?),
-            protocol: snapshot.protocol.clone(),
-            metadata: snapshot.metadata.clone(),
             whole: Some(snapshot),
-            made: None,
+            made,
         })
     }
 
-    /// When the commit `version` was written, in milliseconds since the epoch, or None when the log does not hold it.
-    fn made(&self, version: i64) -> Result<Option<i64>, String> {
+    fn made(&self, version: i64) -> Result<Made, String> {
         let found = self.log.objects().head(&self.log.path(&commit_name(version))?)?;
-        Ok(found.map(|found| found.last_modified.timestamp_millis()))
+        let at = found.map(|found| found.last_modified.timestamp_millis());
+        Ok(Made { version, at })
     }
 
     /// The read that starts at the first commit made at `millis` or later: the whole table when the log no longer goes
@@ -162,9 +169,11 @@ impl DeltaLog {
         let mut held = self.table.lock();
         let table = match held.take() {
             Some(table) if table.version == version && table.whole.is_some() => table,
-            _ => self.table(Snapshot::load_at(&self.log, "", version)?.ok_or_else(|| expired(version))?)?,
+            _ => self.table(
+                self.made(version)?,
+                Snapshot::load_at(&self.log, "", version)?.ok_or_else(|| expired(version))?,
+            )?,
         };
-        let table = held.insert(table);
         let snapshot = table.whole.as_ref().expect("loaded above");
         if snapshot.version != version {
             return Err(expired(version));
@@ -183,30 +192,41 @@ impl DeltaLog {
         };
         // The last action on each file since the checkpoint, by its place among them.
         let (mut last, mut last_held, mut at) = (HashMap::new(), self.log.grant(), 0);
-        each_since(&self.log, snapshot, |action, _| {
+        each_since(&self.log, snapshot, |action| {
             if last.insert(action.key.clone(), at).is_none() {
-                (self.log.objects()).grow(&mut last_held, action.key.len() + size_of::<(String, usize)>())?;
+                last_held.take_more(action.key.len() + size_of::<(String, usize)>())?;
             }
             at += 1;
             Ok(())
         })?;
-        if let Some(checkpoint) = &snapshot.checkpoint {
-            checkpoint::for_each_live(&self.log, checkpoint, |live, _| {
-                let key = super::log::file_key(&live.path, live.deletion_vector.as_ref());
-                if !last.contains_key(&key) {
-                    give(live);
-                }
-                Ok(())
-            })?;
-        }
+        checkpoint::for_each_live(&self.log, snapshot, |live, _| {
+            let key = super::log::file_key(&live.path, live.deletion_vector.as_ref());
+            if !last.contains_key(&key) {
+                give(live);
+            }
+            Ok(())
+        })?;
         at = 0;
-        each_since(&self.log, snapshot, |action, _| {
+        each_since(&self.log, snapshot, |action| {
             if action.add && last.get(&action.key) == Some(&at) {
                 give(action.live()?);
             }
             at += 1;
             Ok(())
-        })
+        })?;
+        self.still_there(&table)?;
+        *held = Some(table);
+        Ok(())
+    }
+
+    /// Call this after each read. Returns `Err` if another table has replaced `table`. Checking after the read shows that
+    /// what was read is `table`'s: another table's log at the same place may already have the same versions.
+    fn still_there(&self, table: &Table) -> Result<(), String> {
+        let same = table.made.at.is_some() && self.made(table.made.version)? == table.made;
+        if !same && self.snapshot(i64::MAX)?.metadata.id != table.columns.metadata.id {
+            return Err("another table replaced it".to_string());
+        }
+        Ok(())
     }
 
     /// The files commit `version` adds that hold rows to send. False when the log has no such commit yet.
@@ -214,20 +234,8 @@ impl DeltaLog {
         let mut held = self.table.lock();
         let table = match held.take() {
             Some(table) => table,
-            None => Table {
-                made: self.made(version - 1)?,
-                ..self.table(self.snapshot(i64::MAX)?)?
-            },
+            None => self.table(self.made(version - 1)?, self.snapshot(i64::MAX)?)?,
         };
-        let table = held.insert(table);
-        table.whole = None;
-        // Another table's log at the same place may already hold this version.
-        if table.made.is_some() && self.made(version - 1)? != table.made {
-            if self.snapshot(i64::MAX)?.metadata.id != table.metadata.id {
-                return Err("another table replaced it".to_string());
-            }
-            table.made = None;
-        }
         let (mut protocol, mut metadata) = (None, None);
         let (mut adds, mut removed, mut files_held) = (Vec::<FileAction>::new(), HashSet::new(), self.log.grant());
         let there = self.log.lines(&commit_name(version), |line| {
@@ -235,7 +243,7 @@ impl DeltaLog {
                 Action::Protocol(p) => protocol = Some(p),
                 Action::Metadata(m) => metadata = Some(*m),
                 Action::File(f) if f.data_change => {
-                    (self.log.objects()).grow(&mut files_held, line.len() + f.key.len() + size_of::<FileAction>())?;
+                    files_held.take_more(line.len() + f.key.len() + size_of::<FileAction>())?;
                     match f.add {
                         true => adds.push(f),
                         false => drop(removed.insert(f.path().to_string())),
@@ -245,22 +253,27 @@ impl DeltaLog {
             }
             Ok(())
         })?;
-        if !there {
-            return match passed(&self.log, version)? {
+        let made = there.then(|| self.made(version)).transpose()?;
+        self.still_there(&table)?;
+        let table = held.insert(table);
+        table.whole = None;
+        let Some(made) = made else {
+            // Commits may have landed since the read, so `version` has expired only if it is still missing.
+            return match passed(&self.log, version)? && self.made(version)?.at.is_none() {
                 true => Err(expired(version)),
                 false => Ok(false),
             };
-        }
+        };
         // An earlier commit's schema is older than the one the table was opened with, and reads its files no better.
         if version > table.version {
             if protocol.is_some() || metadata.is_some() {
-                let protocol = protocol.unwrap_or_else(|| table.protocol.clone());
-                let metadata = metadata.unwrap_or_else(|| table.metadata.clone());
+                let protocol = protocol.unwrap_or_else(|| table.columns.protocol.clone());
+                let metadata = metadata.unwrap_or_else(|| table.columns.metadata.clone());
                 table.columns = Arc::new(Columns::of(&protocol, &metadata, &self.config.fields)?);
-                (table.protocol, table.metadata) = (protocol, metadata);
             }
             table.version = version;
         }
+        table.made = made;
         // A file removed and added again under its own path only gains a deletion vector.
         adds.retain(|add| !removed.remove(add.path()));
         let rewrites = !removed.is_empty();
@@ -308,7 +321,6 @@ impl SourceTable for DeltaLog {
             runtime,
             stall_after: STALL_AFTER,
             memory: sources.open(RESERVE),
-            room: None,
         };
         Ok(DeltaLog::new(config.clone(), objects, root))
     }
@@ -323,8 +335,7 @@ impl SourceTable for DeltaLog {
 
     fn describe(&self) -> Result<Vec<Described>, String> {
         let now = self.snapshot(i64::MAX)?;
-        reads(&now.protocol, &now.metadata)?;
-        (StructType::parse(&now.metadata.schema_string)?.fields.iter())
+        (reads(&now.protocol, &now.metadata)?.fields.iter())
             .map(|column| {
                 Ok(Described {
                     name: column.name.clone(),
@@ -364,17 +375,14 @@ impl TableLog for DeltaLog {
         }
     }
 
-    fn files(&self, read: Read, each: &mut dyn FnMut(&str, File)) -> Result<Option<String>, String> {
+    fn files(&self, read: Read, each: &mut dyn FnMut(&str, File)) -> Result<(String, bool), String> {
         let there = match read {
             Read::Table(version) => self.whole(version, each).map(|()| true),
             Read::Commit(version) => self.commit(version, each),
         }?;
-        let mut held = self.table.lock();
-        let Some(table) = held.as_mut().filter(|_| there) else {
-            return Ok(None);
-        };
-        table.made = self.made(read.version())?;
-        Ok(Some(table.metadata.id.clone()))
+        let held = self.table.lock();
+        let table = held.as_ref().expect("a read that did not fail keeps its table");
+        Ok((table.columns.metadata.id.clone(), there))
     }
 
     fn open(&self, file: &File) -> Result<TableFile, String> {
@@ -385,18 +393,7 @@ impl TableLog for DeltaLog {
         } = file;
         let mut held = self.log.grant();
         let mut input = checkpoint::input(&self.log, &self.root, live, &mut held)?;
-        let mut initial = HashMap::new();
-        let mut in_file = Vec::new();
-        for column in &columns.fields {
-            let field = file_field(column)?;
-            // A partition column's value is in the log. Its file may hold it too.
-            if let Some(value) = live.partition_values.get(column.physical_name()) {
-                let value = partition_value(value.as_deref(), field.data_type())
-                    .map_err(|e| format!("the partition value of {}: {e}", column.name))?;
-                initial.insert(column.physical_name().to_string(), value);
-            }
-            in_file.push(field);
-        }
+        let (mut in_file, by) = table::in_file(&columns.protocol, &columns.metadata, &columns.fields, live)?;
         let versions = changed_in.zip(columns.row_version.as_ref());
         if let Some(((_, name), base)) = versions.zip(live.default_row_commit_version) {
             input.inherited.push(Inherited {
@@ -409,11 +406,14 @@ impl TableLog for DeltaLog {
         let changed = input.inherited.first().map(|i| i.column).zip(*changed_in);
         Ok(TableFile {
             fields: self.config.fields.clone(),
-            columns: (columns.fields.iter())
-                .map(|column| file_field(&column.unmapped()))
+            columns: (columns.fields.iter().cloned())
+                .map(|mut column| {
+                    column.unmap();
+                    file_field(&column)
+                })
                 .collect::<Result<Fields, String>>()?,
             schema: Arc::new(ArrowSchema::new(in_file)),
-            by: By::Name { initial },
+            by,
             input,
             kept: Box::new(move |batch| {
                 Ok(changed.map(|(column, version)| {
@@ -443,8 +443,7 @@ impl Columns {
     /// The columns of the table `metadata` describes that `fields` are read from. Err names what the source does not
     /// support of the table, or a field the table has no column for.
     fn of(protocol: &Protocol, metadata: &Metadata, fields: &[(String, DataType)]) -> Result<Columns, String> {
-        reads(protocol, metadata)?;
-        let mut schema = StructType::parse(&metadata.schema_string)?;
+        let mut schema = reads(protocol, metadata)?;
         let mut columns = Vec::with_capacity(fields.len());
         for (name, _) in fields {
             let at = (schema.fields.iter().position(|column| &column.name == name))
@@ -453,6 +452,8 @@ impl Columns {
         }
         Ok(Columns {
             fields: columns,
+            protocol: protocol.clone(),
+            metadata: metadata.clone(),
             row_version: (metadata.flag("delta.enableRowTracking") == Some(true))
                 .then(|| metadata.property("delta.rowTracking.materializedRowCommitVersionColumnName"))
                 .flatten()
@@ -461,19 +462,22 @@ impl Columns {
     }
 }
 
-/// Err names what keeps this source from reading the table.
-fn reads(protocol: &Protocol, metadata: &Metadata) -> Result<(), String> {
+/// The table's schema. Err names what keeps this source from reading the table.
+fn reads(protocol: &Protocol, metadata: &Metadata) -> Result<StructType, String> {
+    supported(protocol, metadata)?;
+    let schema = StructType::of(protocol, metadata)?;
+    reads_changes(protocol, &schema)?;
+    Ok(schema)
+}
+
+/// Err names what about the table Smeltr does not support, to read it or to write it.
+pub(super) fn supported(protocol: &Protocol, metadata: &Metadata) -> Result<(), String> {
     if protocol.min_reader_version > 3 {
-        return Err(format!(
-            "the table needs reader version {}",
-            protocol.min_reader_version
-        ));
+        return Err(needs(&format!("reader version {}", protocol.min_reader_version)));
     }
     let features = protocol.reader_features.as_deref().unwrap_or_default();
     if let Some(feature) = features.iter().find(|f| !READER_FEATURES.contains(&f.as_str())) {
-        return Err(format!(
-            "the table needs the reader feature {feature}, which this source does not support"
-        ));
+        return Err(needs(&format!("the reader feature {feature}")));
     }
     match metadata.format.provider.as_str() {
         "parquet" => Ok(()),
@@ -481,21 +485,28 @@ fn reads(protocol: &Protocol, metadata: &Metadata) -> Result<(), String> {
     }
 }
 
+/// Why a table that needs `what` is refused.
+pub(super) fn needs(what: &str) -> String {
+    format!("the table needs {what}, which this version of Smeltr does not support")
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::time::Duration;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
     use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
-    use object_store::ObjectStoreExt;
     use object_store::memory::InMemory;
     use object_store::path::Path;
+    use object_store::{ObjectStore, ObjectStoreExt};
     use roaring::RoaringTreemap;
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::io::delta::fake_store::FakeStore;
     use crate::io::object_source::ObjectSource;
     use crate::io::objects;
-    use crate::io::table_source::tests::{POLL, at_commit, keep, lapsing, read, replaced, stopped};
+    use crate::io::table_source::tests::{DEADLINE, POLL, at_commit, found, keep, lapsing, read, replaced, stopped};
     use crate::io::{Progress, Source};
 
     /// A Delta table in memory, whose log and files a test writes.
@@ -553,15 +564,36 @@ pub(crate) mod tests {
         /// Writes a file of `columns` and gives its add action.
         fn file(&self, path: &str, columns: &[(&str, ArrayRef)]) -> Value {
             let rows = RecordBatch::try_from_iter_with_nullable(columns.iter().map(|(n, c)| (*n, c.clone(), true)));
-            let rows = rows.unwrap();
+            self.batch(path, &rows.unwrap())
+        }
+
+        /// Writes a file of `rows` and gives its add action.
+        fn batch(&self, path: &str, rows: &RecordBatch) -> Value {
             let mut bytes = Vec::new();
             let mut writer = parquet::arrow::ArrowWriter::try_new(&mut bytes, rows.schema(), None).unwrap();
-            writer.write(&rows).unwrap();
+            writer.write(rows).unwrap();
             writer.close().unwrap();
             let size = bytes.len();
             self.put(path, bytes);
             json!({"add": {"path": path, "partitionValues": {}, "size": size, "modificationTime": 1,
                            "dataChange": true}})
+        }
+
+        /// Writes a file of `columns`, each under its field id when it has one, and gives its add action.
+        fn file_of_ids(&self, path: &str, columns: &[(Option<i32>, &str, Int64Array)]) -> Value {
+            let fields: Vec<Field> = (columns.iter())
+                .map(|(id, name, _)| {
+                    let id = id.map(|id| (parquet::arrow::PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string()));
+                    Field::new(*name, Arrow::Int64, true).with_metadata(id.into_iter().collect::<HashMap<_, _>>())
+                })
+                .collect();
+            let columns = (columns.iter())
+                .map(|(_, _, c)| Arc::new(c.clone()) as ArrayRef)
+                .collect();
+            self.batch(
+                path,
+                &RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap(),
+            )
         }
 
         /// Writes a file of a row for each of `ids`, whose body names it, and gives its add action.
@@ -596,12 +628,16 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn log(&self, config: TableSourceConfig<DeltaTable>) -> DeltaLog {
+            self.log_in(self.store.clone(), config)
+        }
+
+        /// The log of the table at this one's place in `store`.
+        fn log_in(&self, store: Arc<dyn ObjectStore>, config: TableSourceConfig<DeltaTable>) -> DeltaLog {
             let objects = Objects {
-                store: self.store.clone(),
+                store,
                 runtime: self.runtime.clone(),
                 stall_after: Duration::from_secs(5),
                 memory: MemoryBank::new(1 << 28).open(RESERVE),
-                room: None,
             };
             DeltaLog::new(config, objects, Location::parse("s3://b/t").unwrap())
         }
@@ -702,6 +738,22 @@ pub(crate) mod tests {
         let expected: Vec<_> = (columns.iter()).map(|(name, _, ty)| (*name, ty.to_string())).collect();
         assert_eq!(found, expected);
         assert_eq!(described[3].database_type, "decimal(10,2)");
+    }
+
+    #[test]
+    fn a_shredded_variant_is_read_as_the_value_it_was_before() {
+        use crate::io::parquet_variant::{shredded, tests::docs, whole};
+        let mut lake = Lake::new(json!({}), &["variantType", "variantShredding"]);
+        lake.commit(&[metadata(
+            &json!([column("id", "long"), column("body", "variant")]),
+            json!({"delta.enableVariantShredding": "true"}),
+            &[],
+        )]);
+        let ids: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
+        let body = shredded(&whole(&docs(&[r#""row 1""#, r#""row 2""#])).unwrap(), &Arrow::Utf8);
+        let add = lake.file("a.parquet", &[("id", ids), ("body", body)]);
+        lake.commit(&[add]);
+        assert_eq!(read(&mut lake.source(config(StartPosition::Earliest)), 2), [1, 2]);
     }
 
     #[test]
@@ -819,11 +871,39 @@ pub(crate) mod tests {
         assert_eq!(read(&mut source, 1), [5]);
     }
 
+    /// Commits before the table's `delta.inCommitTimestampEnablementVersion` have no time of their own.
+    #[test]
+    fn a_start_at_a_time_takes_commits_made_before_in_commit_timestamps_by_when_their_files_were_written() {
+        let mut lake = Lake::new(json!({}), &[]);
+        let before = crate::core::time::now_millis() - 1000;
+        let enabled = before + 1_000_000;
+        lake.commit(&[lake.rows("1.parquet", &[1])]);
+        lake.commit(&[
+            json!({"commitInfo": {"inCommitTimestamp": enabled}}),
+            metadata(
+                &json!([column("id", "long"), column("body", "string")]),
+                json!({"delta.enableInCommitTimestamps": "true",
+                       "delta.inCommitTimestampEnablementVersion": "2",
+                       "delta.inCommitTimestampEnablementTimestamp": enabled.to_string()}),
+                &[],
+            ),
+            lake.rows("2.parquet", &[2]),
+        ]);
+        lake.commit(&[
+            json!({"commitInfo": {"inCommitTimestamp": enabled + 1000}}),
+            lake.rows("3.parquet", &[3]),
+        ]);
+        for (millis, sent) in [(before, vec![1, 2, 3]), (enabled, vec![2, 3]), (enabled + 1, vec![3])] {
+            let mut source = lake.source(config(StartPosition::Timestamp(millis)));
+            assert_eq!(read(&mut source, sent.len()), sent, "{millis}");
+        }
+    }
+
     /// Writes a checkpoint of `lake`'s newest version, and deletes the commits before `first`.
     fn checkpoint_and_clean(lake: &Lake, first: i64) {
         let log = lake.log(config(StartPosition::Earliest)).log;
         let snapshot = Snapshot::load(&log, "").unwrap().unwrap();
-        checkpoint::write(&log, &snapshot).unwrap();
+        checkpoint::write(&log, &snapshot, crate::io::settings::Compression::Snappy).unwrap();
         for version in 0..first {
             lake.delete(&format!("_delta_log/{}", commit_name(version)));
         }
@@ -917,6 +997,140 @@ pub(crate) mod tests {
         }
     }
 
+    /// The source reads while its table is gone. The new table has fewer commits than the source has read, as many, or
+    /// more.
+    #[test]
+    fn a_source_that_found_no_table_is_opened_again_on_the_one_made_since() {
+        for new in [vec![7], vec![7, 8], vec![7, 8, 9, 10]] {
+            let mut lake = Lake::new(json!({}), &[]);
+            for id in 1..=2 {
+                let add = lake.rows(&format!("{id}.parquet"), &[id]);
+                lake.commit(&[add]);
+            }
+            let mut source = lake.source(config(StartPosition::Latest));
+            assert_eq!(read(&mut source, 0), Vec::<i64>::new());
+            for version in 0..lake.next {
+                lake.delete(&format!("_delta_log/{}", commit_name(version)));
+            }
+            let deadline = Instant::now() + DEADLINE;
+            while crate::fake::poll(&mut source, 10, 1 << 20, POLL).is_ok() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the source never noticed that its table is gone"
+                );
+            }
+            recreate(&mut lake, &new);
+            replaced(&mut source);
+        }
+    }
+
+    /// A bucket whose table is `old` for its first `requests` requests, and `new` from then on.
+    fn recreated(old: &Arc<InMemory>, new: &Arc<InMemory>, requests: usize) -> Arc<FakeStore> {
+        Arc::new(FakeStore {
+            inner: old.clone(),
+            then: Some((AtomicUsize::new(requests), new.clone())),
+            ..FakeStore::default()
+        })
+    }
+
+    /// Recreated before each request in turn, by a table with fewer commits, as many, or more.
+    #[test]
+    fn a_table_recreated_between_any_two_requests_is_never_read_as_the_old_one() {
+        let mut old = Lake::new(json!({}), &[]);
+        for id in 1..=3 {
+            let add = old.rows(&format!("{id}.parquet"), &[id]);
+            old.commit(&[add]);
+        }
+        let made = |lake: &Lake, version| lake.log(config(StartPosition::Earliest)).made(version).unwrap().at;
+        for commits in [1, 2, 3, 5] {
+            let mut new = Lake::new(json!({}), &[]);
+            // The two are told apart by when their commits were written.
+            while made(&new, 0) <= made(&old, 3) || made(&new, 1).is_none() {
+                recreate(&mut new, &(7..7 + commits).collect::<Vec<_>>());
+            }
+            let whole = [Read::Table(2), Read::Commit(3), Read::Commit(4), Read::Commit(5)];
+            let mut answered_by_old = false;
+            for (reads, requests) in [&whole[..], &[0, 1, 2, 3, 4, 5].map(Read::Commit)[..]]
+                .into_iter()
+                .flat_map(|reads| (0..60).map(move |requests| (reads, requests)))
+            {
+                let store = recreated(&old.store, &new.store, requests);
+                let log = old.log_in(store.clone(), config(StartPosition::Earliest));
+                for &read in reads {
+                    let mut paths = Vec::new();
+                    let Ok((id, true)) = log.files(read, &mut |path, _| paths.push(path.to_string())) else {
+                        break;
+                    };
+                    for path in paths {
+                        let of_new = path.starts_with("new-");
+                        assert_eq!(
+                            of_new,
+                            id == "another",
+                            "{path} of {read:?}, as {id}, {commits} commits, after {requests} requests"
+                        );
+                    }
+                }
+                answered_by_old |= store
+                    .then
+                    .as_ref()
+                    .is_some_and(|(left, _)| left.load(Ordering::Relaxed) > 0);
+            }
+            assert!(answered_by_old, "a table is recreated after every request");
+            for requests in 0..60 {
+                let store = recreated(&old.store, &new.store, requests);
+                let found = found(old.log_in(store, config(StartPosition::Earliest)), at_commit(3));
+                let of_new = |name: &str| found.iter().any(|found| found.ends_with(name));
+                assert!(
+                    of_new("new-7.parquet") || !found.iter().any(|name| name.contains("new-")),
+                    "{found:?} of a source that resumed, {commits} commits, after {requests} requests"
+                );
+            }
+        }
+    }
+
+    /// Changed before each request in turn, by two commits, or by one that replaces the table in place.
+    #[test]
+    fn a_table_that_changes_between_any_two_requests_is_read_on() {
+        let mut lake = Lake::new(json!({}), &[]);
+        for id in 1..=2 {
+            let add = lake.rows(&format!("{id}.parquet"), &[id]);
+            lake.commit(&[add]);
+        }
+        let (old, next) = (Arc::new(lake.store.fork()), lake.next);
+        for in_place in [false, true] {
+            lake.store = Arc::new(old.fork());
+            lake.next = next;
+            for id in 3..=4 {
+                let mut actions = vec![lake.rows(&format!("{id}.parquet"), &[id])];
+                if in_place && id == 3 {
+                    actions.push(renewed("another"));
+                }
+                lake.commit(&actions);
+            }
+            for requests in 0..60 {
+                let store = recreated(&old, &lake.store, requests);
+                let log = lake.log_in(store, config(StartPosition::Earliest));
+                // A commit of more files than are taken at once is read again.
+                for version in [0, 1, 2, 2, 3, 4] {
+                    let mut failures = 0;
+                    let id = loop {
+                        match log.files(Read::Commit(version), &mut |_, _| {}) {
+                            Ok((id, true)) => break id,
+                            Ok((_, false)) => {}
+                            Err(why) => {
+                                failures += 1;
+                                let place = format!("commit {version}, after {requests} requests");
+                                assert!(!why.contains("add a new source"), "{why}, {place}");
+                                assert!(in_place && failures == 1, "{why}, {place}");
+                            }
+                        }
+                    };
+                    assert!(id == "t" || in_place, "{id}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_source_reads_on_when_its_table_was_replaced_in_place() {
         let mut lake = Lake::new(json!({}), &[]);
@@ -993,12 +1207,127 @@ pub(crate) mod tests {
         assert_eq!(read(&mut source, 1), [7]);
     }
 
+    /// A table whose columns `id` and `body` have the column ids 1 and 2, mapped by id, partitioned by `partition_by`.
+    fn mapped_by_id(configuration: Value, partition_by: &[&str]) -> Lake {
+        let mut lake = Lake::new(json!({}), &["columnMapping"]);
+        let mapped = |name: &str, ty: &str, id: i64| {
+            json!({"name": name, "type": ty, "nullable": true,
+                   "metadata": {"delta.columnMapping.physicalName": name, "delta.columnMapping.id": id}})
+        };
+        let mut configuration = configuration;
+        configuration["delta.columnMapping.mode"] = json!("id");
+        let columns = json!([mapped("id", "long", 1), mapped("body", "string", 2)]);
+        lake.commit(&[metadata(&columns, configuration, partition_by)]);
+        lake
+    }
+
+    #[test]
+    fn a_table_that_maps_columns_by_id_is_read_by_its_files_field_ids() {
+        let tracking = json!({"delta.enableRowTracking": "true",
+                              "delta.rowTracking.materializedRowCommitVersionColumnName": "_row_version"});
+        let mut lake = mapped_by_id(tracking, &["body"]);
+        // The file names the table's column `id` otherwise, and gives its name to a column the table does not have.
+        let columns = [
+            (Some(9), "id", Int64Array::from(vec![70, 80])),
+            (Some(1), "other", Int64Array::from(vec![7, 7])),
+            (None, "_row_version", Int64Array::from(vec![Some(1), None])),
+        ];
+        let mut add = lake.file_of_ids("a.parquet", &columns);
+        add["add"]["partitionValues"] = json!({"body": "row 7"});
+        add["add"]["defaultRowCommitVersion"] = json!(2);
+        lake.commit(&[add]);
+        let mut source = lake.source(config(StartPosition::Earliest));
+        assert_eq!(read(&mut source, 2), [7, 7]);
+
+        let mut changed = lake.file_of_ids("b.parquet", &columns);
+        changed["add"]["partitionValues"] = json!({"body": "row 7"});
+        changed["add"]["defaultRowCommitVersion"] = json!(3);
+        lake.commit(&[changed]);
+        assert_eq!(read(&mut source, 1), [7], "the first row is as commit 1 left it");
+    }
+
+    #[test]
+    fn a_table_whose_protocol_maps_no_columns_is_read_by_its_columns_own_names() {
+        for (mode, features) in [("name", &[][..]), ("id", &[]), ("none", &["columnMapping"])] {
+            let mut lake = Lake::new(json!({}), features);
+            let mapped = |name: &str, ty: &str, id: i64| {
+                json!({"name": name, "type": ty, "nullable": true,
+                       "metadata": {"delta.columnMapping.physicalName": format!("col-{id}"),
+                                    "delta.columnMapping.id": id}})
+            };
+            let columns = json!([mapped("id", "long", 1), mapped("body", "string", 2)]);
+            let add = lake.rows("a.parquet", &[7]);
+            lake.commit(&[metadata(&columns, json!({"delta.columnMapping.mode": mode}), &[]), add]);
+            let mut source = lake.source(config(StartPosition::Earliest));
+            assert_eq!(read(&mut source, 1), [7], "{mode}");
+        }
+    }
+
+    #[test]
+    fn a_table_with_a_type_change_the_protocol_does_not_have_is_refused() {
+        let start = |features: &[&str], from: &str, to: &str| {
+            let mut lake = Lake::new(json!({}), features);
+            let mut nested = column("n", "long");
+            nested["metadata"] = json!({"delta.typeChanges": [{"fromType": "integer", "toType": "long"},
+                                                              {"fromType": from, "toType": to}]});
+            let other = json!({"name": "other", "nullable": true, "metadata": {},
+                               "type": {"type": "struct", "fields": [nested]}});
+            let columns = json!([column("id", "long"), column("body", "string"), other]);
+            lake.commit(&[metadata(&columns, json!({}), &[])]);
+            lake.log(config(StartPosition::Earliest)).start_files().map(drop)
+        };
+        for (from, to) in [
+            ("byte", "long"),
+            ("integer", "double"),
+            ("date", "timestamp_ntz"),
+            ("long", "decimal(20,0)"),
+        ] {
+            assert_eq!(start(&["typeWidening"], from, to), Ok(()), "{from} to {to}");
+        }
+        for (from, to) in [
+            ("string", "long"),
+            ("long", "integer"),
+            ("long", "decimal(19,0)"),
+            ("date", "timestamp"),
+        ] {
+            let why = start(&["typeWidening"], from, to).unwrap_err();
+            assert!(
+                why.starts_with("the table's column n changed type in a way Delta does not allow: "),
+                "{why}"
+            );
+            assert!(why.contains(from) && why.contains(to), "{why}");
+        }
+        assert_eq!(
+            start(&[], "string", "long"),
+            Ok(()),
+            "the property means nothing without the feature"
+        );
+    }
+
+    #[test]
+    fn a_file_without_field_ids_is_refused_in_a_table_that_maps_columns_by_id() {
+        let mut lake = mapped_by_id(json!({}), &[]);
+        let add = lake.rows("a.parquet", &[1]);
+        lake.commit(&[add]);
+        let mut source = lake.source(config(StartPosition::Earliest));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let why = loop {
+            assert!(std::time::Instant::now() < deadline, "the file was not refused");
+            let batch = crate::fake::poll(&mut source, 1000, 1 << 20, POLL).unwrap();
+            assert!(batch.records.is_empty());
+            if let Some(read) = source.read_once() {
+                break read.unwrap_err();
+            }
+        };
+        assert!(why.contains("a file's field id carries no field id"), "{why}");
+    }
+
     #[test]
     fn a_table_the_source_cannot_read_is_refused_by_name() {
         let refused = |lake: &Lake, config| lake.log(config).start_files().unwrap_err();
-        let shredded = Lake::new(json!({}), &["variantShredding"]);
-        let why = refused(&shredded, config(StartPosition::Earliest));
-        assert!(why.contains("the reader feature variantShredding"), "{why}");
+        let managed = Lake::new(json!({}), &["catalogManaged"]);
+        let why = refused(&managed, config(StartPosition::Earliest));
+        assert!(why.contains("the reader feature catalogManaged"), "{why}");
         let lake = Lake::new(json!({}), &[]);
         let mut other = config(StartPosition::Earliest);
         other.fields = vec![("host".to_string(), DataType::Str)].into();

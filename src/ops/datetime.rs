@@ -202,7 +202,7 @@ pub fn duration_from(ctx: &mut Ctx, ins: &[&Column]) -> Column {
             // span would become `i64::MAX` instead of null.
             (_, Some(c)) => {
                 let f = c.values[i] * num as f64 / den as f64;
-                (f.is_finite() && f.abs() <= i64::MAX as f64).then_some(f as i64)
+                super::convert::in_i64_range(f).then_some(f as i64)
             }
             _ => None,
         }

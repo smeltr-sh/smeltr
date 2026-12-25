@@ -10,6 +10,7 @@
   import Button, { BUSY, INCOMPLETE } from './Button.svelte';
   import WorkerGroupIcon from './WorkerGroupIcon.svelte';
   import { slugify } from './slugify';
+  import { provideValidation } from './validation.svelte';
   import { bareError, errors, reported, unreported } from './errors.svelte';
   import InlineError from './InlineError.svelte';
   import { untrack } from 'svelte';
@@ -281,14 +282,14 @@
         groupSaved = { id, branch: currentBranch(), kind: 'deleted' };
       }
       await load();
-    } catch (e) {
-      reported(e);
     } finally {
       deletingId = '';
     }
   }
 
   // -- a group's color ----------------------------------------------------
+  const validation = provideValidation();
+
   // Immediate: unlike a group's name, a color is not a config write, so
   // saving one needs no branch and is live at once. `shared`'s color is the
   // same kind of write, addressed by `SHARED_SCOPE` rather than a group id.
@@ -487,8 +488,6 @@
       const result = await withdrawEnrollmentCode(code.id);
       if (!result.ok) return;
       await load();
-    } catch (e) {
-      reported(e);
     } finally {
       withdrawingCode = '';
     }
@@ -618,6 +617,22 @@
       removeWorker,
     );
 </script>
+
+{#snippet hueEditor(id: string, name: string)}
+  <div class="hue-edit">
+    <HueWheel bind:value={hueValue} label={name} />
+    <div class="actions">
+      <Button
+        type="button"
+        class="primary"
+        disabled={hueSaving ? BUSY : validation.marked ? INCOMPLETE : ''}
+        onclick={() => saveHue(id)}>{hueSaving ? 'Saving…' : 'Save color'}</Button
+      >
+      <button type="button" onclick={() => (hueEditing = null)}>Cancel</button>
+    </div>
+    <InlineError message={hueError} />
+  </div>
+{/snippet}
 
 <SectionShell>
   <PageHeader title={page === 'groups' ? 'Worker groups' : 'Workers'}>
@@ -1083,20 +1098,7 @@
               {#if hueEditing === SHARED_SCOPE}
                 <tr>
                   <td colspan="6" class="whole">
-                    <div class="hue-edit">
-                      <HueWheel bind:value={hueValue} label="Shared" />
-                      <div class="actions">
-                        <Button
-                          type="button"
-                          class="primary"
-                          disabled={hueSaving ? BUSY : ''}
-                          onclick={() => saveHue(SHARED_SCOPE)}
-                          >{hueSaving ? 'Saving…' : 'Save color'}</Button
-                        >
-                        <button type="button" onclick={() => (hueEditing = null)}>Cancel</button>
-                      </div>
-                      <InlineError message={hueError} />
-                    </div>
+                    {@render hueEditor(SHARED_SCOPE, 'Shared')}
                   </td>
                 </tr>
               {/if}
@@ -1188,20 +1190,7 @@
                 {#if hueEditing === g.id}
                   <tr>
                     <td colspan="5">
-                      <div class="hue-edit">
-                        <HueWheel bind:value={hueValue} label={g.name} />
-                        <div class="actions">
-                          <Button
-                            type="button"
-                            class="primary"
-                            disabled={hueSaving ? BUSY : ''}
-                            onclick={() => saveHue(g.id)}
-                            >{hueSaving ? 'Saving…' : 'Save color'}</Button
-                          >
-                          <button type="button" onclick={() => (hueEditing = null)}>Cancel</button>
-                        </div>
-                        <InlineError message={hueError} />
-                      </div>
+                      {@render hueEditor(g.id, g.name)}
                     </td>
                   </tr>
                 {/if}

@@ -48,7 +48,7 @@ use crate::core::column::DataType;
 use crate::core::variant;
 use crate::format::bytes_text::BytesForm;
 use crate::heartbeat::{LedgerEntry, MAX_CURSOR, MAX_LEDGER_ENTRY, MAX_LEDGER_ITEM};
-use crate::memory_bank::{Claim, MemoryAccount, MemoryBank, MemoryGrant, Refused, TooLarge};
+use crate::memory_bank::{Claim, GrowingGrant, MemoryAccount, MemoryBank, MemoryGrant, Refused, TooLarge};
 
 /// The most rows comparing values reads in one poll. Each is a ledger entry the leader keeps.
 const MAX_COMPARED_ROWS: u32 = 1_000_000;
@@ -112,14 +112,15 @@ fn read_as_driver(held: &DriverGrant, rows: Rows, end: Result<(), String>) -> Re
     })
 }
 
-/// The source's grant, handed to the driver while a statement runs: the rows the statement reads are held of it, so a
-/// result that could never fit is [`TooLarge`] at once.
+/// The memory for a statement's rows, handed to the driver while the statement runs. The rows are counted against the
+/// source's account as they are read, so a result that could never fit is [`TooLarge`] at once.
 pub struct DriverGrant(Rc<RefCell<Handed>>);
 
 /// What a [`DriverGrant`] carries between the source and the driver's attempts.
 struct Handed {
-    /// `None` while an attempt holds it.
-    grant: Option<MemoryGrant>,
+    account: Arc<MemoryAccount>,
+    /// The memory for the rows of the attempt that answered.
+    held: MemoryGrant,
     /// The source's claim, whose room the rows take first. Held by the attempt while one runs.
     claim: Option<Claim>,
     /// Why the last attempt stopped reading, when it was not the database's doing.
@@ -154,14 +155,15 @@ struct Piece {
 
 impl DriverGrant {
     fn new(
-        grant: MemoryGrant,
+        account: &Arc<MemoryAccount>,
         claim: Option<Claim>,
         limits: PieceLimits,
         pieces: Option<Pieces>,
         unwanted: CancellationToken,
     ) -> DriverGrant {
         DriverGrant(Rc::new(RefCell::new(Handed {
-            grant: Some(grant),
+            account: account.clone(),
+            held: account.grant(),
             claim,
             stopped: None,
             pieces,
@@ -171,9 +173,9 @@ impl DriverGrant {
         })))
     }
 
-    /// Hands out a new grant of `account`, holding nothing yet: for a driver run alone.
+    /// The memory for a statement's rows, of `account`: for a driver run alone.
     pub fn of(account: &Arc<MemoryAccount>) -> DriverGrant {
-        DriverGrant::new(account.grant(), None, PIECE, None, CancellationToken::new())
+        DriverGrant::new(account, None, PIECE, None, CancellationToken::new())
     }
 
     /// What a driver's [`Shell::call_until`](super::sql_connection::Shell::call_until) stops the statement on.
@@ -181,20 +183,19 @@ impl DriverGrant {
         self.0.borrow().unwanted.clone()
     }
 
-    /// Another handle on the same grant, for a driver's attempts. A driver drops every handle before it returns, so the
-    /// source gets its grant back.
+    /// Another handle on the same rows' memory, for a driver's attempts. A driver drops every handle before it returns,
+    /// so the source gets that memory.
     pub(crate) fn share(&self) -> DriverGrant {
         DriverGrant(self.0.clone())
     }
 
-    /// Takes the grant for one attempt at the statement, whose result has `columns`, those in `as_text` read as text.
+    /// Starts one attempt at the statement, whose result has `columns`, those in `as_text` read as text.
     /// One attempt runs at a time. Err once an attempt has handed over a piece.
     pub(crate) fn attempt(&self, columns: Vec<String>, as_text: Vec<String>) -> Result<Attempt, Failure> {
         let mut handed = self.0.borrow_mut();
         if handed.handed_over {
             return Err(unread("the connection closed while the result was being read".into()));
         }
-        let grant = handed.grant.take().expect("one attempt at a time");
         handed.stopped = None;
         let index = |name: &String| columns.iter().position(|c| c == name);
         let position = (handed.pieces.iter()).flat_map(|p| &p.position).filter_map(index);
@@ -206,8 +207,7 @@ impl DriverGrant {
             wait: (handed.pieces.as_ref()).map_or(Duration::MAX, |_| handed.limits.wait),
             pieces: handed.pieces.clone(),
             limits: handed.limits,
-            base: grant.bytes(),
-            grant,
+            grant: handed.account.growing_grant(),
             claim: handed.claim.take(),
             read: Rows {
                 columns,
@@ -218,25 +218,21 @@ impl DriverGrant {
         })
     }
 
-    /// Returns the grant and the claim, once the driver is done with them and no attempt holds them, and why the last
+    /// Returns the grant for the answered rows and the claim, once the driver is done with them, and why the last
     /// attempt stopped reading, when it was not the database's doing.
     fn give_back(self) -> (MemoryGrant, Option<Claim>, Option<Failed>) {
         let handed = Rc::try_unwrap(self.0)
             .map_err(|_| ())
             .expect("the driver keeps no attempt")
             .into_inner();
-        (
-            handed.grant.expect("no attempt is running"),
-            handed.claim,
-            handed.stopped,
-        )
+        (handed.held, handed.claim, handed.stopped)
     }
 }
 
-/// One attempt at a statement, holding its rows of the source's grant. Unless it answers, it gives back what its rows
+/// One attempt at a statement, holding its rows of the source's account. Unless it answers, it gives back what its rows
 /// took, so a retry on a new connection holds only its own rows.
 pub(crate) struct Attempt {
-    /// Where the grant goes back to when the attempt ends.
+    /// Where its rows' memory goes when it answers, and its claim when it ends.
     from: DriverGrant,
     pieces: Option<Pieces>,
     limits: PieceLimits,
@@ -244,9 +240,7 @@ pub(crate) struct Attempt {
     wait: Duration,
     /// The index of each column of the source's position.
     position: Vec<usize>,
-    grant: MemoryGrant,
-    /// What the grant held before the attempt.
-    base: usize,
+    grant: GrowingGrant,
     /// The source's claim, whose room the rows take first.
     claim: Option<Claim>,
     /// The rows read and not handed over.
@@ -284,7 +278,7 @@ impl Attempt {
         let (Some(pieces), Some(last)) = (&self.pieces, self.read.rows.last()) else {
             return Ok(());
         };
-        let bytes = self.grant.bytes() - self.base;
+        let bytes = self.grant.bytes();
         // The database may treat two values as equal that smeltr treats as different, such as the texts `a` and `A`.
         // It never does this with two integers or two times.
         let moved = |i: &usize| matches!(last[*i], Value::Int(_) | Value::Time(_)) && last[*i] != next[*i];
@@ -313,17 +307,14 @@ impl Attempt {
 
 impl Drop for Attempt {
     fn drop(&mut self) {
-        if !self.answered {
-            let read = self.grant.split(self.grant.bytes() - self.base);
-            // What came of the claim's room stays the claim's, for the next attempt.
-            match self.claim.as_mut() {
-                Some(claim) => claim.keep(read),
-                None => drop(read),
-            }
-        }
-        let grant = std::mem::replace(&mut self.grant, MemoryGrant::nothing());
+        let read = self.grant.split(self.grant.bytes());
         let mut handed = self.from.0.borrow_mut();
-        handed.grant = Some(grant);
+        if self.answered {
+            handed.held.join(read);
+        } else if let Some(claim) = &mut self.claim {
+            // What came of the claim's room stays the claim's, for the next attempt.
+            claim.keep(read);
+        }
         handed.claim = self.claim.take();
     }
 }
@@ -574,7 +565,8 @@ impl Failed {
     }
 }
 
-/// What a statement's thread sends back: the driver, the source's grant and claim it was handed, and its answer.
+/// What a statement's thread sends back: the driver, the grant for the answered rows, the source's claim, and the
+/// answer.
 struct Ran<D> {
     driver: D,
     held: MemoryGrant,
@@ -616,7 +608,7 @@ pub struct SqlSource<D: Driver> {
     /// one as it hands them over, so a poll can run while the last poll's rows are still being handed out.
     held: MemoryGrant,
     /// The claim that holds the source's place in line for room past its reserve, taken by a poll that got none. It is
-    /// held until that poll's rows are read, and goes to the driver with the poll's grant.
+    /// kept until that poll's rows are read, and goes to the driver with the poll's statement.
     claim: Option<Claim>,
     config: SqlSourceConfig,
     /// The result column each field is read from, found on the first result.
@@ -812,12 +804,12 @@ impl<D: Driver + 'static> SqlSource<D> {
         });
         self.streamed = 0;
         let limits = self.piece;
-        let held = self.account.grant();
+        let account = self.account.clone();
         let claim = self.claim.take();
         let unwanted = CancellationToken::new();
         let stop = unwanted.clone();
         std::thread::spawn(move || {
-            let handed = DriverGrant::new(held, claim, limits, handing, stop);
+            let handed = DriverGrant::new(&account, claim, limits, handing, stop);
             // A driver parses what the database sent, so a panic in it is the database's bad answer, reported and
             // retried like any other. The driver is kept: a connection it left broken is opened again on its next run.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -988,7 +980,7 @@ impl<D: Driver + 'static> SqlSource<D> {
                 // `stamp` does not see a new key twice, as it stamps a key only once kept: sort the new keys and look for a
                 // pair.
                 let sorting = pending.entries.len() * std::mem::size_of::<&str>();
-                if let Err(refused) = self.held.try_grow_from(self.claim.as_mut(), sorting) {
+                if let Err(refused) = self.held.try_take_more_from(self.claim.as_mut(), sorting) {
                     return Err(match refused {
                         Refused::TooLarge(e) => too_many(&e).into(),
                         no_room => no_room.into(),
@@ -1149,7 +1141,7 @@ impl<D: Driver + 'static> SqlSource<D> {
         let chunk = chunk(&self.config.fields, columns);
         let chunk = Arc::new(chunk.with_constant("__source.database", Meta::Str(self.config.place.as_bytes())));
         let reached = Reached { cursor, added, removed };
-        self.reads.open_whole(batch, self.config.place.clone(), reached);
+        self.reads.open_whole(batch, reached);
         (0..rows.len() as u32)
             .map(|row| SourceRecord {
                 chunk: chunk.clone(),
@@ -1171,7 +1163,7 @@ impl<D: Driver + 'static> SqlSource<D> {
     }
 
     /// Gives back what its grant holds past its pending rows, such as rows a poll left out or read before it
-    /// failed, and lets go of the grant's turns: the grant grows past its reserve only while a statement runs.
+    /// failed.
     fn trim(&mut self) {
         let keep = self
             .pending
@@ -1179,8 +1171,6 @@ impl<D: Driver + 'static> SqlSource<D> {
             .map_or(0, |p| p.rows.iter().map(|row| held(row)).sum());
         let held = &mut self.held;
         drop(held.split(held.bytes().saturating_sub(keep)));
-        let grown = std::mem::replace(held, self.account.grant());
-        held.join(grown);
     }
 
     /// Takes the oldest reads that are finished, and keeps what they reached as progress.
@@ -1305,6 +1295,10 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
 
     fn waiting(&self) -> usize {
         self.reads.waiting()
+    }
+
+    fn wanted(&self, down: bool) -> bool {
+        self.account.wanted(down)
     }
 
     fn held_bytes(&self) -> Option<u64> {
@@ -1842,7 +1836,7 @@ mod tests {
         };
         let wait = Duration::from_secs(3);
         let limits = PieceLimits { rows: 1, wait, ..PIECE };
-        let handed = DriverGrant::new(account.grant(), None, limits, Some(handing), CancellationToken::new());
+        let handed = DriverGrant::new(&account, None, limits, Some(handing), CancellationToken::new());
         // Each piece is taken well within the wait, but all of them together are not.
         let taking = std::thread::spawn(move || {
             let mut taken = 0;
@@ -1936,7 +1930,7 @@ mod tests {
             to,
         };
         let limits = PieceLimits { rows: 1, ..PIECE };
-        let handed = DriverGrant::new(account.grant(), None, limits, Some(handing), CancellationToken::new());
+        let handed = DriverGrant::new(&account, None, limits, Some(handing), CancellationToken::new());
         let mut first = attempt(&handed);
         assert!(first.push(row(1, "a")).await.is_ok());
         assert!(first.push(row(2, "b")).await.is_ok());
@@ -2353,6 +2347,22 @@ mod tests {
         commit(&mut s, &first);
         assert!(poll(&mut s, 10).is_empty());
         assert!(s.connection_error().unwrap().contains("must be unique"));
+    }
+
+    /// The room to sort a poll's keys is taken whole, so the reserve's turn is free after the poll.
+    #[test]
+    fn a_compared_poll_leaves_the_reserves_turn_free() {
+        let driver = Scripted::default();
+        driver.answer(COLUMNS, vec![row(1, "a"), row(2, "b"), row(3, "c")]);
+        let mut s = source(&driver, Mode::Comparing { key: vec!["id".into()] }, 100);
+        s.account = MemoryBank::new(0).open(PAYLOAD_RESERVE as usize);
+        s.held = s.account.grant();
+        assert_eq!(poll(&mut s, 1).records.len(), 1);
+        assert!(s.held_bytes().unwrap() > 0, "two rows wait");
+        assert!(
+            s.account.growing_grant().try_grow(1).unwrap(),
+            "another grant grows into the reserve"
+        );
     }
 
     /// The ledger is a file of its own, holding its own reserve: the source's account holds only rows not yet handed

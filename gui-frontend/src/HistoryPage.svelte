@@ -86,14 +86,10 @@
     rollingBack = commit;
     try {
       // A commit that a group does not load is still a way back, so it is offered.
-      const res = await deployAsking(shortCommit(commit), (confirm) =>
-        deployCommit(commit, confirm),
-      );
+      const res = await deployAsking((confirm) => deployCommit(commit, confirm));
       if (res?.ok) {
         location.hash = `#/status?deploying=${encodeURIComponent(commit)}`;
       }
-    } catch (e) {
-      reported(e);
     } finally {
       rollingBack = null;
     }

@@ -38,7 +38,7 @@ use crate::leader::throughput;
 /// *Failed*: the thing is not doing its job. *Warning*: it is working and something is off. (design doc, Control
 /// plane). *Info*: a fact worth knowing that asks nothing of anyone. The views that judge health leave it out
 /// ([`warnings_snapshot`]), so none of them counts one as trouble.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Severity {
     Failed,
@@ -50,7 +50,7 @@ pub(crate) enum Severity {
 /// worker, this group"). A fleet or group view rolls warnings up by subject; that rollup is a query the caller runs,
 /// not a fifth
 /// kind of warning.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum SubjectKind {
     Source,
@@ -76,7 +76,7 @@ macro_rules! conditions {
     ($($(#[$doc:meta])* $variant:ident => $name:literal, $label:literal, $section:ident;)*) => {
         /// Which catalog entry raised this warning. The catalog is fixed (design doc, Control plane), so a reader can
         /// switch on it and a new entry is a compile error rather than a blank label.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, serde::Deserialize)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, serde::Deserialize, schemars::JsonSchema)]
         pub(crate) enum Condition {
             $($(#[$doc])* #[serde(rename = $name)] $variant,)*
         }
@@ -182,7 +182,7 @@ impl Condition {
 
 /// A heading the catalog's entries are listed under where a person picks among them, such as the issues an alert
 /// channel takes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Section {
     Workers,
@@ -241,7 +241,7 @@ fn expiry(remaining_millis: i64) -> String {
 
 /// A named condition about one object: what the design calls a warning. [`catalog`] recomputes the
 /// whole list on every call; nothing here is stored, and there is nothing to acknowledge.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Warning {
     /// The catalog entry. Its name is what a reader scans; the message says what to do about it.
@@ -1354,16 +1354,8 @@ pub(crate) fn not_deploying_facts(snapshot: &[ThreadHealth]) -> impl Iterator<It
         .filter_map(|(worker_id, t)| {
             let supervising = t.supervising.as_ref()?;
             let desired = supervising.desired_commit.as_deref()?;
-            not_running_as_found(t.commit.as_deref(), desired, supervising.failure.as_deref())
-                .then(|| not_deploying_key(worker_id, desired))
+            (t.commit.as_deref() != Some(desired)).then(|| not_deploying_key(worker_id, desired))
         })
-}
-
-/// Whether a worker is not running `desired` as it found it: on another commit, or on it but refusing to restart
-/// it, which a new version of a certificate it presents asks for. A worker refusing keeps running the old version
-/// until it expires, so it is as stuck as one that never deployed.
-fn not_running_as_found(running: Option<&str>, desired: &str, failure: Option<&str>) -> bool {
-    running != Some(desired) || failure.is_some()
 }
 
 /// The clock this warning ages against, which is a worker's wait for one particular commit rather than its wait
@@ -1682,11 +1674,18 @@ fn group_not_deployed(snapshot: &[ThreadHealth], deployed_groups: &HashSet<Strin
     groups_not_deployed(snapshot, deployed_groups)
         .into_iter()
         .map(|(worker_id, group_id)| {
-            Warning::new(Condition::GroupNotDeployed, SubjectKind::Worker, worker_id, Some(group_id.clone()), Severity::Warning, None, format!(
-                    "worker is heartbeating for group {group_id:?}, but what is deployed holds no configuration for it; \
-                     configure and deploy a change that adds groups/{group_id}/system.json, or move the worker to \
-                     a group that exists"
-                ))
+            Warning::new(
+                Condition::GroupNotDeployed,
+                SubjectKind::Worker,
+                worker_id,
+                Some(group_id.clone()),
+                Severity::Warning,
+                None,
+                format!(
+                    "worker is heartbeating for group {group_id:?}, but the deployed configuration does not include it; \
+                     deploy a change adding groups/{group_id}/system.json or move the worker to an existing group"
+                ),
+            )
         })
         .collect()
 }
@@ -2126,7 +2125,7 @@ fn off_by(judged: &throughput::Judged, side: throughput::Outside) -> String {
 }
 
 /// When one warning about a source or destination held, for a chart to mark.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WarningSpan {
     pub(crate) condition: Condition,
@@ -2567,7 +2566,7 @@ fn worker_not_deploying_its_target(
         .filter_map(|(worker_id, t)| {
             let supervising = t.supervising.as_ref()?;
             let desired = supervising.desired_commit.as_deref()?;
-            not_running_as_found(t.commit.as_deref(), desired, supervising.failure.as_deref()).then_some((
+            (t.commit.as_deref() != Some(desired)).then_some((
                 worker_id,
                 BehindTarget {
                     desired,
@@ -2595,17 +2594,17 @@ fn worker_not_deploying_its_target(
             if since.is_none_or(|start| now_ms - start < NOT_DEPLOYING_AFTER_MS) {
                 return None;
             }
-            Some(Warning::new(Condition::WorkerNotDeployingItsTarget, SubjectKind::Worker, worker_id.to_string(), Some(group.to_string()), Severity::Failed, since,
-// A worker whose first deployment never ran has nothing to fall back to, so what reassures an
-// operator about every other failure here -- that the old bundle is still processing -- is the
-// opposite of true for this one.
-match (failure, running) {
-                    (Some(why), Some(running)) if running == desired => {
-                        format!(
-                            "worker {worker_id} could not restart {desired} with the certificates it holds now: {why}. It keeps \
-                             running {desired} unchanged"
-                        )
-                    }
+            Some(Warning::new(
+                Condition::WorkerNotDeployingItsTarget,
+                SubjectKind::Worker,
+                worker_id.to_string(),
+                Some(group.to_string()),
+                Severity::Failed,
+                since,
+                // A worker whose first deployment never ran has nothing to fall back to, so what reassures an
+                // operator about every other failure here -- that the old bundle is still processing -- is the
+                // opposite of true for this one.
+                match (failure, running) {
                     (Some(why), Some(_)) => {
                         format!("worker {worker_id} has not deployed {desired}: {why}. It is still running what it had")
                     }
@@ -2613,7 +2612,8 @@ match (failure, running) {
                         format!("worker {worker_id} has not deployed {desired}: {why}. It is not processing")
                     }
                     (None, _) => format!("worker {worker_id} has found {desired} and is not running it; read its logs"),
-                }))
+                },
+            ))
         })
         .collect()
 }
@@ -3441,7 +3441,7 @@ fn deployed_certificates(
     for (group, commit) in running {
         let key = (group.clone(), commit.clone());
         let found = cached.remove(&key).unwrap_or_else(|| {
-            tree::load_group_at(&repo, &commit, &group)
+            tree::resolve_group_at(&repo, &commit, &group)
                 .map(|system| tls_of(&system.topology))
                 .unwrap_or_default()
         });
@@ -3767,26 +3767,8 @@ mod tests {
         );
     }
 
-    /// A worker on the commit it found that refused to restart onto a new version of a certificate it presents keeps
-    /// presenting the old one until it expires. Nothing else says so: the expiry warning reads the newest version.
     #[test]
-    fn a_worker_refusing_to_restart_what_it_runs_is_a_warning() {
-        let refusing =
-            "source \"in\" presents a certificate whose Extended Key Usage does not permit client authentication";
-        let snapshot = vec![behind("w1", Some("newer"), "newer", Some(refusing))];
-        assert!(not_deploying_facts(&snapshot).any(|k| k == not_deploying_key("w1", "newer")));
-        let stuck = HashMap::from([(not_deploying_key("w1", "newer"), NOW - 600_000)]);
-        let warnings = derive(&snapshot, &[], &stuck, NOW, INTERVAL, None, &deployed());
-        let raised = (warnings.iter())
-            .find(|w| w.condition == Condition::WorkerNotDeployingItsTarget)
-            .expect("a worker refusing to restart is a warning");
-        assert_eq!(
-            raised.message,
-            format!(
-                "worker w1 could not restart newer with the certificates it holds now: {refusing}. It keeps running newer unchanged"
-            )
-        );
-
+    fn a_worker_running_the_commit_it_found_is_not_behind() {
         let running = vec![behind("w1", Some("newer"), "newer", None)];
         assert!(!not_deploying_facts(&running).any(|k| k == not_deploying_key("w1", "newer")));
     }

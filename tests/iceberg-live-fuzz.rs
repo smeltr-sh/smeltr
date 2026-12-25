@@ -235,6 +235,8 @@ struct Case {
     expire: bool,
     /// The sort order another engine gives the table; none when it is empty.
     order: Vec<SortTerm>,
+    /// The destination's `sortOrder`, drawn only where no other engine gives the table one.
+    default_order: Vec<String>,
 }
 
 /// One field of a sort order: the leaf it sorts by, its transform, and how it orders the leaf's values.
@@ -277,7 +279,7 @@ impl Case {
             .collect();
         format!(
             "columns {:?}, partitionBy {:?}, formatVersion {}, namespace {:?}, table {:?}, earlier {:?}, {:?}, namesKeys {}, inFlight {}, \
-             maxObjectBytes {}, batches {writers:?}, maintain {}, expire {}, sort order {:?}",
+             maxObjectBytes {}, batches {writers:?}, maintain {}, expire {}, sort order {:?}, sortOrder {:?}",
             self.columns,
             self.partition_by,
             self.format_version,
@@ -290,7 +292,8 @@ impl Case {
             self.max_object_bytes,
             self.changes.maintain_table,
             self.expire,
-            self.order
+            self.order,
+            self.default_order
         )
     }
 }
@@ -322,10 +325,11 @@ fn case(rng: &mut Rng, orders: &mut Rng, coverage: &mut Coverage) -> Case {
         coverage.reach("new table");
         coverage.reach("auto-create refused");
     }
-    let changes = TableChanges {
+    let mut changes = TableChanges {
         auto_create: earlier.is_none() || rng.chance(2),
         evolve_schema: earlier.as_ref().is_some_and(|e| e.len() < columns.len()) || rng.chance(2),
         maintain_table: rng.chance(2),
+        sorted_file_cluster_bytes: None,
     };
     for (off, name) in [
         (changes.auto_create, "auto-create off"),
@@ -455,6 +459,22 @@ fn case(rng: &mut Rng, orders: &mut Rng, coverage: &mut Coverage) -> Case {
         Duration::from_secs(60)
     };
     let expire = changes.maintain_table && rng.chance(2);
+    let order = sort_order(orders, &leaves, coverage);
+    let sortable: Vec<&String> = (leaves.iter())
+        .filter(|(_, kind)| ["str", "i64", "f64", "datetime", "bool"].contains(kind))
+        .map(|(leaf, _)| leaf)
+        .collect();
+    let default_order = match order.is_empty() && earlier.is_none() {
+        true => vec![orders.pick(&sortable).to_string()],
+        false => Vec::new(),
+    };
+    if !default_order.is_empty() {
+        coverage.reach("sort order of the destination");
+    }
+    changes.sorted_file_cluster_bytes = *orders.pick(&[None, Some(1), Some(256 << 20)]);
+    if changes.sorted_file_cluster_bytes.is_some() {
+        coverage.reach("sorted file cluster size");
+    }
     Case {
         columns,
         partition_by,
@@ -470,7 +490,8 @@ fn case(rng: &mut Rng, orders: &mut Rng, coverage: &mut Coverage) -> Case {
         changes,
         writers,
         expire,
-        order: sort_order(orders, &leaves, coverage),
+        order,
+        default_order,
     }
 }
 
@@ -547,7 +568,9 @@ fn live_generated_tables_hold_every_row_once() {
             "sort order hour",
             "sort order bucket",
             "sort order truncate",
+            "sort order of the destination",
             "file in the sort order",
+            "sorted file cluster size",
         ]
         .map(String::from),
     );
@@ -636,6 +659,7 @@ fn run(polaris: &Polaris, principal: &(String, String), trino: &str, seed: u64, 
             }),
         },
         partition_by: case.partition_by.clone(),
+        sort_order: case.default_order.clone(),
         format_version: case.format_version,
         compression: case.compression,
         in_flight: case.in_flight,
@@ -686,6 +710,7 @@ fn run(polaris: &Polaris, principal: &(String, String), trino: &str, seed: u64, 
     if let Some((columns, batch)) = &case.earlier {
         let unpartitioned = IcebergDestinationConfig {
             partition_by: Vec::new(),
+            sort_order: Vec::new(),
             changes: TableChanges::ALL,
             ..config.clone()
         };
@@ -1040,6 +1065,12 @@ fn verify(polaris: &Polaris, namespace: &[String], case: &Case, sent: &BTreeMap<
         .map(|f| (f.name.clone(), f.transform.to_string()))
         .collect();
     assert_eq!(held, drawn, "the table's partitioning");
+    if !case.default_order.is_empty() {
+        let sorted_by: Vec<&str> = (read.metadata.default_sort_order().fields.iter())
+            .map(|field| schema.name_by_field_id(field.source_id).expect("a column"))
+            .collect();
+        assert_eq!(sorted_by, case.default_order, "the table's sort order");
+    }
 
     let snapshot = read.metadata.current_snapshot().expect("a current snapshot");
     let total = snapshot

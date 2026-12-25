@@ -77,7 +77,7 @@
     onPropose?: (step: Step) => void;
     /** The field proposal open on some parser step, shown in that step's card. */
     proposal?: OpenProposal | null;
-    /** Asks the engine what may follow a dot in an expression at `at` (`afterDot`). */
+    /** Asks the engine what may follow a dot in an expression at `at` (`completions`). */
     askAt?: AskAt;
     /** The record before a step, as the preview's data dictionary lists it (`fetchPreview` up to the step). */
     recordBefore?: (step: Step) => Promise<DictionaryOut | null>;

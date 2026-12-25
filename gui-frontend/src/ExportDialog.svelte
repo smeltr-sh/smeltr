@@ -18,7 +18,6 @@
     type Named,
   } from './api';
   import { bytes } from './bytes';
-  import { reported } from './errors.svelte';
 
   let {
     open,
@@ -42,12 +41,8 @@
 
   async function load(id: string, withRoutes: boolean) {
     contents = null;
-    try {
-      const res = await exportContents(id, withRoutes);
-      if (res.ok && id === pipeline && withRoutes === routes) contents = res;
-    } catch (e) {
-      reported(e);
-    }
+    const res = await exportContents(id, withRoutes);
+    if (res.ok && id === pipeline && withRoutes === routes) contents = res;
   }
 
   type Row = { part: ImportPart; id: string; shown: string };

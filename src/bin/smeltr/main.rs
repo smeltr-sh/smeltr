@@ -85,20 +85,10 @@ async fn leader_tls_config(
         );
     }
 
-    // The state of the disk this socket is built from, read before it is built and handed over after. `ensure`
-    // above replaced what is served, so until this says so the two have parted -- which at a start is exactly
-    // true, there being no socket at all until the line between these two.
-    let generation = smeltr::leader::tls::disk_generation(&tls_dir);
-    let resolver = smeltr::leader::tls::to_serve(&tls_dir)
-        .and_then(|(_, chain, key)| smeltr::leader::resolver::Resolver::load(&chain, &key))
-        .unwrap_or_else(|e| {
-            eprintln!("smeltr: refusing to start -- {e}");
-            std::process::exit(1);
-        });
-    // Where the entry named could not be served under its own root, the two stay parted.
-    if smeltr::leader::tls::start_agrees(&tls_dir) {
-        smeltr::leader::tls::socket_took(&tls_dir, generation);
-    }
+    let resolver = smeltr::leader::tls::socket(&tls_dir).unwrap_or_else(|e| {
+        eprintln!("smeltr: refusing to start -- {e}");
+        std::process::exit(1);
+    });
     Some((resolver, materials.ca_pem))
 }
 
@@ -249,6 +239,7 @@ fn start_worker(
         );
         std::process::exit(1);
     });
+    let memory_weights = cfg::worker_memory_weights();
     let stop_after_unreachable_secs = cfg::worker_stop_after_unreachable_secs();
     let exit_after_blocked_secs = cfg::worker_exit_after_blocked_secs();
     let leader_trust_public = cfg::leader_trust_public();
@@ -267,6 +258,7 @@ fn start_worker(
         group_id,
         thread_limit,
         memory,
+        memory_weights,
         state_dir,
         enrollment_code,
         stop_after_unreachable_secs,
@@ -462,6 +454,9 @@ struct WorkerStorageFileConfig {
 struct WorkerRuntimeFileConfig {
     thread_limit: Option<usize>,
     memory: Option<String>,
+    sources_weight: Option<f64>,
+    destinations_weight: Option<f64>,
+    maintenance_weight: Option<f64>,
     // -1 is never, as for `stop_after_unreachable_secs`.
     exit_after_blocked_secs: Option<i64>,
 }
@@ -846,6 +841,15 @@ fn load_and_apply_config_file() {
     backfill_env("SMELTR_WORKER_STATE_DIR", file.worker.storage.state_dir);
     backfill_env("SMELTR_WORKER_THREAD_LIMIT", file.worker.runtime.thread_limit);
     backfill_env("SMELTR_WORKER_MEMORY", file.worker.runtime.memory);
+    backfill_env("SMELTR_WORKER_SOURCES_WEIGHT", file.worker.runtime.sources_weight);
+    backfill_env(
+        "SMELTR_WORKER_DESTINATIONS_WEIGHT",
+        file.worker.runtime.destinations_weight,
+    );
+    backfill_env(
+        "SMELTR_WORKER_MAINTENANCE_WEIGHT",
+        file.worker.runtime.maintenance_weight,
+    );
     backfill_env(
         "SMELTR_WORKER_EXIT_AFTER_BLOCKED_SECS",
         file.worker.runtime.exit_after_blocked_secs,
@@ -1351,12 +1355,9 @@ async fn run_leader() {
     let list = leader.clone();
     let certificates = tls.as_ref().map(|(resolver, _)| {
         std::sync::Arc::new(api::certificates::Tls {
-            // Spelled as the leader spells it, from the one absolute data directory. The certificate layer keeps
-            // what the socket loaded per directory by its path as written, so a second spelling of this one is a
-            // second directory to it: a cutover the heartbeat runs would bump one and the reload here settle the
-            // other, leaving every authority read refusing until a restart.
+            // Spelled as the leader spells it, from the one absolute data directory: the certificate layer finds this
+            // socket by the path as written.
             dir: smeltr::leader::tls::dir_of(&leader.data_dir),
-            resolver: resolver.clone(),
             proving: std::sync::Arc::new(smeltr::leader::acme::Proving::new(
                 resolver.clone(),
                 std::net::SocketAddr::new(addr.ip(), smeltr::startup_config::acme_http_port()),
@@ -1368,35 +1369,6 @@ async fn run_leader() {
             leader,
         })
     });
-    // How the paths outside this layer make the socket serve what they wrote -- a cutover, which the heartbeat
-    // decides and this process's certificate layer holds the socket for.
-    if let Some(serving) = certificates.clone() {
-        let handle = tokio::runtime::Handle::current();
-        let ordering = auth.clone();
-        // The directory it is told about is this leader's only one, and `serving` already holds it.
-        smeltr::leader::tls::on_reload(move |_dir| {
-            let serving = serving.clone();
-            let ordering = ordering.clone();
-            handle.spawn(async move {
-                // The same lock every certificate write takes. Without it this can read the paths it is about to
-                // serve, have an upload install and reload a supplied set underneath, and then put the leader's
-                // own certificate back on the socket -- with both reloads reporting success, so nothing says the
-                // socket and the disk have parted.
-                let _ordered = ordering.settings_writes.lock().await;
-                // The state of the disk this reload is for, taken with the files. Recorded only if the socket
-                // took them, and never as "the disk as it is now": another replacement during the await leaves
-                // the socket on this one, which is the two having parted and is what every read then says.
-                if let Err(e) = api::certificates::reload_socket(&serving) {
-                    tracing::warn!(
-                        name: "not_reloaded", target: "certificates",
-                        error = %e,
-                        "the certificate on disk changed and this leader is still serving the previous one"
-                    );
-                }
-            });
-        });
-    }
-
     let app = api::router(auth.clone(), list.clone(), certificates.clone());
     // What an agent's calls go through: this router, gate and all.
     auth.chats.serve(app.clone());

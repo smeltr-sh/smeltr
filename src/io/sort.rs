@@ -1,6 +1,6 @@
 //! The order a table keeps its files' rows in. A destination's file holds its rows until it ends, sorts them and writes
-//! them (`parquet::FileWriter`). Compaction merges files that are each sorted into one that is (`compact::Rewrite`), so
-//! a row is sorted once and merged after that.
+//! them (`parquet::FileWriter`). Compaction merges files that are each sorted (`compact::Rewrite`), so a row is
+//! sorted once and merged after that.
 //!
 //! A sort compares each row's key: the order's columns, transformed as the order says, encoded so that comparing two
 //! rows' bytes compares the rows.
@@ -16,17 +16,54 @@ use arrow_schema::{DataType as Arrow, Schema as ArrowSchema, SortOptions};
 use crate::io::table::ROWS_PER_BATCH;
 
 /// A table's sort order. One with no keys sorts nothing.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct SortOrder {
-    /// What the table calls it, which each file sorted by it names.
+    /// What an Iceberg table calls it, which each file sorted by it names. A Delta table's orders have no ids.
     pub(crate) id: i32,
     pub(crate) keys: Arc<[SortKey]>,
 }
 
 impl SortOrder {
+    /// The order `id` of `table`, by `keys`. Without keys, a warning gives the reason: Smeltr cannot sort by the order the
+    /// table declares.
+    pub(crate) fn declared(id: i32, keys: Result<Arc<[SortKey]>, String>, table: &str) -> SortOrder {
+        let keys = keys.unwrap_or_else(|why| {
+            tracing::warn!(name: "files_not_sorted", target: "destinations", table, error = %why, "the table's sort order cannot be applied, so its files are written unsorted");
+            Arc::default()
+        });
+        SortOrder { id, keys }
+    }
+
     /// The order's id when it sorts files, None when it has no keys.
     pub(crate) fn applied(&self) -> Option<i32> {
         (!self.keys.is_empty()).then_some(self.id)
+    }
+}
+
+/// How a table stands after a destination asked it for a sort order.
+pub(crate) enum Asked {
+    /// The destination gave the table the order.
+    Set,
+    /// The table already had the order.
+    Had,
+    /// The table has another order, or the destination may not give it one.
+    Kept,
+}
+
+/// Logs how `destination` asked `table` for the sort order `columns`. The order only speeds up queries, so when it cannot
+/// be set, files are written without it.
+pub(crate) fn log_asked(destination: &str, table: &str, columns: &[String], asked: Result<Asked, String>) {
+    match asked {
+        Ok(Asked::Set) => {
+            tracing::info!(name: "sort_order_set", target: "destinations", destination, table, columns = ?columns, "a table was given a sort order, so its new files are sorted by these columns")
+        }
+        Ok(Asked::Had) => {}
+        Ok(Asked::Kept) => {
+            tracing::warn!(name: "sort_order_kept", target: "destinations", destination, table, columns = ?columns, "a table was not given this sort order, because it already has one, it is clustered, or evolve schema is off")
+        }
+        Err(why) => {
+            tracing::warn!(name: "sort_order_not_set", target: "destinations", destination, table, columns = ?columns, error = %why, "a table could not be given a sort order, so its new files are written unsorted; the destination tries again when it next opens the table")
+        }
     }
 }
 

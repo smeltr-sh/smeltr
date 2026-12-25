@@ -82,7 +82,7 @@ impl AccessDto for AzureAccessDto {
 }
 
 /// Event Grid's notifications on an Azure Storage queue.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct StorageQueueDto {
     /// The queue's own URL.

@@ -27,12 +27,17 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio_util::bytes::{Buf, Bytes};
 
 use crate::core::column::DataType;
+use crate::core::variant;
 use crate::format::bytes_text::BytesForm;
 use crate::heartbeat::TableKey;
+use crate::io::iceberg::manifest::truncate_string;
 use crate::io::objects::{Objects, fetched_bytes};
 use crate::io::parquet::{OTHER_KEYS, RowGroups};
+use crate::io::parquet_variant;
+use crate::memory_bank::MemoryAccount;
 use crate::ops::civil::{MICROS_PER_DAY, civil_from_days, valid_date_days};
 use crate::plan::config::OtherKeys;
+use crate::plan::tree::spell_quoted;
 
 /// Rows read or converted at a time.
 pub(crate) const ROWS_PER_BATCH: usize = 8192;
@@ -132,11 +137,14 @@ pub enum Literal {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Maintenance {
     /// Does what Hourly does. It also removes orphan files. It rewrites any partition's small files once
-    /// there are two.
+    /// there are two, and any file with more than 5% of its rows deleted.
     Daily,
     /// Expires what the table's retention lets go. It rewrites a partition's small files once they add up to the
     /// table's target file size.
     Hourly,
+    /// Writes a Delta table's checkpoint once one is due, and writes its compacted commits, as the other two variants
+    /// also do.
+    EveryMinute,
 }
 
 impl Maintenance {
@@ -145,6 +153,7 @@ impl Maintenance {
         match self {
             Maintenance::Daily => Duration::from_secs(24 * 60 * 60),
             Maintenance::Hourly => Duration::from_secs(60 * 60),
+            Maintenance::EveryMinute => MAINTENANCE_PAUSE,
         }
     }
 }
@@ -155,8 +164,8 @@ const MAINTENANCE_PAUSE: Duration = Duration::from_secs(60);
 /// Maintains one table with a copy of its committer, which commits as another writer of the table would, so no commit
 /// of the destination waits on maintenance.
 pub(crate) trait Maintain: Send {
-    /// Runs `maintenance` on the table as it is now, to the end. What it leaves undone it logs.
-    fn maintain(&mut self, maintenance: Maintenance);
+    /// Runs `maintenance` on the table as it is now, to the end, in `memory`. It logs what it leaves undone.
+    fn maintain(&mut self, maintenance: Maintenance, memory: &Arc<MemoryAccount>);
 }
 
 /// What this process knows of one table it may maintain.
@@ -173,22 +182,15 @@ struct MaintainedTable {
 }
 
 impl MaintainedTable {
-    /// The kind of maintenance due now, counted as done now: Daily counts as Hourly too.
+    /// Returns the kind of maintenance due now, and counts it as done. A kind includes each more frequent kind, so those
+    /// count as done too.
     fn due(&mut self) -> Option<Maintenance> {
-        let due = |maintenance: Maintenance| {
-            self.done
-                .get(&maintenance)
-                .is_none_or(|at| at.elapsed() >= maintenance.every())
-        };
-        let maintenance = [Maintenance::Daily, Maintenance::Hourly]
-            .into_iter()
-            .find(|&m| due(m))?;
+        let kinds = [Maintenance::Daily, Maintenance::Hourly, Maintenance::EveryMinute];
+        let due = |kind: &Maintenance| self.done.get(kind).is_none_or(|at| at.elapsed() >= kind.every());
+        let first = kinds.iter().position(due)?;
         let now = Instant::now();
-        self.done.insert(Maintenance::Hourly, now);
-        if maintenance == Maintenance::Daily {
-            self.done.insert(Maintenance::Daily, now);
-        }
-        Some(maintenance)
+        self.done.extend(kinds[first..].iter().map(|&kind| (kind, now)));
+        Some(kinds[first])
     }
 }
 
@@ -233,26 +235,28 @@ pub fn listed() -> Vec<TableKey> {
         .collect()
 }
 
-/// Starts the thread that maintains the tables assigned to this worker, in turn, for as long as the process lives.
-pub(crate) fn start_maintaining() -> std::io::Result<()> {
-    crate::sync::spawn("smeltr-table-maintenance", || {
+/// Starts the thread that maintains the tables assigned to this worker, in turn, for as long as the process lives. Its
+/// runs take their memory from `memory`, which nothing else takes from, so a run never waits on what a destination
+/// holds.
+pub(crate) fn start_maintaining(memory: Arc<MemoryAccount>) -> std::io::Result<()> {
+    crate::sync::spawn("smeltr-table-maintenance", move || {
         loop {
             std::thread::sleep(MAINTENANCE_PAUSE);
-            maintain_assigned();
+            maintain_assigned(&memory);
         }
     })
     .map(drop)
 }
 
 /// Runs the maintenance due on each table assigned to this worker, one table at a time.
-pub(crate) fn maintain_assigned() {
-    maintain_each(MaintainedTable::due);
+pub(crate) fn maintain_assigned(memory: &Arc<MemoryAccount>) {
+    maintain_each(memory, MaintainedTable::due);
 }
 
 /// Runs on each table assigned to this worker the kind of maintenance `due` gives it, one table at a time. The table's
 /// copy is run outside the lock, so its committers open and close meanwhile; a copy whose table closed meanwhile, or
 /// was opened again, is let go.
-fn maintain_each(mut due: impl FnMut(&mut MaintainedTable) -> Option<Maintenance>) {
+fn maintain_each(memory: &Arc<MemoryAccount>, mut due: impl FnMut(&mut MaintainedTable) -> Option<Maintenance>) {
     let assigned: Vec<TableKey> = (TABLES.lock().iter())
         .filter(|(_, t)| t.assigned && t.keeper.is_some())
         .map(|(key, _)| key.clone())
@@ -267,7 +271,9 @@ fn maintain_each(mut due: impl FnMut(&mut MaintainedTable) -> Option<Maintenance
         // A panic fails this table's run only. The keeper reads the table again at the start of each run, so it is
         // kept for the next.
         let started = Instant::now();
-        let run = std::panic::AssertUnwindSafe(|| keeper.maintain(maintenance));
+        // Each line the run logs names the table.
+        let _about = tracing::trace_span!(target: "destinations", "a table's maintenance", destination = %key.destination, place = %key.place).entered();
+        let run = std::panic::AssertUnwindSafe(|| keeper.maintain(maintenance, memory));
         if let Err(panic) = std::panic::catch_unwind(run) {
             let panic = crate::logs::panic_text(&*panic);
             tracing::error!(name: "table_maintenance_panicked", target: "destinations", destination = %key.destination, place = %key.place, %panic, "the table's maintenance failed: the worker tries again at its next run");
@@ -291,8 +297,8 @@ fn ran(key: &TableKey, took: Duration) {
 }
 
 /// Runs `maintenance` on each table assigned to this worker, due or not.
-pub fn maintain_now(maintenance: Maintenance) {
-    maintain_each(|_| Some(maintenance));
+pub fn maintain_now(maintenance: Maintenance, memory: &Arc<MemoryAccount>) {
+    maintain_each(memory, |_| Some(maintenance));
 }
 
 /// Takes the tables the leader has assigned to this worker, whole: each one this leaves out is no longer assigned to
@@ -345,7 +351,7 @@ pub(crate) fn for_each_batch(
     mut each: impl FnMut(RecordBatch) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut held = objects.memory.grant();
-    let mut hold = |bytes| objects.resize(&mut held, bytes);
+    let mut hold = |bytes| held.resize(bytes);
     let mut batches = Batches::open(objects, path, size, wanted, ROWS_PER_BATCH, &mut hold)?;
     while let Some(batch) = batches.next(&mut hold)? {
         each(batch)?;
@@ -357,7 +363,7 @@ pub(crate) fn for_each_batch(
 /// fetched, a row group at a time.
 pub(crate) struct Batches<'a> {
     objects: &'a Objects,
-    path: &'a Path,
+    path: Path,
     size: u64,
     metadata: ArrowReaderMetadata,
     /// The root columns read, by index.
@@ -377,7 +383,7 @@ impl<'a> Batches<'a> {
     /// many bytes the read holds in all: before it fetches them, and once a batch is decoded.
     pub(crate) fn open<E: From<String>>(
         objects: &'a Objects,
-        path: &'a Path,
+        path: &Path,
         size: u64,
         wanted: impl Fn(&Field) -> bool,
         rows_per_batch: usize,
@@ -402,7 +408,7 @@ impl<'a> Batches<'a> {
             .collect();
         Ok(Batches {
             objects,
-            path,
+            path: path.clone(),
             size,
             metadata,
             picked,
@@ -413,22 +419,31 @@ impl<'a> Batches<'a> {
         })
     }
 
+    /// How many rows the file has.
+    pub(crate) fn rows(&self) -> u64 {
+        u64::try_from(self.metadata.metadata().file_metadata().num_rows()).unwrap_or(0)
+    }
+
     /// An estimate of the most memory its decoded pages and dictionaries use at once: one of each for every column read,
     /// and never more than the column takes uncompressed.
     pub(crate) fn decoded_bytes(&self) -> usize {
         self.most_of_group(|_, column| column.uncompressed_size().min(DECODED_COLUMN_BYTES))
     }
 
-    /// An estimate of the most memory the read uses at once: a row group's columns as fetched, what is decoded of them
-    /// ([`Batches::decoded_bytes`]), and a batch.
+    /// An estimate of the most memory the read uses at once: the file's metadata, a row group's columns as fetched, what
+    /// is decoded of them ([`Batches::decoded_bytes`]), and a batch. It is never less than the size of the tail that the
+    /// read fetches first, to find the footer.
     pub(crate) fn most_bytes(&self) -> usize {
-        self.most_of_group(|rows, column| {
+        let metadata = self.metadata.metadata().memory_size();
+        let rows = self.most_of_group(|rows, column| {
             let uncompressed = column.uncompressed_size();
             // Nulls and repeated values take little space in the file, but their full size in a batch.
             let in_arrow = uncompressed.max(8 * rows + column.unencoded_byte_array_data_bytes().unwrap_or(0));
             let batch = in_arrow * rows.min(self.rows_per_batch as i64) / rows.max(1);
             column.compressed_size() + uncompressed.min(DECODED_COLUMN_BYTES) + batch
-        })
+        });
+        let tail = usize::try_from(FOOTER_GUESS.min(self.size)).unwrap_or(usize::MAX);
+        (metadata + rows).max(tail)
     }
 
     /// The largest sum, over all row groups, of `bytes` for each column read. `bytes` is given the group's row count and
@@ -453,7 +468,7 @@ impl<'a> Batches<'a> {
     ) -> Result<Option<RecordBatch>, E> {
         loop {
             if let Some(batch) = self.rows.as_mut().and_then(Iterator::next) {
-                let batch = batch.map_err(|e| format!("reading {}: {e}", self.path))?;
+                let batch = batch.map_err(|e| unread(&self.path, e))?;
                 hold(self.held.saturating_add(batch.get_array_memory_size()))?;
                 return Ok(Some(batch));
             }
@@ -484,7 +499,7 @@ impl<'a> Batches<'a> {
             .collect();
         self.held = fetched_bytes(&ranges).saturating_add(metadata.memory_size());
         hold(self.held)?;
-        let pieces = self.objects.fetch(self.path, &ranges)?;
+        let pieces = self.objects.fetch(&self.path, &ranges)?;
         let fetched = Fetched {
             len: self.size,
             pieces: ranges.iter().map(|r| r.start).zip(pieces).collect(),
@@ -493,12 +508,12 @@ impl<'a> Batches<'a> {
             .with_row_groups(vec![at])
             .with_projection(ProjectionMask::roots(descr, self.picked.iter().copied()))
             .with_batch_size(self.rows_per_batch);
-        Ok(reader.build().map_err(|e| unread(self.path, e))?)
+        Ok(reader.build().map_err(|e| unread(&self.path, e))?)
     }
 }
 
-fn unread(path: &Path, why: ParquetError) -> String {
-    format!("{path} is no Parquet file Smeltr reads: {why}")
+fn unread(path: &Path, why: impl std::fmt::Display) -> String {
+    format!("could not read {path} as Parquet: {why}")
 }
 
 /// Returns `field`, a file's column, with each INT96 timestamp in microseconds: in nanoseconds, as it reads otherwise,
@@ -958,6 +973,85 @@ pub(crate) fn column_stats(metadata: &ParquetMetaData, column: usize, kind: Opti
     }
 }
 
+/// The lowest and the highest values of the shredded keys of a variant column, whose metadata is leaf `column` of the
+/// file, as both formats store them: each is a variant's metadata and then its value, an object from a key's path to
+/// the bound. A string is cut to `length` code points. `None` when no key has bounds.
+///
+/// A key has bounds when each of its values is an integer, a float, a time or a string, all of one type, and none is
+/// NaN. A variant that is not an object has no keys, so it does not change their bounds.
+pub(crate) fn variant_bounds(file: &ParquetMetaData, column: usize, length: usize) -> Option<(Vec<u8>, Vec<u8>)> {
+    let schema = file.file_metadata().schema_descr();
+    let metadata = schema.column(column);
+    let (_, variant) = metadata.path().parts().split_last()?;
+    let (mut lows, mut highs) = (Vec::new(), Vec::new());
+    for typed in column + 1..schema.num_columns() {
+        let descr = schema.column(typed);
+        let Some(within) = descr.path().parts().strip_prefix(variant) else {
+            break;
+        };
+        let kind = match (descr.physical_type(), descr.logical_type_ref()) {
+            (PhysicalType::INT64, None) => Kind::Long,
+            (PhysicalType::INT64, Some(LogicalType::Timestamp(_))) => Kind::Timestamptz,
+            (PhysicalType::DOUBLE, None) => Kind::Double,
+            (PhysicalType::BYTE_ARRAY, Some(LogicalType::String)) => Kind::String,
+            _ => continue,
+        };
+        // The leaf before a typed one has the key's values of other types.
+        let untyped = column_stats(file, typed - 1, None);
+        let every_one_typed = untyped.nulls == Some(untyped.values);
+        let Some((low, high)) = column_stats(file, typed, Some(&kind)).bounds else {
+            continue;
+        };
+        if every_one_typed {
+            let path = normalized_path(within);
+            lows.extend(variant_bound(low, &kind, length, false).map(|low| (path.clone(), low)));
+            highs.extend(variant_bound(high, &kind, length, true).map(|high| (path, high)));
+        }
+    }
+    let object = |bounds: Vec<(String, Vec<u8>)>| {
+        let mut object = Vec::new();
+        let open = variant::begin_object(&mut object);
+        for (path, bound) in &bounds {
+            variant::put_key(&mut object, path);
+            object.extend(bound);
+        }
+        variant::end(&mut object, open, bounds.len());
+        let (metadata, value) = parquet_variant::encode(variant::Encoded::check(&object));
+        [metadata, value].concat()
+    };
+    (!lows.is_empty() || !highs.is_empty()).then(|| (object(lows), object(highs)))
+}
+
+/// Returns `bound`, of a shredded key, as a variant, with a string cut to `length` code points. `None` for a highest
+/// value when no string of that length is above it.
+fn variant_bound(bound: Bound, kind: &Kind, length: usize, highest: bool) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    match (bound, kind) {
+        (Bound::Long(micros), Kind::Timestamptz) => variant::put_datetime(&mut out, micros),
+        (Bound::Long(v), _) => variant::put_i64(&mut out, v),
+        (Bound::Double(v), _) => variant::put_f64(&mut out, v),
+        (Bound::Bytes(text), _) => {
+            let text = String::from_utf8(text).ok()?;
+            variant::put_str(&mut out, &truncate_string(&text, length, highest)?);
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+/// The normalized JSON path (<https://www.rfc-editor.org/rfc/rfc9535.html#name-normalized-paths>) of the shredded key
+/// whose typed column is at `within` in its variant. The Parquet path has a `typed_value` before each key and at its
+/// end.
+fn normalized_path(within: &[String]) -> String {
+    let keys = within.iter().skip(1).step_by(2).map(|key| {
+        // JSON escapes the same characters in the same way, except for the quotes.
+        let quoted = spell_quoted(key);
+        let escaped = quoted[1..quoted.len() - 1].replace("\\\"", "\"").replace('\'', "\\'");
+        format!("['{escaped}']")
+    });
+    format!("${}", keys.collect::<String>())
+}
+
 fn min_max(statistics: &Statistics, kind: &Kind) -> Option<(Bound, Bound)> {
     use Kind as K;
     match (kind, statistics) {
@@ -970,11 +1064,11 @@ fn min_max(statistics: &Statistics, kind: &Kind) -> Option<(Bound, Bound)> {
         }
         (K::Float, Statistics::Float(s)) => {
             let (min, max) = (*s.min_opt()?, *s.max_opt()?);
-            (!min.is_nan() && !max.is_nan()).then_some((Bound::Float(min), Bound::Float(max)))
+            (s.nan_count_opt() == Some(0)).then_some((Bound::Float(min), Bound::Float(max)))
         }
         (K::Double, Statistics::Double(s)) => {
             let (min, max) = (*s.min_opt()?, *s.max_opt()?);
-            (!min.is_nan() && !max.is_nan()).then_some((Bound::Double(min), Bound::Double(max)))
+            (s.nan_count_opt() == Some(0)).then_some((Bound::Double(min), Bound::Double(max)))
         }
         // A deprecated min/max was ordered as signed bytes, which is not the order of a string or a binary.
         (K::String | K::Binary, Statistics::ByteArray(s)) if !statistics.is_min_max_deprecated() => Some((
@@ -990,11 +1084,11 @@ fn min_max(statistics: &Statistics, kind: &Kind) -> Option<(Bound, Bound)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use arrow_array::{
-        BinaryArray, FixedSizeBinaryArray, Float64Array, Int64Array, RecordBatch, StringArray,
+        BinaryArray, FixedSizeBinaryArray, Float32Array, Float64Array, Int64Array, RecordBatch, StringArray,
         TimestampMicrosecondArray,
     };
     use object_store::ObjectStoreExt;
@@ -1018,6 +1112,316 @@ mod tests {
         assert!(!takes_leaf(&array, own, None), "a nested type is no leaf");
     }
 
+    /// A column's bounds as `variant_bounds` gives them, each key's path with its bound.
+    pub(crate) fn read_bounds(bounds: &[u8]) -> BTreeMap<String, String> {
+        // The header of the metadata gives the width of its offsets. The last offset gives how many bytes the keys take.
+        let width = usize::from(bounds[0] >> 6) + 1;
+        let uint = |at: usize| (0..width).fold(0, |sum, i| sum | usize::from(bounds[at + i]) << (8 * i));
+        let keys = uint(1);
+        let offsets = 1 + width;
+        let (metadata, value) = bounds.split_at(offsets + (keys + 1) * width + uint(offsets + keys * width));
+        let read = ::parquet_variant::Variant::try_new(metadata, value).unwrap();
+        let object = read.as_object().expect("the bounds are an object");
+        let text = |v: ::parquet_variant::Variant| match v {
+            ::parquet_variant::Variant::Int64(v) => format!("{v}"),
+            ::parquet_variant::Variant::Double(v) => format!("{v:?}"),
+            ::parquet_variant::Variant::TimestampMicros(v) => format!("at {}", v.timestamp_micros()),
+            other => serde_json::json!(other.as_string().expect("a string")).to_string(),
+        };
+        (object.iter())
+            .map(|(path, bound)| (path.to_string(), text(bound)))
+            .collect()
+    }
+
+    /// The footer of a file whose one column, `field`, has the variants `rows`, each in smeltr's own encoding. It is
+    /// shredded, and has `group` rows in each row group.
+    pub(crate) fn variant_file(
+        field: Field,
+        annotations: &[(i32, LogicalType)],
+        rows: &[Vec<u8>],
+        group: usize,
+    ) -> ParquetMetaData {
+        use crate::io::parquet::{FileWriter, Shredding};
+        let (metadata, value): (Vec<_>, Vec<_>) = (rows.iter())
+            .map(|row| parquet_variant::encode(variant::Encoded::check(row)))
+            .unzip();
+        let parts = [metadata, value].map(|part| Arc::new(BinaryArray::from_iter_values(part)) as ArrayRef);
+        let Arrow::Struct(fields) = field.data_type().clone() else {
+            panic!("{field} is no variant group")
+        };
+        let docs: ArrayRef = Arc::new(arrow_array::StructArray::new(fields, parts.into(), None));
+        let schema = Arc::new(Schema::new(vec![field]));
+        let shredding = Some(Shredding {
+            rows: 100,
+            columns: 100,
+        });
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(group))
+            .build();
+        let mut writer = FileWriter::of_table(schema.clone(), &props, annotations, shredding, ROW_GROUPS);
+        for row in 0..rows.len() {
+            writer.write_batch(RecordBatch::try_new(schema.clone(), vec![docs.slice(row, 1)]).unwrap());
+        }
+        writer.finish().1.metadata
+    }
+
+    /// The bounds of the variants `rows` in a file with `group` rows in each row group.
+    fn bounds_of(rows: &[Vec<u8>], group: usize, length: usize) -> Option<[BTreeMap<String, String>; 2]> {
+        let field = Field::new("doc", crate::io::parquet::variant_group(), true);
+        let (low, high) = variant_bounds(&variant_file(field, &[], rows, group), 0, length)?;
+        Some([read_bounds(&low), read_bounds(&high)])
+    }
+
+    /// The JSON objects `docs` in smeltr's own encoding.
+    pub(crate) fn encoded(docs: &[&str]) -> Vec<Vec<u8>> {
+        (docs.iter())
+            .map(|doc| crate::format::row_value::variant_of(doc).get().bytes().to_vec())
+            .collect()
+    }
+
+    #[test]
+    fn a_shredded_key_has_bounds_when_all_its_values_are_of_one_type() {
+        let rows = encoded(&[
+            r#"{"n": 5, "s": "beta", "in": {"f": 1.5}, "mixed": 1, "it's \"\\": 1, "list": [1]}"#,
+            r#"{"n": -2, "s": "alphabet", "in": {"f": 0.5}, "mixed": "x", "it's \"\\": 2, "list": [2]}"#,
+            r#"{"s": "gamma ray", "in": {}, "it's \"\\": 3}"#,
+        ]);
+        let expected = |bounds: [(&str, &str); 4]| BTreeMap::from(bounds.map(|(k, v)| (k.to_string(), v.to_string())));
+        for group in [1, 2, 100] {
+            let [low, high] = bounds_of(&rows, group, 5).unwrap();
+            let escaped = r#"$['it\'s "\\']"#;
+            assert_eq!(
+                low,
+                expected([
+                    ("$['in']['f']", "0.5"),
+                    (escaped, "1"),
+                    ("$['n']", "-2"),
+                    ("$['s']", "\"alpha\"")
+                ])
+            );
+            assert_eq!(
+                high,
+                expected([
+                    ("$['in']['f']", "1.5"),
+                    (escaped, "3"),
+                    ("$['n']", "5"),
+                    ("$['s']", "\"gammb\"")
+                ])
+            );
+        }
+        let [low, high] = bounds_of(&encoded(&["3", "7"]), 100, 5).unwrap();
+        assert_eq!((low["$"].as_str(), high["$"].as_str()), ("3", "7"));
+        assert_eq!(
+            bounds_of(&encoded(&[r#"{"a": true}"#, r#"{"a": false}"#]), 100, 5),
+            None
+        );
+    }
+
+    #[test]
+    fn a_variant_that_is_not_an_object_leaves_the_keys_bounds() {
+        let sampled = [r#"{"n": 1}"#; 100];
+        for odd in ["7", "\"text\"", "[1]", "null"] {
+            let rows = encoded(&[&sampled[..], &[odd, r#"{"n": 9}"#]].concat());
+            for group in [1, 1000] {
+                let [low, high] = bounds_of(&rows, group, 16).unwrap();
+                let only_n = |bound: &str| BTreeMap::from([("$['n']".to_string(), bound.to_string())]);
+                assert_eq!((low, high), (only_n("1"), only_n("9")), "{odd}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_with_a_time_kept_as_text_has_no_bounds_and_the_other_keys_do() {
+        let row = |n: i64, at: i64| {
+            let mut row = Vec::new();
+            let open = variant::begin_object(&mut row);
+            variant::put_key(&mut row, "at");
+            variant::put_datetime(&mut row, at);
+            variant::put_key(&mut row, "n");
+            variant::put_i64(&mut row, n);
+            variant::end(&mut row, open, 2);
+            row
+        };
+        let [low, high] = bounds_of(&[row(1, 0), row(2, 1), row(1000, i64::MAX)], 100, 16).unwrap();
+        let only_n = |bound: &str| BTreeMap::from([("$['n']".to_string(), bound.to_string())]);
+        assert_eq!((low, high), (only_n("1"), only_n("1000")));
+    }
+
+    #[test]
+    fn a_shredded_key_with_a_nan_has_no_bounds() {
+        let mut rows = encoded(&[r#"{"f": 1.0, "n": 1}"#, r#"{"f": 3.0, "n": 2}"#]);
+        assert_eq!(bounds_of(&rows, 100, 16).unwrap()[0].len(), 2);
+        let mut nan = Vec::new();
+        let open = variant::begin_object(&mut nan);
+        variant::put_key(&mut nan, "f");
+        variant::put_f64(&mut nan, f64::NAN);
+        variant::end(&mut nan, open, 1);
+        rows.push(nan);
+        for group in [1, 100] {
+            let [low, high] = bounds_of(&rows, group, 16).unwrap();
+            assert_eq!(low, BTreeMap::from([("$['n']".to_string(), "1".to_string())]));
+            assert_eq!(high, BTreeMap::from([("$['n']".to_string(), "2".to_string())]));
+        }
+    }
+
+    /// Adds to `into` every value of `v` that only objects enclose, under its path, with its type.
+    fn walk(v: variant::Encoded, path: String, into: &mut BTreeMap<String, Vec<(&'static str, Bound)>>) {
+        use variant::Value as V;
+        let held = match variant::read(v) {
+            V::Object(entries) => {
+                for (key, value) in entries {
+                    let escaped = |c: char| match c {
+                        '\'' | '\\' => format!("\\{c}"),
+                        '\n' => "\\n".to_string(),
+                        '\u{1}' => "\\u0001".to_string(),
+                        c => c.to_string(),
+                    };
+                    let key: String = key.chars().map(escaped).collect();
+                    walk(value, format!("{path}['{key}']"), into);
+                }
+                ("object", Bound::Boolean(true))
+            }
+            V::I64(v) => ("integer", Bound::Long(v)),
+            V::F64(v) => ("float", Bound::Double(v)),
+            V::DateTime(FAR) => ("string", Bound::Bytes(FAR_TEXT.as_bytes().to_vec())),
+            V::DateTime(v) => ("time", Bound::Long(v)),
+            V::Str(v) => ("string", Bound::Bytes(v.as_bytes().to_vec())),
+            _ => ("other", Bound::Boolean(true)),
+        };
+        into.entry(path).or_default().push(held);
+    }
+
+    /// A time that a variant keeps as text.
+    const FAR: i64 = i64::MAX - 5;
+    const FAR_TEXT: &str = "294247-01-10T04:00:54.775802Z";
+
+    #[test]
+    fn variant_bounds_fuzz_hold_every_value_of_their_key() {
+        use crate::fuzz::{Coverage, Rng, run};
+
+        const KEYS: [&str; 7] = ["a", "it's", "q\"", "\\", "\n\u{1}", "typed_value", "value"];
+
+        /// Appends a value for a key, most of whose values are of type `kind`.
+        fn put(rng: &mut Rng, kind: usize, depth: usize, out: &mut Vec<u8>) {
+            let kind = if rng.chance(60) { rng.below(8) } else { kind };
+            match kind {
+                0 => variant::put_i64(out, *rng.pick(&[i64::MIN, -7, 0, 12, 300, i64::MAX])),
+                1 => variant::put_f64(out, *rng.pick(&[-1.5, -0.0, 0.0, 2.25, 1e300, f64::NAN])),
+                2 => variant::put_datetime(
+                    out,
+                    if rng.chance(40) {
+                        FAR
+                    } else {
+                        rng.below(5_000_000) as i64
+                    },
+                ),
+                3 | 4 => variant::put_str(
+                    out,
+                    rng.pick(&["", "beta", "alphabet", "\u{10ffff}\u{10ffff}\u{10ffff}x", "żółw"]),
+                ),
+                5 | 6 if depth > 0 => object(rng, depth - 1, out),
+                5 | 6 => variant::put_i64(out, 1),
+                _ => variant::put_null(out),
+            }
+        }
+
+        fn object(rng: &mut Rng, depth: usize, out: &mut Vec<u8>) {
+            let open = variant::begin_object(out);
+            let mut count = 0;
+            for (at, key) in KEYS.iter().enumerate() {
+                if !rng.chance(5) {
+                    variant::put_key(out, key);
+                    put(rng, (at + depth) % 7, depth, out);
+                    count += 1;
+                }
+            }
+            variant::end(out, open, count);
+        }
+
+        let mut coverage = Coverage::new([
+            "integer",
+            "float",
+            "time",
+            "string",
+            "lowest without a highest",
+            "nested",
+            "root",
+            "time kept as text",
+        ]);
+        run(1..301, |seed| {
+            let mut rng = Rng::seeded(seed);
+            let scalars = rng.chance(8).then(|| rng.below(5));
+            let rows: Vec<Vec<u8>> = (0..1 + rng.below(12))
+                .map(|_| {
+                    let mut row = Vec::new();
+                    match scalars {
+                        Some(kind) => put(&mut rng, kind, 0, &mut row),
+                        None => object(&mut rng, 2, &mut row),
+                    }
+                    row
+                })
+                .collect();
+            let mut held = BTreeMap::new();
+            for row in &rows {
+                walk(variant::Encoded::check(row), "$".to_string(), &mut held);
+            }
+            let far = ("string", Bound::Bytes(FAR_TEXT.as_bytes().to_vec()));
+            if held.values().flatten().any(|v| *v == far) {
+                coverage.reach("time kept as text");
+            }
+            let length = 1 + rng.below(4);
+            let Some([low, high]) = bounds_of(&rows, 1 + rng.below(4), length) else {
+                return Ok(());
+            };
+            for (path, text) in &low {
+                let values = &held[path];
+                let kind = values[0].0;
+                if values.iter().any(|(other, _)| *other != kind) {
+                    return Err(format!("{path} has bounds and values of several types: {values:?}"));
+                }
+                let least = |a: &&Bound, b: &&Bound| a.order(b).unwrap();
+                let (min, max) = (
+                    values.iter().map(|(_, v)| v).min_by(least).unwrap(),
+                    values.iter().map(|(_, v)| v).max_by(least).unwrap(),
+                );
+                let said = |v: &Bound| match v {
+                    Bound::Long(v) if kind == "time" => format!("at {v}"),
+                    Bound::Long(v) => format!("{v}"),
+                    Bound::Double(v) => format!("{v:?}"),
+                    other => format!("{other:?}"),
+                };
+                let holds = match (min, max) {
+                    (Bound::Bytes(min), Bound::Bytes(max)) => {
+                        let text_of = |b: &String| serde_json::from_str::<String>(b).unwrap();
+                        let (low, high) = (text_of(text), high.get(path).map(text_of));
+                        if high.is_none() {
+                            coverage.reach("lowest without a highest");
+                        }
+                        low.as_bytes() <= min.as_slice()
+                            && low.chars().count() <= length
+                            && high
+                                .is_none_or(|high| high.as_bytes() >= max.as_slice() && high.chars().count() <= length)
+                    }
+                    (min, max) => *text == said(min) && high.get(path) == Some(&said(max)),
+                };
+                if !holds {
+                    return Err(format!(
+                        "{path}, of {values:?}, has bounds {text} and {:?}",
+                        high.get(path)
+                    ));
+                }
+                coverage.reach(kind);
+                if path == "$" {
+                    coverage.reach("root");
+                } else if path.matches("['").count() > 1 {
+                    coverage.reach("nested");
+                }
+            }
+            Ok(())
+        });
+        coverage.assert_complete();
+    }
+
     #[test]
     fn a_sweep_deletes_old_unreachable_objects_and_keeps_the_rest() {
         let objects = Objects {
@@ -1025,7 +1429,6 @@ mod tests {
             runtime: crate::io::objects::runtime().unwrap(),
             stall_after: Duration::from_secs(10),
             memory: crate::memory_bank::ample(),
-            room: None,
         };
         let keys = [
             "t/data/kept",
@@ -1078,7 +1481,7 @@ mod tests {
     struct Noted(Arc<crate::sync::Mutex<Vec<Maintenance>>>);
 
     impl Maintain for Noted {
-        fn maintain(&mut self, maintenance: Maintenance) {
+        fn maintain(&mut self, maintenance: Maintenance, _: &Arc<MemoryAccount>) {
             self.0.lock().push(maintenance);
         }
     }
@@ -1089,20 +1492,20 @@ mod tests {
     }
 
     #[test]
-    fn the_assigned_worker_maintains_a_table_daily_then_hourly_while_a_committer_has_it_open() {
+    fn the_assigned_worker_maintains_a_table_daily_hourly_and_every_minute_while_a_committer_has_it_open() {
         let (keeper, runs) = noted();
         let listed = Listed::new(table("s3://b/maintained"), keeper);
         let (other, others) = noted();
         let _other = Listed::new(table("s3://b/maintained-elsewhere"), other);
-        maintain_assigned();
+        maintain_assigned(&crate::memory_bank::ample());
         assert!(runs.lock().is_empty(), "no maintenance before the assignment");
         assign(vec![table("s3://b/maintained")]);
-        maintain_assigned();
-        maintain_assigned();
+        maintain_assigned(&crate::memory_bank::ample());
+        maintain_assigned(&crate::memory_bank::ample());
         assert_eq!(
             *runs.lock(),
             [Maintenance::Daily],
-            "a daily run counts as an hourly run"
+            "a daily run counts as the more frequent ones"
         );
         let ago = |maintenance: Maintenance| Instant::now().checked_sub(maintenance.every()).unwrap();
         let backdate = |maintenance: Maintenance| {
@@ -1114,26 +1517,47 @@ mod tests {
                 .insert(maintenance, ago(maintenance));
         };
         backdate(Maintenance::Hourly);
-        maintain_assigned();
+        maintain_assigned(&crate::memory_bank::ample());
         backdate(Maintenance::Daily);
         backdate(Maintenance::Hourly);
-        maintain_assigned();
+        maintain_assigned(&crate::memory_bank::ample());
         assert_eq!(
             *runs.lock(),
             [Maintenance::Daily, Maintenance::Hourly, Maintenance::Daily]
         );
+        backdate(Maintenance::EveryMinute);
+        maintain_assigned(&crate::memory_bank::ample());
+        assert_eq!(runs.lock().last(), Some(&Maintenance::EveryMinute));
         assert!(others.lock().is_empty(), "a table assigned to another worker");
         drop(listed);
         backdate(Maintenance::Hourly);
-        maintain_assigned();
-        assert_eq!(runs.lock().len(), 3, "a table no committer has open");
+        maintain_assigned(&crate::memory_bank::ample());
+        assert_eq!(runs.lock().len(), 4, "a table no committer has open");
+    }
+
+    #[test]
+    fn a_line_that_a_run_logs_names_its_table() {
+        struct Warns;
+        impl Maintain for Warns {
+            fn maintain(&mut self, _: Maintenance, _: &Arc<MemoryAccount>) {
+                tracing::warn!(name: "noted", target: "destinations", "a line");
+            }
+        }
+        let _listed = Listed::new(table("s3://b/warns"), Box::new(Warns));
+        assign(vec![table("s3://b/warns")]);
+        let events = crate::logs::handed(|| maintain_now(Maintenance::Hourly, &crate::memory_bank::ample()));
+        let line = events.iter().find(|event| event.r#type == "noted").expect("the line");
+        let has = |name: &str, value: &str| {
+            (line.fields.iter()).any(|(n, v)| n == name && *v == crate::logs::Value::Str(value.into()))
+        };
+        assert!(has("destination", "lake") && has("place", "s3://b/warns"));
     }
 
     /// Maintenance of a table that panics, counting its runs.
     struct Panics(Arc<crate::sync::Mutex<usize>>);
 
     impl Maintain for Panics {
-        fn maintain(&mut self, _: Maintenance) {
+        fn maintain(&mut self, _: Maintenance, _: &Arc<MemoryAccount>) {
             *self.0.lock() += 1;
             panic!("a file no rule reads");
         }
@@ -1160,9 +1584,9 @@ mod tests {
         let _noted = Listed::new(table("s3://b/runs"), keeper);
         assign(vec![table("s3://b/panics"), table("s3://b/runs")]);
 
-        maintain_now(Maintenance::Hourly);
+        maintain_now(Maintenance::Hourly, &crate::memory_bank::ample());
         assert_eq!(*noted.lock(), [Maintenance::Hourly]);
-        maintain_now(Maintenance::Hourly);
+        maintain_now(Maintenance::Hourly, &crate::memory_bank::ample());
         assert_eq!(*runs.lock(), 2, "the table is tried again on a later run");
     }
 
@@ -1201,6 +1625,22 @@ mod tests {
         let closed = DataType::Struct(vec![("a".into(), DataType::Str)], false);
         assert_eq!(in_chunk(&closed, &column, &names(&["extra"])), ["extra"]);
         assert_eq!(in_chunk(&closed, &each, &names(&["extra"])), ["extra"]);
+    }
+
+    #[test]
+    fn a_column_with_a_nan_has_no_bounds() {
+        let bounds = |kind: Kind, values: ArrayRef| {
+            let batch = RecordBatch::try_from_iter([("v", values)]).unwrap();
+            let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
+            writer.write(&batch).unwrap();
+            column_stats(&writer.close().unwrap(), 0, Some(&kind)).bounds
+        };
+        for (last, bounded) in [(3.0, true), (f64::NAN, false)] {
+            let doubles = Float64Array::from(vec![Some(1.0), None, Some(last)]);
+            assert_eq!(bounds(Kind::Double, Arc::new(doubles)).is_some(), bounded);
+            let floats = Float32Array::from(vec![Some(1.0), None, Some(last as f32)]);
+            assert_eq!(bounds(Kind::Float, Arc::new(floats)).is_some(), bounded);
+        }
     }
 
     #[test]
@@ -1282,6 +1722,49 @@ mod tests {
     }
 
     #[test]
+    fn a_file_compressed_with_any_codec_another_writer_has_is_read() {
+        use parquet::basic::Compression as Codec;
+        let batch = RecordBatch::try_from_iter([("v", Arc::new(Int64Array::from(vec![7, 8])) as ArrayRef)]).unwrap();
+        let objects = Objects {
+            store: Arc::new(object_store::memory::InMemory::new()),
+            runtime: crate::io::objects::runtime().unwrap(),
+            stall_after: Duration::from_secs(10),
+            memory: crate::memory_bank::ample(),
+        };
+        let path = Path::from("t/a.parquet");
+        for codec in [
+            Codec::UNCOMPRESSED,
+            Codec::SNAPPY,
+            Codec::GZIP(Default::default()),
+            Codec::BROTLI(Default::default()),
+            Codec::LZ4,
+            Codec::LZ4_RAW,
+            Codec::ZSTD(Default::default()),
+        ] {
+            let properties = WriterProperties::builder().set_compression(codec).build();
+            let mut file = Vec::new();
+            let mut writer = ArrowWriter::try_new(&mut file, batch.schema(), Some(properties)).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            let size = file.len() as u64;
+            objects.runtime.block_on(objects.store.put(&path, file.into())).unwrap();
+            let mut read = Vec::new();
+            for_each_batch(
+                &objects,
+                &path,
+                size,
+                |_| true,
+                |batch| {
+                    read.push(batch);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(read, std::slice::from_ref(&batch), "{codec:?}");
+        }
+    }
+
+    #[test]
     fn a_footer_longer_than_the_first_read_is_read_whole() {
         let column = Arc::new(Int64Array::from(vec![7])) as ArrayRef;
         let wide = RecordBatch::try_from_iter((0..900).map(|i| (format!("c{i}"), column.clone()))).unwrap();
@@ -1297,7 +1780,6 @@ mod tests {
             runtime: crate::io::objects::runtime().unwrap(),
             stall_after: Duration::from_secs(10),
             memory: crate::memory_bank::ample(),
-            room: None,
         };
         let (path, size) = (Path::from("wide.parquet"), file.len() as u64);
         (objects.runtime)
@@ -1305,5 +1787,37 @@ mod tests {
             .unwrap();
         let footer = footer(&objects, &path, size, |_| Ok::<_, String>(())).unwrap();
         assert_eq!(footer.row_group(0).num_columns(), 900);
+    }
+
+    #[test]
+    fn a_read_that_skips_a_large_column_counts_the_tail_it_fetches_for_the_footer() {
+        let few = Arc::new(Int64Array::from(vec![7])) as ArrayRef;
+        let mut rng = crate::fuzz::Rng::seeded(1);
+        let large: Vec<u8> = (0..2 * FOOTER_GUESS).map(|_| rng.next_u64() as u8).collect();
+        let large = Arc::new(BinaryArray::from(vec![&large[..]])) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("few", few), ("large", large)]).unwrap();
+        let mut file = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let objects = Objects {
+            store: Arc::new(object_store::memory::InMemory::new()),
+            runtime: crate::io::objects::runtime().unwrap(),
+            stall_after: Duration::from_secs(10),
+            memory: crate::memory_bank::ample(),
+        };
+        let (path, size) = (Path::from("large.parquet"), file.len() as u64);
+        (objects.runtime)
+            .block_on(objects.store.put(&path, file.into()))
+            .unwrap();
+        let most_held = std::cell::Cell::new(0);
+        let mut hold = |bytes: usize| {
+            most_held.set(most_held.get().max(bytes));
+            Ok::<_, String>(())
+        };
+        let mut batches = Batches::open(&objects, &path, size, |f| f.name() == "few", 1, &mut hold).unwrap();
+        while batches.next(&mut hold).unwrap().is_some() {}
+        assert_eq!(most_held.get() as u64, FOOTER_GUESS);
+        assert!(batches.most_bytes() >= most_held.get());
     }
 }

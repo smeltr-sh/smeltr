@@ -9,7 +9,6 @@
   import CrossButton from './CrossButton.svelte';
   import Divider from './Divider.svelte';
   import { docs, follow, groupOf, partsOf, settingId, SITE } from './docs.svelte';
-  import { reported } from './errors.svelte';
   import Markdown from './Markdown.svelte';
   import { firstLineText } from './markdown';
   import MenuIcon from './MenuIcon.svelte';
@@ -41,7 +40,7 @@
     if (!path || page) return;
     docsPage(path).then((read) => {
       if (docs.at?.path === path) docs.page = read;
-    }, reported);
+    });
   });
 
   $effect(() => {
@@ -55,7 +54,7 @@
     const timer = setTimeout(() => {
       search(asked, 'docs').then((found) => {
         if (!left) results = found;
-      }, reported);
+      });
     }, SETTLE_MS);
     return () => {
       left = true;

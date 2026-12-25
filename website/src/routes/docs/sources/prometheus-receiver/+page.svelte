@@ -124,7 +124,8 @@ job = attributes["job"] as str;`;
     <dd>
       Check that the port is open on every worker and that the sender's address reaches them. A
       receiver with <code>trustedAuthorities</code> refuses a connection without a certificate that chains
-      to one of them.
+      to one of them. A receiver with a Source error on the Issues page takes no connections until you
+      fix the error.
     </dd>
     <dt><strong>Every request gets 401</strong></dt>
     <dd>
@@ -281,7 +282,8 @@ job = attributes["job"] as str;`;
   <h2 id="answers">Responses and errors</h2>
   <p>
     The receiver answers success as soon as a request is received, so the sender never waits on a
-    destination. If the worker crashes before its samples are delivered, they are lost. With
+    destination. The samples are lost if the worker crashes, or frees their memory in a long outage,
+    before it delivers them. With
     <code>answerAfterDelivery</code> on, it answers success only once every destination has the
     request's samples, so a sender that retries an unanswered request loses nothing. The receiver
     takes a request whole or refuses it whole, and each refusal's body says why. A request whose

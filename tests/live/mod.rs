@@ -10,8 +10,17 @@ pub const MAINTAIN_EVERY: std::time::Duration = std::time::Duration::from_millis
 
 /// Runs `maintenance` on every table a writer here has open, as the worker the leader gives them to does.
 pub fn maintain(maintenance: smeltr::io::table::Maintenance) {
-    smeltr::io::table::assign(smeltr::io::table::listed());
-    smeltr::io::table::maintain_now(maintenance);
+    maintain_in("", maintenance);
+}
+
+/// [`maintain`], on the tables whose location names `namespace` alone: tests that run beside this one have tables open
+/// too, and may count on nothing else changing them.
+pub fn maintain_in(namespace: &str, maintenance: smeltr::io::table::Maintenance) {
+    let mut tables = smeltr::io::table::listed();
+    tables.retain(|table| table.place.contains(namespace));
+    smeltr::io::table::assign(tables);
+    let memory = smeltr::memory_bank::MemoryBank::new(1 << 30).open(0);
+    smeltr::io::table::maintain_now(maintenance, &memory);
 }
 
 /// The address of a live Kafka broker, or `None` to skip this test.
@@ -249,8 +258,14 @@ pub fn trino(test_name: &str) -> Option<String> {
 /// The rows Trino at `url` answers `sql` with, each a JSON array of its columns. Err with Trino's message when the
 /// query fails.
 pub fn trino_query(url: &str, sql: &str) -> Result<Vec<Vec<serde_json::Value>>, String> {
+    trino_query_with(url, "", sql)
+}
+
+/// [`trino_query`] with the session properties `session`, as `name=value` pairs a comma apart.
+pub fn trino_query_with(url: &str, session: &str, sql: &str) -> Result<Vec<Vec<serde_json::Value>>, String> {
     let mut answer: serde_json::Value = ureq::post(format!("{url}/v1/statement"))
         .header("X-Trino-User", "smeltr-live")
+        .header("X-Trino-Session", session)
         .send(sql)
         .map_err(|e| e.to_string())?
         .body_mut()

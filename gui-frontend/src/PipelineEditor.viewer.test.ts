@@ -80,6 +80,8 @@ beforeEach(async () => {
           groups: [],
           drawnIn: [],
           iceberg: false,
+          delta: false,
+          partitionedBy: {},
         };
       } else if (url.pathname === '/api/areas/shared/pipelines/audit') {
         answer = { ok: true, pipeline: { id: 'audit', name: 'Audit', steps: [] }, errors: [] };
@@ -116,7 +118,7 @@ afterEach(async () => {
 
 describe('a viewer in the pipeline editor', () => {
   it('reads the samples and runs the preview, and is offered nothing that saves', async () => {
-    editor = mount(PipelineEditor, { target, props: { id: 'audit' } });
+    editor = mount(PipelineEditor, { target, props: { id: 'audit', pipelineId: 'audit' } });
     await vi.waitFor(() => expect(target.querySelector('#pipeline-name')).not.toBeNull());
     await new Promise((resolve) => setTimeout(resolve, 600));
     await tick();
@@ -142,7 +144,7 @@ describe('a viewer in the pipeline editor', () => {
       truncated: false,
       avro: [],
     };
-    editor = mount(PipelineEditor, { target, props: { id: 'audit' } });
+    editor = mount(PipelineEditor, { target, props: { id: 'audit', pipelineId: 'audit' } });
     await vi.waitFor(() => expect(target.querySelector('#pipeline-name')).not.toBeNull());
     const button = (name: string) =>
       [...target.querySelectorAll('button')].find((b) => b.textContent?.includes(name));
@@ -156,7 +158,7 @@ describe('a viewer in the pipeline editor', () => {
   });
 
   it('offers the raw JSON, read and not saved', async () => {
-    editor = mount(PipelineEditor, { target, props: { id: 'audit' } });
+    editor = mount(PipelineEditor, { target, props: { id: 'audit', pipelineId: 'audit' } });
     await vi.waitFor(() => expect(target.querySelector('#pipeline-name')).not.toBeNull());
     const raw = [...target.querySelectorAll('button')].find(
       (b) => b.textContent?.trim() === 'Raw JSON',
@@ -165,7 +167,10 @@ describe('a viewer in the pipeline editor', () => {
     await unmount(editor);
     location.hash = '#/build/pipelines/audit/json';
     target.replaceChildren();
-    editor = mount(PipelineEditor, { target, props: { id: 'audit', showJson: true } });
+    editor = mount(PipelineEditor, {
+      target,
+      props: { id: 'audit', pipelineId: 'audit', showJson: true },
+    });
     await vi.waitFor(() => expect(target.querySelector('.json-editor')).not.toBeNull());
     expect((target.querySelector('.json-editor') as HTMLTextAreaElement).readOnly).toBe(true);
     expect(

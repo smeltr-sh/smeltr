@@ -32,7 +32,7 @@ fn kafka_metrics() -> smeltr::metrics::MetricsHandle {
     smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "test")
 }
 
-use crate::harness::receiver::{free_loopback, free_port};
+use crate::harness::port::{free_loopback, free_port};
 use crate::harness::{wait_for, wait_until};
 use crate::live;
 
@@ -174,12 +174,9 @@ fn start_leader_tls() -> (
         &[],
     )
     .expect("an authority and a certificate it signed");
-    // What `main` says once it has built the socket from these files: it has what is on disk.
-    let tls_dir = data_dir.join("tls");
-    smeltr::leader::tls::socket_took(&tls_dir, smeltr::leader::tls::disk_generation(&tls_dir));
+    let socket = smeltr::leader::tls::socket(&data_dir.join("tls")).unwrap();
     let ca_pem = materials.ca_pem.clone();
     let returned_ca_pem = ca_pem.clone();
-    let (_, cert_pem, key_pem) = smeltr::leader::tls::to_serve(&tls_dir).unwrap();
 
     // The caller's way to stop this leader. `axum_server` holds its own clone, so a caller that never shuts down can
     // drop theirs; without one, a test that means to take the leader away only stops talking to it.
@@ -212,9 +209,7 @@ fn start_leader_tls() -> (
                 directives: Default::default(),
                 log_levels: Default::default(),
             };
-            let tls = axum_server::tls_rustls::RustlsConfig::from_pem(cert_pem, key_pem)
-                .await
-                .unwrap();
+            let tls = axum_server::tls_rustls::RustlsConfig::from_config(socket.server_config().unwrap());
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let addr = listener.local_addr().unwrap();
@@ -361,21 +356,23 @@ fn deploy_to_group(data_dir: &std::path::Path, group_id: &str, file: &smeltr::co
     }
 }
 
+/// The commit a worker in `workers`, an answer of `/api/workers`, reports running.
+fn commit_reported(workers: &serde_json::Value) -> Option<String> {
+    (crate::harness::threads(workers).iter()).find_map(|t| t["commit"].as_str().map(str::to_string))
+}
+
 /// Whether a worker of the leader at `base` reports running `commit`.
 fn runs(agent: &ureq::Agent, base: &str, commit: &str) -> bool {
-    let Some(health) = agent
-        .get(format!("{base}/api/health"))
+    let Some(workers) = agent
+        .get(format!("{base}/api/workers"))
         .call()
         .ok()
         .and_then(|mut resp| resp.body_mut().read_json::<serde_json::Value>().ok())
     else {
         return false;
     };
-    health["threads"].as_array().is_some_and(|threads| {
-        threads
-            .iter()
-            .any(|t| t["commit"].as_str() == Some(commit) && t["supervising"]["phase"].as_str() == Some("running"))
-    })
+    (crate::harness::threads(&workers).iter())
+        .any(|t| t["commit"].as_str() == Some(commit) && t["supervising"]["phase"].as_str() == Some("running"))
 }
 
 fn drain_at_least(source: &mut KafkaSource, want: usize, overall_budget: Duration) -> Vec<smeltr::io::SourceRecord> {
@@ -449,7 +446,7 @@ fn standalone_leader_runs_its_own_embedded_worker() {
     // Any answer will do: an operator route refuses a client with no session, and refusing it is answering.
     wait_until("the leader to answer", Duration::from_secs(20), || {
         matches!(
-            agent.get(format!("{base}/api/health")).call(),
+            agent.get(format!("{base}/api/workers")).call(),
             Ok(_) | Err(ureq::Error::StatusCode(_))
         )
     });
@@ -989,12 +986,9 @@ fn a_worker_discovers_main_and_reports_the_commit_it_deployed() {
         "the worker to report the commit it deployed",
         Duration::from_secs(30),
         || {
-            let parsed = read("/api/health")?;
+            let parsed = read("/api/workers")?;
             last_seen = parsed.clone();
-            let commit = parsed["threads"]
-                .as_array()
-                .and_then(|threads| threads.iter().find_map(|t| t["commit"].as_str()))
-                .map(str::to_string)?;
+            let commit = commit_reported(&parsed)?;
             let deployed = read("/api/main/history?limit=1").unwrap_or_default();
             Some((commit, deployed["deployed"].as_str().unwrap_or_default().to_string()))
         },
@@ -1004,7 +998,7 @@ fn a_worker_discovers_main_and_reports_the_commit_it_deployed() {
     let _ = leader.kill();
     let _ = leader.wait();
     if reported.is_none() {
-        eprintln!("last /api/health: {last_seen:#}");
+        eprintln!("last /api/workers: {last_seen:#}");
         eprintln!("smeltr standalone console:\n{}", console.lock());
     }
     let (commit, deployed) = reported.expect("the worker should fetch main and report the commit it deployed");
@@ -1290,16 +1284,12 @@ impl Standalone {
     fn worker(&self) -> Option<serde_json::Value> {
         let mut resp = self
             .agent
-            .get(format!("{}/api/health", self.base))
+            .get(format!("{}/api/workers", self.base))
             .header("cookie", &self.session)
             .call()
             .ok()?;
         let parsed: serde_json::Value = resp.body_mut().read_json().ok()?;
-        parsed["threads"]
-            .as_array()?
-            .iter()
-            .find(|t| t["supervising"]["incarnation"].is_u64())
-            .cloned()
+        (crate::harness::threads(&parsed).into_iter()).find(|t| t["supervising"]["incarnation"].is_u64())
     }
 
     /// The incarnation its worker reports running, and the process running it, once both are there.
@@ -1402,26 +1392,23 @@ fn a_leader_set_in_its_config_file_is_never_reached_through_a_proxy() {
     standalone.finish(outcome);
 }
 
-/// A commit that loads but will not start costs nothing that was running: the worker starts again what it ran
-/// before, reports why the new commit did not start, and stays there rather than stopping it to try again.
+/// A runtime that ends before it is ready is started again, so a failure that passes costs one more start and the
+/// worker runs the new commit.
 #[test]
 #[cfg(unix)]
-fn a_commit_that_will_not_start_leaves_the_worker_on_what_it_ran_before() {
+fn a_commit_that_fails_to_start_once_is_started_again() {
     use std::os::unix::fs::PermissionsExt;
     // A copy, so that the file the worker starts its runtimes from can be replaced.
-    let dir = temp_dir("restores-last-good-binary");
+    let dir = temp_dir("starts-again-binary");
     std::fs::create_dir_all(&dir).unwrap();
     let binary = dir.join("smeltr");
     std::fs::copy(env!("CARGO_BIN_EXE_smeltr"), &binary).unwrap();
-    let standalone = Standalone::start_from("restores-last-good", &Reach::LOOPBACK, &binary);
+    let standalone = Standalone::start_from("starts-again", &Reach::LOOPBACK, &binary);
     let outcome = (|| {
         let (first, _) = standalone
             .running_runtime(Duration::from_secs(40))
             .ok_or("the worker never reported a running runtime")?;
-        let good = standalone.worker().ok_or("no worker")?["commit"]
-            .as_str()
-            .ok_or("the worker reported no commit")?
-            .to_string();
+        let before = standalone.worker().ok_or("no worker")?["commit"].clone();
 
         // The next runtime puts the real binary back and exits before it is ready; the one after it starts.
         let once = dir.join("once");
@@ -1434,35 +1421,16 @@ fn a_commit_that_will_not_start_leaves_the_worker_on_what_it_ran_before() {
             "http://127.0.0.1:1",
         )?;
 
-        let restored = wait_for(
-            &format!("the worker to go back to commit {good}"),
-            Duration::from_secs(60),
-            || {
-                standalone.worker().filter(|w| {
-                    w["commit"].as_str() == Some(good.as_str())
-                        && w["supervising"]["incarnation"].as_u64().is_some_and(|n| n > first + 1)
-                        && w["supervising"]["phase"].as_str() == Some("running")
-                })
-            },
-        )
-        .map_err(|late| format!("{late}: {:#?}", standalone.worker()))?;
-        let failure = restored["supervising"]["failure"].as_str().unwrap_or_default();
-        if !failure.contains("exited before it reported itself ready") {
-            return Err(format!(
-                "the worker should say why the commit did not start: {restored:#}"
-            ));
-        }
-
-        // Not tried again on a timer: each try would stop the deployment that works.
-        let settled = restored["supervising"]["incarnation"].as_u64();
-        std::thread::sleep(A_FEW_BEATS);
-        if standalone.incarnation() != settled {
-            return Err(format!(
-                "the worker stopped what it went back to: now {:?}",
-                standalone.incarnation()
-            ));
-        }
-        Ok(())
+        wait_for("the worker to run the new commit", Duration::from_secs(60), || {
+            standalone.worker().filter(|w| {
+                w["commit"].is_string()
+                    && w["commit"] != before
+                    && w["supervising"]["incarnation"].as_u64().is_some_and(|n| n > first + 1)
+                    && w["supervising"]["phase"].as_str() == Some("running")
+            })
+        })
+        .map(|_| ())
+        .map_err(|late| format!("{late}: {:#?}", standalone.worker()))
     })();
     standalone.finish(outcome);
 }
@@ -1670,8 +1638,8 @@ fn a_receiver_answers_a_request_sent_while_its_runtime_was_being_replaced() {
             }
         }
 
-        // The receiver answers before its runtime reports itself ready, and a runtime lost before then refuses its
-        // commit: the one killed is the one the worker reports running the receiver.
+        // The receiver answers before its runtime reports itself ready, so the one killed is the one the worker
+        // reports running the receiver.
         let (first, runtime) = wait_for(
             "the worker to report the receiver's runtime",
             Duration::from_secs(30),
@@ -1701,6 +1669,45 @@ fn a_receiver_answers_a_request_sent_while_its_runtime_was_being_replaced() {
             return Err(format!("the destination took {delivered:?}"));
         }
         Ok(())
+    })();
+    standalone.finish(outcome);
+}
+
+/// While a receiver cannot open, a sender is refused rather than left waiting on the socket the supervisor holds. Once
+/// a deployed fix lets the receiver open, it answers on that port.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_receiver_that_cannot_open_refuses_senders_until_it_opens() {
+    let reach = Reach {
+        receivers: Some("127.0.0.1"),
+        ..Reach::LOOPBACK
+    };
+    let standalone = Standalone::start_reaching("receiver-closed", &reach);
+    let outcome = (|| {
+        let (before, _) = standalone
+            .running_runtime(Duration::from_secs(40))
+            .ok_or("the worker never reported a running runtime")?;
+        let (intake, _) = collector("127.0.0.1");
+        let at = free_loopback();
+        let receiver = |token: &str| {
+            format!(
+                r#"{{"id":"hook","type":"httpReceiver","port":{},"tokens":{{"t":"{token}"}}}}"#,
+                at.port()
+            )
+        };
+
+        standalone.deploy(&[receiver("SMELTR_TEST_UNSET")], &intake)?;
+        wait_for("the worker to run the deployment", Duration::from_secs(60), || {
+            standalone.incarnation().is_some_and(|now| now > before).then_some(())
+        })?;
+        wait_for("a sender to be refused", Duration::from_secs(10), || {
+            std::net::TcpStream::connect(at).is_err().then_some(())
+        })?;
+
+        standalone.deploy(&[receiver("SMELTR_WORKER_GROUP")], &intake)?;
+        wait_for("the receiver to answer", Duration::from_secs(60), || {
+            (post(at, "standalone", "after") == Some(200)).then_some(())
+        })
     })();
     standalone.finish(outcome);
 }
@@ -1999,13 +2006,9 @@ fn a_standalone_worker_fetches_over_https_with_no_leader_role_in_its_own_process
     });
 
     let reported = || -> Option<String> {
-        let mut resp = agent.get(format!("{base}/api/health")).call().ok()?;
+        let mut resp = agent.get(format!("{base}/api/workers")).call().ok()?;
         let parsed: serde_json::Value = resp.body_mut().read_json().ok()?;
-        parsed["threads"]
-            .as_array()?
-            .iter()
-            .find_map(|t| t["commit"].as_str())
-            .map(str::to_string)
+        commit_reported(&parsed)
     };
 
     let commit = wait_for("the worker to report a commit", Duration::from_secs(45), || {
@@ -2021,8 +2024,8 @@ fn a_standalone_worker_fetches_over_https_with_no_leader_role_in_its_own_process
     })
     .ok();
 
-    let last_health = agent
-        .get(format!("{base}/api/health"))
+    let last_workers = agent
+        .get(format!("{base}/api/workers"))
         .call()
         .ok()
         .and_then(|mut r| r.body_mut().read_json::<serde_json::Value>().ok());
@@ -2030,8 +2033,8 @@ fn a_standalone_worker_fetches_over_https_with_no_leader_role_in_its_own_process
     let _ = worker.wait();
     let Some(commit) = commit else {
         panic!(
-            "the worker never reported a commit -- its fetch over HTTPS never landed.\nlast /api/health: \
-             {last_health:#?}\nworker console:\n{}",
+            "the worker never reported a commit -- its fetch over HTTPS never landed.\nlast /api/workers: \
+             {last_workers:#?}\nworker console:\n{}",
             console.lock()
         );
     };

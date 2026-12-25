@@ -74,7 +74,7 @@
     "name": "smeltr_source_dropped_total",
     "kind": "counter",
     "labels": ["source"],
-    "what": "Records the source let go because it had no room for them. A syslog receiver over UDP counts each datagram that arrives while it is full or blocked."
+    "what": "Records the source lost. A syslog receiver over UDP counts each datagram that arrives while it is full or blocked. A source whose records can't be sent again counts those it drops when they can't be delivered and other sources or destinations need the memory."
   },
   {
     "group": "Sources",
@@ -439,6 +439,13 @@
     "kind": "gauge",
     "labels": [],
     "what": "The most the sources sized to the worker's memory may borrow above their reserves, together."
+  },
+  {
+    "group": "Memory",
+    "name": "smeltr_table_maintenance_memory_bytes",
+    "kind": "gauge",
+    "labels": [],
+    "what": "Bytes table maintenance holds now. The most it may hold is the `table maintenance` part of smeltr_memory_part_bytes."
   },
   {
     "group": "Memory",

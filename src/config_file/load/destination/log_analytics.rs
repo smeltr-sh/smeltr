@@ -2,7 +2,7 @@ use super::super::shared::*;
 use super::DestinationSpec;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LogAnalyticsDestinationDto {
     /// The rule's logs ingestion endpoint, or the data collection endpoint it is linked to.

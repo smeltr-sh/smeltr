@@ -10,6 +10,7 @@ use std::path::PathBuf;
 
 use crate::config_file::FileSet;
 
+use super::envelope::Refusal;
 use super::git;
 
 /// One bundle inside one commit: the repository to ask, the commit to ask about, and the directory within it.
@@ -71,11 +72,23 @@ impl FileSet for TreeFiles<'_> {
     }
 }
 
-/// What `group_id` would run at `rev`: `shared/` merged with its own subtree, loaded and validated.
+/// [`resolve_group_at`], compiled.
+pub fn load_group_at(
+    repo: &Path,
+    rev: &str,
+    group_id: &str,
+) -> Result<crate::config_file::LoadedSystem, crate::config_file::BundleError> {
+    resolve_group_at(repo, rev, group_id)?
+        .validated()
+        .map_err(crate::config_file::BundleError::Load)
+}
+
+/// What `group_id` would run at `rev`: `shared/` merged with its own subtree, not yet compiled. It loads whatever its
+/// pipelines contain, as it does for the workers that run it.
 ///
 /// `rev` is anything git resolves to a tree -- a commit, or a tree the leader has merged but not yet committed, so
 /// a merge can be checked before anything points at it.
-pub fn load_group_at(
+pub(crate) fn resolve_group_at(
     repo: &Path,
     rev: &str,
     group_id: &str,
@@ -99,6 +112,19 @@ pub fn load_group_at(
     )
 }
 
+/// Like [`resolve_group_at`], but nothing for a group that `rev` does not have.
+pub(crate) fn known_group_at(
+    repo: &Path,
+    rev: &str,
+    group_id: &str,
+) -> Result<Option<crate::config_file::LoadedSystem>, Refusal> {
+    if !has_group(repo, rev, group_id)? {
+        return Ok(None);
+    }
+    let system = resolve_group_at(repo, rev, group_id).map_err(|e| Refusal::internal(e.to_string()))?;
+    Ok(Some(system))
+}
+
 /// Every group `rev` holds a subtree for. A name `group_subtree` would refuse is not a group any worker can be in,
 /// so it is passed over rather than reported.
 pub fn groups_at(repo: &Path, rev: &str) -> Result<Vec<String>, git::GitError> {
@@ -107,6 +133,11 @@ pub fn groups_at(repo: &Path, rev: &str) -> Result<Vec<String>, git::GitError> {
         .filter(|e| e.is_dir() && crate::config_file::group_subtree(&e.name).is_ok())
         .map(|e| e.name)
         .collect())
+}
+
+/// Whether `rev` has the group `group_id`.
+pub(crate) fn has_group(repo: &Path, rev: &str, group_id: &str) -> Result<bool, git::GitError> {
+    Ok(groups_at(repo, rev)?.iter().any(|group| group == group_id))
 }
 
 /// The pointers of the lookup files that the bundles under `prefixes` name at `rev`, each with the path it is committed

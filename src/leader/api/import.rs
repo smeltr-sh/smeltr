@@ -6,27 +6,70 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use axum::extract::{Extension, Multipart, State};
+use axum::extract::multipart::MultipartRejection;
+use axum::extract::{Extension, FromRequest, Multipart, Request, State};
 use axum::http::StatusCode;
 
 use crate::config_file::{
     self, Credential, FileConfig, FileSet, Keep, Listed, LookupSourceDto, Objects, Part, PartId, SecretRefDto,
     describe, read_sample, read_test,
 };
+use crate::leader::api::route_list::{Methods, Routes, Shaped, Shapes, Types};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::store::Actor;
 use crate::leader::tree::TreeFiles;
-use crate::leader::{blocking, blocking_answer};
+use crate::leader::{AppState, blocking, blocking_answer};
 
 use crate::leader::api::config::{Addressed, Naming, Touches, Writing, group_of, merged_file, store_lookup_file};
 use crate::leader::api::moves::Go;
+
+pub(crate) fn routes() -> Routes<AppState> {
+    // An export includes its lookup files, so an import may be as large as one.
+    let largest = crate::lookup::store::MAX_FILE_BYTES as usize;
+    Routes::new()
+        .route(
+            "/api/areas/{area}/preview/imports",
+            Methods::new()
+                .post(
+                    "Compare an exported pipeline with an area",
+                    "Name a work branch in `branch`. Nothing is saved. Send the zip as \
+                     `file`. `listed` has each object in the zip. Its `standing` is `new`, \
+                     `same` for an identical object in the area, or `taken` for a \
+                     different object with the same ID. `credentials` lists each secret \
+                     and certificate to match with one of this leader's. Decide on each \
+                     `taken` object and each credential, then send \
+                     `POST /api/areas/{area}/imports`.",
+                    preview_import,
+                )
+                .up_to(largest),
+        )
+        .route(
+            "/api/areas/{area}/imports",
+            Methods::new()
+                .post(
+                    "Import an exported pipeline into an area on a branch",
+                    "Name a work branch in `branch`. Main cannot be edited directly. Preview the \
+                     zip first. Send it as `file`, and your decisions as JSON in `answers`. Send \
+                     `{}` if there is nothing to decide. In `taken`, send an entry for each object \
+                     that the preview gives the standing `taken`. Give its `part`, its `id` and \
+                     `keep`: `imported` to replace the area's object, `here` to keep it, or \
+                     `renamed` to import the object under the new ID in `as`. An object listed with \
+                     `inShared` can only be kept or renamed. `secrets` and `certificates` map each \
+                     name in the zip to a name on this leader. `leftOut` lists objects not to \
+                     import, each with a `part` and an `id`. A request that misses a decision is \
+                     refused with 409.",
+                    import,
+                )
+                .up_to(largest),
+        )
+}
 
 /// The most entries an export may hold: far more than one pipeline's objects, and few enough to unpack at once.
 const MAX_ENTRIES: usize = 10_000;
 
 /// What an import answers: each object it holds and how it stands, the credentials it names, and the commit the area
 /// was read at, which the answers are sent against.
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Import {
     listed: Vec<Listed>,
@@ -41,7 +84,7 @@ pub struct Import {
 
 /// The importer's answers: a side or a new id for each taken id, and the secret or certificate here for each one
 /// the import names.
-#[derive(Default, serde::Deserialize)]
+#[derive(Default, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Answers {
     #[serde(default)]
@@ -56,7 +99,7 @@ pub struct Answers {
     left_out: Vec<PartId>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct TakenAnswer {
     part: Part,
@@ -65,20 +108,41 @@ struct TakenAnswer {
     keep: Keep,
 }
 
+/// An upload of an export in `file`, and of the importer's [`Answers`] in `answers`.
+pub struct Answered(Multipart);
+
+impl<S: Send + Sync> FromRequest<S> for Answered {
+    type Rejection = MultipartRejection;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        Multipart::from_request(request, state).await.map(Answered)
+    }
+}
+
+impl Shaped for Answered {
+    fn shape(types: &mut Types, shapes: &mut Shapes) {
+        Multipart::shape(types, shapes);
+        if let Some(parts) = &mut shapes.upload {
+            parts.pointer_mut("/properties").expect("an upload has parts")["answers"] = types.request_part::<Answers>();
+            parts.insert("required".into(), serde_json::json!(["file", "answers"]));
+        }
+    }
+}
+
 /// Import the export in the `file` field into the area and branch the request names, by the importer's `answers`
 /// field: it saves, or answers 409 with what still needs an answer.
-pub async fn import(
+async fn import(
     state: State<crate::leader::AppState>,
     actor: Extension<Actor>,
     at: Addressed,
-    multipart: Multipart,
+    Answered(multipart): Answered,
 ) -> Envelope<Import> {
     received(state, actor, at, multipart, Go::Write).await
 }
 
 /// What the export in the `file` field holds, compared with the area and branch the request names. Writes nothing: a
 /// path under `preview` changes nothing (`policy::changes_nothing`), so the gate holds it to that.
-pub async fn preview_import(
+async fn preview_import(
     state: State<crate::leader::AppState>,
     actor: Extension<Actor>,
     at: Addressed,

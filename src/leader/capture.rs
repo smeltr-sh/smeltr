@@ -49,8 +49,8 @@ const DEFAULT_MAX_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_DEADLINE_SECS: u64 = 30;
 
 /// What a caller asked for, before clamping. Exactly one of `source` and `destination` is set.
-#[derive(Debug, Clone, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CaptureRequest {
     /// The worker group to ask (`docs/user-stories.md` G1): a source in one may not exist in another, and a capture
     /// goes only to the workers of the group it was opened against.
@@ -82,7 +82,7 @@ pub struct CaptureRequest {
 }
 
 /// A capture as a caller watching it sees it.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureStatus {
     session: String,
@@ -133,7 +133,7 @@ pub struct CaptureStatus {
 }
 
 /// One worker in a capture, and where it stands.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct CaptureWorker {
     worker: String,
@@ -142,7 +142,7 @@ struct CaptureWorker {
 
 /// `Waiting` has sent no report the capture folded in. `Filling` has, and has not yet said why it stopped; the
 /// capture may hold none of its records. `Answered` has said why.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum WorkerState {
     Waiting,
@@ -587,7 +587,7 @@ impl Captures {
     ) -> Result<(CaptureReport, MemoryGrant), ReportRefused> {
         use futures_util::StreamExt;
         let mut grant = self.reading.grant();
-        let take = |grant: &mut MemoryGrant, bytes: usize| match grant.try_add(bytes) {
+        let take = |grant: &mut MemoryGrant, bytes: usize| match grant.try_take_more(bytes) {
             Ok(true) => Ok(()),
             Ok(false) => Err(ReportRefused::Busy),
             Err(too_large) => Err(ReportRefused::TooLarge(too_large.to_string())),
@@ -644,7 +644,7 @@ impl Captures {
             // The latest is where a capture reads from without one, so it is no start of its own.
             start: request
                 .start
-                .filter(|s| *s != crate::config_file::StartPositionDto::Latest),
+                .filter(|s| *s != crate::config_file::StartPositionDto::Latest {}),
             raw: request.raw,
             // A capture ends as a sample, so it asks for no more than one holds.
             max_matches: request
@@ -1878,7 +1878,7 @@ mod tests {
         assert_eq!(captures.reading.held(), 0, "and gives it back");
 
         let mut others = captures.reading.grant();
-        assert!(others.try_add(READING_BYTES - MAX_BYTES_CEILING).unwrap());
+        assert!(others.try_take_more(READING_BYTES - MAX_BYTES_CEILING).unwrap());
         assert_eq!(captures.read_report(body()).await.unwrap_err(), ReportRefused::Busy);
         drop(others);
         assert!(captures.read_report(body()).await.is_ok(), "read once there is room");
@@ -2076,10 +2076,10 @@ mod tests {
                 &[],
             )
         };
-        assert_eq!(open("s1", Some(StartPositionDto::Latest)).start, None);
+        assert_eq!(open("s1", Some(StartPositionDto::Latest {})).start, None);
         assert_eq!(
-            open("s2", Some(StartPositionDto::Earliest)).start,
-            Some(StartPositionDto::Earliest)
+            open("s2", Some(StartPositionDto::Earliest {})).start,
+            Some(StartPositionDto::Earliest {})
         );
     }
 

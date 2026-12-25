@@ -10,13 +10,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::harness::fake;
-use crate::harness::receiver::{commit, free_loopback, poll_rows, poll_until};
+use crate::harness::port::free_loopback;
+use crate::harness::receiver::{commit, poll_rows, poll_until};
+use crate::harness::s2s::{Forwarder, V4, v3};
 use smeltr::io::line_breaker::LineBreaker;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     HecReceiverConfig, Receiver, ReceiverConfig, S2sReceiverConfig, SecretRef, SourceConfig, SourceKind, Tls,
 };
-use smeltr::io::{Source, SourceRecord, build_source};
+use smeltr::io::{GivenBack, Source, SourceRecord, build_source};
 use smeltr::plan::fields::SourceMeta;
 
 const TOKEN: &str = "0d2a5f6c-4b1e-4c3a-9f7d-2e8b6a1c5d40";
@@ -73,162 +75,7 @@ fn text(records: &[SourceRecord]) -> Vec<String> {
         .collect()
 }
 
-/// A v3 message as a forwarder writes it: big-endian integers, or the little-endian ones it compresses.
-fn v3(pairs: &[(&str, &str)], little: bool) -> Vec<u8> {
-    let int = |n: usize| match little {
-        true => (n as u32).to_le_bytes(),
-        false => (n as u32).to_be_bytes(),
-    };
-    let string = |text: &str, body: &mut Vec<u8>| {
-        body.extend(int(text.len() + 1));
-        body.extend(text.as_bytes());
-        body.push(0);
-    };
-    let mut body = int(pairs.len()).to_vec();
-    for (key, value) in pairs {
-        string(key, &mut body);
-        string(value, &mut body);
-    }
-    body.extend(int(0));
-    string("_raw", &mut body);
-    match little {
-        // A compressed frame: its size, its zlib stream's size with the NUL after it, the stream, the NUL.
-        true => {
-            let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-            zlib.write_all(&body).unwrap();
-            let zlib = zlib.finish().unwrap();
-            let zlen = zlib.len() as u32 + 1;
-            [&(zlen + 4).to_be_bytes()[..], &zlen.to_be_bytes(), &zlib, &[0]].concat()
-        }
-        false => [&(body.len() as u32).to_be_bytes()[..], &body].concat(),
-    }
-}
-
-/// A v4 stream, as a forwarder encodes it.
-#[derive(Default)]
-struct V4(Vec<u8>);
-
-impl V4 {
-    fn varint(&mut self, mut n: u64) -> &mut V4 {
-        while n >= 0x80 {
-            self.0.push(n as u8 | 0x80);
-            n >>= 7;
-        }
-        self.0.push(n as u8);
-        self
-    }
-
-    fn string(&mut self, s: &[u8]) -> &mut V4 {
-        self.varint(s.len() as u64);
-        self.0.extend_from_slice(s);
-        self
-    }
-
-    fn timezone(&mut self) -> &mut V4 {
-        self.0.push(0xff);
-        self.string(b"N###")
-    }
-
-    fn channel(&mut self, id: u64, source: &str, host: &str, sourcetype: &str) -> &mut V4 {
-        self.0.push(0xfe);
-        self.varint(id);
-        for s in [source, host, sourcetype, "2"] {
-            self.varint(s.len() as u64 + 1);
-            self.0.extend_from_slice(s.as_bytes());
-        }
-        self.varint(0)
-    }
-
-    /// A chunk with an event id, time, `_meta` field `env::lab` and index `main`; `done` when it ends its stream.
-    fn chunk(&mut self, channel: u64, id: u64, raw: &[u8], done: bool) -> &mut V4 {
-        self.0.push(0xfc);
-        self.varint(channel);
-        self.varint(1 | 1 << 2 | 1 << 3 | 1 << 4 | 1 << 5 | (done as u64) << 9);
-        self.varint(id);
-        self.varint(1_700_000_000);
-        self.varint(3);
-        self.0.extend([0x07, 3]);
-        self.0.extend(b"env");
-        self.string(b"lab");
-        self.0.extend([0x04, 15]);
-        self.0.extend(b"_MetaData:Index");
-        self.string(b"main");
-        self.0.extend([0x04, 5]);
-        self.0.extend(b"_path");
-        self.string(b"/var/log/app.log");
-        self.string(raw)
-    }
-
-    /// The heartbeat a forwarder sends while it waits for acks.
-    fn heartbeat(&mut self, channel: u64) -> &mut V4 {
-        self.0.push(0xfc);
-        self.varint(channel);
-        self.varint(1 | 1 << 2 | 1 << 3);
-        self.varint(0);
-        self.varint(1_700_000_000);
-        self.varint(1);
-        self.0.extend([0x04, 19]);
-        self.0.extend(b"MetaData:Sourcetype");
-        self.string(b"sourcetype::fwd-hb");
-        self.string(b"HB")
-    }
-}
-
-/// A fake forwarder: the opening a universal forwarder sends, over plain TCP or TLS.
-struct Forwarder<S: Read + Write> {
-    stream: S,
-}
-
-impl Forwarder<TcpStream> {
-    fn connect(at: SocketAddr) -> Forwarder<TcpStream> {
-        let stream = TcpStream::connect(at).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        Forwarder { stream }
-    }
-}
-
 impl<S: Read + Write> Forwarder<S> {
-    /// The signature and the capabilities message, and the receiver's answer read.
-    fn open(&mut self, ack: bool, compression: bool) -> String {
-        self.open_framed(ack, compression, compression)
-    }
-
-    /// [`Forwarder::open`], its capabilities message in a compressed frame when `framed`.
-    fn open_framed(&mut self, ack: bool, compression: bool, framed: bool) -> String {
-        let mut signature = vec![0; 400];
-        signature[..25].copy_from_slice(b"--splunk-cooked-mode-v3--");
-        signature[128..136].copy_from_slice(b"uf-tests");
-        signature[384..388].copy_from_slice(b"8089");
-        let capabilities = format!("ack={};compression={}", ack as u8, compression as u8);
-        let asks = v3(&[("__s2s_capabilities", &capabilities)], framed);
-        self.stream.write_all(&[signature, asks].concat()).unwrap();
-        let mut size = [0; 4];
-        self.stream.read_exact(&mut size).unwrap();
-        let mut answer = vec![0; u32::from_be_bytes(size) as usize];
-        self.stream.read_exact(&mut answer).unwrap();
-        String::from_utf8_lossy(&answer).into_owned()
-    }
-
-    /// The ForwarderInfo message, presenting `token` when given.
-    fn info(&mut self, token: Option<&str>, compression: bool) {
-        let mut pairs = vec![
-            ("_raw", "ForwarderInfo build=0 version=10.6.0.5 hostname=uf-tests"),
-            ("_MetaData:Index", "_internal"),
-            ("MetaData:Sourcetype", "sourcetype::fwdinfo"),
-        ];
-        if let Some(token) = token {
-            pairs.push(("__s2s_token", token));
-        }
-        pairs.push(("__s2s_eventId", "0"));
-        self.send(&v3(&pairs, compression));
-    }
-
-    /// Sends `bytes`, as a forwarder does without waiting to hear whether the receiver took what came before.
-    fn send(&mut self, bytes: &[u8]) {
-        // A receiver that refused the connection may have closed it already, which the test reads for itself.
-        let _ = self.stream.write_all(bytes);
-    }
-
     /// The next ack frame: its first and last id.
     fn ack(&mut self) -> (u64, u64) {
         let op = self.byte().expect("an ack");
@@ -430,6 +277,27 @@ fn an_id_is_acked_once_every_record_holding_its_bytes_is_committed() {
     assert!(forwarder.silent());
     commit(&mut source, &second);
     assert_eq!(forwarder.ack(), (3, 4));
+}
+
+/// Records a destination gave up are sent again by a forwarder that waits on acks: its connection closes, and nothing
+/// is lost. A forwarder that asked for no acks sends nothing again, so its records are lost, and counted.
+#[test]
+fn records_given_up_come_again_only_from_a_forwarder_that_waits_on_acks() {
+    for (acks, lost) in [(true, 0), (false, 1)] {
+        let at = free_loopback();
+        let mut source = receiver(at, None, None, &mut HeldSecrets::default());
+        let mut forwarder = Forwarder::connect(at);
+        forwarder.open(acks, false);
+        forwarder.info(None, false);
+        let mut v4 = V4::default();
+        v4.channel(1, "source::/var/log/app.log", "host::web-1", "sourcetype::app")
+            .chunk(1, 2, b"given up\n", false);
+        forwarder.send(&v4.0);
+        let polled = poll_rows(&mut source, 1, 1);
+        let answer = source.read_again(&[(polled.ids[0], 1)]).unwrap();
+        assert_eq!(answer, GivenBack::Lost(lost), "with acks {acks}");
+        assert_eq!(forwarder.closed(), acks, "with acks {acks}");
+    }
 }
 
 /// A forwarder whose window holds only a line no ack covers until it ends sends heartbeats close together, waiting on

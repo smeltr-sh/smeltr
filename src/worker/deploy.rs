@@ -3,12 +3,12 @@
 use super::{assigned, capture, child, memory};
 use crate::config_file::LoadedSystem;
 use crate::core::buffer::MemoryBudget;
-use crate::core::id::SourceId;
+use crate::core::id::{DestId, SourceId};
 use crate::heartbeat::{self, PartitionRef};
-use crate::io::Opener;
-use crate::memory_bank::MemoryBank;
+use crate::io::{IoError, Opener};
+use crate::memory_bank::{MemoryAccount, MemoryBank};
 use crate::metrics::{Metrics, MetricsHandle};
-use crate::runtime::egress::Egress;
+use crate::runtime::egress::{Egress, EgressHandle};
 use crate::runtime::handoff::{Acks, BlockCause, Ready};
 use crate::runtime::{Depth, DestinationTarget, Lane, Reader, Transform};
 use crate::sync::Mutex;
@@ -119,6 +119,8 @@ pub(crate) struct Deployment {
     /// The banks sized to the worker's memory, the destination queues' and the sources', and where what their accounts
     /// have borrowed is reported ([`Deployment::note_banks`]).
     banks: (Arc<MemoryBank>, Arc<MemoryBank>),
+    /// Table maintenance's account, the only one on its bank.
+    pub(crate) maintenance: Arc<MemoryAccount>,
     registry: Arc<Metrics>,
 }
 
@@ -157,6 +159,11 @@ impl Deployment {
             destinations.borrowed() as f64,
         );
         registry_gauge(registry, "smeltr_source_shared_memory_bytes", sources.borrowed() as f64);
+        registry_gauge(
+            registry,
+            "smeltr_table_maintenance_memory_bytes",
+            self.maintenance.held() as f64,
+        );
         let allocated = crate::core::buffer::allocated_bytes();
         registry_gauge(registry, "smeltr_memory_allocated_bytes", allocated as f64);
     }
@@ -265,9 +272,7 @@ fn run_reader_loop(
     let mut handing = true;
     while Instant::now() < deadline {
         handing = handing && reader.stop_taking();
-        if handing {
-            let _ = reader.step(&lane.batches, &acks, TICK_MAX_ROWS, batch_bytes, TICK_TIMEOUT);
-        }
+        let step = handing.then(|| reader.step(&lane.batches, &acks, TICK_MAX_ROWS, batch_bytes, TICK_TIMEOUT));
         reader.apply(acks.drain());
         if reader.retire_and_commit().is_err() {
             break;
@@ -280,7 +285,9 @@ fn run_reader_loop(
         if matches!(reader.block_cause, Some(BlockCause::Held | BlockCause::Refused)) {
             break;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        if !matches!(step, Some(Ok(crate::runtime::Polled::Handed))) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
     if !reader.drained() {
         tracing::info!(name: "drain_incomplete", target: "pipelines", "a source stopped with some in-flight batches uncommitted, so they are read again by the next deployment");
@@ -344,6 +351,8 @@ struct Shared {
     sources: Arc<MemoryBank>,
     /// The folder the deployment's sources keep their ledgers in.
     ledgers: std::path::PathBuf,
+    /// Every destination's egress queue.
+    queues: Vec<(DestId, EgressHandle)>,
     /// The Kafka clients the deployment's Kafka sources share: one for each client configuration.
     kafka: Arc<crate::io::kafka::Clients>,
 }
@@ -363,7 +372,8 @@ fn spawn_reader(
     let _about = tracing::trace_span!(target: "sources", "a source", source = source_name).entered();
     let open: Opener<dyn crate::io::Source> = {
         let (config, shared, secrets) = (config.clone(), shared.clone(), secrets.clone());
-        Box::new(move || {
+        let open = move || {
+            crate::io::check_refused(&config.refused)?;
             let mut source: Box<dyn crate::io::Source> = match &config.kind {
                 crate::io::settings::SourceKind::Kafka(kafka) => {
                     let tls = config.tls.as_ref();
@@ -385,6 +395,13 @@ fn spawn_reader(
             };
             source.tap_raw(shared.captures.raw_tap(&config.name));
             Ok(source)
+        };
+        let receiver = match kind {
+            crate::io::settings::SourceKind::Receiver(receiver) => Some(receiver.clone()),
+            _ => None,
+        };
+        Box::new(move || {
+            open().inspect_err(|_: &IoError| receiver.iter().for_each(crate::io::receiver::refuse_senders))
         })
     };
     let source = match kind.single_worker() {
@@ -415,7 +432,10 @@ fn spawn_reader(
     };
     let metrics = MetricsHandle::new(shared.registry.clone(), &thread_id);
     let (reader, lane, acks) = crate::runtime::lane(topology, of, shared.ready.clone(), depth, metrics);
-    let reader = reader.with_refusals(shared.refusals.clone());
+    let reader = reader.with_refusals(shared.refusals.clone()).with_down({
+        let (shared, lane) = (shared.clone(), lane.clone());
+        move || (shared.queues.iter()).any(|(id, queue)| lane.waits_on(*id) && queue.is_down())
+    });
     let handle = crate::sync::spawn(format!("smeltr-{thread_id}"), {
         let (lane, stop, report) = (lane.clone(), stop.clone(), report.clone());
         move || run_reader_loop(reader, lane, acks, stop, report, batch_bytes)
@@ -447,9 +467,6 @@ fn signs_in(system: &LoadedSystem, d: &crate::io::settings::DestinationConfig) -
 /// A source or a destination that cannot be opened does not stop the others: its reader or its egress thread reports
 /// why and tries again. Rows routed to a destination that has not opened wait, so the sources they came
 /// from stop reading.
-///
-/// `topology` arrives compiled because compiling is the one failure the caller must find before it tears the running
-/// deployment down -- see [`redeploy`]. It is read-only afterward, and every thread in the pool runs the same plans.
 pub(crate) fn deploy(
     system: &LoadedSystem,
     topology: Arc<crate::topology::CompiledTopology>,
@@ -526,8 +543,9 @@ pub(crate) fn deploy(
         // A paced Kafka producer is sized at build for the most its queue may hold, since librdkafka fixes its
         // queue's bound then; the egress queue holds it to the target from the first send.
         let open: Opener<dyn crate::io::Destination> = {
-            let (d, account, handle) = (d.clone(), account.clone(), handle.clone());
+            let (mut d, account, handle) = (d.clone(), account.clone(), handle.clone());
             let (secrets, topology) = (secrets.clone(), topology.clone());
+            d.kind.take_mappings(topology.mappings.get(&d.id));
             Box::new(move || {
                 crate::io::build_destination(&d, &account, handle.clone(), &secrets, topology.records.get(&d.id))
             })
@@ -595,6 +613,7 @@ pub(crate) fn deploy(
         assigned: assigned.clone(),
         sources: source_bank.clone(),
         ledgers: ledgers.clone(),
+        queues: egress.iter().map(|e| (e.id(), e.handle())).collect(),
         // Each Kafka source has a fill queue for each transform thread that fills its batches.
         kafka: Arc::new(crate::io::kafka::Clients::with_fill_queues(thread_limit)),
     });
@@ -609,6 +628,7 @@ pub(crate) fn deploy(
         streams,
         memory_warning: None,
         banks: (egress_bank, source_bank),
+        maintenance: MemoryBank::new(fit.maintenance).open(0),
         registry,
     };
     let mut lanes = Vec::new();
@@ -712,6 +732,13 @@ pub(crate) fn deploy(
             fit.egress,
         ));
     }
+    if fit.maintenance > 0 {
+        ceilings.push(memory::Part::worker(
+            "table maintenance",
+            "table maintenance",
+            fit.maintenance,
+        ));
+    }
     // The reserves are counted above, each its source's.
     if fit.sources > 0 {
         ceilings.push(memory::Part::worker(
@@ -768,9 +795,9 @@ fn pool_targets(system: &LoadedSystem, egress: &[Egress]) -> Vec<DestinationTarg
 
 #[cfg(test)]
 mod tests {
+    use crate::port::free_loopback;
     use crate::worker::report::Reporting;
     use crate::worker::report::thread_reports;
-    use crate::worker::supervisor::arrived_unchecked;
     use crate::worker::tests::beat_from;
     use crate::worker::tests::commit;
     use crate::worker::tests::install_crypto_provider;
@@ -783,7 +810,7 @@ mod tests {
 
     use std::time::{Duration, Instant};
 
-    use crate::heartbeat::{self, PartitionRef, ThreadKind};
+    use crate::heartbeat::{PartitionRef, ThreadKind};
 
     use crate::metrics::{Metrics, MetricsHandle};
 
@@ -868,6 +895,7 @@ mod tests {
             }),
             memory_warning: None,
             banks: (MemoryBank::new(0), MemoryBank::new(0)),
+            maintenance: MemoryBank::new(0).open(0),
             registry: registry.clone(),
         });
 
@@ -948,25 +976,6 @@ mod tests {
         }
     }
 
-    /// A certificate version that reached the worker after the check and before the runtime was handed it is one
-    /// nothing checked, so starting with it asks for the restart that checks it.
-    #[test]
-    fn a_certificate_version_newer_than_the_one_checked_arrived_unchecked() {
-        let delivered = |version| heartbeat::SecretDelivery {
-            name: "tls".to_string(),
-            version,
-            value: "key".to_string(),
-            chain: Some("chain".to_string()),
-        };
-        let checked = std::collections::HashMap::from([("tls".to_string(), 1)]);
-        assert!(!arrived_unchecked(&checked, &[delivered(1)]));
-        assert!(arrived_unchecked(&checked, &[delivered(2)]));
-        assert!(
-            arrived_unchecked(&std::collections::HashMap::new(), &[delivered(1)]),
-            "none was held when checked"
-        );
-    }
-
     /// A port no receiver can listen on while the socket is held.
     fn taken_port() -> (socket2::Socket, u16) {
         // Held where the receiver listens: Windows binds an address beside a socket that holds its port on 0.0.0.0.
@@ -978,12 +987,6 @@ mod tests {
         .unwrap();
         let port = taken.local_addr().unwrap().as_socket().unwrap().port();
         (taken, port)
-    }
-
-    /// A port nothing listens on.
-    fn free_port() -> u16 {
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        free.local_addr().unwrap().port()
     }
 
     /// Waits until `holds`, and panics with `failed` once a minute has passed.
@@ -1000,7 +1003,7 @@ mod tests {
     fn a_source_that_cannot_open_is_retried_while_the_others_run() {
         install_crypto_provider();
         let (taken, taken_port) = taken_port();
-        let port = free_port();
+        let port = free_loopback().port();
         let (es, delivered) = elasticsearch();
         let receiver = |id: &str, port: u16| {
             format!(
@@ -1039,7 +1042,7 @@ mod tests {
                 .map(|r| r.report.lock().connection_error.clone());
             reports.map(|e| e.map(|fact| format!("{:?}", fact.value))).collect()
         };
-        assert!(sent(port, "beside"), "the source that opened took no request");
+        eventually("the source that opened took no request", &|| sent(port, "beside"));
         eventually("the record of the source that opened was not delivered", &|| {
             arrived("beside")
         });
@@ -1066,7 +1069,7 @@ mod tests {
     #[test]
     fn a_destination_that_cannot_be_built_is_reported_while_the_others_run() {
         install_crypto_provider();
-        let port = free_port();
+        let port = free_loopback().port();
         let (es, delivered) = elasticsearch();
         let mut spec = unanswered(
             "destination-cannot-be-built",
@@ -1095,10 +1098,12 @@ mod tests {
         let deployment = crate::worker::supervisor::start_deployment(&spec, &runtime)
             .unwrap_or_else(|e| panic!("a destination that cannot be built refused the deployment: {e}"));
 
-        let sent = ureq::post(format!("http://127.0.0.1:{port}/"))
-            .header("Authorization", "Bearer T")
-            .send("beside");
-        assert!(sent.is_ok(), "{sent:?}");
+        eventually("the source did not open", &|| {
+            ureq::post(format!("http://127.0.0.1:{port}/"))
+                .header("Authorization", "Bearer T")
+                .send("beside")
+                .is_ok()
+        });
         eventually(
             "the record for the destination that was built was not delivered",
             &|| delivered.lock().iter().any(|body| body.contains("beside")),
@@ -1120,7 +1125,7 @@ mod tests {
             "destination-slow-to-open",
             &format!(
                 r#"[{{"id":"m","type":"socketReceiver","framing":"syslog","port":{},"allowFrom":["127.0.0.1"]}}]"#,
-                free_port()
+                free_loopback().port()
             ),
             r#"[{"id":"r","source":"m","pipeline":"p","deliver":[{"to":["d"]}]}]"#,
         );
@@ -1129,6 +1134,138 @@ mod tests {
         let took = began.elapsed();
         stop_deployment(deployment);
         assert!(took < Duration::from_secs(4), "the start took {took:?}");
+    }
+
+    /// Table maintenance gets a memory part of its own when a destination maintains its table, and what a run holds of
+    /// it is reported.
+    #[test]
+    fn a_deployment_that_maintains_a_table_reports_the_memory_maintenance_has_and_holds() {
+        let mut spec = unanswered(
+            "maintenance-memory",
+            r#"[{"id":"m","type":"metrics","bucketSeconds":1}]"#,
+            r#"[{"id":"r","source":"m","pipeline":"p","deliver":[{"to":["d"]}]}]"#,
+        );
+        write(
+            &spec.repo_dir,
+            "groups/west/destinations.json",
+            r#"[{"id":"d","type":"delta","location":"s3://lake/t"}]"#,
+        );
+        spec.commit = commit(&spec.repo_dir, "a table to maintain");
+        let deployment = crate::worker::supervisor::start_deployment(&spec, &child::Runtime::default()).unwrap();
+        let gauge = |name: &str, part: Option<&str>| {
+            (deployment.registry.snapshot().iter())
+                .find(|s| {
+                    s.key.name == name
+                        && part.is_none_or(|part| s.key.labels.iter().any(|(k, v)| *k == "part" && v == part))
+                })
+                .map(|s| match s.value {
+                    crate::metrics::MetricValue::Gauge(v) => v,
+                    ref other => panic!("{name} is {other:?}"),
+                })
+        };
+
+        let most = deployment.maintenance.largest();
+        assert!(most > 0);
+        let part = |part| gauge("smeltr_memory_part_bytes", Some(part));
+        assert_eq!(part("table maintenance"), Some(most as f64));
+        let destinations = part("destination shared memory").unwrap();
+        assert!(
+            (destinations * 3.0 - most as f64 * 2.0).abs() <= 6.0,
+            "2 to 3 by default, not {destinations} and {most}"
+        );
+        let _held = deployment.maintenance.try_take(1000).unwrap().unwrap();
+        deployment.note_banks();
+        assert_eq!(gauge("smeltr_table_maintenance_memory_bytes", None), Some(1000.0));
+        stop_deployment(deployment);
+    }
+
+    /// A source that still has records to hand over, one to a batch.
+    struct Holding(usize);
+
+    impl crate::io::Source for Holding {
+        fn poll_batch(
+            &mut self,
+            _: crate::io::BatchId,
+            _: usize,
+            _: usize,
+            _: Duration,
+        ) -> Result<Vec<crate::io::SourceRecord>, crate::io::IoError> {
+            let holds = self.stop_taking();
+            self.0 = self.0.saturating_sub(1);
+            Ok(Vec::from_iter(
+                holds.then(|| crate::io::SourceRecord::of_topic(b"held", "held", 0, 0)),
+            ))
+        }
+
+        fn commit(&mut self, _: &[crate::io::BatchId]) -> Result<(), crate::io::IoError> {
+            Ok(())
+        }
+
+        fn stop_taking(&mut self) -> bool {
+            self.0 > 0
+        }
+    }
+
+    /// Stops a reader whose source has `held` records, and starts taking its batches `after` the stop, from a queue with
+    /// room for `room` batches. Returns how many batches arrived and how long the stop took.
+    fn stopped(held: usize, room: usize, after: Duration) -> (usize, Duration) {
+        use crate::runtime::handoff::{Report, Taken, reports};
+        let Ok(topology) = crate::topology::compile_topology(&[], &[]) else {
+            panic!("an empty topology compiles");
+        };
+        let ready = Arc::new(crate::runtime::handoff::Ready::new());
+        let id = crate::core::id::SourceId::new(0);
+        let of = crate::runtime::LaneSource {
+            id,
+            name: None,
+            source: Box::new(Holding(held)),
+            captures: None,
+            writers: None,
+        };
+        let batch_bytes = crate::io::SourceRecord::of_topic(b"held", "held", 0, 0).size();
+        let depth = crate::runtime::Depth {
+            lane: room,
+            batch_bytes,
+            ack: 1 << 20,
+        };
+        let metrics = MetricsHandle::new(Arc::new(Metrics::new()), "reader-0");
+        let (reader, lane, _) = crate::runtime::lane(&topology, of, ready.clone(), depth, metrics);
+        // Stands in for the transform pool: it reports each batch finished as it takes it.
+        let (finished, acks) = reports(id, ready.lane());
+        let stop = Arc::new(Stop::default());
+        let began = Instant::now();
+        stop.raise(began + DRAIN_TIMEOUT);
+        let reading = std::thread::spawn({
+            let lane = lane.clone();
+            move || run_reader_loop(reader, lane, acks, stop, Arc::default(), batch_bytes)
+        });
+        std::thread::sleep(after);
+        let mut arrived = 0;
+        while !reading.is_finished() {
+            if let Taken::Batch(taken) = lane.batches.pop(Duration::from_millis(1)) {
+                arrived += 1;
+                finished.send(Report::Finished { batch: taken.batch });
+            }
+        }
+        reading.join().unwrap();
+        (arrived, began.elapsed())
+    }
+
+    /// A stop hands over what a source has as fast as transform takes it.
+    #[test]
+    fn a_stop_does_not_rest_between_the_batches_a_source_still_holds() {
+        const BATCHES: usize = 2_000;
+        let (arrived, took) = stopped(BATCHES, 100, Duration::ZERO);
+        assert_eq!(arrived, BATCHES);
+        assert!(took < Duration::from_secs(10), "the stop took {took:?}");
+    }
+
+    /// The last batch a source hands over reaches transform even if the queue was full at the poll that returned it.
+    #[test]
+    fn a_stop_hands_over_a_last_batch_the_queue_refused() {
+        let (arrived, took) = stopped(2, 1, TICK_TIMEOUT * 2);
+        assert_eq!(arrived, 2);
+        assert!(took < DRAIN_TIMEOUT / 2, "the stop took {took:?}");
     }
 
     /// A thread waiting to try again stops at once, so a source that cannot open does not hold up the next deployment.

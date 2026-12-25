@@ -793,6 +793,7 @@ impl Prover for Proving {
 mod tests {
     use super::*;
     use crate::fuzz::{Coverage, Rng, run};
+    use crate::port::free_loopback;
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -808,10 +809,8 @@ mod tests {
         vec!["localhost".to_string(), "127.0.0.1".to_string()]
     }
 
-    /// A `tls/` with this leader's own authority in force, and a socket that takes every replacement at once.
+    /// A `tls/` with this leader's own authority in force.
     fn scratch(tag: &str) -> PathBuf {
-        static FOLLOWING: std::sync::Once = std::sync::Once::new();
-        FOLLOWING.call_once(|| tls::on_reload(|dir| tls::socket_took(dir, tls::disk_generation(dir))));
         let dir = std::env::temp_dir().join(format!("smeltr-acme-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let dir = dir.join("tls");
@@ -934,17 +933,9 @@ mod tests {
 
     /// Proofs answered by the leader whose `tls/` is `dir`, HTTP-01 on `http_port`.
     fn proving(dir: &Path, http_port: u16) -> Proving {
-        let (_, chain, key) = tls::to_serve(dir).unwrap();
+        let (chain, key) = tls::to_serve(dir).unwrap();
         let resolver = Resolver::load(&chain, &key).unwrap();
         Proving::new(resolver, ([127, 0, 0, 1], http_port).into())
-    }
-
-    fn free_port() -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
     }
 
     /// Every way an order can go, from every state a leader can be in when it is placed.
@@ -983,7 +974,7 @@ mod tests {
             let mut rng = Rng::seeded(seed);
             let tag = format!("fuzz-{seed}");
             let dir = scratch(&tag);
-            let http_port = free_port();
+            let http_port = free_loopback().port();
             let proving = proving(&dir, http_port);
             let authority = Authority::new(&format!("acme fuzz {seed}"));
 
@@ -1285,7 +1276,7 @@ mod tests {
         };
 
         let dir = scratch("abandon-first");
-        let port = free_port();
+        let port = free_loopback().port();
         let first = order_and_abandon(&dir, &issuer("first", port), &proving(&dir, port));
         assert!(
             first.renew_after_millis.is_some(),
@@ -1294,7 +1285,7 @@ mod tests {
         assert_eq!(source(&dir).unwrap(), Source::Own);
 
         let dir = scratch("abandon-renewal");
-        let port = free_port();
+        let port = free_loopback().port();
         let proving = proving(&dir, port);
         let earlier = issuer("earlier", port);
         let ordered = settings(names(), Challenge::TlsAlpn01, earlier.authority.pem.clone());
@@ -1316,7 +1307,7 @@ mod tests {
     fn a_renewal_under_a_new_root_during_a_switch_is_refused_before_it_is_recorded() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let dir = scratch("new-root-during-switch");
-        let port = free_port();
+        let port = free_loopback().port();
         let proving = proving(&dir, port);
         let issuer = |name: &str| FakeIssuer {
             authority: Authority::new(name),
@@ -1351,7 +1342,7 @@ mod tests {
     fn each_order_is_a_version_of_the_acme_entry() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let dir = scratch("listed");
-        let port = free_port();
+        let port = free_loopback().port();
         let proving = proving(&dir, port);
         let issuer = FakeIssuer {
             authority: Authority::new("listed"),
@@ -1413,7 +1404,7 @@ mod tests {
     fn names_the_worker_inside_cannot_reach_are_refused_before_the_authority_is_asked() {
         let dir = scratch("unasked");
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let proving = proving(&dir, free_port());
+        let proving = proving(&dir, free_loopback().port());
         let issuer = Unasked(false.into());
         let public = settings(
             vec!["leader.example.test".to_string()],

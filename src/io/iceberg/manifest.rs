@@ -29,6 +29,7 @@ use serde_json::{Value as Json, json};
 use crate::io::table::{self, Bound};
 
 use super::metadata::{Literal, NestedField, PartitionSpec, Primitive, ROW_LINEAGE_VERSION, Schema, Transform, Type};
+use super::read::DELETED_FILE_PATH;
 
 /// `commit.manifest.target-size-bytes`'s default: the size a merged manifest is packed up to.
 pub(crate) const TARGET_SIZE_BYTES: u64 = 8 * 1024 * 1024;
@@ -238,6 +239,18 @@ pub(crate) struct Stats {
     upper_bounds: BTreeMap<i32, Vec<u8>>,
 }
 
+impl Stats {
+    /// Returns the path of the one data file a position delete file deletes from, when its lowest and highest data file
+    /// paths are the same. Iceberg's own reader reads them this way
+    /// (https://github.com/apache/iceberg/blob/main/core/src/main/java/org/apache/iceberg/util/ContentFileUtil.java), and
+    /// some writers name the data file in no other way.
+    fn one_data_file(&self) -> Option<String> {
+        let lowest = self.lower_bounds.get(&DELETED_FILE_PATH)?;
+        let highest = self.upper_bounds.get(&DELETED_FILE_PATH)?;
+        String::from_utf8(lowest.clone()).ok().filter(|_| lowest == highest)
+    }
+}
+
 /// One data file in a manifest. A `None` sequence number or snapshot id is one inherited from the manifest's entry
 /// in the manifest list.
 #[derive(Clone, Debug, PartialEq)]
@@ -246,7 +259,8 @@ pub struct DataFileEntry {
     pub snapshot_id: Option<i64>,
     /// The data sequence number: which deletes apply to the file, and the one its rows inherit.
     pub(crate) sequence_number: Option<i64>,
-    file_sequence_number: Option<i64>,
+    /// The sequence number of the snapshot that added the file.
+    pub(super) file_sequence_number: Option<i64>,
     pub file_path: String,
     pub(super) file_format: String,
     /// One value per partition field, in the spec's order.
@@ -305,6 +319,14 @@ impl DataFileEntry {
             sort_order_id: None,
             carried: Vec::new(),
         }
+    }
+
+    /// The entry with `lowest` and `highest` as the bounds of the column whose field id is `id`.
+    #[cfg(test)]
+    pub(super) fn bounded(mut self, id: i32, lowest: Vec<u8>, highest: Vec<u8>) -> DataFileEntry {
+        self.stats.lower_bounds.insert(id, lowest);
+        self.stats.upper_bounds.insert(id, highest);
+        self
     }
 
     /// The entry without its statistics and the other fields that only a manifest written again needs.
@@ -387,8 +409,16 @@ pub(crate) fn stats(metadata: &ParquetMetaData, schema: &Schema, metrics: &Metri
         let ty = types.get(&id);
         let kind = ty.and_then(Primitive::kind);
         let leaf = table::column_stats(metadata, column, kind.as_ref());
-        // A variant is given no column size, as Iceberg's own writer gives it none.
-        if variant.is_none() {
+        if variant.is_some() {
+            let bounds = mode
+                .bound_length()
+                .and_then(|length| table::variant_bounds(metadata, column, length));
+            if let Some((lower, upper)) = bounds {
+                stats.lower_bounds.insert(id, lower);
+                stats.upper_bounds.insert(id, upper);
+            }
+        } else {
+            // A variant is given no column size, as Iceberg's own writer gives it none.
             stats.column_sizes.insert(id, leaf.size);
         }
         stats.value_counts.insert(id, leaf.values);
@@ -448,29 +478,24 @@ fn serialize_bound(bound: Bound, ty: &Primitive, upper: bool, length: usize) -> 
         }
         Bound::Bytes(bytes) if *ty == Primitive::String => {
             let s = std::str::from_utf8(&bytes).ok()?;
-            let truncated = if upper {
-                truncate_string_upper(s, length)
-            } else {
-                Some(truncate_string_lower(s, length))
-            };
-            truncated.map(String::into_bytes)
+            truncate_string(s, length, upper).map(String::into_bytes)
         }
         Bound::Bytes(bytes) if upper => truncate_binary_upper(&bytes, length),
         Bound::Bytes(bytes) => Some(bytes[..bytes.len().min(length)].to_vec()),
     }
 }
 
-fn truncate_string_lower(s: &str, length: usize) -> String {
-    s.chars().take(length).collect()
-}
-
-/// The least string of at most `length` code points that is not below `s`, or `None` when there is none.
-fn truncate_string_upper(s: &str, length: usize) -> Option<String> {
+/// Returns `s` cut to at most `length` code points. The result is not above `s`. When `upper`, the result is instead
+/// the least string of at most `length` code points that is not below `s`. `None` when there is no such string.
+pub(crate) fn truncate_string(s: &str, length: usize, upper: bool) -> Option<String> {
     let mut prefix: Vec<char> = s.chars().take(length.saturating_add(1)).collect();
     if prefix.len() <= length {
         return Some(s.to_string());
     }
     prefix.truncate(length);
+    if !upper {
+        return Some(prefix.into_iter().collect());
+    }
     while let Some(last) = prefix.pop() {
         // Surrogates are no code points a string can hold, so the one after U+D7FF is U+E000.
         let next = match last as u32 + 1 {
@@ -809,6 +834,13 @@ pub fn read_manifest(bytes: &[u8], manifest: &ManifestFile) -> Result<Vec<DataFi
                     inherited
                 }
             };
+            let stats = Stats {
+                column_sizes: int_map(field(file, "column_sizes"), |v| long(Some(v), "column_sizes"))?,
+                value_counts: int_map(field(file, "value_counts"), |v| long(Some(v), "value_counts"))?,
+                null_value_counts: int_map(field(file, "null_value_counts"), |v| long(Some(v), "null_value_counts"))?,
+                lower_bounds: int_map(field(file, "lower_bounds"), |v| bytes_of(Some(v), "lower_bounds"))?,
+                upper_bounds: int_map(field(file, "upper_bounds"), |v| bytes_of(Some(v), "upper_bounds"))?,
+            };
             Ok(DataFileEntry {
                 status,
                 snapshot_id: optional_long("snapshot_id")?.or(Some(manifest.added_snapshot_id)),
@@ -819,23 +851,16 @@ pub fn read_manifest(bytes: &[u8], manifest: &ManifestFile) -> Result<Vec<DataFi
                 partition,
                 record_count,
                 file_size_in_bytes: long(field(file, "file_size_in_bytes"), "file_size_in_bytes")?,
-                stats: Stats {
-                    column_sizes: int_map(field(file, "column_sizes"), |v| long(Some(v), "column_sizes"))?,
-                    value_counts: int_map(field(file, "value_counts"), |v| long(Some(v), "value_counts"))?,
-                    null_value_counts: int_map(field(file, "null_value_counts"), |v| {
-                        long(Some(v), "null_value_counts")
-                    })?,
-                    lower_bounds: int_map(field(file, "lower_bounds"), |v| bytes_of(Some(v), "lower_bounds"))?,
-                    upper_bounds: int_map(field(file, "upper_bounds"), |v| bytes_of(Some(v), "upper_bounds"))?,
-                },
+                referenced_data_file: (field(file, "referenced_data_file"))
+                    .map(|v| string(Some(v), "referenced_data_file"))
+                    .transpose()?
+                    .or_else(|| stats.one_data_file()),
+                stats,
                 first_row_id,
                 content: match field(file, "content") {
                     Some(v) => FileContent::from_code(int(Some(v), "content")?)?,
                     None => FileContent::Data,
                 },
-                referenced_data_file: (field(file, "referenced_data_file"))
-                    .map(|v| string(Some(v), "referenced_data_file"))
-                    .transpose()?,
                 content_offset: (field(file, "content_offset"))
                     .map(|v| long(Some(v), "content_offset"))
                     .transpose()?,
@@ -1877,6 +1902,36 @@ mod tests {
     }
 
     #[test]
+    fn a_variants_bounds_are_those_of_its_shredded_keys_as_its_mode_allows() {
+        use crate::io::table::tests::{encoded, read_bounds, variant_file};
+
+        let field = with_id(Field::new("doc", crate::io::parquet::variant_group(), true), 1);
+        let variant = LogicalType::variant(None);
+        let rows = encoded(&[r#"{"n": 5, "s": "bcd"}"#, r#"{"n": 1, "s": "abc"}"#]);
+        let file = variant_file(field, &[(1, variant)], &rows, 100);
+        let schema: Schema = serde_json::from_value(json!({"type": "struct", "schema-id": 0, "fields": [
+            {"id": 1, "name": "doc", "required": false, "type": "variant"}
+        ]}))
+        .unwrap();
+        let of = |mode: &str| {
+            let modes = BTreeMap::from([("write.metadata.metrics.default".to_string(), mode.to_string())]);
+            stats(&file, &schema, &Metrics::of(&modes, &schema, "t"))
+        };
+        let expected = |n: &str, s: &str| [("$['n']", n), ("$['s']", s)].map(|(k, v)| (k.to_string(), v.to_string()));
+
+        let cut = of("truncate(2)");
+        assert_eq!((cut.value_counts[&1], cut.null_value_counts[&1]), (2, 0));
+        assert_eq!(cut.column_sizes.len(), 0);
+        assert_eq!(read_bounds(&cut.lower_bounds[&1]), expected("1", "\"ab\"").into());
+        assert_eq!(read_bounds(&cut.upper_bounds[&1]), expected("5", "\"bd\"").into());
+        assert_eq!(
+            read_bounds(&of("full").upper_bounds[&1]),
+            expected("5", "\"bcd\"").into()
+        );
+        assert_eq!(of("counts").lower_bounds.len(), 0);
+    }
+
+    #[test]
     fn stats_come_from_the_footer_by_field_id() {
         let element = Arc::new(with_id(Field::new("element", DataType::Utf8, true), 7));
         let fields = vec![
@@ -2146,24 +2201,24 @@ mod tests {
     #[test]
     fn a_string_bound_is_truncated_to_sixteen_code_points() {
         let long = "abcdefghijklmnopqrstu";
-        assert_eq!(truncate_string_lower(long, 16), "abcdefghijklmnop");
-        assert_eq!(truncate_string_upper(long, 16).unwrap(), "abcdefghijklmnoq");
-        assert_eq!(truncate_string_upper("short", 16).unwrap(), "short");
+        assert_eq!(truncate_string(long, 16, false).unwrap(), "abcdefghijklmnop");
+        assert_eq!(truncate_string(long, 16, true).unwrap(), "abcdefghijklmnoq");
+        assert_eq!(truncate_string("short", 16, true).unwrap(), "short");
 
         let wide = "ééééééééééééééééé";
-        assert_eq!(truncate_string_lower(wide, 16).chars().count(), 16);
-        assert_eq!(truncate_string_upper(wide, 16).unwrap(), format!("{}ê", "é".repeat(15)));
+        assert_eq!(truncate_string(wide, 16, false).unwrap().chars().count(), 16);
+        assert_eq!(truncate_string(wide, 16, true).unwrap(), format!("{}ê", "é".repeat(15)));
 
         let last_is_max = format!("{}\u{10FFFF}zz", "a".repeat(15));
         assert_eq!(
-            truncate_string_upper(&last_is_max, 16).unwrap(),
+            truncate_string(&last_is_max, 16, true).unwrap(),
             format!("{}b", "a".repeat(14))
         );
         assert_eq!(
-            truncate_string_upper(&format!("{}\u{D7FF}z", "a".repeat(15)), 16).unwrap(),
+            truncate_string(&format!("{}\u{D7FF}z", "a".repeat(15)), 16, true).unwrap(),
             format!("{}\u{E000}", "a".repeat(15))
         );
-        assert_eq!(truncate_string_upper(&"\u{10FFFF}".repeat(17), 16), None);
+        assert_eq!(truncate_string(&"\u{10FFFF}".repeat(17), 16, true), None);
 
         assert_eq!(truncate_binary_upper(&[0xFF; 17], 16), None);
         let mut bytes = vec![1u8; 15];

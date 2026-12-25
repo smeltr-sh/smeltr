@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 use super::dto::{ObjectBytes, StallAfter};
 use super::fuzz_delta::{draw, https};
 use super::fuzz_loader::{
-    self, Fuzzed, Pool, ROLES_ANYWHERE, TABLE_CHANGES, Verdict, garbage_value, parse, random_text, random_value,
-    table_bundle,
+    self, Fuzzed, Pool, ROLES_ANYWHERE, SORT_ORDERS, TABLE_CHANGES, Verdict, garbage_value, parse, random_text,
+    random_value, sets, table_bundle,
 };
 use crate::fuzz::{Coverage, Rng};
 use crate::io::settings::{CatalogSignIn, DestinationKind, IcebergTable, MAX_SENDERS};
@@ -499,6 +499,7 @@ fn known(rng: &mut Rng) -> Case {
     ]
     .into_iter()
     .chain(TABLE_CHANGES)
+    .chain([("sortOrder", SORT_ORDERS)])
     .chain([("countDistinctValues", TABLE_CHANGES[0].1)])
     {
         if rng.chance(2) {
@@ -634,6 +635,7 @@ fn garbage(rng: &mut Rng) -> Case {
     ]
     .into_iter()
     .chain(TABLE_CHANGES)
+    .chain([("sortOrder", SORT_ORDERS)])
     .chain([("countDistinctValues", TABLE_CHANGES[0].1)])
     .collect();
     garbage_table(rng, density, fields, &own);
@@ -690,21 +692,21 @@ pub(super) fn table_built(item: &Value, table: &IcebergTable) -> Result<(), Stri
             Some(signing_name.clone()) == text(item, "signingName")
                 && ["glue", "s3tables"].contains(&signing_name.as_str())
         }
-        CatalogSignIn::Bearer(_) => item.get("token").is_some() && item.get("signingName").is_none(),
+        CatalogSignIn::Bearer(_) => sets(item, "token") && !sets(item, "signingName"),
         CatalogSignIn::ClientCredentials {
             token_url,
             client_id,
             scope,
             ..
         } => {
-            item.get("signingName").is_none()
+            !sets(item, "signingName")
                 && Some(client_id.clone()) == text(item, "clientId")
                 && *token_url == text(item, "tokenUrl")
                 && *scope == text(item, "scope")
         }
         CatalogSignIn::None => ["token", "clientId", "clientSecret", "signingName"]
             .iter()
-            .all(|k| item.get(*k).is_none()),
+            .all(|k| !sets(item, k)),
     };
     if !sign_in_ok {
         return Err(format!("built sign-in {:?}", table.sign_in));
@@ -721,7 +723,7 @@ pub(super) fn table_built(item: &Value, table: &IcebergTable) -> Result<(), Stri
         "trustAnchorArn",
         "profileArn",
     ];
-    if table.storage.is_some() != access.iter().any(|k| item.get(*k).is_some()) {
+    if table.storage.is_some() != access.iter().any(|k| sets(item, k)) {
         return Err(format!("built storage {:?}", table.storage));
     }
     Ok(())
@@ -736,6 +738,9 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
         return Err(format!("built {:?}, not an Iceberg destination", dest.kind));
     };
     table_built(&case.dest, &c.table)?;
+    if Value::from(c.sort_order.clone()) != case.dest.get("sortOrder").cloned().unwrap_or(Value::Array(Vec::new())) {
+        return Err(format!("built sortOrder {:?}", c.sort_order));
+    }
     let terms: Vec<String> = (case
         .dest
         .get("partitionBy")
@@ -747,8 +752,8 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
     if c.partition_by != terms {
         return Err(format!("built partitionBy {:?}", c.partition_by));
     }
-    let version = case.dest.get("formatVersion").map_or(Some(2), Value::as_u64);
-    if Some(u64::from(c.format_version)) != version {
+    let version = case.dest.get("formatVersion").and_then(Value::as_u64).unwrap_or(2);
+    if u64::from(c.format_version) != version {
         return Err(format!("built format version {}", c.format_version));
     }
     let counts = case.dest.get("countDistinctValues").and_then(Value::as_bool);
@@ -762,7 +767,7 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
     if !in_range {
         return Err(format!("built limits out of range: {dest:?}"));
     }
-    let named = case.dest.get("certificate").is_some();
+    let named = sets(&case.dest, "certificate");
     if dest.tls.as_ref().is_some_and(|t| t.certificate.is_some()) != named {
         return Err(format!("named a certificate {named}, built {:?}", dest.tls));
     }
@@ -778,12 +783,13 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
 }
 
 /// Every option of an Iceberg destination, by its name in the file.
-const OPTIONS: [&str; 32] = [
+const OPTIONS: [&str; 34] = [
     "catalog",
     "warehouse",
     "namespace",
     "table",
     "partitionBy",
+    "sortOrder",
     "formatVersion",
     "token",
     "clientId",
@@ -810,12 +816,13 @@ const OPTIONS: [&str; 32] = [
     "autoCreate",
     "evolveSchema",
     "maintainTable",
+    "sortedFileClusterBytes",
     "countDistinctValues",
 ];
 
 /// How the accepted or refused `item` signs in to its catalog, by the fields it names.
 fn sign_in(item: &Value) -> &'static str {
-    let has = |k: &str| item.get(k).is_some();
+    let has = |k: &str| sets(item, k);
     match (has("signingName"), has("token"), has("clientId") || has("clientSecret")) {
         (true, false, false) => "aws",
         (false, true, false) => "bearer",
@@ -880,7 +887,13 @@ fn known_iceberg_configs_get_the_verdict_their_check_gives() {
         .filter(|o| {
             !matches!(
                 **o,
-                "compression" | "autoCreate" | "evolveSchema" | "maintainTable" | "countDistinctValues"
+                "compression"
+                    | "sortOrder"
+                    | "autoCreate"
+                    | "evolveSchema"
+                    | "maintainTable"
+                    | "sortedFileClusterBytes"
+                    | "countDistinctValues"
             )
         })
         .map(|o| format!("refused at {o}"));

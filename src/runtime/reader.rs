@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use crate::core::id::SourceId;
 use crate::heartbeat::MAX_TEXT_LEN;
-use crate::io::{IoError, Source, SourceRecord};
+use crate::io::{GivenBack, IoError, Source, SourceRecord};
 use crate::metrics::MetricsHandle;
 use crate::runtime::commit::CommitTracker;
 use crate::runtime::handoff::{Acks, BlockCause, Handed, Handoff, Report};
@@ -40,6 +40,8 @@ impl Reader {
             unreachable: Default::default(),
             refusals: Arc::new(RefusalRing::default()),
             wants_headers: Box::new(|| false),
+            destination_down: Box::new(|| false),
+            given_up: Vec::new(),
             lane: None,
             gate: None,
         }
@@ -81,7 +83,8 @@ impl Reader {
     /// Its deployment is stopping: the source takes nothing more from outside. Answers whether it still holds what it
     /// took and must hand over (`Source::stop_taking`); transform threads fill from it until it holds nothing.
     pub(crate) fn stop_taking(&mut self) -> bool {
-        let holds = self.source.stop_taking();
+        // A batch that the queue to transform refused is still to be handed over.
+        let holds = self.source.stop_taking() || self.pending.is_some();
         if let Some(gate) = self.gate.as_ref().filter(|_| !holds) {
             gate.close();
         }
@@ -113,6 +116,12 @@ impl Reader {
     /// is taking its records.
     pub(crate) fn with_headers(mut self, wants: impl Fn() -> bool + Send + 'static) -> Reader {
         self.wants_headers = Box::new(wants);
+        self
+    }
+
+    /// Ask `down` whether a destination the source sends to is down.
+    pub(crate) fn with_down(mut self, down: impl Fn() -> bool + Send + 'static) -> Reader {
+        self.destination_down = Box::new(down);
         self
     }
 
@@ -246,6 +255,14 @@ impl Reader {
         // outstanding until something retires them.
         self.apply(acks.drain());
         self.retire_and_commit()?;
+        // Blocked on records a route holds or a destination refused, it reads nothing more until a restart or the
+        // destination takes them. A destination that is up makes room in time, so a source that waits for it keeps what
+        // it has.
+        let down = self.blocked && (self.block_cause > Some(BlockCause::Waiting) || (self.destination_down)());
+        if self.source.wanted(down) && down {
+            let answer = self.source.give_back()?;
+            self.note_lost(answer);
+        }
         // Before the wait below, so a reader parked at its depth reports the depth it is parked at.
         self.report_in_flight();
         self.hand_over_filler();
@@ -352,11 +369,46 @@ impl Reader {
         if let Some(gate) = &self.gate {
             gate.retire(done.len(), before - self.commits.bytes());
         }
-        let result = self.commit(&done);
+        // What is delivered commits first, so the source does not read it again.
+        let result = self.commit(&done).and_then(|()| self.read_again());
         if let Some(gate) = &self.gate {
             gate.set_waiting(self.source.waiting());
         }
         result
+    }
+
+    /// Has the source read again what destinations gave up. On an error it is asked again on the next turn. A batch
+    /// given up counts as done only once the source has let go of it. If it were committed before that, a source that
+    /// commits in order would move past what it has yet to read again.
+    fn read_again(&mut self) -> Result<(), IoError> {
+        if self.given_up.is_empty() {
+            return Ok(());
+        }
+        let answer = self.source.read_again(&self.given_up)?;
+        for (batch, _) in std::mem::take(&mut self.given_up) {
+            self.commits.acknowledge(batch);
+        }
+        self.note_lost(answer);
+        Ok(())
+    }
+
+    /// Counts and reports the records the source lost giving back memory.
+    fn note_lost(&self, answer: GivenBack) {
+        let GivenBack::Lost(records @ 1..) = answer else {
+            return;
+        };
+        let source_label = self.source_id.to_string();
+        self.metrics.incr(
+            "smeltr_source_dropped_total",
+            &[("source", source_label.as_str())],
+            records,
+        );
+        tracing::error!(
+            name: "undeliverable_dropped", target: "pipelines",
+            dropped = records,
+            "a source lost records it had already accepted: they could not be delivered, and other sources or \
+             destinations needed the memory they held"
+        );
     }
 
     fn commit(&mut self, done: &[crate::io::BatchId]) -> Result<(), IoError> {
@@ -442,6 +494,7 @@ impl Reader {
                 Report::Serve => {}
                 Report::Unit { batch } => self.commits.unit(batch),
                 Report::Acked { batch } => self.commits.acknowledge(batch),
+                Report::GivenUp { batch, rows } => self.given_up.push((batch, rows)),
                 Report::Finished { batch } => self.commits.finish(batch),
                 Report::Block(cause, why) => self.enter_block(cause, &why),
                 // Transform having nothing left is necessary, not sufficient: only the tracker knows what is
@@ -1068,5 +1121,121 @@ mod tests {
         holds.store(false, std::sync::atomic::Ordering::SeqCst);
         assert!(!reader.stop_taking());
         assert!(!gate.take(), "nothing left to fill");
+    }
+
+    /// What a [`GivingSource`] was asked, in order.
+    #[derive(Debug, PartialEq)]
+    enum Asked {
+        Commit(Vec<BatchId>),
+        GiveBack,
+        ReadAgain(Vec<(BatchId, u64)>),
+    }
+
+    /// A source another waits on, that loses one record each time it gives back, and fails its first `.1` asks to read
+    /// again.
+    struct GivingSource(Arc<crate::sync::Mutex<Vec<Asked>>>, usize);
+    impl Source for GivingSource {
+        fn poll_batch(&mut self, _: BatchId, _: usize, _: usize, _: Duration) -> Result<Vec<SourceRecord>, IoError> {
+            Ok(Vec::new())
+        }
+        fn commit(&mut self, done: &[BatchId]) -> Result<(), IoError> {
+            self.0.lock().push(Asked::Commit(done.to_vec()));
+            Ok(())
+        }
+        fn wanted(&self, _down: bool) -> bool {
+            true
+        }
+        fn give_back(&mut self) -> Result<GivenBack, IoError> {
+            self.0.lock().push(Asked::GiveBack);
+            Ok(GivenBack::Lost(1))
+        }
+        fn read_again(&mut self, given_up: &[(BatchId, u64)]) -> Result<GivenBack, IoError> {
+            if self.1 > 0 {
+                self.1 -= 1;
+                return Err(IoError::transient("not now"));
+            }
+            self.0.lock().push(Asked::ReadAgain(given_up.to_vec()));
+            Ok(GivenBack::Lost(1))
+        }
+    }
+
+    fn giving_reader(
+        failures: usize,
+    ) -> (
+        Reader,
+        Arc<crate::sync::Mutex<Vec<Asked>>>,
+        Arc<crate::metrics::Metrics>,
+    ) {
+        let (asked, registry) = (Arc::default(), Arc::new(crate::metrics::Metrics::new()));
+        let source = GivingSource(Arc::clone(&asked), failures);
+        let metrics = MetricsHandle::new(registry.clone(), "reader-7");
+        (
+            Reader::new(SourceId::new(7), Box::new(source), MAX_IN_FLIGHT, metrics),
+            asked,
+            registry,
+        )
+    }
+
+    /// A batch given up is not committed before its source has read it again, which is asked until it does. What that
+    /// lost is counted.
+    #[test]
+    fn a_batch_given_up_is_committed_only_once_it_is_read_again() {
+        let (mut reader, asked, registry) = giving_reader(1);
+        let (delivered, lost) = (reader.commits.next_id(), reader.commits.next_id());
+        for batch in [delivered, lost] {
+            reader.commits.track(batch, 0);
+            reader.apply(vec![Report::Unit { batch }, Report::Finished { batch }]);
+        }
+        reader.apply(vec![
+            Report::Acked { batch: delivered },
+            Report::GivenUp { batch: lost, rows: 3 },
+            Report::Block(BlockCause::Waiting, "no room".into()),
+        ]);
+        assert!(
+            reader.retire_and_commit().is_err(),
+            "the source could not read again yet"
+        );
+        reader.retire_and_commit().unwrap();
+        reader.retire_and_commit().unwrap();
+        assert_eq!(
+            *asked.lock(),
+            [
+                Asked::Commit(vec![delivered]),
+                Asked::ReadAgain(vec![(lost, 3)]),
+                Asked::Commit(vec![lost])
+            ]
+        );
+        let dropped = registry
+            .snapshot()
+            .into_iter()
+            .find(|s| s.key.name == "smeltr_source_dropped_total");
+        assert!(matches!(
+            dropped.unwrap().value,
+            crate::metrics::MetricValue::Counter(1)
+        ));
+    }
+
+    /// Only a source that is down gives back what another waits for: one blocked by a destination that is down, or by
+    /// records a route holds or a destination refused.
+    #[test]
+    fn a_source_that_is_down_gives_back_what_another_waits_for() {
+        let asked_when = |down: bool, cause: Option<BlockCause>| {
+            let (reader, asked, _) = giving_reader(0);
+            let mut reader = reader.with_down(move || down);
+            let ready = Arc::new(crate::runtime::handoff::Ready::new());
+            let (reports, acks) = crate::runtime::handoff::reports(SourceId::new(7), ready.lane());
+            let id = reader.commits.next_id();
+            reader.commits.track(id, 0);
+            if let Some(cause) = cause {
+                reports.send(Report::Block(cause, "why".into()));
+            }
+            let _ = reader.step(&Handoff::new(), &acks, 1, 1, Duration::ZERO);
+            std::mem::take(&mut *asked.lock())
+        };
+        assert_eq!(asked_when(true, None), []);
+        assert_eq!(asked_when(false, Some(BlockCause::Waiting)), []);
+        assert_eq!(asked_when(true, Some(BlockCause::Waiting)), [Asked::GiveBack]);
+        assert_eq!(asked_when(false, Some(BlockCause::Refused)), [Asked::GiveBack]);
+        assert_eq!(asked_when(false, Some(BlockCause::Held)), [Asked::GiveBack]);
     }
 }

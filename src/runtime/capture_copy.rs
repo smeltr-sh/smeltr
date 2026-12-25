@@ -89,13 +89,15 @@ pub(crate) fn read_text(batch: &Batch, slot: SlotId, row: usize) -> Option<Strin
     }
 }
 
-/// One row's texts from a slot of a list of `Str`. It is empty where the row's list is null, or `slot` is `None`.
-pub(crate) fn read_texts(batch: &Batch, slot: Option<SlotId>, row: usize) -> impl Iterator<Item = &str> + Clone {
-    let list = (slot.and_then(|slot| batch.peek(slot).list().ok())).filter(|list| list.validity.is_valid(row));
-    list.into_iter().flat_map(move |list| {
-        (list.offsets[row]..list.offsets[row + 1])
-            .filter_map(move |item| std::str::from_utf8(list.child.bytes_at(item as usize)?).ok())
-    })
+/// The strings in one row of a slot that is a list of `Str`, or `None` where that row's list is null.
+pub(crate) fn read_texts(batch: &Batch, slot: SlotId, row: usize) -> Option<impl Iterator<Item = &str> + Clone> {
+    let list = batch.peek(slot).list().ok()?;
+    if !list.validity.is_valid(row) {
+        return None;
+    }
+    let texts = (list.offsets[row]..list.offsets[row + 1])
+        .filter_map(move |item| std::str::from_utf8(list.child.bytes_at(item as usize)?).ok());
+    Some(texts)
 }
 
 #[cfg(test)]

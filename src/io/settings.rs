@@ -1,11 +1,12 @@
 //! The settings of every kind of source and destination, as they are loaded from the config file.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::core::column::DataType;
 use crate::core::id::{DestId, SourceId};
 use crate::format::encoding::Encoding;
 use crate::io::ListedColumns;
+use crate::io::elastic_mapping::Properties;
 use crate::io::framing::Framing;
 use crate::metrics::MetricsSourceConfig;
 use crate::plan::config::{Answer, HecDefaults, OtherKeys, Payload, Wrap};
@@ -22,6 +23,8 @@ pub struct SourceConfig {
     /// The text encoding of this source's payloads. A kind whose payloads are always JSON, or that writes its records
     /// itself, is UTF-8; one whose bytes may be any text is what its settings name, `Auto` detecting per record.
     pub encoding: Encoding,
+    /// The errors that keep this source from opening.
+    pub refused: BTreeSet<String>,
 }
 
 impl SourceConfig {
@@ -53,6 +56,8 @@ pub enum SourceKind {
     Delta(TableSourceConfig<DeltaTable>),
     /// The rows of an Iceberg table, found as a Delta table's are.
     Iceberg(TableSourceConfig<IcebergTable>),
+    /// A source whose settings a check refused (`SourceConfig::refused`).
+    Refused,
 }
 
 impl SourceKind {
@@ -101,6 +106,7 @@ impl SourceKind {
                 Receiver::Socket(_) => SourceMeta::SOCKET_RECEIVER,
                 Receiver::Elastic => SourceMeta::ELASTIC_RECEIVER,
             },
+            SourceKind::Refused => SourceMeta::NONE,
         }
     }
 
@@ -139,7 +145,8 @@ impl SourceKind {
             | SourceKind::Metrics(_)
             | SourceKind::Logs(_)
             | SourceKind::Objects(_)
-            | SourceKind::Receiver(_) => None,
+            | SourceKind::Receiver(_)
+            | SourceKind::Refused => None,
         }
     }
 
@@ -346,6 +353,8 @@ pub struct DestinationConfig {
     /// How long one batch may take to deliver, its acknowledgement included, before it is a stall. For a destination
     /// that writes files, how long one store or catalog call may take, and one commit of its files.
     pub stall_after: std::time::Duration,
+    /// The errors that keep this destination from opening.
+    pub refused: BTreeSet<String>,
 }
 
 /// Every DLQ a refusal at `dest` can reach, given each destination's own list: its DLQs, theirs, and so on, each once,
@@ -381,6 +390,8 @@ pub enum DestinationKind {
     Iceberg(IcebergDestinationConfig),
     Delta(DeltaDestinationConfig),
     Postgres(PostgresDestinationConfig),
+    /// A destination whose settings a check refused (`DestinationConfig::refused`).
+    Refused,
 }
 
 /// Where a destination sends: one address, or each zone's own.
@@ -440,6 +451,22 @@ impl DestinationKind {
         }
     }
 
+    /// Whether this destination creates the Elasticsearch data streams it writes to.
+    pub(crate) fn creates_data_streams(&self) -> bool {
+        matches!(self, DestinationKind::Elasticsearch(c) if c.creates.is_some())
+    }
+
+    /// Gives a destination that creates data streams what its records map to.
+    pub(crate) fn take_mappings(&mut self, mappings: Option<&std::sync::Arc<Mappings>>) {
+        if let DestinationKind::Elasticsearch(ElasticDestinationConfig {
+            creates: Some(creates), ..
+        }) = self
+            && let Some(mappings) = mappings
+        {
+            creates.mappings = mappings.clone();
+        }
+    }
+
     /// What this destination writes of each row, as its stream holds it.
     pub fn payload(&self) -> Payload {
         match self {
@@ -466,7 +493,8 @@ impl DestinationKind {
             DestinationKind::LogAnalytics(_)
             | DestinationKind::Iceberg(_)
             | DestinationKind::Delta(_)
-            | DestinationKind::Postgres(_) => Payload::Record,
+            | DestinationKind::Postgres(_)
+            | DestinationKind::Refused => Payload::Record,
         }
     }
 
@@ -482,7 +510,8 @@ impl DestinationKind {
             | DestinationKind::Prometheus(_)
             | DestinationKind::LogAnalytics(_)
             | DestinationKind::Otlp(_)
-            | DestinationKind::Postgres(_) => None,
+            | DestinationKind::Postgres(_)
+            | DestinationKind::Refused => None,
         }
     }
 
@@ -493,6 +522,15 @@ impl DestinationKind {
             self,
             DestinationKind::Objects(_) | DestinationKind::Iceberg(_) | DestinationKind::Delta(_)
         )
+    }
+
+    /// Whether the destination maintains its table ([`TableChanges::maintain_table`]).
+    pub(crate) fn maintains_table(&self) -> bool {
+        match self {
+            DestinationKind::Iceberg(i) => i.changes.maintain_table,
+            DestinationKind::Delta(d) => d.changes.maintain_table,
+            _ => false,
+        }
     }
 
     /// What this destination writes of an object's other keys, where it writes the route's record type: as Parquet,
@@ -541,6 +579,16 @@ impl DestinationKind {
             .map(|why| (Some("partitionBy"), why))
     }
 
+    /// The columns a table destination sorts a table by when its rows name no sort order. Empty for any other
+    /// destination.
+    pub(crate) fn sort_order(&self) -> &[String] {
+        match self {
+            DestinationKind::Iceberg(c) => &c.sort_order,
+            DestinationKind::Delta(c) => &c.sort_order,
+            _ => &[],
+        }
+    }
+
     /// Whether this destination may hold a variant with its type, as Parquet's variant or in a JSON column, and so
     /// reads its bytes (`parquet::Schema`).
     pub(crate) fn holds_native_variants(&self) -> bool {
@@ -571,7 +619,8 @@ impl DestinationKind {
             | DestinationKind::Otlp(_)
             | DestinationKind::Iceberg(_)
             | DestinationKind::Delta(_)
-            | DestinationKind::Postgres(_) => None,
+            | DestinationKind::Postgres(_)
+            | DestinationKind::Refused => None,
         }
     }
 }
@@ -622,7 +671,28 @@ pub struct ElasticDestinationConfig {
     pub id_field: Option<String>,
     /// Present when the worker learns the cluster's nodes from `url` and spreads its requests across them.
     pub sniff: Option<Sniff>,
+    /// Present when the worker creates the data streams it writes to (`io::elastic_templates`).
+    pub creates: Option<DataStreams>,
 }
+
+/// How an Elasticsearch destination creates a data stream.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DataStreams {
+    /// The admin's component templates, which each index template lists after smeltr's own.
+    pub component_templates: Vec<String>,
+    /// The priority of each index template.
+    pub template_priority: u32,
+    /// What the records it writes map to. Set at deploy, from the compiled topology.
+    pub mappings: std::sync::Arc<Mappings>,
+}
+
+impl DataStreams {
+    /// Above the 500 Elastic asks of a template whose pattern overlaps one of its own.
+    pub const DEFAULT_PRIORITY: u32 = 1000;
+}
+
+/// What the records one Elasticsearch destination writes map to.
+pub type Mappings = HashMap<RecordOf, Properties>;
 
 /// How an Elasticsearch destination picks among the nodes it learned (`io::elastic_nodes`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -712,6 +782,8 @@ pub struct IcebergDestinationConfig {
     /// The partition spec a created table takes, each a transform of a column: `day(ts)`, `bucket(16, id)`,
     /// `host`. An existing table's own spec is followed.
     pub partition_by: Vec<String>,
+    /// The columns to sort a table by when its rows name no sort order, the most important first.
+    pub sort_order: Vec<String>,
     /// The format version a created table takes. An existing table keeps its own.
     pub format_version: u8,
     pub compression: Compression,
@@ -736,12 +808,14 @@ pub struct IcebergDestinationConfig {
 pub struct TableChanges {
     /// Whether the destination creates the table from the route's record when the table is missing.
     pub auto_create: bool,
-    /// Whether the destination adds a column for each field of the record that the table lacks, and for Iceberg the
-    /// bloom filters and the sort order its rows name.
+    /// Whether the destination adds what an existing table lacks: a column for each field of the record, the sort
+    /// order, and for Iceberg the bloom filters its rows name.
     pub evolve_schema: bool,
     /// Whether the destination removes what the table no longer needs: an Iceberg table's old snapshots, a Delta
     /// table's old log entries, and either table's orphan files.
     pub maintain_table: bool,
+    /// The size of a sorted file cluster, or None for the default (`compact::cluster_bytes`).
+    pub sorted_file_cluster_bytes: Option<usize>,
 }
 
 impl TableChanges {
@@ -750,6 +824,7 @@ impl TableChanges {
         auto_create: true,
         evolve_schema: true,
         maintain_table: true,
+        sorted_file_cluster_bytes: None,
     };
 }
 
@@ -761,6 +836,8 @@ pub struct DeltaDestinationConfig {
     /// The columns a created table is partitioned by, each a top-level column of the record. An existing table's own
     /// are followed.
     pub partition_by: Vec<String>,
+    /// The columns to sort a table by when its rows name no sort order, the most important first.
+    pub sort_order: Vec<String>,
     pub compression: Compression,
     /// Parts of one file uploading at once.
     pub in_flight: usize,
@@ -771,6 +848,8 @@ pub struct DeltaDestinationConfig {
     /// What the table holds of an object's other keys.
     pub other_keys: OtherKeys,
     pub changes: TableChanges,
+    /// What the rows a table is opened for list for it. Set as a table is opened, as its name is.
+    pub listed: ListedColumns,
 }
 
 /// A table source: the rows of the table `T` says, and then of each commit to it.
@@ -1155,7 +1234,20 @@ pub struct Listen {
 }
 
 /// What carries what a sender sends to a receiver.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub enum Transport {
     #[default]
