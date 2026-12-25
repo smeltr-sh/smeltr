@@ -1378,9 +1378,6 @@ mod authority_delivery_tests {
                 .as_nanos()
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        // A stand-in socket that takes every replacement the moment it is made, so what is on disk is what this
-        // leader is presenting -- which is the condition the bundle is withheld under.
-        tls::on_reload(|dir| tls::socket_took(dir, tls::disk_generation(dir)));
         dir
     }
 
@@ -1436,7 +1433,7 @@ mod authority_delivery_tests {
         let data_dir = a_leader_with_an_authority("supplied");
         let dir = tls::dir_of(&data_dir);
         let materials = tls::current(&dir).expect("an authority");
-        let (_, chain, key) = tls::to_serve(&dir).unwrap();
+        let (chain, key) = tls::to_serve(&dir).unwrap();
         tls::tests::listing(&dir);
         tls::tests::install(&dir, &chain, &key, &materials.ca_pem, &["localhost".to_string()], &[])
             .expect("a supplied set");

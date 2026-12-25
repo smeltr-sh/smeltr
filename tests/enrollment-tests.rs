@@ -38,14 +38,6 @@ fn alone() -> smeltr::sync::MutexGuard<'static, ()> {
     ALONE.lock()
 }
 
-/// What a leader says once its socket has loaded what is on disk.
-///
-/// These tests replace certificate files directly, where a running leader would go through a handler that reloads
-/// and says so.
-fn socket_caught_up(dir: &std::path::Path) {
-    smeltr::leader::tls::socket_took(dir, smeltr::leader::tls::disk_generation(dir));
-}
-
 fn temp_dir(label: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "smeltr-enrollment-{label}-{:x}",
@@ -65,12 +57,6 @@ fn start_leader_tls() -> (String, Vec<u8>) {
 }
 
 fn start_leader_tls_in() -> (String, Vec<u8>, std::path::PathBuf) {
-    start_leader_tls_following(false)
-}
-
-/// [`start_leader_tls_in`], whose socket takes every replacement on disk when `follow` is set, as `main`'s does.
-/// Most tests here leave it, and read the socket and the disk parting as what their leader does.
-fn start_leader_tls_following(follow: bool) -> (String, Vec<u8>, std::path::PathBuf) {
     static CRYPTO: Once = Once::new();
     CRYPTO.call_once(|| {
         rustls::crypto::aws_lc_rs::default_provider().install_default().unwrap();
@@ -90,10 +76,7 @@ fn start_leader_tls_following(follow: bool) -> (String, Vec<u8>, std::path::Path
     )
     .expect("an authority and a certificate it signed");
     let ca_pem = materials.ca_pem.clone();
-    let (_, cert_pem, key_pem) = smeltr::leader::tls::to_serve(&tls_dir).unwrap();
-    // What `main` says once it has built the socket from these files. `ensure` above replaced what is served, and
-    // until this the two have parted -- which before a socket exists is exactly right, and afterward is not.
-    socket_caught_up(&smeltr::leader::tls::dir_of(&returned_data_dir));
+    let socket = smeltr::leader::tls::socket(&tls_dir).unwrap();
 
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -115,12 +98,7 @@ fn start_leader_tls_following(follow: bool) -> (String, Vec<u8>, std::path::Path
                 directives: Default::default(),
                 log_levels: Default::default(),
             };
-            let tls = axum_server::tls_rustls::RustlsConfig::from_pem(cert_pem, key_pem)
-                .await
-                .unwrap();
-            if follow {
-                follow_disk(&smeltr::leader::tls::dir_of(&state.data_dir), tls.clone());
-            }
+            let tls = axum_server::tls_rustls::RustlsConfig::from_config(socket.server_config().unwrap());
             // As `main` runs it, so a rotation cuts over without a request to carry it.
             tokio::spawn(smeltr::leader::housekeeping::run(state.clone()));
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -138,12 +116,6 @@ fn start_leader_tls_following(follow: bool) -> (String, Vec<u8>, std::path::Path
         ca_pem,
         returned_data_dir,
     )
-}
-
-/// Serves again what `dir` serves: a replacement of what is on disk that changes nothing a client sees.
-fn serve_again(dir: &std::path::Path, names: &[String]) {
-    let entry = smeltr::leader::tls::served(dir).unwrap().expect("an entry served");
-    smeltr::leader::tls::serve(dir, &entry, names, &[]).expect("served again");
 }
 
 /// The certificate lists of these leaders, by their TLS directory.
@@ -172,37 +144,6 @@ fn listed(dir: &std::path::Path, chain: &[u8], key: &[u8], ca: &[u8]) -> smeltr:
     }
 }
 
-/// The sockets these leaders serve, by their TLS directory, so a replacement on disk reaches the one presenting it.
-static SOCKETS: smeltr::sync::Mutex<Vec<(std::path::PathBuf, axum_server::tls_rustls::RustlsConfig)>> =
-    smeltr::sync::Mutex::new(Vec::new());
-
-/// Makes `config` take what `dir` holds whenever a path replaces it, as `main` does for the one leader it runs: a
-/// cutover a heartbeat decides changes what is served, and what this socket presents has to follow.
-fn follow_disk(dir: &std::path::Path, config: axum_server::tls_rustls::RustlsConfig) {
-    SOCKETS.lock().push((dir.to_path_buf(), config));
-    static REGISTERED: Once = Once::new();
-    REGISTERED.call_once(|| {
-        smeltr::leader::tls::on_reload(|dir| {
-            let Some(config) = SOCKETS.lock().iter().find(|(d, _)| d == dir).map(|(_, c)| c.clone()) else {
-                return;
-            };
-            // Off this thread: the replacement holds the lock `to_serve` takes.
-            let dir = dir.to_path_buf();
-            std::thread::spawn(move || {
-                let Ok((generation, chain, key)) = smeltr::leader::tls::to_serve(&dir) else {
-                    return;
-                };
-                let took = tokio::runtime::Runtime::new()
-                    .unwrap()
-                    .block_on(config.reload_from_pem(chain, key));
-                if took.is_ok() {
-                    smeltr::leader::tls::socket_took(&dir, generation);
-                }
-            });
-        });
-    });
-}
-
 /// A certificate, key and authority from somebody else's PKI, carrying the names these leaders answer to.
 fn external_pki(tag: &str) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     let dir = smeltr::leader::tls::dir_of(&temp_dir(tag));
@@ -214,7 +155,7 @@ fn external_pki(tag: &str) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         &[],
     )
     .expect("their authority");
-    let (_, chain, key) = smeltr::leader::tls::to_serve(&dir).unwrap();
+    let (chain, key) = smeltr::leader::tls::to_serve(&dir).unwrap();
     (chain, key, materials.ca_pem)
 }
 
@@ -739,7 +680,7 @@ fn a_worker_takes_a_rotated_authority_without_being_restarted() {
         "the fleet held the incoming root and the leader never signed under it"
     );
 
-    let (_, served, _) = smeltr::leader::tls::to_serve(&dir).unwrap();
+    let (served, _) = smeltr::leader::tls::to_serve(&dir).unwrap();
     let bundle = std::fs::read(dir.join(smeltr::leader::tls::CA_CERT)).unwrap();
     assert_eq!(
         smeltr::leader::tls::signing_root(&bundle, &served).unwrap().fingerprint,
@@ -749,7 +690,7 @@ fn a_worker_takes_a_rotated_authority_without_being_restarted() {
 
     // What the whole shape is for. The certificate moved under a running worker, and it is still being heard from.
     assert!(
-        heartbeating(&base, &ca_pem, Duration::from_secs(20)),
+        heartbeating(&base, &bundle, Duration::from_secs(20)),
         "the worker stopped reaching the leader once it signed under the incoming root"
     );
     stop(child);
@@ -802,32 +743,53 @@ fn the_authority_is_served_to_a_caller_with_no_credential() {
     assert_eq!(served, ca_pem);
 }
 
-/// A certificate that reached the disk and was refused by the socket leaves the two describing different leaders.
-/// Handing this file out then gives a worker a root its very next request refuses, and the worker reads that
-/// refusal as permanent.
+/// A leader that started on a stand-in certificate under another root hands out nothing a worker would pin: the root
+/// the worker was given does not verify the stand-in, and the stand-in's root goes once the entry is served again.
 #[test]
-fn the_authority_is_withheld_while_the_socket_has_not_taken_what_is_on_disk() {
+fn nothing_is_pinned_to_a_leader_on_a_stand_in_certificate() {
     let _alone = alone();
     let (base, ca_pem, data_dir) = start_leader_tls_in();
-    let agent = smeltr::heartbeat::agent_trusting(Some(&ca_pem), true, smeltr::heartbeat::REQUEST_BUDGET).unwrap();
+    let dir = smeltr::leader::tls::dir_of(&data_dir);
+    let names = vec!["localhost".to_string(), "127.0.0.1".to_string()];
+    let own = smeltr::leader::tls::served(&dir).unwrap().expect("the leader's own");
 
-    // A real replacement: the disk moves and this leader's socket, which nothing here reloads, keeps what it had.
-    serve_again(
-        &smeltr::leader::tls::dir_of(&data_dir),
-        &["localhost".to_string(), "127.0.0.1".to_string()],
-    );
+    // Theirs is served, and the leader starts again reached by a name theirs does not carry.
+    let (chain, key, theirs) = external_pki("stand-in");
+    let entry = listed(&dir, &chain, &key, &theirs);
+    smeltr::leader::tls::serve(&dir, &entry, &names, &[]).expect("served");
+    let another = ["leader.elsewhere.test".to_string()];
+    smeltr::leader::tls::ensure(&dir, names.clone(), Duration::from_secs(60 * 60), &another).expect("a start");
+    assert!(smeltr::leader::tls::unserved(&dir).is_some(), "not a stand-in");
+
+    // This process's socket was made before that start, so it still presents theirs.
+    let agent = smeltr::heartbeat::agent_trusting(Some(&theirs), true, smeltr::heartbeat::REQUEST_BUDGET).unwrap();
     let refused = agent
         .get(format!("{base}/api/worker/authority"))
         .call()
-        .expect_err("a file that vouches for nothing this leader presents");
-    // Put back before asserting: these are two numbers for the whole process, shared with every test here.
-    socket_caught_up(&smeltr::leader::tls::dir_of(&data_dir));
+        .expect_err("an authority that does not verify what is presented");
     assert!(matches!(refused, ureq::Error::StatusCode(503)), "{refused}");
+    let minted: serde_json::Value = agent
+        .post(format!("{base}/api/enrollment-codes"))
+        .config()
+        .http_status_as_error(false)
+        .build()
+        .send_json(serde_json::json!({}))
+        .expect("answered")
+        .body_mut()
+        .read_json()
+        .unwrap();
+    assert_eq!(minted["ok"], false, "{minted}");
+    assert!(
+        minted.to_string().contains("Admin → System → Leader certificate"),
+        "{minted} does not say where to go"
+    );
 
-    agent
+    smeltr::leader::tls::serve(&dir, &own, &names, &[]).expect("the leader's own again");
+    smeltr::heartbeat::agent_trusting(Some(&ca_pem), true, smeltr::heartbeat::REQUEST_BUDGET)
+        .unwrap()
         .get(format!("{base}/api/worker/authority"))
         .call()
-        .expect("served again once the two agree");
+        .expect("handed out again");
 }
 
 /// Replacing the authority strands every enrollment code minted under the old one: a worker taking one would pin a
@@ -857,7 +819,6 @@ fn an_enrollment_code_says_it_names_an_authority_that_was_replaced_under_it() {
     let dir = smeltr::leader::tls::dir_of(&data_dir);
     smeltr::leader::tls::serve(&dir, &listed(&dir, &chain, &key, &theirs), &names, &[])
         .expect("an operator's own certificate");
-    socket_caught_up(&smeltr::leader::tls::dir_of(&data_dir));
 
     // The connection is still the old one's, which is the point: replacing what is served does not end a session.
     assert_eq!(
@@ -986,97 +947,6 @@ fn an_enrollment_code_naming_the_platforms_roots_puts_aside_a_kept_private_autho
     );
 }
 
-/// A rotation is the leader promising its fleet a new root before signing under it, and the promise travels on the
-/// heartbeat. While the socket serves a certificate the disk does not describe, `/api/worker/authority` is withheld and no
-/// worker can be handed anything -- so a deadline reached in that state would sign under a root the fleet has never
-/// been offered, stranding every worker at once. Neither end of a rotation runs there.
-#[test]
-fn a_rotation_neither_starts_nor_finishes_while_the_socket_and_the_disk_disagree() {
-    let _alone = alone();
-    let dir = temp_dir("rotation-disagrees").join("tls");
-    crate::harness::leader_tls::listing(&dir);
-    let names = vec!["localhost".to_string()];
-    let a_year = Duration::from_secs(365 * 24 * 60 * 60);
-    smeltr::leader::tls::ensure(&dir, names.clone(), a_year, &[]).expect("an authority");
-    socket_caught_up(&dir);
-
-    let now_ms = now_millis();
-    let deadline = now_ms + 60 * 1000;
-    let rotation =
-        smeltr::leader::tls::begin_rotation(&dir, a_year, smeltr::leader::tls::KeyType::default(), deadline, now_ms)
-            .expect("a rotation");
-
-    // A real replacement moves the disk past what the socket has, with nothing here to reload it.
-    serve_again(&dir, &names);
-    let held = smeltr::leader::tls::cut_over_if_due(&dir, names.clone(), a_year, None, deadline + 1);
-    let refused =
-        smeltr::leader::tls::begin_rotation(&dir, a_year, smeltr::leader::tls::KeyType::default(), deadline, now_ms);
-    // The lock is what makes the answer binding: a caller can check, a reload can fail underneath it, and the
-    // cutover still has to refuse when it gets there.
-    let pressed = smeltr::leader::tls::cut_over(&dir, &rotation.incoming, names.clone(), a_year);
-    let preflight = smeltr::leader::tls::cut_over_is_possible(&dir);
-    // Put back before asserting: two numbers for the whole process, shared with every test in this file.
-    socket_caught_up(&dir);
-
-    assert!(
-        pressed.is_err(),
-        "a cutover promoted a root while every worker was being denied it"
-    );
-    assert_eq!(
-        preflight.expect_err("the preflight agrees").message(),
-        pressed.expect_err("and so does the act"),
-        "the preflight and the act give different reasons"
-    );
-    assert!(
-        !held.expect("readable"),
-        "the deadline signed under a root no worker could have been handed"
-    );
-    assert!(
-        refused.is_err(),
-        "a rotation began against a file no handshake presents"
-    );
-    assert_eq!(
-        smeltr::leader::tls::rotation(&dir)
-            .expect("readable")
-            .map(|r| r.incoming),
-        Some(rotation.incoming.clone()),
-        "the rotation did not survive being held"
-    );
-
-    // Once they agree again the same deadline finishes it.
-    assert!(
-        smeltr::leader::tls::cut_over_if_due(&dir, names, a_year, None, deadline + 1).expect("readable"),
-        "the deadline stopped deciding once the socket caught up"
-    );
-}
-
-/// Whether the socket has what is on disk and what is on disk are one answer, not two. A reader told the two agree
-/// and then left to read the files can be handed a set an upload swapped in between — an authority no handshake
-/// presents, which the worker that pinned it reads as permanent.
-#[test]
-fn what_is_in_force_is_refused_whole_while_the_socket_has_not_taken_it() {
-    let _alone = alone();
-    let dir = temp_dir("agreed-read").join("tls");
-    crate::harness::leader_tls::listing(&dir);
-    let names = vec!["localhost".to_string()];
-    let a_year = Duration::from_secs(365 * 24 * 60 * 60);
-    smeltr::leader::tls::ensure(&dir, names.clone(), a_year, &[]).expect("an authority");
-    socket_caught_up(&dir);
-
-    assert!(smeltr::leader::tls::current_if_agreed(&dir).is_ok(), "the two agree");
-
-    serve_again(&dir, &names);
-    let whole = smeltr::leader::tls::current_if_agreed(&dir);
-    // Put back before asserting: two numbers for the whole process, shared with every test in this file.
-    socket_caught_up(&dir);
-
-    let whole = whole.expect_err("the socket has not taken it");
-    assert!(
-        matches!(whole, smeltr::leader::tls::Refused::Conflict(_)),
-        "a restart is the remedy, not a retry"
-    );
-}
-
 /// An enrollment code names its root inside the value an operator pastes, so it cannot be re-pointed at what a rotation
 /// is moving to. Once the cutover retires the root it names, a worker spending it fetches the authority, matches
 /// nothing and retries against a leader that is answering correctly -- so the cutover withdraws it instead.
@@ -1128,10 +998,10 @@ fn a_cutover_withdraws_the_enrollment_codes_that_named_the_authority_it_retired(
         finished(&tls_dir, Duration::from_secs(30)),
         "the rotation did not finish, so nothing here is about a cutover"
     );
-    // What `main` says once its socket has loaded what the cutover wrote, so this leader will mint again.
-    socket_caught_up(&tls_dir);
     // Named against the root just promoted. Outstanding beside nothing else: the listing works, so the enrollment code
     // that is missing from it is missing because it was withdrawn.
+    let ca_pem = std::fs::read(tls_dir.join(smeltr::leader::tls::CA_CERT)).unwrap();
+    let agent = smeltr::heartbeat::agent_trusting(Some(&ca_pem), true, smeltr::heartbeat::REQUEST_BUDGET).unwrap();
     let fresh = mint(&base, &ca_pem, serde_json::json!({}));
     let listed = outstanding(&agent);
     let codes = listed["codes"].as_array().unwrap();
@@ -1150,7 +1020,7 @@ fn a_cutover_withdraws_the_enrollment_codes_that_named_the_authority_it_retired(
 #[test]
 fn a_worker_follows_the_certificate_to_an_uploaded_one_and_back() {
     let _alone = alone();
-    let (base, ca_pem, data_dir) = start_leader_tls_following(true);
+    let (base, ca_pem, data_dir) = start_leader_tls_in();
     let dir = smeltr::leader::tls::dir_of(&data_dir);
     let names = vec!["localhost".to_string(), "127.0.0.1".to_string()];
     let code = mint(&base, &ca_pem, serde_json::json!({}));

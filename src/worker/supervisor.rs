@@ -563,9 +563,7 @@ impl Supervisor {
 
     /// Takes the authority the leader is serving now, for a worker running inside that leader's own process.
     fn follow_replaced_authority(&self, dir: &Path) {
-        // Asked as one answer. The disk moving while the socket has not followed describes a leader this worker
-        // cannot reach, and adopting it would replace trust that works with trust that does not, over a change no
-        // client has seen -- and asking that separately from the read lets a replacement happen between the two.
+        // Refused while the leader presents a stand-in under another root: this worker keeps the trust it has.
         let materials = match crate::leader::tls::current_if_agreed(dir) {
             Ok(materials) => materials,
             Err(crate::leader::tls::Refused::Conflict(_)) => return,

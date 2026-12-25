@@ -296,7 +296,7 @@ pub(crate) async fn issued_certificates_not_renewed(
 }
 
 /// Asks the renewal pass to run now rather than at its next hour: a regenerated encryption key leaves every
-/// certificate this leader issued unopenable, its own among them, and the socket cannot reload until it is renewed.
+/// certificate this leader issued unopenable, its own among them.
 pub static RENEW_NOW: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// Issues the next version of each certificate this leader issued that is due ([`warnings::issued_due`]), or whose
@@ -460,7 +460,7 @@ mod certificate_list_tests {
         let dir = own("chosen");
         let theirs_dir = own("chosen-theirs");
         let theirs = tls::current(&theirs_dir).unwrap();
-        let (_, chain, key) = tls::to_serve(&theirs_dir).unwrap();
+        let (chain, key) = tls::to_serve(&theirs_dir).unwrap();
 
         tls::tests::install(&dir, &chain, &key, &theirs.ca_pem, &names(), &[]).unwrap();
         assert_eq!(served_names(&dir).unwrap(), ["supplied"]);
@@ -517,7 +517,7 @@ mod certificate_list_tests {
         let dir = tls::dir_of(&state.data_dir);
         tls::read_list(&dir, state.store.clone());
         let own = tls::ensure(&dir, names(), A_YEAR, &[]).unwrap();
-        let (_, chain, key) = tls::to_serve(&dir).unwrap();
+        let (chain, key) = tls::to_serve(&dir).unwrap();
         let (chain, key) = (String::from_utf8(chain).unwrap(), String::from_utf8(key).unwrap());
         state
             .store
