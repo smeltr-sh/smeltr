@@ -217,7 +217,9 @@ async fn issue_certificate(state: AppState, actor: &store::Actor, req: IssueRequ
         .filter(|n| !n.is_empty())
         .collect();
     if names.is_empty() {
-        return Envelope::refused(Refusal::invalid("Issued for needs at least one DNS name or IP address"));
+        return Envelope::refused(Refusal::invalid(
+            "An issued certificate needs at least one DNS name or IP address",
+        ));
     }
     if req.validity_days < 1 {
         return Envelope::refused(Refusal::invalid("a certificate must be valid for at least a day"));
