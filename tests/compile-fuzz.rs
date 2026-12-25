@@ -575,6 +575,8 @@ struct Gen {
     /// The fields a function or an arrow reads, which it reads where it is called: none is deleted, moved or
     /// retyped.
     pinned: BTreeSet<usize>,
+    /// The first binding made since the last unroll that kept no parent field, which released every one before it.
+    released: usize,
 }
 
 impl Gen {
@@ -590,6 +592,7 @@ impl Gen {
             catches: Vec::new(),
             hidden: None,
             pinned: BTreeSet::new(),
+            released: 0,
         };
         for (name, ty) in declared() {
             g.field(name.to_string(), ty);
@@ -613,7 +616,7 @@ impl Gen {
         // A local sometimes takes a field's name and shadows it from here to the end of its block, unless its block
         // has one of that name.
         let name = match self.rng.below(4) {
-            0 => {
+            0 if !self.fields.is_empty() => {
                 let f = *self.rng.pick(&self.fields);
                 let name = &self.bindings[f].name;
                 let mine = self.scopes.last().expect("a local is bound in a block");
@@ -746,9 +749,10 @@ impl Gen {
         }
     }
 
-    /// Whether a step has bound `name` or a field under it. A delete leaves it bound, as it leaves the compiler's.
+    /// Whether a step has bound `name` or a field under it. A delete leaves it bound, as it leaves the compiler's. An
+    /// unroll that keeps no parent field releases it.
     fn bound(&self, name: &str) -> bool {
-        (self.bindings.iter()).any(|b| {
+        (self.bindings[self.released..].iter()).any(|b| {
             b.name
                 .strip_prefix(name)
                 .is_some_and(|r| r.is_empty() || r.starts_with('.'))
@@ -1483,9 +1487,18 @@ impl Gen {
                     unreachable!()
                 };
                 let name = self.bindings[old].name.clone();
-                self.fields.retain(|&f| f != old);
+                // An unroll that keeps no parent field takes every other field out of the record, so none is written
+                // where a function reads one.
+                let keep = self.rng.chance(2) || !self.pinned.is_empty();
+                match keep {
+                    true => self.fields.retain(|&f| f != old),
+                    false => {
+                        self.fields.clear();
+                        self.released = self.bindings.len();
+                    }
+                }
                 self.field(name, *elem);
-                S::Unroll(old, self.rng.chance(2))
+                S::Unroll(old, keep)
             }
             12 => {
                 let x = *self.rng.pick(&index().calls.iter().collect::<Vec<&Inst>>());
