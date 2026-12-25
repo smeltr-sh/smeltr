@@ -112,7 +112,7 @@ fn from_yaml(text: &str) -> Result<Vec<Ecs>, String> {
 }
 
 /// Whose requirements an ECS schema's fields take.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum Requirements {
     /// ECS's own: what it requires, and its core fields recommended.

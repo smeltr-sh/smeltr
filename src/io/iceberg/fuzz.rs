@@ -84,6 +84,8 @@ const COVERED: &[&str] = &[
     "sort order named",
     "second sort order named",
     "sort order named on an open table",
+    "sort order of the destination",
+    "destination's sort order refused by its rows",
     "named table refused",
     "named table closed and opened again",
     "open record, other keys Column(\"rest\")",
@@ -1193,6 +1195,7 @@ fn spec_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
         file_interval: SHORT_INTERVAL,
         changes: TableChanges::ALL,
         partition_by: Vec::new(),
+        sort_order: Vec::new(),
         ..w.config.clone()
     };
     let mut dest = writer(&config, w.d, w.secrets, w.record, &store, w.runtime).map_err(|e| format!("{e:?}"))?;
@@ -1291,6 +1294,7 @@ fn order_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Resul
         file_interval: SHORT_INTERVAL,
         changes: TableChanges::ALL,
         partition_by: Vec::new(),
+        sort_order: Vec::new(),
         ..w.config.clone()
     };
     let mut dest = writer(&config, w.d, w.secrets, w.record, &store, w.runtime).map_err(|e| format!("{e:?}"))?;
@@ -1426,6 +1430,7 @@ fn deletes_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> R
         file_interval: SHORT_INTERVAL,
         changes: TableChanges::ALL,
         partition_by: Vec::new(),
+        sort_order: Vec::new(),
         ..w.config.clone()
     };
     // The other writer opens the table first, which creates the table. It can then be set to format version 3 before
@@ -1555,6 +1560,7 @@ fn shredded_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> 
         other_keys: OtherKeys::default(),
         changes: TableChanges::ALL,
         partition_by: Vec::new(),
+        sort_order: Vec::new(),
         ..w.config.clone()
     };
     let columns = [("doc", "variant")];
@@ -1689,6 +1695,7 @@ fn orphans_removed(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Res
         file_interval: SHORT_INTERVAL,
         changes: TableChanges::ALL,
         partition_by: Vec::new(),
+        sort_order: Vec::new(),
         ..w.config.clone()
     };
     let store = &aged.inner;
@@ -1999,6 +2006,7 @@ impl Asked {
             other_keys: OtherKeys::default(),
             changes: TableChanges::ALL,
             partition_by: partition_by.iter().map(|term| term.to_string()).collect(),
+            sort_order: Vec::new(),
             // Past any size a table asks for here, so only its properties end a file.
             max_object_bytes: 64 << 20,
             file_interval: SHORT_INTERVAL,
@@ -2337,8 +2345,20 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
         file_interval: SHORT_INTERVAL,
         changes: TableChanges::ALL,
         partition_by: Vec::new(),
+        sort_order: Vec::new(),
         ..config.clone()
     };
+    let filterable: Vec<&String> = (leaves.iter())
+        .filter(|(_, kind)| ["str", "i64", "f64", "datetime", "duration", "bytes"].contains(kind))
+        .map(|(leaf, _)| leaf)
+        .collect();
+    // The sort order of a table opened for rows that name none.
+    let default_order: Vec<String> = match rng.chance(3) {
+        true => vec![rng.pick(&filterable).to_string()],
+        false => Vec::new(),
+    };
+    // Whether every row asks for no sort order, so the destination's is not used.
+    let refuses_default = !default_order.is_empty() && rng.chance(2);
     let opened: Arc<Mutex<Opened>> = Arc::default();
     let asked = Arc::new(Mutex::new(Vec::new()));
     let open = {
@@ -2374,6 +2394,7 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
     };
     let tables = Tables {
         default: config.table.name.clone(),
+        sort_order: default_order.clone(),
         records: Records::from([(RecordOf::Route(0), record.clone())]),
         open: Box::new(open),
     };
@@ -2393,10 +2414,6 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
     let mut orders: BTreeMap<String, Vec<String>> = BTreeMap::new();
     // The tables whose rows name one only after the table holds files.
     let mut late: BTreeSet<String> = BTreeSet::new();
-    let filterable: Vec<&String> = (leaves.iter())
-        .filter(|(_, kind)| ["str", "i64", "f64", "datetime", "duration", "bytes"].contains(kind))
-        .map(|(leaf, _)| leaf)
-        .collect();
     let mut next_id = 1i64;
     // The third batch names `two` again after a batch that did not, which closed it. The first names each table.
     let plans: [&[Option<&str>]; 3] = [
@@ -2426,7 +2443,7 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
         }
         let mut rows = delivered(record, leaves, &rows);
         for (row, name) in rows.iter_mut().zip(named) {
-            if rng.chance(3) {
+            if refuses_default || rng.chance(3) {
                 let table = name.clone().unwrap_or_else(|| config.table.name.clone());
                 let held = filters.entry(table.clone()).or_default();
                 // A file written before a filter was added lacks it, so only the batch each table opens for adds any.
@@ -2436,8 +2453,10 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
                     held.extend(named.iter().cloned());
                 }
                 // Repeats aside: a column twice in an order sorts nothing more.
-                let mut sort_order: Vec<String> =
-                    (0..rng.below(3)).map(|_| rng.pick(&filterable).to_string()).collect();
+                let mut sort_order: Vec<String> = match refuses_default {
+                    true => Vec::new(),
+                    false => (0..rng.below(3)).map(|_| rng.pick(&filterable).to_string()).collect(),
+                };
                 sort_order.dedup();
                 if !sort_order.is_empty() {
                     if batch > 1 && !orders.contains_key(&table) {
@@ -2450,11 +2469,18 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
                 }
                 row.listed = Some(Arc::new(ListedColumns {
                     bloom_filters: named,
-                    sort_order,
+                    sort_order: (refuses_default || !sort_order.is_empty()).then_some(sort_order),
                 }));
             }
             row.placement = name;
             row.record_of = Some(RecordOf::Route(0));
+        }
+        // The first batch opens every table, so one whose rows named no order in it has the destination's.
+        for table in taken.keys().filter(|_| !default_order.is_empty() && !refuses_default) {
+            orders.entry(table.clone()).or_insert_with(|| {
+                reached.push("sort order of the destination".into());
+                default_order.clone()
+            });
         }
         let now =
             crate::fake::hand_over(&dest, batch, &rows).map_err(|e| format!("batch {batch} not delivered: {e:?}"))?;
@@ -2498,7 +2524,7 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
             let named = super::super::sort::ascending(&order, table_now.schema().expect("a schema"))?;
             if !super::super::sort::is_default(&table_now, &named) {
                 return Err(format!(
-                    "table {table} is not sorted by {order:?}, the first order its rows named"
+                    "table {table} is not sorted by {order:?}, the first order it was asked for"
                 ));
             }
             // The files from before an open table was given its order stay, and are marked as in none.
@@ -2512,6 +2538,10 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
                 ));
             }
             reached.push("sort order named".into());
+        } else if super::super::sort::default_id(&table_now) != 0 {
+            return Err(format!("table {table} is sorted, and nothing asked for an order"));
+        } else if refuses_default {
+            reached.push("destination's sort order refused by its rows".into());
         }
         let held: BTreeSet<String> = (table_now.properties.iter())
             .filter_map(|(key, on)| Some(key.strip_prefix(BLOOM_FILTER).filter(|_| on == "true")?.to_string()))
@@ -3391,6 +3421,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             storage: None,
         },
         partition_by: partition_by.clone(),
+        sort_order: Vec::new(),
         // Picked by the seed's number rather than drawn, so it shifts no other draw.
         format_version: if seed.is_multiple_of(4) { 3 } else { 2 },
         compression,
@@ -3460,6 +3491,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         }
         let earlier_config = IcebergDestinationConfig {
             partition_by: Vec::new(),
+            sort_order: Vec::new(),
             changes: TableChanges::ALL,
             ..config.clone()
         };

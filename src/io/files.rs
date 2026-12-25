@@ -633,6 +633,8 @@ pub struct Tables {
     pub default: String,
     /// The record types the rows have; a table is opened for the record type of the first row for it.
     pub records: Records,
+    /// The sort order of a table opened for rows that name none. Empty leaves the table's as it is.
+    pub sort_order: Vec<String>,
     pub open: Opener,
 }
 
@@ -975,7 +977,7 @@ impl Destination for FileDestination {
                 lists.push(listed.clone());
             }
         }
-        for (table, (record, lists)) in named {
+        for (table, (record, mut lists)) in named {
             let name = table.map(Arc::from);
             // Read apart, so the lock is free while a catalog is asked: a commit takes it with the table's own held.
             let opened = self.targets.open.read().get(&name).cloned();
@@ -987,6 +989,12 @@ impl Destination for FileDestination {
                 continue;
             }
             let record = record.ok_or_else(|| IoError::rejected(UNKNOWN_RECORD));
+            if !tables.sort_order.is_empty() && lists.iter().all(|l| l.sort_order.is_none()) {
+                lists.push(Arc::new(ListedColumns {
+                    sort_order: Some(tables.sort_order.clone()),
+                    ..Default::default()
+                }));
+            }
             let listed = ListedColumns::joined(&lists);
             let opened =
                 match record.and_then(|record| (tables.open)(table.unwrap_or(&tables.default), record, &listed)) {

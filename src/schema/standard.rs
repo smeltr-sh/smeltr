@@ -82,7 +82,7 @@ pub(crate) fn ocsf_releases() -> &'static [OcsfRelease] {
 }
 
 /// One OCSF class, as the dialog offers it.
-#[derive(Clone, Debug, Default, serde::Serialize)]
+#[derive(Clone, Debug, Default, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct OcsfClass {
     /// What a schema is read from by.
     pub(crate) name: String,
@@ -94,7 +94,7 @@ pub(crate) struct OcsfClass {
 }
 
 /// One OCSF profile a class takes.
-#[derive(Clone, Debug, Default, serde::Serialize)]
+#[derive(Clone, Debug, Default, serde::Serialize, schemars::JsonSchema)]
 struct OcsfProfile {
     /// What `ocsf::Cut::profiles` names it by.
     name: String,

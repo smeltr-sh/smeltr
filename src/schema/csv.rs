@@ -13,7 +13,7 @@ use crate::format::csv_scan;
 
 /// Which column holds what, each by its index from 0.
 #[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Columns {
     pub(crate) field: Option<usize>,
     #[serde(rename = "type")]

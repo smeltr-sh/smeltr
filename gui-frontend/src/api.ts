@@ -788,6 +788,8 @@ export type DestinationSettings =
       exceptions?: ExceptionsDto;
       /** The partition spec a created table takes: `host`, `day(ts)`, `bucket(16, id)`, `truncate(4, name)`. */
       partitionBy?: string[];
+      /** The columns a table is sorted by when the pipeline names no sort order, the most important first. */
+      sortOrder?: string[];
       /** The format version a created table takes. Absent is 2. */
       formatVersion?: 2 | 3;
       /** How each Parquet file compresses its columns. Absent is `zstd`. */
@@ -809,6 +811,8 @@ export type DestinationSettings =
       exceptions?: ExceptionsDto;
       /** The columns a created table is partitioned by, each a top-level column of the record. */
       partitionBy?: string[];
+      /** The columns a table is sorted by when the pipeline names no sort order, the most important first. */
+      sortOrder?: string[];
       /** How each Parquet file compresses its columns. Absent is `zstd`. */
       compression?: Compression;
       compressionLevel?: number;
@@ -2362,11 +2366,6 @@ export interface PreviewRequest {
   /** Also return these fields and rows of the output as a sample holds them (`PreviewResult.as_sample`), to save as
    * one. */
   asSample?: { rows: number[]; fields?: string[] };
-  /** Asks what may follow a `.` instead of running the sample. */
-  afterDot?: { text: string; dot: number; at: DotAt };
-  /** A capture filter at a destination to check against each route delivering there. Asked, the preview answers it
-   * instead of running a sample. */
-  captureFilter?: { text: string; destination: string };
   /** A test of this pipeline over this sample, by id: the rows are compared with it (`PreviewResult.verdict`). */
   test?: string;
 }
@@ -2382,14 +2381,16 @@ export type DotAt =
 /** What may follow a `.`: the type of what it follows, as the engine spells
  * it (absent where it does not resolve), an object's fields, and each
  * function a call there may name, with what its first parameter takes. */
-export interface DotAnswer {
+export interface Completions {
+  /** False where the dot follows no value. */
+  value: boolean;
   ty?: string;
   fields: [string, string][];
   methods: { name: string; takes: string; fits: boolean }[];
 }
 
-/** Asks what may follow the `.` at `dot` in `text`, an expression at `at`: `afterDot` over the bundle being edited. */
-export type AskAt = (at: DotAt) => (text: string, dot: number) => Promise<DotAnswer | null>;
+/** Asks what may follow the `.` at `dot` in `text`, an expression at `at`: `completions` over the bundle being edited. */
+export type AskAt = (at: DotAt) => (text: string, dot: number) => Promise<Completions | null>;
 
 export interface PreviewException {
   /** The answer the exception's kind takes. */
@@ -2449,16 +2450,13 @@ export interface PreviewResult {
   fixes?: { message: string; path: string; type: unknown }[];
   /** The record the pipeline writes. Absent when it did not compile. */
   dictionary?: DictionaryOut;
-  /** The answer to `PreviewRequest.afterDot`. Absent where the dot follows no value. */
-  after_dot?: DotAnswer;
-  /** The answer to `PreviewRequest.captureFilter`. */
-  capture_filter?: CaptureFilterCheck;
   /** What these rows make of `PreviewRequest.test`. Absent over another sample than the test's. */
   verdict?: Verdict;
   /** What compiles but is likely a mistake, each placed at its step as an error is. */
   warnings?: ApiError[];
-  /** What is likely a mistake where the pipeline reaches a Delta destination, placed as `warnings` are. */
-  delta_warnings?: ApiError[];
+  /** Each column that a step names in `__destination.sortOrder`: the step's id, the column, and its type where a Delta
+   * table's files have no lowest or highest value for it. */
+  sort_columns?: [string, string, string | null][];
   /** How many of `warnings` are where the rows break the schemas the pipeline produces. */
   schema_findings?: number;
   /** The fields the schemas the pipeline produces require or recommend and its rows lack. */
@@ -2510,22 +2508,24 @@ export function heldSession(choice: string): string | undefined {
   return choice.startsWith(HELD) ? choice.slice(HELD.length) : undefined;
 }
 
+/** How a request names `choice`: a saved sample, or a capture the caller holds. */
+function sampleOrCapture(choice?: string) {
+  const capture = choice && heldSession(choice);
+  return { sample: (!capture && choice) || null, capture: capture || null };
+}
+
 export function previewPipeline(req: PreviewRequest): Promise<PreviewResult> {
-  const capture = req.sample && heldSession(req.sample);
   return post(
     branched(inArea('/preview/pipeline')),
     {
       config: req.config,
       pipeline: req.pipeline ?? null,
-      sample: (!capture && req.sample) || null,
-      capture: capture || null,
+      ...sampleOrCapture(req.sample),
       show_internal: req.showInternal ?? false,
       filter: req.filter ?? null,
       attribution: req.attribution ?? false,
       as_sample: req.asSample ?? null,
       dictionary: true,
-      after_dot: req.afterDot ?? null,
-      capture_filter: req.captureFilter ?? null,
       test: req.test ?? null,
     },
     'quiet',
@@ -2534,16 +2534,20 @@ export function previewPipeline(req: PreviewRequest): Promise<PreviewResult> {
 
 /** What may follow the `.` at `dot` in `text`, an expression at `at` in `config`. Null where the dot follows no
  * value, or the engine could not say. */
-export async function afterDot(
-  req: Pick<PreviewRequest, 'config' | 'pipeline' | 'sample'> & {
-    text: string;
-    dot: number;
-    at: DotAt;
-  },
-): Promise<DotAnswer | null> {
-  const { text, dot, at, ...rest } = req;
-  const res = await previewPipeline({ ...rest, afterDot: { text, dot, at } });
-  return (res.ok && res.after_dot) || null;
+export async function completions({
+  sample,
+  ...asked
+}: Pick<PreviewRequest, 'config' | 'pipeline' | 'sample'> & {
+  text: string;
+  dot: number;
+  at: DotAt;
+}): Promise<Completions | null> {
+  const res = await post<{ ok: boolean } & Completions>(
+    branched(inArea('/preview/completions')),
+    { ...asked, ...sampleOrCapture(sample) },
+    'quiet',
+  );
+  return res.ok && res.value ? res : null;
 }
 
 /** How many routes delivering to a destination a capture filter there runs on, and each it passes over with why: it
@@ -2559,8 +2563,12 @@ export async function checkCaptureFilter(
   text: string,
   destination: string,
 ): Promise<CaptureFilterCheck | null> {
-  const res = await previewPipeline({ config, captureFilter: { text, destination } });
-  return (res.ok && res.capture_filter) || null;
+  const res = await post<{ ok: boolean } & CaptureFilterCheck>(
+    branched(inArea('/preview/capture-filter')),
+    { config, text, destination },
+    'quiet',
+  );
+  return res.ok ? res : null;
 }
 
 /** Whether a save would take a line breaker, asked as one is typed. Not `ok` when it would refuse it, with why, in
@@ -5172,6 +5180,8 @@ export type ConnectionsResponse = {
   iceberg: boolean;
   /** Whether any destination in `downstream` is a Delta one. */
   delta: boolean;
+  /** The destinations in `downstream` that partition the tables they create by a column's own value, by column. */
+  partitionedBy: Record<string, string[]>;
   /** Whether any destination in `downstream` creates Elasticsearch data streams. */
   dataStreams: boolean;
 };
@@ -6026,10 +6036,6 @@ export interface CertificatesDto {
   names: string[];
   /** The name the worker inside this leader reaches it by, where one runs. A supplied certificate covers it. */
   workerName: string | null;
-  /** Set when a certificate reached the leader's disk and its socket refused it.
-   * Everything above is then what the disk holds rather than what a client is
-   * shown, and only a restart closes the gap. */
-  restartRequired: boolean;
   /** Set while the entry above is not what clients are shown: a start could not serve it, so this leader serves
    * its own until a certificate is served again. Says why, and what to do. */
   unserved: string | null;

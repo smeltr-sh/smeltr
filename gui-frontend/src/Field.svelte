@@ -140,7 +140,9 @@
   {#if message}
     <span class="error" role="alert"><StateMark state="error" /> <Ticked text={message} /></span>
   {:else if warning}
-    <span class="warning" role="status"><StateMark state="warning" /> {warning}</span>
+    <span class="warning" role="status"
+      ><StateMark state="warning" /> <Ticked text={warning} /></span
+    >
   {:else if note}
     <span class="note"
       >{#if typeof note === 'string'}{note}{:else}{@render note()}{/if}</span

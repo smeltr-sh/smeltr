@@ -478,6 +478,14 @@ Where a pipeline reaches a Delta destination, a step warns about each `bool` or
 or highest value for these columns in a Delta table, so sorting by one does not
 help a query engine skip files.
 
+A step also warns about each column it names there that partitions, by its own
+value, the tables an Iceberg or Delta destination creates. Every row in a
+partition has the same value for that column. The warning names the
+destinations, because the pipeline may also write to other tables, where sorting
+by the column helps. It reads `partitionBy` alone: the leader does not see how a
+table that already exists is partitioned. A `bool` or `bytes` column that gets
+the Delta warning does not get this one too.
+
 ## Lists
 
 A page of configured objects is one list of them, built for hundreds: a

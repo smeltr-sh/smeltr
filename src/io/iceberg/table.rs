@@ -140,6 +140,7 @@ pub(crate) fn destination(
     let tables = Tables {
         default: config.table.name.clone(),
         records: records.cloned().unwrap_or_default(),
+        sort_order: config.sort_order.clone(),
         open: Box::new(open),
     };
     let files = FileConfig::new(d, config.file_interval, config.in_flight);
@@ -444,13 +445,6 @@ const SKETCHED_COLUMNS: usize = 100;
 /// (https://iceberg.apache.org/docs/latest/configuration/#write-properties).
 const DICT_SIZE_BYTES: usize = 2 << 20;
 
-/// Iceberg's default for `write.parquet.variant-inference-buffer-size`, used when a table sets none.
-const SHRED_BY_ROWS: usize = 100;
-
-/// The most columns shredding adds to a file: two for each of 300 keys, a typed column and one for the values that do
-/// not fit it. Iceberg's own writer shreds at most 300 keys of one object.
-const MOST_SHREDDED_COLUMNS: usize = 600;
-
 const FORMAT: &str = "write.format.default";
 const CODEC: &str = "write.parquet.compression-codec";
 const LEVEL: &str = "write.parquet.compression-level";
@@ -510,7 +504,7 @@ impl WriteSettings {
             options: options.build(),
             shred_by: property("write.parquet.shred-variants")
                 .filter(|v| v.eq_ignore_ascii_case("true"))
-                .map(|_| positive("write.parquet.variant-inference-buffer-size").unwrap_or(SHRED_BY_ROWS)),
+                .map(|_| positive("write.parquet.variant-inference-buffer-size").unwrap_or(parquet::SHRED_BY_ROWS)),
             row_groups: parquet::RowGroups {
                 bytes: row_group_bytes,
                 uncompressed: property("write.parquet.row-group-size-track-uncompressed")
@@ -576,9 +570,7 @@ fn create(
     let fresh = table_schema(record, &config.other_keys, None, 0, config.format_version).map_err(refused)?;
     let spec = spec_of(&config.partition_by, &fresh.schema).map_err(refused)?;
     // The rows that name the order may have a column that `record` lacks. The table is then created unsorted.
-    let order = Some(&config.listed.sort_order)
-        .filter(|columns| !columns.is_empty())
-        .and_then(|columns| sort::ascending(columns, &fresh.schema).ok());
+    let order = (config.listed.sort_order.as_ref()).and_then(|columns| sort::ascending(columns, &fresh.schema).ok());
     let mut properties = filters_on(&config.listed.bloom_filters);
     properties.extend([
         ("format-version".to_string(), config.format_version.to_string()),
@@ -1214,15 +1206,16 @@ impl IcebergCommitter {
         Ok(self.file_schema(schema)?)
     }
 
-    /// Asks the table for the bloom filters and the sort order that rows list. Both only speed a reader up, so when one
+    /// Asks the table for the bloom filters and the sort order of `listed`. Both only speed a reader up, so when one
     /// cannot be added, files are written without it and a warning says so.
     fn ask(&mut self, listed: &ListedColumns) {
         if let Err(why) = self.add_filters(&listed.bloom_filters) {
             let properties = missing_filters(&self.fit.metadata, &listed.bloom_filters);
             tracing::warn!(name: "bloom_filters_not_added", target: "destinations", destination = %self.subject, table = %self.config.table.name, properties = ?properties.keys(), error = %why, "bloom filters could not be added to an Iceberg table, so its new files are written without them; the destination tries again when it next opens the table");
         }
-        let asked = self.add_sort_order(&listed.sort_order);
-        log_asked(&self.subject, &self.config.table.name, &listed.sort_order, asked);
+        let columns = listed.sort_order.as_deref().unwrap_or_default();
+        let asked = self.add_sort_order(columns);
+        log_asked(&self.subject, &self.config.table.name, columns, asked);
         self.take_order();
     }
 
@@ -1487,14 +1480,14 @@ impl Fit {
         self.data.key(&format!("{a}/{b}/{c}/{d}{end}{name}"))
     }
 
-    /// How files written as `settings` say hold their variants shredded. Each column that shredding adds holds a
-    /// codec. A file gains only as many columns as an eighth of the destination's memory holds codecs for.
+    /// How files written as `settings` say hold their variants shredded.
     fn shredding(&self, settings: &WriteSettings) -> Option<parquet::Shredding> {
-        let codec = parquet::columns_codec_bytes(1, &settings.options).max(1);
-        settings.shred_by.map(|rows| parquet::Shredding {
+        let rows = settings.shred_by?;
+        Some(parquet::Shredding::within(
             rows,
-            columns: (self.objects.memory.most() / 8 / codec).min(MOST_SHREDDED_COLUMNS),
-        })
+            &settings.options,
+            &self.objects.memory,
+        ))
     }
 
     /// Deletes the files under the table's data and metadata locations that were last written before `before` and that
@@ -2515,6 +2508,7 @@ mod tests {
                 storage: None,
             },
             partition_by: partition_by.iter().map(|t| t.to_string()).collect(),
+            sort_order: Vec::new(),
             format_version: FORMAT_VERSION,
             compression: Compression::Zstd(3),
             in_flight: 2,
@@ -2902,7 +2896,7 @@ mod tests {
         ]);
         let columns = |names: &[&str]| ListedColumns {
             bloom_filters: names.iter().map(|n| n.to_string()).collect(),
-            sort_order: Vec::new(),
+            sort_order: None,
         };
         for evolve_schema in [true, false] {
             let fake = Arc::new(Mutex::new(Fake::default()));
@@ -2980,7 +2974,7 @@ mod tests {
     fn sorted_by(columns: &[&str]) -> ListedColumns {
         ListedColumns {
             bloom_filters: Vec::new(),
-            sort_order: columns.iter().map(|c| c.to_string()).collect(),
+            sort_order: Some(columns.iter().map(|c| c.to_string()).collect()),
         }
     }
 
@@ -2997,7 +2991,7 @@ mod tests {
         let record = st(&[("a", DataType::Str), ("b", DataType::Str)]);
         let filtered_by_a = ListedColumns {
             bloom_filters: vec!["a".into()],
-            sort_order: Vec::new(),
+            sort_order: None,
         };
         for (listed, added, denied) in [
             (filtered_by_a, "bloom_filters_added", "bloom_filters_not_added"),

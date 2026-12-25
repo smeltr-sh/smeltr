@@ -39,7 +39,7 @@ use crate::plan::fields::SourceMeta;
 use crate::sync::Mutex;
 
 /// The reader features Smeltr supports.
-const READER_FEATURES: [&str; 7] = [
+const READER_FEATURES: [&str; 8] = [
     "columnMapping",
     "deletionVectors",
     "timestampNtz",
@@ -47,6 +47,7 @@ const READER_FEATURES: [&str; 7] = [
     "v2Checkpoint",
     "vacuumProtocolCheck",
     "variantType",
+    "variantShredding",
 ];
 
 /// A Delta table's log, read for the source `config` describes.
@@ -740,6 +741,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_shredded_variant_is_read_as_the_value_it_was_before() {
+        use crate::io::parquet_variant::{shredded, tests::docs, whole};
+        let mut lake = Lake::new(json!({}), &["variantType", "variantShredding"]);
+        lake.commit(&[metadata(
+            &json!([column("id", "long"), column("body", "variant")]),
+            json!({"delta.enableVariantShredding": "true"}),
+            &[],
+        )]);
+        let ids: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
+        let body = shredded(&whole(&docs(&[r#""row 1""#, r#""row 2""#])).unwrap(), &Arrow::Utf8);
+        let add = lake.file("a.parquet", &[("id", ids), ("body", body)]);
+        lake.commit(&[add]);
+        assert_eq!(read(&mut lake.source(config(StartPosition::Earliest)), 2), [1, 2]);
+    }
+
+    #[test]
     fn a_source_that_starts_at_latest_reads_only_later_commits() {
         let mut lake = Lake::new(json!({}), &[]);
         let first = lake.rows("a.parquet", &[1]);
@@ -1308,9 +1325,9 @@ pub(crate) mod tests {
     #[test]
     fn a_table_the_source_cannot_read_is_refused_by_name() {
         let refused = |lake: &Lake, config| lake.log(config).start_files().unwrap_err();
-        let shredded = Lake::new(json!({}), &["variantShredding"]);
-        let why = refused(&shredded, config(StartPosition::Earliest));
-        assert!(why.contains("the reader feature variantShredding"), "{why}");
+        let managed = Lake::new(json!({}), &["catalogManaged"]);
+        let why = refused(&managed, config(StartPosition::Earliest));
+        assert!(why.contains("the reader feature catalogManaged"), "{why}");
         let lake = Lake::new(json!({}), &[]);
         let mut other = config(StartPosition::Earliest);
         other.fields = vec![("host".to_string(), DataType::Str)].into();

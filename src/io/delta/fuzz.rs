@@ -140,6 +140,7 @@ const COVERED: &[&str] = &[
     "reader timestampNtz",
     "reader typeWidening",
     "reader variantType",
+    "enableVariantShredding",
     "variant written as variant",
     "variant written as text",
     "mapping none",
@@ -1868,8 +1869,8 @@ fn run(seed: u64) -> Result<(), String> {
     }
     let mut sorts = Rng::seeded(seed.rotate_left(41));
     let sort_order = match sorts.chance(3) {
-        true => sort_order(&mut sorts, &record),
-        false => Vec::new(),
+        true => Some(sort_order(&mut sorts, &record)),
+        false => None,
     };
     let table = Table::new();
     let log = table.log();
@@ -2273,6 +2274,11 @@ impl Run {
             metadata["configuration"]["delta.checkpointPolicy"] = json!(policy);
             reach("checkpointPolicy");
         }
+        // Drawn from a copy, as the policy is.
+        if features.contains(&json!("variantShredding")) && Rng::seeded(self.apart.0.rotate_left(19)).chance(2) {
+            metadata["configuration"]["delta.enableVariantShredding"] = json!("true");
+            reach("enableVariantShredding");
+        }
         // Every file is then full-size, and compacted only for its deleted rows.
         if features.contains(&json!("deletionVectors")) && self.apart.chance(4) {
             metadata["configuration"]["delta.targetFileSize"] = json!("1");
@@ -2477,7 +2483,7 @@ impl Run {
                     .iter()
                     .any(|(name, t)| *name == column.name && *t == DataType::DateTime)
         });
-        let widens = (snapshot.protocol.writer_features.iter().flatten()).any(|f| f == "typeWidening")
+        let widens = snapshot.protocol.writes("typeWidening")
             && snapshot.metadata.flag("delta.enableTypeWidening") == Some(true);
         let iceberg = snapshot.metadata.flag("delta.enableIcebergCompatV2") == Some(true);
         if kept && widens && !iceberg && self.config.changes.evolve_schema && !snapshot.protocol.reads("timestampNtz") {
@@ -2488,7 +2494,7 @@ impl Run {
 
     /// Asks the open table for the sort order that the rows name. `created` says whether the open made the table.
     fn ask(&mut self, created: bool) -> Result<(), String> {
-        let columns = &self.config.listed.sort_order;
+        let columns = self.config.listed.sort_order.as_deref().unwrap_or_default();
         if columns.is_empty() {
             return Ok(());
         }
@@ -2870,7 +2876,7 @@ impl Run {
         let rng = &mut self.rng;
         let mut lines = vec![other_info(&snapshot)];
         // A column another writer may widen: one not partitioning a table that knows type widening.
-        let knows = (snapshot.protocol.writer_features.iter().flatten()).any(|f| f == "typeWidening");
+        let knows = snapshot.protocol.writes("typeWidening");
         let widenable = schema.fields.iter().position(|f| {
             let schema::Type::Primitive(p) = &f.data_type else {
                 return false;
@@ -2887,13 +2893,13 @@ impl Run {
                 .iter()
                 .position(|f| f.name == d.name && f.data_type == d.data_type())
         });
-        let vectors = (snapshot.protocol.writer_features.iter().flatten()).any(|f| f == "deletionVectors");
+        let vectors = snapshot.protocol.writes("deletionVectors");
         // A file whose rows took identity values is left out, since adding it again would give those values a second
         // time.
         let deletable: Vec<usize> = (0..self.other_files.len())
             .filter(|&i| !self.other_identity.contains_key(&file_key(&self.other_files[i], None)))
             .collect();
-        let sorts = !self.config.listed.sort_order.is_empty();
+        let sorts = self.config.listed.sort_order.is_some();
         match rng.below(12) {
             _ if sorts && self.sorts.chance(8) => {
                 reach("other sort order");
@@ -3996,6 +4002,7 @@ impl Run {
         let ours = !commit.contains(&format!(r#""engineInfo":"{OTHER}""#));
         reach(match () {
             _ if delta_read_back::far_year(&first) => "far partition year refused by delta_kernel",
+            _ if !ours && first.contains("does not have any columns") => "table of no columns refused by delta_kernel",
             _ if !ours && delta_read_back::not_allowed(&first) => "another writer's table refused by delta_kernel",
             _ => return Err(format!("delta_kernel refuses commit {version}: {first}")),
         });

@@ -579,6 +579,16 @@ impl DestinationKind {
             .map(|why| (Some("partitionBy"), why))
     }
 
+    /// The columns a table destination sorts a table by when its rows name no sort order. Empty for any other
+    /// destination.
+    pub(crate) fn sort_order(&self) -> &[String] {
+        match self {
+            DestinationKind::Iceberg(c) => &c.sort_order,
+            DestinationKind::Delta(c) => &c.sort_order,
+            _ => &[],
+        }
+    }
+
     /// Whether this destination may hold a variant with its type, as Parquet's variant or in a JSON column, and so
     /// reads its bytes (`parquet::Schema`).
     pub(crate) fn holds_native_variants(&self) -> bool {
@@ -772,6 +782,8 @@ pub struct IcebergDestinationConfig {
     /// The partition spec a created table takes, each a transform of a column: `day(ts)`, `bucket(16, id)`,
     /// `host`. An existing table's own spec is followed.
     pub partition_by: Vec<String>,
+    /// The columns to sort a table by when its rows name no sort order, the most important first.
+    pub sort_order: Vec<String>,
     /// The format version a created table takes. An existing table keeps its own.
     pub format_version: u8,
     pub compression: Compression,
@@ -796,8 +808,8 @@ pub struct IcebergDestinationConfig {
 pub struct TableChanges {
     /// Whether the destination creates the table from the route's record when the table is missing.
     pub auto_create: bool,
-    /// Whether the destination adds a column for each field of the record that the table lacks, the sort
-    /// order its rows name, and for Iceberg the bloom filters they name.
+    /// Whether the destination adds what an existing table lacks: a column for each field of the record, the sort
+    /// order, and for Iceberg the bloom filters its rows name.
     pub evolve_schema: bool,
     /// Whether the destination removes what the table no longer needs: an Iceberg table's old snapshots, a Delta
     /// table's old log entries, and either table's orphan files.
@@ -824,6 +836,8 @@ pub struct DeltaDestinationConfig {
     /// The columns a created table is partitioned by, each a top-level column of the record. An existing table's own
     /// are followed.
     pub partition_by: Vec<String>,
+    /// The columns to sort a table by when its rows name no sort order, the most important first.
+    pub sort_order: Vec<String>,
     pub compression: Compression,
     /// Parts of one file uploading at once.
     pub in_flight: usize,
