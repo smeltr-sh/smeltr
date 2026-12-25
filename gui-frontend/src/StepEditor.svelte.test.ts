@@ -65,11 +65,12 @@ it("edits a grok capture's object fields in the step itself", () => {
   });
 });
 
-it('opens on an error, stays shut while it stands, and opens again when it changes', () => {
+it('opens on an error, stays shut while it stands or comes back, and opens on another', () => {
   const steps = $state<Step[]>([
     { type: 'drop', id: 'd-1', filter: '', condition: 'nope', disabled: false },
   ]);
-  const saying = (message: string) => new Map([[steps[0], [{ message } as PreviewError]]]);
+  const saying = (...messages: string[]) =>
+    new Map([[steps[0], messages.map((message) => ({ message }) as PreviewError)]]);
   let errors = $state.raw(saying('`nope` is not a field'));
   vi.stubGlobal('localStorage', { getItem: () => '0', setItem: () => {} });
   editor = mount(StepEditor, {
@@ -92,7 +93,13 @@ it('opens on an error, stays shut while it stands, and opens again when it chang
   flushSync();
   expect(open()).toBe('false');
 
-  errors = saying('expected a condition');
+  errors = saying();
+  flushSync();
+  errors = saying('`nope` is not a field');
+  flushSync();
+  expect(open()).toBe('false');
+
+  errors = saying('`nope` is not a field', 'expected a condition');
   flushSync();
   expect(open()).toBe('true');
 });

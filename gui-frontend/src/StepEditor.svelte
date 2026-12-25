@@ -167,7 +167,6 @@
   /** Every compile error of this step, each message once. The step lists them, and a field marks the first one that
    * quotes a name in the field. */
   let stepErrorMessages = $derived([...new Set(stepErrors.map((e) => e.message))]);
-  let stepErrorText = $derived(stepErrorMessages.join('\n'));
   /** The step's first error the compiler places in its setting `field`, with where in the text it is. */
   const placedIn = (field: string) => stepErrors.find((e) => e.field === field && e.span);
   let stepWarningMessages = $derived([
@@ -196,9 +195,6 @@
   // A broken step stays bright: its error is what to read.
   let stepCounts = $derived(counts.get(step));
   let notRun = $derived(ran !== null && !ran.has(step) && stepErrors.length === 0);
-  function togglePause() {
-    onPause(isPausedAt ? null : step);
-  }
 
   // Open/closed is a per-step preference, remembered across reloads by the
   // step's own id; a step never seen before opens closed, except one just
@@ -208,18 +204,20 @@
   // card is always open, so it reads no preference.
   // svelte-ignore state_referenced_locally
   let expanded = $state(step.type !== 'if' ? loadExpanded(step.id) : true);
+  /** The compile errors the step had when it was last closed by hand. */
+  let closedOn: string[] = [];
   let patternDefinitionsOpen = $state(false);
 
   function setExpanded(value: boolean) {
     expanded = value;
+    if (!value) closedOn = stepErrorMessages;
     saveExpanded(step.id, value);
   }
 
-  // A step opens when it gets a compile error or the error's text changes.
-  // Closed by hand, it stays closed while the text stays the same. This does
-  // not overwrite the remembered preference.
+  // A step opens on a compile error that it did not have when it was last
+  // closed by hand. This does not overwrite the remembered preference.
   $effect(() => {
-    if (stepErrorText) expanded = true;
+    if (stepErrorMessages.some((m) => !closedOn.includes(m))) expanded = true;
   });
 
   $effect(() => {
@@ -609,7 +607,7 @@
       type="button"
       class="icon"
       class:active={isPausedAt}
-      onclick={togglePause}
+      onclick={() => onPause(isPausedAt ? null : step)}
       aria-label={isPausedAt ? 'Show the whole pipeline' : 'Pause the records after this step'}
       title={isPausedAt ? 'Show the whole pipeline' : 'Pause the records after this step'}
       >{isPausedAt ? '●︎' : '◎︎'}</button

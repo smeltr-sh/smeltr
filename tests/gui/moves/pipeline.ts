@@ -97,6 +97,8 @@ export type Model = {
   erred: Set<string>;
   /** The messages each step's card showed after the last move, by id. */
   shown: Map<string, string[]>;
+  /** The messages each step's card showed when it was last closed by hand, by id. */
+  closedOn: Map<string, string[]>;
   /** The errors of the steps that the last save reported as not compiling. The editor shows them in place of the
    * preview's until the next save. */
   saveNamed: Map<string, string[]> | null;
@@ -125,6 +127,7 @@ export function newModel(): Model {
     open: new Map(),
     erred: new Set(),
     shown: new Map(),
+    closedOn: new Map(),
     saveNamed: null,
     made: 0,
     sampled: false,
@@ -432,6 +435,7 @@ function relocate(model: Model, step: StepModel, to: StepModel[], index: number)
   if (from === to) return;
   // A step moved to another list gets a new card. It is open if an error still on screen names the step.
   for (const { id } of within(step)) {
+    model.closedOn.delete(id);
     if (model.shown.has(id)) model.erred.add(id);
     else model.erred.delete(id);
   }
@@ -635,6 +639,7 @@ const fold: Move = {
     await expander.click({ position: { x: 8, y: 8 } });
     model.open.set(step.id, open);
     model.erred.delete(step.id);
+    model.closedOn.set(step.id, model.shown.get(step.id) ?? []);
     return `${model.open.get(step.id) ? 'open' : 'close'} ${step.type} ${step.id}`;
   },
 };
@@ -682,6 +687,7 @@ const discard: Move = {
     // The steps put back are new to the editor, so the pause goes with the ones discarded, and each card opens as
     // remembered, or open where an error showing as it mounts names its id, which the errors from before still do.
     model.erred = new Set(model.shown.keys());
+    model.closedOn.clear();
     await page.getByRole('button', { name: 'Discard', exact: true }).click();
     model.editing = clone(model.saved);
     model.paused = null;
@@ -700,6 +706,7 @@ const reload: Move = {
     j.model.paused = null;
     j.model.erred.clear();
     j.model.shown = new Map();
+    j.model.closedOn.clear();
     j.model.saveNamed = null;
     return 'reload';
   },
@@ -716,6 +723,7 @@ const leaveAndReturn: Move = {
     j.model.paused = null;
     j.model.erred.clear();
     j.model.shown = new Map();
+    j.model.closedOn.clear();
     j.model.saveNamed = null;
     return 'leave the editor and come back';
   },
@@ -991,12 +999,12 @@ function stepErrors(model: Model): Map<string, string[]> {
 /** The id of the first step, in the editor's order, that does not compile. */
 const brokenStep = (model: Model): string | null => [...stepErrors(model).keys()][0] ?? null;
 
-/** Records the cards that errors open after a move: those of the steps whose messages differ from the ones their cards
- * showed before. The errors a save reported stand in for the preview's. */
+/** Records the cards that errors open after a move: those of the steps with a message that their cards did not show
+ * when they were last closed by hand. The errors a save reported stand in for the preview's. */
 export function noteErrors(model: Model) {
   const shown = model.saveNamed ?? stepErrors(model);
   for (const [id, messages] of shown) {
-    if (String(messages) !== String(model.shown.get(id))) model.erred.add(id);
+    if (messages.some((m) => !model.closedOn.get(id)?.includes(m))) model.erred.add(id);
   }
   model.shown = shown;
 }
