@@ -12,7 +12,6 @@
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response, Result};
 
 use crate::config_file::NoUnknownKeys;
 use crate::leader::access::{Access, Role, given_by};
@@ -23,7 +22,7 @@ use crate::leader::store::{
 use crate::leader::{accounts, blocking, sessions};
 
 use crate::leader::api;
-use crate::leader::api::gate::{AccessDto, Auth, refuse, store_unavailable_because};
+use crate::leader::api::gate::{AccessDto, Auth, store_unavailable_because};
 use crate::leader::api::key_accounts::KeyDto;
 use crate::leader::api::route_list::{Methods, Routes};
 
@@ -196,9 +195,9 @@ pub fn provider_login_of(store: &Store, user: &UserRecord) -> Result<Option<Stri
 }
 
 /// A refused account operation, answered with the status that describes it.
-impl IntoResponse for AccountError {
-    fn into_response(self) -> Response {
-        let status = match self {
+impl From<AccountError> for Refusal {
+    fn from(e: AccountError) -> Self {
+        let status = match e {
             AccountError::NoSuchUser => StatusCode::NOT_FOUND,
             AccountError::UsernameTaken
             | AccountError::LastAdministrator
@@ -209,17 +208,19 @@ impl IntoResponse for AccountError {
             | AccountError::Enabled
             | AccountError::Recovery => StatusCode::CONFLICT,
         };
-        refuse(status, &self.to_string())
+        Refusal::new(status, e.to_string())
     }
 }
 
-pub(crate) fn unavailable(e: StoreError) -> Response {
+pub(crate) fn unavailable(e: StoreError) -> Refusal {
     store_unavailable_because("an account operation could not be completed", &e)
 }
 
 /// A store call on the pool, however it fails answered as unavailable.
-pub async fn store_call<T: Send + 'static>(f: impl FnOnce() -> Result<T, StoreError> + Send + 'static) -> Result<T> {
-    Ok(blocking(f).await.map_err(unavailable)?)
+pub async fn store_call<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, StoreError> + Send + 'static,
+) -> Result<T, Refusal> {
+    blocking(f).await.map_err(unavailable)
 }
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
@@ -228,7 +229,7 @@ struct Roster {
 }
 
 /// `GET /api/accounts`: every account, however it signs in, oldest first.
-async fn list_accounts(State(auth): State<Auth>) -> Result<Envelope<Roster>> {
+async fn list_accounts(State(auth): State<Auth>) -> Result<Envelope<Roster>, Refusal> {
     let store = auth.store.clone();
     let accounts = store_call(move || {
         let roles = store.list_roles()?;
@@ -276,7 +277,7 @@ async fn create_account(
     State(auth): State<Auth>,
     actor: axum::Extension<Actor>,
     Json(request): Json<CreateRequest>,
-) -> Result<Envelope<Created>> {
+) -> Result<Envelope<Created>, Refusal> {
     let mut created = Created::default();
     match request {
         CreateRequest::Local {
@@ -307,7 +308,7 @@ async fn create_user(
     username: &str,
     display_name: &str,
     roles: Vec<String>,
-) -> Result<TemporaryPasswordDto> {
+) -> Result<TemporaryPasswordDto, Refusal> {
     let username = accounts::canonical_username(username).ok_or_else(|| {
         Refusal::invalid("a username starts with a letter and holds letters, digits, dots, dashes and underscores")
     })?;
@@ -362,7 +363,7 @@ fn shutting_down() -> Refusal {
 }
 
 /// `roles`, each named once, if every one is a role that exists.
-pub async fn known_roles(auth: &Auth, mut roles: Vec<String>) -> Result<Vec<String>> {
+pub async fn known_roles(auth: &Auth, mut roles: Vec<String>) -> Result<Vec<String>, Refusal> {
     roles.sort();
     roles.dedup();
     let store = auth.store.clone();
@@ -371,7 +372,7 @@ pub async fn known_roles(auth: &Auth, mut roles: Vec<String>) -> Result<Vec<Stri
         .iter()
         .find(|name| !existing.iter().any(|role| &role.name == *name));
     match unknown {
-        Some(unknown) => Err(Refusal::invalid(format!("there is no role named {unknown:?}")).into()),
+        Some(unknown) => Err(Refusal::invalid(format!("there is no role named {unknown:?}"))),
         None => Ok(roles),
     }
 }
@@ -393,7 +394,7 @@ async fn patch_account(
     actor: axum::Extension<Actor>,
     Path(id): Path<String>,
     Json(request): Json<PatchRequest>,
-) -> Result<Envelope<AccountDto>> {
+) -> Result<Envelope<AccountDto>, Refusal> {
     let mut changes = Vec::new();
     if let Some(name) = &request.display_name {
         let name = display_name(name).map_err(Refusal::invalid)?;
@@ -404,7 +405,7 @@ async fn patch_account(
     }
     changes.extend(request.enabled.map(AccountChange::Enabled));
     if changes.is_empty() {
-        return Err(Refusal::invalid("give at least one of displayName, enabled or roles").into());
+        return Err(Refusal::invalid("give at least one of displayName, enabled or roles"));
     }
 
     let changes: Vec<_> = changes
@@ -437,7 +438,7 @@ async fn patch_account(
 
 /// The account as it stands, for a caller that just changed it. With its username, since a client replacing its
 /// roster entry with this would otherwise lose the login name.
-pub async fn current_account(auth: &Auth, id: &str) -> Result<AccountDto> {
+pub async fn current_account(auth: &Auth, id: &str) -> Result<AccountDto, Refusal> {
     let store = auth.store.clone();
     let target = id.to_string();
     let account = store_call(move || {
@@ -455,7 +456,7 @@ async fn reset_password(
     State(auth): State<Auth>,
     actor: axum::Extension<Actor>,
     Path(id): Path<String>,
-) -> Result<Envelope<TemporaryPasswordDto>> {
+) -> Result<Envelope<TemporaryPasswordDto>, Refusal> {
     let password = accounts::generate_password();
     let store = auth.store.clone();
     let target = id.clone();
@@ -489,7 +490,7 @@ async fn revoke_sessions(
     State(auth): State<Auth>,
     actor: axum::Extension<Actor>,
     Path(id): Path<String>,
-) -> Result<Envelope<EndedSessions>> {
+) -> Result<Envelope<EndedSessions>, Refusal> {
     let event = accounts::event_for(&actor, "revoke-sessions", &id, "ok");
     let store = auth.store.clone();
     let target = id.clone();
@@ -503,7 +504,7 @@ async fn delete_account(
     State(auth): State<Auth>,
     actor: axum::Extension<Actor>,
     Path(id): Path<String>,
-) -> Result<Envelope> {
+) -> Result<Envelope, Refusal> {
     let event = accounts::event_for(&actor, "account-delete", &id, "ok");
     let store = auth.store.clone();
     let target = id.clone();
@@ -811,17 +812,14 @@ mod tests {
     /// A duplicate username and a last-administrator refusal are both conflicts; a missing account is not.
     #[test]
     fn an_account_refusal_carries_the_status_that_describes_it() {
+        assert_eq!(Refusal::from(AccountError::UsernameTaken).status, StatusCode::CONFLICT);
         assert_eq!(
-            AccountError::UsernameTaken.into_response().status(),
+            Refusal::from(AccountError::LastAdministrator).status,
             StatusCode::CONFLICT
         );
+        assert_eq!(Refusal::from(AccountError::NoSuchUser).status, StatusCode::NOT_FOUND);
         assert_eq!(
-            AccountError::LastAdministrator.into_response().status(),
-            StatusCode::CONFLICT
-        );
-        assert_eq!(AccountError::NoSuchUser.into_response().status(), StatusCode::NOT_FOUND);
-        assert_eq!(
-            AccountError::WrongAuthSource.into_response().status(),
+            Refusal::from(AccountError::WrongAuthSource).status,
             StatusCode::CONFLICT
         );
     }

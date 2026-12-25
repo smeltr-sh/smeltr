@@ -17,7 +17,7 @@ use std::time::Instant;
 use axum::body::Body;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{IntoResponse, Response, Result};
+use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use futures_util::FutureExt;
 use serde_json::{Value, json};
@@ -214,9 +214,9 @@ pub(crate) struct ConversationDto {
 
 /// What every chat route but reading one refuses first: an agent, since a conversation is its person's, and anyone
 /// while AI agents are off.
-async fn may_chat(auth: &Auth, by_agent: &Option<Extension<ByAgent>>) -> Result<()> {
+async fn may_chat(auth: &Auth, by_agent: &Option<Extension<ByAgent>>) -> Result<(), Refusal> {
     if by_agent.is_some() {
-        return Err(Refusal::forbidden("an agent cannot use its person's conversations").into());
+        return Err(Refusal::forbidden("an agent cannot use its person's conversations"));
     }
     agents_are_on(auth).await
 }
@@ -231,12 +231,12 @@ fn said(request: &Message) -> Result<String, Refusal> {
 }
 
 /// The caller's conversation `id`, or the refusal to answer with.
-async fn owned(auth: &Auth, actor: &Actor, id: &str) -> Result<ConversationRecord> {
+async fn owned(auth: &Auth, actor: &Actor, id: &str) -> Result<ConversationRecord, Refusal> {
     let store = auth.store.clone();
     let id = id.to_string();
     match store_call(move || store.conversation(&id)).await? {
         Some(c) if c.user_id == actor.id => Ok(c),
-        _ => Err(Refusal::not_found(NO_CONVERSATION).into()),
+        _ => Err(Refusal::not_found(NO_CONVERSATION)),
     }
 }
 
@@ -257,7 +257,7 @@ pub(crate) async fn start(
     by_agent: Option<Extension<ByAgent>>,
     headers: HeaderMap,
     Json(request): Json<Message>,
-) -> Result<Response> {
+) -> Result<Response, Refusal> {
     may_chat(&auth, &by_agent).await?;
     let message = said(&request)?;
     let at = now_millis();
@@ -284,7 +284,7 @@ pub(crate) async fn add_message(
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(request): Json<Message>,
-) -> Result<Response> {
+) -> Result<Response, Refusal> {
     may_chat(&auth, &by_agent).await?;
     let message = said(&request)?;
     owned(&auth, &actor, &id).await?;
@@ -302,7 +302,7 @@ pub(crate) async fn context(
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(request): Json<Restart>,
-) -> Result<Response> {
+) -> Result<Response, Refusal> {
     may_chat(&auth, &by_agent).await?;
     owned(&auth, &actor, &id).await?;
     let job = Job::Fresh {
@@ -331,7 +331,7 @@ async fn begin(
     job: Job,
     picked: Picked,
     refusal: fn(&[Turn]) -> Option<&'static str>,
-) -> Result<()> {
+) -> Result<(), Refusal> {
     let stop = Arc::new(AtomicBool::new(false));
     let slot = auth.chats.slot(id);
     let (held, store, read, flag) = (slot.clone(), auth.store.clone(), id.to_string(), stop.clone());
@@ -621,7 +621,7 @@ pub(crate) async fn list(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
     by_agent: Option<Extension<ByAgent>>,
-) -> Result<Response> {
+) -> Result<Response, Refusal> {
     may_chat(&auth, &by_agent).await?;
     let store = auth.store.clone();
     let user_id = actor.id.clone();
@@ -638,7 +638,7 @@ pub(crate) async fn list(
 
 /// `GET /api/agent/models`: the models the stored key reaches, and the administrator's, which a new conversation
 /// starts from. Asked of the provider each time, so a model it adds shows without a restart.
-pub(crate) async fn models(State(auth): State<Auth>) -> Result<Response> {
+pub(crate) async fn models(State(auth): State<Auth>) -> Result<Response, Refusal> {
     agents_are_on(&auth).await?;
     let store = auth.store.clone();
     let endpoint = store_call(move || Settings::read(store.as_ref()).map(|s| s.endpoint()))
@@ -689,21 +689,21 @@ pub(crate) async fn read(
     by_agent: Option<Extension<ByAgent>>,
     Path(id): Path<String>,
     Query(reading): Query<Reading>,
-) -> Result<Response> {
+) -> Result<Response, Refusal> {
     // The agent names the conversation it works in as `this`, so its prompt is the same in every conversation.
     let id = match &by_agent {
         Some(Extension(mark)) if id == THIS => mark.conversation.clone(),
-        Some(_) => return Err(Refusal::not_found(NO_CONVERSATION).into()),
+        Some(_) => return Err(Refusal::not_found(NO_CONVERSATION)),
         None => id,
     };
     agents_are_on(&auth).await?;
     let named = reading.named();
     // A long conversation read whole would fill the model's context again.
     if by_agent.is_some() && !named {
-        return Err(Refusal::bad_request("name the turns with from or to, or search with q").into());
+        return Err(Refusal::bad_request("name the turns with from or to, or search with q"));
     }
     if reading.q.as_deref().is_some_and(|q| q.trim().is_empty()) {
-        return Err(Refusal::bad_request("q needs a word to search for").into());
+        return Err(Refusal::bad_request("q needs a word to search for"));
     }
     let conversation = owned(&auth, &actor, &id).await?;
     let (from, to) = match named {
@@ -835,7 +835,7 @@ pub(crate) async fn stop(
     actor: Extension<Actor>,
     by_agent: Option<Extension<ByAgent>>,
     Path(id): Path<String>,
-) -> Result<Response> {
+) -> Result<Response, Refusal> {
     may_chat(&auth, &by_agent).await?;
     owned(&auth, &actor, &id).await?;
     let slot = auth.chats.slots().get(&id).cloned();
@@ -851,7 +851,7 @@ pub(crate) async fn delete(
     actor: Extension<Actor>,
     by_agent: Option<Extension<ByAgent>>,
     Path(id): Path<String>,
-) -> Result<Response> {
+) -> Result<Response, Refusal> {
     may_chat(&auth, &by_agent).await?;
     owned(&auth, &actor, &id).await?;
     let (chats, store, gone) = (auth.chats.clone(), auth.store.clone(), id.clone());

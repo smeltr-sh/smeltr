@@ -9,7 +9,6 @@
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::response::Result;
 
 use crate::core::time::now_millis;
 use crate::leader::envelope::{Envelope, Refusal};
@@ -98,7 +97,7 @@ pub async fn create_key_account(
     actor: &Actor,
     display_name: &str,
     roles: Vec<String>,
-) -> Result<AccountDto> {
+) -> Result<AccountDto, Refusal> {
     let name = self::display_name(display_name).map_err(Refusal::invalid)?;
     let roles = known_roles(auth, roles).await?;
     let id = accounts::generate_user_id();
@@ -140,10 +139,10 @@ async fn create_key(
     actor: axum::Extension<Actor>,
     Path(id): Path<String>,
     Json(request): Json<CreateKeyRequest>,
-) -> Result<Envelope<CreatedKeyDto>> {
+) -> Result<Envelope<CreatedKeyDto>, Refusal> {
     let label = label(&request.label).map_err(Refusal::invalid)?;
     if request.expires_in_days == Some(0) {
-        return Err(Refusal::invalid("a key expires in one day or more, or never").into());
+        return Err(Refusal::invalid("a key expires in one day or more, or never"));
     }
     // A fixed start, so that a person or a secret scanner can recognize a leaked key.
     let key = format!("smeltr_{}", tokens::generate_secret());
@@ -189,7 +188,7 @@ async fn revoke_key(
     State(auth): State<Auth>,
     actor: axum::Extension<Actor>,
     Path((id, key_id)): Path<(String, String)>,
-) -> Result<Envelope> {
+) -> Result<Envelope, Refusal> {
     let event = accounts::event_for(&actor, "key-revoke", &key_id, "ok");
     let store = auth.store.clone();
     let revoked = key_id.clone();
@@ -197,7 +196,7 @@ async fn revoke_key(
         return Ok(Envelope::done());
     }
     accounts::record_async(auth.store.clone(), &actor, "key-revoke", &key_id, "refused").await;
-    Err(Refusal::not_found("that account holds no such key").into())
+    Err(Refusal::not_found("that account holds no such key"))
 }
 
 /// A key's label, checked. `Err` carries the sentence to answer with.

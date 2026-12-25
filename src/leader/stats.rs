@@ -311,7 +311,7 @@ impl Stats {
             destination: None,
             warnings: Vec::new(),
         };
-        let Refusal { status, errors } = refusal.into();
+        let Refusal { status, errors, .. } = refusal.into();
         Envelope::with(empty, status, errors)
     }
 }

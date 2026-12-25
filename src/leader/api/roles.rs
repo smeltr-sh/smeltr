@@ -9,7 +9,6 @@ use std::collections::BTreeMap;
 use crate::leader::envelope::{Envelope, Refusal};
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::response::Result;
 
 use crate::config_file::{SHARED_DIR, group_subtree};
 use crate::leader::access::{ADMINISTRATOR, Level, Role};
@@ -107,7 +106,7 @@ struct Roles {
 }
 
 /// `GET /api/roles`: every role, by name.
-async fn list_roles(State(auth): State<Auth>) -> Result<Envelope<Roles>> {
+async fn list_roles(State(auth): State<Auth>) -> Result<Envelope<Roles>, Refusal> {
     let store = auth.store.clone();
     let roles = store_call(move || store.list_roles()).await?;
     Ok(Envelope::ok(Roles {
@@ -121,7 +120,7 @@ async fn put_role(
     actor: axum::Extension<Actor>,
     Path(name): Path<String>,
     Json(request): Json<PutRole>,
-) -> Result<Envelope<RoleDto>> {
+) -> Result<Envelope<RoleDto>, Refusal> {
     let role = role_of(name, request).map_err(Refusal::invalid)?;
     let event = accounts::event_for(&actor, "role-put", &role.name, "ok");
     let store = auth.store.clone();
@@ -135,10 +134,12 @@ async fn delete_role(
     State(auth): State<Auth>,
     actor: axum::Extension<Actor>,
     Path(name): Path<String>,
-) -> Result<Envelope> {
+) -> Result<Envelope, Refusal> {
     if name == ADMINISTRATOR {
         accounts::record_async(auth.store.clone(), &actor, "role-delete", &name, "refused").await;
-        return Err(Refusal::conflict("the administrator role is built in and cannot be deleted").into());
+        return Err(Refusal::conflict(
+            "the administrator role is built in and cannot be deleted",
+        ));
     }
     let event = accounts::event_for(&actor, "role-delete", &name, "ok");
     let store = auth.store.clone();
@@ -147,7 +148,7 @@ async fn delete_role(
         return Ok(Envelope::done());
     }
     accounts::record_async(auth.store.clone(), &actor, "role-delete", &name, "refused").await;
-    Err(Refusal::not_found("there is no role by that name").into())
+    Err(Refusal::not_found("there is no role by that name"))
 }
 
 /// The role `request` describes under `name`, checked. `Err` carries the sentence to answer with.

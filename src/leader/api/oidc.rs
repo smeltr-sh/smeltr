@@ -455,7 +455,7 @@ pub(crate) async fn offered(State(auth): State<Auth>) -> Response {
             offered: settings.is_some(),
         })
         .into_response(),
-        Err(e) => store_unavailable_because("the OIDC settings could not be read", &e),
+        Err(e) => store_unavailable_because("the OIDC settings could not be read", &e).into_response(),
     }
 }
 

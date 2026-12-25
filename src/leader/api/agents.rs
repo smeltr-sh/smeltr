@@ -11,7 +11,6 @@
 use axum::Json;
 use axum::extract::{Extension, Query, State};
 use axum::http::StatusCode;
-use axum::response::Result;
 
 use crate::config_file::{SHARED_DIR, group_subtree};
 use crate::leader::access::{AgentPermissions, ByAgent};
@@ -76,11 +75,11 @@ fn too_long(instructions: &str) -> Option<String> {
 pub(crate) const AGENTS_ARE_OFF: &str = "AI agents are not turned on";
 
 /// Refuses while AI agents are off.
-pub(crate) async fn agents_are_on(auth: &Auth) -> Result<()> {
+pub(crate) async fn agents_are_on(auth: &Auth) -> Result<(), Refusal> {
     let store = auth.store.clone();
     match store_call(move || model::on(store.as_ref())).await? {
         true => Ok(()),
-        false => Err(Refusal::conflict(AGENTS_ARE_OFF).into()),
+        false => Err(Refusal::conflict(AGENTS_ARE_OFF)),
     }
 }
 
@@ -88,7 +87,7 @@ pub(crate) async fn agents_are_on(auth: &Auth) -> Result<()> {
 pub(crate) async fn get_permissions(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
-) -> Result<Envelope<AgentPermissions>> {
+) -> Result<Envelope<AgentPermissions>, Refusal> {
     let store = auth.store.clone();
     let permissions = store_call(move || store.agent_permissions_of(&actor.id)).await?;
     Ok(Envelope::ok(permissions))
@@ -100,9 +99,9 @@ pub(crate) async fn put_permissions(
     actor: Extension<Actor>,
     by_agent: Option<Extension<ByAgent>>,
     Json(permissions): Json<AgentPermissions>,
-) -> Result<Envelope<AgentPermissions>> {
+) -> Result<Envelope<AgentPermissions>, Refusal> {
     if by_agent.is_some() {
-        return Err(Refusal::forbidden(OWN_PERMISSIONS).into());
+        return Err(Refusal::forbidden(OWN_PERMISSIONS));
     }
     agents_are_on(&auth).await?;
     if let Some(area) = permissions
@@ -110,7 +109,9 @@ pub(crate) async fn put_permissions(
         .keys()
         .find(|a| *a != SHARED_DIR && group_subtree(a).is_err())
     {
-        return Err(Refusal::invalid(format!("{area:?} is neither {SHARED_DIR} nor a worker group id")).into());
+        return Err(Refusal::invalid(format!(
+            "{area:?} is neither {SHARED_DIR} nor a worker group id"
+        )));
     }
     let event = accounts::event_for(&actor, "agent-permissions-put", &actor.id, "ok");
     let store = auth.store.clone();
@@ -138,7 +139,7 @@ pub(crate) struct PutInstructions {
 pub(crate) async fn get_instructions(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
-) -> Result<Envelope<InstructionsDto>> {
+) -> Result<Envelope<InstructionsDto>, Refusal> {
     let store = auth.store.clone();
     let instructions = store_call(move || {
         Ok(InstructionsDto {
@@ -156,13 +157,13 @@ pub(crate) async fn put_instructions(
     actor: Extension<Actor>,
     by_agent: Option<Extension<ByAgent>>,
     Json(PutInstructions { instructions }): Json<PutInstructions>,
-) -> Result<Envelope> {
+) -> Result<Envelope, Refusal> {
     if by_agent.is_some() {
-        return Err(Refusal::forbidden(NO_AGENT_INSTRUCTS).into());
+        return Err(Refusal::forbidden(NO_AGENT_INSTRUCTS));
     }
     agents_are_on(&auth).await?;
     if let Some(why) = too_long(&instructions) {
-        return Err(Refusal::invalid(why).into());
+        return Err(Refusal::invalid(why));
     }
     let event = accounts::event_for(&actor, "agent-instructions-put", &actor.id, "ok");
     let store = auth.store.clone();
@@ -213,7 +214,7 @@ pub(crate) async fn web_page(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
     Query(WebPageQuery { url, from }): Query<WebPageQuery>,
-) -> Result<Envelope<WebPage>> {
+) -> Result<Envelope<WebPage>, Refusal> {
     agents_are_on(&auth).await?;
     let store = auth.store.clone();
     let permitted = store_call(move || {

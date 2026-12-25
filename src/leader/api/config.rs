@@ -2928,7 +2928,7 @@ async fn get_file(AxPath((area, within)): AxPath<(String, String)>, Query(q): Qu
             commit: Some(commit),
         }),
         Err(e) => {
-            let Refusal { status, errors } = e;
+            let Refusal { status, errors, .. } = e;
             let body = File {
                 path,
                 ..File::default()
