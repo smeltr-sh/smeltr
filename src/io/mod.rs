@@ -496,6 +496,26 @@ pub trait Source: Send {
         false
     }
 
+    /// Whether it holds memory borrowed from the sources' bank that another source has a claim waiting for. The default
+    /// is no: a source that borrows none keeps nobody waiting.
+    fn wanted(&self) -> bool {
+        false
+    }
+
+    /// Gives back the memory of what it holds and has not handed over, asked while it is blocked and
+    /// [`wanted`](Self::wanted). `undeliverable` says a destination it sends to is down, so what only this worker holds
+    /// is lost rather than kept. By default the source is opened again.
+    fn give_back(&mut self, _undeliverable: bool) -> Result<GivenBack, IoError> {
+        Ok(GivenBack::Reopen)
+    }
+
+    /// The batches in `given_up`, each with how many rows of it, will not be delivered as read: a destination that is
+    /// down gave them up. The source reads them again, has their sender send them again, or loses them. None of them
+    /// is ever in a [`commit`](Self::commit) before this. By default the source is opened again.
+    fn read_again(&mut self, _given_up: &[(BatchId, u64)]) -> Result<GivenBack, IoError> {
+        Ok(GivenBack::Reopen)
+    }
+
     /// Records the source let go before they were read, since the last call: ones a sender could not be made to wait
     /// for, which arrived while the source had no room. The default is none: a source that can wait never lets go.
     fn take_dropped(&mut self) -> u64 {
@@ -602,6 +622,15 @@ pub trait Source: Send {
     fn serve(&mut self) -> Result<(), IoError> {
         Ok(())
     }
+}
+
+/// What became of records a source gave back, or that a destination gave up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GivenBack {
+    /// They come again once the source is closed and opened from what it committed.
+    Reopen,
+    /// The source goes on as it is. It lost this many records, which nothing can send again.
+    Lost(u64),
 }
 
 /// Fills a source's batches on transform threads (`design doc, Runtime stages`). Each batch is its id's: the source

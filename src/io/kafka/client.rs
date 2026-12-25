@@ -885,6 +885,9 @@ pub(super) struct Slot {
     /// what it read without holding the list. Declared before what a fill queue's callback touches, so a slot that goes
     /// with its fill queues open closes them first.
     fill_queues: Mutex<Arc<Vec<Arc<FillQueue>>>>,
+    /// How many times it was sent back to what it committed ([`Slot::read_again`]). A fill begun before the last takes
+    /// from no further fill queue.
+    sent_back: AtomicUsize,
     /// Where the next fill starts among `fill_queues`, so fills spread over them.
     next_fill: AtomicUsize,
     /// Wakes the threads that fill this source, once the runtime names them ([`crate::io::Fill::wake_with`]).
@@ -961,6 +964,7 @@ impl Slot {
             seq,
             count: fill_queues.max(1),
             fill_queues: Mutex::new(Arc::new(Vec::new())),
+            sent_back: AtomicUsize::new(0),
             next_fill: AtomicUsize::new(0),
             fillers: OnceLock::new(),
             about: tracing::Span::current(),
@@ -1090,6 +1094,21 @@ impl Slot {
             .lose(&TopicPartition::new(Arc::from(topic), partition));
     }
 
+    /// Sends every partition it owns back to where it last committed: what its batches read and what its fill queues
+    /// left is forgotten, and each partition waits to be placed again (`KafkaSource::place_held`).
+    pub(super) fn read_again(&self) {
+        let owned = {
+            let mut state = self.lock();
+            state.unplaced = state.owned.clone();
+            state.exhausted.clear();
+            self.sent_back.fetch_add(1, Ordering::Release);
+            state.owned.clone()
+        };
+        for (topic, partition) in owned {
+            self.forget(&topic, partition);
+        }
+    }
+
     /// How many records its fill queues' fills left for the next.
     pub(super) fn left(&self) -> usize {
         self.fill_queues().iter().map(|s| s.queue.lock().left.len()).sum()
@@ -1103,6 +1122,7 @@ impl Slot {
             return None;
         }
         Some(View {
+            sent_back: self.sent_back.load(Ordering::Acquire),
             // Each fill counts references to its own copy: fills sharing one would contend on its count on every record.
             names: self
                 .topics
@@ -1126,6 +1146,8 @@ impl Slot {
 
 /// What one fill reads of its source's state, taken once under the slot's lock.
 struct View {
+    /// The slot's count when the fill began.
+    sent_back: usize,
     /// Its topics, to name each record's by.
     names: Vec<Arc<str>>,
     keep_headers: bool,
@@ -1470,6 +1492,10 @@ impl Routes {
             let Some(mut queue) = fill_queues[(start + i) % fill_queues.len()].queue.try_lock() else {
                 continue;
             };
+            // Read under the fill queue's lock, which `Slot::read_again` takes after it counts.
+            if slot.sent_back.load(Ordering::Acquire) != view.sent_back {
+                break;
+            }
             let read = fill_from(&mut queue, slot, &view, &mut out, max_rows, max_bytes);
             // Recorded before the fill queue is let go, so a revoke that waits for it forgets what this fill read.
             if !read.is_empty() {
@@ -3743,6 +3769,58 @@ mod tests {
             Arc::ptr_eq(&second.client, &client),
             "a source opened later attaches to the resized client"
         );
+    }
+
+    /// Asked to read again, a source reads on from what it committed, in the group all the while: what it had read past
+    /// that comes again, and nothing it read before commits.
+    #[test]
+    fn a_source_asked_to_read_again_reads_on_from_its_commit() {
+        use super::super::tests::produce_to;
+        use crate::io::Source;
+        let topic = "again-topic";
+        let mock = rdkafka::mocking::MockCluster::new(1).unwrap();
+        mock.create_topic(topic, 1, 1).unwrap();
+        produce_to(&mock, topic, 0, 6);
+        let config = KafkaSourceConfig {
+            brokers: mock.bootstrap_servers(),
+            group_id: "again-group".to_string(),
+            topics: vec![topic.to_string()],
+            start: StartPosition::Earliest,
+            ..config(&[topic])
+        };
+        let mut source =
+            super::super::KafkaSource::open(&config, None, &Default::default(), &Arc::new(Clients::default())).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let read = |source: &mut super::super::KafkaSource, rows: usize| {
+            let (mut offsets, mut batches) = (Vec::new(), Vec::new());
+            while offsets.len() < rows {
+                assert!(Instant::now() < deadline, "read {offsets:?} of {rows}");
+                let batch = crate::io::next_batch_id();
+                let polled = source.poll_batch(batch, rows - offsets.len(), 1 << 20, Duration::from_millis(100));
+                offsets.extend(polled.unwrap().iter().map(|r| r.int("__source.offset").unwrap()));
+                batches.push(batch);
+            }
+            (offsets, batches)
+        };
+        let (first, committed) = read(&mut source, 2);
+        assert_eq!(first, [0, 1]);
+        source.commit(&committed).unwrap();
+        // The commit is answered by the client's thread, and what is read again starts at the last to land.
+        while source.slot.lock().commit_results.is_empty() {
+            assert!(Instant::now() < deadline, "the commit was never answered");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (second, given_up) = read(&mut source, 3);
+        assert_eq!(second, [2, 3, 4]);
+
+        let owned = source.assigned_partitions();
+        assert_eq!(
+            source.read_again(&[(given_up[0], 3)]).unwrap(),
+            crate::io::GivenBack::Lost(0)
+        );
+        assert_eq!(source.assigned_partitions(), owned, "it stays in the group");
+        source.commit(&given_up).unwrap();
+        assert_eq!(read(&mut source, 4).0, [2, 3, 4, 5]);
     }
 
     /// A revoke leaves nothing of the partition uncommitted, so a resize does not wait on it.

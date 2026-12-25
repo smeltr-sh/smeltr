@@ -132,8 +132,8 @@ impl Transform {
     /// full queue waits for room, and its reader is told once the wait has become a stall.
     fn take_from(&mut self, i: usize) -> Option<Turn> {
         let destinations = &self.destinations;
-        let take_room = |dest: DestId, rows: &[OwnedRecord]| match destinations.iter().find(|d| d.id == dest) {
-            Some(d) => d.destination.try_take(rows),
+        let take_room = |w: &Waiting, rows: &[OwnedRecord]| match destinations.iter().find(|d| d.id == w.dest) {
+            Some(d) => d.destination.try_take(rows, w.since.elapsed()),
             None => Ok(Some(MemoryGrant::nothing())),
         };
         match self.lanes[i].take_parked(take_room) {
@@ -400,7 +400,10 @@ impl Transform {
                 let bytes = crate::io::held_bytes(&these);
                 let room = match taken.take_if(|r| r.bytes == bytes) {
                     Some(r) => Ok(Some(r.grant)),
-                    None => self.destinations[i].destination.try_take(&these),
+                    None => {
+                        let waited = waiting_since.map_or(Duration::ZERO, |since| since.elapsed());
+                        self.destinations[i].destination.try_take(&these, waited)
+                    }
                 };
                 let grant = match room {
                     Ok(Some(grant)) => grant,
@@ -627,6 +630,7 @@ impl Transform {
                     batch,
                     rows,
                     left: dlqs,
+                    since: std::time::Instant::now(),
                 };
                 if let Some(s) = self.offer_salvage(s) {
                     self.salvage.push(s);
@@ -694,7 +698,7 @@ impl Transform {
                 continue;
             };
             let handle = &mut self.destinations[slot].destination;
-            let grant = match handle.try_take(&rows) {
+            let grant = match handle.try_take(&rows, s.since.elapsed()) {
                 Ok(Some(grant)) => grant,
                 Ok(None) => {
                     still.push(dlq);

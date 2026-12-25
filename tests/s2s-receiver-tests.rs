@@ -17,7 +17,7 @@ use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     HecReceiverConfig, Receiver, ReceiverConfig, S2sReceiverConfig, SecretRef, SourceConfig, SourceKind, Tls,
 };
-use smeltr::io::{Source, SourceRecord, build_source};
+use smeltr::io::{GivenBack, Source, SourceRecord, build_source};
 use smeltr::plan::fields::SourceMeta;
 
 const TOKEN: &str = "0d2a5f6c-4b1e-4c3a-9f7d-2e8b6a1c5d40";
@@ -276,6 +276,27 @@ fn an_id_is_acked_once_every_record_holding_its_bytes_is_committed() {
     assert!(forwarder.silent());
     commit(&mut source, &second);
     assert_eq!(forwarder.ack(), (3, 4));
+}
+
+/// Records a destination gave up are sent again by a forwarder that waits on acks: its connection closes, and nothing
+/// is lost. A forwarder that asked for no acks sends nothing again, so its records are lost, and counted.
+#[test]
+fn records_given_up_come_again_only_from_a_forwarder_that_waits_on_acks() {
+    for (acks, lost) in [(true, 0), (false, 1)] {
+        let at = free_loopback();
+        let mut source = receiver(at, None, None, &mut HeldSecrets::default());
+        let mut forwarder = Forwarder::connect(at);
+        forwarder.open(acks, false);
+        forwarder.info(None, false);
+        let mut v4 = V4::default();
+        v4.channel(1, "source::/var/log/app.log", "host::web-1", "sourcetype::app")
+            .chunk(1, 2, b"given up\n", false);
+        forwarder.send(&v4.0);
+        let polled = poll_rows(&mut source, 1, 1);
+        let answer = source.read_again(&[(polled.ids[0], 1)]).unwrap();
+        assert_eq!(answer, GivenBack::Lost(lost), "with acks {acks}");
+        assert_eq!(forwarder.closed(), acks, "with acks {acks}");
+    }
 }
 
 /// A forwarder whose window holds only a line no ack covers until it ends sends heartbeats close together, waiting on

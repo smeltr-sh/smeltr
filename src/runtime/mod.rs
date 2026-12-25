@@ -215,6 +215,10 @@ pub struct Reader {
     /// Asked before each poll: whether the source should copy its records' headers. Never, until
     /// [`Reader::with_headers`] says otherwise.
     wants_headers: Box<dyn Fn() -> bool + Send>,
+    /// Whether a destination the source sends to is down. Never, until [`Reader::with_down`] says otherwise.
+    destination_down: Box<dyn Fn() -> bool + Send>,
+    /// Batches a destination gave up, with how many rows, until the source is asked to read them again.
+    given_up: Vec<(BatchId, u64)>,
     /// The lane transform threads fill this source's batches in, and the most bytes in one batch.
     lane: Option<(Arc<Lane>, usize)>,
     /// Where transform threads take room to fill this source's batches, when they fill them.
@@ -316,6 +320,8 @@ struct Salvage {
     rows: Vec<OwnedRecord>,
     /// The DLQs that have not taken them yet.
     left: Vec<DestId>,
+    /// When they were refused.
+    since: std::time::Instant,
 }
 
 /// One source's side of transform: the facts every batch of its records is run against, and what is parked waiting to
@@ -382,7 +388,7 @@ impl Lane {
     /// and so does everything behind it. A batch too large for it is taken, to be handed over in parts.
     fn take_parked(
         &self,
-        take_room: impl Fn(DestId, &[OwnedRecord]) -> Result<Option<MemoryGrant>, TooLarge>,
+        take_room: impl Fn(&Waiting, &[OwnedRecord]) -> Result<Option<MemoryGrant>, TooLarge>,
     ) -> ParkedTake {
         let mut parked = self.parked.lock();
         let Some(front) = parked.retry.front() else {
@@ -392,7 +398,7 @@ impl Lane {
             return ParkedTake::Held;
         }
         let room = match front.waiting {
-            Some(w) => match take_room(w.dest, front.waiting_rows(&w)) {
+            Some(w) => match take_room(&w, front.waiting_rows(&w)) {
                 Ok(None) => return ParkedTake::Waiting(w),
                 Ok(Some(grant)) => Some(Room { bytes: w.bytes, grant }),
                 Err(TooLarge { .. }) => None,
@@ -400,6 +406,15 @@ impl Lane {
             None => None,
         };
         ParkedTake::Batch(Box::new(parked.retry.pop_front().expect("front was just seen")), room)
+    }
+
+    /// Whether what the lane reads next waits on `dest`: the destination its oldest parked batch has no room at, or any
+    /// it sends to while no batch waits for room.
+    pub(crate) fn waits_on(&self, dest: DestId) -> bool {
+        match self.parked.lock().retry.front().and_then(|u| u.waiting) {
+            Some(waiting) => waiting.dest == dest,
+            None => self.destinations.contains(&dest),
+        }
     }
 
     /// Record that the reader has been told, if the oldest parked batch is still the one waiting on `dest` since

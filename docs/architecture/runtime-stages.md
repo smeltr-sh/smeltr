@@ -93,12 +93,14 @@ is read again from its start.
 
 A receiver answers a request once it is in the inbox, so a sender never waits
 on a destination; a stop delivers what the inbox holds, and a crash loses
-it. Set to answer after delivery, it answers once every batch holding the
+it. It is also lost when a destination that is down
+[gives back its memory](#queues-are-the-memory-budget). Set to answer after delivery, it answers once every batch holding the
 request's records is done, and a protocol whose answer is its acknowledgement
 always does. An S2S receiver is the exception for one case. A Splunk forwarder
 sends no more of a line while its window, the bytes it has sent and not had
 acknowledged, is full, so the receiver acknowledges a line longer than the
-window before the line ends, and a stop or crash before then loses it. A
+window before the line ends, and a stop, a crash or a destination giving back
+its memory before then loses it. A
 receiver counts everything it holds against one ceiling.
 
 ## Reader
@@ -227,6 +229,30 @@ with room for its own sending. Pacing keeps each queue to its share of
 its bank, so a busy destination takes what idle ones leave. A delivery
 unit too large for its account goes in parts that fit; a record too large alone
 meets the `Unprocessable` answer.
+
+A source or destination that is down gives back what it borrowed once another
+account's claim waits on its bank, and keeps its reserve. So an outage
+never stops another source or destination for good. A source is down while it is blocked. A
+destination is down once it has failed, and taken no records, for its stall
+threshold. Its queue then stays within its reserve. An empty queue still takes
+one delivery unit, whatever its size, to try the destination. A queue makes a
+claim once a batch has waited the stall threshold for room. Records that a
+destination has refused and kept for its stall threshold are given up too.
+
+What happens to records given up depends on who else has them:
+
+| source | its records |
+|---|---|
+| Kafka | it reads again from its last commit, and keeps its membership |
+| object, API or SQL source | it closes, and reads again from its last progress; a single-worker source waits for the leader to assign it again |
+| receiver whose sender waits for an answer | the sender hears busy, or its connection closes, and it sends them again |
+| receiver that answers on receipt, and smeltr's own logs and metrics | they are lost, counted, and logged as an error |
+
+A record is lost only when the worker held the only copy, which a restart
+would lose too. There are two costs. A source reads again everything it had
+not committed, so a destination that is up can get a record twice. If an
+outage ends just after records are lost, keeping them would have delivered
+them.
 
 When a destination maintains its table, the worker takes a third bank out of
 what the egress queues would share. Only table maintenance uses it. So

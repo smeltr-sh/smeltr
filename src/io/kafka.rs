@@ -933,6 +933,13 @@ impl Source for KafkaSource {
         Ok(())
     }
 
+    /// Reads on from what it committed, in place: closing it would take its topics out of the group.
+    fn read_again(&mut self, _given_up: &[(BatchId, u64)]) -> Result<super::GivenBack, IoError> {
+        self.slot.read_again();
+        self.slot.sync(&self.consumer(), &self.slot.lock())?;
+        Ok(super::GivenBack::Lost(0))
+    }
+
     /// Pauses every partition this source owns, and each one the group assigns while blocked. The client keeps
     /// polling, so a block is not an eviction and a rebalance.
     fn block(&mut self) -> Result<(), IoError> {
@@ -3693,7 +3700,7 @@ mod tests {
         let row = vec![OwnedRecord::from(&OutgoingRecord::new(&value))];
         mock.broker_down(1).unwrap();
         let mut handed = 0;
-        while let Some(room) = egress.try_take(&row).unwrap() {
+        while let Some(room) = egress.try_take(&row, Duration::ZERO).unwrap() {
             egress.send(handed, row.clone(), room, &to).unwrap();
             handed += 1;
             assert!(handed < 10_000, "the egress queue never filled");

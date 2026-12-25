@@ -3,12 +3,12 @@
 use super::{assigned, capture, child, memory};
 use crate::config_file::{Broken, LoadedSystem};
 use crate::core::buffer::MemoryBudget;
-use crate::core::id::SourceId;
+use crate::core::id::{DestId, SourceId};
 use crate::heartbeat::{self, PartitionRef};
 use crate::io::{IoError, Opener};
 use crate::memory_bank::{MemoryAccount, MemoryBank};
 use crate::metrics::{Metrics, MetricsHandle};
-use crate::runtime::egress::Egress;
+use crate::runtime::egress::{Egress, EgressHandle};
 use crate::runtime::handoff::{Acks, BlockCause, Ready};
 use crate::runtime::{Depth, DestinationTarget, Lane, Reader, Transform};
 use crate::sync::Mutex;
@@ -352,6 +352,8 @@ struct Shared {
     sources: Arc<MemoryBank>,
     /// The folder the deployment's sources keep their ledgers in.
     ledgers: std::path::PathBuf,
+    /// Every destination's egress queue.
+    queues: Vec<(DestId, EgressHandle)>,
     /// The Kafka clients the deployment's Kafka sources share: one for each client configuration.
     kafka: Arc<crate::io::kafka::Clients>,
 }
@@ -441,7 +443,10 @@ fn spawn_reader(
     };
     let metrics = MetricsHandle::new(shared.registry.clone(), &thread_id);
     let (reader, lane, acks) = crate::runtime::lane(topology, of, shared.ready.clone(), depth, metrics);
-    let reader = reader.with_refusals(shared.refusals.clone());
+    let reader = reader.with_refusals(shared.refusals.clone()).with_down({
+        let (shared, lane) = (shared.clone(), lane.clone());
+        move || (shared.queues.iter()).any(|(id, queue)| lane.waits_on(*id) && queue.is_down())
+    });
     let handle = crate::sync::spawn(format!("smeltr-{thread_id}"), {
         let (lane, stop, report) = (lane.clone(), stop.clone(), report.clone());
         move || run_reader_loop(reader, lane, acks, stop, report, batch_bytes)
@@ -624,6 +629,7 @@ pub(crate) fn deploy(
         assigned: assigned.clone(),
         sources: source_bank.clone(),
         ledgers: ledgers.clone(),
+        queues: egress.iter().map(|e| (e.id(), e.handle())).collect(),
         // Each Kafka source has a fill queue for each transform thread that fills its batches.
         kafka: Arc::new(crate::io::kafka::Clients::with_fill_queues(thread_limit)),
     });

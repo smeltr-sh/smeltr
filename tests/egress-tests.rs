@@ -57,7 +57,7 @@ impl Handle {
         &self,
         rows: &[OwnedRecord],
     ) -> Result<Option<smeltr::memory_bank::MemoryGrant>, smeltr::memory_bank::TooLarge> {
-        self.egress.try_take(rows)
+        self.egress.try_take(rows, Duration::ZERO)
     }
 
     /// Everything that came back since the last look, sorted into completions and blocks for held refusals.
@@ -2015,4 +2015,61 @@ fn a_delivery_unit_answered_before_its_send_returns_is_answered_once() {
     batches.sort_unstable();
     assert_eq!(batches, (0..n).collect::<Vec<_>>());
     assert!(completions_within(&mut h, SETTLED).is_empty(), "each answered once");
+}
+
+/// A destination that is down gives back what it borrowed once another destination has waited out its stall threshold
+/// for room, and keeps what its reserve holds. Until then it keeps all of it.
+#[test]
+fn a_down_destination_gives_back_what_another_waits_for() {
+    const STALL_AFTER: Duration = Duration::from_millis(200);
+    const ROW: usize = 1000;
+    let unit = smeltr::io::held_bytes(&[OwnedRecord::from(&OutgoingRecord::new(&[0; ROW]))]);
+    let bank = MemoryBank::new(unit * 6);
+    let start = |id, dest: &FakeDestination| {
+        Egress::start(
+            DestId::new(id),
+            "d",
+            Box::new(dest.clone()),
+            STALL_AFTER,
+            BUDGET,
+            bank.open(unit),
+            metrics(),
+        )
+    };
+    let (down, up) = (FakeDestination::new(), FakeDestination::new());
+    down.fail_next_sends(usize::MAX);
+    let (down_stage, up_stage) = (start(0, &down), start(1, &up));
+    let mut to_down = Handle::of(&down_stage);
+    let to_up = Handle::of(&up_stage);
+    for batch in 0..5 {
+        hand(&mut to_down, batch, &[OutgoingRecord::new(&[0; ROW])]);
+    }
+    let wants: Vec<OwnedRecord> = (0..3)
+        .map(|_| OwnedRecord::from(&OutgoingRecord::new(&[1; ROW])))
+        .collect();
+    std::thread::sleep(STALL_AFTER * 2);
+    assert!(
+        to_up.try_take(&wants).unwrap().is_none(),
+        "the down one borrowed the bank"
+    );
+    assert!(
+        !to_down.acks.drain().iter().any(|r| matches!(r, Report::GivenUp { .. })),
+        "nobody has waited long enough to claim"
+    );
+
+    let mut given_up = Vec::new();
+    wait_until("the healthy destination to have room", timeout(), || {
+        let room = to_up.egress.try_take(&wants, STALL_AFTER).unwrap();
+        given_up.extend(to_down.acks.drain().into_iter().filter_map(|r| match r {
+            Report::GivenUp { batch, rows } => Some((batch, rows)),
+            _ => None,
+        }));
+        room.is_some()
+    });
+    given_up.sort_unstable();
+    assert_eq!(
+        given_up,
+        [(1, 1), (2, 1), (3, 1), (4, 1)],
+        "all but what its reserve holds"
+    );
 }

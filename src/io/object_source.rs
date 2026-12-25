@@ -1062,6 +1062,10 @@ impl Source for ObjectSource {
         self.receive_error.clone()
     }
 
+    fn wanted(&self) -> bool {
+        self.account.wanted()
+    }
+
     /// What the objects hold outside their readers: the rows the reader has not yet handed out, and what each fetch has
     /// queued and holds besides.
     fn held_bytes(&self) -> Option<u64> {
