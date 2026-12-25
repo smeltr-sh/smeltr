@@ -56,7 +56,7 @@
           },
           {
             "text": "Scripts that read `restartRequired` from `/api/settings/tls` or a route under it: remove that check, because the field is gone. The leader now presents a new certificate as soon as it saves it, so a new certificate never needs a restart.",
-            "prs": [1932]
+            "prs": [1957]
           },
           {
             "text": "Scripts that send JSON to the leader's API: before you upgrade, check that nothing but whitespace follows the JSON in a request body. The leader now refuses a request with anything else there. Before, it ignored the extra text.",
