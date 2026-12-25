@@ -377,7 +377,7 @@ pub(crate) fn input(log: &Log, root: &Location, live: &Live, held: &mut MemoryGr
 /// (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#deletion-vector-format).
 fn deleted_rows(log: &Log, root: &Location, dv: &DeletionVector) -> Result<RoaringTreemap, String> {
     let unread = |why: &str| format!("the deletion vector {:?} {why}", dv.path_or_inline_dv);
-    let size = u32::try_from(dv.size_in_bytes).map_err(|_| unread("has a size no vector has"))?;
+    let size = u32::try_from(dv.size_in_bytes).map_err(|_| unread("has an invalid size"))?;
     let mut held = log.grant();
     let serialized = match dv_file(root, dv)? {
         None => {
