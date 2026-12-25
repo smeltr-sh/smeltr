@@ -189,7 +189,7 @@ impl DeltaMaintainer {
         // Files merged from sorted files are in order from one to the next, so they are clustered. Any other file names no
         // provider, so that another engine can still cluster it.
         let clustering = json!(clustering_columns(&fit.snapshot)?).to_string();
-        let clusters = in_order && group.len() > 1 && sort::text(order) == clustering;
+        let clustered = in_order && group.len() > 1 && sort::text(order) == clustering;
         let rewrite = Rewrite {
             objects: &objects,
             beside: &checkpoint::object(&self.root, &group[0][0].0.path)?,
@@ -221,7 +221,7 @@ impl DeltaMaintainer {
                 sort_order: written.sorted.then(|| order.clone()),
             };
             let mut added = add_action(&self.root, &fit.snapshot, &fit.schema, &file, now_millis(), false)?;
-            if written.sorted && clusters {
+            if written.sorted && clustered {
                 added.action["clusteringProvider"] = json!(sort::CLUSTERING_PROVIDER);
             }
             Ok(added)
