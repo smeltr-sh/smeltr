@@ -662,45 +662,22 @@ pub(crate) struct Rewrite<'a> {
     pub(crate) subject: &'a str,
 }
 
-/// A file of a merge, opened.
-struct OpenedFile<'a, K> {
-    input: Input,
-    kept: K,
-    live: Live<'a>,
-    /// What its footer holds.
-    footer: usize,
-}
-
-impl<K> OpenedFile<'_, K> {
-    /// The size of the file without its deleted rows, were every row of one size.
-    fn live_bytes(&self) -> u64 {
-        let rows = self.live.batches.rows().max(1);
-        let live = rows.saturating_sub(self.input.deleted.len());
-        // At most the file's size, because no more rows are live than it has.
-        (u128::from(self.input.size) * u128::from(live) / u128::from(rows)) as u64
-    }
-}
-
 /// A cluster that a merge reads, one file after another.
-struct Opened<'a, K> {
+struct MergedCluster<'a, K> {
     /// The files not yet read to their end.
-    files: VecDeque<OpenedFile<'a, K>>,
-    /// What the footers of all its files hold.
-    footers: usize,
-    /// The most memory that reading the cluster could still need, beyond its footers: that of one file.
-    unheld: usize,
+    files: VecDeque<(Input, K)>,
+    /// The first of `files`, once its reading starts.
+    live: Option<Live<'a>>,
+    /// The size of the files without their deleted rows, were every row of a file of one size.
+    live_bytes: u64,
+    /// The most memory that reading the cluster could need: that of one file, its footer included.
+    most_bytes: usize,
     held: MemoryGrant,
 }
 
-impl<K> Opened<'_, K> {
-    fn live_bytes(&self) -> u64 {
-        self.files.iter().map(OpenedFile::live_bytes).sum()
-    }
-}
-
-/// The inputs that a merge takes, opened.
+/// The inputs that a merge takes.
 struct Merge<'a, K> {
-    opened: Vec<Opened<'a, K>>,
+    clusters: Vec<MergedCluster<'a, K>>,
     /// The memory held for the file it writes.
     file_held: MemoryGrant,
     /// The memory it ran short of, when that left out inputs and it had room for fewer than `ROOMY_MERGE`.
@@ -733,19 +710,19 @@ impl Rewrite<'_> {
             None => writer(),
         };
         let Merge {
-            mut opened,
+            mut clusters,
             mut file_held,
             short,
         } = match merger {
             Some(_) => self.open(inputs.by_ref(), &writer())?,
             None => Merge {
-                opened: Vec::new(),
+                clusters: Vec::new(),
                 file_held: self.objects.memory.grant(),
                 short: None,
             },
         };
         // An even split of the merged inputs' bytes, so that no file is small.
-        let merged = opened.iter().map(Opened::live_bytes).sum::<u64>();
+        let merged = clusters.iter().map(|cluster| cluster.live_bytes).sum::<u64>();
         let most_files = ((merged + self.target / 2) / self.target).max(1);
         let file_bytes = merged / most_files;
         let mut files: Vec<RewrittenFile> = Vec::new();
@@ -780,17 +757,22 @@ impl Rewrite<'_> {
         };
         let (inputs, sorted) = match &merger {
             Some(sorter) => {
-                let inputs = opened.len();
+                let inputs = clusters.len();
                 let next = |at: usize| {
-                    let input = &mut opened[at];
-                    while let Some(file) = input.files.front_mut() {
-                        let others = file.live.batches.decoded_bytes() + input.footers - file.footer;
-                        let reading = self.reading(&file.input, &file.kept, MERGED_ROWS);
-                        let mut hold = |bytes: usize| input.held.resize((bytes + others).max(input.held.bytes()));
-                        if let Some(batch) = file.live.next(&reading, &mut hold)? {
+                    let MergedCluster { files, live, held, .. } = &mut clusters[at];
+                    while let Some((input, kept)) = files.front() {
+                        let reading = self.reading(input, kept, MERGED_ROWS);
+                        let mut hold = |bytes: usize| held.resize(bytes.max(held.bytes()));
+                        let file = match live {
+                            Some(file) => file,
+                            None => live.insert(reading.open(self.objects, &mut hold)?),
+                        };
+                        let decoded = file.batches.decoded_bytes();
+                        if let Some(batch) = file.next(&reading, &mut |bytes| hold(bytes + decoded))? {
                             return Ok(Some(batch));
                         }
-                        input.files.pop_front();
+                        *live = None;
+                        files.pop_front();
                     }
                     Ok(None)
                 };
@@ -821,7 +803,7 @@ impl Rewrite<'_> {
         })
     }
 
-    /// Opens as many of the first `inputs` as one merge takes, with a part of one file of each in memory at once.
+    /// Takes as many of the first `inputs` as one merge reads, with a part of one file of each in memory at once.
     /// Returns them with the memory held for the file that `writer` writes. A merge takes at least two inputs. It takes
     /// more until they add up to the size of a sorted file cluster, while they and the file still fit in the most
     /// memory the account could ever hold. When they do not all fit, it leaves out the last ones that are larger than
@@ -839,73 +821,61 @@ impl Rewrite<'_> {
         let file_holds = 2 * row_group + writer.most_codec_bytes() + PART_BYTES;
         let room = || memory.largest().saturating_sub(memory.held());
         let mut needed = file_holds;
-        let mut opened: Vec<Opened<K>> = Vec::new();
+        let mut clusters: Vec<MergedCluster<K>> = Vec::new();
         let mut live_bytes = 0;
-        let mut most_of_one = 0;
-        while opened.len() < 2 || (live_bytes < self.cluster_bytes && needed <= room()) {
-            let Some(cluster) = inputs.next() else {
+        while clusters.len() < 2 || (live_bytes < self.cluster_bytes && needed <= room()) {
+            let Some(files) = inputs.next() else {
                 break;
             };
-            let mut input = Opened {
-                files: VecDeque::new(),
-                footers: 0,
-                unheld: 0,
+            let mut cluster = MergedCluster {
+                files: files?.into(),
+                live: None,
+                live_bytes: 0,
+                most_bytes: 0,
                 held: memory.grant(),
             };
-            let mut files = cluster?.into_iter();
-            for (file, kept) in files.by_ref() {
-                let hold = &mut |bytes| input.held.resize(input.footers + bytes);
-                let live = self.reading(&file, &kept, MERGED_ROWS).open(self.objects, hold)?;
-                let footer = input.held.bytes() - input.footers;
-                input.footers += footer;
-                input.unheld = input.unheld.max(live.batches.most_bytes().saturating_sub(footer));
-                input.files.push_back(OpenedFile {
-                    input: file,
-                    kept,
-                    live,
-                    footer,
-                });
-                // Stop, because the footers of this cluster's remaining files might not fit. The cluster is left out
-                // below.
-                if opened.len() >= 2 && needed + input.unheld > room() {
-                    break;
-                }
+            for (input, kept) in &cluster.files {
+                let mut footer_held = memory.grant();
+                let hold = &mut |bytes| footer_held.resize(bytes);
+                let file = self.reading(input, kept, MERGED_ROWS).open(self.objects, hold)?.batches;
+                let rows = file.rows().max(1);
+                let live = rows.saturating_sub(input.deleted.len());
+                // At most the file's size, because no more rows are live than it has.
+                cluster.live_bytes += (u128::from(input.size) * u128::from(live) / u128::from(rows)) as u64;
+                cluster.most_bytes = cluster.most_bytes.max(file.most_bytes());
             }
-            // Count a footer for each file not opened, at the average size of those opened, so that the warning names
-            // enough memory.
-            let unopened = files.len() * input.footers / input.files.len();
-            most_of_one = most_of_one.max(input.held.bytes() + input.unheld + unopened);
-            needed += input.unheld;
-            live_bytes += input.live_bytes();
-            opened.push(input);
+            needed += cluster.most_bytes;
+            live_bytes += cluster.live_bytes;
+            clusters.push(cluster);
         }
         let too_many = needed > room();
-        while opened.len() > 2 && needed > room() {
-            needed -= opened.pop().map_or(0, |input| input.unheld);
+        let most_of_one = clusters.iter().map(|cluster| cluster.most_bytes).max();
+        while clusters.len() > 2 && needed > room() {
+            needed -= clusters.pop().map_or(0, |cluster| cluster.most_bytes);
         }
-        let short = (too_many && opened.len() < given.min(ROOMY_MERGE)).then(|| ShortMemory {
-            needs: held + file_holds + ROOMY_MERGE * most_of_one,
+        let short = (too_many && clusters.len() < given.min(ROOMY_MERGE)).then(|| ShortMemory {
+            needs: held + file_holds + ROOMY_MERGE * most_of_one.unwrap_or(0),
             has: memory.largest(),
         });
         // Without the inputs left out, the merge may no longer double its largest one.
-        while let [before @ .., last] = &opened[..]
+        while let [before @ .., last] = &clusters[..]
             && too_many
             && before.len() >= 2
-            && last.live_bytes() > before.iter().map(Opened::live_bytes).sum()
+            && last.live_bytes > before.iter().map(|cluster| cluster.live_bytes).sum()
         {
-            needed -= last.unheld;
-            opened.pop();
+            needed -= last.most_bytes;
+            clusters.pop();
         }
         let mut planned = memory.grant();
         // Two files are merged even where the most they could use can never fit. Then each takes what it uses.
         if needed <= room() {
             planned.take_more(needed)?;
-            for input in &mut opened {
-                input.held.join(planned.split(input.unheld));
+            for cluster in &mut clusters {
+                cluster.held = planned.split(cluster.most_bytes);
             }
         }
         Ok(Merge {
-            opened,
+            clusters,
             file_held: planned,
             short,
         })
@@ -2580,7 +2550,7 @@ mod tests {
             };
             let inputs = (clusters.iter()).map(|cluster| Ok(cluster.iter().map(kept).collect()));
             let merge = rewrite.open(inputs, &writer()).unwrap();
-            (merge.opened.len(), merge.short)
+            (merge.clusters.len(), merge.short)
         };
         let mut seen = Vec::new();
         for bytes in (4 << 20..32 << 20).step_by(16 << 10) {
@@ -2602,48 +2572,66 @@ mod tests {
     }
 
     #[test]
-    fn a_merge_leaves_out_a_cluster_whose_footers_do_not_fit_in_memory() {
-        let ample = objects();
-        let schema = Arc::new(ArrowSchema::new(
-            (0..100).map(|c| longs(&format!("c{c}"))).collect::<Vec<_>>(),
-        ));
+    fn a_merge_holds_one_footer_of_each_cluster_and_fails_when_a_file_is_gone_as_it_comes_to_it() {
+        // The footers of the files take more memory than the worker has.
+        const FILES: usize = 600;
+        let objects = Objects {
+            memory: crate::memory_bank::MemoryBank::new(16 << 20).open(0),
+            ..objects()
+        };
+        let names: Vec<String> = (0..100).map(|c| format!("c{c}")).collect();
+        let schema = Arc::new(ArrowSchema::new(names.iter().map(|c| longs(c)).collect::<Vec<_>>()));
         let column = Arc::new(Int64Array::from(vec![1])) as ArrayRef;
         let row = RecordBatch::try_new(schema.clone(), vec![column; 100]).unwrap();
-        let file = put(&ample, "t/wide.parquet", &row);
+        let [first, file] = ["t/first.parquet", "t/file.parquet"].map(|name| put(&objects, name, &row));
+        let held = std::cell::Cell::new(0);
+        table::footer(&objects, &file.path, file.size, |bytes| {
+            held.set(bytes);
+            Ok::<_, String>(())
+        })
+        .unwrap();
+        assert!(FILES * held.get() > objects.memory.largest());
+        let rewrite = Rewrite {
+            objects: &objects,
+            beside: &file.path,
+            schema: &schema,
+            by: &By::Name {
+                initial: HashMap::new(),
+            },
+            order: &crate::io::sort::tests::ascending(1, &["c0"]),
+            in_order: true,
+            target: TARGET,
+            cluster_bytes: u64::MAX,
+            subject: "lake",
+        };
         let codec = crate::io::settings::Compression::Snappy.into();
         let row_groups = RowGroups {
             bytes: 1 << 20,
             uncompressed: false,
         };
-        let writer = FileWriter::of_table(schema.clone(), &codec, &[], None, row_groups);
-        let taken = |bytes: usize| {
-            let objects = Objects {
-                memory: crate::memory_bank::MemoryBank::new(bytes).open(0),
-                ..ample.clone()
-            };
-            let rewrite = Rewrite {
-                objects: &objects,
-                beside: &file.path,
-                schema: &schema,
-                by: &By::Name {
-                    initial: HashMap::new(),
-                },
-                order: &crate::io::sort::tests::ascending(1, &["c0"]),
-                in_order: true,
-                target: TARGET,
-                cluster_bytes: u64::MAX,
-                subject: "lake",
-            };
-            let inputs = [1, 1, 1000].map(|files| {
-                let cluster = (0..files).map(|_| (copy(&file), (|_| Ok(None)) as Kept));
-                Ok(cluster.collect())
+        let writer = || FileWriter::of_table(schema.clone(), &codec, &[], None, row_groups);
+        // Merges two clusters, each of `first` followed by many copies of `file`. `read` is called with each batch.
+        let merged = |read: &dyn Fn()| {
+            let clusters = [(); 2].map(|()| {
+                let files = std::iter::once(&first).chain(std::iter::repeat_n(&file, FILES / 2 - 1));
+                let kept = |_: &RecordBatch| {
+                    read();
+                    Ok(None)
+                };
+                Ok(files.map(|file| (copy(file), kept)).collect())
             });
-            let merge = rewrite.open(inputs.into_iter(), &writer).unwrap();
-            (merge.opened.len(), merge.short)
+            let written = rewrite.write(clusters.into_iter(), writer, Ok);
+            assert_eq!(objects.memory.held(), 0);
+            written
         };
-        let (count, short) = taken(16 << 20);
-        assert_eq!(count, 2);
-        assert_eq!(taken(short.expect("too little memory").needs), (3, None));
+        let written = merged(&|| {}).unwrap();
+        assert_eq!((written.inputs, written.short), (2, None));
+        assert_eq!(written.files.iter().map(|file| file.rows).sum::<u64>(), FILES as u64);
+        let gone = merged(&|| {
+            let _ = objects.runtime.block_on(objects.store.delete(&file.path));
+        });
+        let why = gone.err().expect("a file of each cluster is gone");
+        assert!(why.contains("t/file.parquet"), "{why}");
     }
 
     #[test]
