@@ -1573,7 +1573,7 @@ fn leaf(schema: &StructType, parts: &[String]) -> Option<(Vec<String>, Option<Ki
     let Type::Primitive(primitive) = &fields.last()?.data_type else {
         return None;
     };
-    let kind = schema::kind(primitive).filter(|k| !matches!(k, Kind::Boolean | Kind::Binary));
+    let kind = schema::kind(primitive).filter(|_| schema::has_bounds(primitive));
     Some((fields.iter().map(|field| field.name.clone()).collect(), kind))
 }
 
@@ -1623,7 +1623,8 @@ mod tests {
     use ::parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
     use arrow_array::builder::{ListBuilder, StringBuilder};
     use arrow_array::{
-        ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray, StructArray, TimestampMicrosecondArray,
+        ArrayRef, BinaryArray, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray, StructArray,
+        TimestampMicrosecondArray,
     };
     use arrow_schema::{DataType as Arrow, Field, Fields, Schema as ArrowSchema, TimeUnit};
     use futures_util::StreamExt;
@@ -5470,6 +5471,30 @@ mod tests {
                 },
             })
         );
+    }
+
+    #[test]
+    fn a_files_stats_have_bounds_for_exactly_the_types_that_has_bounds_names() {
+        let at = TimestampMicrosecondArray::from(vec![SPEC_TIME]).with_timezone("UTC");
+        let columns: Vec<(DataType, ArrayRef)> = vec![
+            (DataType::Bool, Arc::new(BooleanArray::from(vec![true]))),
+            (DataType::I64, Arc::new(Int64Array::from(vec![1]))),
+            (DataType::Duration, Arc::new(Int64Array::from(vec![1]))),
+            (DataType::F64, Arc::new(Float64Array::from(vec![1.5]))),
+            (DataType::DateTime, Arc::new(at)),
+            (DataType::Str, Arc::new(StringArray::from(vec!["a"]))),
+            (DataType::Bytes, Arc::new(BinaryArray::from(vec![&b"a"[..]]))),
+        ];
+        for (ty, column) in columns {
+            let schema = new_schema(&st(&[("c", ty.clone())]));
+            let name = physical(&schema, "c");
+            let file = footer(vec![Field::new(&name, column.data_type().clone(), true)], vec![column]);
+            let stats = stats(&file, &schema, &metadata(&schema, &[], &[]), &[], 1);
+            for bounds in ["minValues", "maxValues"] {
+                let has = stats[bounds].get(&name).is_some();
+                assert_eq!(has, schema::has_bounds(schema::primitive(&ty)), "{ty:?}: {stats}");
+            }
+        }
     }
 
     #[test]
