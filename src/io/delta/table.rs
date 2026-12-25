@@ -41,8 +41,8 @@ use super::unity::{Operation, UnityCatalog};
 use crate::core::column::DataType;
 use crate::heartbeat::TableKey;
 use crate::io::files::{
-    Ask, CommitError, Committer, DataFile, FileConfig, FileDestination, FileFormat, Layout, Lost, ParquetFormat,
-    Partition, Partitioner, Refused, Reopen, Retry, Tables, Target, Writes,
+    Ask, CommitError, Committer, DataFile, FileConfig, FileDestination, FileFormat, Layout, ParquetFormat, Partition,
+    Partitioner, Refused, Reopen, Retry, Tables, Target, Writes,
 };
 use crate::io::iceberg::manifest::truncate_string_upper;
 use crate::io::objects::Location;
@@ -361,10 +361,10 @@ struct DeltaCommitter {
     /// The sort order files are written in, and the table property it was read from (`sort::declared`).
     order: SortOrder,
     declared: Option<String>,
-    /// The version of this writer's last transaction: each commit it tries carries the next.
+    /// The paths of the last commit's files, and its transaction's version. Every try to commit them carries this
+    /// version, so a commit whose answer was lost is found in the log by it.
+    tried: Vec<String>,
     txn_version: i64,
-    /// Lost commits, by their transactions' versions.
-    lost: Lost<i64>,
     /// Why the files this destination writes do not fit the table as last read: every commit is refused as `Unfit`
     /// until the table is reopened.
     unfit: Option<String>,
@@ -381,8 +381,10 @@ impl Committer for DeltaCommitter {
         if files.is_empty() {
             return Ok(());
         }
-        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
-        self.lost.forget_others(&paths);
+        if !self.tried.iter().eq(files.iter().map(|f| &f.path)) {
+            self.tried = files.iter().map(|f| f.path.clone()).collect();
+            self.txn_version += 1;
+        }
         // Other writers may have committed since the log was last read, and a commit lands only as its next version.
         self.advance().map_err(CommitError::Transient)?;
         if self.landed() {
@@ -392,7 +394,6 @@ impl Committer for DeltaCommitter {
         if let Some(why) = &self.unfit {
             return Err(CommitError::Unfit(why.clone()));
         }
-        self.txn_version += 1;
         let now = now_millis();
         let version = self.snapshot.version + 1;
         let mut commit_info = self.snapshot.commit_info(now, "WRITE");
@@ -436,12 +437,10 @@ impl Committer for DeltaCommitter {
                 if let Some(raised) = raised {
                     self.sequences.reserved(raised);
                 }
-                self.lost.clear();
                 Ok(())
             }
             Ok(false) => Err(CommitError::Conflict),
             Err(why) => {
-                self.lost.note(&paths, self.txn_version);
                 if self.advance().is_ok() && self.landed() {
                     return Ok(());
                 }
@@ -578,7 +577,7 @@ impl DeltaCommitter {
             schema,
             partitions,
             txn_version: 0,
-            lost: Lost::none(),
+            tried: Vec::new(),
             unfit: None,
             maintained: None,
         })
@@ -730,10 +729,9 @@ impl DeltaCommitter {
         Ok(self.file_schema()?)
     }
 
-    /// Whether a lost commit is in the log as last read.
-    fn landed(&mut self) -> bool {
-        let ours = self.snapshot.our_version();
-        self.lost.landed(|version| ours == Some(*version))
+    /// Whether the last commit is in the log as last read.
+    fn landed(&self) -> bool {
+        self.snapshot.our_version() == Some(self.txn_version)
     }
 }
 
@@ -3323,7 +3321,7 @@ mod tests {
         assert_eq!(committer.commit(&files), Ok(()));
         let actions = table.commit(1).unwrap();
         assert_eq!(adds(&actions)[0]["path"], files[0].path.trim_start_matches("tbl/"));
-        assert_eq!(action(&actions, "txn")["version"], 2);
+        assert_eq!(action(&actions, "txn")["version"], 1);
         assert!(table.commit(2).is_none());
     }
 
