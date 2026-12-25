@@ -13,7 +13,7 @@ use crate::leader::{AppState, run_store};
 use axum::Json;
 use axum::extract::State;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub(crate) fn routes() -> Routes<AppState> {
     Routes::new()
@@ -237,10 +237,17 @@ async fn put_channels(
 ) -> Envelope<Settings<AlertSettingsDto>> {
     let actor = actor.map(|a| a.0).unwrap_or_else(Actor::system);
     let mut sent: Vec<PutChannel> = request.channels;
+    let mut ids = HashSet::new();
     for put in &mut sent {
         put.channel = tidy(put.channel.clone());
         if let Err(e) = check_channel(&put.channel) {
             return answer(Err(Refusal::invalid(e)));
+        }
+        if !ids.insert(put.channel.id.clone()) {
+            return answer(Err(Refusal::invalid(format!(
+                "{}: another channel already uses this ID. Choose a unique ID, or leave it blank to assign one automatically.",
+                put.channel.name
+            ))));
         }
     }
     let mut names: Vec<&str> = sent.iter().map(|p| p.channel.name.as_str()).collect();

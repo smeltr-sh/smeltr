@@ -454,8 +454,7 @@ fn case(seed: u64, rng: &mut Rng, orders: &mut Rng, coverage: &mut Coverage) -> 
     };
     let file_interval = Duration::from_secs(5 + rng.below(3) as u64);
     let mut properties = Vec::new();
-    let checkpoint_interval = (!rng.chance(2)).then(|| 2 + rng.below(3));
-    properties.extend(checkpoint_interval.map(|commits| ("delta.checkpointInterval", commits.to_string())));
+    let mut checkpoint_interval = (!rng.chance(2)).then(|| 2 + rng.below(3));
     coverage.reach(match checkpoint_interval {
         Some(_) => "checkpoint interval set",
         None => "checkpoint interval default",
@@ -602,10 +601,13 @@ fn case(seed: u64, rng: &mut Rng, orders: &mut Rng, coverage: &mut Coverage) -> 
             }
         }
     }
-    // Compaction then has the small files of a clustered table to merge.
+    // Compaction then has the small files of a clustered table to merge. It takes only those a checkpoint holds, so one
+    // is due at every version: the last run finds every file, whenever the runs beside the writers came.
     if order.is_empty() && partition_by.is_empty() && short_interval && maintain_table {
         order.push("id".to_string());
+        checkpoint_interval = Some(1);
     }
+    properties.extend(checkpoint_interval.map(|commits| ("delta.checkpointInterval", commits.to_string())));
     coverage.reach(format!("sort order of {}", order.len()));
     let order_by_default = !order.is_empty() && orders.chance(2);
     if order_by_default {

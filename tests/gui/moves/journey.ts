@@ -3247,6 +3247,10 @@ const addAccount: Move = {
       const theirs = await context.newPage();
       await theirs.goto(leader.url);
       await signInLocally(theirs, world, username, temporary);
+      if (access.length === 0) {
+        await expect(theirs.getByRole('alert')).toContainText('ask an administrator');
+        return `add ${username}, ${said(access)}, who is refused at sign-in`;
+      }
       const chosen = `${username}-own-password`;
       await theirs.getByLabel('New password', { exact: true }).fill(chosen);
       await theirs.getByLabel('Confirm new password').fill(chosen);
