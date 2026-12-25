@@ -18,17 +18,17 @@ pub(crate) fn routes() -> Routes<AppState> {
         Methods::new().post(
             "Show the SQL that a database source runs",
             "Send a PostgreSQL or MySQL source in `source`, as `config.sources` in \
-                 `GET /api/areas/{area}` lists it. The leader does not connect to the \
-                 database. `first` is what the source runs before it has sent a row. \
-                 `later` is what it runs after that, and is left out if every poll \
-                 reads the whole result. If the source's `fields` is empty, the answer \
-                 ignores its `mode` and shows a source that reads the whole result at \
-                 every poll. `run` is what Run in the source's editor runs, which reads \
-                 at most 20 rows. `binds` says what fills each placeholder of the \
-                 statement, in order. An entry is `start` for the value the source \
-                 starts from. An entry with `last` names a column, and the column's \
-                 value in the last row sent is used. If the answer has a `warning`, \
-                 change the query as it says before you save the source.",
+             `GET /api/areas/{area}` lists it. The leader does not connect to the \
+             database. `first` is what the source runs before it has sent a row. \
+             `later` is what it runs after that, and is left out if every poll \
+             reads the whole result. If the source's `fields` is empty, the answer \
+             ignores its `mode` and shows a source that reads the whole result at \
+             every poll. `run` is what Run in the source's editor runs, which reads \
+             at most 20 rows. `binds` says what fills each placeholder of the \
+             statement, in order. An entry is `start` for the value the source \
+             starts from. An entry with `last` names a column, and the column's \
+             value in the last row sent is used. If the answer has a `warning`, \
+             change the query as it says before you save the source.",
             sql_statement,
         ),
     )

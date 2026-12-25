@@ -481,6 +481,21 @@ mod tests {
         );
     }
 
+    /// A misspelled field inside `cut` or `columns` is refused too, not only one beside them.
+    #[test]
+    fn an_unknown_field_inside_a_read_is_refused() {
+        for (part, unknown) in [("cut", "level"), ("columns", "required")] {
+            let req = json!({ "format": "csv", part: { unknown: 1 } });
+            let Err(refused) = serde_json::from_value::<ReadRequest>(req) else {
+                panic!("`{part}` takes `{unknown}`");
+            };
+            assert!(
+                refused.to_string().contains(&format!("unknown field `{unknown}`")),
+                "{refused}"
+            );
+        }
+    }
+
     #[test]
     fn a_json_schema_comes_in_as_rows_and_goes_out_as_one() {
         let doc = json!({
