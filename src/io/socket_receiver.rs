@@ -88,7 +88,7 @@ impl Handler {
         let Connection { mut stream, inlet } = connection;
         let remote = &*inlet.remote;
         let admit = |framed, bytes| {
-            let admitted = inlet.admit(Cutter::Framed(framed), bytes);
+            let admitted = inlet.admit(Cutter::Framed(framed), bytes, false);
             // Syslog has no acknowledgement, so delivery is not waited for.
             async move { admitted.await.map(drop) }
         };

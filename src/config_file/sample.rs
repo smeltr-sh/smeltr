@@ -9,6 +9,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::NoUnknownKeys;
 use super::bundle::{BundleError, FileSet, slugify};
 
 /// Where samples live inside a bundle, beside `pipelines/`.
@@ -72,6 +73,8 @@ pub struct SampleDto {
     /// (`leader::capture::output_fields`). Pasted records are `CaptureBatch::pasted`.
     #[serde(flatten, deserialize_with = "crate::heartbeat::sample_table")]
     pub table: crate::heartbeat::CaptureBatch,
+    #[serde(flatten)]
+    pub unknown: NoUnknownKeys,
 }
 
 /// What a library listing shows: everything but the records.
@@ -265,6 +268,7 @@ mod tests {
             name: "big".into(),
             source: None,
             table: crate::heartbeat::CaptureBatch::pasted(vec![record; MAX_SAMPLE_RECORDS]),
+            unknown: Default::default(),
         };
         let stored = sample_bytes(&sample);
         assert!(stored.len() < 200 * 1024, "{} bytes", stored.len());
@@ -323,6 +327,7 @@ mod tests {
             name: "big".to_string(),
             source: None,
             table: CaptureBatch::pasted(records.collect()),
+            unknown: Default::default(),
         };
         write(&dir, "big.json", &String::from_utf8(sample_bytes(&big)).unwrap());
         let (found, unreadable) = list_samples(&mut DirFileSet { root: &dir });
@@ -370,6 +375,7 @@ mod tests {
                     ),
                 ],
             },
+            unknown: Default::default(),
         };
         let path = sample_path(&sample.id).unwrap();
         std::fs::write(dir.join(&path), sample_bytes(&sample)).unwrap();
@@ -395,6 +401,7 @@ mod tests {
             name: "p".to_string(),
             source: None,
             table: CaptureBatch::pasted(vec![crate::io::raw_object("{}")]),
+            unknown: Default::default(),
         };
         assert_eq!(
             serde_json::to_value(&sample).unwrap(),
