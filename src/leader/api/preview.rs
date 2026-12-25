@@ -1040,7 +1040,8 @@ mod tests {
     fn a_preview_that_stops_early_takes_a_listed_field_that_is_not_made_yet() {
         let config = r#"{"version":1,"sources":[],"destinations":[],"routes":[],"pipelines":[{"id":"p","name":"p",
             "steps":[{"id":"c","type":"code","body":"list = [1]; __destination.bloomFilters = [\"later\"]; __destination.sortOrder = [\"list\"];"}]}]}"#;
-        for (stops_early, stage) in [(false, Some("compile")), (true, None)] {
+        let sorted = vec![("c".to_string(), "list".to_string(), None)];
+        for (stops_early, stage, sort_columns) in [(false, Some("compile"), vec![]), (true, None, sorted)] {
             let previewed = super::run_preview(
                 super::PreviewRequest {
                     config: config.to_string(),
@@ -1059,7 +1060,7 @@ mod tests {
                 &Default::default(),
             );
             assert_eq!(previewed.stage, stage, "{:?}", previewed.errors);
-            assert!(previewed.delta_warnings.is_empty());
+            assert_eq!(previewed.sort_columns, sort_columns);
         }
     }
 
