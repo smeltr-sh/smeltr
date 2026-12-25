@@ -63,6 +63,10 @@
             "prs": [1714]
           },
           {
+            "text": "Scripts that save to a new worker group: before you upgrade, make them create the group first, with `POST /api/worker-groups`. If the branch does not have the worker group, the leader now refuses the save with 404. Before, the save created the group.",
+            "prs": [1928]
+          },
+          {
             "text": "Editors and scripts that change a source's warning settings: deploy the source before picking its warning preset, choosing its sender fields, or resetting its history. The leader now refuses these changes with 404 if the source is not deployed. Before, it saved them, even for a source that did not exist.",
             "prs": [1849]
           },
@@ -506,6 +510,10 @@
           {
             "text": "`parseUserAgent` now uses less memory on workers. It also finds a browser or crawler named late in a long header. For some long headers, `device.name` is now `Spider`, the name for a crawler. Before, it was `Other`. Once a pipeline calls `parseUserAgent`, the leader uses 70 MB more memory.",
             "prs": [1681]
+          },
+          {
+            "text": "Saving a list, such as an area's destinations, is now refused if Smeltr cannot read the file that holds it. The error names the file. Repair or delete the file, then save again. Before, the save replaced the file, and everything in it was lost from the branch without a warning.",
+            "prs": [1918]
           }
         ]
       },
