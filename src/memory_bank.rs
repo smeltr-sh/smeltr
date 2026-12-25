@@ -32,7 +32,7 @@
 //! 6. A grant of more than its account's reserve and all it may borrow could never fit, and is [`TooLarge`].
 //! 7. An account whose source or destination is down gives back what it borrowed once an account that is not down is
 //!    refused room or has a claim waiting ([`MemoryAccount::wanted`]). It gives back nothing until it has been down
-//!    for [`WANTED_FOR`]. Others that the same outage stops within that time are down by then, and it gives back
+//!    for [`WANTED_FOR`]. Others stopped by the same outage within that time are already down, and it gives back
 //!    nothing for them.
 //!
 //! A [`MemoryGrant`] never holds the turn. It keeps what it took until it is dropped.

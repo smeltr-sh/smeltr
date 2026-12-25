@@ -233,8 +233,8 @@ meets the `Unprocessable` answer.
 A source or destination that is down gives back what it borrowed once another
 that is not down is refused room in the same bank or has a claim waiting there,
 and it keeps its reserve. It gives back nothing until it has been down for
-`WANTED_FOR`. Others that the same outage stops within that time are down by
-then, and it gives back nothing for them. So an outage never stops another
+`WANTED_FOR`. Others stopped by the same outage within that time are already
+down, and it gives back nothing for them. So an outage never stops another
 source or destination for good. The exception is what a receiver's open
 connections have read and not yet queued: they keep it. A source is down while
 it is blocked by a destination that is down, or by records that a route holds or
