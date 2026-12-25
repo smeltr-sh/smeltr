@@ -284,8 +284,9 @@ pub const LEAST_BATCH_BYTES: usize = 512 * 1024;
 /// borrows from above its reserve, and the sources' memory bank, which their accounts borrow from above theirs. The columnar budget takes
 /// half, unless `stated_columnar` fixes it, and at most 128 MiB for each of its `threads` transform threads. `weights`
 /// divides the other half between the sources, the egress bank and table maintenance, however many sources and
-/// destinations there are. When a claim reaches its bound, the others get what is left of its
-/// share.
+/// destinations there are. The Kafka sources' fetches and the sources' memory bank share the sources' part: what the
+/// fetches leave at their limit goes to the bank, and when memory is short, the fetches together and the bank each take
+/// half.
 ///
 /// A destination's queue holds what raises its throughput (`runtime::egress::pacing`), borrowing from the
 /// egress bank as far as its share of it, so a busy one takes what idle ones leave and a slow one holds little. A source's
@@ -327,68 +328,56 @@ pub(super) fn fit(
             .flat_map(|d| reserve_parts(d, batch_bytes))
             .map(|p| p.bytes)
             .sum::<u64>();
-    let FetchClaims { mut claims, floor } = fetch_claims(
-        topology.sources.iter().filter(|s| is_kafka(s)),
-        threads,
-        weights.sources,
-    );
+    let FetchClaims { mut claims, floor } = fetch_claims(topology.sources.iter().filter(|s| is_kafka(s)), threads);
     let left = (memory as u64).saturating_sub(fixed + floor) as usize;
 
-    // The sources' claims split one weight between them, as often as each is held: a Kafka source's fetches, and the
-    // bank the rest share. Every other bank's weight is multiplied by how often those are held, so no share is
-    // rounded.
-    if !reserves.is_empty() {
-        claims.push(Claim::unbounded(2 * weights.sources.0));
-    }
-    let held = claims.iter().map(|c| c.halves).sum::<u64>().max(1);
+    // Half of what is left, unless the fetches' leasts need more than the other half.
+    let held = |c: &Claim, size: usize| size.saturating_mul(c.halves as usize) / 2;
+    let least: usize = claims.iter().map(|c| held(c, c.least)).sum();
+    let half = (left / 2).min(left.saturating_sub(least));
+    let most = (threads * COLUMNAR_BYTES_PER_THREAD).max(LEAST_COLUMNAR_BYTES);
+    let columnar = stated_columnar.unwrap_or(half.clamp(LEAST_COLUMNAR_BYTES, most));
+
     let delivers = delivered_destinations().next().is_some();
-    if delivers {
-        claims.push(Claim::unbounded(held * weights.destinations.0));
-    }
     let maintained = delivered_destinations().any(|d| d.kind.maintains_table());
-    if maintained {
-        claims.push(Claim::unbounded(held * weights.maintenance.0));
-    }
-    let left = match stated_columnar {
-        Some(stated) => left.saturating_sub(stated),
-        None => {
-            // The columnar budget weighs as much as the rest together, as often as they are held: half of what is
-            // left between them, or all of it when there is no other.
-            let others: u64 = claims.iter().map(|c| c.weight * c.halves).sum();
-            claims.push(Claim {
-                weight: (others / 2).max(1),
-                halves: 2,
-                least: LEAST_COLUMNAR_BYTES,
-                most: (threads * COLUMNAR_BYTES_PER_THREAD).max(LEAST_COLUMNAR_BYTES),
-            });
-            left
-        }
+    // The fetches have a most and a bank has none. So the sources' part has a most only when no source borrows from the
+    // sources' bank, and what the fetches leave then goes to the other parts.
+    let banked = !reserves.is_empty();
+    let sources = Claim {
+        least,
+        most: if banked {
+            usize::MAX
+        } else {
+            claims.iter().map(|c| held(c, c.most)).sum()
+        },
+        ..Claim::unbounded(weights.sources.0)
     };
-    let mut sizes = share(&claims, left).into_iter();
+    let part = |run: bool, weight: Weight| Claim {
+        most: if run { usize::MAX } else { 0 },
+        ..Claim::unbounded(weight.0)
+    };
+    let parts = [
+        sources,
+        part(delivers, weights.destinations),
+        part(maintained, weights.maintenance),
+    ];
+    let parts = share(&parts, left.saturating_sub(columnar));
+    // The fetches together weigh as much as the sources' bank, so when memory is short, more Kafka sources take no more
+    // from it. What the fetches leave goes to the bank.
+    let fetches = claims.iter().map(|c| c.halves).sum::<u64>().max(1);
+    if banked {
+        claims.push(Claim::unbounded(fetches));
+    }
+    let mut sizes = share(&claims, parts[0]).into_iter();
     for source in topology.sources.iter_mut().filter(|s| is_kafka(s)) {
         source.kind.set_fetch_bytes(sizes.next().expect("one size per claim"));
     }
-    let sources = if reserves.is_empty() {
-        0
-    } else {
-        sizes.next().expect("the sources' bank's size")
-    };
-    let egress = if delivers {
-        sizes.next().expect("the egress bank's size")
-    } else {
-        0
-    };
-    let maintenance = if maintained {
-        sizes.next().expect("the maintenance bank's size")
-    } else {
-        0
-    };
     Fit {
-        columnar: stated_columnar.unwrap_or_else(|| sizes.next().expect("the columnar budget's size")),
-        egress,
-        maintenance,
+        columnar,
+        egress: parts[1],
+        maintenance: parts[2],
         batch_bytes,
-        sources,
+        sources: sizes.next().unwrap_or(0),
     }
 }
 
@@ -420,11 +409,7 @@ struct FetchClaims {
 /// client holds that client's fetches in flight too: half of its `fetch_bytes` more, beyond the client's floor. Equal
 /// weights get equal sizes, so the sources of one client are sized alike and still share it. No claim is sized above
 /// [`FETCH_BYTES_PER_THREAD`] for each of the `threads` transform threads, nor above [`MOST_FETCH_BYTES`].
-fn fetch_claims<'a>(
-    sources: impl IntoIterator<Item = &'a SourceConfig>,
-    threads: usize,
-    weight: Weight,
-) -> FetchClaims {
+fn fetch_claims<'a>(sources: impl IntoIterator<Item = &'a SourceConfig>, threads: usize) -> FetchClaims {
     let mut clients: Vec<&SourceConfig> = Vec::new();
     let mut floor = 0;
     let claims = sources
@@ -439,7 +424,7 @@ fn fetch_claims<'a>(
                 _ => 0,
             };
             Claim {
-                weight: 2 * weight.0,
+                weight: 2,
                 halves: 1 + client,
                 least: LEAST_FETCH_BYTES,
                 most: (threads * FETCH_BYTES_PER_THREAD).clamp(LEAST_FETCH_BYTES, MOST_FETCH_BYTES),
@@ -1019,6 +1004,68 @@ mod tests {
         }
     }
 
+    /// What a Kafka source at its most leaves of the sources' part goes to the bank the other sources share.
+    #[test]
+    fn the_sources_bank_takes_what_kafka_fetches_leave() {
+        let sized = |kafka: usize| {
+            let mut topology = mix(1, 1, true);
+            topology.sources.extend(mix(kafka, 1, false).sources);
+            let delivered = every(&topology);
+            let weights = MemoryWeights::default();
+            let fitted = fit(&mut topology, &delivered, 0, 16 * 1024 * MIB, 8, None, weights);
+            let fetches: u64 = (source_parts(&topology.sources).iter()).map(|p| p.bytes).sum();
+            (fitted, fetches)
+        };
+        let (alone, _) = sized(0);
+        let (beside, fetches) = sized(3);
+        let sources = beside.sources + fetches as usize;
+        assert!(
+            sources.abs_diff(alone.sources) < 64 * MIB,
+            "{alone:?}, then {beside:?} and {fetches}"
+        );
+        assert!(beside.sources > alone.sources * 4 / 5, "{alone:?}, then {beside:?}");
+    }
+
+    /// More Kafka sources do not shrink the bank that the other sources share.
+    #[test]
+    fn more_kafka_sources_leave_the_sources_bank_its_size() {
+        let bank = |kafka: usize| {
+            let mut topology = mix(kafka, 1, false);
+            topology.sources.extend(mix(1, 1, true).sources);
+            let delivered = every(&topology);
+            let weights = MemoryWeights::default();
+            fit(&mut topology, &delivered, 0, 1024 * MIB, 64, None, weights).sources
+        };
+        let (one, ten) = (bank(1), bank(10));
+        assert!(ten > one * 9 / 10, "{one} beside one, {ten} beside ten");
+    }
+
+    /// What a Kafka source leaves at its limit goes to the other banks, and the columnar budget still takes half.
+    #[test]
+    fn the_columnar_budget_takes_half_whatever_a_kafka_source_leaves() {
+        for sources in ["1", "100"] {
+            let mut topology = mix(1, 1, false);
+            let delivered = every(&topology);
+            let weights = MemoryWeights {
+                sources: sources.parse().unwrap(),
+                ..Default::default()
+            };
+            let fitted = fit(&mut topology, &delivered, 0, 3584 * MIB, 32, None, weights);
+            let SourceKind::Kafka(k) = &topology.sources[0].kind else {
+                panic!("a Kafka source")
+            };
+            if sources == "100" {
+                assert_eq!(k.fetch_bytes, 32 * FETCH_BYTES_PER_THREAD);
+            }
+            let others = k.fetch_bytes + fitted.egress;
+            assert!(
+                fitted.columnar.abs_diff(others) <= 2,
+                "weight {sources}: {} and {others}",
+                fitted.columnar
+            );
+        }
+    }
+
     /// Kafka sources and the sources with memory accounts split the sources' weight, so together they take no more
     /// than either would alone.
     #[test]
@@ -1312,11 +1359,7 @@ mod tests {
                             .filter_map(|s| source_reserve(&s.kind))
                             .sum::<usize>() as u64;
                     let total = held(&topology, lane_batches, fitted);
-                    let fetch = fetch_claims(
-                        topology.sources.iter().filter(|s| is_kafka(s)),
-                        threads,
-                        weights.sources,
-                    );
+                    let fetch = fetch_claims(topology.sources.iter().filter(|s| is_kafka(s)), threads);
                     let least = fixed
                         + reserves
                         + LEAST_COLUMNAR_BYTES as u64

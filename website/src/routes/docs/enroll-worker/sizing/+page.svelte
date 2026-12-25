@@ -128,10 +128,13 @@
   </ul>
   <p>
     Raise a weight to give that part more memory. The other parts then get less. By default, sources
-    have a weight of 1, destinations 2 and table maintenance 3. The number of sources and
-    destinations does not change the split. A part that the worker does not run gets no memory.
-    Kafka sources never use more than the limit in the table above. The other parts share what is
-    left.
+    have a weight of 1, destinations 2 and table maintenance 3. These weights apply however many
+    sources and destinations the worker runs. A part that the worker does not run gets no memory.
+  </p>
+  <p>
+    Kafka sources never use more than the limit in the table above. The worker's other sources share
+    the rest of the sources' memory. If the worker has no other sources, destinations and table
+    maintenance share the rest.
   </p>
   <p>
     This table shows the memory each part can use beyond its minimum. The example worker may use 16

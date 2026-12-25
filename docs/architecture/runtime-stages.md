@@ -238,12 +238,14 @@ The columnar budget takes half of what is left after the reserves, up to a limit
 for each transform thread. A worker divides the rest by three weights: one for
 its sources, one for its destinations and one for table maintenance. A Kafka
 source's fetches count toward the sources, up to a limit for each transform
-thread. An admin sets the weights in a worker's startup settings. They apply
-however many sources and destinations the worker runs, and a part it does not
-run takes nothing. The memory still adds up to what the worker may use, so a
-part that gets more leaves less for the others. Workers of one worker group can
-be given different weights, so the size of a table's merges can change when
-another worker is assigned the table.
+thread. The other sources' bank takes what the fetches leave, or the other parts
+do when no source uses that bank. When memory is short, the fetches together and
+that bank each take half of the sources' part. An admin sets the weights in a
+worker's startup settings. They apply however many sources and destinations the
+worker runs, and a part it does not run takes nothing. The memory still adds up
+to what the worker may use, so a part that gets more leaves less for the others.
+Workers of one worker group can be given different weights, so the size of a
+table's merges can change when another worker is assigned the table.
 
 A file destination is not paced: it commits
 its files before what it holds fills its share. When its codecs' state and
