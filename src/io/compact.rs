@@ -69,14 +69,10 @@ fn three_quarters(bytes: u64) -> u64 {
     bytes / 4 * 3
 }
 
-/// The size of a sorted file cluster of a table whose target file size is `target`: what the destination `set`, or by
-/// default the most memory `memory` could hold.
-pub(crate) fn cluster_bytes(set: Option<usize>, memory: &MemoryAccount, target: u64) -> u64 {
-    match set {
-        Some(bytes) => bytes as u64,
-        None => (memory.largest() as u64).min(MOST_DEFAULT_CLUSTER_BYTES),
-    }
-    .max(target)
+/// The size of a sorted file cluster of a table whose target file size is `target`: what the destination `set`, or
+/// `DEFAULT_CLUSTER_BYTES`.
+pub(crate) fn cluster_bytes(set: Option<usize>, target: u64) -> u64 {
+    set.map_or(DEFAULT_CLUSTER_BYTES, |bytes| bytes as u64).max(target)
 }
 
 /// The name of the file at place `at` of the sorted file cluster `id`, without its extension.
@@ -180,8 +176,8 @@ fn clusters<W: Ord + Copy, F>(files: Vec<(u64, W, F)>, path: impl Fn(&F) -> &str
 ///
 /// The merge takes every cluster smaller than three quarters of `target`, in the order they were written. Then it takes those that are
 /// not full, the smallest first, up to the last that is no larger than all before it together. So the merge at least
-/// doubles each of those, and a row is rewritten few times before its cluster is full. It stops at `cluster_bytes`,
-/// which bounds what one run rewrites when a partition has many clusters that are not full.
+/// doubles each of those, and a row is rewritten few times before its cluster is full. It stops once those that are not
+/// small add up to `cluster_bytes`, which bounds what one run rewrites when a partition has many of them.
 fn to_merge<W: Ord + Copy, F>(
     clusters: &mut Vec<(u64, W, Cluster<F>)>,
     target: u64,
@@ -190,16 +186,17 @@ fn to_merge<W: Ord + Copy, F>(
 ) -> Vec<Cluster<F>> {
     let small = three_quarters(target);
     clusters.sort_by_key(|&(bytes, written, _)| (if bytes < small { 0 } else { bytes }, written));
-    let (mut before, mut taken, mut taken_bytes) = (0, 0, 0);
+    let (mut before, mut grown, mut taken, mut taken_bytes) = (0, 0, 0, 0);
     for (at, &(bytes, ..)) in clusters.iter().enumerate() {
         let is_small = bytes < small;
-        if !is_small && (bytes >= three_quarters(cluster_bytes) || before >= cluster_bytes) {
+        if !is_small && (bytes >= three_quarters(cluster_bytes) || grown >= cluster_bytes) {
             break;
         }
         if is_small || bytes <= before {
             (taken, taken_bytes) = (at + 1, before + bytes);
         }
         before += bytes;
+        grown += if is_small { 0 } else { bytes };
     }
     let due = taken >= RowOrder::Merged.fewest() && (maintenance == Maintenance::Daily || taken_bytes >= target);
     let merged = clusters.drain(..if due { taken } else { 0 });
@@ -608,8 +605,8 @@ pub(crate) struct RewrittenFile {
 /// often the merge looks at every input for the next rows.
 const MERGED_ROWS: usize = 1024;
 
-/// The largest sorted file cluster size a merge takes when the destination sets none, however much memory the worker has.
-const MOST_DEFAULT_CLUSTER_BYTES: u64 = 16 << 30;
+/// The sorted file cluster size when the destination sets none.
+const DEFAULT_CLUSTER_BYTES: u64 = 100 << 30;
 
 /// The most memory a rewrite's row group uses before it ends, even if the table sets a larger row group size. A rewrite
 /// that asked for more memory than the worker has would fail every time. The upload and the inputs use the rest.
@@ -1195,6 +1192,11 @@ mod tests {
         let small: Vec<_> = (0..50).map(|cluster| (50, cluster, 0)).collect();
         let [group] = <[_; 1]>::try_from(merges(&small, 1000, Maintenance::Hourly)).unwrap();
         assert_eq!(group.len(), 50);
+        // Small files that hold twice the size of a cluster do not keep the others from growing.
+        let clusters = (50..53).flat_map(|cluster| (0..5).map(move |at| (100, cluster, at)));
+        let files: Vec<_> = (0..40).map(|cluster| (50, cluster, 0)).chain(clusters).collect();
+        let [group] = <[_; 1]>::try_from(merges(&files, 1000, Maintenance::Hourly)).unwrap();
+        assert_eq!(group.len(), 40 + 2, "two clusters of 500 fill one of 1000");
     }
 
     #[test]
@@ -2221,7 +2223,7 @@ mod tests {
             order: &order,
             in_order: true,
             target,
-            cluster_bytes: cluster_bytes(sorted_file_cluster_bytes, &objects.memory, target),
+            cluster_bytes: cluster_bytes(sorted_file_cluster_bytes, target),
             subject: "lake",
         };
         let codec = crate::io::settings::Compression::Snappy.into();
@@ -2310,11 +2312,9 @@ mod tests {
             .map(|at| put_bytes(&objects, &format!("t/{at}.parquet"), bytes.clone()))
             .collect();
         let sizes = [
-            (None, 4 << 20, 64_u64 << 20),
-            (Some(10 << 20), 4 << 20, 10 << 20),
+            (Some(10 << 20), 4 << 20, 10_u64 << 20),
             (Some(1), 4 << 20, 4 << 20),
             (Some(10 << 20), 20 << 20, 20 << 20),
-            (None, 70 << 20, 70 << 20),
         ];
         for (set, target, bytes) in sizes {
             let cluster = bytes.div_ceil(inputs[0].size).max(2) as usize;
@@ -2323,6 +2323,8 @@ mod tests {
             assert_eq!(written.inputs, cluster, "{set:?} with files of {target}");
             assert_eq!(opened, cluster, "no more is read than is merged");
         }
+        let (written, _) = try_cluster_of(&objects, &inputs, 4 << 20, None).unwrap();
+        assert_eq!(written.inputs, inputs.len(), "the default is larger than all of them");
     }
 
     #[test]

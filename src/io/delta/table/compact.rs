@@ -69,8 +69,7 @@ impl DeltaMaintainer {
             (partition, live.size, written, (live, add))
         });
         let worn = |(_, add): &(Live, Value)| worn(maintenance, add);
-        let set = self.config.changes.sorted_file_cluster_bytes;
-        let cluster_bytes = compact::cluster_bytes(set, &self.log.objects().memory, target);
+        let cluster_bytes = compact::cluster_bytes(self.config.changes.sorted_file_cluster_bytes, target);
         let groups = compact::rewrites(
             files,
             target,

@@ -53,8 +53,7 @@ impl IcebergMaintainer {
             listed.into_iter().partition(|l| l.entry.content == FileContent::Data);
         let deletes = Deletes::new(deletes, &fit.metadata);
         let target = WriteSettings::of(&fit.metadata.properties, &self.config).file_bytes as u64;
-        let set = self.config.changes.sorted_file_cluster_bytes;
-        let cluster_bytes = compact::cluster_bytes(set, &fit.objects.memory, target);
+        let cluster_bytes = compact::cluster_bytes(self.config.changes.sorted_file_cluster_bytes, target);
         let files = (data.into_iter()).filter(|l| l.spec_id == fit.spec.spec_id).map(|l| {
             let (bytes, written) = (l.entry.file_size_in_bytes as u64, l.entry.file_sequence_number);
             ((l.partition(), fit.sorted(&l)), bytes, written, l)
