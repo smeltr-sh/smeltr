@@ -532,7 +532,7 @@ pub fn held_for_preview(
     session: &str,
 ) -> Result<config_file::SampleDto, String> {
     let gone = || {
-        "These records are no longer available because they were replaced, expired due to inactivity, or dropped to \
+        "These records are no longer available because they were replaced, expired due to inactivity, or removed to \
          free up space. Capture or paste them again."
             .to_string()
     };
