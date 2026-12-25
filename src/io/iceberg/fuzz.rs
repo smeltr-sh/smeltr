@@ -986,7 +986,7 @@ fn drive(
     d.finish();
     land(d, &mut waiting, &mut refused, true)?;
     // The worker runs maintenance on the tables assigned to it, beside the other writers' commits.
-    crate::io::table::maintain_now(crate::io::table::Maintenance::Daily);
+    crate::io::table::maintain_now(crate::io::table::Maintenance::Daily, &crate::memory_bank::ample());
     Ok(refused)
 }
 
@@ -1115,7 +1115,6 @@ fn committer(
             runtime: runtime.clone(),
             stall_after: d.stall_after,
             memory: account.clone(),
-            room: None,
         },
     )
     .map_err(refused)
@@ -1714,7 +1713,9 @@ fn orphans_removed(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Res
     let ages = aged.aged.lock().clone();
     let kept_old = (listed.iter()).any(|key| !unreached.iter().any(|(k, _)| k == key) && ages[key] >= 3);
 
-    other.maintainer().maintain(Maintenance::Daily);
+    other
+        .maintainer()
+        .maintain(Maintenance::Daily, &crate::memory_bank::ample());
 
     let after: Vec<String> = (w.runtime.block_on(store.list(None).try_collect::<Vec<_>>()))
         .map_err(|e| e.to_string())?

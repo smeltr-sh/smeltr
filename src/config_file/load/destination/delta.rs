@@ -1,6 +1,7 @@
 use super::super::clouds::AccessDto;
 use super::super::shared::*;
 use super::DestinationSpec;
+use crate::config_file::dto;
 use serde::{Deserialize, Serialize};
 
 /// Where a Delta table is. How its storage is reached is flattened beside it (see `NoUnknownKeys`).
@@ -104,6 +105,9 @@ pub struct DeltaDestinationDto {
     other_keys_column: Option<String>,
     #[serde(flatten)]
     changes: TableChangesDto,
+    /// Whether the destination maintains the table. Absent is on.
+    #[serde(default = "dto::on", skip_serializing_if = "dto::is_on")]
+    maintain_table: bool,
     #[serde(flatten, default)]
     unknown: NoUnknownKeys,
 }
@@ -128,6 +132,7 @@ impl DestinationSpec for DeltaDestinationDto {
             other_keys,
             other_keys_column,
             changes: _,
+            maintain_table: _,
         } = self;
         let id = d.id.as_str();
         check_compression_level(id, *compression, *compression_level, Compressor::Parquet, errors);
@@ -188,6 +193,7 @@ impl DestinationSpec for DeltaDestinationDto {
             other_keys,
             other_keys_column,
             changes,
+            maintain_table,
         } = self;
         DestinationKind::Delta(DeltaDestinationConfig {
             table: table.to_plan(access),
@@ -198,7 +204,7 @@ impl DestinationSpec for DeltaDestinationDto {
             max_object_bytes: max_object_bytes.0,
             file_interval: std::time::Duration::from_secs(file_interval_secs.0),
             other_keys: to_other_keys(*other_keys, other_keys_column),
-            changes: changes.to_plan(),
+            changes: changes.to_plan(*maintain_table),
         })
     }
 

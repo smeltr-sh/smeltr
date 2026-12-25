@@ -71,7 +71,7 @@ use crate::io::sort::SortOrder;
 use crate::io::table::{Listed, Maintain, Maintenance, NOT_CREATED, ROW_GROUPS, not_evolved, sweep};
 use crate::io::vended::{self, Credential};
 use crate::io::{IoError, ListedColumns};
-use crate::memory_bank::MemoryGrant;
+use crate::memory_bank::{MemoryAccount, MemoryGrant};
 use crate::plan::config::OtherKeys;
 
 /// The keys a catalog vends S3 credentials under (Iceberg's S3FileIOProperties).
@@ -183,7 +183,6 @@ fn target(
                 runtime: runtime.clone(),
                 stall_after,
                 memory: account.clone(),
-                room: None,
             };
             let committer = IcebergCommitter::new(catalog, d, config, loaded, schema, objects).map_err(refused)?;
             assemble(config, record, committer, store)
@@ -1084,7 +1083,7 @@ impl Committer for IcebergCommitter {
                     return Ok(());
                 }
                 Err(CommitError::Unknown(format!(
-                    "the commit's answer was lost, and the table is looked at before committing again: {why}"
+                    "the commit's answer was lost, and the table is checked before committing again: {why}"
                 )))
             }
             Err(CommitFailure::Failed(why)) => Err(CommitError::Transient(why)),
@@ -1093,25 +1092,25 @@ impl Committer for IcebergCommitter {
 }
 
 impl Maintain for IcebergMaintainer {
-    fn maintain(&mut self, maintenance: Maintenance) {
-        let objects = self.objects.clone();
-        let mut fit = match objects.waiting(|| self.read()) {
+    fn maintain(&mut self, maintenance: Maintenance, memory: &Arc<MemoryAccount>) {
+        self.objects.memory = memory.clone();
+        let mut fit = match self.read() {
             Ok(fit) => fit,
             Err(why) => {
                 tracing::warn!(name: "table_not_maintained", target: "destinations", destination = %self.subject, table = %self.config.table.name, error = %why, "the table could not be read for its maintenance: the worker tries again in an hour");
                 return;
             }
         };
-        if let Err(why) = objects.waiting(|| self.expire(&mut fit)) {
+        if let Err(why) = self.expire(&mut fit) {
             tracing::warn!(name: "snapshots_not_expired", target: "destinations", destination = %self.subject, table = %self.config.table.name, error = %why, "the table's snapshots could not all be expired: the worker tries again in an hour");
         }
         if maintenance == Maintenance::Daily
             && gc_enabled(&fit.metadata)
-            && let Err(why) = objects.waiting(|| fit.sweep(SystemTime::now() - ORPHAN_AGE))
+            && let Err(why) = fit.sweep(SystemTime::now() - ORPHAN_AGE)
         {
             tracing::warn!(name: "orphan_files_left", target: "destinations", destination = %self.subject, table = %self.config.table.name, error = %why, "the table's orphan files could not all be removed: the worker tries again in a day");
         }
-        if let Err(why) = objects.waiting(|| self.compact(&mut fit, maintenance)) {
+        if let Err(why) = self.compact(&mut fit, maintenance) {
             tracing::warn!(name: "files_not_compacted", target: "destinations", destination = %self.subject, table = %self.config.table.name, error = %why, "the table's files could not all be compacted");
         }
     }
@@ -1130,13 +1129,7 @@ impl IcebergCommitter {
     ) -> Result<IcebergCommitter, String> {
         let deleting = property_on(&loaded.metadata, DELETE_AFTER_COMMIT, false);
         let fit = Fit::of(objects, loaded, schema, config)?;
-        // S3 Tables maintains its tables itself (https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-maintenance-overview.html),
-        // and its buckets are recognized by their names, which end in `--table-s3`.
-        let s3_tables = matches!(&fit.location.store, Store::S3(bucket) if bucket.ends_with("--table-s3"));
-        let maintain_table = config.changes.maintain_table && !s3_tables;
-        if config.changes.maintain_table && s3_tables {
-            tracing::info!(name: "table_maintained_by_s3_tables", target: "destinations", destination = %d.name, table = %config.table.name, "the table is in S3 Tables, which maintains it: smeltr does not expire its snapshots or remove its orphan files");
-        } else if maintain_table && !deleting {
+        if config.changes.maintain_table && !deleting {
             tracing::info!(name: "metadata_files_kept", target: "destinations", destination = %d.name, table = %config.table.name, "the table's old metadata files stay in storage, as it does not set write.metadata.delete-after-commit.enabled to true");
         }
         let format = fit.metadata.properties.get(FORMAT);
@@ -1155,7 +1148,7 @@ impl IcebergCommitter {
             maintained: None,
             config: config.clone(),
         };
-        if maintain_table {
+        if config.changes.maintain_table {
             let key = TableKey {
                 destination: d.name.clone(),
                 place: committer.fit.location.uri(""),
@@ -1170,7 +1163,7 @@ impl IcebergCommitter {
         IcebergMaintainer {
             catalog: self.catalog.another(),
             subject: self.subject.clone(),
-            objects: self.fit.objects.maintaining(),
+            objects: self.fit.objects.clone(),
             config: self.config.clone(),
         }
     }
@@ -1497,7 +1490,7 @@ impl Fit {
         let mut reach = |uri: &str, held: &mut MemoryGrant| {
             let new = reachable.insert(self.location.key_of(uri)?);
             if new {
-                self.objects.take_more(held, uri.len())?;
+                held.take_more(uri.len())?;
             }
             Ok::<_, String>(new)
         };
@@ -1549,7 +1542,7 @@ impl Fit {
         if !config.count_distinct_values {
             return None;
         }
-        let written = self.objects.waiting(|| self.write_statistics(snapshot, files));
+        let written = self.write_statistics(snapshot, files);
         let statistics = written.unwrap_or_else(|why| {
             tracing::warn!(name: "statistics_not_written", target: "destinations", destination = subject, table = %config.table.name, error = %why, "the commit's distinct-value counts could not be added to the table's: the commit goes on without them");
             None
@@ -1865,7 +1858,7 @@ impl Fit {
     fn carried(&self, parent: &Snapshot, snapshot_id: i64) -> Result<Vec<ManifestFile>, String> {
         let mut held = self.objects.memory.grant();
         let mut list = manifest::read_manifest_list(&self.get(&parent.manifest_list, &mut held)?)?;
-        self.objects.take_more(&mut held, size_of_val(list.as_slice()))?;
+        held.take_more(size_of_val(list.as_slice()))?;
         // A list written before format version 2 may lack counts a version 2 list must carry: they are counted from
         // the manifest itself.
         for m in &mut list {
@@ -1920,7 +1913,7 @@ impl Fit {
             let read = manifest::read_manifest(&self.get(&list[i].manifest_path, &mut held)?, &list[i])?;
             // The entries' own size. The manifest's bytes, still counted after they are let go, stand in for the
             // strings the entries copied from them.
-            self.objects.take_more(&mut held, size_of_val(read.as_slice()))?;
+            held.take_more(size_of_val(read.as_slice()))?;
             entries.extend(read);
         }
         self.put_manifest(spec, snapshot_id, &manifest::merge(entries, snapshot_id))
@@ -2550,7 +2543,6 @@ mod tests {
                 runtime: objects::runtime().unwrap(),
                 stall_after: Duration::from_secs(10),
                 memory: crate::memory_bank::ample(),
-                room: None,
             },
         )
         .unwrap();
@@ -2650,7 +2642,6 @@ mod tests {
                     runtime: objects::runtime().unwrap(),
                     stall_after: Duration::from_secs(10),
                     memory: crate::memory_bank::ample(),
-                    room: None,
                 },
             )
         };
@@ -4105,7 +4096,9 @@ mod tests {
             }
             snapshots.reverse();
         }
-        committer.maintainer().maintain(Maintenance::Hourly);
+        committer
+            .maintainer()
+            .maintain(Maintenance::Hourly, &crate::memory_bank::ample());
         committer.reload().unwrap();
         // Orphan-file removal deletes what only the expired snapshots used.
         committer.fit.sweep(SystemTime::now() + Duration::from_secs(1)).unwrap();
@@ -4144,7 +4137,7 @@ mod tests {
                     s.timestamp_ms -= 6 * 24 * 60 * 60 * 1000;
                 }
             }
-            crate::io::table::maintain_assigned();
+            crate::io::table::maintain_assigned(&crate::memory_bank::ample());
             assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 2);
         }
     }
@@ -4166,10 +4159,10 @@ mod tests {
         assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 3);
 
         crate::io::table::assign(Vec::new());
-        crate::io::table::maintain_assigned();
+        crate::io::table::maintain_assigned(&crate::memory_bank::ample());
         assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 3);
         crate::io::table::assign(crate::io::table::listed());
-        crate::io::table::maintain_assigned();
+        crate::io::table::maintain_assigned(&crate::memory_bank::ample());
         assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 1);
     }
 
@@ -4192,7 +4185,9 @@ mod tests {
                 let table = fake.table.as_mut().unwrap();
                 table.properties.insert("gc.enabled".into(), "false".into());
             }
-            committer.maintainer().maintain(Maintenance::Daily);
+            committer
+                .maintainer()
+                .maintain(Maintenance::Daily, &crate::memory_bank::ample());
             let runtime = committer.fit.objects.runtime.clone();
             let left = runtime.block_on(aged.inner.head(&Path::from(orphan.as_str()))).is_ok();
             assert_eq!(left, gc_off, "gc off: {gc_off}");
@@ -4217,7 +4212,9 @@ mod tests {
             table.properties.insert("encryption.key-id".into(), "k".into());
         }
 
-        committer.maintainer().maintain(Maintenance::Daily);
+        committer
+            .maintainer()
+            .maintain(Maintenance::Daily, &crate::memory_bank::ample());
 
         let runtime = committer.fit.objects.runtime.clone();
         assert!(runtime.block_on(aged.inner.head(&Path::from(orphan.as_str()))).is_ok());
@@ -4470,30 +4467,6 @@ mod tests {
         assert!(committer.fit.sweep(SystemTime::now() + Duration::from_secs(1)).is_err());
         let runtime = committer.fit.objects.runtime.clone();
         assert!(runtime.block_on(store.head(&Path::from(unlisted))).is_ok());
-    }
-
-    #[test]
-    fn a_table_in_s3_tables_is_not_listed_for_maintenance() {
-        for location in ["s3://bucket/wh/listed", "s3://7f2a--table-s3/t"] {
-            let fake = Arc::new(Mutex::new(Fake {
-                location: location.into(),
-                ..Fake::default()
-            }));
-            let url = serve(fake.clone());
-            let record = st(&[("host", DataType::Str)]);
-            let config = config(&url, &[]);
-            let store = Arc::new(InMemory::new());
-            let s3_tables = location.contains("--table-s3");
-            let said = crate::logs::said(|| drop(committer(&url, &config, &record, &store)));
-            let told = said
-                .iter()
-                .filter(|(_, _, kind, _)| kind == "table_maintained_by_s3_tables")
-                .count();
-            assert_eq!(told, usize::from(s3_tables));
-            let committer = committer(&url, &config, &record, &store);
-            assert_eq!(committer.maintained.is_some(), !s3_tables, "at {location:?}");
-            assert!(!committer.sketched().is_empty(), "at {location:?}");
-        }
     }
 
     #[test]

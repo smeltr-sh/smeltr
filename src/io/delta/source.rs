@@ -193,7 +193,7 @@ impl DeltaLog {
         let (mut last, mut last_held, mut at) = (HashMap::new(), self.log.grant(), 0);
         each_since(&self.log, snapshot, |action, _| {
             if last.insert(action.key.clone(), at).is_none() {
-                (self.log.objects()).take_more(&mut last_held, action.key.len() + size_of::<(String, usize)>())?;
+                last_held.take_more(action.key.len() + size_of::<(String, usize)>())?;
             }
             at += 1;
             Ok(())
@@ -244,8 +244,7 @@ impl DeltaLog {
                 Action::Protocol(p) => protocol = Some(p),
                 Action::Metadata(m) => metadata = Some(*m),
                 Action::File(f) if f.data_change => {
-                    (self.log.objects())
-                        .take_more(&mut files_held, line.len() + f.key.len() + size_of::<FileAction>())?;
+                    files_held.take_more(line.len() + f.key.len() + size_of::<FileAction>())?;
                     match f.add {
                         true => adds.push(f),
                         false => drop(removed.insert(f.path().to_string())),
@@ -323,7 +322,6 @@ impl SourceTable for DeltaLog {
             runtime,
             stall_after: STALL_AFTER,
             memory: sources.open(RESERVE),
-            room: None,
         };
         Ok(DeltaLog::new(config.clone(), objects, root))
     }
@@ -641,7 +639,6 @@ pub(crate) mod tests {
                 runtime: self.runtime.clone(),
                 stall_after: Duration::from_secs(5),
                 memory: MemoryBank::new(1 << 28).open(RESERVE),
-                room: None,
             };
             DeltaLog::new(config, objects, Location::parse("s3://b/t").unwrap())
         }

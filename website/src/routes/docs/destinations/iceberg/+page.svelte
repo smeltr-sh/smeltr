@@ -219,13 +219,13 @@
   <p>All workers can continue writing to the table.</p>
   <p>
     Setting <code>gc.enabled</code> to <code>false</code> stops snapshot expiry and orphan removal.
-    Smeltr can still compact files. To stop all three tasks, turn off <code>maintainTable</code>.
-    Smeltr skips all three tasks for
+    Smeltr can still compact files. To stop all three tasks, turn off <code>maintainTable</code>. It
+    is off by default for
     <a
       href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-maintenance-overview.html"
       >Amazon S3 Tables, which manages its own maintenance</a
-    >. With <code>countDistinctValues</code> on, Smeltr still updates the distinct-value counts of those
-    tables.
+    >. With <code>countDistinctValues</code> on, Smeltr updates distinct-value counts even when
+    <code>maintainTable</code> is off.
   </p>
   <h3>Compaction</h3>
   <p>
@@ -568,9 +568,10 @@
   <dl>
     <dt><strong>Not enough memory</strong></dt>
     <dd>
-      The error contains <code>bytes this worker can hold for it</code>. Give the worker more
-      memory. Merging sorted files needs memory for part of at least two of them at once. Until the
-      worker has that much, Smeltr leaves those files as they are.
+      The error contains <code>bytes this worker can hold for it</code> or
+      <code>this worker has no memory free</code>. Give the worker more memory. Merging sorted files
+      needs memory for part of at least two of them at once. Until the worker has that much, Smeltr
+      leaves those files as they are.
     </dd>
     <dt><strong>No permission in storage</strong></dt>
     <dd>

@@ -165,6 +165,15 @@ impl IcebergTableDto {
         }
     }
 
+    /// Whether the table looks like one in S3 Tables, which maintains its tables itself
+    /// (https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-maintenance-overview.html): the
+    /// catalog's signing name is `s3tables`, or the warehouse is a table bucket as Glue names it,
+    /// `<account>:s3tablescatalog/<bucket>`.
+    fn in_s3_tables(&self) -> bool {
+        let names = |field: &Option<String>, what: &str| field.as_deref().is_some_and(|value| value.contains(what));
+        names(&self.signing_name, "s3tables") || names(&self.warehouse, "s3tablescatalog/")
+    }
+
     pub(in super::super) fn urls<'a>(&'a self, access: &'a S3AccessDto) -> Vec<(&'static str, &'a str)> {
         let mut urls = vec![("catalog", self.catalog.as_str())];
         urls.extend(self.token_url.as_deref().map(|u| ("tokenUrl", u)));
@@ -227,6 +236,9 @@ pub struct IcebergDestinationDto {
     other_keys_column: Option<String>,
     #[serde(flatten)]
     changes: TableChangesDto,
+    /// Whether the destination maintains the table. Absent is on, or off for a table in S3 Tables.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    maintain_table: Option<bool>,
     /// Whether each data commit adds its rows to the table's distinct-value counts. Absent is on.
     #[serde(default = "dto::on", skip_serializing_if = "dto::is_on")]
     count_distinct_values: bool,
@@ -255,6 +267,7 @@ impl DestinationSpec for IcebergDestinationDto {
             other_keys,
             other_keys_column,
             changes: _,
+            maintain_table: _,
             count_distinct_values: _,
         } = self;
         let id = d.id.as_str();
@@ -330,6 +343,7 @@ impl DestinationSpec for IcebergDestinationDto {
             other_keys,
             other_keys_column,
             changes,
+            maintain_table,
             count_distinct_values,
         } = self;
         DestinationKind::Iceberg(IcebergDestinationConfig {
@@ -342,7 +356,7 @@ impl DestinationSpec for IcebergDestinationDto {
             max_object_bytes: max_object_bytes.0,
             file_interval: std::time::Duration::from_secs(file_interval_secs.0),
             other_keys: to_other_keys(*other_keys, other_keys_column),
-            changes: changes.to_plan(),
+            changes: changes.to_plan(maintain_table.unwrap_or(!table.in_s3_tables())),
             count_distinct_values: *count_distinct_values,
             listed: Default::default(),
         })

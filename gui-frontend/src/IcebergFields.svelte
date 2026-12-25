@@ -14,6 +14,7 @@
   import TlsFields from './TlsFields.svelte';
   import TokenListInput from './TokenListInput.svelte';
   import {
+    inS3Tables,
     partitionRefusal,
     regionRefusal,
     storageModified,
@@ -37,7 +38,7 @@
     tableDeliveryModified(d)}
   errors={(partitionError !== undefined ? 1 : 0) + (regionRefusal(d) ? 1 : 0)}
 >
-  <TableSettings value={d}>
+  <TableSettings value={d} inS3Tables={inS3Tables(d)}>
     <Field field="formatVersion" label="format version">
       {#snippet help()}
         Choose <code>3</code> only if every tool that reads the table supports Iceberg format

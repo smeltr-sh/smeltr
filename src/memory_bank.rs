@@ -1,4 +1,5 @@
-//! The memory one stage's sources or egress queues share, and what each of them holds of it.
+//! The memory one stage's sources or egress queues share, and what each of them holds of it. Table maintenance has a
+//! bank to itself.
 //!
 //! A [`MemoryBank`] is one stage's memory: `fit` sizes it to what the worker may use. Each source or queue opens a
 //! [`MemoryAccount`] on it with a reserve, counted inside the bank's capacity and never borrowed by another. What one
