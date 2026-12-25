@@ -256,12 +256,7 @@
       return;
     }
     // Caught, because a save waits on `asked`, so a failed read must resolve it too.
-    let res: Awaited<ReturnType<typeof listBranches>> | undefined;
-    try {
-      res = await listBranches();
-    } catch {
-      // fall through with res left undefined
-    }
+    const res = await listBranches().catch(() => null);
     if (branchAsk !== asked) return;
     // Unknown whether `chosen` is a branch already carrying edits this page never read -- so, the
     // same as one confirmed to be that, the write does not resume; the operator sees the error and

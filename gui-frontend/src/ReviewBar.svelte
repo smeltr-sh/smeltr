@@ -38,10 +38,9 @@
       here = null;
       return;
     }
-    // When the read fails, this bar is hidden and the error bar says why.
-    const res = await listBranches().catch(() => null);
+    const { branches } = await listBranches();
     if (mine !== loads) return;
-    here = res?.branches.find((b) => b.name === branch) ?? null;
+    here = branches.find((b) => b.name === branch) ?? null;
   }
 
   $effect(() => {
