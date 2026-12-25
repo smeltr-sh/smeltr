@@ -53,7 +53,11 @@
     needs it. It does this only in these cases:
   </p>
   <ul>
-    <li>Their destination has been unreachable for its <code>stallAfterSecs</code>.</li>
+    <li>
+      Their destination has failed or throttled, and taken no records, for its <code
+        >stallAfterSecs</code
+      >.
+    </li>
     <li>
       Their destination has kept refusing them under <strong>block</strong> for its
       <code>stallAfterSecs</code>.
