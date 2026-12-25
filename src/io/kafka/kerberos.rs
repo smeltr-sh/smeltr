@@ -100,7 +100,7 @@ fn conflict(held: &Identity, asked: &Identity) -> Option<String> {
 #[cfg(target_os = "linux")]
 mod imp {
     use crate::sync::Mutex;
-    use std::ffi::{CStr, CString, c_char, c_int, c_long, c_void};
+    use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::sync::{Arc, Once, Weak};
     use std::time::Duration;
 
@@ -115,7 +115,7 @@ mod imp {
     type Principal = *mut c_void;
     type Keytab = *mut c_void;
     type Cache = *mut c_void;
-    type ErrorCode = c_long;
+    type ErrorCode = c_int;
 
     /// Room for MIT's `krb5_creds`, which the caller allocates and krb5 fills. Its fields are never read here, so
     /// only its size matters, and this is twice it on every 64-bit target.
@@ -288,6 +288,22 @@ mod imp {
             krb5_free_error_message(context, text);
             owned
         }
+    }
+
+    /// An error code is declared here at the size krb5 returns, so a negative code stays negative.
+    #[test]
+    fn an_error_code_is_the_number_krb5_returns() {
+        /// KRB5_KT_UNKNOWN_TYPE, in krb5.h.
+        const UNKNOWN_KEYTAB_TYPE: ErrorCode = -1765328204;
+        let mut context: Context = std::ptr::null_mut();
+        // SAFETY: krb5 writes the context it creates; it is freed below.
+        assert_eq!(unsafe { krb5_init_context(&mut context) }, 0);
+        let mut table: Keytab = std::ptr::null_mut();
+        // SAFETY: a live context and a NUL-terminated name; krb5 writes no handle for a type it does not know.
+        let code = unsafe { krb5_kt_resolve(context, c"no-such-type:/keytab".as_ptr(), &mut table) };
+        // SAFETY: the context made above, no longer used.
+        unsafe { krb5_free_context(context) };
+        assert_eq!(code, UNKNOWN_KEYTAB_TYPE);
     }
 }
 
