@@ -56,10 +56,23 @@
   } = $props();
 
   let maintained = $derived(d.maintainTable ?? !inS3Tables);
+  /** The first column to sort by that also partitions, by its own value, each table the destination
+   * creates. An Iceberg term with a transform, such as `day(ts)`, matches no column name. */
+  let partitionColumn = $derived(
+    d.autoCreate !== false && d.sortOrder?.find((column) => d.partitionBy?.includes(column)),
+  );
 </script>
 
 {@render children()}
-<Field optional field="sortOrder" label="sort order" group>
+<Field
+  optional
+  field="sortOrder"
+  label="sort order"
+  group
+  warning={partitionColumn
+    ? `Sort by \`${partitionColumn}\` only if this destination also writes to a table that is not partitioned by it. The tables that Smeltr creates for this destination are partitioned by \`${partitionColumn}\`. Every row in a partition has the same value for it, so sorting by it does not help a query engine skip files.`
+    : null}
+>
   {#snippet help()}
     List the columns to sort each file by. Put first the column that most of your queries filter on.
     A pipeline that sets <code>__destination.sortOrder</code> uses its own columns instead. Smeltr sets

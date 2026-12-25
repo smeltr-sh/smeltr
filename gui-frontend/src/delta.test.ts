@@ -78,6 +78,17 @@ describe('a Delta destination', () => {
     expect(keyed).toContain('access key ID');
     expect(shown({ ...delta(), location: 'lake/web' })).toContain("Give the table's location");
   });
+
+  it('warns of a sort column that partitions the tables it creates', () => {
+    const shown = (d: Partial<DeltaDestination>) =>
+      render(DeltaFields, {
+        props: { value: { ...delta(), ...d } as DeltaDestination },
+      }).body.replace(/<!--.*?-->/g, '');
+    const sorted = { partitionBy: ['host'], sortOrder: ['user', 'host'] };
+    expect(shown(sorted)).toMatch(/Sort by <code[^>]*>host<\/code> only if/);
+    expect(shown({ ...sorted, sortOrder: ['user'] })).not.toContain('Sort by');
+    expect(shown({ ...sorted, autoCreate: false })).not.toContain('Sort by');
+  });
 });
 
 const catalogued = (): DeltaDestination => ({
