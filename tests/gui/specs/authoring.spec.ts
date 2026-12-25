@@ -22,6 +22,7 @@ import { drag } from '../moves/docs';
 import { openSettings, pill, pillDests, routeFrom, showExceptions } from '../moves/routes';
 import { REPO } from '../demo';
 import { onScreen } from '../onscreen';
+import { freePort } from '../ports';
 import type { Download, Page } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1363,17 +1364,6 @@ test('A1: a receiver is captured as sent, warned of, and downloaded', async ({
   expect(lines[0].__source.remote).toBe('127.0.0.1');
   expect(lines[0].__source.transport).toBe('tcp');
 });
-
-/** A TCP port nothing listens on. */
-async function freePort(): Promise<number> {
-  const net = await import('node:net');
-  return new Promise((resolve) => {
-    const server = net.createServer().listen(0, '127.0.0.1', () => {
-      const { port } = server.address() as { port: number };
-      server.close(() => resolve(port));
-    });
-  });
-}
 
 /** Write `text` to `port` on one connection, and close it. */
 async function send(port: number, text: string): Promise<void> {
