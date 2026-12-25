@@ -370,6 +370,10 @@
       cannot use those values to skip files.
     </li>
     <li>
+      Do not sort a table by one of its partition columns. Every row in a partition has the same
+      value for that column, so sorting by it does not help a query engine skip files.
+    </li>
+    <li>
       A sort order has no effect on a table that uses liquid clustering. Smeltr does not sort the
       files it writes to that table.
     </li>

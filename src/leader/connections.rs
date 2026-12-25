@@ -7,11 +7,12 @@
 //! them; each object it links to is named with the area that declares it, since two groups may each
 //! declare their own object under one id.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::Serialize;
 
 use crate::config_file::{self, DestinationKindDto, FileConfig, Kind, Links, Object};
+use crate::io::iceberg::{metadata::Transform, transform::partition_term};
 
 use super::map::{GroupBundle, merged_file};
 
@@ -41,6 +42,9 @@ pub struct ObjectConnections {
     iceberg: bool,
     /// Whether any destination in `downstream` is a Delta one.
     delta: bool,
+    /// The Iceberg and Delta destinations in `downstream`, by each column that partitions the tables they create by its
+    /// own value (`partition_columns`).
+    partitioned_by: BTreeMap<String, BTreeSet<String>>,
     /// Whether any destination in `downstream` creates Elasticsearch data streams.
     data_streams: bool,
 }
@@ -51,6 +55,7 @@ pub fn of(shared: &config_file::RawBundle, groups: &[GroupBundle], object: &Obje
     let (mut upstream, mut downstream) = (BTreeSet::new(), BTreeSet::new());
     let (mut running, mut drawn_in) = (Vec::new(), Vec::new());
     let (mut iceberg, mut delta, mut data_streams) = (false, false, false);
+    let mut partitioned_by: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
     for group in groups {
         let file = merged_file(shared, &group.raw, &group.id);
         let links = Links::of(&file);
@@ -68,6 +73,9 @@ pub fn of(shared: &config_file::RawBundle, groups: &[GroupBundle], object: &Obje
             if found.downstream.contains(&Object::new(Kind::Destination, &d.id)) {
                 iceberg |= matches!(d.kind, DestinationKindDto::Iceberg(_));
                 delta |= matches!(d.kind, DestinationKindDto::Delta(_));
+                for column in partition_columns(&d.kind) {
+                    partitioned_by.entry(column).or_default().insert(d.id.clone());
+                }
                 data_streams |= matches!(&d.kind, DestinationKindDto::Elasticsearch(e) if e.auto_create);
             }
         }
@@ -90,7 +98,23 @@ pub fn of(shared: &config_file::RawBundle, groups: &[GroupBundle], object: &Obje
         drawn_in,
         iceberg,
         delta,
+        partitioned_by,
         data_streams,
+    }
+}
+
+/// The columns whose own values partition a table that a destination of `kind` creates. An Iceberg term with a
+/// transform, such as `day(ts)`, names none, because one of its partitions can have many values of its column.
+fn partition_columns(kind: &DestinationKindDto) -> Vec<String> {
+    match kind {
+        DestinationKindDto::Iceberg(i) if i.changes.auto_create => (i.partition_by.iter())
+            .filter_map(|term| match partition_term(term) {
+                Ok((Transform::Identity, path)) => Some(path.join(".")),
+                _ => None,
+            })
+            .collect(),
+        DestinationKindDto::Delta(d) if d.changes.auto_create => d.partition_by.clone(),
+        _ => Vec::new(),
     }
 }
 
@@ -207,6 +231,36 @@ mod tests {
             ));
             assert_eq!(reaches(&groups), reached);
         }
+    }
+
+    #[test]
+    fn a_pipeline_reaches_the_columns_whose_values_partition_its_tables() {
+        let (shared, mut groups) = fleet();
+        let iceberg = json!({"id": "ice", "type": "iceberg", "catalog": "https://catalog.example/api",
+            "namespace": "logs", "table": "events",
+            "partitionBy": ["host", " http.host ", "day(ts)", "bucket(16, id)", "truncate(4, name)"]});
+        let delta = json!({"id": "lake", "type": "delta", "location": "s3://lake/events", "region": "us-east-1",
+            "partitionBy": ["host", "day"]});
+        let mut creates_none = [&iceberg, &delta].map(|d| d.clone());
+        for (destination, id) in creates_none.iter_mut().zip(["ice-made", "lake-made"]) {
+            destination["id"] = json!(id);
+            destination["autoCreate"] = json!(false);
+        }
+        let [ice_made, lake_made] = creates_none;
+        let unreached = json!({"id": "other", "type": "delta", "location": "s3://lake/other", "region": "us-east-1",
+            "partitionBy": ["user"]});
+        groups.push(group(
+            "lab",
+            json!({"version": 1, "destinations": [iceberg, delta, ice_made, lake_made, unreached],
+            "sources": [{"id": "fw", "type": "kafka", "brokers": "b:9092", "topics": ["fw"], "groupId": "g"}],
+            "routes": [{"id": "r", "source": "fw", "pipeline": "normalize",
+                "deliver": [{"to": ["ice", "lake", "ice-made", "lake-made"]}]}]}),
+        ));
+        let found = of(&shared, &groups, &Object::new(Kind::Pipeline, "normalize"));
+        assert_eq!(
+            json!(found.partitioned_by),
+            json!({"host": ["ice", "lake"], "http.host": ["ice"], "day": ["lake"]})
+        );
     }
 
     #[test]

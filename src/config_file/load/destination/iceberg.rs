@@ -199,7 +199,7 @@ pub struct IcebergDestinationDto {
     table: IcebergTableDto,
     /// The partition spec a created table takes: `host`, `day(ts)`, `bucket(16, id)`, `truncate(4, name)`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    partition_by: Vec<String>,
+    pub(crate) partition_by: Vec<String>,
     /// The columns to sort a table by when its rows name no sort order, the most important first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sort_order: Vec<String>,
@@ -235,7 +235,7 @@ pub struct IcebergDestinationDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     other_keys_column: Option<String>,
     #[serde(flatten)]
-    changes: TableChangesDto,
+    pub(crate) changes: TableChangesDto,
     /// Whether the destination maintains the table. Absent is on, or off for a table in S3 Tables.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     maintain_table: Option<bool>,

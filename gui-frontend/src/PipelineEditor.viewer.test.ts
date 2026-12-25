@@ -81,6 +81,7 @@ beforeEach(async () => {
           drawnIn: [],
           iceberg: false,
           delta: false,
+          partitionedBy: {},
         };
       } else if (url.pathname === '/api/areas/shared/pipelines/audit') {
         answer = { ok: true, pipeline: { id: 'audit', name: 'Audit', steps: [] }, errors: [] };
