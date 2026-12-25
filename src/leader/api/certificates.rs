@@ -500,10 +500,6 @@ pub(crate) async fn record(auth: &Auth, actor: &Actor, what: &str, subject: &str
     accounts::record_async(auth.store.clone(), actor, what, "leader", subject).await;
 }
 
-/// Swaps in whatever `tls/` now holds, and says what is in force.
-///
-/// A swap in `RustlsConfig` reaches every handshake after it and no connection already open, which is why
-/// replacing a certificate does not end the session that replaced it.
 /// How long an operator is willing to wait for the fleet, in hours, before this leader signs under the incoming
 /// authority anyway.
 #[derive(serde::Deserialize)]

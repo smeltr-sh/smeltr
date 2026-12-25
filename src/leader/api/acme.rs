@@ -336,7 +336,8 @@ async fn settings_writes<'a>(auth: &'a Auth, progress: &acme::Progress) -> tokio
 }
 
 /// One order, start to finish, under `serving.ordering`'s one at a time: ordered, then under `settings_writes`
-/// recorded, stored in the list, and where `serve` says to, served or rotated to. A failure is recorded in the state the page reads. Its steps are said as it goes.
+/// recorded, stored in the list, and where `serve` says to, served or rotated to. A failure is recorded in the state
+/// the page reads. Its steps are said as it goes.
 async fn run(
     auth: &Auth,
     serving: &Arc<Tls>,

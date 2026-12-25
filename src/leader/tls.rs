@@ -2840,8 +2840,8 @@ pub(crate) mod tests {
         rotation_may_begin(&dir, Installs::Supplied).expect("an order under another root may rotate away from it");
     }
 
-    /// Workers cannot verify a stand-in under another root than the entry named, so nothing waiting for the fleet moves. An
-    /// operator may still rotate away from it and cut over.
+    /// Workers cannot verify a stand-in under another root than the entry named, so nothing waiting for the
+    /// fleet moves. An operator may still rotate away from it and cut over.
     #[test]
     fn an_operator_may_rotate_away_from_a_stand_in_under_another_root() {
         let dir = scratch("stand-in-rotates");
