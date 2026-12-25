@@ -3,6 +3,8 @@
 //! whatever the other area holds under its id. Asked under `preview/moves`, it writes nothing and answers what the ticks
 //! would do.
 
+use crate::leader::AppState;
+use crate::leader::api::route_list::{Methods, Routes};
 use std::collections::BTreeSet;
 
 use axum::Json;
@@ -16,6 +18,38 @@ use crate::leader::store::Actor;
 use crate::leader::api;
 use crate::leader::api::config::{Addressed, NotWritten, Writing};
 use crate::leader::api::import::scope_objects;
+
+pub(crate) fn routes() -> Routes<AppState> {
+    Routes::new()
+        .route(
+            "/api/areas/{area}/preview/moves",
+            Methods::new().post(
+                "Preview a move to another area",
+                "Send what you would send to `POST /api/areas/{area}/moves`. You need Editor in \
+                 both areas. Nothing is saved. `rows` lists the object, the objects it uses and \
+                 the objects that use it. For each one, `ticked` says whether it moves, and \
+                 `needed` whether the move needs it. `standing` compares it with the other \
+                 area: `new` is not there, `same` is identical, and `taken` is a different \
+                 object with the same ID, which the move replaces. `exceptions` says why the \
+                 move cannot be made as sent.",
+                preview_move,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/moves",
+            Methods::new().post(
+                "Move an object to another area on a branch",
+                "Name a work branch in `branch`. Main cannot be edited directly. Preview the \
+                 move first, because an object of the other area with the same ID is replaced. \
+                 You need Editor in both areas. `to` is `shared` or a worker group's ID. The \
+                 objects that the move needs go with it. Tests do not, unless you move their \
+                 sample. `also` lists more objects to move, each with a `part` and an `id`. To \
+                 choose exactly what goes with the object, such as its tests, list each one in \
+                 `ticked`. A choice that leaves something broken is refused with 409.",
+                move_objects,
+            ),
+        )
+}
 
 /// What the mover asks: the object, where it goes, and once the mover has chosen, what goes with it.
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -49,7 +83,7 @@ pub struct MoveAnswer {
 }
 
 /// Moves what `ask` names into the other area, in one commit.
-pub async fn move_objects(
+async fn move_objects(
     actor: Extension<Actor>,
     access: Extension<crate::leader::access::Access>,
     at: Addressed,
@@ -60,7 +94,7 @@ pub async fn move_objects(
 
 /// What moving `ask` would take, and why any tick cannot move. Writes nothing: a path under `preview` changes
 /// nothing (`policy::changes_nothing`), so the gate holds it to that.
-pub async fn preview_move(
+async fn preview_move(
     actor: Extension<Actor>,
     access: Extension<crate::leader::access::Access>,
     at: Addressed,

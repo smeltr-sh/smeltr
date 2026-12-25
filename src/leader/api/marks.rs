@@ -3,6 +3,7 @@
 use crate::core::time::now_millis;
 use crate::heartbeat::SenderFields;
 use crate::leader::AppState;
+use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::envelope::{Empty, Envelope, Refusal};
 use crate::leader::marks::{ADDED_FIELDS, LISTED_FIELDS, Marking, Marks, Reset, SourceFields, Was};
 use crate::leader::senders::Sender;
@@ -12,10 +13,127 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use serde::Deserialize;
 
+pub(crate) fn routes() -> Routes<AppState> {
+    Routes::new()
+        .route(
+            "/api/areas/{area}/sources/{id}/past",
+            Methods::new().get(
+                "List a source's past below-normal warnings and its longest quiet spells",
+                "The area is the source's worker group. `warnings` covers the past \
+                 year, newest first, and includes a warning that is still up. \
+                 `silences` lists the longest quiet spells of the year, longest first. \
+                 `learned`, on each warning and quiet spell, says whether the source's \
+                 normal range is learned from its time. `judgedFromMillis` is there \
+                 while the source has less than a week of history, and says when \
+                 judging starts.",
+                past,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/sources/{id}/chart",
+            Methods::new().get(
+                "Read a source's rate over a time range, against its normal range",
+                "The area is the source's worker group. `fromMillis` and `toMillis` are \
+                 in milliseconds since the Unix epoch. `points` pairs the time each \
+                 point began with its rows per second, and `pointMillis` is the width \
+                 of a point. Set `windowMillis` to 300000, 1800000, 21600000 or \
+                 86400000 to average each point over that long before the point ends. \
+                 Any other value is ignored.",
+                chart,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/sources/{id}/mark",
+            Methods::new().post(
+                "Mark one of a source's past warnings as normal or as an outage",
+                "The area is the source's worker group. For `sinceMillis`, send the \
+                 warning's `fromMillis` from `GET /api/areas/{area}/sources/{id}/past`. \
+                 The source's normal range is learned from the time of a warning marked \
+                 `normal`, and not from the time of one marked `outage`. Either mark \
+                 makes the warning informational and replaces an earlier mark. If no \
+                 warning of the past year began at that time, the answer is 404.",
+                mark,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/sources/{id}/preset",
+            Methods::new().put(
+                "Choose how soon a source or its senders warn below normal",
+                "The area is the source's worker group. `rows` is for the source's own \
+                 rate, and is `balanced` until you choose. `senders` is for each \
+                 sender's rate, and is `quiet` until you choose. A preset you leave out \
+                 stays as it is. A reading is taken every 5 minutes, and the preset \
+                 sets how many in a row must be below normal before a warning comes: 1 \
+                 at `fast`, 3 at `sensitive`, 4 at `balanced` and 6 at `quiet`. A \
+                 faster preset also warns on more dips. `off` never warns.",
+                put_preset,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/sources/{id}/reset-history",
+            Methods::new().post(
+                "Forget a source's history and learn its normal range again",
+                "The area is the source's worker group. You cannot undo a reset. Do it \
+                 only after a lasting change in how much the source reads. The source \
+                 gives no below-normal warnings for the next 7 days.",
+                reset_history,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/sources/{id}/senders/fields",
+            Methods::new().put(
+                "Choose which of a source's fields are watched for senders",
+                "The area is the source's worker group. The request replaces all three \
+                 lists, so send every field you want to keep in each. `unchecked` names \
+                 the fields to stop watching, and `added` the fields to watch as well. \
+                 To stop watching new fields, send `locked` with the fields to keep \
+                 watching. To watch new fields, leave `locked` out. Workers follow the \
+                 change from their next heartbeat.",
+                put_sender_fields,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/sources/{id}/senders/past",
+            Methods::new().get(
+                "List one sender's past below-normal warnings",
+                "The area is the source's worker group. `field` and `value` name the \
+                 sender, as in `GET /api/areas/{area}/sources/{id}/senders`. `warnings` \
+                 covers the past year, newest first, and includes a warning that is \
+                 still up. `silences` is always empty for a sender.",
+                past_sender,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/sources/{id}/senders/chart",
+            Methods::new().get(
+                "Read one sender's rate over a time range, against its normal range",
+                "The area is the source's worker group. `field` and `value` name the \
+                 sender, as in `GET /api/areas/{area}/sources/{id}/senders`. The times, \
+                 `windowMillis` and the answer are the same as in `GET \
+                 /api/areas/{area}/sources/{id}/chart`.",
+                chart_sender,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/sources/{id}/senders/mark",
+            Methods::new().post(
+                "Mark one of a sender's past warnings as normal or as an outage",
+                "The area is the source's worker group. `field` and `value` name the \
+                 sender. For `sinceMillis`, send the warning's `fromMillis` from `GET \
+                 /api/areas/{area}/sources/{id}/senders/past`. The sender's normal \
+                 range is learned from the time of a warning marked `normal`, and not \
+                 from the time of one marked `outage`. The source's warning about \
+                 senders below normal becomes informational once every sender still \
+                 below normal is marked.",
+                mark_sender,
+            ),
+        )
+}
+
 /// `PUT /api/areas/{area}/sources/{id}/senders/fields`: the source's sender fields an editor unchecked, added and,
 /// once new fields are not watched, kept watched, whole. Its workers count them from their next heartbeat. Refused
 /// for an added field that is not a field name.
-pub(crate) async fn put_sender_fields(
+async fn put_sender_fields(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Path((group, source)): Path<(String, String)>,
@@ -71,7 +189,7 @@ pub(crate) async fn put_sender_fields(
 
 /// `POST /api/areas/{area}/sources/{id}/reset-history`: resets the source's history, so its normal is learned again
 /// from now.
-pub(crate) async fn reset_history(
+async fn reset_history(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Path((group, source)): Path<(String, String)>,
@@ -147,7 +265,7 @@ pub(crate) struct SenderMarked {
 
 /// `POST /api/areas/{area}/sources/{id}/mark`: answers what one of the source's below-normal warnings of the past year
 /// was, in place of any answer before. Refused when none began then.
-pub(crate) async fn mark(
+async fn mark(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Path((group, source)): Path<(String, String)>,
@@ -163,7 +281,7 @@ pub(crate) async fn mark(
 }
 
 /// `POST /api/areas/{area}/sources/{id}/senders/mark`: [`mark`] for one sender of the source.
-pub(crate) async fn mark_sender(
+async fn mark_sender(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Path((group, source)): Path<(String, String)>,
@@ -180,7 +298,7 @@ pub(crate) async fn mark_sender(
 
 /// `GET /api/areas/{area}/sources/{id}/past`: the source's warnings and quiet spells of the past year, for an editor to
 /// mark ([`throughput::past`]).
-pub(crate) async fn past(
+async fn past(
     State(state): State<AppState>,
     Path((group, source)): Path<(String, String)>,
 ) -> Envelope<throughput::Past> {
@@ -188,7 +306,7 @@ pub(crate) async fn past(
 }
 
 /// `GET /api/areas/{area}/sources/{id}/senders/past?field=&value=`: [`past`] for one sender of the source.
-pub(crate) async fn past_sender(
+async fn past_sender(
     State(state): State<AppState>,
     Path((group, source)): Path<(String, String)>,
     Query(sender): Query<Sender>,
@@ -208,7 +326,7 @@ pub(crate) struct ChartQuery {
 
 /// `GET /api/areas/{area}/sources/{id}/chart?fromMillis=&toMillis=&windowMillis=`: the source's rows against its range
 /// over a span, as History draws it around a warning ([`throughput::chart`]).
-pub(crate) async fn chart(
+async fn chart(
     State(state): State<AppState>,
     Path((group, source)): Path<(String, String)>,
     Query(asked): Query<ChartQuery>,
@@ -218,7 +336,7 @@ pub(crate) async fn chart(
 
 /// `GET /api/areas/{area}/sources/{id}/senders/chart?field=&value=&fromMillis=&toMillis=`: [`chart`] for one sender of
 /// the source.
-pub(crate) async fn chart_sender(
+async fn chart_sender(
     State(state): State<AppState>,
     Path((group, source)): Path<(String, String)>,
     Query(sender): Query<Sender>,
