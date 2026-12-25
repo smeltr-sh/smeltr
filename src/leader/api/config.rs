@@ -296,6 +296,20 @@ impl Scope {
     }
 }
 
+/// Refuses the area at `prefix` when it is a worker group that `commit` does not hold.
+fn refuse_missing_group(repo: &Path, commit: &str, prefix: &str) -> Result<(), Refusal> {
+    match group_of(prefix) {
+        Some(group)
+            if !crate::leader::tree::groups_at(repo, commit)?
+                .iter()
+                .any(|held| held == group) =>
+        {
+            Err(Refusal::not_found(format!("this branch has no worker group {group:?}")))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// The commit the editor read, as a save's headers give it.
 pub(crate) struct BaseCommit(pub Option<String>);
 
@@ -607,7 +621,10 @@ impl Writing {
     /// `base` is the commit the editor read. It is checked here so the answer can name it, and again by the swap,
     /// which is what makes the answer true.
     pub fn open(branch: &str, base: Option<&str>, scope: &str) -> Result<Writing, NotWritten> {
-        Writing::open_in(&leader_data_dir(), branch, base, scope)
+        let writing = Writing::open_in(&leader_data_dir(), branch, base, scope)?;
+        // A save would write a group it does not find, which starts one.
+        refuse_missing_group(&writing.repo, &writing.parent, &writing.prefix)?;
+        Ok(writing)
     }
 
     /// `data_dir` explicit rather than read from the environment -- what a test needs to run against a scratch
@@ -1291,17 +1308,10 @@ impl Writing {
         }
     }
 
-    /// Refused when objects in this area cannot move to another area `to`: a branch that moved between the two reads,
-    /// or a group the branch does not hold.
+    /// Refused when objects in this area cannot move to another area `to`: a branch that moved between the two reads.
     pub(crate) fn can_move_to(&self, to: &Writing) -> Result<(), NotWritten> {
         if to.parent != self.parent {
             return Err(moved_since_you_loaded_it(&self.parent, Some(&to.parent)));
-        }
-        // A save would write a group it does not find, and the objects would land where no page reads them.
-        if let Some(group) = group_of(&to.prefix)
-            && !crate::leader::tree::groups_at(&self.repo, &self.parent).is_ok_and(|g| g.iter().any(|g| g == group))
-        {
-            return Err(Refusal::not_found(format!("this branch has no worker group {group:?}")).into());
         }
         Ok(())
     }
@@ -1458,7 +1468,11 @@ impl ConfigQuery {
         let branch = self.branch.name();
         match &self.at {
             Some(at) => Reading::open_commit_in(data_dir, branch, area, at),
-            None => Reading::open_in(data_dir, branch, area),
+            None => {
+                let reading = Reading::open_in(data_dir, branch, area)?;
+                refuse_missing_group(&reading.repo, &reading.commit, &reading.prefix)?;
+                Ok(reading)
+            }
         }
     }
 }
