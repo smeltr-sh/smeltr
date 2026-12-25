@@ -96,7 +96,8 @@ pub(crate) struct Supervisor {
     resources: Mutex<crate::resources::Sampler>,
     /// What the leader lists, and the invitations waiting for the deployer. With a runtime running, the runtime
     /// decides -- it is what knows which sources it reads, and a second consumer opened here against one would be
-    /// two on one source -- except for a session this process still holds, which stays here.
+    /// two on one source -- except for a session this process still holds, which stays here. While the runtime stops, a
+    /// new capture that reads its source itself is served here.
     invitations: Mutex<Invitations>,
     /// Capture reports waiting for the leader.
     outbox: Mutex<super::outbox::Outbox>,
@@ -2543,8 +2544,9 @@ pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime
     .map_err(|e| e.to_string())
 }
 
-/// The captures the supervisor serves itself, while no runtime runs. They are charged to the memory a runtime would
-/// otherwise be sized to, which is idle while none runs.
+/// The captures the supervisor serves itself, while no runtime runs or while the runtime stops. They are charged to the
+/// memory a runtime would otherwise be sized to. A stopping runtime still uses its own, so the two together can use
+/// more than that.
 fn own_captures(memory: usize) -> Arc<capture::session::Captures> {
     let captures = capture::session::Captures::default();
     captures.charge_to(
