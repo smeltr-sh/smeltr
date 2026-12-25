@@ -325,7 +325,7 @@
             "prs": [1746]
           },
           {
-            "text": "If a receiver must not lose records in a long outage, turn on its `answerAfterDelivery`. Once a destination has been unreachable, or has kept refusing records under `block`, for its `stallAfterSecs`, it now frees memory that another destination on the worker needs. The other destination then keeps delivering. Before, the other destination could wait until the outage ended. Smeltr reads the freed records again, or their sender sends them again, so some can arrive twice. With `answerAfterDelivery` off, or from a syslog sender, those records are lost. Smeltr logs an error and counts them in `smeltr_source_dropped_total`.",
+            "text": "If a receiver must not lose records in a long outage, turn on its `answerAfterDelivery`. When a destination on a worker needs memory, Smeltr can now free the memory of records waiting for another destination that is unreachable or keeps refusing them. The destination that needs it keeps delivering. Before, it could wait until the outage ended. Smeltr reads the freed records again, or their sender sends them again, so some can arrive twice. Records that nothing can send again are lost, such as those from a syslog receiver or a receiver with `answerAfterDelivery` off. Smeltr logs an error and counts them in `smeltr_source_dropped_total`.",
             "prs": [1898]
           }
         ]
