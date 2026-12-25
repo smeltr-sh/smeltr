@@ -127,10 +127,11 @@
     <li><code>worker.runtime.maintenance_weight</code> for table maintenance</li>
   </ul>
   <p>
-    Raise a weight to give that part more memory. The other parts then get less. Each weight is 1 by
-    default. At 1, the parts can still differ in size, because the worker first sizes them by the
-    sources and destinations it runs. A weight then multiplies a part's share. A weight of 2 counts
-    the part twice, but does not double its memory.
+    Raise a weight to give that part more memory. The other parts then get less. By default, sources
+    have a weight of 1, destinations 2 and table maintenance 3. The number of sources and
+    destinations does not change the split. A part that the worker does not run gets no memory.
+    Kafka sources never use more than the limit in the table above. The other parts share what is
+    left.
   </p>
   <p>
     This table shows the memory each part can use beyond its minimum. The example worker may use 16

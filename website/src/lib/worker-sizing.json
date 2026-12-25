@@ -135,7 +135,7 @@
       "part": "Table maintenance",
       "kinds": ["iceberg", "delta"],
       "least": "none",
-      "most": "as much as the shared memory for destinations, unless you [change how memory is shared](#share-memory)",
+      "most": "the [shared memory for table maintenance](#share-memory)",
       "each": "worker with a destination that has maintain table on",
       "what": "The table files that maintenance reads and rewrites. Destinations cannot use this memory, even while the worker maintains no table."
     }

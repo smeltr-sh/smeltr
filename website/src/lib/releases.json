@@ -105,6 +105,10 @@
           {
             "text": "Log filters on the `source_poll_failed` or `source_poll_recovered` type: a source's failed read is now logged as `source_error`, and its end as `source_error_cleared`. Update filters and searches that match the old types. Lines logged before the upgrade keep the old types, so a filter that spans the upgrade needs both.",
             "prs": [1728]
+          },
+          {
+            "text": "Workers can share their memory differently after the upgrade. If destinations or sources fall behind, raise `worker.runtime.destinations_weight` or `worker.runtime.sources_weight` in the worker's startup settings, or give the worker more memory. The split no longer depends on how many sources and destinations a worker runs.",
+            "prs": [1878]
           }
         ]
       },
@@ -277,11 +281,11 @@
             "prs": [1640, 1693, 1798]
           },
           {
-            "text": "If your destinations fall behind after the upgrade, give more memory to each worker that has an Iceberg or Delta destination with maintain table on. These workers now allocate half of the shared memory to table maintenance, such as compacting small files. On every other worker, destinations still share all of the memory.",
+            "text": "If your destinations fall behind after the upgrade, give more memory to each worker that has an Iceberg or Delta destination with maintain table on. Or lower `worker.runtime.maintenance_weight` on those workers. These workers now allocate part of the shared memory to table maintenance, such as compacting small files.",
             "prs": [1868]
           },
           {
-            "text": "You can now change how a worker shares its memory between sources, destinations and table maintenance. Set `worker.runtime.sources_weight`, `worker.runtime.destinations_weight` or `worker.runtime.maintenance_weight` in the worker's startup settings. Raise a weight to give that part more memory, and the others less. Each weight is 1 by default.",
+            "text": "You can now change how a worker shares its memory between sources, destinations and table maintenance. Set `worker.runtime.sources_weight`, `worker.runtime.destinations_weight` or `worker.runtime.maintenance_weight` in the worker's startup settings. Raise a weight to give that part more memory, and the others less. By default, sources have a weight of 1, destinations 2 and table maintenance 3.",
             "prs": [1878]
           },
           {

@@ -663,11 +663,12 @@ pub fn worker_memory_bytes() -> Option<usize> {
 
 /// How a worker's memory is shared out (`worker::memory::fit`).
 pub fn worker_memory_weights() -> crate::worker::MemoryWeights {
-    let weight = |name| parsed(name, "a number from 0.01 to 100", crate::worker::Weight::default);
+    let default = crate::worker::MemoryWeights::default();
+    let weight = |name, default| parsed(name, "a number from 0.01 to 100", || default);
     crate::worker::MemoryWeights {
-        sources: weight("SMELTR_WORKER_SOURCES_WEIGHT"),
-        destinations: weight("SMELTR_WORKER_DESTINATIONS_WEIGHT"),
-        maintenance: weight("SMELTR_WORKER_MAINTENANCE_WEIGHT"),
+        sources: weight("SMELTR_WORKER_SOURCES_WEIGHT", default.sources),
+        destinations: weight("SMELTR_WORKER_DESTINATIONS_WEIGHT", default.destinations),
+        maintenance: weight("SMELTR_WORKER_MAINTENANCE_WEIGHT", default.maintenance),
     }
 }
 
@@ -917,8 +918,8 @@ mod tests {
             format!("port = {DEFAULT_WORKER_METRICS_ENDPOINT_PORT}"),
             "thread_limit = 0 ".to_string(),
             "sources_weight = 1 ".to_string(),
-            "destinations_weight = 1 ".to_string(),
-            "maintenance_weight = 1 ".to_string(),
+            "destinations_weight = 2 ".to_string(),
+            "maintenance_weight = 3 ".to_string(),
             "stop_after_unreachable_secs = -1 ".to_string(),
             format!("exit_after_blocked_secs = {DEFAULT_WORKER_EXIT_AFTER_BLOCKED_SECS} "),
         ] {

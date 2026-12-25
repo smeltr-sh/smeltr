@@ -2181,7 +2181,9 @@ fn the_startup_settings_match_the_engine() {
     use smeltr::startup_config as c;
     let some = |v: String| Some(v);
     let path = |p: std::path::PathBuf| Some(p.display().to_string());
-    let once = |weight: smeltr::worker::Weight| (Ok(weight) == "1".parse()).then(|| "1".to_string());
+    let weight = |weight: smeltr::worker::Weight, documented: &str| {
+        (Ok(weight) == documented.parse()).then(|| documented.to_string())
+    };
     let cores = std::thread::available_parallelism().unwrap().get();
     let engine: std::collections::BTreeMap<&str, Option<String>> = [
         ("leader.http.port", some(c::gui_port().to_string())),
@@ -2225,15 +2227,15 @@ fn the_startup_settings_match_the_engine() {
         ("worker.runtime.memory", c::worker_memory_bytes().map(|n| n.to_string())),
         (
             "worker.runtime.sources_weight",
-            once(c::worker_memory_weights().sources),
+            weight(c::worker_memory_weights().sources, "1"),
         ),
         (
             "worker.runtime.destinations_weight",
-            once(c::worker_memory_weights().destinations),
+            weight(c::worker_memory_weights().destinations, "2"),
         ),
         (
             "worker.runtime.maintenance_weight",
-            once(c::worker_memory_weights().maintenance),
+            weight(c::worker_memory_weights().maintenance, "3"),
         ),
         (
             "worker.runtime.exit_after_blocked_secs",
