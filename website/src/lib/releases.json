@@ -473,7 +473,7 @@
           },
           {
             "text": "Saving a list, such as an area's destinations, is now refused if Smeltr cannot read the file that holds it. The error names the file. Repair or delete the file, then save again. Before, the save replaced the file, and everything in it was lost from the branch without a warning.",
-            "prs": [0]
+            "prs": [1918]
           }
         ]
       },
