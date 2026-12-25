@@ -45,12 +45,29 @@
     </li>
     <li>
       <strong>Main comes in.</strong> The leader fetches the host on a timer and on
-      <strong>Sync now</strong>. When the host's <code>main</code> moves, the leader deploys the new
-      commit. If a pipeline's code or a route's condition has an error, the sources that feed it
-      stop, and Status reports <strong>Source error</strong> with the reason. If a worker group does
-      not load the commit, the group keeps running what it ran, and Status reports
-      <strong>Deployed config does not load</strong>. Either lasts until a later commit fixes it.
-      While a sync fails, Status reports <strong>Remote not followed</strong> with the reason.
+      <strong>Sync now</strong>. While a sync fails, the Issues page shows
+      <strong>Remote not followed</strong>
+      with the reason. When the host's <code>main</code> moves, the leader deploys the new commit.
+      An error in it stops only what it affects, until a later commit fixes it. The Issues page
+      gives the reason:
+      <ul>
+        <li>
+          <strong>An error in a source.</strong> The source stops. The issue is
+          <strong>Source error</strong>.
+        </li>
+        <li>
+          <strong>An error in a pipeline's code or a route's condition.</strong> The sources that
+          feed it stop. The issue is <strong>Source error</strong>.
+        </li>
+        <li>
+          <strong>An error in a destination.</strong> The sources that send to it wait. The issue is
+          <strong>Destination unreachable</strong>.
+        </li>
+        <li>
+          <strong>A worker group that does not load the commit.</strong> The group keeps running
+          what it ran. The issue is <strong>Deployed config does not load</strong>.
+        </li>
+      </ul>
     </li>
   </ol>
   <h3 id="remote-settings">Connect a host</h3>

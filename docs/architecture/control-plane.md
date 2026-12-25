@@ -139,7 +139,9 @@ keeps it while any bundle it may run reads the source there: the deployed
 commit's, `main`'s head's, or one a worker still runs, and while a worker it
 hears lists the source. Once neither is true, the leader forgets the
 assignment and its progress, so its store holds what is deployed rather than
-all that ever was. A source that comes back afterwards, by a new deploy or a
+all that ever was. While one of those bundles has a source whose settings are
+refused, the leader forgets no source's progress, because it does not know where
+that source reads. A source that comes back afterwards, by a new deploy or a
 rollback, starts afresh, and one that keeps what it reads reads it all again. A
 Delta or Iceberg table deleted and created again at the same place is a new
 table, and its source starts afresh.
@@ -153,9 +155,13 @@ Maintenance has its own thread and its own
 - Every minute, it writes a Delta table's checkpoint if one is due.
   `delta.checkpointInterval` sets the number of commits between checkpoints. It
   does this even when the destination does not maintain the table.
+- In the same run, it writes one compacted commit for each group of commits in
+  a row after the checkpoint, so the table is read from fewer files. It does
+  this even when the destination does not maintain the table.
 - Every hour, it expires an Iceberg table's snapshots or cleans a Delta table's
   log, and rewrites a partition's small files once they add up to the table's
-  target file size.
+  target file size. With them it merges the partition's sorted file clusters that
+  are not full.
 - Once a day, it also removes the table's orphan files, and rewrites any
   partition's small files once there are two.
 - Once a day, it also removes a Delta table's sidecars that no checkpoint
@@ -192,11 +198,50 @@ without re-sorting. A merge can write several files, each near the target file
 size. Rows are in order within each file and from one file to the next, so a
 query that filters on the order's first column can skip whole files.
 
-A merge takes small sorted files, oldest first, until they add up to the sorted
-file cluster size. That size is never less than the target file size. A merge
-takes at least two files. It has a part of each file in memory at once, so it
-takes fewer files when a part of each would not fit in the worker's memory for
-table maintenance. The partition's other small files go to the next merge.
+The files that one merge writes are a sorted file cluster. A query that filters
+on the order's first column can read as little as one file of each cluster, so the fewer
+the clusters, the fewer files it reads. Clusters are merged until they are full,
+at three quarters of the sorted file cluster size. That size is never less than
+the target file size, and is 100 GiB unless the destination sets it.
+
+A merge takes all of a partition's small sorted files, then the clusters that are
+not full, smallest first. It ends at the largest cluster that is no larger than
+everything smaller together:
+
+```text
+  small files   clusters    merged               waiting
+  1 GB          1, 2, 8     1 + 1 + 2 = 4        8
+  1 GB          1, 2, 4     1 + 1 + 2 + 4 = 8    none
+  1 GB          2, 8        the small files      2, 8
+```
+
+So each cluster merged at least doubles, as long as they all fit in one merge,
+and a row is rewritten few times, not every hour. A partition keeps some
+clusters that are not full, and once data stops arriving they stay. One run takes
+clusters only until they add up to the sorted file cluster size, so a partition
+with many small clusters is rewritten over several runs.
+
+A cluster's files are in order from one to the next, so a merge reads them as
+one file, a part at a time. It needs memory for a part of each cluster, and for
+one footer of each: that of the file it is reading. It reads each footer twice,
+first to plan that memory and again when it comes to the file. It takes fewer
+clusters when a part of each would not fit in the worker's memory for table
+maintenance, but at least two. Of those that fit, it also leaves out the last
+while it is larger than all before it together. The others go to the next merge
+of the same run. That merge may rewrite a large cluster for little new data. A
+cluster left over alone waits.
+
+The fewer clusters a merge has memory for, the more often a row is rewritten
+before its cluster is full. When a merge leaves clusters out for lack of memory
+and has room for fewer than 10, the run logs a warning that says how much memory
+10 would take.
+
+A file's name says which cluster it is in: `<cluster id>-<place>.parquet`, on
+both formats. The name counts only in a file marked as in the table's order. Any
+other file is a cluster of its own, so files written by another tool or an
+earlier release are merged into clusters too. If a name is wrong, every row is
+kept, but the rows can come out of order. Then the new files are not marked as
+sorted.
 
 Small files not in the table's sort order (such as files written before the
 order was set, or left unsorted by another writer) are sorted during compaction.
@@ -241,9 +286,11 @@ buys speed, not independence. After that first directive it runs indefinitely
 without a leader, subject only to its own stop-after-unreachable setting.
 Redeployment is wholesale: fetch, fetch the lookup files it names, read, stop
 the old, start the new. A commit that cannot be read is refused before anything
-stops. That covers an invalid setting, a reference to something the commit does
-not define, and a panic while reading. Nothing is checked out -- a commit is
-already an immutable snapshot, and a bundle is read out of one.
+stops. That covers a file that does not parse, an id used twice, a route whose
+source does not exist, a grok pattern named like a built-in, an error in the
+worker group's own exception answers, and a panic while reading. Nothing is
+checked out -- a commit is already an immutable snapshot, and a bundle is read
+out of one.
 
 A worker starts a commit only after the leader's answer to its heartbeat names
 that commit. The same answer brings the credentials the commit names, so a
@@ -260,6 +307,8 @@ flowchart LR
 Opening is the only place a source or destination of a commit that was read can
 fail. A problem with one keeps only that one from opening:
 
+- One of its settings is not valid, or it names something the commit does not
+  have. A save reports the same error.
 - Something it needs is not there, such as a receiver's port that is in use or a
   Kerberos server that does not respond.
 - The worker does not have a credential or certificate it names, or cannot use

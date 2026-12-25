@@ -1209,6 +1209,17 @@ pub(crate) mod tests {
         Snapshot::load(log, ME).unwrap().unwrap()
     }
 
+    /// How many file actions the commits since `snapshot`'s checkpoint have.
+    fn actions_since(log: &Log, snapshot: &Snapshot) -> usize {
+        let mut read = 0;
+        each_since(log, snapshot, |_| {
+            read += 1;
+            Ok(())
+        })
+        .unwrap();
+        read
+    }
+
     /// Each row of a Parquet file as the action it holds, `{"add": ...}` or `{"remove": ...}`.
     fn parquet_rows(bytes: Bytes) -> Vec<Value> {
         let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
@@ -1377,7 +1388,7 @@ pub(crate) mod tests {
         assert_eq!(reloaded.metadata, snapshot.metadata);
         assert_eq!(reloaded.txns, snapshot.txns);
         assert_eq!(reloaded.domains, snapshot.domains);
-        assert!(reloaded.since.actions.is_empty());
+        assert_eq!(actions_since(&log, &reloaded), 0);
     }
 
     #[test]
@@ -1443,49 +1454,37 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_commit_read_again_is_streamed_not_held_whole() {
+    fn a_commit_is_streamed_not_held_whole() {
         let (store, log) = table();
         create(&log, &[], &[]);
         let lines: Vec<Value> = (0..1000).map(|i| add(&format!("p{i}"))).collect();
         commit(&log, 1, &lines);
-        let mut spilled = load(&log);
-        spilled.since.spilled = true;
-        spilled.since.actions.clear();
+        let snapshot = load(&log);
         // Room to read the commit, but not to hold its actions as well: twice the commit's size.
         let room = 2 * lines.iter().map(|l| l.to_string().len() + 1).sum::<usize>();
         let log = on(&store, crate::memory_bank::MemoryBank::new(room).open(room));
-        let mut read = 0;
 
-        each_since(&log, &spilled, |_| {
-            read += 1;
-            Ok(())
-        })
-        .unwrap();
-
-        assert_eq!(read, 1000);
+        assert_eq!(actions_since(&log, &snapshot), 1000);
     }
 
     #[test]
-    fn a_commit_the_actions_held_since_the_checkpoint_leave_no_memory_for_is_read_once_they_are_let_go() {
+    fn a_table_is_read_in_less_memory_than_its_commits_since_the_checkpoint_take() {
         let (store, log) = table();
         create(&log, &[], &[]);
-        let held: Vec<Value> = (0..1000).map(|i| add(&format!("a{i}"))).collect();
-        commit(&log, 1, &held);
-        let room = 4 * held.iter().map(|l| l.to_string().len() + 1).sum::<usize>();
+        let lines: Vec<Value> = (0..1000).map(|i| add(&format!("a{i}"))).collect();
+        commit(&log, 1, &lines);
+        // Room to read one of the commits, but not to hold what two of them add.
+        let room = 2 * lines.iter().map(|l| l.to_string().len() + 1).sum::<usize>();
         let account = crate::memory_bank::MemoryBank::new(room).open(room);
         let small = on(&store, account.clone());
         let mut snapshot = Snapshot::load(&small, "w").unwrap().unwrap();
-        assert!(!snapshot.since.spilled);
-        // Larger than the room the held actions leave, smaller than the room.
-        let line = add("b0000").to_string().len() + 1;
-        let next: Vec<Value> = (0..(room - account.held()) / line + 100)
-            .map(|i| add(&format!("b{i:04}")))
-            .collect();
-        assert!(next.len() * line < room);
-        commit(&log, 2, &next);
+        commit(&log, 2, &lines);
+        commit(&log, 3, &lines);
 
-        assert_eq!(snapshot.advance(&small), Ok(1));
-        assert!(snapshot.since.spilled);
+        assert_eq!(snapshot.advance(&small), Ok(2));
+
+        assert_eq!(account.held(), 0);
+        assert_eq!(actions_since(&small, &snapshot), 3000);
     }
 
     #[test]
@@ -1572,7 +1571,7 @@ pub(crate) mod tests {
         // A file added after the checkpoint is named only by the commit since.
         commit(&log, 2, &[add("later.parquet")]);
         let snapshot = load(&log);
-        assert_eq!(snapshot.since.actions.len(), 1);
+        assert_eq!(actions_since(&log, &snapshot), 1);
         assert_eq!(
             sweep(&log, &root, &Fit::of(load(&log)).unwrap()),
             Ok(0),
@@ -1705,7 +1704,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn commits_read_again_when_too_many_to_hold_give_the_checkpoint_the_held_actions_would() {
+    fn a_checkpoint_after_another_has_what_the_commits_since_left() {
         let (_, log) = table();
         create(&log, &[], &["a0", "b0"]);
         ours(&log, 1, &["a1"]);
@@ -1713,19 +1712,11 @@ pub(crate) mod tests {
         commit(&log, 2, &[remove("a0", now_millis()), add("c2")]);
         ours(&log, 3, &["a3"]);
         commit(&log, 4, &[remove("c2", now_millis())]);
-        let held = load(&log);
-        assert!(!held.since.spilled);
-        let mut spilled = load(&log);
-        spilled.since.spilled = true;
-        spilled.since.actions.clear();
 
-        let from_held = write(&log, &held).unwrap();
-        let held_rows = file_rows(&log, &from_held);
-        let from_commits = write(&log, &spilled).unwrap();
+        let checkpoint = write(&log, &load(&log)).unwrap();
 
-        assert_eq!(file_rows(&log, &from_commits), held_rows);
         assert_eq!(
-            named(&log, &from_held),
+            named(&log, &checkpoint),
             ["add b0", "add a1", "remove a0", "add a3", "remove c2"]
         );
     }
@@ -2030,7 +2021,6 @@ pub(crate) mod tests {
                 );
 
                 snapshot.checkpoint = Some(checkpoint);
-                snapshot.since.let_go();
                 let mut live = Vec::new();
                 for_each_live(&log, &snapshot, |file, add| {
                     live.push((file.path, held(&add["stats"])));
@@ -2045,6 +2035,21 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_boolean_columns_typed_statistics_are_its_null_count_alone() {
+        let (_, log) = table();
+        create_typed(&log, &[], &[]);
+        let fields = schema::typed_fields(&load(&log)).unwrap();
+        let Arrow::Struct(statistics) = fields.last().unwrap().data_type() else {
+            panic!("the statistics are a struct")
+        };
+        let of_ok: Vec<_> = (statistics.iter())
+            .filter(|s| matches!(s.data_type(), Arrow::Struct(columns) if columns.find("col-ok").is_some()))
+            .map(|s| s.name().as_str())
+            .collect();
+        assert_eq!(of_ok, ["nullCount"]);
     }
 
     #[test]

@@ -1,8 +1,9 @@
-//! The `_delta_log`: its actions, and the table's state read from its last checkpoint and the commits after it.
+//! The `_delta_log`: its actions, and the table's state read from its last checkpoint and the commits after it, or the
+//! compacted commits that contain them.
 //!
 //! The state held is what a commit and a checkpoint need besides the file list: the protocol, the metadata, each
-//! application's last transaction, the domains, and the last checkpoint's files. File actions are held only for
-//! the commits since the last checkpoint, which the next checkpoint writes after the last checkpoint's.
+//! application's last transaction, the domains, and the last checkpoint's files. No file action is held. Whatever
+//! needs the file actions of the commits since the last checkpoint reads them from the log (`each_since`).
 
 use crate::format::bytes_text::BytesForm;
 use std::collections::BTreeMap;
@@ -25,9 +26,8 @@ use crate::memory_bank::{MemoryAccount, MemoryGrant};
 /// The most a JSON object read whole from the log may hold.
 const MAX_JSON_BYTES: u64 = 64 * 1024 * 1024;
 
-/// The most the file actions of the commits since the last checkpoint may hold before they are let go, and the next
-/// checkpoint reads them from the commits again.
-const MAX_HELD_BYTES: usize = 16 * 1024 * 1024;
+/// How many commits in a row the assigned worker puts into one compacted commit.
+const COMPACTED_COMMITS: i64 = 10;
 
 /// A table's `_delta_log` in its store. Every call is bounded by `stall_after`, so a store that goes quiet is an error.
 #[derive(Clone, Debug)]
@@ -258,41 +258,54 @@ pub(crate) fn commit_name(version: i64) -> String {
     format!("{version:020}.json")
 }
 
+/// The name of the compacted commit that contains commits `first` through `last`.
+pub(crate) fn compacted_name(first: i64, last: i64) -> String {
+    format!("{first:020}.{last:020}.compacted.json")
+}
+
 /// What a name under `_delta_log/` is.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Name {
     Commit(i64),
+    /// A compacted commit, which contains the commits from its first to its last version.
+    Compacted(i64, i64),
     /// A checkpoint in one file: `n.checkpoint.parquet`, or V2's `n.checkpoint.<uuid>.json|parquet`.
     Checkpoint(i64),
     /// One part of a checkpoint in several, which a table with V2 checkpoints never has.
     Part(i64),
-    /// Anything else this writer reads nothing from: checksums, compacted commits, `_last_checkpoint`.
+    /// Anything else this writer reads nothing from: checksums, `_last_checkpoint`.
     Other,
 }
 
 impl Name {
     pub(crate) fn of(name: &str) -> Name {
+        let version = |digits: &str| match digits.len() == 20 && digits.bytes().all(|b| b.is_ascii_digit()) {
+            true => digits.parse::<i64>().ok(),
+            false => None,
+        };
         let Some((digits, rest)) = name.split_once('.') else {
             return Name::Other;
         };
-        let Ok(version) = digits.parse::<i64>() else {
+        let Some(first) = version(digits).filter(|_| !name.contains('/')) else {
             return Name::Other;
         };
-        if digits.len() != 20 || !digits.bytes().all(|b| b.is_ascii_digit()) || name.contains('/') {
-            return Name::Other;
-        }
         let parts: Vec<&str> = rest.split('.').collect();
         match parts.as_slice() {
-            ["json"] => Name::Commit(version),
-            ["checkpoint", "parquet"] | ["checkpoint", _, "json" | "parquet"] => Name::Checkpoint(version),
-            ["checkpoint", _, _, "parquet"] => Name::Part(version),
+            ["json"] => Name::Commit(first),
+            [last, "compacted", "json"] => match version(last).filter(|&last| last > first) {
+                Some(last) => Name::Compacted(first, last),
+                None => Name::Other,
+            },
+            ["checkpoint", "parquet"] | ["checkpoint", _, "json" | "parquet"] => Name::Checkpoint(first),
+            ["checkpoint", _, _, "parquet"] => Name::Part(first),
             _ => Name::Other,
         }
     }
 
+    /// Its version, a compacted commit's first.
     fn version(&self) -> Option<i64> {
         match self {
-            Name::Commit(v) | Name::Checkpoint(v) | Name::Part(v) => Some(*v),
+            Name::Commit(v) | Name::Compacted(v, _) | Name::Checkpoint(v) | Name::Part(v) => Some(*v),
             Name::Other => None,
         }
     }
@@ -562,73 +575,136 @@ pub(crate) struct Checkpoint {
     pub(crate) sidecars: Vec<Sidecar>,
 }
 
-/// The file actions of the commits since the last checkpoint, in commit order.
-#[derive(Debug)]
-pub(crate) struct Since {
-    /// Every action since the last checkpoint; none when `spilled`.
-    pub(crate) actions: Vec<FileAction>,
-    /// The bytes of `actions`, counted on the destination's account.
-    held: MemoryGrant,
-    /// Whether the actions were let go: nothing here needs them, or they came to more than [`MAX_HELD_BYTES`] or to
-    /// more than the account's memory could hold. What needs them then reads them from the commits again.
-    pub(crate) spilled: bool,
+/// The first and the last version of each compacted commit that is read instead of the commits it contains.
+#[derive(Debug, Default)]
+pub(crate) struct Compacted(pub(crate) Vec<(i64, i64)>);
+
+impl Compacted {
+    /// The name of the file to read commit `version` from, and the last version it contains: the widest compacted
+    /// commit that starts there, or the commit itself.
+    fn file_at(&self, version: i64) -> (String, i64) {
+        let compacted = self.0.iter().filter(|(first, _)| *first == version);
+        match compacted.map(|(_, last)| *last).max() {
+            Some(last) => (compacted_name(version, last), last),
+            None => (commit_name(version), version),
+        }
+    }
+
+    /// Reads commit `version` into `state`, with the commits after it that the same file contains. Returns the last
+    /// version read; None when there is no such commit.
+    fn read(&mut self, log: &Log, version: i64, state: &mut State) -> Result<Option<i64>, String> {
+        let (name, last) = self.file_at(version);
+        let read = log.lines(&name, |line| {
+            state.apply(Action::parse(line)?);
+            Ok(())
+        });
+        if last > version && !matches!(read, Ok(true)) {
+            // Nothing depends on a compacted commit: each commit it contains is in the log too.
+            self.0.retain(|(first, _)| *first != version);
+            return self.read(log, version, state);
+        }
+        if !read? {
+            return Ok(None);
+        }
+        if state.sidecars {
+            return Err(format!("_delta_log/{name} holds checkpoint actions"));
+        }
+        if last > version {
+            // The protocol keeps no commitInfo in a compacted commit, so one found there may be an earlier commit's.
+            state.in_commit_timestamp = None;
+        }
+        Ok(Some(last))
+    }
 }
 
-impl Since {
-    /// A `Since` with no actions yet; they are counted on `log`'s account as they come.
-    pub(crate) fn new(log: &Log) -> Since {
-        Since {
-            actions: Vec::new(),
-            held: log.grant(),
-            spilled: false,
-        }
-    }
-
-    /// Takes one commit's file actions.
-    fn take(&mut self, actions: Vec<FileAction>) {
-        if self.spilled {
-            return;
-        }
-        let each = |a: &FileAction| a.key.len() + a.json.get().len() + size_of::<FileAction>();
-        let bytes = actions.iter().map(each).sum::<usize>();
-        self.actions.extend(actions);
-        if self.held.bytes() + bytes > MAX_HELD_BYTES || self.held.take_more(bytes).is_err() {
-            self.let_go();
-        }
-    }
-
-    /// Lets go of the actions and their bytes and sets `spilled`, so no later commit's are held.
-    pub(crate) fn let_go(&mut self) {
-        self.spilled = true;
-        self.actions = Vec::new();
-        drop(self.held.split(self.held.bytes()));
-    }
+/// The error for the log file `name`, which was there before and is now gone.
+fn deleted(name: &str) -> String {
+    format!(
+        "_delta_log/{name} was deleted while Smeltr still needed it. Smeltr will try again. If this continues to fail, \
+         restore the file in storage, because rows may be missing without it."
+    )
 }
 
-/// Gives `each` every file action since `snapshot`'s checkpoint, in commit order: from `snapshot.since`, or
-/// from the commits read again when `snapshot.since` spilled.
+/// Gives `each` every file action since `snapshot`'s checkpoint, in commit order, read from the log.
 pub(crate) fn each_since(
     log: &Log,
     snapshot: &Snapshot,
+    each: impl FnMut(&FileAction) -> Result<(), String>,
+) -> Result<(), String> {
+    each_from(log, snapshot, snapshot.first_since(), each)
+}
+
+/// Gives `each` every file action of the commits from version `next` through `snapshot`'s, in commit order, read from
+/// the log.
+pub(crate) fn each_from(
+    log: &Log,
+    snapshot: &Snapshot,
+    mut next: i64,
     mut each: impl FnMut(&FileAction) -> Result<(), String>,
 ) -> Result<(), String> {
-    if !snapshot.since.spilled {
-        return snapshot.since.actions.iter().try_for_each(each);
-    }
-    let first = snapshot.checkpoint.as_ref().map_or(0, |c| c.version + 1);
-    for version in first..=snapshot.version {
-        let found = log.lines(&commit_name(version), |line| match Action::parse(line)? {
+    while next <= snapshot.version {
+        let (name, last) = snapshot.compacted.file_at(next);
+        let found = log.lines(&name, |line| match Action::parse(line)? {
             Action::File(f) => each(&f),
             _ => Ok(()),
         })?;
         if !found {
-            return Err(format!(
-                "commit {version} is gone, and the checkpoint at {} needs it",
-                snapshot.version
-            ));
+            return Err(deleted(&name));
         }
+        next = last + 1;
     }
     Ok(())
+}
+
+/// Writes a compacted commit for each [`COMPACTED_COMMITS`] commits in a row that `snapshot` reads one by one, so
+/// the table is read from fewer files until its next checkpoint.
+pub(crate) fn compact_commits(log: &Log, snapshot: &mut Snapshot) -> Result<(), String> {
+    let (mut next, mut in_a_row) = (snapshot.first_since(), 0);
+    while next <= snapshot.version {
+        let (_, last) = snapshot.compacted.file_at(next);
+        in_a_row = if last == next { in_a_row + 1 } else { 0 };
+        if in_a_row == COMPACTED_COMMITS {
+            let first = last + 1 - COMPACTED_COMMITS;
+            // Any writer's compacted commit of these commits has the same contents, so one that is already there
+            // is left.
+            let (compacted, _held) = reconciled(log, first, last)?;
+            log.create(&compacted_name(first, last), compacted)?;
+            snapshot.compacted.0.push((first, last));
+            in_a_row = 0;
+        }
+        next = last + 1;
+    }
+    Ok(())
+}
+
+/// The lines of commits `first` through `last` that still count after the last of them, as the Delta protocol
+/// reconciles actions (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#action-reconciliation).
+pub(crate) fn reconciled(log: &Log, first: i64, last: i64) -> Result<(Vec<u8>, MemoryGrant), String> {
+    // The latest line for each thing that a later action can replace, by its kind and name.
+    let (mut lines, mut held) = (BTreeMap::new(), log.grant());
+    for version in first..=last {
+        let name = commit_name(version);
+        let found = log.lines(&name, |line| {
+            let replaces = match Action::parse(line)? {
+                Action::Protocol(_) => ("protocol", String::new()),
+                Action::Metadata(_) => ("metaData", String::new()),
+                Action::Txn(t) => ("txn", t.app_id),
+                Action::Domain(d) => ("domainMetadata", d.domain),
+                Action::File(f) => ("file", f.key),
+                Action::Sidecar(_) | Action::CheckpointMetadata(_) | Action::CommitInfo(_) | Action::Other => {
+                    return Ok(());
+                }
+            };
+            // Twice the line: the map holds it, and then the bytes returned.
+            held.take_more(replaces.1.len() + 2 * line.len())?;
+            lines.insert(replaces, format!("{line}\n"));
+            Ok(())
+        })?;
+        if !found {
+            return Err(deleted(&name));
+        }
+    }
+    Ok((lines.into_values().collect::<String>().into_bytes(), held))
 }
 
 /// The table at one version, but for its file list.
@@ -642,7 +718,7 @@ pub(crate) struct Snapshot {
     /// By domain, removed ones left out.
     pub(crate) domains: BTreeMap<String, DomainMetadata>,
     pub(crate) checkpoint: Option<Checkpoint>,
-    pub(crate) since: Since,
+    pub(crate) compacted: Compacted,
     /// The application this writer's commits carry.
     pub(crate) app_id: String,
     /// The `inCommitTimestamp` of the commit at `version`; None when it has none, or when the snapshot was read
@@ -679,7 +755,7 @@ impl Snapshot {
         let Some(found) = found else {
             return Ok(None);
         };
-        let mut state = State::default();
+        let (mut state, mut compacted) = (State::default(), Compacted(found.compacted));
         let mut snapshot = match &found.checkpoint {
             None => {
                 if found.first != Some(0) {
@@ -688,13 +764,9 @@ impl Snapshot {
                         found.first.unwrap_or_default()
                     ));
                 }
-                let mut actions = Vec::new();
-                if !log.lines(&commit_name(0), |line| state.apply(Action::parse(line)?, &mut actions))? {
-                    return Err("the log lists commit 0, which reads as missing".to_string());
-                }
-                let mut since = Since::new(log);
-                since.take(actions);
-                state.into_snapshot(0, None, since, app_id)?
+                let last =
+                    (compacted.read(log, 0, &mut state)?).ok_or("the log lists commit 0, which reads as missing")?;
+                state.into_snapshot(last, None, compacted, app_id)?
             }
             Some((version, files)) => {
                 let checkpoint = read_checkpoint(log, *version, files.clone(), &mut state)?;
@@ -705,7 +777,7 @@ impl Snapshot {
                         checkpoint.version
                     ));
                 }
-                state.into_snapshot(checkpoint.version, Some(checkpoint), Since::new(log), app_id)?
+                state.into_snapshot(checkpoint.version, Some(checkpoint), compacted, app_id)?
             }
         };
         while snapshot.version < found.latest {
@@ -716,13 +788,9 @@ impl Snapshot {
                 ));
             }
         }
-        if snapshot.in_commit_timestamps()
-            && snapshot
-                .checkpoint
-                .as_ref()
-                .is_some_and(|c| c.version == snapshot.version)
-        {
-            // A checkpoint keeps no commitInfo: the next commit's timestamp follows the commit's own.
+        if snapshot.in_commit_timestamps() && snapshot.in_commit_timestamp.is_none() {
+            // A checkpoint and a compacted commit have no commitInfo, so the timestamp is read from the newest commit
+            // itself. The next commit's timestamp must be later than it.
             snapshot.in_commit_timestamp = in_commit_timestamp(log, snapshot.version)?;
         }
         Ok(Some(snapshot))
@@ -737,49 +805,27 @@ impl Snapshot {
         // Cleanup deleted the next commit once a later checkpoint held it: writing that commit again would put a
         // second commit in the gap, and no reader reads it.
         if !checkpoints(log, Some(self.version), i64::MAX)?.is_empty() {
-            let (behind, spilled) = (self.version, self.since.spilled);
+            let behind = self.version;
             *self = Snapshot::load(log, &self.app_id)?.ok_or("the table is gone")?;
-            if spilled {
-                self.since.let_go();
-            }
             read += usize::try_from(self.version - behind).map_err(|e| e.to_string())?;
         }
         Ok(read)
     }
 
-    /// Reads the commit after this version; false when there is none yet. When the read fails while actions since the
-    /// checkpoint are held, it lets them go and reads once more.
+    /// Reads the commit after this version; false when there is none yet.
     fn read_next(&mut self, log: &Log) -> Result<bool, String> {
-        match self.read_commit(log) {
-            // The actions held since the checkpoint may be what leaves the commit no memory to be read in.
-            Err(_) if !self.since.actions.is_empty() => {
-                self.since.let_go();
-                self.read_commit(log)
-            }
-            read => read,
-        }
-    }
-
-    /// Reads the commit after this version once; false when there is none yet.
-    fn read_commit(&mut self, log: &Log) -> Result<bool, String> {
         let version = self.version + 1;
         let mut state = State {
             txns: std::mem::take(&mut self.txns),
             domains: std::mem::take(&mut self.domains),
             ..State::default()
         };
-        let mut actions = Vec::new();
-        let read = log.lines(&commit_name(version), |line| {
-            state.apply(Action::parse(line)?, &mut actions)
-        });
+        let read = self.compacted.read(log, version, &mut state);
         self.txns = std::mem::take(&mut state.txns);
         self.domains = std::mem::take(&mut state.domains);
-        if !read? {
+        let Some(last) = read? else {
             return Ok(false);
-        }
-        if state.sidecars {
-            return Err(format!("commit {version} holds checkpoint actions"));
-        }
+        };
         if let Some(p) = state.protocol {
             self.protocol = p;
         }
@@ -787,14 +833,12 @@ impl Snapshot {
             self.metadata = m;
         }
         self.in_commit_timestamp = state.in_commit_timestamp;
-        self.since.take(actions);
-        self.version = version;
+        self.version = last;
         Ok(true)
     }
 
     /// Takes this writer's own commit of `actions` as the table's next version.
     pub(crate) fn committed(&mut self, actions: Vec<Action>) {
-        let mut files = Vec::new();
         self.in_commit_timestamp = None;
         for action in actions {
             match action {
@@ -809,13 +853,16 @@ impl Snapshot {
                 Action::Domain(d) => {
                     self.domains.insert(d.domain.clone(), d);
                 }
-                Action::File(f) => files.push(f),
                 Action::CommitInfo(c) => self.in_commit_timestamp = c.in_commit_timestamp,
-                Action::Sidecar(_) | Action::CheckpointMetadata(_) | Action::Other => {}
+                Action::File(_) | Action::Sidecar(_) | Action::CheckpointMetadata(_) | Action::Other => {}
             }
         }
-        self.since.take(files);
         self.version += 1;
+    }
+
+    /// The first version after its checkpoint.
+    fn first_since(&self) -> i64 {
+        self.checkpoint.as_ref().map_or(0, |c| c.version + 1)
     }
 
     /// Whether each commit carries an `inCommitTimestamp`.
@@ -889,7 +936,7 @@ impl State {
         self,
         version: i64,
         checkpoint: Option<Checkpoint>,
-        since: Since,
+        compacted: Compacted,
         app_id: &str,
     ) -> Result<Snapshot, String> {
         let (Some(protocol), Some(metadata)) = (self.protocol, self.metadata) else {
@@ -902,13 +949,13 @@ impl State {
             txns: self.txns,
             domains: self.domains,
             checkpoint,
-            since,
+            compacted,
             app_id: app_id.to_string(),
             in_commit_timestamp: self.in_commit_timestamp,
         })
     }
 
-    fn apply(&mut self, action: Action, files: &mut Vec<FileAction>) -> Result<(), String> {
+    fn apply(&mut self, action: Action) {
         match action {
             Action::Protocol(p) => self.protocol = Some(p),
             Action::Metadata(m) => self.metadata = Some(*m),
@@ -926,11 +973,9 @@ impl State {
                 self.sidecar_list.push(s);
             }
             Action::CheckpointMetadata(_) => self.sidecars = true,
-            Action::File(f) => files.push(f),
             Action::CommitInfo(c) => self.in_commit_timestamp = c.in_commit_timestamp,
-            Action::Other => {}
+            Action::File(_) | Action::Other => {}
         }
-        Ok(())
     }
 }
 
@@ -995,19 +1040,22 @@ struct Found {
     /// The first commit after it, or at all when there is none.
     first: Option<i64>,
     latest: i64,
+    /// The first and the last version of each compacted commit of commits after the checkpoint.
+    compacted: Vec<(i64, i64)>,
 }
 
 /// The newest checkpoint and the commits after it, listing from version `from` through `through`. None when nothing is
 /// listed. Err when the commits after the checkpoint have a gap.
 fn latest(log: &Log, from: Option<i64>, through: i64) -> Result<Option<Found>, String> {
     let mut checkpoints = Vec::new();
-    let mut commits: Vec<i64> = Vec::new();
+    let (mut commits, mut compacted): (Vec<i64>, Vec<(i64, i64)>) = Default::default();
     // The offset is exclusive, and `n` sorts before every name of version n.
     let after = from.map(|v| format!("{v:020}"));
     log.list(after.as_deref(), |entry| {
         match Name::of(&entry.name) {
             name if name.version().is_some_and(|v| v > through) => return false,
             Name::Commit(v) => commits.push(v),
+            Name::Compacted(first, last) => compacted.push((first, last)),
             name @ (Name::Checkpoint(_) | Name::Part(_)) => checkpoints.push((name, entry)),
             // `_last_checkpoint` and `_sidecars/` sort after every version.
             Name::Other if entry.name.starts_with('_') => return false,
@@ -1021,6 +1069,7 @@ fn latest(log: &Log, from: Option<i64>, through: i64) -> Result<Option<Found>, S
     let Some(latest) = commits.last().copied().or(at) else {
         return Ok(None);
     };
+    compacted.retain(|&(first, last)| at.is_none_or(|c| first > c) && last <= latest);
     for pair in commits.windows(2) {
         if pair[1] != pair[0] + 1 {
             return Err(format!("the log has no commit {}, and has {}", pair[0] + 1, pair[1]));
@@ -1030,6 +1079,7 @@ fn latest(log: &Log, from: Option<i64>, through: i64) -> Result<Option<Found>, S
         checkpoint,
         first: commits.first().copied(),
         latest,
+        compacted,
     }))
 }
 
@@ -1071,17 +1121,15 @@ fn part_of(name: &str) -> Option<(u32, u32)> {
 
 /// Reads the checkpoint at `version` in `files` into `state`, and gives it.
 fn read_checkpoint(log: &Log, version: i64, files: Vec<Entry>, state: &mut State) -> Result<Checkpoint, String> {
-    let mut ignored = Vec::new();
     for file in &files {
         if file.name.ends_with(".json") {
-            log.lines(&file.name, |line| match Action::parse(line)? {
-                // A checkpoint's file actions are read when the next is written, not here.
-                Action::File(_) => Ok(()),
-                action => state.apply(action, &mut ignored),
+            log.lines(&file.name, |line| {
+                state.apply(Action::parse(line)?);
+                Ok(())
             })?;
         } else {
             for action in checkpoint::top_level(log, &file.name, file.size)? {
-                state.apply(action, &mut ignored)?;
+                state.apply(action);
             }
         }
     }
@@ -1132,20 +1180,6 @@ mod tests {
             },
             "t",
         )
-    }
-
-    #[test]
-    fn actions_the_destination_has_no_memory_for_are_read_again_at_the_checkpoint() {
-        let account = crate::memory_bank::MemoryBank::new(0).open(0);
-        let mut since = Since::new(&log_on(account.clone()));
-        let Action::File(action) = Action::parse(&add("p")).unwrap() else {
-            panic!()
-        };
-
-        since.take(vec![action]);
-
-        assert!(since.spilled && since.actions.is_empty());
-        assert_eq!(account.held(), 0);
     }
 
     #[test]
@@ -1209,6 +1243,17 @@ mod tests {
         Snapshot::load(log, APP).unwrap().unwrap()
     }
 
+    /// The key of each file action since `snapshot`'s checkpoint, in commit order.
+    fn keys_since(log: &Log, snapshot: &Snapshot) -> Vec<String> {
+        let mut keys = Vec::new();
+        each_since(log, snapshot, |action| {
+            keys.push(action.key.clone());
+            Ok(())
+        })
+        .unwrap();
+        keys
+    }
+
     fn v2_checkpoint(log: &Log, version: i64) -> String {
         let name = format!("{version:020}.checkpoint.{}.json", uuid());
         write(
@@ -1244,7 +1289,7 @@ mod tests {
         assert_eq!(Name::of(&format!("{v}.crc")), Name::Other);
         assert_eq!(
             Name::of(&format!("{v}.00000000000000000015.compacted.json")),
-            Name::Other
+            Name::Compacted(12, 15)
         );
         assert_eq!(Name::of("_last_checkpoint"), Name::Other);
         assert_eq!(Name::of("12.json"), Name::Other);
@@ -1291,7 +1336,7 @@ mod tests {
             txns: BTreeMap::new(),
             domains: BTreeMap::new(),
             checkpoint: None,
-            since: Since::new(&new_log()),
+            compacted: Compacted::default(),
             app_id: APP.to_string(),
             in_commit_timestamp: Some(100),
         };
@@ -1390,7 +1435,7 @@ mod tests {
         assert_eq!(s.protocol.min_reader_version, 4);
         assert_eq!(s.metadata.id, "second");
         assert!(s.checkpoint.is_none());
-        assert_eq!(s.since.actions.len(), 1);
+        assert_eq!(keys_since(&log, &s), ["a"]);
     }
 
     #[test]
@@ -1401,6 +1446,146 @@ mod tests {
         let s = load(&log);
         assert_eq!(s.txns["a"].version, 2);
         assert_eq!(s.txns["b"].version, 1);
+    }
+
+    #[test]
+    fn a_commit_deleted_while_it_is_needed_is_named_with_what_to_do() {
+        let log = thirteen_commits();
+        let snapshot = load(&log);
+        log.delete(&commit_name(5)).unwrap();
+
+        let unread = each_since(&log, &snapshot, |_| Ok(())).unwrap_err();
+        let not_compacted = reconciled(&log, 1, 10).unwrap_err();
+
+        assert!(
+            unread.contains(&commit_name(5)) && unread.contains("restore the file"),
+            "{unread}"
+        );
+        assert_eq!(not_compacted, unread);
+    }
+
+    #[test]
+    fn compacted_commits_hold_what_the_protocols_example_holds() {
+        let log = new_log();
+        let info = json!({"commitInfo": {"timestamp": 1}}).to_string();
+        write(&log, &commit_name(4), &[info.clone(), add("f2"), remove("f1")]);
+        write(
+            &log,
+            &commit_name(5),
+            &[info.clone(), add("f3"), add("f4"), txn("app", 4389), domain("d", false)],
+        );
+        write(
+            &log,
+            &commit_name(6),
+            &[info, remove("f3"), txn("app", 4390), domain("d", true)],
+        );
+
+        let compacted = String::from_utf8(reconciled(&log, 4, 6).unwrap().0).unwrap();
+
+        let mut lines: Vec<&str> = compacted.lines().collect();
+        lines.sort_unstable();
+        // The removed domain stays, as it takes the domain out of an earlier checkpoint's.
+        let mut expected = [
+            add("f2"),
+            add("f4"),
+            remove("f1"),
+            remove("f3"),
+            txn("app", 4390),
+            domain("d", true),
+        ];
+        expected.sort_unstable();
+        assert_eq!(lines, expected);
+    }
+
+    /// The log of a table with commits 0 through 12 that keeps in-commit timestamps, each commit's its version. Commit
+    /// v > 0 adds `f<v>` and removes `f<v - 1>`.
+    fn thirteen_commits() -> Log {
+        let log = new_log();
+        let info = |v: i64| json!({"commitInfo": {"inCommitTimestamp": v}}).to_string();
+        let mut meta: Value = serde_json::from_str(&metadata("m")).unwrap();
+        meta["metaData"]["configuration"] = json!({"delta.enableInCommitTimestamps": "true"});
+        commit(&log, 0, &[info(0), protocol(1), meta.to_string()]);
+        for v in 1..=12 {
+            let removed = remove(&format!("f{}", v - 1));
+            commit(&log, v, &[info(v), add(&format!("f{v}")), removed, txn(APP, v)]);
+        }
+        log
+    }
+
+    /// The version `snapshot` is at, this writer's transaction in it, the last commit's in-commit timestamp, and the
+    /// last action on each file since the checkpoint: whether it is an add.
+    fn read(log: &Log, snapshot: &Snapshot) -> (i64, Option<i64>, Option<i64>, BTreeMap<String, bool>) {
+        let mut files = BTreeMap::new();
+        each_since(log, snapshot, |action| {
+            files.insert(action.key.clone(), action.add);
+            Ok(())
+        })
+        .unwrap();
+        (
+            snapshot.version,
+            snapshot.our_version(),
+            snapshot.in_commit_timestamp,
+            files,
+        )
+    }
+
+    /// Writes the compacted commit of `first` through `last`, then makes each commit in it but the last unreadable, so
+    /// a table that reads was read from the compacted commit.
+    fn compact_only(log: &Log, first: i64, last: i64) {
+        let lines = reconciled(log, first, last).unwrap().0;
+        log.put(&compacted_name(first, last), lines).unwrap();
+        for version in first..last {
+            log.put(&commit_name(version), b"not json".to_vec()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_table_reads_the_same_from_compacted_commits() {
+        for spans in [
+            vec![(0, 9)],
+            vec![(1, 4), (5, 12)],
+            vec![(0, 12)],
+            vec![(2, 3), (8, 11)],
+        ] {
+            let log = thirteen_commits();
+            let singly = read(&log, &load(&log));
+            for &(first, last) in &spans {
+                compact_only(&log, first, last);
+            }
+
+            let mut snapshot = load(&log);
+            assert_eq!(read(&log, &snapshot), singly, "{spans:?}");
+            assert_eq!(snapshot.advance(&log), Ok(0));
+        }
+    }
+
+    #[test]
+    fn the_widest_compacted_commit_is_read() {
+        let log = thirteen_commits();
+        let singly = read(&log, &load(&log));
+        compact_only(&log, 3, 11);
+        log.put(&compacted_name(3, 5), b"not json".to_vec()).unwrap();
+
+        assert_eq!(read(&log, &load(&log)), singly);
+    }
+
+    #[test]
+    fn a_table_is_read_from_its_commits_when_a_compacted_commit_does_not_read_or_does_not_fit() {
+        let log = thirteen_commits();
+        let singly = read(&log, &load(&log));
+        let through_8 = Snapshot::load_at(&log, APP, 8).unwrap().unwrap();
+        let through_8 = read(&log, &through_8);
+        for (first, last) in [(0, 4), (5, 9), (10, 40), (12, 12), (11, 7)] {
+            log.put(&compacted_name(first, last), b"not json".to_vec()).unwrap();
+        }
+        let half = format!("{}\n{}\nnot json", txn(APP, 9), remove("f9"));
+        log.put(&compacted_name(5, 9), half.into_bytes()).unwrap();
+
+        assert_eq!(read(&log, &load(&log)), singly);
+        assert_eq!(
+            read(&log, &Snapshot::load_at(&log, APP, 8).unwrap().unwrap()),
+            through_8
+        );
     }
 
     #[test]
@@ -1477,7 +1662,8 @@ mod tests {
         name
     }
 
-    fn assert_checkpointed(s: &Snapshot, name: &str) {
+    fn assert_checkpointed(log: &Log, name: &str) {
+        let s = load(log);
         assert_eq!(s.version, 4);
         let c = s.checkpoint.as_ref().unwrap();
         assert_eq!((c.version, c.files[0].name.as_str()), (2, name));
@@ -1488,15 +1674,14 @@ mod tests {
         assert_eq!(s.our_version(), Some(7));
         assert_eq!(s.txns["other"].version, 1);
         // The checkpoint's own add is not among the commits since it.
-        assert_eq!(s.since.actions.len(), 1);
-        assert_eq!(s.since.actions[0].key, "x");
+        assert_eq!(keys_since(log, &s), ["x"]);
     }
 
     #[test]
     fn a_v2_checkpoint_and_the_commits_after_it_are_read_without_last_checkpoint() {
         let log = new_log();
         let name = checkpointed_table(&log);
-        assert_checkpointed(&load(&log), &name);
+        assert_checkpointed(&log, &name);
     }
 
     #[test]
@@ -1508,7 +1693,7 @@ mod tests {
             json!({"version": 2, "size": 6}).to_string().into_bytes(),
         )
         .unwrap();
-        assert_checkpointed(&load(&log), &name);
+        assert_checkpointed(&log, &name);
     }
 
     #[test]
@@ -1520,7 +1705,7 @@ mod tests {
             json!({"version": 3, "size": 6}).to_string().into_bytes(),
         )
         .unwrap();
-        assert_checkpointed(&load(&log), &name);
+        assert_checkpointed(&log, &name);
     }
 
     #[test]
@@ -1529,7 +1714,7 @@ mod tests {
         v2_checkpoint(&log, 5);
         let s = load(&log);
         assert_eq!(s.version, 5);
-        assert!(s.since.actions.is_empty());
+        assert_eq!(keys_since(&log, &s), [""; 0]);
     }
 
     #[test]
@@ -1541,16 +1726,14 @@ mod tests {
     }
 
     #[test]
-    fn since_holds_each_file_action_in_commit_order() {
+    fn the_file_actions_since_the_checkpoint_are_read_in_commit_order() {
         let log = new_log();
         commit(&log, 0, &[protocol(3), metadata("m"), add("mine0"), txn(APP, 1)]);
         commit(&log, 1, &[add("a"), remove("b")]);
         commit(&log, 2, &[txn(APP, 2), add("mine2")]);
         commit(&log, 3, &[remove("a"), txn("other", 1)]);
         let s = load(&log);
-        assert!(!s.since.spilled);
-        let since: Vec<_> = s.since.actions.iter().map(|a| a.key.as_str()).collect();
-        assert_eq!(since, ["mine0", "a", "b", "mine2", "a"]);
+        assert_eq!(keys_since(&log, &s), ["mine0", "a", "b", "mine2", "a"]);
         assert_eq!(s.our_version(), Some(2));
     }
 
@@ -1567,7 +1750,7 @@ mod tests {
         assert_eq!(s.version, 2);
         assert_eq!(s.metadata.id, "later");
         assert!(s.domains.contains_key("d"));
-        assert_eq!(s.since.actions[0].key, "a");
+        assert_eq!(keys_since(&log, &s), ["a"]);
     }
 
     #[test]
@@ -1593,6 +1776,5 @@ mod tests {
         assert_eq!(s.our_version(), Some(3));
         assert_eq!(s.metadata.id, "new");
         assert!(s.domains.contains_key("d"));
-        assert_eq!(s.since.actions.len(), 1);
     }
 }

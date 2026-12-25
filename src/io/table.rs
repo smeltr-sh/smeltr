@@ -138,7 +138,8 @@ pub enum Maintenance {
     /// Expires what the table's retention lets go. It rewrites a partition's small files once they add up to the
     /// table's target file size.
     Hourly,
-    /// Writes a Delta table's checkpoint once one is due. The other two do too.
+    /// Writes a Delta table's checkpoint once one is due, and writes its compacted commits, as the other two variants
+    /// also do.
     EveryMinute,
 }
 
@@ -266,6 +267,8 @@ fn maintain_each(memory: &Arc<MemoryAccount>, mut due: impl FnMut(&mut Maintaine
         // A panic fails this table's run only. The keeper reads the table again at the start of each run, so it is
         // kept for the next.
         let started = Instant::now();
+        // Each line the run logs names the table.
+        let _about = tracing::trace_span!(target: "destinations", "a table's maintenance", destination = %key.destination, place = %key.place).entered();
         let run = std::panic::AssertUnwindSafe(|| keeper.maintain(maintenance, memory));
         if let Err(panic) = std::panic::catch_unwind(run) {
             let panic = crate::logs::panic_text(&*panic);
@@ -424,17 +427,19 @@ impl<'a> Batches<'a> {
     }
 
     /// An estimate of the most memory the read uses at once: the file's metadata, a row group's columns as fetched, what
-    /// is decoded of them ([`Batches::decoded_bytes`]), and a batch.
+    /// is decoded of them ([`Batches::decoded_bytes`]), and a batch. It is never less than the size of the tail that the
+    /// read fetches first, to find the footer.
     pub(crate) fn most_bytes(&self) -> usize {
         let metadata = self.metadata.metadata().memory_size();
-        metadata
-            + self.most_of_group(|rows, column| {
-                let uncompressed = column.uncompressed_size();
-                // Nulls and repeated values take little space in the file, but their full size in a batch.
-                let in_arrow = uncompressed.max(8 * rows + column.unencoded_byte_array_data_bytes().unwrap_or(0));
-                let batch = in_arrow * rows.min(self.rows_per_batch as i64) / rows.max(1);
-                column.compressed_size() + uncompressed.min(DECODED_COLUMN_BYTES) + batch
-            })
+        let rows = self.most_of_group(|rows, column| {
+            let uncompressed = column.uncompressed_size();
+            // Nulls and repeated values take little space in the file, but their full size in a batch.
+            let in_arrow = uncompressed.max(8 * rows + column.unencoded_byte_array_data_bytes().unwrap_or(0));
+            let batch = in_arrow * rows.min(self.rows_per_batch as i64) / rows.max(1);
+            column.compressed_size() + uncompressed.min(DECODED_COLUMN_BYTES) + batch
+        });
+        let tail = usize::try_from(FOOTER_GUESS.min(self.size)).unwrap_or(usize::MAX);
+        (metadata + rows).max(tail)
     }
 
     /// The largest sum, over all row groups, of `bytes` for each column read. `bytes` is given the group's row count and
@@ -1137,6 +1142,24 @@ mod tests {
         assert_eq!(runs.lock().len(), 4, "a table no committer has open");
     }
 
+    #[test]
+    fn a_line_that_a_run_logs_names_its_table() {
+        struct Warns;
+        impl Maintain for Warns {
+            fn maintain(&mut self, _: Maintenance, _: &Arc<MemoryAccount>) {
+                tracing::warn!(name: "noted", target: "destinations", "a line");
+            }
+        }
+        let _listed = Listed::new(table("s3://b/warns"), Box::new(Warns));
+        assign(vec![table("s3://b/warns")]);
+        let events = crate::logs::handed(|| maintain_now(Maintenance::Hourly, &crate::memory_bank::ample()));
+        let line = events.iter().find(|event| event.r#type == "noted").expect("the line");
+        let has = |name: &str, value: &str| {
+            (line.fields.iter()).any(|(n, v)| n == name && *v == crate::logs::Value::Str(value.into()))
+        };
+        assert!(has("destination", "lake") && has("place", "s3://b/warns"));
+    }
+
     /// Maintenance of a table that panics, counting its runs.
     struct Panics(Arc<crate::sync::Mutex<usize>>);
 
@@ -1290,6 +1313,49 @@ mod tests {
     }
 
     #[test]
+    fn a_file_compressed_with_any_codec_another_writer_has_is_read() {
+        use parquet::basic::Compression as Codec;
+        let batch = RecordBatch::try_from_iter([("v", Arc::new(Int64Array::from(vec![7, 8])) as ArrayRef)]).unwrap();
+        let objects = Objects {
+            store: Arc::new(object_store::memory::InMemory::new()),
+            runtime: crate::io::objects::runtime().unwrap(),
+            stall_after: Duration::from_secs(10),
+            memory: crate::memory_bank::ample(),
+        };
+        let path = Path::from("t/a.parquet");
+        for codec in [
+            Codec::UNCOMPRESSED,
+            Codec::SNAPPY,
+            Codec::GZIP(Default::default()),
+            Codec::BROTLI(Default::default()),
+            Codec::LZ4,
+            Codec::LZ4_RAW,
+            Codec::ZSTD(Default::default()),
+        ] {
+            let properties = WriterProperties::builder().set_compression(codec).build();
+            let mut file = Vec::new();
+            let mut writer = ArrowWriter::try_new(&mut file, batch.schema(), Some(properties)).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            let size = file.len() as u64;
+            objects.runtime.block_on(objects.store.put(&path, file.into())).unwrap();
+            let mut read = Vec::new();
+            for_each_batch(
+                &objects,
+                &path,
+                size,
+                |_| true,
+                |batch| {
+                    read.push(batch);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(read, std::slice::from_ref(&batch), "{codec:?}");
+        }
+    }
+
+    #[test]
     fn a_footer_longer_than_the_first_read_is_read_whole() {
         let column = Arc::new(Int64Array::from(vec![7])) as ArrayRef;
         let wide = RecordBatch::try_from_iter((0..900).map(|i| (format!("c{i}"), column.clone()))).unwrap();
@@ -1312,5 +1378,37 @@ mod tests {
             .unwrap();
         let footer = footer(&objects, &path, size, |_| Ok::<_, String>(())).unwrap();
         assert_eq!(footer.row_group(0).num_columns(), 900);
+    }
+
+    #[test]
+    fn a_read_that_skips_a_large_column_counts_the_tail_it_fetches_for_the_footer() {
+        let few = Arc::new(Int64Array::from(vec![7])) as ArrayRef;
+        let mut rng = crate::fuzz::Rng::seeded(1);
+        let large: Vec<u8> = (0..2 * FOOTER_GUESS).map(|_| rng.next_u64() as u8).collect();
+        let large = Arc::new(BinaryArray::from(vec![&large[..]])) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("few", few), ("large", large)]).unwrap();
+        let mut file = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let objects = Objects {
+            store: Arc::new(object_store::memory::InMemory::new()),
+            runtime: crate::io::objects::runtime().unwrap(),
+            stall_after: Duration::from_secs(10),
+            memory: crate::memory_bank::ample(),
+        };
+        let (path, size) = (Path::from("large.parquet"), file.len() as u64);
+        (objects.runtime)
+            .block_on(objects.store.put(&path, file.into()))
+            .unwrap();
+        let most_held = std::cell::Cell::new(0);
+        let mut hold = |bytes: usize| {
+            most_held.set(most_held.get().max(bytes));
+            Ok::<_, String>(())
+        };
+        let mut batches = Batches::open(&objects, &path, size, |f| f.name() == "few", 1, &mut hold).unwrap();
+        while batches.next(&mut hold).unwrap().is_some() {}
+        assert_eq!(most_held.get() as u64, FOOTER_GUESS);
+        assert!(batches.most_bytes() >= most_held.get());
     }
 }
