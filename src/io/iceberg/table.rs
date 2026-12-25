@@ -56,8 +56,8 @@ use super::transform::{
 use crate::core::column::DataType;
 use crate::heartbeat::TableKey;
 use crate::io::files::{
-    Ask, CommitError, Committer, DataFile, FileConfig, FileDestination, Layout, Lost, ParquetFormat, Partition, Reopen,
-    Retry, Tables, Target, Writes, wait,
+    Ask, CommitError, Committer, DataFile, FileConfig, FileDestination, Layout, ParquetFormat, Partition, Refused,
+    Reopen, Retry, Tables, Target, Writes, wait,
 };
 use crate::io::gzip::{Inflating, Wrap};
 use crate::io::objects::{self, Credentials, Location, Objects, RENEW_BEFORE, S3_SCHEMES, Signing, Store};
@@ -67,11 +67,11 @@ use crate::io::settings::{
     AwsSignIn, CatalogSignIn, Compression, DestinationConfig, IcebergDestinationConfig, IcebergTable, Records,
     S3Access, Tls,
 };
-use crate::io::sort::SortOrder;
+use crate::io::sort::{Asked, SortOrder, log_asked};
 use crate::io::table::{Listed, Maintain, Maintenance, NOT_CREATED, ROW_GROUPS, not_evolved, sweep};
 use crate::io::vended::{self, Credential};
 use crate::io::{IoError, ListedColumns};
-use crate::memory_bank::MemoryGrant;
+use crate::memory_bank::{MemoryAccount, MemoryGrant};
 use crate::plan::config::OtherKeys;
 
 /// The keys a catalog vends S3 credentials under (Iceberg's S3FileIOProperties).
@@ -140,6 +140,7 @@ pub(crate) fn destination(
     let tables = Tables {
         default: config.table.name.clone(),
         records: records.cloned().unwrap_or_default(),
+        sort_order: config.sort_order.clone(),
         open: Box::new(open),
     };
     let files = FileConfig::new(d, config.file_interval, config.in_flight);
@@ -167,33 +168,26 @@ fn target(
 ) -> Result<Target, IoError> {
     let refused = |why: String| IoError::rejected(format!("iceberg table {}: {why}", config.table.name));
     let mut catalog = signed_in.another();
-    let (loaded, schema) = open(&mut catalog, &d.name, config, record)?;
-    let (_, store) = opened(
-        &config.table,
-        &loaded,
-        signed_in,
-        d.tls.as_ref(),
-        d.stall_after,
-        secrets,
-        runtime,
-    )?;
-    let committer = IcebergCommitter::new(
-        catalog,
-        d,
+    let loaded = load_or_create(&mut catalog, &d.name, config, record)?;
+    evolve(
+        &mut catalog,
+        &d.name,
         config,
-        loaded.metadata,
-        loaded.metadata_location,
-        schema,
-        Objects {
-            store: store.clone(),
-            runtime: runtime.clone(),
-            stall_after: d.stall_after,
-            memory: account.clone(),
-            room: None,
+        record,
+        loaded,
+        |catalog, loaded, schema| {
+            let (tls, stall_after) = (d.tls.as_ref(), d.stall_after);
+            let (_, store) = opened(&config.table, &loaded, signed_in, tls, stall_after, secrets, runtime)?;
+            let objects = Objects {
+                store: store.clone(),
+                runtime: runtime.clone(),
+                stall_after,
+                memory: account.clone(),
+            };
+            let committer = IcebergCommitter::new(catalog, d, config, loaded, schema, objects).map_err(refused)?;
+            assemble(config, record, committer, store)
         },
     )
-    .map_err(refused)?;
-    assemble(config, record, committer, store)
 }
 
 /// The location of `table`, which the catalog `signed_in` is a client of gave as `loaded`, and the store it is in.
@@ -207,8 +201,7 @@ pub(super) fn opened(
     runtime: &Arc<tokio::runtime::Runtime>,
 ) -> Result<(Location, Arc<dyn ObjectStore>), IoError> {
     let refused = |why: String| IoError::rejected(format!("iceberg table {}: {why}", table.name));
-    let location = Location::parse(&loaded.metadata.location).map_err(refused)?;
-    let (data, meta) = places(&location, &loaded.metadata).map_err(refused)?;
+    let (location, data, meta) = places(&loaded.metadata).map_err(refused)?;
     let (access, credentials) = storage(table, &loaded.config, &loaded.storage_credentials, &data, &meta, || {
         Ok(signed_in.another())
     })?;
@@ -263,7 +256,7 @@ fn layout(
     let format = match config.other_keys {
         OtherKeys::Each => {
             let (table, config, route) = (table.clone(), config.clone(), record.clone());
-            let widen = move |_: usize, widened: &DataType| Ok(table.lock().widen(&config, &route, widened)?);
+            let widen = move |_: usize, widened: &DataType| table.lock().widen(&config, &route, widened);
             ParquetFormat::widening(&[record], Box::new(widen), options)
         }
         _ => {
@@ -364,13 +357,13 @@ impl Signer for AwsSigner {
     }
 }
 
-/// The table, created from `record` when missing, with `record`'s new columns added, and its schema for `record`.
-fn open(
+/// The table, created from `record` when missing. Err when it does not fit (`fits`).
+fn load_or_create(
     catalog: &mut Catalog,
     subject: &str,
     config: &IcebergDestinationConfig,
     record: &DataType,
-) -> Result<(Loaded, Schema), IoError> {
+) -> Result<Loaded, IoError> {
     let refused = |why: String| IoError::rejected(format!("iceberg table {}: {why}", config.table.name));
     let loaded = match catalog.load_table(&config.table.namespace, &config.table.name)? {
         Some(loaded) => loaded,
@@ -378,7 +371,7 @@ fn open(
         None => return Err(refused(NOT_CREATED.into())),
     };
     fits(&loaded.metadata, config).map_err(refused)?;
-    evolve(catalog, subject, config, record, loaded)
+    Ok(loaded)
 }
 
 /// Err when smeltr supports no table like `table`, which `named` names: of a format version it does not know, or
@@ -452,15 +445,9 @@ const SKETCHED_COLUMNS: usize = 100;
 /// (https://iceberg.apache.org/docs/latest/configuration/#write-properties).
 const DICT_SIZE_BYTES: usize = 2 << 20;
 
-/// Iceberg's default for `write.parquet.variant-inference-buffer-size`, used when a table sets none.
-const SHRED_BY_ROWS: usize = 100;
-
-/// The most columns shredding adds to a file: two for each of 300 keys, a typed column and one for the values that do
-/// not fit it. Iceberg's own writer shreds at most 300 keys of one object.
-const MOST_SHREDDED_COLUMNS: usize = 600;
-
 const FORMAT: &str = "write.format.default";
 const CODEC: &str = "write.parquet.compression-codec";
+const LEVEL: &str = "write.parquet.compression-level";
 const BLOOM_FILTER: &str = "write.parquet.bloom-filter-enabled.column.";
 const DICTIONARY: &str = "write.parquet.dict-encoding-enabled.column.";
 const STATISTICS: &str = "write.parquet.stats-enabled.column.";
@@ -471,13 +458,10 @@ impl WriteSettings {
         let property = |key: &str| properties.get(key).map(String::as_str);
         let positive = |key: &str| property(key).and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0);
         let path = |column: &str| ColumnPath::new(column.split('.').map(str::to_string).collect());
-        let codec = match property(CODEC).map(str::to_ascii_lowercase).as_deref() {
-            None => config.compression,
-            Some(name) => codec(name, config.compression).unwrap_or(config.compression),
-        };
+        let codec = parquet::codec(property(CODEC), config.compression).unwrap_or(config.compression);
         let max_bytes = positive("write.parquet.bloom-filter-max-bytes").unwrap_or(BLOOM_FILTER_MAX_BYTES);
         let row_group_bytes = positive("write.parquet.row-group-size-bytes").unwrap_or(ROW_GROUPS.bytes);
-        let level = property("write.parquet.compression-level").and_then(|v| v.parse().ok());
+        let level = property(LEVEL).and_then(|v| v.parse().ok());
         let page_bytes = positive("write.parquet.page-size-bytes").unwrap_or(DEFAULT_PAGE_SIZE);
         let dictionary_bytes = positive("write.parquet.dict-size-bytes").unwrap_or(DICT_SIZE_BYTES);
         let page_rows = positive("write.parquet.page-row-limit").unwrap_or(DEFAULT_DATA_PAGE_ROW_COUNT_LIMIT);
@@ -517,7 +501,7 @@ impl WriteSettings {
             options: options.build(),
             shred_by: property("write.parquet.shred-variants")
                 .filter(|v| v.eq_ignore_ascii_case("true"))
-                .map(|_| positive("write.parquet.variant-inference-buffer-size").unwrap_or(SHRED_BY_ROWS)),
+                .map(|_| positive("write.parquet.variant-inference-buffer-size").unwrap_or(parquet::SHRED_BY_ROWS)),
             row_groups: parquet::RowGroups {
                 bytes: row_group_bytes,
                 uncompressed: property("write.parquet.row-group-size-track-uncompressed")
@@ -549,14 +533,6 @@ fn codec_name(codec: Compression) -> &'static str {
     }
 }
 
-/// The codec Iceberg names `name`, where this writer has it: at the destination's level when it is the destination's
-/// codec, else at its default.
-fn codec(name: &str, destination: Compression) -> Option<Compression> {
-    std::iter::once(destination)
-        .chain(Compression::ALL)
-        .find(|c| codec_name(*c) == name || c.as_property() == name)
-}
-
 /// Returns the properties that ask for a bloom filter on each of `columns`.
 fn filters_on(columns: &[String]) -> BTreeMap<String, String> {
     (columns.iter())
@@ -583,9 +559,7 @@ fn create(
     let fresh = table_schema(record, &config.other_keys, None, 0, config.format_version).map_err(refused)?;
     let spec = spec_of(&config.partition_by, &fresh.schema).map_err(refused)?;
     // The rows that name the order may have a column that `record` lacks. The table is then created unsorted.
-    let order = Some(&config.listed.sort_order)
-        .filter(|columns| !columns.is_empty())
-        .and_then(|columns| sort::ascending(columns, &fresh.schema).ok());
+    let order = (config.listed.sort_order.as_ref()).and_then(|columns| sort::ascending(columns, &fresh.schema).ok());
     let mut properties = filters_on(&config.listed.bloom_filters);
     properties.extend([
         ("format-version".to_string(), config.format_version.to_string()),
@@ -595,6 +569,10 @@ fn create(
         // So that the catalog deletes the metadata files a commit leaves behind beyond the ones the table keeps.
         (DELETE_AFTER_COMMIT.to_string(), "true".to_string()),
     ]);
+    // lz4 takes no level, but its codec carries 0. Writing that 0 would turn compression off if the table's codec later
+    // became gzip.
+    let level = config.compression.level().filter(|&level| level > 0);
+    properties.extend(level.map(|level| (LEVEL.to_string(), level.to_string())));
     let created = catalog.create_table(
         &config.table.namespace,
         &config.table.name,
@@ -655,16 +633,21 @@ pub(super) fn column_id(fields: &[NestedField], path: &[String]) -> Option<i32> 
     }
 }
 
+const RESPECIFIED: &str = "another writer changed the table's partition spec";
+
 /// Adds the record's new columns to the table, and gives its `unknown` columns the record's types, so every file is
-/// written with ids the table holds. Gives the table and
-/// its schema for the record. Err when the table holds a column as another type than the record, or keeps changing.
-fn evolve(
+/// written with ids that the table has. Returns what `build` makes of the table and its schema for the record. Before
+/// the table is changed, `build` is called for the table as the change would leave it. A table that `build` refuses is
+/// left unchanged. Err when `build` refuses the table, or when the table has a column of another type than the record's
+/// or keeps changing.
+fn evolve<T>(
     catalog: &mut Catalog,
     subject: &str,
     config: &IcebergDestinationConfig,
     record: &DataType,
     mut loaded: Loaded,
-) -> Result<(Loaded, Schema), IoError> {
+    build: impl Fn(Catalog, Loaded, Schema) -> Result<T, IoError>,
+) -> Result<T, IoError> {
     let refused = |why: String| IoError::rejected(format!("iceberg table {}: {why}", config.table.name));
     let failed = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table.name));
     let mut retry = Retry::new(Instant::now(), catalog.stall_after());
@@ -681,7 +664,7 @@ fn evolve(
         )
         .map_err(refused)?;
         if evolution.changed.is_empty() && evolution.typed.is_empty() {
-            return Ok((loaded, evolution.schema));
+            return build(catalog.clone(), loaded, evolution.schema);
         }
         if !config.changes.evolve_schema && !evolution.changed.is_empty() {
             return Err(refused(not_evolved(&evolution.changed)));
@@ -696,6 +679,10 @@ fn evolve(
         }
         // Ids of schemas the table no longer uses stay taken.
         evolution.schema.schema_id = table.schemas.iter().map(|s| s.schema_id).max().map_or(0, |id| id + 1);
+        let mut planned = loaded.clone();
+        planned.metadata.current_schema_id = evolution.schema.schema_id;
+        planned.metadata.schemas.push(evolution.schema.clone());
+        build(catalog.clone(), planned, evolution.schema.clone())?;
         let mut requirements = vec![
             Requirement::TableUuid(table.table_uuid.clone()),
             Requirement::LastAssignedFieldId(table.last_column_id),
@@ -907,13 +894,13 @@ fn s3_scheme(uri: &str) -> String {
     }
 }
 
-/// Returns where the table's data files go, and where its manifests and manifest lists go: under the table's
-/// `location` unless a property says otherwise.
-fn places(location: &Location, table: &TableMetadata) -> Result<(Location, Location), String> {
-    Ok((
-        within(location, table, "write.data.path", "data")?,
-        within(location, table, "write.metadata.path", "metadata")?,
-    ))
+/// Returns the table's location, the folder for its data files, and the folder for its manifests and manifest lists.
+/// Each folder is under the location unless a table property says otherwise.
+fn places(table: &TableMetadata) -> Result<(Location, Location, Location), String> {
+    let location = Location::parse(&table.location)?;
+    let data = within(&location, table, "write.data.path", "data")?;
+    let meta = within(&location, table, "write.metadata.path", "metadata")?;
+    Ok((location, data, meta))
 }
 
 /// Returns where the table keeps one kind of file: the location `property` names, else `default` under the table's
@@ -942,8 +929,8 @@ struct IcebergCommitter {
     /// started on. A table of the same name with another uuid replaced the first table, and the files do not carry the
     /// new table's ids.
     fit: Fit,
-    /// Lost commits, by their snapshot ids.
-    lost: Lost<i64>,
+    /// The files of the last commit. If it failed, the next try commits them as the same snapshot.
+    added: Option<Added>,
     /// The table as this worker may maintain it (`TableChanges::maintain_table`), listed for this worker's maintenance.
     /// None when this worker does not maintain the table.
     maintained: Option<Listed>,
@@ -973,13 +960,20 @@ struct Fit {
     schema: Schema,
     /// The spec files are partitioned by.
     spec: PartitionSpec,
-    /// Each spec field's value type and transform.
-    partition_types: Vec<(Primitive, Transform)>,
     /// How much of each column's statistics its files' entries carry, as the table set it when `schema` or `spec` was
     /// last taken.
     metrics: Metrics,
     /// The sort order files are written in.
     order: SortOrder,
+}
+
+/// The files that a snapshot adds, with their manifest written. Every try to commit them uses this manifest and its
+/// snapshot id, so a commit whose answer was lost is found in the table by the id.
+struct Added {
+    snapshot_id: i64,
+    /// The files' entries in `manifest`, in order, without their column statistics.
+    entries: Vec<DataFileEntry>,
+    manifest: ManifestFile,
 }
 
 /// A snapshot's statistics, its file written.
@@ -1008,18 +1002,11 @@ struct IcebergMaintainer {
     config: IcebergDestinationConfig,
 }
 
-/// Returns the table's default spec, and each of its fields' value type and transform, for files written with
-/// `schema`.
-fn default_spec(
-    metadata: &TableMetadata,
-    schema: &Schema,
-) -> Result<(PartitionSpec, Vec<(Primitive, Transform)>), String> {
-    let spec = metadata
-        .spec()
-        .cloned()
-        .ok_or("the table has no default partition spec")?;
-    let types = partition_types(&spec, schema, &metadata.schemas)?;
-    Ok((spec, types))
+/// Returns the table's default spec. Err when files written with `schema` cannot be partitioned by it.
+fn default_spec(metadata: &TableMetadata, schema: &Schema) -> Result<PartitionSpec, String> {
+    let spec = metadata.spec().ok_or("the table has no default partition spec")?;
+    partition_types(spec, schema, &metadata.schemas)?;
+    Ok(spec.clone())
 }
 
 fn property_on(metadata: &TableMetadata, key: &str, default: bool) -> bool {
@@ -1060,111 +1047,81 @@ impl Committer for IcebergCommitter {
         if files.is_empty() {
             return Ok(());
         }
-        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
-        self.lost.forget_others(&paths);
-        // Judged before the table is read again: a table holds files of its earlier specs, so files of a spec that was
-        // just replaced still commit. Rows written after the table is reopened go by its current default spec.
-        let respecified = self.fit.metadata.default_spec_id != self.fit.spec.spec_id;
-        // Other writers may have committed since the table was last read, and a commit lands only on its newest
-        // snapshot.
-        self.reload().map_err(CommitError::Transient)?;
-        if self.landed() {
-            tracing::debug!(name: "commit_found", target: "destinations", destination = %self.subject, table = %self.config.table.name, "a commit whose answer was lost had landed");
-            return Ok(());
-        }
-        if respecified {
-            return Err(CommitError::Unfit(
-                "another writer changed the table's partition spec".into(),
-            ));
-        }
-        let snapshot = self.fit.write_snapshot(files).map_err(CommitError::Transient)?;
-        let id = snapshot.snapshot_id;
-        let statistics = (self.fit).statistics(&self.subject, &self.config, &snapshot, files);
-        match (self.fit).commit_snapshot(&mut self.catalog, &self.subject, &self.config, snapshot, statistics) {
-            Ok(()) => {
-                self.lost.clear();
-                Ok(())
-            }
-            Err(CommitFailure::Conflict) => Err(CommitError::Conflict),
-            Err(CommitFailure::Unknown(why)) => {
-                self.lost.note(&paths, id);
-                if self.reload().is_ok() && self.landed() {
-                    return Ok(());
-                }
-                Err(CommitError::Unknown(format!(
-                    "the commit's answer was lost, and the table is looked at before committing again: {why}"
-                )))
-            }
-            Err(CommitFailure::Failed(why)) => Err(CommitError::Transient(why)),
-        }
+        // Written before the table is read, so that another writer has less time to commit first. The files of an
+        // abandoned try come again under other paths.
+        let paths = files.iter().map(|f| self.fit.location.at(&f.path));
+        let added = match self.added.take() {
+            Some(added) if (added.entries.iter()).map(|e| &e.file_path).cloned().eq(paths) => added,
+            _ => self.fit.add(files).map_err(CommitError::Transient)?,
+        };
+        let committed = self.commit_added(&added, files);
+        self.added = Some(added);
+        committed
     }
 }
 
 impl Maintain for IcebergMaintainer {
-    fn maintain(&mut self, maintenance: Maintenance) {
-        let objects = self.objects.clone();
-        let mut fit = match objects.waiting(|| self.read()) {
+    fn maintain(&mut self, maintenance: Maintenance, memory: &Arc<MemoryAccount>) {
+        // An Iceberg table has nothing to do so often.
+        if maintenance == Maintenance::EveryMinute {
+            return;
+        }
+        self.objects.memory = memory.clone();
+        let mut fit = match self.read() {
             Ok(fit) => fit,
             Err(why) => {
                 tracing::warn!(name: "table_not_maintained", target: "destinations", destination = %self.subject, table = %self.config.table.name, error = %why, "the table could not be read for its maintenance: the worker tries again in an hour");
                 return;
             }
         };
-        if let Err(why) = objects.waiting(|| self.expire(&mut fit)) {
+        if let Err(why) = self.expire(&mut fit) {
             tracing::warn!(name: "snapshots_not_expired", target: "destinations", destination = %self.subject, table = %self.config.table.name, error = %why, "the table's snapshots could not all be expired: the worker tries again in an hour");
         }
         if maintenance == Maintenance::Daily
             && gc_enabled(&fit.metadata)
-            && let Err(why) = objects.waiting(|| fit.sweep(SystemTime::now() - ORPHAN_AGE))
+            && let Err(why) = fit.sweep(SystemTime::now() - ORPHAN_AGE)
         {
             tracing::warn!(name: "orphan_files_left", target: "destinations", destination = %self.subject, table = %self.config.table.name, error = %why, "the table's orphan files could not all be removed: the worker tries again in a day");
         }
-        if let Err(why) = objects.waiting(|| self.compact(&mut fit, maintenance)) {
+        if let Err(why) = self.compact(&mut fit, maintenance) {
             tracing::warn!(name: "files_not_compacted", target: "destinations", destination = %self.subject, table = %self.config.table.name, error = %why, "the table's files could not all be compacted");
         }
     }
 }
 
 impl IcebergCommitter {
-    /// The committer of the table `metadata` describes, whose files are written with `schema`. Err when the table does
+    /// The committer of the table in `loaded`, whose files are written with `schema`. Err when the table does
     /// not fit (`Fit::of`).
     fn new(
         catalog: Catalog,
         d: &DestinationConfig,
         config: &IcebergDestinationConfig,
-        metadata: TableMetadata,
-        metadata_location: Option<String>,
+        loaded: Loaded,
         schema: Schema,
         objects: Objects,
     ) -> Result<IcebergCommitter, String> {
-        let deleting = property_on(&metadata, DELETE_AFTER_COMMIT, false);
-        let fit = Fit::of(objects, metadata, metadata_location, schema, config)?;
-        // S3 Tables maintains its tables itself (https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-maintenance-overview.html),
-        // and its buckets are recognized by their names, which end in `--table-s3`.
-        let s3_tables = matches!(&fit.location.store, Store::S3(bucket) if bucket.ends_with("--table-s3"));
-        let maintain_table = config.changes.maintain_table && !s3_tables;
-        if config.changes.maintain_table && s3_tables {
-            tracing::info!(name: "table_maintained_by_s3_tables", target: "destinations", destination = %d.name, table = %config.table.name, "the table is in S3 Tables, which maintains it: smeltr does not expire its snapshots or remove its orphan files");
-        } else if maintain_table && !deleting {
+        let deleting = property_on(&loaded.metadata, DELETE_AFTER_COMMIT, false);
+        let fit = Fit::of(objects, loaded, schema, config)?;
+        if config.changes.maintain_table && !deleting {
             tracing::info!(name: "metadata_files_kept", target: "destinations", destination = %d.name, table = %config.table.name, "the table's old metadata files stay in storage, as it does not set write.metadata.delete-after-commit.enabled to true");
         }
         let format = fit.metadata.properties.get(FORMAT);
         if let Some(format) = format.filter(|f| !f.eq_ignore_ascii_case("parquet")) {
             tracing::warn!(name: "format_not_written", target: "destinations", destination = %d.name, table = %config.table.name, format, "the table's write.format.default asks for a file format Smeltr does not write, so Smeltr writes Parquet files");
         }
-        let named = fit.metadata.properties.get(CODEC).map(|name| name.to_ascii_lowercase());
-        if let Some(name) = named.filter(|name| codec(name, config.compression).is_none()) {
-            tracing::warn!(name: "write", target: "destinations", table = config.table.name, codec = name, "the table asks for a codec this writer has not, and its files take the destination's");
+        let named = fit.metadata.properties.get(CODEC).map(String::as_str);
+        if parquet::codec(named, config.compression).is_none() {
+            tracing::warn!(name: "write", target: "destinations", table = config.table.name, codec = named, "the table asks for a codec Smeltr does not write, so Smeltr uses the destination's");
         }
         let mut committer = IcebergCommitter {
             catalog,
             subject: d.name.clone(),
             fit,
-            lost: Lost::none(),
+            added: None,
             maintained: None,
             config: config.clone(),
         };
-        if maintain_table {
+        if config.changes.maintain_table {
             let key = TableKey {
                 destination: d.name.clone(),
                 place: committer.fit.location.uri(""),
@@ -1179,7 +1136,7 @@ impl IcebergCommitter {
         IcebergMaintainer {
             catalog: self.catalog.another(),
             subject: self.subject.clone(),
-            objects: self.fit.objects.maintaining(),
+            objects: self.fit.objects.clone(),
             config: self.config.clone(),
         }
     }
@@ -1211,41 +1168,43 @@ impl IcebergCommitter {
 
     /// The schema that files of `record` widened by its keys (`OtherKeys::Each`) are written with, once the table
     /// holds a column for each key. Err when the table is gone, replaced, or no longer fits (`fits`), or cannot take a
-    /// key's column.
+    /// key's column. Err with `Refused::Unfit` when another writer changed the table's partition spec.
     fn widen(
         &mut self,
         config: &IcebergDestinationConfig,
         record: &DataType,
         widened: &DataType,
-    ) -> Result<parquet::Schema, String> {
+    ) -> Result<parquet::Schema, Refused> {
         let schema = parquet::Schema::route(record)?.with_keys(widened)?;
-        let loaded = load(&mut self.catalog, &self.config.table)?;
-        if loaded.metadata.table_uuid != self.fit.metadata.table_uuid {
-            return Err("the table was replaced by another of its name; the destination restarts on it".into());
+        let loaded = self.load()?;
+        if loaded.metadata.default_spec_id != self.fit.spec.spec_id {
+            return Err(Refused::Unfit(RESPECIFIED.into()));
         }
-        fits(&loaded.metadata, &self.config)?;
-        let (loaded, table) =
-            evolve(&mut self.catalog, &self.subject, config, widened, loaded).map_err(|e| e.to_string())?;
         let fit = &mut self.fit;
-        fit.partition_types = partition_types(&fit.spec, &table, &loaded.metadata.schemas)?;
+        let build = |_, loaded: Loaded, table: Schema| {
+            partition_types(&fit.spec, &table, &loaded.metadata.schemas).map_err(IoError::rejected)?;
+            Ok((loaded, table))
+        };
+        let evolved = evolve(&mut self.catalog, &self.subject, config, widened, loaded, build);
+        let (loaded, table) = evolved.map_err(|e| e.to_string())?;
         fit.metadata = loaded.metadata;
         fit.metadata_location = loaded.metadata_location;
         fit.metrics = Metrics::of(&fit.metadata.properties, &table, &self.config.table.name);
         fit.order = sort::order(&fit.metadata, fit.order.id, &table, &self.config.table.name);
         fit.schema = table;
-        self.file_schema(schema)
+        Ok(self.file_schema(schema)?)
     }
 
-    /// Asks the table for the bloom filters and the sort order that rows list. Both only speed a reader up, so when one
+    /// Asks the table for the bloom filters and the sort order of `listed`. Both only speed a reader up, so when one
     /// cannot be added, files are written without it and a warning says so.
     fn ask(&mut self, listed: &ListedColumns) {
         if let Err(why) = self.add_filters(&listed.bloom_filters) {
             let properties = missing_filters(&self.fit.metadata, &listed.bloom_filters);
             tracing::warn!(name: "bloom_filters_not_added", target: "destinations", destination = %self.subject, table = %self.config.table.name, properties = ?properties.keys(), error = %why, "bloom filters could not be added to an Iceberg table, so its new files are written without them; the destination tries again when it next opens the table");
         }
-        if let Err(why) = self.add_sort_order(&listed.sort_order) {
-            tracing::warn!(name: "sort_order_not_set", target: "destinations", destination = %self.subject, table = %self.config.table.name, columns = ?listed.sort_order, error = %why, "an Iceberg table could not be given a sort order, so its new files are written unsorted; the destination tries again when it next opens the table");
-        }
+        let columns = listed.sort_order.as_deref().unwrap_or_default();
+        let asked = self.add_sort_order(columns);
+        log_asked(&self.subject, &self.config.table.name, columns, asked);
         self.take_order();
     }
 
@@ -1276,10 +1235,10 @@ impl IcebergCommitter {
     }
 
     /// Sorts the table by `columns`, when `evolve schema` lets the destination change the table and it never had a sort
-    /// order. Any other table stays as it is, and a warning says so when it is not sorted by `columns`.
-    fn add_sort_order(&mut self, columns: &[String]) -> Result<(), String> {
+    /// order. Any other table stays as it is.
+    fn add_sort_order(&mut self, columns: &[String]) -> Result<Asked, String> {
         if columns.is_empty() {
-            return Ok(());
+            return Ok(Asked::Had);
         }
         let evolves = self.config.changes.evolve_schema;
         let order = sort::ascending(columns, &self.fit.schema)?;
@@ -1291,12 +1250,11 @@ impl IcebergCommitter {
                 (first, updates)
             })
         })?;
-        if set {
-            tracing::info!(name: "sort_order_set", target: "destinations", destination = %self.subject, table = %self.config.table.name, columns = ?columns, "an Iceberg table's new files are sorted by the columns its rows name");
-        } else if !sort::is_default(&self.fit.metadata, &order) {
-            tracing::warn!(name: "sort_order_kept", target: "destinations", destination = %self.subject, table = %self.config.table.name, columns = ?columns, "an Iceberg table was not given the sort order its rows name, because it already had one or evolve schema is off");
-        }
-        Ok(())
+        Ok(match set {
+            true => Asked::Set,
+            false if sort::is_default(&self.fit.metadata, &order) => Asked::Had,
+            false => Asked::Kept,
+        })
     }
 
     /// Commits the updates that `needed` returns for the table as it is now, with what they require of it. Returns
@@ -1332,19 +1290,65 @@ impl IcebergCommitter {
         }
     }
 
-    /// Whether a lost commit is in the table as last read.
-    fn landed(&mut self) -> bool {
-        let snapshots = &self.fit.metadata.snapshots;
-        self.lost.landed(|id| snapshots.iter().any(|s| s.snapshot_id == *id))
+    /// Commits `added`, whose data files are `files`, on the table's newest snapshot, unless an earlier try did.
+    fn commit_added(&mut self, added: &Added, files: &[DataFile]) -> Result<(), CommitError> {
+        // Judged before the table is read again: a table holds files of its earlier specs, so files of a spec that was
+        // just replaced still commit. Rows written after the table is reopened go by its current default spec.
+        let respecified = self.fit.metadata.default_spec_id != self.fit.spec.spec_id;
+        // Other writers may have committed since the table was last read, and a commit lands only on its newest
+        // snapshot.
+        self.reload().map_err(CommitError::Transient)?;
+        if self.landed(added) {
+            tracing::debug!(name: "commit_found", target: "destinations", destination = %self.subject, table = %self.config.table.name, "a commit whose answer was lost had landed");
+            return Ok(());
+        }
+        if respecified {
+            return Err(CommitError::Unfit(RESPECIFIED.into()));
+        }
+        let (fit, subject, config) = (&self.fit, &self.subject, &self.config);
+        // Side by side, because neither needs the other, and each round trip gives another writer time to commit.
+        let (snapshot, statistics) = std::thread::scope(|scope| {
+            let snapshot = (std::thread::Builder::new().spawn_scoped(scope, || fit.append(added)))
+                .map_err(|e| format!("a thread could not be started: {e}"))?;
+            let statistics = fit.statistics(subject, config, added.snapshot_id, files);
+            let snapshot = snapshot.join().expect("a snapshot is written or refused")?;
+            Ok((snapshot, statistics))
+        })
+        .map_err(CommitError::Transient)?;
+        match (self.fit).commit_snapshot(&mut self.catalog, &self.subject, &self.config, snapshot, statistics) {
+            Ok(()) => Ok(()),
+            Err(CommitFailure::Conflict) => Err(CommitError::Conflict),
+            Err(CommitFailure::Unknown(why)) => {
+                if self.reload().is_ok() && self.landed(added) {
+                    return Ok(());
+                }
+                Err(CommitError::Unknown(format!(
+                    "the commit's answer was lost, and the table is checked before committing again: {why}"
+                )))
+            }
+            Err(CommitFailure::Failed(why)) => Err(CommitError::Transient(why)),
+        }
     }
 
-    /// Reads the table as it is now. Err when it is gone, replaced, or no longer fits (`fits`), which no commit gets past.
-    fn reload(&mut self) -> Result<(), String> {
+    /// Whether the table as last read has the snapshot of `added`.
+    fn landed(&self, added: &Added) -> bool {
+        (self.fit.metadata.snapshots.iter()).any(|s| s.snapshot_id == added.snapshot_id)
+    }
+
+    /// Returns the table as it is now. Err when the table is gone, replaced, or no longer fits (`fits`). No commit gets
+    /// past any of these.
+    fn load(&mut self) -> Result<Loaded, String> {
         let loaded = load(&mut self.catalog, &self.config.table)?;
         if loaded.metadata.table_uuid != self.fit.metadata.table_uuid {
             return Err("the table was replaced by another of its name; the destination restarts on it".into());
         }
         fits(&loaded.metadata, &self.config)?;
+        Ok(loaded)
+    }
+
+    /// Reads the table again (`load`).
+    fn reload(&mut self) -> Result<(), String> {
+        let loaded = self.load()?;
         self.fit.metadata = loaded.metadata;
         self.fit.metadata_location = loaded.metadata_location;
         Ok(())
@@ -1355,7 +1359,7 @@ impl IcebergCommitter {
     fn reopen(&mut self) -> Result<(), String> {
         self.reload()?;
         let fit = &mut self.fit;
-        (fit.spec, fit.partition_types) = default_spec(&fit.metadata, &fit.schema)?;
+        fit.spec = default_spec(&fit.metadata, &fit.schema)?;
         fit.metrics = Metrics::of(&fit.metadata.properties, &fit.schema, &self.config.table.name);
         self.take_order();
         Ok(())
@@ -1369,13 +1373,7 @@ impl IcebergMaintainer {
         let schema = (loaded.metadata.schema())
             .ok_or("the table has no current schema")?
             .clone();
-        Fit::of(
-            self.objects.clone(),
-            loaded.metadata,
-            loaded.metadata_location,
-            schema,
-            &self.config,
-        )
+        Fit::of(self.objects.clone(), loaded, schema, &self.config)
     }
 
     /// Removes the snapshots and refs the table's retention policy lets go; the files only they used are left to
@@ -1413,19 +1411,17 @@ impl IcebergMaintainer {
 }
 
 impl Fit {
-    /// The table `metadata` describes, its files written with `schema` into `objects`. Err when the table does not fit
+    /// The table in `loaded`, with its files written with `schema` into `objects`. Err when the table does not fit
     /// (`fits`), its spec cannot be followed, or its files are not in one store or have no room for their names.
-    fn of(
-        objects: Objects,
-        metadata: TableMetadata,
-        metadata_location: Option<String>,
-        schema: Schema,
-        config: &IcebergDestinationConfig,
-    ) -> Result<Fit, String> {
+    fn of(objects: Objects, loaded: Loaded, schema: Schema, config: &IcebergDestinationConfig) -> Result<Fit, String> {
+        let Loaded {
+            metadata,
+            metadata_location,
+            ..
+        } = loaded;
         fits(&metadata, config)?;
-        let (spec, partition_types) = default_spec(&metadata, &schema)?;
-        let location = Location::parse(&metadata.location)?;
-        let (data, meta) = places(&location, &metadata)?;
+        let spec = default_spec(&metadata, &schema)?;
+        let (location, data, meta) = places(&metadata)?;
         let hashed = property_on(&metadata, "write.object-storage.enabled", false).then(|| Hashed {
             partitioned: property_on(&metadata, "write.object-storage.partitioned-paths", true),
         });
@@ -1456,7 +1452,6 @@ impl Fit {
             metadata_location,
             schema,
             spec,
-            partition_types,
             metrics,
             order,
         })
@@ -1474,14 +1469,14 @@ impl Fit {
         self.data.key(&format!("{a}/{b}/{c}/{d}{end}{name}"))
     }
 
-    /// How files written as `settings` say hold their variants shredded. Each column that shredding adds holds a
-    /// codec. A file gains only as many columns as an eighth of the destination's memory holds codecs for.
+    /// How files written as `settings` say hold their variants shredded.
     fn shredding(&self, settings: &WriteSettings) -> Option<parquet::Shredding> {
-        let codec = parquet::columns_codec_bytes(1, &settings.options).max(1);
-        settings.shred_by.map(|rows| parquet::Shredding {
+        let rows = settings.shred_by?;
+        Some(parquet::Shredding::within(
             rows,
-            columns: (self.objects.memory.most() / 8 / codec).min(MOST_SHREDDED_COLUMNS),
-        })
+            &settings.options,
+            &self.objects.memory,
+        ))
     }
 
     /// Deletes the files under the table's data and metadata locations that were last written before `before` and that
@@ -1506,7 +1501,7 @@ impl Fit {
         let mut reach = |uri: &str, held: &mut MemoryGrant| {
             let new = reachable.insert(self.location.key_of(uri)?);
             if new {
-                self.objects.grow(held, uri.len())?;
+                held.take_more(uri.len())?;
             }
             Ok::<_, String>(new)
         };
@@ -1544,21 +1539,21 @@ impl Fit {
         Ok(reachable)
     }
 
-    /// `snapshot`'s statistics (`Fit::write_statistics`), for every snapshot the destination commits: its entry is then
-    /// on the current snapshot, which no expiry removes. `None` in three cases: `countDistinctValues` is off; the table
-    /// lists no statistics file and `files` carry no sketch; or the file could not be written. The snapshot then commits
-    /// without statistics, and readers go by the table's newest entry.
+    /// The statistics of snapshot `snapshot_id` (`Fit::write_statistics`), for every snapshot the destination commits:
+    /// its entry is then on the current snapshot, which no expiry removes. `None` in three cases: `countDistinctValues`
+    /// is off; the table lists no statistics file and `files` carry no sketch; or the file could not be written. The
+    /// snapshot then commits without statistics, and readers go by the table's newest entry.
     fn statistics(
         &self,
         subject: &str,
         config: &IcebergDestinationConfig,
-        snapshot: &Snapshot,
+        snapshot_id: i64,
         files: &[DataFile],
     ) -> Option<Statistics> {
         if !config.count_distinct_values {
             return None;
         }
-        let written = self.objects.waiting(|| self.write_statistics(snapshot, files));
+        let written = self.write_statistics(snapshot_id, files);
         let statistics = written.unwrap_or_else(|why| {
             tracing::warn!(name: "statistics_not_written", target: "destinations", destination = subject, table = %config.table.name, error = %why, "the commit's distinct-value counts could not be added to the table's: the commit goes on without them");
             None
@@ -1573,30 +1568,30 @@ impl Fit {
                 }
             }
         }
-        if statistics::uncounted_rows(&self.metadata, snapshot.parent_snapshot_id) {
+        if statistics::uncounted_rows(&self.metadata, self.metadata.current_snapshot().map(|s| s.snapshot_id)) {
             tracing::warn!(name: "statistics_incomplete", target: "destinations", destination = subject, table = %config.table.name, "recompute the table's statistics with a query engine, in Trino with ANALYZE: the table may hold rows that its distinct-value counts do not include");
         }
         Some(statistics)
     }
 
-    /// Writes the statistics file of `snapshot`, which adds `files` (`statistics::next`). `None` when there is nothing
-    /// to count: the files carry no sketch and the table lists no statistics file. Err when the file cannot be written,
-    /// or when the files carry no sketch and no listed file can be read.
-    fn write_statistics(&self, snapshot: &Snapshot, files: &[DataFile]) -> Result<Option<Statistics>, String> {
+    /// Writes the statistics file of snapshot `snapshot_id`, which adds `files` (`statistics::next`). `None` when there
+    /// is nothing to count: the files carry no sketch and the table lists no statistics file. Err when the file cannot
+    /// be written, or when the files carry no sketch and no listed file can be read.
+    fn write_statistics(&self, snapshot_id: i64, files: &[DataFile]) -> Result<Option<Statistics>, String> {
         let mut grant = self.objects.memory.grant();
         let next = statistics::next(
             &self.metadata,
-            snapshot.parent_snapshot_id,
+            self.metadata.current_snapshot().map(|s| s.snapshot_id),
             |path| self.get(path, &mut grant),
             statistics::of_files(files),
-            (snapshot.snapshot_id, snapshot.sequence_number),
+            (snapshot_id, self.metadata.last_sequence_number + 1),
         );
         if next.blobs.is_empty() {
             return next.failures.into_iter().next().map_or(Ok(None), |why| Err(why.into()));
         }
         let file = puffin::write(next.blobs);
         let name = format!("{}.stats", objects::object_id());
-        let entry = statistics::entry(snapshot.snapshot_id, &self.meta.uri(&name), &file);
+        let entry = statistics::entry(snapshot_id, &self.meta.uri(&name), &file);
         self.put(&self.meta.key(&name), file.bytes)?;
         Ok(Some(Statistics {
             entry,
@@ -1695,20 +1690,25 @@ impl Fit {
         }
     }
 
-    /// Writes the manifest and manifest list of a snapshot adding `files` to the current one, and gives the snapshot.
-    fn write_snapshot(&self, files: &[DataFile]) -> Result<Snapshot, String> {
+    /// Writes the manifest of `files`, for a snapshot with a new id to add.
+    fn add(&self, files: &[DataFile]) -> Result<Added, String> {
         let snapshot_id = snapshot_id();
-        let parent = self.metadata.current_snapshot();
-        let entries = files
-            .iter()
-            .map(|file| self.entry(snapshot_id, file))
-            .collect::<Result<Vec<_>, String>>()?;
-        let mut manifests = vec![self.put_manifest(&self.spec, snapshot_id, &entries)?];
-        if let Some(parent) = parent {
-            manifests.extend(self.carried(parent, snapshot_id)?);
+        let entries = (files.iter().map(|file| self.entry(snapshot_id, file))).collect::<Result<Vec<_>, String>>()?;
+        Ok(Added {
+            snapshot_id,
+            manifest: self.put_manifest(&self.spec, snapshot_id, &entries)?,
+            entries: entries.into_iter().map(DataFileEntry::without_stats).collect(),
+        })
+    }
+
+    /// The snapshot that adds `added` to the table's current snapshot, with its manifest list written.
+    fn append(&self, added: &Added) -> Result<Snapshot, String> {
+        let mut manifests = vec![added.manifest.clone()];
+        if let Some(parent) = self.metadata.current_snapshot() {
+            manifests.extend(self.carried(parent, added.snapshot_id)?);
         }
-        let summary = self.summary("append", &self.spec, &entries, &[])?;
-        self.snapshot_of(snapshot_id, manifests, summary)
+        let summary = self.summary("append", &self.spec, &added.entries, &[])?;
+        self.snapshot_of(added.snapshot_id, manifests, summary)
     }
 
     /// The snapshot `snapshot_id` of `manifests`, on the table's current one: its manifest list written, and the row ids
@@ -1814,16 +1814,16 @@ impl Fit {
 
     /// `file`'s manifest entry, its partition values read back from its partition's text.
     fn entry(&self, snapshot_id: i64, file: &DataFile) -> Result<DataFileEntry, String> {
-        if file.partition.values.len() != self.partition_types.len() {
+        let types = partition_types(&self.spec, &self.schema, &self.metadata.schemas)?;
+        if file.partition.values.len() != types.len() {
             return Err(format!(
                 "{} has {} partition values, and the spec {}",
                 file.path,
                 file.partition.values.len(),
-                self.partition_types.len()
+                types.len()
             ));
         }
-        let partition = self
-            .partition_types
+        let partition = types
             .iter()
             .zip(&file.partition.values)
             .map(|((result, transform), (_, text))| literal_of(result, transform, text))
@@ -1841,7 +1841,7 @@ impl Fit {
             file.size_bytes as i64,
             stats,
         );
-        entry.sort_order_id = file.sort_order;
+        entry.sort_order_id = file.sort_order.as_ref().map(|order| order.id);
         Ok(entry)
     }
 
@@ -1874,7 +1874,7 @@ impl Fit {
     fn carried(&self, parent: &Snapshot, snapshot_id: i64) -> Result<Vec<ManifestFile>, String> {
         let mut held = self.objects.memory.grant();
         let mut list = manifest::read_manifest_list(&self.get(&parent.manifest_list, &mut held)?)?;
-        self.objects.grow(&mut held, size_of_val(list.as_slice()))?;
+        held.take_more(size_of_val(list.as_slice()))?;
         // A list written before format version 2 may lack counts a version 2 list must carry: they are counted from
         // the manifest itself.
         for m in &mut list {
@@ -1925,11 +1925,12 @@ impl Fit {
             .find(|s| s.spec_id == spec_id)
             .ok_or_else(|| format!("the table has no partition spec {spec_id}"))?;
         let (mut entries, mut held) = (Vec::new(), self.objects.memory.grant());
-        for &i in group {
-            let read = manifest::read_manifest(&self.get(&list[i].manifest_path, &mut held)?, &list[i])?;
+        let read = (self.files()).get_each(group.iter().map(|&i| list[i].manifest_path.as_str()), &mut held)?;
+        for (bytes, &i) in read.into_iter().zip(group) {
+            let read = manifest::read_manifest(&bytes, &list[i])?;
             // The entries' own size. The manifest's bytes, still counted after they are let go, stand in for the
             // strings the entries copied from them.
-            self.objects.grow(&mut held, size_of_val(read.as_slice()))?;
+            held.take_more(size_of_val(read.as_slice()))?;
             entries.extend(read);
         }
         self.put_manifest(spec, snapshot_id, &manifest::merge(entries, snapshot_id))
@@ -2035,6 +2036,8 @@ mod tests {
         Denied,
         /// The commit is answered as landed, with the table as it was before.
         Ignored,
+        /// The answer is a 409: another writer moved the table to Google Cloud Storage first.
+        Moved,
     }
 
     #[derive(Default)]
@@ -2244,6 +2247,10 @@ mod tests {
                 match fault {
                     Some(Fault::Dropped) => return (503, json!({})),
                     Some(Fault::Refused) => return (409, json!({"error": {"message": "another commit came first"}})),
+                    Some(Fault::Moved) => {
+                        fake.table.as_mut().unwrap().location = "gs://bucket/moved".into();
+                        return (409, json!({"error": {"message": "another commit came first"}}));
+                    }
                     Some(Fault::Denied) => return (403, json!({"error": {"message": "not allowed"}})),
                     Some(Fault::Ignored) => {
                         return (200, loaded(fake.metadata_location(), fake.table.as_ref().unwrap()));
@@ -2417,7 +2424,7 @@ mod tests {
 
         let said = of(&[
             (CODEC, "ZSTD"),
-            ("write.parquet.compression-level", "7"),
+            (LEVEL, "7"),
             ("write.parquet.row-group-size-bytes", "8388608"),
             ("write.parquet.row-group-size-track-uncompressed", "True"),
             ("write.target-file-size-bytes", "268435456"),
@@ -2490,6 +2497,7 @@ mod tests {
                 storage: None,
             },
             partition_by: partition_by.iter().map(|t| t.to_string()).collect(),
+            sort_order: Vec::new(),
             format_version: FORMAT_VERSION,
             compression: Compression::Zstd(3),
             in_flight: 2,
@@ -2503,6 +2511,7 @@ mod tests {
     /// `config` as destination `d`, with a 16 MiB buffer and a 10-second stall.
     fn destination(config: &IcebergDestinationConfig) -> DestinationConfig {
         DestinationConfig {
+            refused: Default::default(),
             id: crate::core::id::DestId::new(0),
             name: "d".into(),
             kind: crate::io::settings::DestinationKind::Iceberg(config.clone()),
@@ -2518,6 +2527,20 @@ mod tests {
         Catalog::new(url.to_string(), None, Auth::None, agent, Duration::from_secs(10))
     }
 
+    /// Returns the fake catalog's table and its schema for `record`. The table gets `record`'s new columns, and is
+    /// created when missing.
+    pub(super) fn open(
+        catalog: &mut Catalog,
+        subject: &str,
+        config: &IcebergDestinationConfig,
+        record: &DataType,
+    ) -> Result<(Loaded, Schema), IoError> {
+        let loaded = load_or_create(catalog, subject, config, record)?;
+        evolve(catalog, subject, config, record, loaded, |_, loaded, schema| {
+            Ok((loaded, schema))
+        })
+    }
+
     /// A committer on the fake catalog's table, opened for `record`, writing into `store`.
     pub(super) fn committer(
         url: &str,
@@ -2531,15 +2554,13 @@ mod tests {
             catalog,
             &destination(config),
             config,
-            loaded.metadata,
-            loaded.metadata_location,
+            loaded,
             schema,
             Objects {
                 store: store.clone(),
                 runtime: objects::runtime().unwrap(),
                 stall_after: Duration::from_secs(10),
                 memory: crate::memory_bank::ample(),
-                room: None,
             },
         )
         .unwrap();
@@ -2562,7 +2583,7 @@ mod tests {
             record_count: rows,
             metadata: None,
             sketches: Vec::new(),
-            sort_order: committer.fit.order.applied(),
+            sort_order: Some(committer.fit.order.clone()).filter(|order| order.applied().is_some()),
         }
     }
 
@@ -2629,15 +2650,16 @@ mod tests {
                 client(&url),
                 &destination(&config),
                 &config,
-                metadata,
-                loaded.metadata_location.clone(),
+                Loaded {
+                    metadata,
+                    ..loaded.clone()
+                },
                 schema.clone(),
                 Objects {
                     store,
                     runtime: objects::runtime().unwrap(),
                     stall_after: Duration::from_secs(10),
                     memory: crate::memory_bank::ample(),
-                    room: None,
                 },
             )
         };
@@ -2727,6 +2749,36 @@ mod tests {
             ),
             "wh/t/data/host=a/ts_day=2026-10-11/f.parquet"
         );
+    }
+
+    #[test]
+    fn a_created_table_asks_for_the_destination_s_codec_and_level() {
+        use crate::io::settings::GzipLevel;
+        for (compression, codec, level) in [
+            (Compression::Zstd(1), "zstd", Some("1")),
+            (Compression::Zstd(19), "zstd", Some("19")),
+            (Compression::Gzip(GzipLevel::Zlib(6)), "gzip", Some("6")),
+            (Compression::Lz4(0), "lz4", None),
+            (Compression::Snappy, "snappy", None),
+            (Compression::None, "uncompressed", None),
+        ] {
+            let fake = Arc::new(Mutex::new(Fake::default()));
+            let url = serve(fake.clone());
+            let config = IcebergDestinationConfig {
+                compression,
+                ..config(&url, &[])
+            };
+            committer(
+                &url,
+                &config,
+                &st(&[("host", DataType::Str)]),
+                &Arc::new(InMemory::new()),
+            );
+
+            let properties = fake.lock().table.clone().unwrap().properties;
+            assert_eq!(properties.get(CODEC).map(String::as_str), Some(codec));
+            assert_eq!(properties.get(LEVEL).map(String::as_str), level, "{codec}");
+        }
     }
 
     #[test]
@@ -2833,7 +2885,7 @@ mod tests {
         ]);
         let columns = |names: &[&str]| ListedColumns {
             bloom_filters: names.iter().map(|n| n.to_string()).collect(),
-            sort_order: Vec::new(),
+            sort_order: None,
         };
         for evolve_schema in [true, false] {
             let fake = Arc::new(Mutex::new(Fake::default()));
@@ -2911,7 +2963,7 @@ mod tests {
     fn sorted_by(columns: &[&str]) -> ListedColumns {
         ListedColumns {
             bloom_filters: Vec::new(),
-            sort_order: columns.iter().map(|c| c.to_string()).collect(),
+            sort_order: Some(columns.iter().map(|c| c.to_string()).collect()),
         }
     }
 
@@ -2928,7 +2980,7 @@ mod tests {
         let record = st(&[("a", DataType::Str), ("b", DataType::Str)]);
         let filtered_by_a = ListedColumns {
             bloom_filters: vec!["a".into()],
-            sort_order: Vec::new(),
+            sort_order: None,
         };
         for (listed, added, denied) in [
             (filtered_by_a, "bloom_filters_added", "bloom_filters_not_added"),
@@ -3118,6 +3170,82 @@ mod tests {
     }
 
     #[test]
+    fn a_table_that_cannot_be_written_is_refused_before_anything_is_committed() {
+        let refused = |change: fn(&mut Fake), why: &str| {
+            let fake = Arc::new(Mutex::new(Fake::default()));
+            let url = serve(fake.clone());
+            let mut config = config(&url, &["p"]);
+            let record = st(&[("p", DataType::Str), ("a", DataType::Str)]);
+            open(&mut client(&url), "d", &config, &record).unwrap();
+            change(&mut fake.lock());
+
+            let mut secrets = HeldSecrets::default();
+            secrets.set_stored([
+                ("id".to_string(), 1, "AKIDEXAMPLE".to_string()),
+                ("secret".to_string(), 1, "s".to_string()),
+            ]);
+            let key = |name: &str| SecretRef::LeaderStored {
+                name: name.into(),
+                version: 1,
+            };
+            config.table.storage = Some(S3Access {
+                region: Some("us-east-1".into()),
+                sign_in: AwsSignIn::Key(AccessKey {
+                    id: key("id"),
+                    secret: key("secret"),
+                }),
+                ..S3Access::default()
+            });
+            // The record leaves out the partition column and has a column that the table lacks.
+            let refused = target(
+                &config,
+                &destination(&config),
+                &crate::memory_bank::ample(),
+                &st(&[("a", DataType::Str), ("b", DataType::Str)]),
+                &secrets,
+                &objects::runtime().unwrap(),
+                &client(&url),
+            )
+            .err();
+            assert_eq!(fake.lock().commits, 0, "a refused table gained a commit: {why}");
+            let e = refused.expect("the table is refused");
+            assert!(e.is_rejection() && e.message.contains(why), "{e}");
+        };
+        fn decimal(fake: &mut Fake) -> &mut NestedField {
+            let p = &mut fake.table.as_mut().unwrap().schemas[0].fields[0];
+            p.field_type = Type::Primitive(Primitive::Other("decimal(9,2)".into()));
+            p
+        }
+        refused(
+            |fake| {
+                decimal(fake);
+            },
+            "cannot be applied to a decimal(9,2) column",
+        );
+        refused(
+            |fake| {
+                decimal(fake).other.insert("write-default".into(), json!("abc"));
+                fake.table.as_mut().unwrap().partition_specs[0].fields.clear();
+            },
+            "which is not of type decimal(9,2)",
+        );
+        refused(
+            |fake| {
+                let table = fake.table.as_mut().unwrap();
+                (table.properties).insert("write.data.path".into(), "s3://elsewhere/data".into());
+            },
+            "is in another store than its location",
+        );
+        // Smeltr does not use an AWS access key for a table in Google Cloud Storage.
+        let gcs = "take out the access key";
+        refused(
+            |fake| fake.table.as_mut().unwrap().location = "gs://bucket/wh/t".into(),
+            gcs,
+        );
+        refused(|fake| fake.faults.push(Fault::Moved), gcs);
+    }
+
+    #[test]
     fn an_unknown_column_the_record_writes_takes_its_type_where_the_schema_may_change() {
         let fake = Arc::new(Mutex::new(Fake::default()));
         let url = serve(fake.clone());
@@ -3220,7 +3348,7 @@ mod tests {
         let mut committer = committer(&url, &config, &route, &Arc::new(InMemory::new()));
 
         let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
-        let why = committer.widen(&config, &route, &widened).unwrap_err();
+        let why = String::from(committer.widen(&config, &route, &widened).unwrap_err());
         assert!(why.contains("has no columns for: k."), "{why}");
         assert_eq!(fake.lock().table.as_ref().unwrap().schemas.len(), 1);
     }
@@ -3261,6 +3389,43 @@ mod tests {
     }
 
     #[test]
+    fn a_new_key_adds_no_column_once_another_writer_changes_the_partition_spec() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let config = IcebergDestinationConfig {
+            other_keys: OtherKeys::Each,
+            ..config(&url, &[])
+        };
+        let route = DataType::Struct(vec![("a".into(), DataType::Str)], true);
+        let mut committer = committer(&url, &config, &route, &Arc::new(InMemory::new()));
+        {
+            let mut fake = fake.lock();
+            let table = fake.table.as_mut().unwrap();
+            let mut spec = table.partition_specs[0].clone();
+            spec.spec_id += 1;
+            spec.fields.push(PartitionField {
+                name: "a_zorder".into(),
+                transform: Transform::Other("zorder".into()),
+                source_id: 1,
+                source_ids: None,
+                field_id: 1000,
+            });
+            table.default_spec_id = spec.spec_id;
+            table.partition_specs.push(spec);
+        }
+
+        let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
+        let refused = committer.widen(&config, &route, &widened).unwrap_err();
+        assert!(
+            matches!(&refused, Refused::Unfit(why) if why.contains("partition spec")),
+            "{refused:?}"
+        );
+        assert_eq!(fake.lock().table.as_ref().unwrap().schemas.len(), 1);
+        let why = committer.reopen().unwrap_err();
+        assert!(why.contains("the transform zorder cannot be applied"), "{why}");
+    }
+
+    #[test]
     fn a_key_whose_column_the_table_holds_as_another_type_is_refused() {
         let fake = Arc::new(Mutex::new(Fake::default()));
         let url = serve(fake.clone());
@@ -3278,7 +3443,7 @@ mod tests {
         let route = DataType::Struct(vec![("a".into(), DataType::Str)], true);
         let mut committer = committer(&url, &config, &route, &store);
         let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
-        let why = committer.widen(&config, &route, &widened).unwrap_err();
+        let why = String::from(committer.widen(&config, &route, &widened).unwrap_err());
         assert!(why.contains('k'), "{why}");
     }
 
@@ -3803,14 +3968,14 @@ mod tests {
             .unwrap();
         // The next commit has room for its manifests, and none for the statistics file.
         let files = [sketched(file(&committer, &[], 10), 1, 10..20)];
-        let snapshot = committer.fit.write_snapshot(&files).unwrap();
+        let snapshot = committer.fit.append(&committer.fit.add(&files).unwrap()).unwrap();
         let ample = std::mem::replace(
             &mut committer.fit.objects.memory,
             crate::memory_bank::MemoryBank::new(1).open(0),
         );
         let mut statistics = None;
         let said = crate::logs::said(|| {
-            statistics = (committer.fit).statistics("d", &config(&url, &[]), &snapshot, &files);
+            statistics = (committer.fit).statistics("d", &config(&url, &[]), snapshot.snapshot_id, &files);
         });
         committer.fit.objects.memory = ample;
         assert!(
@@ -3837,11 +4002,12 @@ mod tests {
         let record = st(&[("host", DataType::Str)]);
         let mut committer = committer(&url, &config, &record, &Arc::new(InMemory::new()));
         let files = [sketched(file(&committer, &[], 10), 1, 0..10)];
-        let snapshot = committer.fit.write_snapshot(&files).unwrap();
+        let snapshot = committer.fit.append(&committer.fit.add(&files).unwrap()).unwrap();
         // No object store takes a key with an empty part.
         committer.fit.meta = committer.fit.meta.join("a//b");
         let mut statistics = None;
-        let said = crate::logs::said(|| statistics = committer.fit.statistics("d", &config, &snapshot, &files));
+        let said =
+            crate::logs::said(|| statistics = committer.fit.statistics("d", &config, snapshot.snapshot_id, &files));
         assert!(statistics.is_none());
         assert!(
             matches!(&said[..], [(tracing::Level::WARN, _, name, _)] if name == "statistics_not_written"),
@@ -3979,7 +4145,9 @@ mod tests {
             }
             snapshots.reverse();
         }
-        committer.maintainer().maintain(Maintenance::Hourly);
+        committer
+            .maintainer()
+            .maintain(Maintenance::Hourly, &crate::memory_bank::ample());
         committer.reload().unwrap();
         // Orphan-file removal deletes what only the expired snapshots used.
         committer.fit.sweep(SystemTime::now() + Duration::from_secs(1)).unwrap();
@@ -4018,7 +4186,7 @@ mod tests {
                     s.timestamp_ms -= 6 * 24 * 60 * 60 * 1000;
                 }
             }
-            crate::io::table::maintain_assigned();
+            crate::io::table::maintain_assigned(&crate::memory_bank::ample());
             assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 2);
         }
     }
@@ -4040,10 +4208,10 @@ mod tests {
         assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 3);
 
         crate::io::table::assign(Vec::new());
-        crate::io::table::maintain_assigned();
+        crate::io::table::maintain_assigned(&crate::memory_bank::ample());
         assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 3);
         crate::io::table::assign(crate::io::table::listed());
-        crate::io::table::maintain_assigned();
+        crate::io::table::maintain_assigned(&crate::memory_bank::ample());
         assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 1);
     }
 
@@ -4066,7 +4234,9 @@ mod tests {
                 let table = fake.table.as_mut().unwrap();
                 table.properties.insert("gc.enabled".into(), "false".into());
             }
-            committer.maintainer().maintain(Maintenance::Daily);
+            committer
+                .maintainer()
+                .maintain(Maintenance::Daily, &crate::memory_bank::ample());
             let runtime = committer.fit.objects.runtime.clone();
             let left = runtime.block_on(aged.inner.head(&Path::from(orphan.as_str()))).is_ok();
             assert_eq!(left, gc_off, "gc off: {gc_off}");
@@ -4091,7 +4261,9 @@ mod tests {
             table.properties.insert("encryption.key-id".into(), "k".into());
         }
 
-        committer.maintainer().maintain(Maintenance::Daily);
+        committer
+            .maintainer()
+            .maintain(Maintenance::Daily, &crate::memory_bank::ample());
 
         let runtime = committer.fit.objects.runtime.clone();
         assert!(runtime.block_on(aged.inner.head(&Path::from(orphan.as_str()))).is_ok());
@@ -4116,7 +4288,7 @@ mod tests {
         let why = committer.reload().unwrap_err();
         assert!(why.contains("encrypted"), "{why}");
         let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
-        let why = committer.widen(&config, &route, &widened).unwrap_err();
+        let why = String::from(committer.widen(&config, &route, &widened).unwrap_err());
         assert!(why.contains("encrypted"), "{why}");
         assert_eq!(
             fake.lock().table.as_ref().unwrap().schemas.len(),
@@ -4347,30 +4519,6 @@ mod tests {
     }
 
     #[test]
-    fn a_table_in_s3_tables_is_not_listed_for_maintenance() {
-        for location in ["s3://bucket/wh/listed", "s3://7f2a--table-s3/t"] {
-            let fake = Arc::new(Mutex::new(Fake {
-                location: location.into(),
-                ..Fake::default()
-            }));
-            let url = serve(fake.clone());
-            let record = st(&[("host", DataType::Str)]);
-            let config = config(&url, &[]);
-            let store = Arc::new(InMemory::new());
-            let s3_tables = location.contains("--table-s3");
-            let said = crate::logs::said(|| drop(committer(&url, &config, &record, &store)));
-            let told = said
-                .iter()
-                .filter(|(_, _, kind, _)| kind == "table_maintained_by_s3_tables")
-                .count();
-            assert_eq!(told, usize::from(s3_tables));
-            let committer = committer(&url, &config, &record, &store);
-            assert_eq!(committer.maintained.is_some(), !s3_tables, "at {location:?}");
-            assert!(!committer.sketched().is_empty(), "at {location:?}");
-        }
-    }
-
-    #[test]
     fn a_commit_keeps_the_retention_of_main() {
         let fake = Arc::new(Mutex::new(Fake::default()));
         let url = serve(fake.clone());
@@ -4420,6 +4568,61 @@ mod tests {
         let mut rows: Vec<_> = live_files(&loser).iter().map(|e| e.record_count).collect();
         rows.sort();
         assert_eq!(rows, [1, 2]);
+        let listed = futures_util::TryStreamExt::try_collect::<Vec<_>>(store.list(None));
+        let written = loser.fit.objects.runtime.block_on(listed).unwrap();
+        let manifests = written.iter().filter(|o| o.location.as_ref().ends_with("-m0.avro"));
+        assert_eq!(manifests.count(), 2, "each wrote its manifest once");
+    }
+
+    /// `committer`'s objects in a store that takes `ROUND_TRIP` for each read and each write.
+    pub(super) fn slowed(committer: &mut IcebergCommitter, store: &Arc<InMemory>) {
+        let wait = object_store::throttle::ThrottleConfig {
+            wait_get_per_call: ROUND_TRIP,
+            wait_put_per_call: ROUND_TRIP,
+            ..Default::default()
+        };
+        let slow = object_store::throttle::ThrottledStore::new(store.clone(), wait);
+        committer.fit.objects.store = Arc::new(slow);
+    }
+
+    pub(super) const ROUND_TRIP: Duration = Duration::from_millis(300);
+
+    #[test]
+    fn a_merge_reads_its_manifests_side_by_side() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let store = Arc::new(InMemory::new());
+        let config = config(&url, &[]);
+        let mut committer = committer(&url, &config, &st(&[("a", DataType::Str)]), &store);
+        for rows in 1..=20 {
+            committer.commit(&[file(&committer, &[], rows)]).unwrap();
+        }
+        let to_merge = ("commit.manifest.min-count-to-merge".to_string(), "20".to_string());
+        (fake.lock().table.as_mut().unwrap().properties).extend([to_merge]);
+        slowed(&mut committer, &store);
+        let started = Instant::now();
+        committer.commit(&[file(&committer, &[], 21)]).unwrap();
+        assert!(started.elapsed() < ROUND_TRIP * 20, "{:?}", started.elapsed());
+        // Every manifest's files are in the merged one, in their order.
+        let rows: Vec<_> = live_files(&committer).iter().map(|e| e.record_count).collect();
+        assert_eq!(rows[0], 21);
+        assert_eq!(rows[1..], (1..=20).rev().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_commit_writes_its_statistics_and_its_manifest_list_side_by_side() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let store = Arc::new(InMemory::new());
+        let record = st(&[("host", DataType::Str)]);
+        let mut committer = committer(&url, &config(&url, &[]), &record, &store);
+        (committer.commit(&[sketched(file(&committer, &[], 10), 1, 0..10)])).unwrap();
+        slowed(&mut committer, &store);
+        let started = Instant::now();
+        (committer.commit(&[sketched(file(&committer, &[], 10), 1, 10..20)])).unwrap();
+        // One after another: the manifest written, then the list and the statistics each read and written.
+        assert!(started.elapsed() < ROUND_TRIP * 5, "{:?}", started.elapsed());
+        assert_eq!(counted(&fake, 1).as_deref(), Some("20"));
     }
 
     #[test]

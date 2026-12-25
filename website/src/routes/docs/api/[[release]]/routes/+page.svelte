@@ -1,5 +1,7 @@
 <script lang="ts">
   import GuideLayout from '#lib/components/GuideLayout.svelte';
+  import Prose from '#lib/components/Prose.svelte';
+  import RequestType from '#lib/components/RequestType.svelte';
   const sections = [
     { id: 'access', title: 'Accounts and sign-in' },
     { id: 'admin', title: 'Administration' },
@@ -19,7 +21,16 @@
     data.operations.map((op) => ({
       ...op,
       id: slug(op),
-      search: [op.method, op.path, op.summary, op.access, op.query, op.schema, op.note]
+      search: [
+        op.method,
+        op.path,
+        op.summary,
+        op.access,
+        op.queryFields,
+        op.query,
+        op.schema,
+        op.note,
+      ]
         .join(' ')
         .toLowerCase(),
     })),
@@ -71,25 +82,24 @@
     section: 'pipelines',
     id: 'OBJECT_ID',
     name: 'NAME',
-    path: 'pipelines/parse.json',
+    path: 'pipelines/broken.json',
     session: 'SESSION',
     worker_id: 'WORKER_ID',
     key: 'KEY_ID',
     version: '2',
   };
-  function examplePath(op: Operation) {
-    return (
-      op.path.replace(/[:*](\w+)/g, (_, key: string) => ids[key]) + (op.query ? '?' + op.query : '')
-    );
+  const leader = 'https://leader.example.com';
+  function examplePath(op: Operation, query = op.query) {
+    return op.path.replace(/\{(\w+)\}/g, (_, key: string) => ids[key]) + (query ? '?' + query : '');
   }
-  function command(op: Operation) {
+  function command(op: Operation, query = op.query) {
     const args = ['curl --fail-with-body -sS'];
     if (op.method !== 'GET') args.push('-X ' + op.method);
     if (op.path.startsWith('/api/auth/')) {
-      if (op.path.endsWith('/login')) args.push('-c cookies.txt', '-H "Origin: $leader"');
+      if (op.path.endsWith('/login')) args.push('-c cookies.txt', `-H "Origin: ${leader}"`);
       else if (!op.path.includes('/oidc')) {
         args.push('-b cookies.txt');
-        if (op.method !== 'GET') args.push('-H "Origin: $leader"', '-H "x-smeltr-csrf: $csrf"');
+        if (op.method !== 'GET') args.push(`-H "Origin: ${leader}"`, '-H "x-smeltr-csrf: $csrf"');
       }
     } else if (op.access !== 'Public') args.push('-H "Authorization: Bearer $SMELTR_KEY"');
     if (op.save) args.push('-H "x-smeltr-base-commit: $base"');
@@ -97,7 +107,7 @@
     if (op.answers) args.push("-F 'answers={}'");
     if (op.body !== undefined) args.push('--json @request.json');
     if (op.format === 'zip') args.push('-o export.zip');
-    args.push('"$leader' + examplePath(op) + '"');
+    args.push('"' + leader + examplePath(op, query) + '"');
     return args.join(' \\\n  ');
   }
   function related(op: Operation) {
@@ -132,12 +142,12 @@
       >Set up your leader and key</a
     >
     first. Replace sample IDs and uppercase placeholders, and URL-encode individual path segments. Keep
-    directory separators in <code>*path</code>.
+    directory separators in <code>&#123;path&#125;</code>.
   </p>
   <p>
-    Save edited JSON examples as <code>request.json</code> in a private directory. In the body
-    fields, <code>?</code> marks an optional field. Responses show selected fields. Review writes
-    before running them against a live leader. See
+    Save edited JSON examples as <code>request.json</code> in a private directory. In the query and
+    body fields, <code>?</code> marks an optional field. Review writes before running them against a
+    live leader. See
     <a href="/docs/api/access">authentication and HTTP errors</a>.
   </p>
   {#if ready}
@@ -188,28 +198,36 @@
               >Permalink</a
             >
           </p>
-          {#if op.path.match(/[:*]/)}
+          {#if op.path.includes('{')}
             <p>
-              <strong>Path</strong> · {#each op.path.match(/[:*]\w+/g) ?? [] as key}<code
+              <strong>Path</strong> · {#each op.path.match(/\{\w+\}/g) ?? [] as key}<code
                   >{key}</code
                 >
-                → <code>{ids[key.slice(1)]}</code>
+                → <code>{ids[key.slice(1, -1)]}</code>
               {/each}
             </p>
           {/if}
+          {#if op.queryFields}<p>
+              <strong>Query fields</strong> · <code>{op.queryFields}</code>
+            </p>{/if}
           {#if op.query}<p><strong>Query example</strong> · <code>{op.query}</code></p>{/if}
           {#if op.save}<p>
               Choose a work branch. Set <code>base</code> to its last read commit. On 409, compare your
               edits with the new revision before retrying.
             </p>{/if}
-          {#if op.note}<p>{op.note}</p>{/if}
+          {#each op.note?.split('\n\n') ?? [] as paragraph (paragraph)}
+            <p><Prose text={paragraph} /></p>
+          {/each}
           {#if op.body !== undefined}
-            <p><strong>Body fields</strong> · <code>{op.schema}</code></p>
-            <p><strong>JSON request body</strong></p>
+            <p><strong>Request body</strong></p>
+            <RequestType text={op.schema ?? ''} types={data.types} release={data.release} />
+            <p><strong>Example request body</strong></p>
             <pre><code>{JSON.stringify(op.body, null, 2)}</code></pre>
           {:else if op.file}<p>
               Use multipart form data with a <code>file</code> part{#if op.answers}&nbsp;and an
-                <code>answers</code> part{/if}.
+                <a href={`/docs/api/${data.release ? data.release + '/' : ''}types#Answers`}
+                  ><code>answers</code></a
+                > part{/if}.
             </p>
           {:else}<p>No request body.</p>{/if}
           {#if op.format === 'redirect'}
@@ -228,7 +246,7 @@
                 ></pre>
               {#if op.nextPart}
                 <p><strong>Example request for the next part</strong></p>
-                <pre><code>{command({ ...op, query: op.nextPart.query })}</code></pre>
+                <pre><code>{command(op, op.nextPart.query)}</code></pre>
                 <p><strong>Example success response for the next part</strong></p>
                 <pre><code
                     >{JSON.stringify(
@@ -382,7 +400,7 @@
   .detail {
     padding: 0.1rem 1rem 1rem;
   }
-  .detail pre {
+  .detail :global(pre) {
     background: var(--bg);
     max-width: 100%;
     overflow: auto;

@@ -18,6 +18,7 @@ import {
 import type { Nothing, Rng } from '../fuzz';
 import { MODEL_CONTEXT, MODEL_KEY, request, say, type FakeModel } from '../model';
 import { CLIENT_ID, CLIENT_SECRET, type Provider } from '../oidc';
+import { freePort } from '../ports';
 import type { FakeElasticsearch } from '../sinks';
 import type { Authority } from '../acme';
 import {
@@ -606,7 +607,7 @@ async function routeFromMap(
   await save(j, () => expect(picker).toHaveValue(named));
   world.editing.pipelines.push(named);
   world.editing.parses.push(named);
-  const to = world.editing.destinations.length ? j.rng.pick(world.editing.destinations) : null;
+  const to = takingAny(world).length ? j.rng.pick(takingAny(world)) : null;
   if (to) await sendTo(j, page.locator(`.flow[data-source="${source}"]`), to);
   await save(j, () => expect(page).toHaveURL(/#\/map/));
   world.editing.routes.push({ source, pipeline: named, to });
@@ -834,7 +835,7 @@ const readColumns = (type: 'Delta' | 'Iceberg'): Move => ({
 
 /** Fills the add-destination dialog, opened at its type catalog, as an Elasticsearch destination at the sink,
  * and presses Add. */
-async function addElasticsearch(j: Journey, id: string, index: string) {
+async function addElasticsearch(j: Journey, id: string, index: string, autoCreate = false) {
   j.world.indexes.set(id, index);
   const { page, sink } = j;
   await page.getByRole('button', { name: 'Elasticsearch', exact: true }).click();
@@ -842,9 +843,17 @@ async function addElasticsearch(j: Journey, id: string, index: string) {
   await form.getByRole('textbox', { name: 'id', exact: true }).fill(id);
   await form.getByRole('textbox', { name: 'url' }).fill(sink.url);
   await form.getByRole('textbox', { name: 'default index' }).fill(index);
+  if (autoCreate) {
+    await form.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
+    await form.getByRole('switch', { name: 'auto-create' }).click();
+  }
   await form.getByRole('button', { name: 'Add', exact: true }).click();
   return form;
 }
+
+/** The destinations any pipeline can write to. One that creates data streams, a `ds-`, refuses the save of a route whose
+ * pipeline gives no `@timestamp`. */
+const takingAny = (w: World) => w.editing.destinations.filter((d) => !d.startsWith('ds-'));
 
 /** Whether `source` reads declared fields, so its records have no `_raw`. */
 const declares = (source: string) => /^(avro|delta|iceberg)-/.test(source);
@@ -1155,7 +1164,7 @@ const addRoute: Move = {
     const source = rng.pick(routable(world));
     const pipeline = rng.pick(pipelinesFor(world, source));
     const card = await startRoute(j, source, pipeline);
-    const to = world.editing.destinations.length ? rng.pick(world.editing.destinations) : null;
+    const to = takingAny(world).length ? rng.pick(takingAny(world)) : null;
     if (to) await sendTo(j, card, to);
     await save(j, unsaved(page));
     world.editing.routes.push({ source, pipeline, to });
@@ -1351,7 +1360,7 @@ const flowing = (w: World) => {
   return routes.filter(
     (r) =>
       r.source.startsWith('src-') &&
-      r.to?.startsWith('dst-') &&
+      /^(dst|ds)-/.test(r.to ?? '') &&
       mapped(w, r.source) &&
       routes.find((first) => first.source === r.source) === r,
   );
@@ -1378,6 +1387,15 @@ const rowsArrive: Move = {
     await expect
       .poll(() => sink.byIndex.get(index) ?? 0, { timeout: 60_000 })
       .toBeGreaterThan(before);
+    if (route.to!.startsWith('ds-'))
+      expect(
+        [...sink.created.keys()].filter((path) => path.endsWith(index)).sort(),
+        'the data stream was created from its templates',
+      ).toEqual([
+        `_component_template/smeltr-${index}`,
+        `_data_stream/${index}`,
+        `_index_template/smeltr-${index}`,
+      ]);
     return `rows flow from ${route.source} to ${route.to}, index ${index}`;
   },
 };
@@ -1711,37 +1729,80 @@ const regenerateKey: Move = {
   },
 };
 
+/** Adds a step to `pipeline` that sets `field` to `expr`, at the end or above a step the pipeline has, and returns
+ * where. */
+async function addEval(j: Journey, pipeline: string, field: string, expr: string) {
+  const { page, leader, rng, world } = j;
+  await goto(page, leader, '#/build/pipelines');
+  await page.getByRole('link', { name: pipeline, exact: true }).click();
+  const above = page.getByRole('button', { name: 'Insert step' });
+  await expect(page.getByRole('button', { name: 'Add step' })).toBeVisible();
+  const at = rng.below((await above.count()) + 1);
+  const end = at === (await above.count());
+  await (end ? page.getByRole('button', { name: 'Add step' }) : above.nth(at)).click();
+  await page
+    .getByRole('dialog', { name: 'add step' })
+    .getByRole('button', { name: 'Eval', exact: true })
+    .click();
+  // The new step is the open one with nothing in it yet. Found by its id, because it stops being empty once filled.
+  const id = await page
+    .locator('.card.open')
+    .filter({ has: page.locator('input[placeholder="target field"]:placeholder-shown') })
+    .getAttribute('id');
+  const step = page.locator(`[id="${id}"]`);
+  await step.getByPlaceholder('target field').fill(field);
+  await step.getByPlaceholder('expression').fill(expr);
+  await save(j, () => expect(page.getByText('Saved.')).toBeVisible());
+  world.editing.steps.push(`${pipeline}:${field}`);
+  await editingIsSaved(j);
+  return end ? 'at the end' : `above step ${at + 1}`;
+}
+
 const addStep: Move = {
   name: 'add-step',
   weight: (w) => (w.editing.pipelines.length ? 1 : 0),
   run: async (j) => {
-    const { page, leader, rng, world } = j;
+    const { rng, world } = j;
     const pipeline = rng.pick(world.editing.pipelines);
     const field = `journey_${world.made++}`;
-    await goto(page, leader, '#/build/pipelines');
-    await page.getByRole('link', { name: pipeline, exact: true }).click();
-    // At the end, or above a step the pipeline has.
-    const above = page.getByRole('button', { name: 'Insert step' });
-    await expect(page.getByRole('button', { name: 'Add step' })).toBeVisible();
-    const at = rng.below((await above.count()) + 1);
-    const end = at === (await above.count());
-    await (end ? page.getByRole('button', { name: 'Add step' }) : above.nth(at)).click();
-    await page
-      .getByRole('dialog', { name: 'add step' })
-      .getByRole('button', { name: 'Eval', exact: true })
-      .click();
-    // The new step is the open one with nothing in it yet. Held by its id, since filling it ends that.
-    const id = await page
-      .locator('.card.open')
-      .filter({ has: page.locator('input[placeholder="target field"]:placeholder-shown') })
-      .getAttribute('id');
-    const step = page.locator(`[id="${id}"]`);
-    await step.getByPlaceholder('target field').fill(field);
-    await step.getByPlaceholder('expression').fill(`"${field}"`);
-    await save(j, () => expect(page.getByText('Saved.')).toBeVisible());
-    world.editing.steps.push(`${pipeline}:${field}`);
+    const where = await addEval(j, pipeline, field, `"${field}"`);
+    return `add a step to "${pipeline}" ${where} that sets ${field}`;
+  },
+};
+
+/** The metrics sources with no route yet, so that a new one takes the source's rows. */
+const unrouted = (w: World) =>
+  w.editing.sources.filter(
+    (s) => s.startsWith('src-') && !w.editing.routes.some((r) => r.source === s),
+  );
+
+const createDataStream: Move = {
+  name: 'create-data-stream',
+  leadsTo: ['open-change'],
+  weight: (w) =>
+    !w.password || !unrouted(w).length || w.editing.destinations.some((d) => d.startsWith('ds-'))
+      ? 0
+      : 1,
+  run: async (j) => {
+    const { page, leader, rng, world } = j;
+    const source = rng.pick(unrouted(world));
+    await addPipeline.run(j);
+    const pipeline = world.editing.pipelines.at(-1)!;
+    await addEval(j, pipeline, '["@timestamp"]', 'now()');
+    const id = `ds-${world.made++}`;
+    const index = `stream-${id}`;
+    await goto(page, leader, '#/build/destinations');
+    await page.getByRole('button', { name: '+ Add destination' }).click();
+    await addElasticsearch(j, id, index, true);
+    await save(j, unsaved(page));
+    world.editing.destinations.push(id);
+    await savedWith(j, 'destinations', id, { defaultIndex: index, autoCreate: true });
+    const card = await startRoute(j, source, pipeline);
+    await sendTo(j, card, id);
+    await save(j, unsaved(page));
+    world.editing.routes.push({ source, pipeline, to: id });
     await editingIsSaved(j);
-    return `add a step to "${pipeline}" ${end ? 'at the end' : `above step ${at + 1}`} that sets ${field}`;
+    return `send ${source} through "${pipeline}" to ${id}, which creates data stream ${index}`;
   },
 };
 
@@ -1833,7 +1894,7 @@ const writeInto: Move = {
     // An object of its own, or the record again: never the one it writes into now, which leaves nothing to save.
     const into = (await box.inputValue()) !== '$' && rng.chance(4) ? '$' : `o${world.made++}`;
     await box.fill(into);
-    await expect(parser).toContainText(into === '$' ? /as JSON( \(|$)/ : `as JSON into ${into}`);
+    await expect(parser).toContainText(into === '$' ? /as JSON( \(|\s*$)/ : `as JSON into ${into}`);
     await save(j, () => expect(page.getByText('Saved.')).toBeVisible());
     await editingIsSaved(j);
     const truth = await j.truth();
@@ -1857,9 +1918,9 @@ const addReceiver: Move = {
   name: 'add-receiver',
   weight: (w) => (w.password && !receiving(w) && !grouping(w) ? 1 : 0),
   run: async (j) => {
-    const { page, leader, rng, world } = j;
+    const { page, leader, world } = j;
     const id = `in-${world.made++}`;
-    const port = 20_000 + rng.below(20_000);
+    const port = await freePort();
     await goto(page, leader, '#/build/sources');
     await page.getByRole('button', { name: '+ Add source' }).click();
     await page.getByRole('button', { name: /^Push, all workers/ }).click();
@@ -1898,14 +1959,7 @@ const admitSenders: Move = {
     const bytes = Array.from({ length: 32 }, () => rng.below(256).toString(16).padStart(2, '0'));
     const fingerprint = `sha-256:${bytes.join(':').toUpperCase()}`;
     await goto(page, leader, '#/build/sources');
-    // After add-receiver the receiver's fields are already showing, and a click on its settings would close them.
-    if (
-      !(await page
-        .getByRole('spinbutton', { name: /^port\b/ })
-        .last()
-        .isVisible())
-    )
-      await openSettings(page, id);
+    await openSettings(page, id);
     const tls = page.getByRole('button', { name: /^TLS\b/ }).last();
     if ((await tls.getAttribute('aria-expanded')) === 'false') await tls.click();
     await page
@@ -2878,7 +2932,7 @@ const saveOutputSample: Move = {
       records.length,
     );
     const set = world.editing.steps
-      .filter((s) => s.startsWith(`${pipeline}:`))
+      .filter((s) => s.startsWith(`${pipeline}:journey_`))
       .map((s) => s.slice(pipeline.length + 1));
     records.forEach((record, i) => {
       for (const field of ownFields(record))
@@ -2920,20 +2974,28 @@ async function threads<Thread>(api: Awaited<ReturnType<Journey['truth']>>): Prom
   return workers.flatMap((worker: { threads: Thread[] }) => worker.threads);
 }
 
-/** Waits until a worker of `default` runs the deployed commit: a capture asks the workers running the route, and a
- * deploy reaches them in time. One may never take it: the workers share a host, so only one holds a receiver's port,
- * and the others keep what they ran. */
+/** Waits until a worker of `default` runs the deployed commit and is not stopping it: a capture asks the workers
+ * running the route, and a deploy reaches them in time. One may never take it: the workers share a host, so only one
+ * holds a receiver's port, and the others keep what they ran. */
 async function deployReached(j: Journey) {
   const api = await j.truth();
   await expect
     .poll(
       async () => {
         const { deployed } = await api.get('/api/main/history?limit=1');
-        return (await threads<{ workerId: string; groupId: string; commit: string }>(api)).some(
+        return (
+          await threads<{
+            workerId: string;
+            groupId: string;
+            commit: string;
+            supervising?: { phase?: string };
+          }>(api)
+        ).some(
           (t) =>
             t.groupId === 'default' &&
             heartbeating(j.world).includes(t.workerId) &&
-            t.commit === deployed,
+            t.commit === deployed &&
+            t.supervising?.phase === 'running',
         );
       },
       { timeout: 60_000 },
@@ -3185,6 +3247,10 @@ const addAccount: Move = {
       const theirs = await context.newPage();
       await theirs.goto(leader.url);
       await signInLocally(theirs, world, username, temporary);
+      if (access.length === 0) {
+        await expect(theirs.getByRole('alert')).toContainText('ask an administrator');
+        return `add ${username}, ${said(access)}, who is refused at sign-in`;
+      }
       const chosen = `${username}-own-password`;
       await theirs.getByLabel('New password', { exact: true }).fill(chosen);
       await theirs.getByLabel('Confirm new password').fill(chosen);
@@ -3615,8 +3681,9 @@ const setAgentSites: Move = {
     await sites.getByRole('textbox', { name: 'site' }).fill(name);
     const save = page.getByRole('button', { name: 'Save', exact: true });
     await save.click();
+    // Save is off while it saves too, so the page does not tell when the leader has the site.
+    await expect.poll(async () => (await settings()).sites).toEqual([name]);
     await expect(save).toBeDisabled();
-    expect((await settings()).sites).toEqual([name]);
     return `let agents read ${name}`;
   },
 };
@@ -4212,6 +4279,7 @@ export const MOVES: readonly Move[] = [
   addReceiver,
   admitSenders,
   addOtherDestination,
+  createDataStream,
   addLookup,
   addGrokPattern,
   addSchema,

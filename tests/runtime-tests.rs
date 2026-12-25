@@ -1,8 +1,8 @@
 //! The runtime over fakes: `FakeSource` in, through routing and a compiled
 //! pipeline, out through a fake destination, driven by `TickDriver::tick`.
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::harness::fake::{AsyncDestination, FakeDestination, FakeSource};
 use smeltr::core::buffer::MemoryBudget;
@@ -151,14 +151,18 @@ fn tp(partition: i32) -> TopicPartition {
     TopicPartition::new(Arc::from(TEST_TOPIC), partition)
 }
 
-fn worker(routes: Vec<RouteConfig>, pipelines: Vec<PipelineConfig>, source: &FakeSource) -> TickDriver {
+fn worker(
+    routes: Vec<RouteConfig>,
+    pipelines: Vec<PipelineConfig>,
+    source: &(impl Source + Clone + 'static),
+) -> TickDriver {
     worker_decoding(routes, pipelines, source, Encoding::Auto)
 }
 
 fn worker_decoding(
     routes: Vec<RouteConfig>,
     pipelines: Vec<PipelineConfig>,
-    source: &FakeSource,
+    source: &(impl Source + Clone + 'static),
     encoding: Encoding,
 ) -> TickDriver {
     let metas = SourceMetas::from([(SourceId::new(0), SourceMeta::KAFKA.with_encoding(encoding))]);
@@ -1039,8 +1043,9 @@ fn the_columns_a_pipeline_lists_reach_the_destination_with_each_row() {
         a = _raw; b = _raw;
         if (_raw == "both") { __destination.bloomFilters = ["a", "b"]; __destination.sortOrder = ["b", "a"]; }
         else if (_raw == "one") { __destination.sortOrder = ["b"]; }
-        else if (_raw == "mixed") { __destination.bloomFilters = ["a", "b"]; __destination.sortOrder = ["b"]; }"#;
-    let texts = ["both", "none", "one", "mixed", "both"];
+        else if (_raw == "mixed") { __destination.bloomFilters = ["a", "b"]; __destination.sortOrder = ["b"]; }
+        else if (_raw == "empty") { __destination.sortOrder = []; }"#;
+    let texts = ["both", "none", "one", "mixed", "both", "empty"];
     let src = FakeSource::new((0..).zip(texts).map(|(offset, text)| record(text, offset, 0)));
     let mut w = worker(plain_route(), vec![pipeline(0, vec![code(0, body)])], &src);
     let dest = FakeDestination::new();
@@ -1053,17 +1058,21 @@ fn the_columns_a_pipeline_lists_reach_the_destination_with_each_row() {
     let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
     let both = Some(ListedColumns {
         bloom_filters: list(&["a", "b"]),
-        sort_order: list(&["b", "a"]),
+        sort_order: Some(list(&["b", "a"])),
     });
     let one = Some(ListedColumns {
         bloom_filters: Vec::new(),
-        sort_order: list(&["b"]),
+        sort_order: Some(list(&["b"])),
     });
     let mixed = Some(ListedColumns {
         bloom_filters: list(&["a", "b"]),
-        sort_order: list(&["b"]),
+        sort_order: Some(list(&["b"])),
     });
-    assert_eq!(listed, [both.clone(), None, one, mixed, both]);
+    let empty = Some(ListedColumns {
+        bloom_filters: Vec::new(),
+        sort_order: Some(Vec::new()),
+    });
+    assert_eq!(listed, [both.clone(), None, one, mixed, both, empty]);
     assert!(
         std::sync::Arc::ptr_eq(sent[0].listed.as_ref().unwrap(), sent[4].listed.as_ref().unwrap()),
         "one copy for both rows"
@@ -4702,4 +4711,114 @@ fn a_row_reaches_a_prometheus_destination_encoded_and_one_it_cannot_hold_its_dlq
         (Some(2), None),
         "the record: {row}"
     );
+}
+
+/// Hands out record `raw` at each offset below `end`, in order, and reads again from what it committed when asked.
+#[derive(Clone)]
+struct Rereading(Arc<Mutex<Reread>>);
+
+#[derive(Default)]
+struct Reread {
+    end: i64,
+    next: i64,
+    committed: i64,
+    /// Each uncommitted batch, and the offset past its last record.
+    read: std::collections::HashMap<smeltr::io::BatchId, i64>,
+}
+
+impl Rereading {
+    fn to(end: i64) -> Rereading {
+        Rereading(Arc::new(Mutex::new(Reread {
+            end,
+            ..Reread::default()
+        })))
+    }
+
+    fn committed(&self) -> i64 {
+        self.0.lock().unwrap().committed
+    }
+}
+
+impl Source for Rereading {
+    fn poll_batch(
+        &mut self,
+        batch: smeltr::io::BatchId,
+        max_rows: usize,
+        _: usize,
+        _: Duration,
+    ) -> Result<Vec<SourceRecord>, IoError> {
+        let mut s = self.0.lock().unwrap();
+        let until = s.end.min(s.next + max_rows as i64);
+        let records = (s.next..until).map(|offset| record("a", offset, 0)).collect();
+        s.next = until;
+        s.read.insert(batch, until);
+        Ok(records)
+    }
+
+    fn commit(&mut self, done: &[smeltr::io::BatchId]) -> Result<(), IoError> {
+        let mut s = self.0.lock().unwrap();
+        for batch in done {
+            s.committed = s.read.remove(batch).unwrap_or(0).max(s.committed);
+        }
+        Ok(())
+    }
+
+    fn read_again(&mut self, _: &[(smeltr::io::BatchId, u64)]) -> Result<smeltr::io::GivenBack, IoError> {
+        let mut s = self.0.lock().unwrap();
+        s.next = s.committed;
+        s.read.clear();
+        Ok(smeltr::io::GivenBack::Lost(0))
+    }
+}
+
+/// Two sources, each with a destination of its own, whose queues share one bank. The one that is down has the bank's
+/// memory when the other's batch comes, and gives it back. Nothing it gave up is committed, and all of it arrives once
+/// the destination is up.
+#[test]
+fn a_down_destination_does_not_keep_a_healthy_one_from_delivering() {
+    const STALL_AFTER: Duration = Duration::from_millis(200);
+    const RECORDS: i64 = 8;
+    let unit = unit_bytes(&["a"]);
+    let bank = smeltr::memory_bank::MemoryBank::new(unit * 6);
+    let driver = |source: &Rereading, destination: &FakeDestination| {
+        let stage = Egress::start(
+            DestId::new(0),
+            "d",
+            Box::new(destination.clone()),
+            STALL_AFTER,
+            16_000_000,
+            bank.open(unit),
+            MetricsHandle::new(Arc::new(Metrics::new()), "test"),
+        );
+        let mut w = worker(plain_route(), vec![pipeline(0, vec![])], source);
+        w.add_destination(Target::of(DestId::new(0), stage));
+        w
+    };
+    let (down, up) = (FakeDestination::new(), FakeDestination::new());
+    down.fail_next_sends(usize::MAX);
+    let (stuck, flowing) = (Rereading::to(RECORDS), Rereading::to(3));
+    let (mut to_down, mut to_up) = (driver(&stuck, &down), driver(&flowing, &up));
+    let turn_of = |w: &mut TickDriver, rows| {
+        let _ = w.tick(rows, 1 << 20, Duration::from_millis(1));
+    };
+
+    let filled = Instant::now() + STALL_AFTER;
+    while Instant::now() < filled {
+        turn_of(&mut to_down, 1);
+    }
+    wait_until("the healthy destination to deliver", Duration::from_secs(30), || {
+        turn_of(&mut to_down, 1);
+        turn_of(&mut to_up, 3);
+        flowing.committed() == 3
+    });
+    assert_eq!(up.sent().len(), 3);
+    assert_eq!(stuck.committed(), 0, "nothing given up is committed");
+    assert!(down.sent().is_empty());
+
+    down.fail_next_sends(0);
+    wait_until("the other to deliver once it is up", Duration::from_secs(20), || {
+        turn_of(&mut to_down, 1);
+        stuck.committed() == RECORDS
+    });
+    assert!(down.sent().len() >= RECORDS as usize, "every record arrived");
 }

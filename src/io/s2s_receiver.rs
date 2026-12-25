@@ -90,25 +90,19 @@ pub(super) struct Cuts {
     ends: Vec<u32>,
     /// The index of the first record each filed set is for, in order; it is for every record up to the next's.
     filed: Vec<(usize, Arc<Filed>)>,
-    /// The records already taken, and the filed sets passed.
-    taken: usize,
-    filed_taken: usize,
 }
 
 impl Cuts {
-    /// Adds `record`, filed under `filed`. A record before the first filed set is filed under nothing.
-    pub(super) fn push(&mut self, record: &[u8], filed: Option<&Arc<Filed>>) {
-        let index = self.ends.len();
-        if let Some(filed) = filed
-            && !self.filed.last().is_some_and(|(_, last)| Arc::ptr_eq(last, filed))
-        {
-            self.filed.push((index, filed.clone()));
+    /// Adds `record`, filed under `filed`.
+    pub(super) fn push(&mut self, record: &[u8], filed: &Arc<Filed>) {
+        if !self.filed.last().is_some_and(|(_, last)| Arc::ptr_eq(last, filed)) {
+            self.filed.push((self.ends.len(), filed.clone()));
         }
         self.bytes.extend_from_slice(record);
         self.ends.push(self.bytes.len() as u32);
     }
 
-    /// How many records it holds, taken or not.
+    /// How many records it has.
     pub(super) fn len(&self) -> usize {
         self.ends.len()
     }
@@ -120,13 +114,13 @@ impl Cuts {
     }
 
     /// What record `i` is filed under.
-    pub(super) fn filed(&self, i: usize) -> Option<&Arc<Filed>> {
-        let set = self.filed.partition_point(|(first, _)| *first <= i).checked_sub(1)?;
-        Some(&self.filed[set].1)
+    pub(super) fn filed(&self, i: usize) -> &Arc<Filed> {
+        let next = self.filed.partition_point(|(first, _)| *first <= i);
+        &self.filed[next - 1].1
     }
 
     fn is_empty(&self) -> bool {
-        self.taken == self.ends.len()
+        self.ends.is_empty()
     }
 
     fn append(&mut self, other: Cuts) {
@@ -147,28 +141,6 @@ impl Cuts {
     }
 }
 
-impl Iterator for Cuts {
-    type Item = (Vec<u8>, Arc<Filed>);
-
-    fn next(&mut self) -> Option<(Vec<u8>, Arc<Filed>)> {
-        let end = *self.ends.get(self.taken)? as usize;
-        let start = match self.taken {
-            0 => 0,
-            i => self.ends[i - 1] as usize,
-        };
-        while self
-            .filed
-            .get(self.filed_taken + 1)
-            .is_some_and(|(first, _)| *first <= self.taken)
-        {
-            self.filed_taken += 1;
-        }
-        self.taken += 1;
-        let filed = self.filed[self.filed_taken].1.clone();
-        Some((self.bytes[start..end].to_vec(), filed))
-    }
-}
-
 /// What a connection does that an S2S receiver serves.
 pub(super) struct Handler {
     /// Where an event ends, by sourcetype.
@@ -181,7 +153,7 @@ pub(super) struct Handler {
 
 /// Why a connection ended.
 enum End {
-    /// The forwarder hung up, or the connection broke.
+    /// The forwarder hung up, the connection broke, or records it waits on acks for will not be delivered.
     Gone,
     /// The receiver is stopping.
     Stopping,
@@ -447,6 +419,7 @@ impl Handler {
                 let quiet = answers.as_ref().and(channels.next_quiet());
                 let n = tokio::select! {
                     n = wire.reader.read(&mut read) => n,
+                    () = acks_ended(answers.as_ref()) => return Err(End::Gone),
                     () = sleep_until(quiet) => {
                         let records = channels.close_quiet(Instant::now());
                         if !records.is_empty() {
@@ -488,6 +461,14 @@ impl Handler {
     }
 }
 
+/// Waits until no more acks are written.
+async fn acks_ended(answers: Option<&Answering>) {
+    match answers {
+        Some(answering) => answering.answers.closed().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn sleep_until(at: Option<Instant>) {
     match at {
         Some(at) => tokio::time::sleep_until(at).await,
@@ -509,7 +490,7 @@ async fn admit(
         return Ok(());
     }
     let bytes = held.part(records.size());
-    let answer = inlet.admit(Cutter::Each(records), bytes).await?;
+    let answer = inlet.admit(Cutter::Each(records), bytes, answers.is_some()).await?;
     if let Some(answers) = answers {
         answers.send((answer, range)).await;
     }
@@ -623,7 +604,7 @@ async fn write_acks<W: AsyncWrite + Unpin>(
 ) {
     let mut frame = Vec::new();
     while let Some((answer, range)) = answers.recv().await {
-        // Dropped unanswered: the receiver stopped, and its records were never delivered.
+        // Dropped unanswered: its records will not be delivered, so the connection ends for them to be sent again.
         if answer.await.is_err() {
             return;
         }
@@ -1146,7 +1127,7 @@ impl<'a> Channels<'a> {
         }
         match event.broken {
             true if event.raw.trim_ascii().is_empty() => {}
-            true => records.push(&event.raw, Some(&from.filed)),
+            true => records.push(&event.raw, &from.filed),
             false => held.chunk(&event.raw, &from, self.max, &mut records),
         }
         if event.done {
@@ -1294,7 +1275,7 @@ impl ChannelBytes {
         while self.tail.len() > limit {
             let piece: Vec<u8> = self.tail.drain(..max).collect();
             let tail_from = self.tail_from.as_ref().expect("held bytes came from somewhere");
-            records.push(&piece, Some(&tail_from.filed));
+            records.push(&piece, &tail_from.filed);
             self.searched.found();
         }
     }
@@ -1383,7 +1364,7 @@ fn cut(event: &[u8], from: &Origin, max: usize, records: &mut Cuts) {
         return;
     }
     for piece in event.chunks(max) {
-        records.push(piece, Some(&from.filed));
+        records.push(piece, &from.filed);
     }
 }
 
@@ -1489,6 +1470,12 @@ mod tests {
     /// Breaks an event before each line that starts `ERROR`.
     const AT_ERROR: &str = r"([\r\n]+)ERROR";
 
+    fn texts(records: &Cuts) -> Vec<String> {
+        (0..records.len())
+            .map(|i| String::from_utf8(records.record(i).to_vec()).unwrap())
+            .collect()
+    }
+
     /// The records each event of `stream` closes, as text, and the oldest id held open after it.
     fn records_of(
         rules: &BTreeMap<String, LineBreaker>,
@@ -1502,8 +1489,7 @@ mod tests {
         while let Some(event) = decoder.next_event().unwrap() {
             let filed = filed(&event).unwrap();
             let records = channels.take(event, filed, Instant::now());
-            let text = records.map(|(r, _)| String::from_utf8(r).unwrap()).collect();
-            out.push((text, channels.holding_from(0)));
+            out.push((texts(&records), channels.holding_from(0)));
         }
         out
     }
@@ -1740,12 +1726,8 @@ mod tests {
         assert!(channels.take(event, filed, now).is_empty());
         assert_eq!(channels.next_quiet(), Some(now + QUIET));
         assert!(channels.close_quiet(now + QUIET / 2).is_empty());
-        let closed: Vec<Vec<u8>> = channels.close_quiet(now + QUIET).map(|(r, _)| r).collect();
-        assert_eq!(
-            closed,
-            [b"ERROR one\n  at a\npart".to_vec()],
-            "what it holds is its last event"
-        );
+        let closed = texts(&channels.close_quiet(now + QUIET));
+        assert_eq!(closed, ["ERROR one\n  at a\npart"], "what it holds is its last event");
         assert_eq!((channels.holding_from(0), channels.next_quiet()), (None, None));
     }
 
@@ -1792,20 +1774,17 @@ mod tests {
         let other = Arc::new(vec![("host", b"web-2".to_vec())]);
         let mut cuts = Cuts::default();
         for record in [&b"a"[..], b"bc", b"d"] {
-            cuts.push(record, Some(&filed));
+            cuts.push(record, &filed);
         }
-        cuts.push(b"e", Some(&other));
+        cuts.push(b"e", &other);
         assert_eq!(cuts.filed.len(), 2, "one filed set for each chunk");
         assert_eq!(
             cuts.size(),
             5 + 4 * 4 + 4 * 9,
             "each record its bytes, its end and its copy of the filed set"
         );
-        let taken: Vec<(Vec<u8>, Arc<Filed>)> = cuts.by_ref().collect();
-        assert!(cuts.is_empty());
-        let records: Vec<&[u8]> = taken.iter().map(|(r, _)| &r[..]).collect();
-        assert_eq!(records, [&b"a"[..], b"bc", b"d", b"e"]);
-        let shared = taken.iter().map(|(_, f)| Arc::ptr_eq(f, &filed));
+        assert_eq!(texts(&cuts), ["a", "bc", "d", "e"]);
+        let shared = (0..cuts.len()).map(|i| Arc::ptr_eq(cuts.filed(i), &filed));
         assert_eq!(
             shared.collect::<Vec<_>>(),
             [true, true, true, false],

@@ -2,9 +2,11 @@ import { describe, expect, it } from 'vitest';
 import { render } from 'svelte/server';
 import IcebergFields from './IcebergFields.svelte';
 import { tableDeliveryModified } from './TableDelivery.svelte';
+import { tableModified } from './TableSettings.svelte';
 import {
   catalogRefusal,
   storageModified,
+  inS3Tables,
   namespaceRefusal,
   partitionRefusal,
   regionRefusal,
@@ -30,6 +32,15 @@ describe('an Iceberg destination', () => {
     expect(namespaceRefusal(d.namespace)).toBeUndefined();
     expect(regionRefusal(d)).toBeUndefined();
     expect(signingNameRefusal(d)).toBeUndefined();
+  });
+
+  it('looks like S3 Tables by its sign-in, or by the warehouse Glue names a table bucket by', () => {
+    const glue = { ...iceberg(), signingName: 'glue' };
+    expect(inS3Tables(iceberg())).toBe(false);
+    expect(inS3Tables(glue)).toBe(false);
+    expect(inS3Tables({ ...glue, warehouse: '123456789012' })).toBe(false);
+    expect(inS3Tables({ ...glue, warehouse: '123456789012:s3tablescatalog/lake' })).toBe(true);
+    expect(inS3Tables({ ...iceberg(), signingName: 's3tables' })).toBe(true);
   });
 
   it('signs in one way at a time, and switching unsets the last way', () => {
@@ -87,6 +98,8 @@ describe('an Iceberg destination', () => {
     const d = iceberg();
     expect(storageModified(d)).toBe(false);
     expect(tableDeliveryModified({ ...d, compression: 'zstd', fileIntervalSecs: 300 })).toBe(false);
+    expect(tableModified(d)).toBe(false);
+    expect(tableModified({ ...d, sortedFileClusterBytes: '8 GiB' })).toBe(true);
     expect(storageModified({ ...d, warehouse: 'analytics' })).toBe(false);
     expect(storageModified({ ...d, region: 'eu-west-1' })).toBe(true);
     expect(storageModified({ ...d, accessKeyId: 'AWS_ACCESS_KEY_ID' })).toBe(true);
@@ -105,5 +118,19 @@ describe('an Iceberg destination', () => {
     const aws = shown({ ...iceberg(), signingName: 's3tables' });
     expect(aws).toContain('signing service');
     expect(aws).toContain('Set the storage region under Advanced');
+  });
+
+  it('warns of the first sort column that partitions its tables without a transform', () => {
+    const shown = (d: Partial<IcebergDestination>) =>
+      render(IcebergFields, {
+        props: { value: { ...iceberg(), ...d } as IcebergDestination },
+      }).body.replace(/<!--.*?-->/g, '');
+    const partitionBy = ['day(time)', 'host', 'http.method'];
+    const warned = (column: string) => new RegExp(`Sort by <code[^>]*>${column}</code> only if`);
+    const both = shown({ partitionBy, sortOrder: ['time', 'http.method', 'host'] });
+    expect(both).toMatch(warned('http.method'));
+    expect(both).not.toMatch(warned('host'));
+    expect(shown({ partitionBy, sortOrder: ['time', 'user'] })).not.toContain('Sort by');
+    expect(shown({ sortOrder: ['host'] })).not.toContain('Sort by');
   });
 });

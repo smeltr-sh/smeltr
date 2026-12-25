@@ -468,6 +468,35 @@ differ. A field that few records have does not qualify. **Add** writes the list
 in an eval step, where the author edits it. A pipeline that sets the list, even
 to an empty one, gets no suggestion.
 
+Where a pipeline reaches an Iceberg or Delta destination that has no default
+sort order, and names no sort order itself, the box suggests one. The sample
+cannot show which fields people filter on, so the author picks one or two. The
+box offers the text and whole-number fields whose values are each one word or a
+whole number, where no single value is in more than half of the records that
+have the field. A filter on a more common value would still read most of the
+sorted files. A field that few records have does not qualify, and neither does a
+column that partitions, by its own value, the tables a destination creates.
+**Add** writes the list in an eval step, where the author can name any other
+field.
+
+Where a pipeline reaches an Elasticsearch destination with auto-create on, the
+box warns about each text field that has a value in the sample too long to
+search with smeltr's default type. A field with an Elasticsearch type in a
+schema that the pipeline produces gets no warning.
+
+Where a pipeline reaches a Delta destination, a step warns about each `bool` or
+`bytes` column it names in `__destination.sortOrder`. Smeltr records no lowest
+or highest value for these columns in a Delta table, so sorting by one does not
+help a query engine skip files.
+
+A step also warns about each column it names there that partitions, by its own
+value, the tables an Iceberg or Delta destination creates. Every row in a
+partition has the same value for that column. The warning names the
+destinations, because the pipeline may also write to other tables, where sorting
+by the column helps. It reads `partitionBy` alone: the leader does not see how a
+table that already exists is partitioned. A `bool` or `bytes` column that gets
+the Delta warning does not get this one too.
+
 ## Lists
 
 A page of configured objects is one list of them, built for hundreds: a
@@ -509,8 +538,8 @@ flowchart LR
   dismissed.
 - A page that shows a refusal itself, on a field, a step, or the panel for
   a branch that moved, claims it, so the bar does not say it twice.
-- What a page catches that no call reported, a bug among them, goes to the
-  bar too.
+- An async error that no call reported, such as a bug, appears in the error
+  bar too, even if no page catches it.
 - The popup is rare on purpose, so dismissing one never becomes a habit.
 - A dialog hides the page's bar, so it shows its own, holding what was
   reported while it was open.

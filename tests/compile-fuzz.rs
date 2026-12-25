@@ -6,8 +6,9 @@
 //! 2. Each record comes out of a batch of all of them as it comes out alone.
 //! 3. The program rewritten to mean the same thing with a different layout -- its locals renamed, each write taken
 //!    through a `let`, a dead `let` before each statement, each step split where no local crosses, each call written
-//!    as a method, each step written as the code it lowers to -- gives the same records. A name resolved to the wrong
-//!    slot breaks this, where no assertion on the resolution path can see it.
+//!    as a method, each step written as the code it lowers to, each open object declared with its type -- gives the
+//!    same records. A name resolved to the wrong slot breaks this, where no assertion on the resolution path can see
+//!    it.
 //! 4. The program broken in one place -- a write of another type, an operator on an operand it does not take, a
 //!    condition that is not `bool`, a local declared twice in its block -- is refused.
 //!
@@ -22,7 +23,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::OnceLock;
 
 use serde_json::Value;
-use smeltr::core::buffer::BufferPool;
+use smeltr::core::buffer::{BufferPool, MemoryBudget, OverBudget};
 use smeltr::core::column::DataType;
 use smeltr::core::ctx::Ctx;
 use smeltr::core::error::{ErrorSink, ExceptionKind};
@@ -342,6 +343,8 @@ struct Parse {
     into: Option<String>,
     /// Whether `into` is an object the program bound, rather than a key the record may hold.
     into_bound: bool,
+    /// Whether `into` is a closed object, which holds none of `declared` for a declaration to convert.
+    into_closed: bool,
     /// Each field it writes, with whether this parse is its first write, which declares it.
     declared: Vec<(usize, bool)>,
     /// A CSV parse's last column, or a key-value parse's last pair, `sk`, which it skips: the text holds it at the top
@@ -575,6 +578,8 @@ struct Gen {
     /// The fields a function or an arrow reads, which it reads where it is called: none is deleted, moved or
     /// retyped.
     pinned: BTreeSet<usize>,
+    /// The first binding made since the last unroll that kept no parent field, which released every one before it.
+    released: usize,
 }
 
 impl Gen {
@@ -590,6 +595,7 @@ impl Gen {
             catches: Vec::new(),
             hidden: None,
             pinned: BTreeSet::new(),
+            released: 0,
         };
         for (name, ty) in declared() {
             g.field(name.to_string(), ty);
@@ -613,7 +619,7 @@ impl Gen {
         // A local sometimes takes a field's name and shadows it from here to the end of its block, unless its block
         // has one of that name.
         let name = match self.rng.below(4) {
-            0 => {
+            0 if !self.fields.is_empty() => {
                 let f = *self.rng.pick(&self.fields);
                 let name = &self.bindings[f].name;
                 let mine = self.scopes.last().expect("a local is bound in a block");
@@ -746,9 +752,10 @@ impl Gen {
         }
     }
 
-    /// Whether a step has bound `name` or a field under it. A delete leaves it bound, as it leaves the compiler's.
+    /// Whether a step has bound `name` or a field under it. A delete leaves it bound, as it leaves the compiler's. An
+    /// unroll that keeps no parent field releases it.
     fn bound(&self, name: &str) -> bool {
-        (self.bindings.iter()).any(|b| {
+        (self.bindings[self.released..].iter()).any(|b| {
             b.name
                 .strip_prefix(name)
                 .is_some_and(|r| r.is_empty() || r.starts_with('.'))
@@ -1189,8 +1196,16 @@ impl Gen {
                 S::Switch(on, cases, default)
             }
             3 => {
+                self.scopes.push(Vec::new());
+                let mut body = Vec::new();
+                if self.rng.chance(8) {
+                    let counter = self.fixed(T::I64, None);
+                    self.bindings[counter].name = format!("c{counter}");
+                    body.push(S::While(counter, ENDLESS, Vec::new()));
+                }
                 let n = 1 + self.rng.below(3);
-                let body = self.block(depth + 1, n);
+                body.extend(self.stmts(depth + 1, n));
+                self.scopes.pop();
                 let (catch, finally) = match self.rng.below(3) {
                     0 => (true, false),
                     1 => (false, true),
@@ -1307,17 +1322,27 @@ impl Gen {
             .collect();
         let n = 1 + self.rng.below(3);
         let mut out = Vec::new();
+        // Each new field, with the type it has once the write is done. Until then a read of one, its own value's
+        // included, is of a key the record may hold: a variant.
+        let mut new = Vec::new();
         for _ in 0..n {
-            let id = match of.is_empty() || (top && self.rng.chance(3)) {
+            let (id, ty) = match of.is_empty() || (top && self.rng.chance(3)) {
                 true if top => {
                     let ty = self.ty();
-                    self.field(format!("f{}", self.bindings.len()), ty)
+                    let id = self.field(format!("f{}", self.bindings.len()), DataType::Variant);
+                    new.push((id, ty.clone()));
+                    (id, ty)
                 }
                 true => break,
-                false => of.remove(self.rng.below(of.len())),
+                false => {
+                    let id = of.remove(self.rng.below(of.len()));
+                    (id, self.bindings[id].ty.clone())
+                }
             };
-            let ty = self.bindings[id].ty.clone();
             out.push((Some(self.bindings[id].name.clone()), self.expr(&ty, 1)));
+        }
+        for (id, ty) in new {
+            self.bindings[id].ty = ty;
         }
         out
     }
@@ -1483,9 +1508,18 @@ impl Gen {
                     unreachable!()
                 };
                 let name = self.bindings[old].name.clone();
-                self.fields.retain(|&f| f != old);
+                // An unroll that keeps no parent field takes every other field out of the record, so none is written
+                // where a function reads one.
+                let keep = self.rng.chance(2) || !self.pinned.is_empty();
+                match keep {
+                    true => self.fields.retain(|&f| f != old),
+                    false => {
+                        self.fields.clear();
+                        self.released = self.bindings.len();
+                    }
+                }
                 self.field(name, *elem);
-                S::Unroll(old, self.rng.chance(2))
+                S::Unroll(old, keep)
             }
             12 => {
                 let x = *self.rng.pick(&index().calls.iter().collect::<Vec<&Inst>>());
@@ -1551,6 +1585,10 @@ impl Gen {
 
     fn program(mut self) -> Program {
         let (mut steps, mut forms) = (Vec::new(), Vec::new());
+        if self.rng.chance(4) {
+            forms.push(Form::Code);
+            steps.push(self.keyed_step());
+        }
         for _ in 0..1 + self.rng.below(4) {
             for (form, step) in self.step() {
                 forms.push(form);
@@ -1562,6 +1600,75 @@ impl Gen {
             steps,
             forms,
         }
+    }
+
+    /// A step that adds keys to two objects, copies them and reads them into a field, in loops and `if`s in any order.
+    fn keyed_step(&mut self) -> Vec<S> {
+        let z = || E::Obj(vec![(Some("z".into()), E::Lit("0".into()))]);
+        let read = self.field(format!("f{}", self.bindings.len()), DataType::Str);
+        self.scopes.push(Vec::new());
+        let objects = [(); 2].map(|()| {
+            let ty = DataType::Struct(vec![("z".into(), DataType::I64)], true);
+            let id = self.fixed(ty, None);
+            self.bindings[id].name = format!("o{id}");
+            id
+        });
+        let mut out = vec![S::Assign(read, E::Lit("\"\"".into()))];
+        out.extend(objects.map(|o| S::Let(o, z())));
+        out.extend(self.keyed(0, &mut Vec::new(), read, objects));
+        out.extend(objects.map(|o| Self::keyed_read(read, E::Var(o))));
+        self.scopes.pop();
+        out
+    }
+
+    /// `read = read + (value as str)`.
+    fn keyed_read(read: usize, value: E) -> S {
+        let text = E::As(Box::new(value), DataType::Str);
+        S::Assign(read, E::Bin(BinOp::Add, Box::new(E::Var(read)), Box::new(text)))
+    }
+
+    /// Statements of `keyed_step`, in the loops that bind `keys`.
+    fn keyed(&mut self, depth: usize, keys: &mut Vec<usize>, read: usize, objects: [usize; 2]) -> Vec<S> {
+        let key = |k: &str| E::Lit(format!("\"{k}\""));
+        let mut out = Vec::new();
+        for _ in 0..1 + self.rng.below(4) {
+            let o = *self.rng.pick(&objects);
+            let from = E::Var(*self.rng.pick(&objects));
+            out.push(match self.rng.below(9) {
+                0..=2 if !keys.is_empty() => {
+                    let at = Place::At(E::Var(*self.rng.pick(keys)));
+                    S::Put(o, at, self.literal(&DataType::I64, 0))
+                }
+                3 => Self::keyed_read(read, E::Call(Callee::Prelude("keys"), vec![from])),
+                4 => Self::keyed_read(read, E::Obj(vec![(None, from)])),
+                5 => S::Assign(o, from),
+                6 => S::Assign(
+                    o,
+                    E::Obj(vec![(None, from), (Some("z".into()), self.literal(&DataType::I64, 0))]),
+                ),
+                7 if depth > 0 && depth < 4 => {
+                    let k = E::Var(*self.rng.pick(keys));
+                    let is_a = E::Bin(BinOp::Eq, Box::new(k), Box::new(key("a")));
+                    let (then, else_) = (
+                        self.keyed(depth + 1, keys, read, objects),
+                        self.keyed(depth + 1, keys, read, objects),
+                    );
+                    S::If(is_a, then, else_)
+                }
+                _ if depth < 4 => {
+                    self.scopes.push(Vec::new());
+                    let k = self.fixed(DataType::Str, None);
+                    self.bindings[k].name = format!("k{k}");
+                    keys.push(k);
+                    let body = self.keyed(depth + 1, keys, read, objects);
+                    keys.pop();
+                    self.scopes.pop();
+                    S::For(k, E::Arr(vec![key("a"), key("b"), key("c")]), body)
+                }
+                _ => Self::keyed_read(read, from),
+            });
+        }
+        out
     }
 
     /// A step, or the steps a parse needs: its text first.
@@ -1703,18 +1810,34 @@ impl Gen {
 
     /// A parse of a text field, with the eval step that writes the text first at the top level. Under a guard the
     /// parse reads a text field already bound, and is of a kind that declares every key it writes. At the top level it
-    /// may write into an object, its fields new: one of its own, `o`, which holds fields already, or `zz`, a key some
-    /// records hold as text.
+    /// may write into an object, its fields new: one of its own, `o`, which holds fields already, `zz`, a key some
+    /// records hold as text, or a closed object a step before it declares.
     fn parse_steps(&mut self, top: bool) -> Option<Vec<(Form, Vec<S>)>> {
         let kinds: Vec<Parser> = Parser::ALL.into_iter().filter(|k| top || !k.dynamic()).collect();
         let kind = *self.rng.pick(&kinds);
-        let into = (top && self.rng.chance(3)).then(|| match self.rng.below(3) {
-            0 => "o".to_string(),
-            1 => "zz".to_string(),
-            _ => format!("p{}", self.bindings.len()),
-        });
+        let mut out = Vec::new();
+        let into = match top && self.rng.chance(3) {
+            true => Some(match self.rng.below(4) {
+                0 => "o".to_string(),
+                1 => "zz".to_string(),
+                2 => {
+                    let ty = self.struct_ty();
+                    let value = self.expr(&ty, 1);
+                    let name = format!("p{}", self.bindings.len());
+                    let id = self.field(name.clone(), ty);
+                    out.push((Form::Code, vec![S::Typed(id, value)]));
+                    name
+                }
+                _ => format!("p{}", self.bindings.len()),
+            }),
+            false => None,
+        };
         // As `plan::lower` sees it: an object a step has bound needs no conversion first.
         let into_bound = into.as_deref().is_some_and(|i| self.bound(i));
+        let object = (self.bindings[self.released..].iter()).rfind(|b| !b.local && Some(&b.name) == into.as_ref());
+        let into_closed = object.is_some_and(|b| matches!(b.ty, DataType::Struct(_, false)));
+        // The parse gives the object fields its type here does not name, so nothing after reads it whole.
+        self.fields.retain(|&f| Some(&self.bindings[f].name) != into.as_ref());
         let mut declared = Vec::new();
         for _ in 0..1 + self.rng.below(3) {
             let ty = self
@@ -1745,7 +1868,6 @@ impl Gen {
                 covers: format!("datetime{} {how}", SHAPES[shape]),
             }
         });
-        let mut out = Vec::new();
         let skip = matches!(kind, Parser::Csv | Parser::Kv) && self.rng.chance(2);
         let input = match top {
             true => {
@@ -1765,6 +1887,7 @@ impl Gen {
             input,
             into,
             into_bound,
+            into_closed,
             declared,
             skip,
             rebuild: matches!(kind, Parser::Csv | Parser::Kv) && self.rng.chance(2),
@@ -1848,6 +1971,8 @@ struct Style {
     compound: bool,
     /// Each step as the code it means.
     as_code: bool,
+    /// Each local that holds an open object declared so. Undeclared, the compiler tracks which keys it holds.
+    declare_open: bool,
 }
 
 struct Writer<'p> {
@@ -1945,7 +2070,13 @@ impl Writer<'_> {
                 out.push_str(&format!("let tmp{t}: {ty} = {e}; {name} = tmp{t}; "));
             }
             S::Assign(id, e) => out.push_str(&format!("{} = {}; ", self.name(*id), self.expr(e))),
-            S::Let(id, e) => out.push_str(&format!("let {} = {}; ", self.name(*id), self.expr(e))),
+            S::Let(id, e) => {
+                let ty = match &self.p.bindings[*id].ty {
+                    ty @ DataType::Struct(_, true) if self.style.declare_open => format!(": {}", ty.spell()),
+                    _ => String::new(),
+                };
+                out.push_str(&format!("let {}{ty} = {}; ", self.name(*id), self.expr(e)));
+            }
             S::If(c, then, else_) => {
                 out.push_str(&format!("if ({}) {{ ", self.expr(c)));
                 then.iter().for_each(|s| self.stmt(s, out));
@@ -2066,7 +2197,15 @@ impl Writer<'_> {
                 if let Some(into) = p.into.as_ref().filter(|_| !p.into_bound) {
                     out.push_str(&format!("{into}: {{...}} = {into}; "));
                 }
-                if !p.kind.dynamic() {
+                if p.into_closed {
+                    for &(id, _) in &p.declared {
+                        out.push_str(&format!(
+                            "{}: {} = null; ",
+                            self.name(id),
+                            self.p.bindings[id].ty.spell()
+                        ));
+                    }
+                } else if !p.kind.dynamic() {
                     self.declare(p.declared.iter().copied(), out);
                 }
                 // What a parse reads in a format is declared before it, so that the parse writes it typed. The
@@ -2116,7 +2255,7 @@ impl Writer<'_> {
                     )),
                     _ => {}
                 }
-                if p.kind.dynamic() {
+                if p.kind.dynamic() && !p.into_closed {
                     self.declare(p.declared.iter().copied(), out);
                 }
             }
@@ -2475,17 +2614,20 @@ const CONSTRUCTS: &[&str] = &[
     "arrow",
     "call",
     "try",
+    "try an endless loop",
     "catch",
     "finally",
     "throw",
     "key write",
     "index write",
+    "key write in a loop",
     "update",
     "compound",
     "increment",
     "assign object",
     "assign record",
     "replace record",
+    "field from itself",
     "convert key",
     "typed write",
     "convert",
@@ -2498,6 +2640,7 @@ const CONSTRUCTS: &[&str] = &[
     "parse into",
     "parse into an object",
     "parse into a record key",
+    "parse into a closed object",
     "parse skip",
     "parse rebuild",
 ];
@@ -2514,11 +2657,16 @@ fn covers(p: &Program) -> BTreeSet<String> {
     for form in &p.forms {
         form_covers(form, &mut out);
     }
+    // The names written so far that may hold a variant.
+    let mut written: BTreeSet<&str> = BTreeSet::new();
     for step in &p.steps {
         each(step, &mut |n| {
             if let Node::S(S::Parse(p)) = n {
                 if let Some(t) = &p.timed {
                     out.insert(t.covers.clone());
+                }
+                if p.into_closed {
+                    out.insert("parse into a closed object".into());
                 }
                 if p.skip {
                     out.insert("parse skip".into());
@@ -2526,6 +2674,21 @@ fn covers(p: &Program) -> BTreeSet<String> {
                 if p.skip && p.rebuild {
                     out.insert("parse rebuild".into());
                 }
+            }
+            match n {
+                Node::S(S::Assign(id, _) | S::Move(_, id)) => {
+                    written.insert(&p.bindings[*id].name);
+                }
+                Node::S(S::Merge(None, E::Obj(entries)) | S::Replace(E::Obj(entries))) => {
+                    for (k, v) in entries.iter().filter_map(|(k, v)| Some((k.as_ref()?, v))) {
+                        let itself = matches!(v, E::Var(id)
+                            if p.bindings[*id].name == *k && p.bindings[*id].ty == DataType::Variant);
+                        if written.insert(k) && itself {
+                            out.insert("field from itself".into());
+                        }
+                    }
+                }
+                _ => {}
             }
             let name: String = match n {
                 Node::S(S::Assign(_, E::Lit(l))) if l == "null" => "null write".into(),
@@ -2550,7 +2713,10 @@ fn covers(p: &Program) -> BTreeSet<String> {
                 }
                 Node::S(S::Arrow(..)) => "arrow".into(),
                 Node::S(S::Return(_)) => "return".into(),
-                Node::S(S::Try(_, catch, finally)) => {
+                Node::S(S::Try(body, catch, finally)) => {
+                    if catch.is_some() && matches!(body.first(), Some(S::While(_, ENDLESS, _))) {
+                        out.insert("try an endless loop".into());
+                    }
                     if catch.is_some() {
                         out.insert("catch".into());
                     }
@@ -2561,7 +2727,10 @@ fn covers(p: &Program) -> BTreeSet<String> {
                 }
                 Node::S(S::Throw(_)) => "throw".into(),
                 Node::S(S::Put(_, Place::Key(_), _)) => "key write".into(),
-                Node::S(S::Put(_, Place::At(_), _)) => "index write".into(),
+                Node::S(S::Put(id, Place::At(_), _)) => match p.bindings[*id].ty {
+                    DataType::Struct(..) => "key write in a loop".into(),
+                    _ => "index write".into(),
+                },
                 Node::S(S::Update(_, place, op, e)) => {
                     out.insert("compound".into());
                     if place.is_some() {
@@ -2897,7 +3066,8 @@ fn show(steps: &[Step]) -> String {
 /// The records a run of `plan` over `docs` gives, and whether a `while` in it stopped at its budget uncaught: a
 /// `catch` takes the errors it catches, and the records show none.
 fn records(plan: &Plan, docs: &[&str]) -> (Vec<Value>, bool) {
-    let mut pool = BufferPool::new();
+    // A loop that doubles a text would ask for all the machine's memory.
+    let mut pool = BufferPool::with_budget(MemoryBudget::new(1 << 30));
     let mut errors = ErrorSink::new();
     let mut batch = raw_batch(plan, docs, &mut pool);
     let out = {
@@ -3018,6 +3188,7 @@ fn check(seed: u64) -> Result<Option<BTreeSet<String>>, String> {
         ("calls written as methods", one(|s| s.methods = true)),
         ("assigning operators", one(|s| s.compound = true)),
         ("steps written as code", one(|s| s.as_code = true)),
+        ("open objects declared", one(|s| s.declare_open = true)),
         (
             "all of them",
             Style {
@@ -3028,11 +3199,23 @@ fn check(seed: u64) -> Result<Option<BTreeSet<String>>, String> {
                 methods: true,
                 compound: true,
                 as_code: true,
+                declare_open: true,
             },
         ),
     ];
-    for (what, style) in rewrites {
+    // An exception's message names the local it is about, so a program that reads one keeps its locals' names.
+    let mut reads_message = false;
+    for step in &program.steps {
+        each(step, &mut |n| {
+            reads_message |= matches!(n, Node::E(E::Member(_, k)) if k == "message")
+        });
+    }
+    for (what, mut style) in rewrites {
+        style.rename_locals &= !reads_message;
         let rewritten = write(style);
+        if format!("{rewritten:?}") == format!("{source:?}") {
+            continue;
+        }
         let plan = compile(&with_table(rewritten.clone()), &SourceMeta::KAFKA).map_err(|e| {
             let e: Vec<String> = e.iter().map(|x| x.to_string()).collect();
             format!(
@@ -3104,6 +3287,7 @@ fn generated_pipelines_compile_or_refuse_and_mean_the_same_however_written() {
         }
         Ok(Ok(None)) => Ok(()),
         Ok(Err(why)) => Err(why),
+        Err(panic) if panic.is::<OverBudget>() => Ok(()),
         Err(_) => Err(format!(
             "it panics\n  {}",
             show(
@@ -3117,7 +3301,7 @@ fn generated_pipelines_compile_or_refuse_and_mean_the_same_however_written() {
             )
         )),
     });
-    if fuzz::replaying() {
+    if !fuzz::expects_coverage() {
         return;
     }
     let seeds = seeds.end - seeds.start;

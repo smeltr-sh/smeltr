@@ -42,10 +42,7 @@ fn serving_its_own(dir: &std::path::Path) -> Result<bool, String> {
 /// One value, read once, because every surface that speaks about an enrollment code has to say the same thing about it:
 /// the page an operator acts on, the warning that alerts them, the withdrawal a cutover performs, and the enrollment
 /// that refuses. Answered apart, those drifted -- each reading its own subset of whether a rotation is open, whether
-/// this leader presents a certificate of its own, whether the socket agrees with the disk, and whose certificate it is.
-///
-/// Read off the disk rather than off what the socket presents. The two part for as long as a reload takes, and in
-/// that gap the socket still offers a root a cutover has just retired -- which is a window, not an answer.
+/// this leader presents a certificate of its own, and whose certificate it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Presenting {
     /// A certificate of this leader's own, signed under `signing`, and under `coming` once any open rotation
@@ -197,20 +194,9 @@ pub(crate) fn authority_of(state: &AppState) -> Result<(Authority, Option<i64>),
     if !serving_its_own(&dir)? {
         return Ok((Authority::System, None));
     }
-    // A certificate that reached the disk and was refused by the socket leaves the two describing different leaders
-    // until a restart. An enrollment code minted from the disk would pin a worker to a root no handshake presents, and
-    // that worker refuses the leader before it can say why. Both halves from one set, and only while the socket is
-    // presenting it. A certificate that reached the disk and was refused leaves the two describing different leaders,
-    // and an enrollment code minted from the disk would pin a worker to a root no handshake presents -- which that
-    // worker reads as permanent. Asked as one answer, because an upload swapping whole directories between the question
-    // and the read pairs one set's authority with another's certificate.
-    let materials = tls::current_if_agreed(&dir).map_err(|e| match e {
-        tls::Refused::Conflict(_) => "this leader is still serving the certificate before the last one, which is not \
-             what is on disk. An enrollment code minted now would pin a worker to an authority no handshake presents. \
-             Restart this leader first."
-            .to_string(),
-        tls::Refused::Unavailable(why) => why,
-    })?;
+    // An enrollment code pins its worker to this root for good, so none is minted while workers cannot verify what this
+    // leader presents.
+    let materials = tls::current_if_agreed(&dir).map_err(|e| e.message().to_string())?;
     // The root that signs what this leader serves, of however many the file holds. An enrollment code names one
     // fingerprint and a worker keeps the certificate matching it; during a rollover, naming the wrong one of two would
     // pin a worker to a root that vouches for nothing this leader presents.
@@ -223,7 +209,7 @@ pub(crate) fn authority_of(state: &AppState) -> Result<(Authority, Option<i64>),
 /// Three states rather than a yes and a no: during a rotation an enrollment code naming the outgoing root still works,
 /// and an operator told only that it does not match what is coming would withdraw the one thing they still have a
 /// window to spend.
-#[derive(Debug, serde::Serialize, PartialEq, Eq)]
+#[derive(Debug, serde::Serialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum NamesAuthority {
     /// The one this leader serves under, and will still serve under when any open rotation finishes.
@@ -256,9 +242,6 @@ pub(crate) enum NamesAuthority {
 /// before they act, and between looking and acting that rotation can be abandoned and another begun: a
 /// fingerprint carried across that gap names the root to keep, and withdrawing everything else is the exact
 /// opposite of this.
-///
-/// Read off the disk rather than off what the socket presents, because that is what a worker is handed and what
-/// the next enrollment code will name -- a cutover the socket has not followed yet is still the answer for both.
 ///
 /// Asked again at every start, because a cutover is not one act: the files change, and then this runs. A process that
 /// stops in between comes back to a finished cutover with no rotation left to notice it, and would otherwise leave

@@ -2,7 +2,7 @@
 // is being typed, and which functions match it, in what order.
 
 import type { StdFuncEntry } from './stdlib';
-import type { DotAnswer } from './api';
+import type { Completions } from './api';
 
 export interface CurrentWord {
   word: string;
@@ -97,8 +97,8 @@ export function rankedSuggestions(
     .map(({ f }) => f);
 }
 
-/** What a `.` follows, as the engine answered (`afterDot`), or `unknown` before it has. */
-export type Member = { kind: 'unknown' } | ({ kind: 'typed' } & DotAnswer);
+/** What a `.` follows, as the engine answered (`completions`), or `unknown` before it has. */
+export type Member = { kind: 'unknown' } | ({ kind: 'typed' } & Completions);
 
 /** The most types a warning names before it names only the mismatch: a longer list wraps in a narrow list. */
 const MOST_TYPES_NAMED = 3;

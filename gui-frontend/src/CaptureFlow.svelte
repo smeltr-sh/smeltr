@@ -19,7 +19,7 @@
 <script lang="ts">
   import Button, { BUSY, INCOMPLETE } from './Button.svelte';
   import WorkerGroupIcon from './WorkerGroupIcon.svelte';
-  import { reported, unreported } from './errors.svelte';
+  import { unreported } from './errors.svelte';
   import InlineError from './InlineError.svelte';
   import { onDestroy, onMount, untrack } from 'svelte';
   import { SvelteMap } from 'svelte/reactivity';
@@ -61,7 +61,7 @@
     type FileConfigDto,
     type AskAt,
     type CaptureFilterCheck,
-    afterDot,
+    completions,
     checkCaptureFilter,
   } from './api';
 
@@ -172,21 +172,15 @@
           error = `Can't find ${given.id} in ${given.scope}; it may have been renamed or removed`;
         } else if (!keys.includes(selected)) selected = keys[0] ?? '';
       }
-    } catch (e) {
-      reported(e);
     } finally {
       read = true;
     }
   }
 
   async function loadGroups() {
-    try {
-      // A group's own sources and destinations run only in that group.
-      groups = (await liveGroups()).filter((g) => scope === SHARED_SCOPE || g.id === scope);
-      if (!groups.some((g) => g.id === group)) group = groups[0]?.id ?? '';
-    } catch (e) {
-      reported(e);
-    }
+    // A group's own sources and destinations run only in that group.
+    groups = (await liveGroups()).filter((g) => scope === SHARED_SCOPE || g.id === scope);
+    if (!groups.some((g) => g.id === group)) group = groups[0]?.id ?? '';
   }
 
   let captureSource = $derived(sources.find((s) => targetKey('source', s.id) === selected) ?? null);
@@ -198,7 +192,7 @@
   /** Asks the engine what may follow a dot in the filter: over the bundle the targets came from, or over the edited
    * source alone. */
   const askAt: AskAt = (at) => (text, dot) =>
-    afterDot({
+    completions({
       config: JSON.stringify(
         loaded ?? {
           version: 1,

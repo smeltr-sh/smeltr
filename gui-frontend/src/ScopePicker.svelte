@@ -9,7 +9,6 @@
   component's to paint and to take away again when it goes.
 -->
 <script lang="ts">
-  import { reported } from './errors.svelte';
   import ChipPicker from './ChipPicker.svelte';
   import LevelMark from './LevelMark.svelte';
   import WorkerGroupIcon from './WorkerGroupIcon.svelte';
@@ -63,7 +62,7 @@
     }
   }
   // A read refused because the session ended has already put the sign-in screen up.
-  load().catch(reported);
+  load();
 
   // The group's color, on the root so the rail's seam and this chip's dot read the same one
   // (STYLE_GUIDE.md, "Group hues"). Nothing rather than a guess before the groups arrive; and

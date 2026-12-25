@@ -1649,32 +1649,33 @@ pub fn close_change(repo_path: &Path, branch: &str, reason: &str, author: &Actor
     )
 }
 
-/// Rename `branch`'s change: a new title and description, in place of the ones it was opened with. Only an
-/// open change can be renamed -- the mirror image of `open_change`'s guard -- and the rename is just another
-/// `Open` marker on top of the chain, which `read_change` already prefers.
+/// Rename `branch`'s change: a new title, a new description or both. `None` keeps the one it has. Only an open
+/// change can be renamed -- the mirror image of `open_change`'s guard -- and the rename is just another `Open`
+/// marker on top of the chain, which `read_change` already prefers.
 pub fn retitle_change(
     repo_path: &Path,
     branch: &str,
-    title: &str,
-    description: &str,
+    title: Option<String>,
+    description: Option<String>,
     author: &Actor,
 ) -> Result<(), GitError> {
     check_branch_name(branch)?;
+    let tip = change_tip(repo_path, branch)?;
+    let change = match read_change(repo_path, branch)? {
+        Some(change) if change.state == ChangeState::Open => change,
+        Some(_) => return Err(GitError::conflict(format!("{branch:?} is not open for review"))),
+        None => return Err(GitError::conflict(format!("{branch:?} was never opened for review"))),
+    };
+    let title = title.unwrap_or(change.title);
     if title.trim().is_empty() {
         return Err(GitError::invalid(
             "a change needs a title: it is what the deploy commit is called",
         ));
     }
-    let tip = change_tip(repo_path, branch)?;
-    match read_change(repo_path, branch)? {
-        Some(change) if change.state == ChangeState::Open => {}
-        Some(_) => return Err(GitError::conflict(format!("{branch:?} is not open for review"))),
-        None => return Err(GitError::conflict(format!("{branch:?} was never opened for review"))),
-    }
     write_marker(
         repo_path,
         branch,
-        &titled(title.trim(), description),
+        &titled(title.trim(), &description.unwrap_or(change.description)),
         MarkerKind::State(ChangeState::Open),
         &[],
         tip.as_deref(),
@@ -2049,13 +2050,14 @@ pub fn problems_at(repo_path: &Path, tree: &str) -> Result<Vec<DeployProblem>, G
     for group in super::tree::groups_at(repo_path, tree)? {
         match super::tree::resolve_group_at(repo_path, tree, &group) {
             Ok(mut system) => {
-                let (_, broken) = system.compile_runnable();
+                system.compile_runnable();
                 let topology = system.topology;
-                let sources = (topology.sources.iter())
-                    .filter_map(|s| Some((format!("source {}", s.name), broken.sources.get(&s.id)?)));
-                let destinations = (topology.destinations.iter())
-                    .filter_map(|d| Some((format!("destination {}", d.name), broken.destinations.get(&d.id)?)));
-                let (stopped, errors): (Vec<_>, Vec<_>) = sources.chain(destinations).unzip();
+                let sources = (topology.sources.iter()).map(|s| (format!("source {}", s.name), &s.refused));
+                let destinations =
+                    (topology.destinations.iter()).map(|d| (format!("destination {}", d.name), &d.refused));
+                let (stopped, errors): (Vec<_>, Vec<_>) = (sources.chain(destinations))
+                    .filter(|(_, refused)| !refused.is_empty())
+                    .unzip();
                 if !stopped.is_empty() {
                     let errors: BTreeSet<&str> = errors.into_iter().flatten().map(String::as_str).collect();
                     problems.push(DeployProblem {
@@ -2694,7 +2696,7 @@ pub struct BranchSummary {
 }
 
 /// One file's difference between two revisions.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub struct FileChange {
     pub path: String,
     /// `A`, `M` or `D`. Rename detection is off, so a move is an add and a delete -- which is what a bundle's
@@ -2705,7 +2707,7 @@ pub struct FileChange {
 }
 
 /// What two revisions differ in: each file, and the hunks of all of them or of one.
-#[derive(Debug, Default, serde::Serialize)]
+#[derive(Debug, Default, serde::Serialize, schemars::JsonSchema)]
 pub struct Diff {
     pub files: Vec<FileChange>,
     /// Unified diff, for the whole change or for one path alone.
@@ -3294,10 +3296,7 @@ pub(crate) fn pack_of(
     expansion: gix_pack::data::output::count::objects::ObjectExpansion,
 ) -> Result<Vec<u8>, String> {
     use gix_pack::data::output;
-    let mut odb = gix::odb::at(repo_path.join("objects"), hash).map_err(|e| e.to_string())?;
-    // A merge reads from the packs it replaces, which must stay readable until it is done.
-    odb.prevent_pack_unload();
-    odb.ignore_replacements = true;
+    let odb = every_pack(repo_path, hash)?;
     let (counts, _) = output::count::objects(
         odb.clone(),
         Box::new(commits.into_iter().map(Ok)),
@@ -3324,6 +3323,18 @@ pub(crate) fn pack_of(
         written.map_err(|e| e.to_string())?;
     }
     Ok(bytes.into_write())
+}
+
+/// The objects of the repository at `repo_path`, with every pack's index loaded.
+fn every_pack(repo_path: &Path, hash: gix::hash::Kind) -> Result<gix::odb::Handle, String> {
+    let mut odb = gix::odb::at(repo_path.join("objects"), hash).map_err(|e| e.to_string())?;
+    // A merge reads from the packs it replaces, which must stay readable until it is done.
+    odb.prevent_pack_unload();
+    odb.ignore_replacements = true;
+    // gix loads an index when a lookup needs it. When two threads share a store, one can report an object as missing
+    // while the other loads the last index. Counting the objects loads every index first.
+    odb.packed_object_count().map_err(|e| e.to_string())?;
+    Ok(odb)
 }
 
 /// The loose objects past which a repository is packed: git's own `gc.auto` default.
@@ -3911,6 +3922,25 @@ mod tests {
             open(&repo).unwrap().find_object(old).is_err(),
             "once none is, what nothing reaches goes"
         );
+        std::fs::remove_dir_all(&data).ok();
+    }
+
+    /// Every index is loaded before threads share the store, because a thread can report an object as missing while
+    /// another loads the last index.
+    #[test]
+    fn a_pack_is_built_with_every_index_loaded() {
+        use gix_pack::data::output::count::objects::ObjectExpansion;
+        let data = temp_dir("every-pack");
+        let dir = repo_path(&data);
+        init_bare_repo(&dir).unwrap();
+        let repo = open(&dir).unwrap();
+        for n in 0..3 {
+            let blob = repo.write_blob(n.to_string()).unwrap().detach();
+            let pack = pack_of(&dir, repo.object_hash(), vec![blob], ObjectExpansion::AsIs).unwrap();
+            store_pack(&dir.join("objects/pack"), repo.object_hash(), &pack).unwrap();
+        }
+        let odb = every_pack(&dir, repo.object_hash()).unwrap();
+        assert_eq!(odb.store_ref().metrics().open_reachable_indices, 3);
         std::fs::remove_dir_all(&data).ok();
     }
 
@@ -5095,9 +5125,9 @@ mod tests {
     }
 
     /// A commit can reach a branch some way smeltr did not write it (design doc, Config plane), so a deploy's caller
-    /// asks what does not load at what it deploys, and the deploy goes ahead once its caller has asked.
+    /// asks what will not run of what it deploys, and the deploy goes ahead once its caller has asked.
     #[test]
-    fn a_branch_that_does_not_load_is_named_and_still_deploys() {
+    fn a_branch_with_an_error_names_what_will_not_run_and_still_deploys() {
         let data = temp_dir("deploy-broken");
         let repo = repo_path(&data);
         put(&data, MAIN_BRANCH, &west("orders"), "a bundle for west");
@@ -5117,6 +5147,10 @@ mod tests {
 
         let broken = problems_at(&repo, &tip).unwrap();
         assert_eq!(broken.iter().map(|p| p.group.as_str()).collect::<Vec<_>>(), ["west"]);
+        assert!(
+            broken[0].effect.ends_with("these will not run: source m."),
+            "{broken:?}"
+        );
         let deployed_now = deploy_change(&data, "work", &Actor::system()).expect("asked, it deploys");
         assert_eq!(deployed(&repo).as_deref(), Some(deployed_now.as_str()));
         std::fs::remove_dir_all(&data).ok();
@@ -5573,8 +5607,8 @@ mod tests {
         retitle_change(
             &repo,
             "work",
-            "Retain the vendor discount field",
-            "renamed for clarity",
+            Some("Retain the vendor discount field".into()),
+            Some("renamed for clarity".into()),
             &Actor::system(),
         )
         .unwrap();
@@ -5594,8 +5628,8 @@ mod tests {
         retitle_change(
             &repo,
             "work",
-            "Keep the vendor discount field",
-            "now it has one",
+            Some("Keep the vendor discount field".into()),
+            Some("now it has one".into()),
             &Actor::system(),
         )
         .unwrap();
@@ -5604,20 +5638,65 @@ mod tests {
             "now it has one"
         );
 
-        retitle_change(&repo, "work", "Keep the vendor discount field", "", &Actor::system()).unwrap();
+        retitle_change(
+            &repo,
+            "work",
+            Some("Keep the vendor discount field".into()),
+            Some("".into()),
+            &Actor::system(),
+        )
+        .unwrap();
         assert_eq!(read_change(&repo, "work").unwrap().unwrap().description, "");
+    }
+
+    #[test]
+    fn retitling_keeps_what_is_left_out() {
+        let data = data_with_branch("retitle-left-out", "work");
+        let repo = repo_path(&data);
+        open_change(&repo, "work", "First title", "why", &Actor::system()).unwrap();
+
+        retitle_change(&repo, "work", Some("Second title".into()), None, &Actor::system()).unwrap();
+        let change = read_change(&repo, "work").unwrap().unwrap();
+        assert_eq!(
+            (change.title.as_str(), change.description.as_str()),
+            ("Second title", "why")
+        );
+
+        retitle_change(&repo, "work", None, Some("because".into()), &Actor::system()).unwrap();
+        let change = read_change(&repo, "work").unwrap().unwrap();
+        assert_eq!(
+            (change.title.as_str(), change.description.as_str()),
+            ("Second title", "because")
+        );
+
+        let err = retitle_change(&repo, "work", Some(" ".into()), None, &Actor::system()).unwrap_err();
+        assert!(err.to_string().contains("a change needs a title"), "{err}");
     }
 
     #[test]
     fn retitling_needs_an_open_change() {
         let data = data_with_branch("retitle-guard", "work");
         let repo = repo_path(&data);
-        let err = retitle_change(&repo, "work", "New title", "", &Actor::system()).unwrap_err();
+        let err = retitle_change(
+            &repo,
+            "work",
+            Some("New title".into()),
+            Some("".into()),
+            &Actor::system(),
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("was never opened for review"), "{err}");
 
         open_change(&repo, "work", "First", "", &Actor::system()).unwrap();
         close_change(&repo, "work", "not yet", &Actor::system()).unwrap();
-        let err = retitle_change(&repo, "work", "New title", "", &Actor::system()).unwrap_err();
+        let err = retitle_change(
+            &repo,
+            "work",
+            Some("New title".into()),
+            Some("".into()),
+            &Actor::system(),
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("is not open for review"), "{err}");
     }
 
@@ -5633,7 +5712,14 @@ mod tests {
         // Commit times are unix seconds: without the gap a rename lands in the same second, and a moved
         // `opened` would be indistinguishable from one that stayed put.
         std::thread::sleep(std::time::Duration::from_millis(1100));
-        retitle_change(&repo, "work", "Second title", "", &Actor::system()).unwrap();
+        retitle_change(
+            &repo,
+            "work",
+            Some("Second title".into()),
+            Some("".into()),
+            &Actor::system(),
+        )
+        .unwrap();
 
         let change = read_change(&repo, "work").unwrap().unwrap();
         assert_eq!(change.state, ChangeState::Open);
@@ -6157,7 +6243,7 @@ mod tests {
         review_change(&repo, "work", Verdict::Approved, "", &bob()).unwrap();
         assert_eq!(read_change(&repo, "work").unwrap().unwrap(), before);
 
-        retitle_change(&repo, "work", "Renamed", "", &ann()).unwrap();
+        retitle_change(&repo, "work", Some("Renamed".into()), Some("".into()), &ann()).unwrap();
         assert!(matches!(
             change_timeline(&repo, "work").unwrap().last().unwrap().kind,
             EventKind::Renamed { .. }
@@ -6179,7 +6265,7 @@ mod tests {
         let second = save(&data, "work", &[("sources.json", "[]")], "drop the source\n\nbody");
         tick();
         comment_on_change(&repo, "work", "is that right?", None, None, &bob).unwrap();
-        retitle_change(&repo, "work", "Second title", "", &ann).unwrap();
+        retitle_change(&repo, "work", Some("Second title".into()), Some("".into()), &ann).unwrap();
         close_change(&repo, "work", "", &bob).unwrap();
         open_change(&repo, "work", "Second title", "again", &ann).unwrap();
 
@@ -6286,8 +6372,8 @@ mod tests {
         retitle_change(
             &repo,
             "al-vendor",
-            "Retain the vendor discount field",
-            "renamed for clarity",
+            Some("Retain the vendor discount field".into()),
+            Some("renamed for clarity".into()),
             &Actor::system(),
         )
         .unwrap();

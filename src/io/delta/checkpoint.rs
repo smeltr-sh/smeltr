@@ -1,18 +1,22 @@
-//! Classic checkpoints: the table's state at one version, in one Parquet file.
+//! Checkpoints: the table's state at one version, in a Parquet file, with the file actions of a V2 checkpoint in
+//! sidecars.
 //!
-//! Once a multiple of `delta.checkpointInterval` has passed since the newest checkpoint, whichever writer commits next
-//! checkpoints its version, from the newest checkpoint in the log before it:
+//! Once the table has reached a version that is a multiple of `delta.checkpointInterval` since its newest checkpoint,
+//! the table's assigned worker checkpoints the newest version, from the newest checkpoint in the log before it:
 //!
 //! ```mermaid
 //! flowchart LR
 //!   P[protocol, metaData,<br/>txns, domains] --> W
 //!   L[the last checkpoint's file actions,<br/>a row group at a time] -->|less those acted on since,<br/>and expired removes| W
 //!   S[file actions of the commits since] -->|less those acted on later| W
+//!   L -->|V2: a full sidecar<br/>with no change is kept| K
 //!   W[n.checkpoint.parquet,<br/>uploaded a part at a time] --> T[_last_checkpoint] --> X[expired log entries deleted]
+//!   W -->|V2: names| K[sidecars]
 //! ```
 //!
-//! A checkpoint reads and writes every file action of the table, as every Delta writer's does, and holds a row group
-//! of them at a time. The last checkpoint may be any a reader takes: classic, in parts, or V2 with sidecars.
+//! A checkpoint reads every file action of the table, and holds a row group of them at a time. A classic checkpoint
+//! writes them all again, and a V2 checkpoint only those in the sidecars it does not keep, and those of later commits.
+//! The last checkpoint may be of any kind a reader takes: classic, in parts, or V2 with sidecars.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -22,59 +26,89 @@ use crate::core::time::now_millis;
 use crate::io::compact::{self, By, Input};
 use crate::io::files::Upload;
 use crate::io::objects::Location;
+use crate::io::parquet::columns_codec_bytes;
+use crate::io::settings::Compression;
 use crate::io::table;
 use crate::memory_bank::MemoryGrant;
 use crate::ops::webops::percent_decode;
 use arrow_array::builder::BooleanBuilder;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, Int64Type};
-use arrow_array::{
-    Array, ArrayRef, BooleanArray, Int32Array, Int64Array, ListArray, MapArray, RecordBatch, StringArray, StructArray,
-    new_null_array,
-};
-use arrow_buffer::{NullBuffer, OffsetBuffer};
-use arrow_schema::{DataType as Arrow, Field, Fields, Schema as ArrowSchema};
+use arrow_array::{Array, ArrayRef, RecordBatch, StringArray, StructArray, new_null_array};
+use arrow_json::ReaderBuilder;
+use arrow_json::writer::{EncoderOptions, make_encoder};
+use arrow_schema::{ArrowError, DataType as Arrow, Field, FieldRef, Fields, Schema as ArrowSchema};
 use object_store::path::Path;
-use parquet::arrow::ArrowWriter;
-use parquet::basic::Compression;
+use parquet::arrow::{ArrowSchemaConverter, ArrowWriter, parquet_to_arrow_schema};
 use parquet::errors::ParquetError;
-use parquet::file::properties::WriterProperties;
+use parquet::file::properties::{DEFAULT_PAGE_SIZE, WriterPropertiesBuilder};
 use roaring::RoaringTreemap;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use tokio_util::bytes::Bytes;
 
 use super::log::{
-    Action, Checkpoint, DeletionVector, Entry, FileAction, Live, Log, Metadata, Name, Snapshot, each_since, file_key,
-    last_checkpoint,
+    Action, Checkpoint, DeletionVector, Entry, FileAction, Live, Log, Metadata, Name, Sidecar, Snapshot, each_sidecar,
+    each_since, file_key, last_checkpoint, uuid,
 };
-use super::table::Fit;
+use super::schema;
+use super::table::{Fit, options, partition_values};
 
 /// Where a V2 checkpoint's sidecars are, under `_delta_log/`.
 const SIDECARS: &str = "_sidecars";
 
-/// The columns of a checkpoint, one action to a row.
+/// The columns of a V1 checkpoint, one action to a row.
 const COLUMNS: [&str; 6] = ["txn", "add", "remove", "metaData", "protocol", "domainMetadata"];
 
-/// A checkpoint's row group is written, and uploaded, once it is this large.
+/// The columns of a sidecar.
+const FILES: [&str; 2] = ["add", "remove"];
+
+/// The columns of a V2 checkpoint whose file actions are in sidecars.
+const TOP_LEVEL: [&str; 6] = [
+    "protocol",
+    "metaData",
+    "txn",
+    "domainMetadata",
+    "sidecar",
+    "checkpointMetadata",
+];
+
+/// A row group of a checkpoint is written, and uploaded, once it is this large. A sidecar ends when its row
+/// group does.
 const ROW_GROUP_BYTES: usize = 32 * 1024 * 1024;
+
+/// The level a checkpoint is compressed at, whatever the destination's: a zstd codec holds megabytes at a high one, and
+/// a checkpoint has a codec for each of its columns.
+const CHECKPOINT_LEVEL: i32 = 1;
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
-/// Whether `snapshot` is one to checkpoint: a multiple of the table's interval has passed since its newest
-/// checkpoint. Every commit counts, so a due version taken by another writer, or by a commit that writes no file, is
-/// checkpointed by this writer's next.
+/// Whether `snapshot` is due for a checkpoint: the table has reached a version that is a multiple of its interval since
+/// its newest checkpoint. The interval is 100 commits when the table sets none. Every writer's commit counts.
 pub(crate) fn due(snapshot: &Snapshot) -> bool {
     let interval = (snapshot.metadata)
         .property("delta.checkpointInterval")
         .and_then(|v| v.trim().parse::<i64>().ok())
         .filter(|&v| v > 0)
-        .unwrap_or(10);
+        .unwrap_or(100);
     let since = snapshot.checkpoint.as_ref().map_or(0, |c| c.version);
     snapshot.version / interval > since / interval
 }
 
-/// Writes the checkpoint of `snapshot`'s version, and returns it.
-pub(crate) fn write(log: &Log, snapshot: &Snapshot) -> Result<Checkpoint, String> {
+/// Writes the checkpoint of `snapshot`'s version, and returns it. It is a V2 checkpoint with sidecars where the table
+/// has the feature `v2Checkpoint` and sets `delta.checkpointPolicy` to `v2`. Its codec is `compression`'s when the
+/// table names none.
+pub(crate) fn write(log: &Log, snapshot: &Snapshot, compression: Compression) -> Result<Checkpoint, String> {
+    write_split(log, snapshot, compression, ROW_GROUP_BYTES)
+}
+
+/// `write`, with a row group, and so a sidecar, of `group_bytes`.
+pub(super) fn write_split(
+    log: &Log,
+    snapshot: &Snapshot,
+    compression: Compression,
+    group_bytes: usize,
+) -> Result<Checkpoint, String> {
+    let options = || options(&snapshot.metadata, compression, Some(CHECKPOINT_LEVEL));
     let now = now_millis();
     let metadata = &snapshot.metadata;
     // A retention not read keeps every remove.
@@ -83,10 +117,9 @@ pub(crate) fn write(log: &Log, snapshot: &Snapshot) -> Result<Checkpoint, String
         Err(_) => i64::MIN,
     };
     let (mut touched, mut held, mut at) = (HashMap::new(), log.grant(), 0);
-    each_since(log, snapshot, |f, ours| {
-        if !ours && touched.insert(f.key.clone(), at).is_none() {
-            log.objects()
-                .grow(&mut held, f.key.len() + size_of::<(String, usize)>())?;
+    each_since(log, snapshot, |f| {
+        if touched.insert(f.key.clone(), at).is_none() {
+            held.take_more(f.key.len() + size_of::<(String, usize)>())?;
         }
         at += 1;
         Ok(())
@@ -95,10 +128,25 @@ pub(crate) fn write(log: &Log, snapshot: &Snapshot) -> Result<Checkpoint, String
         touched,
         expired_before,
     };
+    let v2 = snapshot.protocol.reads("v2Checkpoint") && metadata.property("delta.checkpointPolicy") == Some("v2");
+    let columns = if v2 { &TOP_LEVEL } else { &COLUMNS };
     let name = format!("{:020}.checkpoint.parquet", snapshot.version);
-    let mut out = Out::new(log, &name)?;
+    let mut out = Out::new(log, &name, table_schema(snapshot, columns)?, options(), group_bytes)?;
+    let schema = table_schema(snapshot, &FILES)?;
+    let mut sidecars = v2.then(|| Sidecars {
+        log,
+        schema,
+        options: options(),
+        group_bytes,
+        open: None,
+        done: Vec::new(),
+        rows: 0,
+    });
 
     let mut rows = Rows::default();
+    if v2 {
+        rows.push("checkpointMetadata", json!({"version": snapshot.version}));
+    }
     rows.push("protocol", to_value(&snapshot.protocol));
     rows.push("metaData", to_value(metadata));
     // A retention not read keeps every transaction.
@@ -114,17 +162,37 @@ pub(crate) fn write(log: &Log, snapshot: &Snapshot) -> Result<Checkpoint, String
     for domain in snapshot.domains.values() {
         rows.push("domainMetadata", to_value(domain));
     }
-    out.write(&rows.take()?)?;
+    out.write(&rows.take(columns)?)?;
 
-    if let Some(last) = &snapshot.checkpoint {
-        for_each_file_batch(log, last, |batch| out.write_files(filtered(batch, &keep)?))?;
+    let mut holders = Vec::new();
+    for (name, size, sidecar) in file_holders(snapshot) {
+        let kept = match (&mut sidecars, sidecar) {
+            (Some(sidecars), Some(sidecar)) => sidecars.keep(sidecar, &name, &keep)?,
+            _ => false,
+        };
+        if !kept {
+            holders.push((name, size));
+        }
     }
-    write_since(log, snapshot, &keep, &mut out)?;
+    let mut write = |batch: &RecordBatch| match &mut sidecars {
+        Some(sidecars) => sidecars.write(batch),
+        None => out.write(batch),
+    };
+    for (name, size) in holders {
+        read_files(log, snapshot, &name, size, |batch| write(&filtered(batch, &keep)?))?;
+    }
+    write_since(log, snapshot, &keep, write)?;
+    let (sidecars, in_sidecars) = sidecars.map(Sidecars::finish).transpose()?.unwrap_or_default();
+    for sidecar in &sidecars {
+        rows.push("sidecar", to_value(sidecar));
+    }
+    out.write(&rows.take(columns)?)?;
     let (size, actions) = out.finish()?;
 
     // Another writer's later checkpoint keeps its place in `_last_checkpoint`.
     if last_checkpoint(log).is_none_or(|v| v <= snapshot.version) {
-        let last = json!({"version": snapshot.version, "size": actions, "sizeInBytes": size});
+        let bytes = size as i64 + sidecars.iter().map(|s| s.size_in_bytes).sum::<i64>();
+        let last = json!({"version": snapshot.version, "size": actions + in_sidecars, "sizeInBytes": bytes});
         log.put("_last_checkpoint", last.to_string().into_bytes())?;
     }
     let checkpoint = Checkpoint {
@@ -134,23 +202,20 @@ pub(crate) fn write(log: &Log, snapshot: &Snapshot) -> Result<Checkpoint, String
             size,
             modified: now,
         }],
-        sidecars: Vec::new(),
+        sidecars,
     };
     Ok(checkpoint)
 }
 
-/// Calls `each` with every file `checkpoint` adds, and its add action as JSON.
+/// Calls `each` with every file the newest checkpoint of `snapshot` adds, and its add action as JSON.
 pub(crate) fn for_each_live(
     log: &Log,
-    checkpoint: &Checkpoint,
+    snapshot: &Snapshot,
     mut each: impl FnMut(Live, Value) -> Result<(), String>,
 ) -> Result<(), String> {
-    for_each_file_batch(log, checkpoint, |batch| {
-        let Some(adds) = batch.column_by_name("add") else {
-            return Ok(());
-        };
-        for row in (0..adds.len()).filter(|&row| adds.is_valid(row)) {
-            let add = to_json(adds, row)?;
+    for_each_file_batch(log, snapshot, |batch| {
+        let adds = batch.column_by_name("add").expect("a column of the checkpoint");
+        for add in to_json(adds)?.into_iter().filter(|add| !add.is_null()) {
             let live =
                 serde_json::from_value(add.clone()).map_err(|e| format!("an add action of a checkpoint: {e}"))?;
             each(live, add)?;
@@ -159,38 +224,63 @@ pub(crate) fn for_each_live(
     })
 }
 
-/// Calls `each` with every `RecordBatch` of the file actions in `checkpoint`'s `add` and `remove` columns: from each
-/// of its parts, Parquet or JSON, and, for a V2 checkpoint, from its sidecars, which list the actions its parts point
-/// to. Err when a part or sidecar cannot be read, or `each` fails.
+/// Calls `each` with every `RecordBatch` of the file actions, the columns `FILES`, of the newest checkpoint of
+/// `snapshot`: from each of its parts, Parquet or JSON, and, for a V2 checkpoint, from its sidecars, which list the
+/// actions its parts point to. An `add` that has its statistics only typed has them as JSON too. Returns an
+/// error if a part or sidecar cannot be read, or if `each` fails.
 pub(crate) fn for_each_file_batch(
     log: &Log,
-    checkpoint: &Checkpoint,
+    snapshot: &Snapshot,
     mut each: impl FnMut(RecordBatch) -> Result<(), String>,
 ) -> Result<(), String> {
-    let parts = checkpoint.files.iter().map(|f| (f.name.clone(), f.size));
-    // A file's length is never negative, so the cast to u64 is exact.
-    let sidecars =
-        (checkpoint.sidecars.iter()).map(|s| (format!("{SIDECARS}/{}", sidecar_name(&s.path)), s.size_in_bytes as u64));
-    for (name, size) in parts.chain(sidecars) {
-        if name.ends_with(".json") {
-            let mut rows = Rows::default();
-            log.lines(&name, |text| {
-                if let Action::File(f) = Action::parse(text)? {
-                    rows.push_file(&f)?;
-                    if rows.len() == table::ROWS_PER_BATCH {
-                        each(rows.take()?)?;
-                    }
-                }
-                Ok(())
-            })?;
-            each(rows.take()?)?;
-        } else {
-            let path = log.path(&name)?;
-            let files = |f: &Field| ["add", "remove"].contains(&f.name().as_str());
-            table::for_each_batch(log.objects(), &path, size, files, &mut each)?;
-        }
+    for (name, size, _) in file_holders(snapshot) {
+        read_files(log, snapshot, &name, size, &mut each)?;
     }
     Ok(())
+}
+
+/// The names and sizes of the files that have the file actions of the newest checkpoint of `snapshot`: its parts and
+/// its sidecars.
+fn file_holders(snapshot: &Snapshot) -> impl Iterator<Item = (String, u64, Option<&Sidecar>)> {
+    snapshot.checkpoint.iter().flat_map(|checkpoint| {
+        let parts = checkpoint.files.iter().map(|f| (f.name.clone(), f.size, None));
+        // A file's length is never negative, so the cast to u64 is exact.
+        let sidecars = (checkpoint.sidecars.iter()).map(|s| (sidecar_name(&s.path), s.size_in_bytes as u64, Some(s)));
+        parts.chain(sidecars)
+    })
+}
+
+/// Calls `each` with the file actions of `name`, a file of the newest checkpoint of `snapshot`, as
+/// `for_each_file_batch` does.
+fn read_files(
+    log: &Log,
+    snapshot: &Snapshot,
+    name: &str,
+    size: u64,
+    mut each: impl FnMut(RecordBatch) -> Result<(), String>,
+) -> Result<(), String> {
+    if name.ends_with(".json") {
+        let mut rows = Rows::default();
+        log.lines(name, |text| {
+            if let Action::File(f) = Action::parse(text)? {
+                rows.push_file(&f);
+                if rows.len() == table::ROWS_PER_BATCH {
+                    each(rows.take(&FILES)?)?;
+                }
+            }
+            Ok(())
+        })?;
+        return each(rows.take(&FILES)?);
+    }
+    table::for_each_batch(log.objects(), &log.path(name)?, size, is_files, |batch| {
+        let files = conformed(&batch, schema_of(&FILES))?;
+        each(with_json_stats(files, &batch, snapshot)?)
+    })
+}
+
+/// Whether `column`, of a checkpoint, has file actions.
+fn is_files(column: &Field) -> bool {
+    FILES.contains(&column.name().as_str())
 }
 
 /// Deletes the orphan files under the table at `root`, and returns how many it deleted. A file is deleted when:
@@ -213,23 +303,21 @@ pub(crate) fn sweep(log: &Log, root: &Location, fit: &Fit) -> Result<usize, Stri
         for key in [Some(object(root, &names.path)?), dv].into_iter().flatten() {
             let len = key.as_ref().len();
             if reachable.insert(key) {
-                log.objects().grow(&mut held, len)?;
+                held.take_more(len)?;
             }
         }
         Ok(())
     };
-    if let Some(checkpoint) = &snapshot.checkpoint {
-        for_each_file_batch(log, checkpoint, |batch| {
-            for column in ["add", "remove"].iter().filter_map(|c| batch.column_by_name(c)) {
-                actions(column.as_struct())?
-                    .into_iter()
-                    .flatten()
-                    .try_for_each(&mut reach)?;
-            }
-            Ok(())
-        })?;
-    }
-    each_since(log, snapshot, |action, _| {
+    for_each_file_batch(log, snapshot, |batch| {
+        for column in ["add", "remove"].iter().filter_map(|c| batch.column_by_name(c)) {
+            actions(column.as_struct())
+                .into_iter()
+                .flatten()
+                .try_for_each(&mut reach)?;
+        }
+        Ok(())
+    })?;
+    each_since(log, snapshot, |action| {
         let names: Names =
             serde_json::from_str(action.json.get()).map_err(|e| format!("a file action in the log: {e}"))?;
         reach(names)
@@ -289,7 +377,7 @@ pub(crate) fn input(log: &Log, root: &Location, live: &Live, held: &mut MemoryGr
         Some(dv) => deleted_rows(log, root, dv)?,
         None => RoaringTreemap::new(),
     };
-    log.objects().grow(held, deleted.serialized_size())?;
+    held.take_more(deleted.serialized_size())?;
     Ok(Input {
         path: object(root, &live.path)?,
         size: live.size,
@@ -302,7 +390,7 @@ pub(crate) fn input(log: &Log, root: &Location, live: &Live, held: &mut MemoryGr
 /// (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#deletion-vector-format).
 fn deleted_rows(log: &Log, root: &Location, dv: &DeletionVector) -> Result<RoaringTreemap, String> {
     let unread = |why: &str| format!("the deletion vector {:?} {why}", dv.path_or_inline_dv);
-    let size = u32::try_from(dv.size_in_bytes).map_err(|_| unread("has a size no vector has"))?;
+    let size = u32::try_from(dv.size_in_bytes).map_err(|_| unread("has an invalid size"))?;
     let mut held = log.grant();
     let serialized = match dv_file(root, dv)? {
         None => {
@@ -323,9 +411,21 @@ fn deleted_rows(log: &Log, root: &Location, dv: &DeletionVector) -> Result<Roari
     compact::deleted_positions(&serialized).ok_or_else(not_read)
 }
 
+/// The digits of Z85, in order of value from 0.
+const DIGITS: &[u8; 85] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#";
+
+/// Returns `bytes` Z85-encoded (https://rfc.zeromq.org/spec/32/). Z85 takes 4 bytes at a time, so zeros fill
+/// out the last group.
+pub(crate) fn to_z85(mut bytes: Vec<u8>) -> String {
+    bytes.resize(bytes.len().next_multiple_of(4), 0);
+    let (words, _) = bytes.as_chunks::<4>();
+    let digit = |word: u32, place: u32| char::from(DIGITS[(word / 85u32.pow(place) % 85) as usize]);
+    let digits = |word: &[u8; 4]| [4, 3, 2, 1, 0].map(|place| digit(u32::from_be_bytes(*word), place));
+    words.iter().flat_map(digits).collect()
+}
+
 /// Returns the bytes `text` holds, Z85-encoded (https://rfc.zeromq.org/spec/32/); `None` when `text` is not Z85.
-fn z85(text: &str) -> Option<Vec<u8>> {
-    const DIGITS: &[u8; 85] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#";
+pub(crate) fn z85(text: &str) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(5) {
         return None;
     }
@@ -359,58 +459,68 @@ impl Keep {
 
 /// The checkpoint being written, a row group at a time, each uploaded as it is written.
 struct Out {
+    schema: Arc<ArrowSchema>,
     upload: Upload,
     writer: ArrowWriter<Vec<u8>>,
     /// Counts the row group the writer holds and the bytes the upload has yet to put.
     held: MemoryGrant,
-    schema: Arc<ArrowSchema>,
     rows: i64,
+    group_bytes: usize,
+    /// What the columns' codecs hold, which the writer's own count leaves out.
+    codec_bytes: usize,
 }
 
 impl Out {
-    fn new(log: &Log, name: &str) -> Result<Out, String> {
-        let schema = checkpoint_schema();
-        // Snappy, as Spark writes its checkpoints.
-        let props = WriterProperties::builder().set_compression(Compression::SNAPPY).build();
-        let writer = ArrowWriter::try_new(Vec::new(), schema.clone(), Some(props))
-            .map_err(|e| format!("a checkpoint's schema: {e}"))?;
+    fn new(
+        log: &Log,
+        name: &str,
+        schema: Arc<ArrowSchema>,
+        options: WriterPropertiesBuilder,
+        group_bytes: usize,
+    ) -> Result<Out, String> {
+        let failed = |e| format!("a checkpoint's schema: {e}");
+        let columns = (ArrowSchemaConverter::new().convert(&schema).map_err(failed)?).num_columns();
+        // A zstd codec holds more the larger its pages are, and typed statistics give a wide table's checkpoint
+        // thousands of columns.
+        let page_bytes = DEFAULT_PAGE_SIZE.min(ROW_GROUP_BYTES / columns);
+        let options = (options.set_data_page_size_limit(page_bytes))
+            .set_dictionary_page_size_limit(page_bytes)
+            .build();
+        let codec_bytes = columns_codec_bytes(columns, &options);
+        let writer = ArrowWriter::try_new(Vec::new(), schema.clone(), Some(options)).map_err(failed)?;
         Ok(Out {
+            schema,
             upload: log.upload(name)?,
             writer,
             held: log.grant(),
-            schema,
             rows: 0,
+            group_bytes,
+            codec_bytes,
         })
     }
 
-    /// Adds `batch`, of the checkpoint's schema.
+    /// Adds `batch`, of a schema `schema_of` gives.
     fn write(&mut self, batch: &RecordBatch) -> Result<(), String> {
         if batch.num_rows() == 0 {
             return Ok(());
         }
         let failed = |e: ParquetError| format!("writing a checkpoint: {e}");
-        self.writer.write(batch).map_err(failed)?;
+        let mut typed = conformed(batch, self.schema.clone())?;
+        if let Some(adds) = batch.column_by_name("add") {
+            let adds = adds.as_struct();
+            typed = with_add_field(typed, "partitionValues_parsed", |_, values| {
+                typed_partition_values(adds, values.as_struct().fields())
+            })?;
+            typed = with_add_field(typed, "stats_parsed", |field, _| typed_stats(adds, field))?;
+        }
+        self.writer.write(&typed).map_err(failed)?;
         self.rows += batch.num_rows() as i64;
-        if self.writer.in_progress_size() >= ROW_GROUP_BYTES {
+        if self.writer.in_progress_size() >= self.group_bytes {
             self.writer.flush().map_err(failed)?;
             // The writer counts the bytes it wrote; those already in the upload are not asked for again.
             self.upload.write(std::mem::take(self.writer.inner_mut()))?;
         }
-        self.held.resize(self.writer.memory_size() + self.upload.pending())
-    }
-
-    /// Adds a batch of file actions read from a checkpoint or a sidecar, whatever else its `add` and `remove` hold.
-    fn write_files(&mut self, batch: RecordBatch) -> Result<(), String> {
-        let rows = batch.num_rows();
-        let columns = (self.schema.fields().iter())
-            .map(|field| match batch.column_by_name(field.name()) {
-                Some(column) => conform(column, field.data_type()),
-                None => Ok(new_null_array(field.data_type(), rows)),
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        let batch =
-            RecordBatch::try_new(self.schema.clone(), columns).map_err(|e| format!("a checkpoint's rows: {e}"))?;
-        self.write(&batch)
+        (self.held).resize(self.codec_bytes + self.writer.memory_size() + self.upload.pending())
     }
 
     /// Ends the file. Gives its size, and how many actions it holds.
@@ -423,19 +533,211 @@ impl Out {
     }
 }
 
-/// Returns `array` as a column of type `to`. Fields are matched by name. A struct field `array` lacks is filled with
-/// null, and one `to` lacks is dropped. Any other type is converted through its JSON. Err when that conversion fails.
-fn conform(array: &ArrayRef, to: &Arrow) -> Result<ArrayRef, String> {
-    let by_name = By::Name {
-        initial: HashMap::new(),
+/// The sidecars of the V2 checkpoint being written, one at a time.
+struct Sidecars<'a> {
+    log: &'a Log,
+    schema: Arc<ArrowSchema>,
+    options: WriterPropertiesBuilder,
+    /// A sidecar is full once it has a row group of this size.
+    group_bytes: usize,
+    /// The sidecar being written, and its name.
+    open: Option<(String, Out)>,
+    done: Vec<Sidecar>,
+    /// How many actions `done` has.
+    rows: i64,
+}
+
+impl Sidecars<'_> {
+    /// Takes `sidecar`, the last checkpoint's at `name`, into this checkpoint as it is, and gives whether it did. It
+    /// must have only actions that `keep` keeps, in the schema this writer writes. A small one is not taken, so that
+    /// small ones are merged.
+    fn keep(&mut self, sidecar: &Sidecar, name: &str, keep: &Keep) -> Result<bool, String> {
+        // A file's length is never negative, so the cast to u64 is exact.
+        let size = sidecar.size_in_bytes as u64;
+        if size < self.group_bytes as u64 / 4 {
+            return Ok(false);
+        }
+        let written = ArrowSchemaConverter::new().convert(&self.schema);
+        let read_back = written.and_then(|parquet| parquet_to_arrow_schema(&parquet, None));
+        let read_back = read_back.map_err(|e| format!("the sidecars' schema: {e}"))?;
+        let (mut same, mut rows) = (true, 0);
+        table::for_each_batch(self.log.objects(), &self.log.path(name)?, size, is_files, |batch| {
+            same = same && batch.schema().fields() == read_back.fields();
+            if same {
+                let kept = filtered(conformed(&batch, schema_of(&FILES))?, keep)?;
+                same = kept.num_rows() == batch.num_rows();
+                rows += batch.num_rows() as i64;
+            }
+            Ok(())
+        })?;
+        if same {
+            self.done.push(sidecar.clone());
+            self.rows += rows;
+        }
+        Ok(same)
+    }
+
+    fn write(&mut self, batch: &RecordBatch) -> Result<(), String> {
+        if batch.num_rows() == 0 {
+            return Ok(());
+        }
+        let (name, mut out) = match self.open.take() {
+            Some(open) => open,
+            None => {
+                let name = format!("{}.parquet", uuid());
+                let (schema, options) = (self.schema.clone(), self.options.clone());
+                let out = Out::new(self.log, &sidecar_name(&name), schema, options, self.group_bytes)?;
+                (name, out)
+            }
+        };
+        out.write(batch)?;
+        let full = !out.writer.flushed_row_groups().is_empty();
+        self.open = Some((name, out));
+        if full { self.end() } else { Ok(()) }
+    }
+
+    /// Ends the sidecar being written.
+    fn end(&mut self) -> Result<(), String> {
+        if let Some((name, out)) = self.open.take() {
+            let (size, rows) = out.finish()?;
+            self.done.push(Sidecar {
+                path: name,
+                size_in_bytes: size as i64,
+                modification_time: now_millis(),
+                tags: None,
+            });
+            self.rows += rows;
+        }
+        Ok(())
+    }
+
+    /// Gives the sidecars, and how many actions they have.
+    fn finish(mut self) -> Result<(Vec<Sidecar>, i64), String> {
+        self.end()?;
+        Ok((self.done, self.rows))
+    }
+}
+
+/// The schema of the columns `actions` of a checkpoint of the table `snapshot` shows. Each `add` has its statistics
+/// as JSON, as typed fields beside typed partition values, or both, as `delta.checkpoint.writeStatsAsJson` and
+/// `delta.checkpoint.writeStatsAsStruct` say
+/// (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#checkpoints).
+fn table_schema(snapshot: &Snapshot, actions: &[&str]) -> Result<Arc<ArrowSchema>, String> {
+    let json = snapshot.metadata.flag("delta.checkpoint.writeStatsAsJson") != Some(false);
+    let typed = match snapshot.metadata.flag("delta.checkpoint.writeStatsAsStruct") {
+        Some(true) => schema::typed_fields(snapshot)?,
+        _ => Vec::new(),
     };
-    compact::conform(array, to, &by_name, &|array: &ArrayRef, to: &Arrow| {
-        let values = (0..array.len())
-            .map(|row| to_json(array, row))
-            .collect::<Result<Vec<_>, String>>()?;
-        let values: Vec<Option<&Value>> = values.iter().map(Some).collect();
-        to_arrow(&values, to)
+    let columns = (schema_of(actions).fields().iter())
+        .map(|column| match column.data_type() {
+            Arrow::Struct(fields) if column.name() == "add" => {
+                let kept = fields.iter().filter(|field| json || field.name() != "stats").cloned();
+                let fields = kept.chain(typed.iter().cloned().map(Arc::new)).collect();
+                column.as_ref().clone().with_data_type(Arrow::Struct(fields))
+            }
+            _ => column.as_ref().clone(),
+        })
+        .collect::<Vec<_>>();
+    Ok(Arc::new(ArrowSchema::new(columns)))
+}
+
+/// Returns `batch` with the field `name` of its `add` column replaced by what `values` returns for that field and its
+/// current contents. A `batch` without that field is returned as it is.
+fn with_add_field(
+    batch: RecordBatch,
+    name: &str,
+    values: impl FnOnce(&FieldRef, &ArrayRef) -> Result<ArrayRef, String>,
+) -> Result<RecordBatch, String> {
+    let (schema, mut columns, _) = batch.into_parts();
+    let add = schema.index_of("add").expect("a column of the checkpoint");
+    let (fields, mut parts, nulls) = columns[add].as_struct().clone().into_parts();
+    if let Some((at, field)) = fields.find(name) {
+        parts[at] = values(field, &parts[at])?;
+    }
+    columns[add] = Arc::new(StructArray::new(fields, parts, nulls));
+    RecordBatch::try_new(schema, columns).map_err(|e| format!("a checkpoint's rows: {e}"))
+}
+
+/// The partition values of each of `adds` as `partitions`, null where a value cannot be read as its column's
+/// type.
+fn typed_partition_values(adds: &StructArray, partitions: &Fields) -> Result<ArrayRef, String> {
+    let values = adds
+        .column_by_name("partitionValues")
+        .expect("a field of an add")
+        .as_map();
+    let (names, texts) = (values.keys().as_string::<i32>(), values.values().as_string::<i32>());
+    let columns = (partitions.iter())
+        .map(|partition| {
+            let texts: Vec<Option<&str>> = (values.offsets().windows(2))
+                .map(|row| {
+                    let at = (row[0] as usize..row[1] as usize).find(|&at| names.value(at) == partition.name())?;
+                    texts.is_valid(at).then(|| texts.value(at))
+                })
+                .collect();
+            partition_values(&texts, partition.data_type(), true)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(Arc::new(StructArray::new(
+        partitions.clone(),
+        columns,
+        adds.nulls().cloned(),
+    )))
+}
+
+/// The statistics of each of `adds` as `field`. A statistic that cannot be read as its column's type is null. All of an
+/// add's statistics are null when they are not JSON.
+fn typed_stats(adds: &StructArray, field: &FieldRef) -> Result<ArrayRef, String> {
+    let texts = adds
+        .column_by_name("stats")
+        .expect("a field of an add")
+        .as_string::<i32>();
+    let rows: Vec<String> = (texts.iter())
+        .map(|text| {
+            let stats = text.filter(|text| serde_json::from_str::<Value>(text).is_ok());
+            format!("{{\"stats_parsed\":{}}}", stats.unwrap_or("null"))
+        })
+        .collect();
+    let schema = Arc::new(ArrowSchema::new(vec![field.clone()]));
+    Ok(from_json(&rows, schema, true)?.column(0).clone())
+}
+
+/// Returns `conformed`, the actions of `batch`, with `stats` filled in for each `add` that has only `stats_parsed`.
+/// A statistic that is not of its column's type in the table `snapshot` shows is left out.
+fn with_json_stats(conformed: RecordBatch, batch: &RecordBatch, snapshot: &Snapshot) -> Result<RecordBatch, String> {
+    let typed = batch
+        .column_by_name("add")
+        .and_then(|adds| adds.as_struct().column_by_name("stats_parsed"));
+    let Some(typed) = typed else {
+        return Ok(conformed);
+    };
+    let fields = schema::typed_fields(snapshot)?;
+    let to = fields.last().expect("the statistics").data_type();
+    let typed = compact::conform(typed, to, &by_name(), &|array: &ArrayRef, to: &Arrow| {
+        Ok(arrow_cast::cast(array, to).unwrap_or_else(|_| new_null_array(to, array.len())))
+    })?;
+    let texts = to_text(&typed, false)?;
+    with_add_field(conformed, "stats", |_, stats| {
+        let stats = stats.as_string::<i32>().iter().zip(texts);
+        let stats: StringArray = stats.map(|(text, typed)| text.map(str::to_string).or(typed)).collect();
+        Ok(Arc::new(stats))
     })
+}
+
+/// Matches a checkpoint's fields by their names.
+fn by_name() -> By {
+    By::Name {
+        initial: HashMap::new(),
+    }
+}
+
+/// Returns `batch`, read from a checkpoint or a sidecar, in `schema`. A column `batch` lacks is null. A field `schema`
+/// lacks is dropped, as the protocol says to ignore a field not recognized
+/// (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#protocol-evolution).
+fn conformed(batch: &RecordBatch, schema: Arc<ArrowSchema>) -> Result<RecordBatch, String> {
+    let rows: ArrayRef = Arc::new(StructArray::from(batch.clone()));
+    let to = Arrow::Struct(schema.fields().clone());
+    let conformed = compact::conform(&rows, &to, &by_name(), &compact::cast)?;
+    Ok(RecordBatch::from(conformed.as_struct()))
 }
 
 /// An action as a row's JSON.
@@ -446,8 +748,8 @@ fn to_value(action: &impl serde::Serialize) -> Value {
 /// Actions in the log's JSON, gathered into batches of the checkpoint's schema.
 #[derive(Default)]
 struct Rows {
-    /// Each row's column, and its action.
-    rows: Vec<(usize, Value)>,
+    /// Each row's JSON: its action, under the name of its column.
+    rows: Vec<String>,
 }
 
 impl Rows {
@@ -455,34 +757,41 @@ impl Rows {
         self.rows.len()
     }
 
-    /// Adds a row of the action `value` in column `column`.
-    fn push(&mut self, column: &str, value: Value) {
-        let at = (COLUMNS.iter().position(|c| *c == column)).expect("a column of the checkpoint");
-        self.rows.push((at, value));
+    /// Adds a row of the action `json` in column `column`.
+    fn push(&mut self, column: &str, json: impl std::fmt::Display) {
+        self.rows.push(format!("{{\"{column}\":{json}}}"));
     }
 
-    fn push_file(&mut self, action: &FileAction) -> Result<(), String> {
-        let value: Value =
-            serde_json::from_str(action.json.get()).map_err(|e| format!("a file action in the log: {e}"))?;
-        self.push(if action.add { "add" } else { "remove" }, value);
-        Ok(())
+    fn push_file(&mut self, action: &FileAction) {
+        self.push(if action.add { "add" } else { "remove" }, action.json.get());
     }
 
-    fn take(&mut self) -> Result<RecordBatch, String> {
-        let schema = checkpoint_schema();
-        let rows = std::mem::take(&mut self.rows);
-        let columns = (schema.fields().iter().enumerate())
-            .map(|(i, field)| {
-                let values: Vec<Option<&Value>> = rows.iter().map(|(at, v)| (*at == i).then_some(v)).collect();
-                to_arrow(&values, field.data_type())
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        RecordBatch::try_new(schema, columns).map_err(|e| format!("a checkpoint's rows: {e}"))
+    /// Takes the rows as the columns `actions` of a checkpoint.
+    fn take(&mut self, actions: &[&str]) -> Result<RecordBatch, String> {
+        from_json(&std::mem::take(&mut self.rows), schema_of(actions), false)
     }
 }
 
-/// The schema of a classic checkpoint: every field the protocol gives each action in one.
-fn checkpoint_schema() -> Arc<ArrowSchema> {
+/// `rows`, each a JSON object, as columns of `schema`. A key `schema` does not name is left out. A value that cannot be
+/// read as its column's type is null when `lenient`, and is an Err otherwise.
+fn from_json(rows: &[String], schema: Arc<ArrowSchema>, lenient: bool) -> Result<RecordBatch, String> {
+    let wrong = |e: ArrowError| format!("Delta log contains a value with an invalid type: {e}");
+    if rows.is_empty() {
+        return Ok(RecordBatch::new_empty(schema));
+    }
+    let reader = ReaderBuilder::new(schema)
+        .with_batch_size(rows.len())
+        .with_ignore_type_conflicts(lenient);
+    let mut decoder = reader.build_decoder().map_err(wrong)?;
+    for row in rows {
+        decoder.decode(row.as_bytes()).map_err(wrong)?;
+    }
+    Ok(decoder.flush().map_err(wrong)?.expect("a batch of the rows decoded"))
+}
+
+/// A checkpoint's schema with only the columns `actions`, in their order: every field the protocol gives each action
+/// except `stats_parsed` and `partitionValues_parsed`, which are typed copies of `stats` and `partitionValues`.
+fn schema_of(actions: &[&str]) -> Arc<ArrowSchema> {
     let string_map = || {
         let entries = Fields::from(vec![
             Field::new("key", Arrow::Utf8, false),
@@ -557,46 +866,68 @@ fn checkpoint_schema() -> Arc<ArrowSchema> {
         Field::new("configuration", Arrow::Utf8, true),
         Field::new("removed", Arrow::Boolean, true),
     ]);
-    let columns = [txn, add, remove, metadata, protocol, domain];
+    let sidecar = Fields::from(vec![
+        Field::new("path", Arrow::Utf8, true),
+        Field::new("sizeInBytes", Arrow::Int64, true),
+        Field::new("modificationTime", Arrow::Int64, true),
+        Field::new("tags", string_map(), true),
+    ]);
+    let checkpoint_metadata = Fields::from(vec![
+        Field::new("version", Arrow::Int64, true),
+        Field::new("tags", string_map(), true),
+    ]);
+    let columns = [
+        ("txn", txn),
+        ("add", add),
+        ("remove", remove),
+        ("metaData", metadata),
+        ("protocol", protocol),
+        ("domainMetadata", domain),
+        ("sidecar", sidecar),
+        ("checkpointMetadata", checkpoint_metadata),
+    ];
     Arc::new(ArrowSchema::new(
-        (COLUMNS.iter().zip(columns))
-            .map(|(name, fields)| Field::new(*name, Arrow::Struct(fields), true))
+        (actions.iter())
+            .filter_map(|action| columns.iter().find(|(name, _)| name == action))
+            .map(|(name, fields)| Field::new(*name, Arrow::Struct(fields.clone()), true))
             .collect::<Vec<_>>(),
     ))
 }
 
-/// The file actions of the commits since the last checkpoint.
-fn write_since(log: &Log, snapshot: &Snapshot, keep: &Keep, out: &mut Out) -> Result<(), String> {
+/// Calls `write` with the file actions of the commits since the last checkpoint that `keep` keeps.
+fn write_since(
+    log: &Log,
+    snapshot: &Snapshot,
+    keep: &Keep,
+    mut write: impl FnMut(&RecordBatch) -> Result<(), String>,
+) -> Result<(), String> {
     let (mut rows, mut at) = (Rows::default(), 0);
-    each_since(log, snapshot, |f, _| {
+    each_since(log, snapshot, |f| {
         if keep.keeps(&f.key, f.deleted, Some(at)) {
-            rows.push_file(f)?;
+            rows.push_file(f);
             if rows.len() == table::ROWS_PER_BATCH {
-                out.write(&rows.take()?)?;
+                write(&rows.take(&FILES)?)?;
             }
         }
         at += 1;
         Ok(())
     })?;
-    out.write(&rows.take()?)
+    write(&rows.take(&FILES)?)
 }
 
 /// `batch`'s rows the checkpoint keeps.
 fn filtered(batch: RecordBatch, keep: &Keep) -> Result<RecordBatch, String> {
-    let add = batch.column_by_name("add").map(|c| c.as_struct());
-    let remove = batch.column_by_name("remove").map(|c| c.as_struct());
-    let add_keys = add.map(keys).transpose()?;
-    let remove_keys = remove.map(keys).transpose()?;
-    let deleted = remove.and_then(|r| r.column_by_name("deletionTimestamp"));
+    let [add, remove] = ["add", "remove"].map(|name| batch.column_by_name(name).expect("a column of the checkpoint"));
+    let (add_keys, remove_keys) = (keys(add.as_struct()), keys(remove.as_struct()));
+    let deleted = (remove.as_struct().column_by_name("deletionTimestamp"))
+        .expect("a field of a remove")
+        .as_primitive::<Int64Type>();
     let mut mask = BooleanBuilder::with_capacity(batch.num_rows());
     for row in 0..batch.num_rows() {
-        let kept = if let Some(key) = add_keys.as_ref().and_then(|k| k[row].as_deref()) {
+        let kept = if let Some(key) = &add_keys[row] {
             keep.keeps(key, None, None)
-        } else if let Some(key) = remove_keys.as_ref().and_then(|k| k[row].as_deref()) {
-            let at = deleted
-                .filter(|d| d.is_valid(row))
-                .and_then(|d| d.as_primitive_opt::<Int64Type>().map(|d| d.value(row)));
-            keep.keeps(key, at, None)
+        } else if let Some(key) = &remove_keys[row] {
+            keep.keeps(key, deleted.is_valid(row).then(|| deleted.value(row)), None)
         } else {
             false
         };
@@ -606,13 +937,11 @@ fn filtered(batch: RecordBatch, keep: &Keep) -> Result<RecordBatch, String> {
         .map_err(|e| format!("filtering a checkpoint: {e}"))
 }
 
-/// Each row's file key, from a column of `add` or `remove` structs; None where the row holds none.
-fn keys(column: &StructArray) -> Result<Vec<Option<String>>, String> {
-    let actions = actions(column)?;
-    Ok(actions
-        .iter()
+/// Each row's file key, from a checkpoint's column of `add` or `remove` structs; None where the row holds none.
+fn keys(column: &StructArray) -> Vec<Option<String>> {
+    (actions(column).iter())
         .map(|a| a.as_ref().map(|a| file_key(&a.path, a.deletion_vector.as_ref())))
-        .collect())
+        .collect()
 }
 
 /// What a file action names: its file and its deletion vector.
@@ -623,232 +952,79 @@ struct Names {
     deletion_vector: Option<DeletionVector>,
 }
 
-/// Returns what each row names, from a column of `add` or `remove` structs; None when the row holds none.
-fn actions(column: &StructArray) -> Result<Vec<Option<Names>>, String> {
-    let path = column
-        .column_by_name("path")
-        .and_then(|p| p.as_string_opt::<i32>())
-        .ok_or("a file action column has no string path")?;
-    let dv = column.column_by_name("deletionVector").and_then(|d| d.as_struct_opt());
-    let dv_string = |name: &str| {
-        dv.and_then(|d| d.column_by_name(name))
-            .and_then(|c| c.as_string_opt::<i32>())
-    };
-    let (storage, inline) = (dv_string("storageType"), dv_string("pathOrInlineDv"));
-    let offset = dv
-        .and_then(|d| d.column_by_name("offset"))
-        .and_then(|c| c.as_primitive_opt::<Int32Type>());
-    let size = dv
-        .and_then(|d| d.column_by_name("sizeInBytes"))
-        .and_then(|c| c.as_primitive_opt::<Int32Type>());
-    Ok((0..column.len())
+/// Returns what each row names, from a checkpoint's column of `add` or `remove` structs; None when the row holds none.
+fn actions(column: &StructArray) -> Vec<Option<Names>> {
+    let field = |of: &StructArray, name: &str| of.column_by_name(name).expect("a field of the checkpoint").clone();
+    let path = field(column, "path");
+    let path = path.as_string::<i32>();
+    let vectors = field(column, "deletionVector");
+    let vectors = vectors.as_struct();
+    let (storage, inline) = (field(vectors, "storageType"), field(vectors, "pathOrInlineDv"));
+    let (storage, inline) = (storage.as_string::<i32>(), inline.as_string::<i32>());
+    let (offset, size) = (field(vectors, "offset"), field(vectors, "sizeInBytes"));
+    let (offset, size) = (offset.as_primitive::<Int32Type>(), size.as_primitive::<Int32Type>());
+    (0..column.len())
         .map(|row| {
-            if column.is_null(row) || path.is_null(row) {
-                return None;
-            }
-            let dv = match (dv, storage, inline) {
-                (Some(d), Some(s), Some(i)) if d.is_valid(row) => Some(DeletionVector {
-                    storage_type: s.value(row).to_string(),
-                    path_or_inline_dv: i.value(row).to_string(),
-                    offset: offset.filter(|o| o.is_valid(row)).map(|o| o.value(row)),
-                    size_in_bytes: size.filter(|s| s.is_valid(row)).map_or(0, |s| s.value(row)),
-                }),
-                _ => None,
-            };
-            Some(Names {
+            (column.is_valid(row) && path.is_valid(row)).then(|| Names {
                 path: path.value(row).to_string(),
-                deletion_vector: dv,
+                deletion_vector: vectors.is_valid(row).then(|| DeletionVector {
+                    storage_type: storage.value(row).to_string(),
+                    path_or_inline_dv: inline.value(row).to_string(),
+                    offset: offset.is_valid(row).then(|| offset.value(row)),
+                    size_in_bytes: if size.is_valid(row) { size.value(row) } else { 0 },
+                }),
             })
         })
-        .collect())
+        .collect()
 }
 
-/// `values` as one column of type `to`; None and JSON null are null. A key `to` does not name is left out.
-fn to_arrow(values: &[Option<&Value>], to: &Arrow) -> Result<ArrayRef, String> {
-    let present = |v: &&Value| !v.is_null();
-    let wrong = |v: &Value| format!("a file action holds {v} where the protocol has {to}");
-    Ok(match to {
-        Arrow::Utf8 => Arc::new(
-            values
-                .iter()
-                .map(|v| {
-                    v.filter(present)
-                        .map(|v| v.as_str().ok_or_else(|| wrong(v)))
-                        .transpose()
-                })
-                .collect::<Result<StringArray, String>>()?,
-        ),
-        Arrow::Int64 => Arc::new(
-            values
-                .iter()
-                .map(|v| {
-                    v.filter(present)
-                        .map(|v| v.as_i64().ok_or_else(|| wrong(v)))
-                        .transpose()
-                })
-                .collect::<Result<Int64Array, String>>()?,
-        ),
-        Arrow::Int32 => Arc::new(
-            values
-                .iter()
-                .map(|v| {
-                    v.filter(present)
-                        .map(|v| v.as_i64().and_then(|n| i32::try_from(n).ok()).ok_or_else(|| wrong(v)))
-                        .transpose()
-                })
-                .collect::<Result<Int32Array, String>>()?,
-        ),
-        Arrow::Boolean => Arc::new(
-            values
-                .iter()
-                .map(|v| {
-                    v.filter(present)
-                        .map(|v| v.as_bool().ok_or_else(|| wrong(v)))
-                        .transpose()
-                })
-                .collect::<Result<BooleanArray, String>>()?,
-        ),
-        Arrow::Struct(fields) => {
-            let objects: Vec<Option<&Map<String, Value>>> = values
-                .iter()
-                .map(|v| {
-                    v.filter(present)
-                        .map(|v| v.as_object().ok_or_else(|| wrong(v)))
-                        .transpose()
-                })
-                .collect::<Result<_, String>>()?;
-            let children = fields
-                .iter()
-                .map(|f| {
-                    let child: Vec<Option<&Value>> = objects.iter().map(|o| o.and_then(|o| o.get(f.name()))).collect();
-                    to_arrow(&child, f.data_type())
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            let nulls = NullBuffer::from(objects.iter().map(Option::is_some).collect::<Vec<_>>());
-            Arc::new(StructArray::new(fields.clone(), children, Some(nulls)))
-        }
-        Arrow::Map(entry, sorted) => {
-            let Arrow::Struct(kv) = entry.data_type() else {
-                unreachable!("a map's entries are a struct")
-            };
-            let mut offsets = vec![0i32];
-            let (mut keys, mut items): (Vec<Option<&str>>, Vec<Option<&Value>>) = (Vec::new(), Vec::new());
-            let mut valid = Vec::with_capacity(values.len());
-            for v in values {
-                let object = v
-                    .filter(present)
-                    .map(|v| v.as_object().ok_or_else(|| wrong(v)))
-                    .transpose()?;
-                for (k, item) in object.into_iter().flatten() {
-                    keys.push(Some(k));
-                    items.push(Some(item));
-                }
-                offsets.push(keys.len() as i32);
-                valid.push(object.is_some());
+/// Each row of `array` as JSON. A null field of a struct is left out, and a null value of a map is kept.
+pub(crate) fn to_json(array: &ArrayRef) -> Result<Vec<Value>, String> {
+    fn without_nulls(value: &mut Value, ty: &Arrow) {
+        if let (Value::Object(object), Arrow::Struct(fields)) = (value, ty) {
+            object.retain(|_, value| !value.is_null());
+            for field in fields {
+                object
+                    .get_mut(field.name())
+                    .into_iter()
+                    .for_each(|v| without_nulls(v, field.data_type()));
             }
-            let entries = StructArray::new(
-                kv.clone(),
-                vec![Arc::new(StringArray::from(keys)), to_arrow(&items, kv[1].data_type())?],
-                None,
-            );
-            Arc::new(MapArray::new(
-                entry.clone(),
-                OffsetBuffer::new(offsets.into()),
-                entries,
-                Some(NullBuffer::from(valid)),
-                *sorted,
-            ))
         }
-        Arrow::List(item) => {
-            let mut offsets = vec![0i32];
-            let mut items: Vec<Option<&Value>> = Vec::new();
-            let mut valid = Vec::with_capacity(values.len());
-            for v in values {
-                let array = v
-                    .filter(present)
-                    .map(|v| v.as_array().ok_or_else(|| wrong(v)))
-                    .transpose()?;
-                items.extend(array.into_iter().flatten().map(Some));
-                offsets.push(items.len() as i32);
-                valid.push(array.is_some());
-            }
-            Arc::new(ListArray::new(
-                item.clone(),
-                OffsetBuffer::new(offsets.into()),
-                to_arrow(&items, item.data_type())?,
-                Some(NullBuffer::from(valid)),
-            ))
-        }
-        other => unreachable!("the checkpoint schema holds no {other}"),
-    })
-}
-
-/// Row `row` of `array` as JSON. A null field of a struct is left out.
-pub(crate) fn to_json(array: &ArrayRef, row: usize) -> Result<Value, String> {
-    if array.is_null(row) {
-        return Ok(Value::Null);
     }
-    Ok(match array.data_type() {
-        Arrow::Utf8 => json!(array.as_string::<i32>().value(row)),
-        Arrow::LargeUtf8 => json!(array.as_string::<i64>().value(row)),
-        Arrow::Boolean => json!(array.as_boolean().value(row)),
-        Arrow::Int8 => json!(array.as_primitive::<arrow_array::types::Int8Type>().value(row)),
-        Arrow::Int16 => json!(array.as_primitive::<arrow_array::types::Int16Type>().value(row)),
-        Arrow::Int32 => json!(array.as_primitive::<Int32Type>().value(row)),
-        Arrow::Int64 => json!(array.as_primitive::<Int64Type>().value(row)),
-        Arrow::Struct(_) => {
-            let s = array.as_struct();
-            let mut object = Map::new();
-            for (field, column) in s.fields().iter().zip(s.columns()) {
-                if column.is_valid(row) {
-                    object.insert(field.name().clone(), to_json(column, row)?);
-                }
-            }
-            Value::Object(object)
-        }
-        Arrow::Map(..) => {
-            let m = array.as_map();
-            let entries = m.value(row);
-            let (keys, items) = (entries.column(0), entries.column(1));
-            let mut object = Map::new();
-            for i in 0..entries.len() {
-                let Value::String(key) = to_json(keys, i)? else {
-                    return Err(format!("a checkpoint's map has a key of type {}", keys.data_type()));
-                };
-                object.insert(key, to_json(items, i)?);
-            }
-            Value::Object(object)
-        }
-        Arrow::List(_) => {
-            let item = array.as_list::<i32>().value(row);
-            Value::Array((0..item.len()).map(|i| to_json(&item, i)).collect::<Result<_, _>>()?)
-        }
-        other => {
-            return Err(format!(
-                "a checkpoint holds a column of type {other}, which Smeltr does not read"
-            ));
-        }
-    })
+    (to_text(array, true)?.into_iter())
+        .map(|text| {
+            let mut value = serde_json::from_str(text.as_deref().unwrap_or("null")).map_err(|e| e.to_string())?;
+            without_nulls(&mut value, array.data_type());
+            Ok(value)
+        })
+        .collect()
+}
+
+/// Each row of `array` as JSON text; None for a null row. A null in a struct or a map is left out unless `nulls`.
+fn to_text(array: &ArrayRef, nulls: bool) -> Result<Vec<Option<String>>, String> {
+    let unread = |e: ArrowError| format!("checkpoint contains an unsupported column type: {e}");
+    let field = Arc::new(Field::new("value", array.data_type().clone(), true));
+    let options = EncoderOptions::default().with_explicit_nulls(nulls);
+    let mut encoder = make_encoder(&field, array, &options).map_err(unread)?;
+    let mut text = |row| {
+        let mut json = Vec::new();
+        encoder.encode(row, &mut json);
+        String::from_utf8(json).expect("JSON is UTF-8")
+    };
+    Ok((0..array.len())
+        .map(|row| array.is_valid(row).then(|| text(row)))
+        .collect())
 }
 
 /// The actions of a Parquet top-level checkpoint, but for its file actions.
 pub(crate) fn top_level(log: &Log, name: &str, size: u64) -> Result<Vec<Action>, String> {
-    const ROOTS: [&str; 6] = [
-        "protocol",
-        "metaData",
-        "txn",
-        "domainMetadata",
-        "sidecar",
-        "checkpointMetadata",
-    ];
     let mut actions = Vec::new();
-    let roots = |f: &Field| ROOTS.contains(&f.name().as_str());
+    let roots = |f: &Field| TOP_LEVEL.contains(&f.name().as_str());
     table::for_each_batch(log.objects(), &log.path(name)?, size, roots, |batch| {
+        let batch = conformed(&batch, schema_of(&TOP_LEVEL))?;
         for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
-            for row in (0..batch.num_rows()).filter(|&row| column.is_valid(row)) {
-                let mut object = Map::new();
-                object.insert(field.name().clone(), to_json(column, row)?);
-                actions.push(Action::parse(&Value::Object(object).to_string())?);
+            for action in to_json(column)?.into_iter().filter(|action| !action.is_null()) {
+                actions.push(Action::parse(&json!({field.name(): action}).to_string())?);
             }
         }
         Ok(())
@@ -893,10 +1069,33 @@ fn retention_ms(metadata: &Metadata, key: &str) -> Result<Option<i64>, String> {
     Ok(Some(total))
 }
 
+/// Deletes the sidecars that no checkpoint in the log names, but for those that were less than a day old at the last
+/// midnight UTC, which may belong to a checkpoint still being written
+/// (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#metadata-cleanup).
+pub(crate) fn sweep_sidecars(log: &Log, fit: &Fit) -> Result<usize, String> {
+    let Snapshot { protocol, metadata, .. } = fit.snapshot();
+    if !protocol.reads("v2Checkpoint") || metadata.flag("delta.enableExpiredLogCleanup") == Some(false) {
+        return Ok(0);
+    }
+    let (mut named, mut held) = (HashSet::new(), log.grant());
+    each_sidecar(log, |sidecar| {
+        let key = log.path(&sidecar_name(&sidecar.path))?;
+        let len = key.as_ref().len();
+        if named.insert(key) {
+            held.take_more(len)?;
+        }
+        Ok(())
+    })?;
+    let since_midnight = now_millis().rem_euclid(DAY_MS);
+    // `rem_euclid` never gives a negative number, so the cast to u64 is exact.
+    let before = SystemTime::now() - Duration::from_millis((since_midnight + DAY_MS) as u64);
+    table::sweep(log.objects(), &[log.path(SIDECARS)?], |key| named.contains(key), before)
+}
+
 /// Deletes the log entries that are older than the table's log retention and before the newest checkpoint, as the
 /// Delta protocol says (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#metadata-cleanup). `newest` is the
-/// table's newest checkpoint. A V2 checkpoint's sidecars are left to the writer that wrote them. Err when the log
-/// cannot be listed, an entry cannot be deleted, or the table's log retention is not a duration it reads.
+/// table's newest checkpoint. `sweep_sidecars` deletes a V2 checkpoint's sidecars. Err when the log cannot be listed,
+/// an entry cannot be deleted, or the table's log retention is not a duration it reads.
 pub(crate) fn clean(log: &Log, fit: &Fit, now: i64) -> Result<(), String> {
     let (metadata, Some(newest)) = (&fit.snapshot().metadata, &fit.snapshot().checkpoint) else {
         return Ok(());
@@ -931,9 +1130,10 @@ pub(crate) fn clean(log: &Log, fit: &Fit, now: i64) -> Result<(), String> {
     Ok(())
 }
 
-/// A sidecar action's path as its name under `_sidecars/`: the protocol encourages the bare name, and allows more.
-fn sidecar_name(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
+/// The name under `_delta_log/` of the sidecar at an action's `path`: the protocol encourages the bare name of its
+/// file there, and allows more.
+pub(super) fn sidecar_name(path: &str) -> String {
+    format!("{SIDECARS}/{}", path.rsplit('/').next().unwrap_or(path))
 }
 
 /// The last version an entry of the log holds: a commit's, a checkpoint's or a checksum's own, and a compacted
@@ -956,6 +1156,8 @@ pub(crate) mod tests {
     use std::time::Duration;
 
     use arrow_array::builder::{ListBuilder, StringBuilder};
+    use arrow_array::{BinaryArray, Date32Array, Decimal128Array, Int32Array, Int64Array, TimestampMillisecondArray};
+    use arrow_buffer::NullBuffer;
     use futures_util::StreamExt;
     use object_store::path::Path;
     use object_store::{ObjectStore, ObjectStoreExt};
@@ -968,6 +1170,16 @@ pub(crate) mod tests {
     use tokio_util::bytes::Bytes;
 
     const ME: &str = "me";
+
+    /// [`super::write`] for a destination that compresses with snappy.
+    fn write(log: &Log, snapshot: &Snapshot) -> Result<Checkpoint, String> {
+        super::write(log, snapshot, Compression::Snappy)
+    }
+
+    /// [`super::write_split`] for a destination that compresses with snappy.
+    fn write_split(log: &Log, snapshot: &Snapshot, group_bytes: usize) -> Result<Checkpoint, String> {
+        super::write_split(log, snapshot, Compression::Snappy, group_bytes)
+    }
 
     fn table() -> (Arc<FakeStore>, Log) {
         let store = Arc::new(FakeStore::default());
@@ -984,7 +1196,6 @@ pub(crate) mod tests {
                 runtime,
                 stall_after: Duration::from_secs(5),
                 memory,
-                room: None,
             },
             "t",
         )
@@ -1050,6 +1261,17 @@ pub(crate) mod tests {
         Snapshot::load(log, ME).unwrap().unwrap()
     }
 
+    /// How many file actions the commits since `snapshot`'s checkpoint have.
+    fn actions_since(log: &Log, snapshot: &Snapshot) -> usize {
+        let mut read = 0;
+        each_since(log, snapshot, |_| {
+            read += 1;
+            Ok(())
+        })
+        .unwrap();
+        read
+    }
+
     /// Each row of a Parquet file as the action it holds, `{"add": ...}` or `{"remove": ...}`.
     fn parquet_rows(bytes: Bytes) -> Vec<Value> {
         let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
@@ -1058,23 +1280,19 @@ pub(crate) mod tests {
             .unwrap();
         let mut rows = Vec::new();
         for batch in reader {
-            let batch = batch.unwrap();
-            for row in 0..batch.num_rows() {
-                for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
-                    if column.is_valid(row) {
-                        let mut object = Map::new();
-                        object.insert(field.name().clone(), to_json(column, row).unwrap());
-                        rows.push(Value::Object(object));
-                    }
-                }
-            }
+            // Each row as an object of the one action it holds.
+            let row: ArrayRef = Arc::new(StructArray::from(batch.unwrap()));
+            rows.extend(to_json(&row).unwrap());
         }
         rows
     }
 
-    /// Each row of the checkpoint's file, as the action it holds.
+    /// Each row of the checkpoint's file and of its sidecars, as the action it has.
     fn file_rows(log: &Log, checkpoint: &Checkpoint) -> Vec<Value> {
-        parquet_rows(log.get(&checkpoint.files[0].name).unwrap().unwrap().0)
+        let sidecars = checkpoint.sidecars.iter().map(|s| sidecar_name(&s.path));
+        (std::iter::once(checkpoint.files[0].name.clone()).chain(sidecars))
+            .flat_map(|name| parquet_rows(log.get(&name).unwrap().unwrap().0))
+            .collect()
     }
 
     /// The checkpoint's file actions as `add <path>` or `remove <path>`, in order.
@@ -1095,9 +1313,13 @@ pub(crate) mod tests {
             let (kind, action) = line.as_object().unwrap().iter().next().unwrap();
             rows.push(kind, action.clone());
         }
-        let batch = rows.take().unwrap();
+        put_batch(log, name, &rows.take(&COLUMNS).unwrap())
+    }
+
+    /// A Parquet file of `batch`, put at `name`.
+    fn put_batch(log: &Log, name: &str, batch: &RecordBatch) -> Entry {
         let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
-        writer.write(&batch).unwrap();
+        writer.write(batch).unwrap();
         let bytes = writer.into_inner().unwrap();
         let size = bytes.len() as u64;
         log.put(name, bytes).unwrap();
@@ -1119,6 +1341,16 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn z85_writes_what_it_reads_and_fills_the_last_four_bytes() {
+        // The first is the encoding's own example, and the second is from an example bound in the Delta protocol.
+        let hello = [0x86, 0x4F, 0xD2, 0x6F, 0xB5, 0x59, 0xF7, 0x5B];
+        assert_eq!(to_z85(hello.to_vec()), "HelloWorld");
+        let bound = "0S&u501fk+ze0(tB98CpzF6vU0rJl95HpNdvjbtatpi(cu0wW^";
+        assert_eq!(to_z85(z85(bound).unwrap()), bound);
+        assert_eq!(z85(&to_z85(vec![1, 2, 3, 4, 5])), Some(vec![1, 2, 3, 4, 5, 0, 0, 0]));
+    }
+
+    #[test]
     fn a_checkpoint_is_due_once_a_multiple_of_the_interval_passes_since_the_newest_and_never_at_version_0() {
         let (_, log) = table();
         create(&log, &[], &[]);
@@ -1134,10 +1366,10 @@ pub(crate) mod tests {
             due(&snapshot)
         };
         assert!(!due_at(&[], None, 0));
-        assert!(!due_at(&[], None, 9));
-        assert!(due_at(&[], None, 10));
-        assert!(!due_at(&[], Some(10), 19));
-        assert!(due_at(&[], Some(10), 20));
+        assert!(!due_at(&[], None, 99));
+        assert!(due_at(&[], None, 100));
+        assert!(!due_at(&[], Some(100), 199));
+        assert!(due_at(&[], Some(100), 200));
         let three = [("delta.checkpointInterval", "3")];
         assert!(!due_at(&three, None, 2));
         assert!(due_at(&three, None, 3));
@@ -1146,7 +1378,7 @@ pub(crate) mod tests {
         assert!(due_at(&three, None, 4));
         assert!(due_at(&[("delta.checkpointInterval", "1")], None, 1));
         let nonsense = [("delta.checkpointInterval", "0")];
-        assert!(due_at(&nonsense, None, 10));
+        assert!(due_at(&nonsense, None, 100));
         assert!(!due_at(&nonsense, None, 3));
     }
 
@@ -1218,7 +1450,7 @@ pub(crate) mod tests {
         assert_eq!(reloaded.metadata, snapshot.metadata);
         assert_eq!(reloaded.txns, snapshot.txns);
         assert_eq!(reloaded.domains, snapshot.domains);
-        assert!(reloaded.since.actions.is_empty());
+        assert_eq!(actions_since(&log, &reloaded), 0);
     }
 
     #[test]
@@ -1284,49 +1516,37 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_commit_read_again_is_streamed_not_held_whole() {
+    fn a_commit_is_streamed_not_held_whole() {
         let (store, log) = table();
         create(&log, &[], &[]);
         let lines: Vec<Value> = (0..1000).map(|i| add(&format!("p{i}"))).collect();
         commit(&log, 1, &lines);
-        let mut spilled = load(&log);
-        spilled.since.spilled = true;
-        spilled.since.actions.clear();
+        let snapshot = load(&log);
         // Room to read the commit, but not to hold its actions as well: twice the commit's size.
         let room = 2 * lines.iter().map(|l| l.to_string().len() + 1).sum::<usize>();
         let log = on(&store, crate::memory_bank::MemoryBank::new(room).open(room));
-        let mut read = 0;
 
-        each_since(&log, &spilled, |_, _| {
-            read += 1;
-            Ok(())
-        })
-        .unwrap();
-
-        assert_eq!(read, 1000);
+        assert_eq!(actions_since(&log, &snapshot), 1000);
     }
 
     #[test]
-    fn a_commit_the_actions_held_since_the_checkpoint_leave_no_memory_for_is_read_once_they_are_let_go() {
+    fn a_table_is_read_in_less_memory_than_its_commits_since_the_checkpoint_take() {
         let (store, log) = table();
         create(&log, &[], &[]);
-        let held: Vec<Value> = (0..1000).map(|i| add(&format!("a{i}"))).collect();
-        commit(&log, 1, &held);
-        let room = 4 * held.iter().map(|l| l.to_string().len() + 1).sum::<usize>();
+        let lines: Vec<Value> = (0..1000).map(|i| add(&format!("a{i}"))).collect();
+        commit(&log, 1, &lines);
+        // Room to read one of the commits, but not to hold what two of them add.
+        let room = 2 * lines.iter().map(|l| l.to_string().len() + 1).sum::<usize>();
         let account = crate::memory_bank::MemoryBank::new(room).open(room);
         let small = on(&store, account.clone());
         let mut snapshot = Snapshot::load(&small, "w").unwrap().unwrap();
-        assert!(!snapshot.since.spilled);
-        // Larger than the room the held actions leave, smaller than the room.
-        let line = add("b0000").to_string().len() + 1;
-        let next: Vec<Value> = (0..(room - account.held()) / line + 100)
-            .map(|i| add(&format!("b{i:04}")))
-            .collect();
-        assert!(next.len() * line < room);
-        commit(&log, 2, &next);
+        commit(&log, 2, &lines);
+        commit(&log, 3, &lines);
 
-        assert_eq!(snapshot.advance(&small), Ok(1));
-        assert!(snapshot.since.spilled);
+        assert_eq!(snapshot.advance(&small), Ok(2));
+
+        assert_eq!(account.held(), 0);
+        assert_eq!(actions_since(&small, &snapshot), 3000);
     }
 
     #[test]
@@ -1413,7 +1633,7 @@ pub(crate) mod tests {
         // A file added after the checkpoint is named only by the commit since.
         commit(&log, 2, &[add("later.parquet")]);
         let snapshot = load(&log);
-        assert_eq!(snapshot.since.actions.len(), 1);
+        assert_eq!(actions_since(&log, &snapshot), 1);
         assert_eq!(
             sweep(&log, &root, &Fit::of(load(&log)).unwrap()),
             Ok(0),
@@ -1513,6 +1733,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_checkpoints_actions_of_a_field_not_known_are_read_without_it() {
+        let (_, log) = table();
+        let parts: Vec<(&str, ArrayRef)> = vec![
+            ("appId", Arc::new(StringArray::from(vec![ME]))),
+            ("version", Arc::new(Int64Array::from(vec![1]))),
+            ("unknown", Arc::new(TimestampMillisecondArray::from(vec![1]))),
+        ];
+        let txns = StructArray::try_from(parts).unwrap();
+        let batch = RecordBatch::try_from_iter([("txn", Arc::new(txns) as ArrayRef)]).unwrap();
+        let file = put_batch(&log, "theirs.parquet", &batch);
+
+        let actions = top_level(&log, &file.name, file.size).unwrap();
+
+        assert!(
+            matches!(&actions[..], [Action::Txn(t)] if t.app_id == ME && t.version == 1),
+            "{actions:?}"
+        );
+    }
+
+    #[test]
     fn a_file_added_and_removed_since_the_last_checkpoint_leaves_only_its_remove() {
         let (_, log) = table();
         create(&log, &[], &["a0", "x"]);
@@ -1526,7 +1766,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn commits_read_again_when_too_many_to_hold_give_the_checkpoint_the_held_actions_would() {
+    fn a_checkpoint_after_another_has_what_the_commits_since_left() {
         let (_, log) = table();
         create(&log, &[], &["a0", "b0"]);
         ours(&log, 1, &["a1"]);
@@ -1534,19 +1774,11 @@ pub(crate) mod tests {
         commit(&log, 2, &[remove("a0", now_millis()), add("c2")]);
         ours(&log, 3, &["a3"]);
         commit(&log, 4, &[remove("c2", now_millis())]);
-        let held = load(&log);
-        assert!(!held.since.spilled);
-        let mut spilled = load(&log);
-        spilled.since.spilled = true;
-        spilled.since.actions.clear();
 
-        let from_held = write(&log, &held).unwrap();
-        let held_rows = file_rows(&log, &from_held);
-        let from_commits = write(&log, &spilled).unwrap();
+        let checkpoint = write(&log, &load(&log)).unwrap();
 
-        assert_eq!(file_rows(&log, &from_commits), held_rows);
         assert_eq!(
-            named(&log, &from_held),
+            named(&log, &checkpoint),
             ["add b0", "add a1", "remove a0", "add a3", "remove c2"]
         );
     }
@@ -1586,37 +1818,419 @@ pub(crate) mod tests {
         );
     }
 
+    /// Each sidecar of `checkpoint`: its path, and the paths of its file actions.
+    fn in_sidecars(log: &Log, checkpoint: &Checkpoint) -> Vec<(String, Vec<String>)> {
+        let paths = |row: &Value| {
+            let action = row.as_object().unwrap().values().next().unwrap();
+            action["path"].as_str().unwrap().to_string()
+        };
+        (checkpoint.sidecars.iter())
+            .map(|s| {
+                let rows = parquet_rows(log.get(&sidecar_name(&s.path)).unwrap().unwrap().0);
+                (s.path.clone(), rows.iter().map(paths).collect())
+            })
+            .collect()
+    }
+
+    const V2: (&str, &str) = ("delta.checkpointPolicy", "v2");
+
     #[test]
-    fn a_checkpoints_add_of_another_shape_is_carried_by_its_fields_names() {
+    fn a_table_that_asks_for_v2_checkpoints_has_its_file_actions_in_sidecars() {
         let (_, log) = table();
-        let add_type = Arrow::Struct(Fields::from(vec![
-            Field::new("size", Arrow::Int32, true),
-            Field::new("path", Arrow::Utf8, true),
-            Field::new(
-                "stats_parsed",
-                Arrow::Struct(Fields::from(vec![Field::new("numRecords", Arrow::Int64, true)])),
-                true,
-            ),
-        ]));
-        let adds = to_arrow(
-            &[Some(
-                &json!({"size": 3, "path": "p0", "stats_parsed": {"numRecords": 2}}),
-            )],
-            &add_type,
-        )
-        .unwrap();
-        let theirs = RecordBatch::try_new(
-            Arc::new(ArrowSchema::new(vec![Field::new("add", add_type, true)])),
-            vec![adds],
-        )
-        .unwrap();
-        let mut out = Out::new(&log, "x.parquet").unwrap();
+        create(&log, &[V2], &["a0"]);
+        commit(&log, 1, &[remove("r1", now_millis())]);
+        ours(&log, 2, &["a2"]);
 
-        out.write_files(theirs).unwrap();
-        out.finish().unwrap();
+        let checkpoint = write(&log, &load(&log)).unwrap();
 
-        let rows = parquet_rows(log.get("x.parquet").unwrap().unwrap().0);
-        assert_eq!(rows, [json!({"add": {"size": 3, "path": "p0"}})]);
+        let name = "00000000000000000002.checkpoint.parquet";
+        assert_eq!(checkpoint.files[0].name, name);
+        let top = parquet_rows(log.get(name).unwrap().unwrap().0);
+        let kinds: Vec<&String> = top.iter().flat_map(|row| row.as_object().unwrap().keys()).collect();
+        assert_eq!(kinds, ["checkpointMetadata", "protocol", "metaData", "txn", "sidecar"]);
+        assert_eq!(top[0], json!({"checkpointMetadata": {"version": 2}}));
+        let sidecar = &checkpoint.sidecars[0];
+        let size = log.get(&sidecar_name(&sidecar.path)).unwrap().unwrap().0.len() as i64;
+        assert_eq!(top[4]["sidecar"]["path"], json!(sidecar.path));
+        assert_eq!(top[4]["sidecar"]["sizeInBytes"], json!(size));
+        let paths = ["a0", "r1", "a2"].map(str::to_string).to_vec();
+        assert_eq!(in_sidecars(&log, &checkpoint), [(sidecar.path.clone(), paths)]);
+        let last: Value = serde_json::from_slice(&log.get("_last_checkpoint").unwrap().unwrap().0).unwrap();
+        let bytes = checkpoint.files[0].size as i64 + size;
+        assert_eq!(last, json!({"version": 2, "size": 8, "sizeInBytes": bytes}));
+        assert_eq!(load(&log).checkpoint.unwrap().sidecars, checkpoint.sidecars);
+    }
+
+    #[test]
+    fn a_table_without_the_v2_feature_or_without_the_v2_policy_has_a_classic_checkpoint() {
+        for (feature, config) in [
+            (false, &[V2][..]),
+            (true, &[]),
+            (true, &[("delta.checkpointPolicy", "classic")]),
+        ] {
+            let (_, log) = table();
+            create(&log, config, &["a0"]);
+            let mut snapshot = load(&log);
+            if !feature {
+                snapshot.protocol.reader_features = None;
+            }
+
+            let checkpoint = write(&log, &snapshot).unwrap();
+
+            assert!(checkpoint.sidecars.is_empty());
+            let rows = file_rows(&log, &checkpoint);
+            assert!(rows.iter().all(|row| row.get("checkpointMetadata").is_none()));
+            assert_eq!(named(&log, &checkpoint), ["add a0"]);
+        }
+    }
+
+    #[test]
+    fn a_full_sidecar_with_no_change_is_kept_and_the_others_are_written_again() {
+        let (_, log) = table();
+        // Each sidecar is full after its first batch.
+        let write = |version| {
+            let checkpoint = write_split(&log, &load(&log), 1).unwrap();
+            assert_eq!(checkpoint.version, version);
+            in_sidecars(&log, &checkpoint)
+        };
+        create(&log, &[V2], &["a0", "b0"]);
+        let first = write(0);
+        ours(&log, 1, &["a1"]);
+        let second = write(1);
+        commit(&log, 2, &[remove("b0", now_millis())]);
+        let third = write(2);
+
+        assert_eq!(second[0], first[0]);
+        assert_eq!(second[1].1, ["a1"]);
+        assert_eq!(third[0], second[1]);
+        assert_eq!(third[1].1, ["a0"]);
+        assert_eq!(third[2].1, ["b0"]);
+        let last: Value = serde_json::from_slice(&log.get("_last_checkpoint").unwrap().unwrap().0).unwrap();
+        // Four actions of the table's state, three sidecars and the three file actions in them.
+        assert_eq!(last["size"], 10);
+
+        let merged = super::write(&log, &load(&log), Compression::Snappy).unwrap();
+        assert_eq!(merged.sidecars.len(), 1, "small sidecars are merged");
+        assert_eq!(named(&log, &merged), ["add a1", "add a0", "remove b0"]);
+    }
+
+    #[test]
+    fn a_full_sidecar_with_typed_statistics_and_partition_values_of_any_type_is_kept() {
+        let (_, log) = table();
+        let mut a1 = add_with(
+            "a1",
+            Some(&json!({"numRecords": 1, "minValues": {"col-n": 1, "col-price": 1.5,
+            "col-at": "2026-01-01T00:00:00.000Z", "col-s": {"col-x": 1}}})),
+        );
+        a1["add"]["partitionValues"] = json!({"col-day": "2026-01-01"});
+        create_typed(&log, &[V2, ("delta.checkpoint.writeStatsAsStruct", "true")], &[a1]);
+        let first = write_split(&log, &load(&log), 1).unwrap();
+        ours(&log, 1, &[]);
+
+        let second = write_split(&log, &load(&log), 1).unwrap();
+
+        let typed = &file_rows(&log, &second)[5]["add"]["stats_parsed"]["minValues"];
+        assert!(typed["col-at"].is_string(), "{typed}");
+        assert_eq!((second.version, second.sidecars), (1, first.sidecars));
+    }
+
+    #[test]
+    fn a_sidecar_with_statistics_in_another_form_is_written_again() {
+        let (_, log) = table();
+        let stats = json!({"numRecords": 1});
+        create(&log, &[V2], &[]);
+        commit(&log, 1, &[add_with("a1", Some(&stats))]);
+        let first = write_split(&log, &load(&log), 1).unwrap();
+        let config = [V2, ("delta.checkpoint.writeStatsAsStruct", "true")];
+        commit(&log, 2, &[json!({"metaData": metadata_json(&config)})]);
+
+        let second = write_split(&log, &load(&log), 1).unwrap();
+
+        assert_ne!(second.sidecars, first.sidecars);
+        let rows = file_rows(&log, &second);
+        assert_eq!(rows.last().unwrap()["add"]["stats_parsed"], stats);
+    }
+
+    #[test]
+    fn a_sidecar_no_checkpoint_names_is_deleted_a_day_after_the_midnight_that_follows_it() {
+        let keep_log = ("delta.enableExpiredLogCleanup", "false");
+        for (config, days, deleted) in [(&[V2][..], 1, false), (&[V2], 2, true), (&[V2, keep_log], 2, false)] {
+            let (store, log) = table();
+            create(&log, config, &["a0"]);
+            let fit = Fit::of(load(&log)).unwrap();
+            let checkpoint = write(&log, fit.snapshot()).unwrap();
+            let theirs = put_parquet(&log, &sidecar_name("theirs.parquet"), &[add("a0")]);
+            let lines = [
+                json!({"checkpointMetadata": {"version": 0}}),
+                json!({"sidecar": {"path": "theirs.parquet", "sizeInBytes": theirs.size, "modificationTime": 1}}),
+            ];
+            let body: Vec<String> = lines.iter().map(Value::to_string).collect();
+            let uuid_named = "00000000000000000000.checkpoint.80a083e8-7026-4e79-81be-64bd76c43a11.json";
+            log.put(uuid_named, body.join("\n").into_bytes()).unwrap();
+            put_parquet(&log, &sidecar_name("orphan.parquet"), &[add("a0")]);
+            put_parquet(&log, "_sidecars_backup/x.parquet", &[add("a0")]);
+            for name in listing(&log) {
+                store.aged.lock().insert(log.path(&name).unwrap().to_string(), days);
+            }
+
+            assert_eq!(sweep_sidecars(&log, &fit), Ok(deleted as usize));
+
+            let left = listing(&log);
+            assert!(left.contains(&"_sidecars_backup/x.parquet".to_string()));
+            assert_eq!(
+                !left.contains(&sidecar_name("orphan.parquet")),
+                deleted,
+                "{config:?} {days}"
+            );
+            assert!(left.contains(&theirs.name));
+            assert!(left.contains(&sidecar_name(&checkpoint.sidecars[0].path)));
+        }
+    }
+
+    /// The commit that makes a table whose checkpoints hold statistics as `config` says. It is partitioned by `day`,
+    /// and the log maps its columns to physical names.
+    fn create_typed(log: &Log, config: &[(&str, &str)], adds: &[Value]) {
+        let field = |id: usize, name: &str, ty: Value| {
+            json!({"name": name, "type": ty, "nullable": true, "metadata": {
+                "delta.columnMapping.id": id, "delta.columnMapping.physicalName": format!("col-{name}")}})
+        };
+        let inner = json!({"type": "struct", "fields": [field(1, "x", json!("integer"))]});
+        let fields = [
+            field(2, "day", json!("date")),
+            field(3, "n", json!("long")),
+            field(4, "at", json!("timestamp")),
+            field(5, "price", json!("decimal(10,2)")),
+            field(6, "ok", json!("boolean")),
+            field(7, "s", inner),
+        ];
+        let mut metadata = metadata_json(config);
+        metadata["schemaString"] = json!(json!({"type": "struct", "fields": fields}).to_string());
+        metadata["partitionColumns"] = json!(["day"]);
+        metadata["configuration"]["delta.columnMapping.mode"] = json!("name");
+        let mut protocol = protocol();
+        for features in ["readerFeatures", "writerFeatures"] {
+            let features = protocol["protocol"][features].as_array_mut().unwrap();
+            features.push(json!("columnMapping"));
+        }
+        let lines = [protocol, json!({"metaData": metadata}), txn(ME, 0)];
+        commit(log, 0, &[&lines[..], adds].concat());
+    }
+
+    /// An add of `path` with `stats`, on the first day of 2026.
+    fn add_with(path: &str, stats: Option<&Value>) -> Value {
+        let mut add = add(path);
+        add["add"]["partitionValues"] = json!({"col-day": "2026-01-01"});
+        if let Some(stats) = stats {
+            add["add"]["stats"] = json!(stats.to_string());
+        }
+        add
+    }
+
+    /// Statistics of a file of the table `create_typed` makes, as a checkpoint's `stats_parsed` reads as JSON.
+    fn typed_statistics() -> Value {
+        let bounds = |n: i64, at: &str| json!({"col-n": n, "col-at": at, "col-price": 12.5, "col-s": {"col-x": n}});
+        json!({
+            "numRecords": 3,
+            "tightBounds": true,
+            "minValues": bounds(1, "2026-01-01T00:00:00Z"),
+            "maxValues": bounds(2, "2026-01-01T00:00:00.001Z"),
+            "nullCount": {"col-n": 0, "col-at": 1, "col-price": 0, "col-ok": 2, "col-s": {"col-x": 0}},
+        })
+    }
+
+    #[test]
+    fn a_checkpoint_holds_statistics_as_the_table_says_and_the_next_one_carries_them() {
+        let forms = [
+            (None, None),
+            (Some("true"), Some("true")),
+            (Some("false"), Some("true")),
+            (Some("false"), None),
+        ];
+        for (as_json, as_struct) in forms {
+            let config: Vec<(&str, &str)> = [
+                ("delta.checkpoint.writeStatsAsJson", as_json),
+                ("delta.checkpoint.writeStatsAsStruct", as_struct),
+            ]
+            .into_iter()
+            .filter_map(|(key, value)| Some((key, value?)))
+            .collect();
+            let (_, log) = table();
+            let stats = typed_statistics();
+            create_typed(
+                &log,
+                &config,
+                &[add_with("with", Some(&stats)), add_with("without", None)],
+            );
+            let mut snapshot = load(&log);
+
+            for round in ["from the log", "from the checkpoint before"] {
+                let checkpoint = write(&log, &snapshot).unwrap();
+                let rows = file_rows(&log, &checkpoint);
+                let adds: Vec<&Value> = rows.iter().filter_map(|row| row.get("add")).collect();
+                let case = format!("{config:?} {round}");
+                let (json, typed) = (as_json != Some("false"), as_struct.is_some());
+                let held = |of: &Value| serde_json::from_str::<Value>(of.as_str()?).ok();
+                assert_eq!(held(&adds[0]["stats"]), json.then(|| stats.clone()), "{case}");
+                assert_eq!(adds[0].get("stats_parsed"), typed.then_some(&stats), "{case}");
+                let day = json!({"col-day": "2026-01-01"});
+                for add in &adds {
+                    assert_eq!(add.get("partitionValues_parsed"), typed.then_some(&day), "{case}");
+                }
+                assert_eq!(
+                    (adds[1].get("stats"), adds[1].get("stats_parsed")),
+                    (None, None),
+                    "{case}"
+                );
+
+                snapshot.checkpoint = Some(checkpoint);
+                let mut live = Vec::new();
+                for_each_live(&log, &snapshot, |file, add| {
+                    live.push((file.path, held(&add["stats"])));
+                    Ok(())
+                })
+                .unwrap();
+                let read = (json || typed).then(|| stats.clone());
+                assert_eq!(
+                    live,
+                    [("with".to_string(), read), ("without".to_string(), None)],
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_boolean_columns_typed_statistics_are_its_null_count_alone() {
+        let (_, log) = table();
+        create_typed(&log, &[], &[]);
+        let fields = schema::typed_fields(&load(&log)).unwrap();
+        let Arrow::Struct(statistics) = fields.last().unwrap().data_type() else {
+            panic!("the statistics are a struct")
+        };
+        let of_ok: Vec<_> = (statistics.iter())
+            .filter(|s| matches!(s.data_type(), Arrow::Struct(columns) if columns.find("col-ok").is_some()))
+            .map(|s| s.name().as_str())
+            .collect();
+        assert_eq!(of_ok, ["nullCount"]);
+    }
+
+    #[test]
+    fn a_statistic_or_partition_value_not_of_its_columns_type_leaves_only_that_one_out() {
+        let (_, log) = table();
+        let mut wrong = typed_statistics();
+        wrong["maxValues"]["col-at"] = json!("yesterday");
+        let mut undated = add_with("wrong", Some(&wrong));
+        undated["add"]["partitionValues"]["col-day"] = json!("someday");
+        let stats = typed_statistics();
+        let config = [("delta.checkpoint.writeStatsAsStruct", "true")];
+        let [cut_short, half_a_character] = [
+            ("cut short", r#"{"numRecords":3"#),
+            ("half a character", r#"{"numRecords":3,"note":"\ud800"}"#),
+        ]
+        .map(|(path, text)| {
+            let mut no_json = add_with(path, None);
+            no_json["add"]["stats"] = json!(text);
+            no_json
+        });
+        let right = add_with("right", Some(&stats));
+        create_typed(&log, &config, &[right, undated, cut_short, half_a_character]);
+        // Arrow reads a zone by its name in the tests, but not in smeltr.
+        let typed = format!("{:?}", schema::typed_fields(&load(&log)).unwrap());
+        assert!(typed.contains("+00:00") && !typed.contains("UTC"), "{typed}");
+
+        let checkpoint = write(&log, &load(&log)).unwrap();
+
+        let rows = file_rows(&log, &checkpoint);
+        let adds: Vec<&Value> = rows.iter().filter_map(|row| row.get("add")).collect();
+        assert_eq!(adds[0]["stats_parsed"], stats);
+        let mut kept = stats.clone();
+        kept["maxValues"].as_object_mut().unwrap().remove("col-at");
+        assert_eq!(adds[1]["stats_parsed"], kept);
+        assert_eq!(adds[2].get("stats_parsed"), None);
+        assert_eq!(adds[3].get("stats_parsed"), None);
+        assert_eq!(adds[1]["partitionValues_parsed"], json!({}));
+        assert_eq!(adds[1]["stats"], json!(wrong.to_string()));
+    }
+
+    /// A checkpoint of another writer that holds statistics only typed. Its timestamps name their zone, a bound of
+    /// `price` is of another type than the column, and `unknown` is no column of the table.
+    #[test]
+    fn a_checkpoints_add_of_another_shape_is_read_by_the_names_of_its_fields() {
+        let (_, log) = table();
+        let at = TimestampMillisecondArray::from(vec![1]).with_timezone("UTC");
+        let bounds: Vec<(&str, ArrayRef)> = vec![
+            ("col-at", Arc::new(at)),
+            ("col-price", Arc::new(Date32Array::from(vec![1]))),
+            ("unknown", Arc::new(Decimal128Array::from(vec![1]))),
+        ];
+        let stats: Vec<(&str, ArrayRef)> = vec![
+            ("numRecords", Arc::new(Int64Array::from(vec![4]))),
+            ("minValues", Arc::new(StructArray::try_from(bounds).unwrap())),
+        ];
+        let stats: ArrayRef = Arc::new(StructArray::try_from(stats).unwrap());
+        let adds: Vec<(&str, ArrayRef)> = vec![
+            ("size", Arc::new(Int32Array::from(vec![3]))),
+            ("path", Arc::new(StringArray::from(vec!["p0"]))),
+            ("partitionValues_parsed", stats.clone()),
+            ("stats_parsed", stats),
+        ];
+        let adds: ArrayRef = Arc::new(StructArray::try_from(adds).unwrap());
+        let theirs = RecordBatch::try_from_iter([("add", adds)]).unwrap();
+        create_typed(&log, &[], &[]);
+        let mut snapshot = load(&log);
+        snapshot.checkpoint = Some(Checkpoint {
+            version: 0,
+            files: vec![put_batch(&log, "theirs.parquet", &theirs)],
+            sidecars: Vec::new(),
+        });
+
+        let mut live = Vec::new();
+        for_each_live(&log, &snapshot, |file, add| {
+            live.push((file.size, add));
+            Ok(())
+        })
+        .unwrap();
+        let carried = write(&log, &snapshot).unwrap();
+
+        let stats = r#"{"numRecords":4,"minValues":{"col-at":"1970-01-01T00:00:00.001Z"}}"#;
+        let add = json!({"size": 3, "path": "p0", "stats": stats});
+        assert_eq!(live, [(3, add.clone())]);
+        assert_eq!(file_rows(&log, &carried).last(), Some(&json!({"add": add})));
+    }
+
+    #[test]
+    fn a_checkpoints_path_not_marked_as_text_is_read_as_text_and_one_that_is_no_text_is_refused() {
+        for (path, read) in [(&b"p0"[..], Some("p0")), (&b"\xff"[..], None)] {
+            let (_, log) = table();
+            create(&log, &[], &[]);
+            let adds: Vec<(&str, ArrayRef)> = vec![
+                ("size", Arc::new(Int64Array::from(vec![3]))),
+                ("path", Arc::new(BinaryArray::from(vec![path]))),
+            ];
+            let adds: ArrayRef = Arc::new(StructArray::try_from(adds).unwrap());
+            let theirs = RecordBatch::try_from_iter([("add", adds)]).unwrap();
+            let mut snapshot = load(&log);
+            snapshot.checkpoint = Some(Checkpoint {
+                version: 0,
+                files: vec![put_batch(&log, "theirs.parquet", &theirs)],
+                sidecars: Vec::new(),
+            });
+
+            let mut paths = Vec::new();
+            let done = for_each_live(&log, &snapshot, |file, _| {
+                paths.push(file.path);
+                Ok(())
+            });
+
+            assert_eq!(paths, Vec::from_iter(read));
+            match done {
+                Ok(()) => assert!(read.is_some(), "a path that is no text was read"),
+                Err(why) => assert!(
+                    why.starts_with("cannot read file column of type Binary as Utf8: "),
+                    "{why}"
+                ),
+            }
+        }
     }
 
     #[test]
@@ -1669,24 +2283,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_snapshot_rebases_on_another_writers_newer_checkpoint_and_not_past_its_own_version() {
-        let (_, log) = table();
-        create(&log, &[], &["a0"]);
-        let mut mine = load(&log);
-        ours(&log, 1, &["a1"]);
-        let theirs = write(&log, &load(&log)).unwrap();
-        ours(&log, 2, &["a2"]);
-        mine.advance(&log).unwrap();
-
-        assert!(mine.rebase(&log).unwrap());
-        assert_eq!(mine.checkpoint.as_ref().unwrap().files[0].name, theirs.files[0].name);
-        assert_eq!((mine.version, mine.since.actions.len()), (2, 1));
-        let mut same = load(&log);
-        write(&log, &mine).unwrap();
-        assert!(!same.rebase(&log).unwrap());
-    }
-
-    #[test]
     fn a_snapshot_whose_next_commit_cleanup_deleted_reads_the_table_again_from_the_later_checkpoint() {
         let (_, log) = table();
         create(&log, &[], &["a0"]);
@@ -1701,10 +2297,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_snapshot_behind_a_cleaned_up_commit_reads_the_later_checkpoint_though_commits_after_it_remain() {
+        let (_, log) = table();
+        create(&log, &[], &["a0"]);
+        let mut behind = load(&log);
+        ours(&log, 1, &["a1"]);
+        ours(&log, 2, &["a2"]);
+        ours(&log, 3, &["a3"]);
+        write(&log, &load(&log)).unwrap();
+        log.delete(&commit_name(1)).unwrap();
+
+        assert_eq!(behind.advance(&log), Ok(3));
+        assert_eq!((behind.version, behind.our_version()), (3, Some(3)));
+    }
+
+    #[test]
     fn a_file_action_of_the_wrong_type_is_refused() {
-        let value = json!({"path": 5});
-        let schema = checkpoint_schema();
-        assert!(to_arrow(&[Some(&value)], schema.field_with_name("add").unwrap().data_type()).is_err());
+        let mut rows = Rows::default();
+        rows.push("add", json!({"path": 1, "size": "x"}));
+        let why = rows.take(&COLUMNS).unwrap_err();
+        assert!(
+            why.starts_with("Delta log contains a value with an invalid type: "),
+            "{why}"
+        );
+        assert!(why.contains("'path'"), "{why}");
     }
 
     fn string_map() -> Arrow {
@@ -1768,8 +2384,11 @@ pub(crate) mod tests {
         ]));
         let checkpoint_type = Arrow::Struct(Fields::from(vec![Field::new("version", Arrow::Int64, true)]));
         let column = |at: usize, value: Value, to: &Arrow| {
-            let values: Vec<Option<&Value>> = (0..rows).map(|r| (r == at).then_some(&value)).collect();
-            to_arrow(&values, to).unwrap()
+            let values: Vec<String> = (0..rows)
+                .map(|r| json!({"value": (r == at).then_some(&value)}).to_string())
+                .collect();
+            let schema = ArrowSchema::new(vec![Field::new("value", to.clone(), true)]);
+            from_json(&values, Arc::new(schema), false).unwrap().column(0).clone()
         };
         let meta = metadata_json(&[("delta.checkpointInterval", "5")]);
         let sidecar =
@@ -1858,12 +2477,12 @@ pub(crate) mod tests {
             let Action::File(f) = Action::parse(&l.to_string()).unwrap() else {
                 panic!("{l} is no file action")
             };
-            rows.push_file(&f).unwrap();
+            rows.push_file(&f);
         }
-        let batch = rows.take().unwrap();
+        let batch = rows.take(&COLUMNS).unwrap();
         for (row, l) in lines.iter().enumerate() {
             let (kind, action) = l.as_object().unwrap().iter().next().unwrap();
-            assert_eq!(&to_json(batch.column_by_name(kind).unwrap(), row).unwrap(), action);
+            assert_eq!(&to_json(batch.column_by_name(kind).unwrap()).unwrap()[row], action);
         }
         let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
         writer.write(&batch).unwrap();
@@ -1873,8 +2492,8 @@ pub(crate) mod tests {
         let mut rows = Rows::default();
         rows.push("protocol", protocol()["protocol"].clone());
         assert_eq!(
-            to_json(rows.take().unwrap().column_by_name("protocol").unwrap(), 0).unwrap(),
-            protocol()["protocol"]
+            to_json(rows.take(&COLUMNS).unwrap().column_by_name("protocol").unwrap()).unwrap(),
+            [protocol()["protocol"].clone()]
         );
     }
 

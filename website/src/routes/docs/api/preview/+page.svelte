@@ -30,16 +30,17 @@
     Pasting replaces it, even if it is still running or belongs to another group.
   </p>
   <pre><code
-      >{'group=payments\npipeline=parse-logs\narea="$leader/api/areas/$group"\npayload=$(jq -n --arg group "$group" \'{group:$group,records:[{message:"test",status:200}]}\')\nsession=$(smeltr --json "$payload" "$leader/api/captures/paste" | jq -er \'.capture.session\')'}</code
+      >{'group=payments\npipeline=parse-logs\narea="https://leader.example.com/api/areas/$group"\npayload=$(jq -n --arg group "$group" \'{group:$group,records:[{message:"test",status:200}]}\')\nsession=$(smeltr --json "$payload" "https://leader.example.com/api/captures/paste" | jq -er \'.capture.session\')'}</code
     ></pre>
   <p>
-    <code>GET /api/captures/:session</code> reports <code>capture.done</code> and the count in
+    <code>GET /api/captures/&#123;session&#125;</code> reports <code>capture.done</code> and the
+    count in
     <code>capture.records</code>. For a live capture, POST to
-    <code>/api/captures/:session/stop</code> to finish early and retain the rows.
+    <code>/api/captures/&#123;session&#125;/stop</code> to finish early and retain the rows.
   </p>
   <h2 id="rows">Read the rows</h2>
   <p>
-    <code>GET /api/captures/:session/records</code> returns <code>columns</code> and
+    <code>GET /api/captures/&#123;session&#125;/records</code> returns <code>columns</code> and
     <code>rows</code>. Match each row’s <code>values</code> to column names by position. A missing
     field appears as null. On the next read, send the number of rows already held as
     <code>after</code>
@@ -66,10 +67,10 @@
   </p>
   <h2 id="finish">Save or discard</h2>
   <p>
-    To discard temporary data, send <code>DELETE /api/captures/:session</code>. To keep it instead,
-    an Editor can POST to <code>/api/areas/:area/samples?branch=...</code> with the base commit header
-    and a body like the one below. Replace the session placeholder. A successful save commits the sample
-    and releases the session.
+    To discard temporary data, send <code>DELETE /api/captures/&#123;session&#125;</code>. To keep
+    it instead, an Editor can POST to <code>/api/areas/&#123;area&#125;/samples?branch=...</code> with
+    the base commit header and a body like the one below. Replace the session placeholder. A successful
+    save commits the sample and releases the session.
   </p>
   <pre><code>{'{"capture":"SESSION_ID","id":"success","name":"Successful request"}'}</code></pre>
   <p><a href="/docs/api/routes#preview">Related methods and paths</a></p></GuideLayout

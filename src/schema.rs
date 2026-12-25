@@ -428,10 +428,10 @@ pub(crate) fn mapped<'s>(schemas: impl IntoIterator<Item = &'s Schema>) -> crate
     let mut said: HashMap<_, Option<_>> = HashMap::new();
     for f in schemas.into_iter().flat_map(|s| &s.fields) {
         let m = f.elasticsearch.as_ref();
-        let was = said.entry(f.keys()).or_insert(m);
+        let was = said.entry(f.path.as_str()).or_insert(m);
         *was = was.filter(|w| Some(*w) == m);
     }
-    said.into_iter().filter_map(|(keys, m)| Some((keys, m?))).collect()
+    said.into_iter().filter_map(|(path, m)| Some((path, m?))).collect()
 }
 
 /// The type every one of `schemas` that names `path` gives it, where they agree and it is one a parse reads text as.
@@ -475,7 +475,7 @@ pub(crate) fn check(schemas: &[Arc<Schema>], record: &DataType) -> Vec<Finding> 
 }
 
 /// A field a schema requires or recommends that the record lacks, as a pipeline's author is shown it.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub struct Missing {
     /// The field's path, as the pipeline editor shows it.
     pub path: String,
@@ -522,7 +522,7 @@ pub(crate) struct Told {
 }
 
 /// The fields a schema recommends and the rows lack, which review lists, a long list cut short.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub struct Recommended {
     /// The schema's title.
     schema: String,
@@ -722,7 +722,7 @@ mod tests {
             "B",
             vec![field("message", text()), field("host", None), field("other", text())],
         );
-        let mut got: Vec<String> = mapped([&*a, &*b]).into_keys().map(|k| k.join(".")).collect();
+        let mut got: Vec<&str> = mapped([&*a, &*b]).into_keys().collect();
         got.sort();
         assert_eq!(got, ["message", "other"]);
     }

@@ -20,6 +20,7 @@
 //!   - A Delta log cleanup deletes only entries older than the table's log retention.
 //!   - Orphan-file removal deletes only files the table no longer uses.
 //!   - Compaction commits only on the files as it read them.
+//!   - A Delta checkpoint has the whole table as of its version, so either worker's will do.
 //!
 //! A beat that says the worker is stopping has its progress kept, then frees every assignment it had.
 //!
@@ -51,9 +52,10 @@ use super::store::{Store, StoreError};
 #[derive(Default)]
 pub struct Assignments {
     workers: Mutex<Workers>,
-    /// A lock held shared while a beat's progress is recorded and alone while [`Assignments::forget_unread`] forgets:
-    /// beats record their progress side by side, outside the lock on `workers`, and none is recorded for a source while
-    /// it is being forgotten.
+    /// A lock held shared while a beat's progress is recorded, and alone while an assignment is given or forgotten: beats
+    /// record their progress side by side, outside the lock on `workers`, and no source moves or is forgotten while
+    /// progress for it is recorded. Whoever takes it alone holds `workers` first, and a beat recording progress never
+    /// waits on `workers`, so neither waits on the other forever.
     landing: RwLock<()>,
 }
 
@@ -163,7 +165,7 @@ impl Assignments {
         if !clock.young() {
             workers.gone.clear();
         }
-        let answered = settle(&workers, store, &mut beat, clock)?;
+        let answered = settle(&workers, &self.landing, store, &mut beat, clock)?;
         let Beat {
             worker,
             group,
@@ -267,8 +269,8 @@ impl Assignments {
         read: &HashSet<(String, SourceKey)>,
         clock: Clock,
     ) -> Result<Vec<(String, AssignmentKey)>, StoreError> {
-        let _landing = self.landing.write();
         let workers = self.workers.lock();
+        let _landing = self.landing.write();
         if clock.up_for <= clock.grace.max(FORGET_AFTER_UP) {
             return Ok(Vec::new());
         }
@@ -307,7 +309,7 @@ fn land(store: &Store, worker: &str, group: &str, progress: Vec<SourceProgress>)
             .is_some_and(|assignment| assignment.worker == worker)
         {
             let admitted = admitted(worker, &p.key, p.progress);
-            store.apply_source_progress(group, &p.key, worker, &admitted)?;
+            store.apply_source_progress(group, &p.key, &admitted)?;
         }
     }
     Ok(())
@@ -346,6 +348,7 @@ impl Answered {
 /// worker keeps or takes, each with the cursor a source resumes from.
 fn settle(
     workers: &Workers,
+    landing: &RwLock<()>,
     store: &Store,
     beat: &mut Beat<'_>,
     clock: Clock,
@@ -364,19 +367,19 @@ fn settle(
         match store.assignment(group, &key)? {
             Some(assignment) if assignment.worker == worker => assigned.push((key, assignment.cursor)),
             Some(assignment) if workers.reading(&assignment.worker, group, &key, clock) => {}
-            assignment => {
-                let from = assignment.as_ref().map(|h| h.worker.clone());
-                free.push((key, from, assignment.and_then(|h| h.cursor)));
-            }
+            assignment => free.push((key, assignment.map(|h| h.worker))),
         }
     }
     // After every assignment this worker keeps, so the count it is compared by is what it already has.
-    for (key, from, cursor) in free {
+    for (key, from) in free {
         let fewer = workers.heard.iter().any(|(other, w)| {
             other != worker && workers.reading(other, group, &key, clock) && w.answered.len() < assigned.len()
         });
         if !fewer {
-            store.assign(group, &key, worker)?;
+            // Held alone, so that the former worker's progress is not being recorded while the source moves. Otherwise
+            // the new worker could get a cursor from before that progress.
+            let _landing = landing.write();
+            let cursor = store.assign(group, &key, worker)?;
             let kind = key.kind.as_str();
             let moved = match key.kind {
                 AssignmentKind::Source => {
@@ -453,6 +456,7 @@ pub(crate) fn store_without_assignments(label: &str) -> super::store::Store {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::sync::Arc;
 
     use super::*;
     use crate::heartbeat::LedgerEntry;
@@ -592,6 +596,91 @@ mod tests {
             waiting.join().unwrap();
             lands("6");
         });
+    }
+
+    /// A source waits to move until the progress being recorded for it is, and its next worker resumes from that.
+    #[test]
+    fn a_source_moves_only_once_its_progress_is_recorded() {
+        let (s, assignments, t) = (store("takeover"), Assignments::default(), Instant::now());
+        let a = key("a");
+        let entry = LedgerEntry {
+            item: "x".to_string(),
+            entry: "e".to_string(),
+        };
+        let last = Progress {
+            added: vec![entry.clone()],
+            ..cursor("7")
+        };
+        beat(&assignments, &s, "w1", "g", vec![a.clone()], Vec::new(), at(t, 0));
+        std::thread::scope(|threads| {
+            // w1's beat has found the source is its own, and its progress is not recorded yet.
+            let recording = assignments.landing.read();
+            let taking = threads.spawn(|| beat(&assignments, &s, "w2", "g", vec![a.clone()], Vec::new(), at(t, 60)));
+            std::thread::sleep(STAYS_UNLANDED_FOR);
+            let held = s.assignment("g", &AssignmentKey::from(&a)).unwrap().unwrap();
+            assert_eq!(
+                held.worker, "w1",
+                "the source moved while its progress was being recorded"
+            );
+            s.apply_source_progress("g", &a, &last).unwrap();
+            drop(recording);
+
+            let taken = taking.join().unwrap();
+            assert_eq!(assigned(&taken), ["a"]);
+            assert_eq!(taken[0].cursor.as_deref(), Some("7"));
+        });
+        assert_eq!(s.ledger_page("g", &a, None, 10).unwrap(), [entry]);
+    }
+
+    /// How long workers beat side by side in a test that looks for a deadlock.
+    const BEATS_FOR: Duration = Duration::from_secs(1);
+
+    /// Beats that record progress, sources that move and the forget pass never wait on each other forever.
+    #[test]
+    fn beats_takeovers_and_forgetting_never_deadlock() {
+        const WORKERS: u64 = 8;
+        const SOURCES: usize = 8;
+        const GRACE: Duration = Duration::from_millis(5);
+        let leader = Arc::new((Assignments::default(), store("deadlock")));
+        let started = Instant::now();
+        let clock = || Clock {
+            now: Instant::now(),
+            up_for: 2 * FORGET_AFTER_UP,
+            grace: GRACE,
+        };
+        let (finished, finishes) = std::sync::mpsc::channel();
+        for w in 0..WORKERS {
+            let (leader, finished) = (leader.clone(), finished.clone());
+            std::thread::spawn(move || {
+                let (assignments, s) = &*leader;
+                let runs: Vec<SourceKey> = (0..SOURCES).map(|i| key(&format!("s{i}"))).collect();
+                let (worker, mut had, mut taken) = (format!("w{w}"), Vec::new(), 0);
+                while started.elapsed() < BEATS_FOR {
+                    let progress = had
+                        .iter()
+                        .flat_map(|source: &String| reported(source, cursor("1")))
+                        .collect();
+                    let has = assigned(&beat(assignments, s, &worker, "g", runs.clone(), progress, clock()));
+                    taken += has.iter().filter(|source| !had.contains(source)).count();
+                    had = has;
+                    // Long enough for a worker with sources to pass the grace period, so its sources move.
+                    std::thread::sleep(if had.is_empty() { GRACE / 5 } else { 2 * GRACE });
+                }
+                finished.send(taken).unwrap();
+            });
+        }
+        std::thread::spawn(move || {
+            let (assignments, s) = &*leader;
+            while started.elapsed() < BEATS_FOR {
+                assignments.forget_unread(s, &HashSet::new(), clock()).unwrap();
+            }
+            finished.send(0).unwrap();
+        });
+        // Every worker, and the forget pass.
+        let taken: usize = (0..=WORKERS)
+            .map(|_| finishes.recv_timeout(LANDS_WITHIN).expect("a deadlock"))
+            .sum();
+        assert!(taken > SOURCES, "no source moved, so nothing was tested");
     }
 
     fn assigned(assignments: &[Assignment]) -> Vec<String> {

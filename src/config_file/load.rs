@@ -2,10 +2,10 @@
 //! is unique in its scope, every field that must not be blank is not, every bound holds). Expression text passes
 //! through verbatim; `LoadedSystem::compile_topology` checks it with the compiler's own errors.
 //!
-//! Every top-level item that fails to convert contributes one error and is otherwise skipped, so one bad route does not
-//! hide an unrelated bad pipeline.
+//! Every top-level item that fails to convert contributes one error, so one bad route does not hide an unrelated bad
+//! pipeline. A source or destination that an error affects loads refused. A route or pipeline with an error is left out.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use std::path::PathBuf;
@@ -14,7 +14,7 @@ use crate::core::column::DataType;
 use crate::core::error::{Category, ExceptionKind};
 use crate::core::id::{ById, DestId, FunctionId, SourceId};
 use crate::io::secrets::{NamedCertificate, NamedSecret, Owner};
-use crate::io::settings::{DestinationConfig, KafkaSourceConfig, SourceConfig, SourceKind};
+use crate::io::settings::{DestinationConfig, DestinationKind, KafkaSourceConfig, SourceConfig, SourceKind};
 use crate::ops::timeparse;
 use crate::plan::config::{
     Answer, CsvConfig, DeclaredField, FunctionConfig, FunctionKind, GrokConfig, KvConfig, LookupAt, LookupFile,
@@ -48,7 +48,7 @@ pub fn load_str(json: &str) -> Result<super::LoadedSystem, LoadError> {
 /// declared, which is what a relative lookup path resolves against.
 pub fn load_str_at(json: &str, declared_at: &DeclaredAt) -> Result<super::LoadedSystem, LoadError> {
     let file: FileConfig = serde_json::from_str(json)?;
-    from_file_config_at(file, declared_at, &Resolved::default())
+    from_file_config_at(file, declared_at, &Resolved::default())?.without_errors()
 }
 
 /// Every problem a save refuses `file` for: what `validate` reports, structural first and compile errors only once
@@ -223,10 +223,10 @@ pub(crate) fn from_file_config_at(
         return Err(LoadError::UnsupportedVersion(file.version));
     }
 
-    let mut id_errors = Vec::new();
-    // A check on one item or one assignment says which, so the editor puts the message on its control. A check across
-    // items has no one place to put it, and stays a plain string.
-    let mut attributed_errors: Vec<ValidationError> = Vec::new();
+    let mut id_errors: Vec<ValidationError> = Vec::new();
+    // Each error names the item, pipeline or assignment it is about, so the editor puts the message on its control and
+    // a worker refuses only what the error affects. One that names nothing refuses the whole file.
+    let mut errors: Vec<ValidationError> = Vec::new();
     let maps = IdMaps {
         sources: index_by_id(&file.sources, |s| &s.id, "source", &mut id_errors),
         destinations: index_by_id(&file.destinations, |d| &d.id, "destination", &mut id_errors),
@@ -236,7 +236,7 @@ pub(crate) fn from_file_config_at(
             for t in &file.lookup_tables {
                 let at = declared_at.get(&t.id).cloned();
                 if map.insert(t.id.clone(), (t.clone(), at)).is_some() {
-                    id_errors.push(format!("duplicate lookup table id {:?}", t.id));
+                    id_errors.push(format!("duplicate lookup table id {:?}", t.id).into());
                 }
             }
             map
@@ -246,7 +246,7 @@ pub(crate) fn from_file_config_at(
             let mut map = crate::plan::config::GrokPatterns::new();
             for p in &file.grok_patterns {
                 if map.insert(p.id.clone(), p.pattern.clone()).is_some() {
-                    id_errors.push(format!("duplicate grok pattern id {:?}", p.id));
+                    id_errors.push(format!("duplicate grok pattern id {:?}", p.id).into());
                 }
             }
             map
@@ -255,7 +255,7 @@ pub(crate) fn from_file_config_at(
     // A route has no numeric id, so it takes no place in `maps` -- but its id still has to be unique, because it is
     // what a diff tells an edit from a delete-and-insert by, and what a metric about the route is labeled with.
     check_unique_ids(file.routes.iter().map(|r| &r.id), "route", &mut id_errors);
-    required_fields(&file, &mut attributed_errors);
+    required_fields(&file, &mut errors);
     // Checked here rather than where a grok names one: a pattern no step uses yet is still the bundle's, and the
     // first step to name it should not be the one to find it broken.
     let reused = (known.patterns == maps.grok_patterns).then_some(&known.grok_patterns);
@@ -265,65 +265,93 @@ pub(crate) fn from_file_config_at(
             fresh.err().map(|e| e.to_string())
         });
         if let Some(e) = refused {
-            ItemErrors::new(&mut attributed_errors, "grokPatterns", id)
-                .at("pattern")
-                .push(e);
+            // Any pattern in the group may refer to a built-in by its name, so redefining one is an error of the whole
+            // group.
+            let is_builtin = crate::format::grok_pattern::is_builtin(id);
+            let errors = if is_builtin { &mut id_errors } else { &mut errors };
+            ItemErrors::new(errors, "grokPatterns", id).at("pattern").push(e);
         }
     }
-    let produces = resolve_schemas(&file, known, &mut attributed_errors);
+    let produces = resolve_schemas(&file, known, &mut id_errors, &mut errors);
 
     // References resolved against a map built from duplicate ids would only add secondary errors on top of the real
     // one.
-    if !id_errors.is_empty() || !attributed_errors.is_empty() {
-        return Err(LoadError::Validation(
-            id_errors.into_iter().map(Into::into).chain(attributed_errors).collect(),
-        ));
+    if !id_errors.is_empty() {
+        id_errors.extend(errors);
+        return Err(LoadError::Validation(id_errors));
     }
 
-    let sources = file.sources.iter().map(|s| to_source(s, maps.sources[&s.id])).collect();
-    let mut errors = Vec::new();
+    // Settings that a check refused do not convert.
+    let refused_by_check = |section, id: &str| errors.iter().any(|e| e.is_about(section, id));
+    let mut sources: Vec<SourceConfig> = (file.sources.iter())
+        .map(|s| {
+            let converts = !refused_by_check("sources", &s.id) || keeps_port(s, &file);
+            to_source(s, maps.sources[&s.id], converts)
+        })
+        .collect();
+    let mut destinations: Vec<DestinationConfig> = (file.destinations.iter())
+        .map(|d| to_destination(d, maps.destinations[&d.id], !refused_by_check("destinations", &d.id)))
+        .collect();
+
     let mut group = OnException::default();
     if let Some(layer) = &file.on_exception {
         lay_answers(&mut group, layer, Layer::Group, &maps)
-            .unwrap_or_else(|e| errors.push(format!("the worker group's {e}")));
+            .unwrap_or_else(|e| errors.push(format!("the worker group's {e}").into()));
     }
-    let mut destinations: Vec<DestinationConfig> = file
-        .destinations
-        .iter()
-        .map(|d| to_destination(d, maps.destinations[&d.id]))
-        .collect();
     for (d, dto) in destinations.iter_mut().zip(&file.destinations) {
         let mut own = group.clone();
         if let Some(layer) = &dto.on_exception {
-            lay_answers(&mut own, layer, Layer::Destination, &maps)
-                .unwrap_or_else(|e| errors.push(format!("destination {:?}'s {e}", dto.id)));
+            let about = |e| ValidationError::about("destinations", &dto.id, format!("destination {:?}'s {e}", dto.id));
+            lay_answers(&mut own, layer, Layer::Destination, &maps).unwrap_or_else(|e| errors.push(about(e)));
         }
         d.on_reject = own.answer(&ExceptionKind::Refused).clone();
     }
 
     let names = file.route_names();
-    let (routes, route_errors) = collect(file.routes.iter().map(|r| to_route(r, &names[&r.id], &maps, &group)));
-    errors.extend(route_errors);
-    let (pipelines, pipeline_errors) = collect(file.pipelines.iter().zip(&produces).map(|(p, produces)| {
+    let mut routes = Vec::new();
+    for r in &file.routes {
+        match to_route(r, &names[&r.id], &maps, &group) {
+            Ok(route) => routes.push(route),
+            Err(e) => match sources.iter_mut().find(|s| s.name == r.source) {
+                Some(source) => {
+                    source.refused.insert(e.clone());
+                    errors.push(ValidationError::about("routes", &r.id, e));
+                }
+                // A source renamed without its routes would run without them, and its records would match none.
+                None => errors.push(e.into()),
+            },
+        }
+    }
+    let mut pipelines = Vec::new();
+    for (p, produces) in file.pipelines.iter().zip(&produces) {
+        if errors.iter().any(|e| e.is_in_pipeline(&p.id)) {
+            continue;
+        }
         let mut call_ids = Vec::new();
-        let expanded = expand_calls(
+        let pipeline = expand_calls(
             &p.steps,
             &maps.pipeline_dtos,
             &mut vec![p.id.clone()],
             &mut call_ids,
             &mut HashSet::new(),
         )
-        .map_err(|e| format!("pipeline {:?}: {e}", p.name))?;
-        to_pipeline(p, &expanded, &call_ids, maps.pipelines[&p.id], produces, &maps)
-    }));
-    errors.extend(pipeline_errors);
-
-    if !errors.is_empty() {
-        return Err(LoadError::Validation(errors.into_iter().map(Into::into).collect()));
+        .map_err(|e| format!("pipeline {:?}: {e}", p.name))
+        .and_then(|steps| to_pipeline(p, &steps, &call_ids, maps.pipelines[&p.id], produces, &maps));
+        match pipeline {
+            Ok(pipeline) => pipelines.push(pipeline),
+            Err(e) => errors.push(ValidationError {
+                pipeline: Some(p.id.clone()),
+                ..e.into()
+            }),
+        }
+    }
+    errors.extend(impossible_answers_of(&group, &routes, &destinations));
+    if errors.iter().any(|e| e.item.is_none() && e.pipeline.is_none()) {
+        return Err(LoadError::Validation(errors));
     }
 
     let (named_secrets, named_certificates) = named_by(&file);
-    let system = super::LoadedSystem {
+    let mut system = super::LoadedSystem {
         topology: TopologyConfig {
             named_secrets,
             named_certificates,
@@ -335,41 +363,46 @@ pub(crate) fn from_file_config_at(
         pipelines,
         pipeline_ids: file.pipelines.iter().map(|p| p.id.clone()).collect(),
         produces,
+        errors: Vec::new(),
         compiled: None,
     };
-    // Only once every answer resolves.
-    let errors = impossible_answers_of(&system);
-    if errors.is_empty() {
-        Ok(system)
-    } else {
-        Err(LoadError::Validation(errors.into_iter().map(Into::into).collect()))
+    for e in &errors {
+        system.refuse(e, &e.message);
     }
+    system.errors = errors;
+    system.drop_refused_routes();
+    Ok(system)
 }
 
-/// Every answer `system` gives that its kind's row cannot carry out, and every refusal that leads back to where it
-/// started.
-fn impossible_answers_of(system: &super::LoadedSystem) -> Vec<String> {
-    let topology = &system.topology;
-    let group = &topology.on_exception;
-    let mut errors = impossible_answers("the worker group", group, None, Layer::Group);
-    for r in &topology.routes {
+/// Every answer the group, its routes and its destinations give that its kind's row cannot carry out, and every refusal
+/// that leads back to where it started.
+fn impossible_answers_of(
+    group: &OnException,
+    routes: &[RouteConfig],
+    destinations: &[DestinationConfig],
+) -> Vec<ValidationError> {
+    let of_group = impossible_answers("the worker group", group, None, Layer::Group);
+    let mut errors: Vec<ValidationError> = of_group.into_iter().map(Into::into).collect();
+    for r in routes {
         let what = format!("route {}", r.name);
-        errors.extend(impossible_answers(&what, &r.on_exception, Some(group), Layer::Route));
+        let impossible = impossible_answers(&what, &r.on_exception, Some(group), Layer::Route);
+        errors.extend((impossible.into_iter()).map(|e| ValidationError::about("routes", &r.id, e)));
     }
-    for d in &topology.destinations {
+    for d in destinations {
         let mut own = OnException::default();
         own.answers[ExceptionKind::Refused.index()] = d.on_reject.clone();
         let what = format!("destination {:?}", d.name);
-        errors.extend(impossible_answers(&what, &own, Some(group), Layer::Destination));
+        let about = |e| ValidationError::about("destinations", &d.name, e);
+        errors.extend((impossible_answers(&what, &own, Some(group), Layer::Destination).into_iter()).map(about));
         if d.on_reject.targets().contains(&d.id) {
-            errors.push(format!(
+            errors.push(about(format!(
                 "destination {:?} delivers what it refuses to itself, where it would be refused again; give it \
                  its own answer to Refused",
                 d.name
-            ));
+            )));
         }
     }
-    errors.extend(refusal_cycles(&topology.destinations));
+    errors.extend(refusal_cycles(destinations));
     errors
 }
 
@@ -379,16 +412,18 @@ fn impossible_answers_of(system: &super::LoadedSystem) -> Vec<String> {
 fn resolve_schemas(
     file: &FileConfig,
     known: &Resolved,
+    id_errors: &mut Vec<ValidationError>,
     attributed: &mut Vec<ValidationError>,
 ) -> Vec<Vec<Arc<Schema>>> {
     let mut declared: HashMap<&str, Arc<Schema>> = HashMap::new();
     let mut seen = HashSet::new();
     for dto in &file.schemas {
-        let errors = &mut ItemErrors::new(attributed, "schemas", &dto.id);
         if !seen.insert(dto.id.as_str()) {
-            errors.push(format!("duplicate schema id {:?}", dto.id));
+            let why = format!("duplicate schema id {:?}", dto.id);
+            id_errors.push(ValidationError::about("schemas", &dto.id, why));
             continue;
         }
+        let errors = &mut ItemErrors::new(attributed, "schemas", &dto.id);
         let read = match known.schemas.get(&dto.id) {
             Some(read) => read.clone(),
             None => crate::schema::read(dto).map(Arc::new),
@@ -408,7 +443,7 @@ fn resolve_schemas(
                     let found = declared.get(s.as_str()).cloned();
                     if found.is_none() {
                         (errors.at("produces")).push(format!(
-                            "pipeline {:?} produces schema {s:?}, which does not exist",
+                            "pipeline {:?} produces schema {s:?}, which does not exist or has an error",
                             p.id
                         ));
                     }
@@ -514,14 +549,14 @@ fn index_by_id<T, I: TryFrom<usize>>(
     items: &[T],
     id_of: impl Fn(&T) -> &String,
     kind: &str,
-    errors: &mut Vec<String>,
+    errors: &mut Vec<ValidationError>,
 ) -> HashMap<String, I> {
     let mut map = HashMap::with_capacity(items.len());
     for (i, item) in items.iter().enumerate() {
         let id = id_of(item);
         let numeric_id = I::try_from(i).unwrap_or_else(|_| panic!("more than {kind}s than an id can hold ({i})"));
         if map.insert(id.clone(), numeric_id).is_some() {
-            errors.push(format!("duplicate {kind} id {id:?}"));
+            errors.push(format!("duplicate {kind} id {id:?}").into());
         }
     }
     map
@@ -529,11 +564,11 @@ fn index_by_id<T, I: TryFrom<usize>>(
 
 /// One error per repeated id, worded as [`index_by_id`] words it -- for a kind that needs the check without the
 /// numbering.
-fn check_unique_ids<'a>(ids: impl Iterator<Item = &'a String>, kind: &str, errors: &mut Vec<String>) {
+fn check_unique_ids<'a>(ids: impl Iterator<Item = &'a String>, kind: &str, errors: &mut Vec<ValidationError>) {
     let mut seen = std::collections::HashSet::new();
     for id in ids {
         if !seen.insert(id) {
-            errors.push(format!("duplicate {kind} id {id:?}"));
+            errors.push(format!("duplicate {kind} id {id:?}").into());
         }
     }
 }
@@ -670,10 +705,14 @@ pub(crate) fn source_kind(source: &SourceDto) -> SourceKind {
     source.kind.spec().to_kind()
 }
 
-/// `name` is the DTO's `id`: v1 has no separate display label.
-fn to_source(dto: &SourceDto, id: SourceId) -> SourceConfig {
-    let mut kind = dto.kind.spec().to_kind();
-    if let Some(avro) = to_avro_read(&dto.kind) {
+/// `name` is the DTO's `id`: v1 has no separate display label. `converts` is whether its settings can be converted: a
+/// check may have refused them.
+fn to_source(dto: &SourceDto, id: SourceId, converts: bool) -> SourceConfig {
+    let mut kind = match converts {
+        true => dto.kind.spec().to_kind(),
+        false => SourceKind::Refused,
+    };
+    if converts && let Some(avro) = to_avro_read(&dto.kind) {
         match &mut kind {
             SourceKind::Kafka(k) => k.avro = Some(avro),
             SourceKind::Objects(o) => o.avro = Some(avro),
@@ -686,7 +725,16 @@ fn to_source(dto: &SourceDto, id: SourceId) -> SourceConfig {
         kind,
         tls: dto.loaded_tls(),
         encoding: dto.kind.spec().encoding(),
+        refused: BTreeSet::new(),
     }
+}
+
+/// Whether source `dto` of `file` keeps its settings though a check refused them: an OTLP receiver does, so that the
+/// port it may share answers its senders, unless another kind of receiver takes the port.
+fn keeps_port(dto: &SourceDto, file: &FileConfig) -> bool {
+    let port = |s: &SourceDto| (s.kind.receiver_port(), s.kind.receiver_transport());
+    let is_otlp = |s: &SourceDto| matches!(s.kind, SourceKindDto::OtlpReceiver(_));
+    is_otlp(dto) && !file.sources.iter().any(|s| port(s) == port(dto) && !is_otlp(s))
 }
 
 /// How `kind` reads its payloads as Avro, where its `format` is `"avro"`.
@@ -740,22 +788,27 @@ pub fn check_shared_group_starts(groups: &[(String, TopologyConfig)]) -> Vec<(St
 }
 
 /// `dto` with the built-in answer to `Refused`, which the caller lays the group's and its own over.
-fn to_destination(dto: &DestinationDto, id: DestId) -> DestinationConfig {
+/// `converts` is as [`to_source`] takes it.
+fn to_destination(dto: &DestinationDto, id: DestId, converts: bool) -> DestinationConfig {
     let of = format!("destination {:?}", dto.id);
     let spec = dto.kind.spec();
     DestinationConfig {
         id,
         name: dto.id.clone(),
-        kind: spec.to_kind(),
+        kind: match converts {
+            true => spec.to_kind(),
+            false => DestinationKind::Refused,
+        },
         on_reject: Answer::Block,
         tls: spec.loaded_tls(&of),
         stall_after: spec.stall_after(),
+        refused: BTreeSet::new(),
     }
 }
 
 /// Each chain of refusals that leads back to where it started, once, named by the destinations it passes through. A
 /// destination delivering to itself is reported apart, and not here.
-fn refusal_cycles(destinations: &[DestinationConfig]) -> Vec<String> {
+fn refusal_cycles(destinations: &[DestinationConfig]) -> Vec<ValidationError> {
     let name = |id: DestId| destinations.iter().find(|d| d.id == id).map_or("", |d| d.name.as_str());
     let next = |id: DestId| {
         destinations
@@ -775,12 +828,12 @@ fn refusal_cycles(destinations: &[DestinationConfig]) -> Vec<String> {
                 if to == start.id && path.len() > 1 {
                     if path.iter().all(|id| *id >= start.id) {
                         let named: Vec<&str> = path.iter().chain([&to]).map(|&id| name(id)).collect();
-                        errors.push(format!(
-                            "destination {:?}'s refusals lead back to it ({}); a record refused along the way would \
-                             go round forever",
+                        let why = format!(
+                            "Destination {:?}'s refusal path leads back to itself ({}); this would cause an infinite loop",
                             start.name,
                             named.join(" → ")
-                        ));
+                        );
+                        errors.push(ValidationError::about("destinations", &start.name, why));
                     }
                 } else if to != last && seen.insert(to) {
                     let mut longer = path.clone();
@@ -2577,6 +2630,12 @@ mod tests {
             level("kafkaLz4Level", Lz4, Librdkafka),
             level("parquetGzipLevel", Gzip, Parquet),
             level("parquetZstdLevel", Zstd, Parquet),
+            (
+                "templatePriority",
+                0,
+                Some(u32::MAX.into()),
+                crate::io::settings::DataStreams::DEFAULT_PRIORITY.into(),
+            ),
             (
                 "maxBulkBytes",
                 Bulk::MIN as u64,

@@ -4,12 +4,10 @@
 //!
 //! Each fuzzer keeps its settings beyond these, its requests, its checks and its live half.
 
-use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use smeltr::core::error::ExceptionKind;
 use smeltr::io::secrets::HeldSecrets;
@@ -94,9 +92,9 @@ impl Pki {
         let sender = authority.issue("sender", vec!["sender".into()]);
         let stranger = Authority::new("stranger authority").issue("sender", vec!["sender".into()]);
         let clients = [
-            Arc::new(client_config(&authority, None)),
-            Arc::new(client_config(&authority, Some(&sender))),
-            Arc::new(client_config(&authority, Some(&stranger))),
+            Arc::new(client_config(&authority.pem, None)),
+            Arc::new(client_config(&authority.pem, Some(&sender))),
+            Arc::new(client_config(&authority.pem, Some(&stranger))),
         ];
         Pki {
             authority,
@@ -146,19 +144,19 @@ impl Pki {
             Presents::Trusted => Some(&self.sender),
             Presents::Stranger => Some(&self.stranger),
         };
-        let mut config = client_config(&self.authority, issued);
+        let mut config = client_config(&self.authority.pem, issued);
         config.alpn_protocols = vec![alpn.to_vec()];
         config
     }
 }
 
-/// A client trusting `authority`, presenting `issued` where there is one.
-fn client_config(authority: &Authority, issued: Option<&Issued>) -> rustls::ClientConfig {
+/// A client trusting the authority whose PEM is `authority`, presenting `issued` where there is one.
+pub fn client_config(authority: &str, issued: Option<&Issued>) -> rustls::ClientConfig {
     use rustls::pki_types::PrivateKeyDer;
     use rustls::pki_types::pem::PemObject;
 
     let mut roots = rustls::RootCertStore::empty();
-    roots.add(certs::certificates(&authority.pem).remove(0)).unwrap();
+    roots.add(certs::certificates(authority).remove(0)).unwrap();
     let builder = rustls::ClientConfig::builder_with_provider(smeltr::crypto::in_use())
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -201,62 +199,6 @@ pub fn random_addresses(rng: &mut Rng, ipv6: bool) -> (IpAddr, IpAddr) {
         2 if ipv6 => (loopback(true), loopback(true)),
         _ => (loopback(false), loopback(false)),
     }
-}
-
-/// How many of its latest ports a process keeps locked. A test binds a port right after it picks it, long before it
-/// picks this many more, and a bound port is refused to others by the bind itself.
-pub const HELD_PORTS: usize = 64;
-
-/// The lock files of the latest [`HELD_PORTS`] ports this process picked, oldest first. A poisoned lock still holds
-/// its files, so it is taken as it is.
-static PICKED: Mutex<VecDeque<std::fs::File>> = Mutex::new(VecDeque::new());
-
-/// The file whose lock claims `port` for one test process.
-pub fn port_lock(port: u16) -> std::path::PathBuf {
-    std::env::temp_dir().join("smeltr-test-ports").join(port.to_string())
-}
-
-/// Whether this process now holds `port`'s lock, which no other process holds.
-fn claim(port: u16) -> bool {
-    let path = port_lock(port);
-    let _ = std::fs::create_dir_all(path.parent().expect("a directory"));
-    let Ok(file) = std::fs::File::create(path) else {
-        return false;
-    };
-    if file.try_lock().is_err() {
-        return false;
-    }
-    let mut picked = PICKED.lock().unwrap_or_else(PoisonError::into_inner);
-    if picked.len() == HELD_PORTS {
-        picked.pop_front();
-    }
-    picked.push_back(file);
-    true
-}
-
-/// A port nothing holds at `at`, for TCP or UDP. It lies below the ports the OS hands out for port 0 (from 32768 on
-/// Linux, from 49152 on macOS and Windows), so a test that asks the OS for a port cannot take it before this one is
-/// bound. This process holds its lock until it exits, so no other test process picks it before it is bound.
-pub fn free_port(at: IpAddr) -> u16 {
-    static CALLS: AtomicU64 = AtomicU64::new(0);
-    // Not a fuzz seed: tests running side by side must not draw the same ports.
-    let clock = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64;
-    let mut rng = Rng::seeded(clock ^ u64::from(std::process::id()) ^ CALLS.fetch_add(1, Ordering::Relaxed));
-    loop {
-        let port = 20_000 + rng.below(12_768) as u16;
-        if claim(port)
-            && std::net::TcpListener::bind((at, port)).is_ok()
-            && std::net::UdpSocket::bind((at, port)).is_ok()
-        {
-            return port;
-        }
-    }
-}
-
-/// [`free_port`] on the IPv4 loopback address.
-pub fn free_loopback() -> SocketAddr {
-    let at = Ipv4Addr::LOCALHOST.into();
-    SocketAddr::new(at, free_port(at))
 }
 
 /// No TLS half the time, else served or vouched.
@@ -654,6 +596,38 @@ pub fn exchange(at: SocketAddr, tls: Tls, pki: &Pki, request: &Request) -> Answe
     let connection = rustls::ClientConnection::new(config, "localhost".try_into().unwrap()).unwrap();
     http(rustls::StreamOwned::new(connection, tcp), request)
 }
+
+/// Long enough for a reset on loopback to have reached the sender.
+const RESET_ARRIVED: Duration = Duration::from_millis(200);
+
+/// A request of `head`, whose two-byte body is sent once the server has refused it, over a new connection to `at`,
+/// under TLS where there is some. Returns the refusal. The connection must then end cleanly: a server that closes with
+/// the body unread resets it, and a reset discards the refusal on Windows.
+pub fn refused_before_its_body(at: SocketAddr, tls: Option<Arc<rustls::ClientConfig>>, head: &str) -> String {
+    let mut tcp = TcpStream::connect(at).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    tcp.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut over: Box<dyn ReadWrite> = match tls {
+        None => Box::new(tcp.try_clone().unwrap()),
+        Some(config) => {
+            let connection = rustls::ClientConnection::new(config, "localhost".try_into().unwrap()).unwrap();
+            Box::new(rustls::StreamOwned::new(connection, tcp.try_clone().unwrap()))
+        }
+    };
+    write!(over, "{head}Content-Length: 2\r\nConnection: close\r\n\r\n").unwrap();
+    let mut refusal = String::new();
+    over.read_to_string(&mut refusal).unwrap();
+
+    over.write_all(b"{}").unwrap();
+    std::thread::sleep(RESET_ARRIVED);
+    tcp.shutdown(std::net::Shutdown::Write)
+        .expect("the connection is not reset");
+    assert_eq!(tcp.read(&mut [0; 16]).map_err(|e| e.kind()), Ok(0));
+    refusal
+}
+
+trait ReadWrite: Read + Write {}
+impl<T: Read + Write> ReadWrite for T {}
 
 /// `request` over `stream`, and what came back.
 pub fn http(mut stream: impl Read + Write, request: &Request) -> Answer {

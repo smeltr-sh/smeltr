@@ -28,13 +28,16 @@ use serde_json::{Map, Value, json};
 use smeltr::config_file::load_str;
 use smeltr::core::column::DataType;
 use smeltr::io::OwnedRecord;
-use smeltr::io::elastic_mapping::mapping;
+use smeltr::io::elastic_mapping::{data_stream, mapping};
 use smeltr::io::secrets::HeldSecrets;
-use smeltr::io::settings::{BulkAction, DestinationConfig, DestinationKind, ElasticDestinationConfig, SecretRef};
+use smeltr::io::settings::{
+    BulkAction, DataStreams, DestinationConfig, DestinationKind, ElasticDestinationConfig, RecordOf, SecretRef,
+};
 
 use crate::harness::destination::{
     self, Broken, ClientTls, Head, Pki, Reached, connector_secrets, read_request, set_tls, unknown_key_taken,
 };
+use crate::harness::elastic::{Catalog, component};
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::http::gunzip;
 use crate::live;
@@ -84,6 +87,9 @@ const OPTIONS: &[&str] = &[
     "action.create",
     "action.index",
     "action.docId",
+    "autoCreate",
+    "componentTemplates",
+    "templatePriority",
     "idField.pipeline",
     "idField",
     "compression.none",
@@ -123,8 +129,14 @@ const OPTIONS: &[&str] = &[
     "broken.password",
     "broken.compression",
     "broken.compressionLevel",
+    "broken.autoCreate",
+    "broken.componentTemplates",
+    "broken.templatePriority",
     "mangled",
 ];
+
+/// The component templates an admin made on the cluster, which a destination may name.
+const COMPONENTS: [&str; 2] = ["smeltr-fuzz-ilm", "smeltr-fuzz-settings"];
 
 /// One authority, the cluster's certificate under it for `localhost`, and a client's, minted once per test.
 fn pki() -> Pki {
@@ -268,6 +280,18 @@ fn draw(rng: &mut Rng, cov: &mut Reached, target: Target, index: &str) -> Draw {
         d.insert("docId".into(), json!(old));
     } else if action == "index" || rng.chance(2) {
         d.insert("action".into(), json!(action));
+    }
+    if action == "create" && rng.chance(2) {
+        cov.reach("autoCreate");
+        d.insert("autoCreate".into(), json!(true));
+        if rng.chance(2) {
+            cov.reach("componentTemplates");
+            d.insert("componentTemplates".into(), json!(COMPONENTS[..=rng.below(2)]));
+        }
+        if rng.chance(2) {
+            cov.reach("templatePriority");
+            d.insert("templatePriority".into(), json!(rng.pick(&[501, 4_000_000_000u32])));
+        }
     }
     let mut sets_id = false;
     if rng.chance(3) {
@@ -414,6 +438,9 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Option<&'stat
         "password",
         "compression",
         "compressionLevel",
+        "autoCreate",
+        "componentTemplates",
+        "templatePriority",
     ]);
     cov.reach(format!("broken.{what}"));
     let d = &mut draw.destination;
@@ -451,6 +478,28 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Option<&'stat
         "certificate" => {
             d.insert("certificate".into(), json!(" "));
             Some("certificate")
+        }
+        "autoCreate" => {
+            // Data streams take no `index`.
+            d.remove("docId");
+            d.insert("autoCreate".into(), json!(true));
+            d.insert("action".into(), json!("index"));
+            Some("action")
+        }
+        "componentTemplates" => {
+            if d.contains_key("autoCreate") {
+                d.insert("componentTemplates".into(), json!(["ilm", rng.pick(&["", " "])]));
+            } else {
+                d.insert("componentTemplates".into(), json!(["ilm"]));
+            }
+            Some("componentTemplates")
+        }
+        "templatePriority" => {
+            // Set, with no template created to have it.
+            d.remove("autoCreate");
+            d.remove("componentTemplates");
+            d.insert("templatePriority".into(), json!(1));
+            Some("templatePriority")
         }
         "inFlight" => {
             d.insert("inFlight".into(), json!(rng.pick(&[0, 65, 1000])));
@@ -506,11 +555,13 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Option<&'stat
 
 /// `draw` as a whole bundle: a Kafka source, one route to the destination, and the authority it trusts.
 fn bundle(draw: &Draw, pki: &Pki) -> Value {
-    let steps = if draw.sets_id {
-        json!([{"id": "id", "type": "code", "body": "__destination.id = _raw;"}])
-    } else {
-        json!([])
-    };
+    let mut steps = Vec::new();
+    if draw.sets_id {
+        steps.push(json!({"id": "id", "type": "code", "body": "__destination.id = _raw;"}));
+    }
+    if draw.destination.contains_key("autoCreate") {
+        steps.push(json!({"id": "time", "type": "code", "body": "$[\"@timestamp\"] = now();"}));
+    }
     let mut b = json!({
         "version": smeltr::config_file::CURRENT_VERSION,
         "sources": [{"id": "s", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g"}],
@@ -625,6 +676,19 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
     });
     expect("sniff", format!("{sniff:?}"), format!("{:?}", c.sniff));
     expect("defaultIndex", s("defaultIndex").unwrap(), c.default_index.clone());
+    let creates = d.get("autoCreate").map(|_| DataStreams {
+        component_templates: (d
+            .get("componentTemplates")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten())
+        .map(|name| name.as_str().unwrap().to_string())
+        .collect(),
+        template_priority: (d.get("templatePriority").and_then(Value::as_u64))
+            .map_or(DataStreams::DEFAULT_PRIORITY, |p| u32::try_from(p).unwrap()),
+        mappings: Default::default(),
+    });
+    expect("autoCreate", format!("{creates:?}"), format!("{:?}", c.creates));
     let reference = |v: &Value| match v {
         Value::String(var) => SecretRef::WorkerLocal(var.clone()),
         v => SecretRef::LeaderStored {
@@ -681,6 +745,9 @@ enum Fate {
     FailureStored,
 }
 
+/// The route whose pipeline made every row.
+const ROUTE: RecordOf = RecordOf::Route(0);
+
 /// One row and what must become of it.
 struct Sent {
     row: OwnedRecord,
@@ -704,8 +771,8 @@ struct Rows<'a> {
     max_bulk: usize,
     /// The indices a row may name. The first is the default.
     placements: &'a [String],
-    /// One of them whose name the cluster refuses.
-    refused_index: Option<&'a str>,
+    /// Those of them whose name is refused.
+    refused_indices: Vec<&'a str>,
     /// Live, a record type each document is, from which a body is drawn.
     record: Option<&'a DataType>,
     /// Whether the cluster asks for some documents again.
@@ -803,7 +870,7 @@ fn one_row(rng: &mut Rng, cov: &mut Reached, rows: &Rows, batch: usize, n: usize
         }
         _ => {}
     }
-    if rows.refused_index == Some(index.as_str()) {
+    if rows.refused_indices.contains(&index.as_str()) {
         cov.reach("row.indexRefused");
         sendable = false;
     }
@@ -814,6 +881,7 @@ fn one_row(rng: &mut Rng, cov: &mut Reached, rows: &Rows, batch: usize, n: usize
             value,
             placement,
             doc_id,
+            record_of: Some(ROUTE),
             ..OwnedRecord::default()
         },
         id,
@@ -971,6 +1039,8 @@ struct Cluster {
     expect: Expect,
     answers: Answers,
     policy: BulkAction,
+    /// Its templates and data streams, where the destination creates them. One that does not asks for none.
+    catalog: Option<Catalog>,
     fates: HashMap<Vec<u8>, Fate>,
     attempts: HashMap<Vec<u8>, u32>,
     held: Held,
@@ -984,7 +1054,7 @@ impl Cluster {
     /// `body` as Elasticsearch reads it, by its `Content-Encoding`; `None` for one that is not the gzip it says.
     fn decoded(&mut self, head: &Head, body: Vec<u8>) -> Option<Vec<u8>> {
         let gzip = head.header("content-encoding") == Some("gzip");
-        if head.method == "POST" && gzip != self.expect.gzip {
+        if head.path.contains("/_bulk?") && gzip != self.expect.gzip {
             self.wrong
                 .push(format!("content encoding {:?}", head.header("content-encoding")));
         }
@@ -1014,6 +1084,27 @@ impl Cluster {
                     r#"{"error":{"type":"security_exception"}}"#.to_string(),
                 ),
             };
+        }
+        if !head.path.contains("/_bulk?")
+            && let Some(catalog) = &mut self.catalog
+        {
+            if head.header("authorization") != self.expect.auth.as_deref() {
+                self.wrong
+                    .push(format!("{} {} with another credential", head.method, head.path));
+            }
+            // The configured `url` answers for the whole cluster, under its own path.
+            let bulk = self.expect.or_path.as_ref().unwrap_or(&self.expect.path);
+            let under = bulk.strip_suffix(BULK_PATH).expect("a bulk path");
+            let answer = head
+                .path
+                .strip_prefix(under)
+                .and_then(|path| catalog.answer(&head.method, path, body));
+            let (status, answer) = answer.unwrap_or_else(|| {
+                self.wrong
+                    .push(format!("{} {}, which nothing answers", head.method, head.path));
+                (400, json!({}))
+            });
+            return (status, Vec::new(), answer.to_string());
         }
         if head.method != "POST" || (head.path != self.expect.path && self.expect.or_path.as_ref() != Some(&head.path))
         {
@@ -1378,7 +1469,9 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
         default_index: &c.default_index,
         max_bulk: c.max_bulk_bytes,
         placements: &placements,
-        refused_index: Some("Upper,Comma"),
+        refused_indices: (placements.iter().map(String::as_str))
+            .filter(|name| *name == "Upper,Comma" || (c.creates.is_some() && !names_a_stream(name)))
+            .collect(),
         record: None,
         retries: throttles && rng.chance(10),
     };
@@ -1387,7 +1480,10 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
     if rng.chance(5) {
         answers.split_over = Some(1 + rng.below(4));
     }
-    let carried: Vec<&Vec<u8>> = sent.iter().flatten().map(|s| &s.row.value).collect();
+    let carried: Vec<&Vec<u8>> = (sent.iter().flatten())
+        .filter(|s| c.creates.is_none() || names_a_stream(&s.index))
+        .map(|s| &s.row.value)
+        .collect();
     let busy = throttles && !carried.is_empty() && rng.chance(20);
     if busy {
         answers.busy_on = Some(rng.pick(&carried).to_vec());
@@ -1425,6 +1521,10 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
             },
             answers,
             policy: c.action,
+            catalog: c.creates.is_some().then(|| Catalog {
+                components: COMPONENTS.map(|name| (name.to_string(), component(json!({})))).into(),
+                ..Catalog::default()
+            }),
             fates,
             ..Cluster::default()
         },
@@ -1464,6 +1564,9 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
     if got != want {
         return Err(fail(format!("the cluster holds\n  {got:?}\nnot\n  {want:?}")));
     }
+    if let (Some(creates), Some(catalog)) = (&c.creates, &cluster.catalog) {
+        check_catalog(creates, catalog, &got).map_err(fail)?;
+    }
     let failure_stored = want.failure_store.len() as u64;
     if unwritten(&registry) != failure_stored {
         return Err(fail(format!(
@@ -1496,6 +1599,39 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
     }
     if busy && cluster.answers.was_busy {
         reached.reach("answer.busy");
+    }
+    Ok(())
+}
+
+/// Whether a data stream can have the name.
+fn names_a_stream(name: &str) -> bool {
+    name.to_lowercase() == name && !name.contains([' ', ',', '"', '\\', '*'])
+}
+
+/// Checks that every index that took a document is a data stream made from a template that names it alone.
+fn check_catalog(creates: &DataStreams, catalog: &Catalog, got: &Held) -> Result<(), String> {
+    let took = got.by_id.keys().map(|(index, _)| index).chain(got.unnamed.keys());
+    if let Some(index) = took.into_iter().find(|index| !catalog.streams.contains_key(*index)) {
+        return Err(format!("{index:?} took documents and is no data stream"));
+    }
+    for (name, stream) in &catalog.streams {
+        let own = format!("smeltr-{name}");
+        let composed_of: Vec<&str> = std::iter::once(own.as_str())
+            .chain(creates.component_templates.iter().map(String::as_str))
+            .collect();
+        let want = json!({
+            "index_patterns": [name],
+            "priority": creates.template_priority,
+            "data_stream": {},
+            "composed_of": composed_of,
+        });
+        if stream.template != own || catalog.templates.get(&own) != Some(&want) {
+            return Err(format!(
+                "{name:?} is of {}: {:?}, not {want}",
+                stream.template,
+                catalog.templates.get(&own)
+            ));
+        }
     }
     Ok(())
 }
@@ -1726,8 +1862,8 @@ fn document(rng: &mut Rng, ty: &DataType) -> Value {
         DataType::Struct(fields, _) => {
             let mut doc = Map::new();
             for (name, t) in fields {
-                // A row may leave out a field its record declares.
-                if !rng.chance(5) {
+                // A row may leave out a field its record declares, but the time a data stream needs.
+                if name == "@timestamp" || !rng.chance(5) {
                     doc.insert(name.clone(), document(rng, t));
                 }
             }
@@ -1798,6 +1934,10 @@ fn read_back(url: &str, indices: &[String], named: &BTreeSet<(String, String)>) 
     for index in indices {
         call("POST", &format!("{url}/{index}/_refresh"), None)?;
         let (status, answer) = call("GET", &format!("{url}/{index}/_search?size=10000"), None)?;
+        if status == 404 {
+            // A data stream no document went to was never created.
+            continue;
+        }
         if status != 200 {
             return Err(format!("searching {index}: {status} {answer}"));
         }
@@ -1841,7 +1981,15 @@ struct Indices<'a> {
 impl Drop for Indices<'_> {
     fn drop(&mut self) {
         for index in self.names {
-            let _ = call("DELETE", &format!("{}/{index}", self.url), None);
+            // An index, or a data stream with the templates it was made from.
+            for path in [
+                "",
+                "_data_stream/",
+                "_index_template/smeltr-",
+                "_component_template/smeltr-",
+            ] {
+                let _ = call("DELETE", &format!("{}/{path}{index}", self.url), None);
+            }
         }
     }
 }
@@ -1883,19 +2031,37 @@ fn live_seed(seed: u64, url: &str, reached: &mut Reached, pki: &Pki) -> Result<(
     let draw = draw(&mut rng, reached, Target::Live(url), &base);
     let json = bundle(&draw, pki).to_string();
     let fail = |e: String| format!("{e}\n{json}");
-    let config = check_save(&draw, &json)
+    let mut config = check_save(&draw, &json)
         .map_err(fail)?
         .expect("a live draw is never broken");
-    let c = elastic(&config);
 
     // The record each document is: drawn, with the number every row carries and one a refused row breaks.
     let DataType::Struct(mut fields, open) = draw_struct(&mut rng, 0, TOP) else {
         unreachable!()
     };
+    let creates = elastic(&config).creates.is_some();
+    if creates {
+        fields.retain(|(name, _)| name != "@timestamp");
+        fields.push(("@timestamp".to_string(), DataType::DateTime));
+    }
     fields.extend([("n".to_string(), DataType::I64), ("num".to_string(), DataType::I64)]);
     let record = DataType::Struct(fields, open);
     let m = mapping(&record, &Default::default());
-    for index in made {
+    if let DestinationKind::Elasticsearch(ElasticDestinationConfig {
+        creates: Some(creates), ..
+    }) = &mut config.kind
+    {
+        let properties = data_stream(&record, &Default::default()).map_err(fail)?;
+        creates.mappings = Arc::new(HashMap::from([(ROUTE, properties)]));
+        for name in COMPONENTS {
+            let path = format!("{url}/_component_template/{name}");
+            let (status, answer) = call("PUT", &path, Some(&json!({"template": {"settings": {}}})))?;
+            if status != 200 {
+                return Err(fail(format!("the component template is refused: {status} {answer}")));
+            }
+        }
+    }
+    for index in made.iter().filter(|_| !creates) {
         let (status, answer) = call("PUT", &format!("{url}/{index}"), Some(&m))?;
         if status != 200 {
             return Err(fail(format!(
@@ -1904,6 +2070,7 @@ fn live_seed(seed: u64, url: &str, reached: &mut Reached, pki: &Pki) -> Result<(
         }
     }
 
+    let c = elastic(&config);
     let (secrets, _) = secrets_held(&draw, pki);
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
     let mut d = smeltr::io::build_destination(&config, &crate::harness::queue_account(), metrics, &secrets, None)
@@ -1912,7 +2079,7 @@ fn live_seed(seed: u64, url: &str, reached: &mut Reached, pki: &Pki) -> Result<(
         default_index: &c.default_index,
         max_bulk: c.max_bulk_bytes,
         placements: &placements,
-        refused_index: Some(&placements[3]),
+        refused_indices: vec![&placements[3]],
         record: Some(&record),
         retries: false,
     };

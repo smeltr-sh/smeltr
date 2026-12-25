@@ -3,7 +3,7 @@ use super::DestinationSpec;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PrometheusDestinationDto {
     /// The whole address each request is POSTed to, and each zone's.

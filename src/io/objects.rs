@@ -30,7 +30,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use crate::memory_bank::{Claim, MemoryGrant, Refused};
+use crate::memory_bank::MemoryGrant;
 use futures_util::StreamExt;
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey, AwsAuthorizer, AwsCredential, AwsCredentialProvider};
 use object_store::azure::{AzureAuthorizer, AzureConfigKey, AzureCredentialProvider, MicrosoftAzureBuilder};
@@ -73,64 +73,9 @@ pub(crate) struct Objects {
     pub(crate) runtime: Arc<tokio::runtime::Runtime>,
     pub(crate) stall_after: Duration,
     pub(crate) memory: Arc<crate::memory_bank::MemoryAccount>,
-    /// A maintenance run's place in line for room on `memory`; None for a destination's own reads and writes.
-    pub(crate) room: Option<Arc<crate::sync::Mutex<Room>>>,
-}
-
-/// A maintenance run's claim (`memory_bank`, rule 5). When a grant is refused room:
-/// 1. The grant notes how much more it asked for.
-/// 2. The run gives back what it holds.
-/// 3. The run waits with the claim for all it has asked for.
-/// 4. The run starts again, taking from the claim's room first.
-#[derive(Default)]
-pub(crate) struct Room {
-    claim: Option<Claim>,
-    /// What the run's grants were refused since it last waited.
-    refused: usize,
-    /// What the claim last waited for.
-    asked: usize,
-}
-
-impl std::fmt::Debug for Room {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Room").field("asked", &self.asked).finish()
-    }
 }
 
 impl Objects {
-    /// Returns these objects for a maintenance run. The run waits in line for its memory.
-    pub(crate) fn maintaining(&self) -> Objects {
-        Objects {
-            room: Some(Arc::default()),
-            ..self.clone()
-        }
-    }
-
-    /// Sets what `held` holds to `bytes`, as [`MemoryGrant::resize`] does. In a maintenance run it takes from the
-    /// claim's room first, and a refusal is noted for [`Objects::waiting`].
-    pub(crate) fn resize(&self, held: &mut MemoryGrant, bytes: usize) -> Result<(), String> {
-        let (Some(room), Some(more)) = (&self.room, bytes.checked_sub(held.bytes())) else {
-            return held.resize(bytes);
-        };
-        let mut room = room.lock();
-        match held.try_grow_from(room.claim.as_mut(), more) {
-            Ok(()) => {
-                held.done_growing();
-                Ok(())
-            }
-            Err(Refused::NoRoom { .. }) => {
-                room.refused += more;
-                Err(format!("this worker has no memory free for {more} more bytes now"))
-            }
-            Err(Refused::TooLarge(e)) => Err(e.to_string()),
-        }
-    }
-
-    /// Takes `bytes` more for `held`, as [`Objects::resize`] does.
-    pub(crate) fn grow(&self, held: &mut MemoryGrant, bytes: usize) -> Result<(), String> {
-        self.resize(held, held.bytes() + bytes)
-    }
-
     /// The size and time of the object at `path`, or None when the store holds none.
     pub(crate) fn head(&self, path: &Path) -> Result<Option<ObjectMeta>, String> {
         super::files::wait(&self.runtime, self.stall_after, async {
@@ -142,36 +87,6 @@ impl Objects {
         })
     }
 
-    /// Runs `run`, a step of a maintenance run, and runs it again each time one of its grants was refused room, once
-    /// the claim holds all the run has asked for: on a busy worker, waiting in line is what lets the step run at all.
-    /// `run` gives back what it holds when it returns. Without a room it runs once.
-    pub(crate) fn waiting<T>(&self, mut run: impl FnMut() -> Result<T, String>) -> Result<T, String> {
-        let Some(room) = &self.room else {
-            return run();
-        };
-        // `run` may be inside a step that also waits, as writing statistics is inside a compaction. Keep what that outer
-        // step was refused, so that it still runs again.
-        let mut outer = std::mem::take(&mut *room.lock());
-        room.lock().claim = outer.claim.take();
-        let ran = loop {
-            let ran = run();
-            let mut held = room.lock();
-            if ran.is_ok() || held.refused == 0 {
-                break ran;
-            }
-            held.asked += std::mem::take(&mut held.refused);
-            let (mut claim, need) = (held.claim.take(), held.asked);
-            drop(held);
-            let waited = self.memory.wait_blocking(&mut claim, need);
-            room.lock().claim = claim;
-            if let Err(e) = waited {
-                break Err(e.to_string());
-            }
-        };
-        // The room the claim still holds goes back to the bank.
-        *room.lock() = outer;
-        ran
-    }
     /// Lists the objects under `prefix` whose keys sort after `after`, in key order, until `more` says to stop. A prefix is
     /// whole path segments: `a/b` holds `a/b/c`, not `a/bc`.
     pub(crate) fn list(
@@ -216,7 +131,7 @@ impl Objects {
         ranges: &[std::ops::Range<u64>],
         held: &mut MemoryGrant,
     ) -> Result<Vec<Bytes>, String> {
-        self.resize(held, fetched_bytes(ranges))
+        held.resize(fetched_bytes(ranges))
             .map_err(|e| format!("reading {path}: {e}"))?;
         self.fetch(path, ranges)
     }
@@ -544,6 +459,11 @@ impl Committer for ObjectsCommitter {
 /// A new object's id: `ID_BYTES` random bytes as lowercase hex.
 pub(crate) fn object_id() -> String {
     BytesForm::Hex.text(&crate::crypto::random_bytes(ID_BYTES))
+}
+
+/// Whether `text` could be an [`object_id`].
+pub(crate) fn is_object_id(text: &str) -> bool {
+    text.len() == 2 * ID_BYTES && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// A runtime of its own for a destination's or a source's client I/O, which its threads wait on.
@@ -1682,9 +1602,6 @@ mod tests {
     use super::*;
     use crate::io::settings::{AccessKey, SecretRef};
 
-    /// How long a maintenance run is watched to show it waits.
-    const WAITS_FOR: Duration = Duration::from_millis(200);
-
     #[test]
     fn ranges_fetched_together_hold_the_bytes_between_those_the_store_joins() {
         const JOINED: u64 = object_store::OBJECT_STORE_COALESCE_DEFAULT;
@@ -1702,76 +1619,6 @@ mod tests {
             20,
             "too far apart to join"
         );
-    }
-
-    #[test]
-    fn a_maintenance_run_refused_room_waits_in_line_and_then_runs_again() {
-        let bank = crate::memory_bank::MemoryBank::new(100);
-        let queue = bank.open(0);
-        let delivering = queue.try_take(90).unwrap().expect("the bank is empty");
-        let objects = Objects {
-            store: Arc::new(object_store::memory::InMemory::new()),
-            runtime: runtime().unwrap(),
-            stall_after: Duration::from_secs(10),
-            memory: bank.open(0),
-            room: None,
-        };
-        let mut held = objects.memory.grant();
-        assert!(
-            objects.grow(&mut held, 50).is_err(),
-            "a destination's own read is refused at once"
-        );
-        drop(held);
-
-        let maintaining = objects.maintaining();
-        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let run = std::thread::spawn({
-            let (maintaining, runs) = (maintaining.clone(), runs.clone());
-            move || {
-                maintaining.waiting(|| {
-                    runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let mut held = maintaining.memory.grant();
-                    maintaining.grow(&mut held, 50)?;
-                    Ok(held.bytes())
-                })
-            }
-        });
-        std::thread::sleep(WAITS_FOR);
-        assert!(!run.is_finished(), "it waits while the queue holds the bank");
-        drop(delivering);
-        assert_eq!(run.join().unwrap(), Ok(50));
-        assert_eq!(runs.load(std::sync::atomic::Ordering::Relaxed), 2);
-        assert_eq!(bank.borrowed(), 0, "the claim's room went back to the bank");
-    }
-
-    /// A compaction refused memory for one group still runs again, though the next group's commit writes statistics, which
-    /// waits on its own.
-    #[test]
-    fn a_step_refused_room_runs_again_though_a_part_of_it_waited_since() {
-        let bank = crate::memory_bank::MemoryBank::new(100);
-        let objects = Objects {
-            store: Arc::new(object_store::memory::InMemory::new()),
-            runtime: runtime().unwrap(),
-            stall_after: Duration::from_secs(10),
-            memory: bank.open(0),
-            room: None,
-        }
-        .maintaining();
-        let grown = |bytes: usize| {
-            let mut held = objects.memory.grant();
-            objects.grow(&mut held, bytes).map(|()| held)
-        };
-        let mut delivering = Some(bank.open(0).try_take(90).unwrap().expect("the bank is empty"));
-        let mut asked = Vec::new();
-        let ran = objects.waiting(|| {
-            let first = grown(50).map(|held| held.bytes());
-            delivering = None;
-            objects.waiting(|| grown(10)).expect("room for this part");
-            asked.push(objects.room.as_ref().unwrap().lock().asked);
-            first
-        });
-        assert_eq!((ran, asked), (Ok(50), vec![0, 50]), "it asks for more each time");
-        assert_eq!(bank.borrowed(), 0, "the claim's room went back to the bank");
     }
 
     #[test]

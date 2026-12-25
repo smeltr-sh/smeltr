@@ -297,6 +297,8 @@ const ROUTE_RECORDS: [DataType; 3] = [DataType::Str, DataType::I64, DataType::F6
 struct Config {
     files: FileConfig,
     others: Option<Opener>,
+    /// The sort order of a table opened for rows that name none.
+    sort_order: Vec<String>,
     layout: Layout,
     reopen: Option<Reopen>,
     max_file_bytes: usize,
@@ -319,6 +321,7 @@ impl std::ops::DerefMut for Config {
 fn config(schema: &Schema, partitioner: Arc<dyn Partitioner>) -> Config {
     Config {
         others: None,
+        sort_order: Vec::new(),
         files: FileConfig {
             commit_interval: INTERVAL,
             head_start: Duration::ZERO,
@@ -356,6 +359,7 @@ fn sharing(config: Config, answers: &[Answer], share: usize) -> Table {
     let Config {
         files,
         others,
+        sort_order,
         layout,
         reopen,
         max_file_bytes,
@@ -367,6 +371,7 @@ fn sharing(config: Config, answers: &[Answer], share: usize) -> Table {
         Some(others) => {
             let main = Mutex::new(Some(default));
             Writes::Tables(Tables {
+                sort_order,
                 default: "main".into(),
                 records: (0..).zip(ROUTE_RECORDS).map(|(r, t)| (RecordOf::Route(r), t)).collect(),
                 open: Box::new(move |name, record, listed| match name {
@@ -1956,7 +1961,7 @@ fn a_table_is_asked_once_for_each_bloom_filter_and_sort_order_its_rows_name() {
     let (mut t, opened) = many(&[], |_| Ok(Vec::new()));
     let listed = |filters: &[&str], order: &[&str]| ListedColumns {
         bloom_filters: filters.iter().map(|f| f.to_string()).collect(),
-        sort_order: order.iter().map(|c| c.to_string()).collect(),
+        sort_order: (!order.is_empty()).then(|| order.iter().map(|c| c.to_string()).collect()),
     };
     let named = |texts: &[&str], lists: &[ListedColumns]| {
         let mut rows = naming(texts);
@@ -2005,6 +2010,45 @@ fn a_table_is_asked_once_for_each_bloom_filter_and_sort_order_its_rows_name() {
     assert_eq!(t.completed(1), vec![3]);
 }
 
+/// A table opened for rows that name no sort order is asked for the destination's, beside the bloom filters they name. One
+/// whose rows name an order, or an empty one, is not.
+#[test]
+fn a_table_whose_rows_name_no_sort_order_is_asked_for_the_destinations() {
+    let mut c = config(&raw_schema(), Arc::new(Unpartitioned));
+    c.sort_order = vec!["host".into()];
+    let (mut t, opened) = many_of(c, &[], |_| Ok(Vec::new()));
+    let listed = |filters: &[&str], order: &[&str]| ListedColumns {
+        bloom_filters: filters.iter().map(|f| f.to_string()).collect(),
+        sort_order: (!order.is_empty()).then(|| order.iter().map(|c| c.to_string()).collect()),
+    };
+    let mut rows = naming(&["plain:a", "filtered:b", "sorted:c", "unsorted:d"]);
+    rows[1].listed = Some(Arc::new(listed(&["x"], &[])));
+    rows[2].listed = Some(Arc::new(listed(&[], &["time"])));
+    let no_order = ListedColumns {
+        sort_order: Some(Vec::new()),
+        ..Default::default()
+    };
+    rows[3].listed = Some(Arc::new(no_order.clone()));
+    t.d.prepare(&rows).unwrap();
+    let asked_of = |table: &str| -> Vec<ListedColumns> {
+        (opened.listed.lock().iter())
+            .filter(|(name, _)| name == table)
+            .map(|(_, listed)| listed.clone())
+            .collect()
+    };
+    // The first is what the table is opened with, and the rest what it is asked for then.
+    let default = listed(&[], &["host"]);
+    assert_eq!(asked_of("plain"), [default.clone(), default.clone()]);
+    assert_eq!(
+        asked_of("filtered"),
+        [listed(&["x"], &["host"]), listed(&["x"], &[]), default]
+    );
+    let own = listed(&[], &["time"]);
+    assert_eq!(asked_of("sorted"), [own.clone(), own]);
+    assert_eq!(asked_of("unsorted"), [ListedColumns::default(), no_order]);
+    assert!(t.deliver(1, &rows).is_empty(), "no row waits for the default order");
+}
+
 #[test]
 fn each_table_is_opened_for_the_record_type_of_the_first_row_for_it_the_destination_writes() {
     let (mut t, opened) = many(&[], |_| Ok(Vec::new()));
@@ -2035,6 +2079,28 @@ fn a_table_that_refuses_to_open_refuses_its_rows_until_the_next_commit() {
     assert!(matches!(t.d.send(2, &rows), Err(Unsent::Waits)));
     t.d.prepare(&rows).unwrap();
     assert_eq!(opened.asked(), ["gone", "gone"]);
+}
+
+/// How long a table takes to open: many commit intervals of [`tables_a_batch_names_stay_open_while_the_others_open`].
+const OPENING: Duration = Duration::from_millis(30);
+
+/// Every table a batch names stays open, or refused, until the batch is handed over, however many commits pass while the
+/// others open.
+#[test]
+fn tables_a_batch_names_stay_open_while_the_others_open() {
+    let mut c = config(&raw_schema(), Arc::new(Unpartitioned));
+    c.commit_interval = Duration::from_millis(1);
+    let (mut t, opened) = many_of(c, &[], |name| {
+        std::thread::sleep(OPENING);
+        match name {
+            "gone" => Err(IoError::rejected("auto create is off")),
+            _ => Ok(Vec::new()),
+        }
+    });
+    let refused = crate::harness::fake::hand_over(&t.d, 1, &naming(&["one:a", "two:b", "gone:c"])).unwrap();
+    assert_eq!(refused.len(), 1);
+    assert_eq!(t.completed(1), vec![1]);
+    assert_eq!(rows_in(&opened.commits("one")), 1);
 }
 
 #[test]

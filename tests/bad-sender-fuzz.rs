@@ -26,6 +26,7 @@ use smeltr::plan::fields::{Signal, SourceMeta};
 
 use crate::harness::docker::Hook;
 use crate::harness::fuzz::{self, Coverage, Rng};
+use crate::harness::port;
 use crate::harness::receiver::{self, Pki, Presents, Tls};
 use crate::harness::sender::{self, Connection, End, Holds, Speaks};
 
@@ -452,7 +453,7 @@ fn misbehaving_senders_never_get_a_record_invented_lost_or_taken_twice() {
         let mut labels: Vec<String> = Vec::new();
         let kind = KINDS[seed as usize % KINDS.len()];
         let (listen, connect) = receiver::random_addresses(&mut rng, ipv6);
-        let port = receiver::free_port(connect);
+        let port = port::free_port(connect);
         let (listen, at) = (SocketAddr::new(listen, port), SocketAddr::new(connect, port));
         let tls = receiver::random_check(seed, receiver::random_tls(&mut rng));
         // Senders at other addresses of the host reach it over IPv4 alone.

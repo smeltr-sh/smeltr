@@ -31,7 +31,7 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
-use crate::leader::access::{Role, given_by};
+use crate::leader::access::{Access, Level, Role, given_by};
 use crate::leader::envelope::{self, Envelope, Refusal};
 use crate::leader::oidc::{self, Jwks, Provider, RefreshFailure};
 use crate::leader::secrets::Secret;
@@ -49,10 +49,10 @@ pub(crate) const SECRET_KEY: &str = crate::leader::oidc::CLIENT_SECRET_KEY;
 pub(crate) const DEFAULT_GROUPS_CLAIM: &str = "groups";
 
 /// Where a sign-in starts. Reached at an alias origin, it first sends the browser to the configured one.
-pub(crate) const START_PATH: &str = "/api/auth/oidc/start";
+const START_PATH: &str = "/api/auth/oidc/start";
 
 /// Where the provider sends a person back. Registered with the provider under the leader's configured origin.
-pub(crate) const CALLBACK_PATH: &str = "/api/auth/oidc/callback";
+const CALLBACK_PATH: &str = "/api/auth/oidc/callback";
 
 /// How long a person has at the provider before the flow they started is forgotten.
 const FLOW_LIFE: Duration = Duration::from_secs(10 * 60);
@@ -145,12 +145,16 @@ struct Cache {
 /// The flows under way and the provider they go to. Lost on restart, like sessions: a sign-in in progress then
 /// starts again.
 ///
-/// No lock is held while the provider is read, so a provider that is slow or down holds up only the sign-ins that
-/// need it, never a settings change that would fix it.
+/// No sign-in holds a lock while the provider is read, so a provider that is slow or down holds up only the sign-ins
+/// that need it, never a settings change that would fix it.
 #[derive(Default)]
 pub(crate) struct Oidc {
     flows: Mutex<HashMap<String, Flow>>,
     cache: Mutex<Cache>,
+    /// Held from reading the stored settings to writing new ones, so a client secret is only ever kept with the
+    /// provider it was saved for. A save holds it while it reads the provider, so these settings have a lock of their
+    /// own, and a slow provider delays no change to other settings.
+    settings_writes: tokio::sync::Mutex<()>,
 }
 
 impl Oidc {
@@ -630,8 +634,6 @@ pub(crate) async fn callback(
             return back_to_gui(&auth, Ended::Unavailable, Some(state));
         }
     };
-    // Let in whatever its roles give, nothing included: the required group decided who may sign in, and what
-    // they may do is the gate's to decide on every request.
     if !user.enabled {
         return refused(&user.id).await;
     }
@@ -819,10 +821,10 @@ async fn end_session(auth: &Auth, d: &Due, why: &str) {
     }
 }
 
-/// Whether `groups` lets a person in: one of them gives a role. A person given no role would hold nothing, and a
-/// provider anyone can sign up to would otherwise let every one of its accounts in.
+/// Whether `groups` lets a person in: the roles they give cover an area. A provider anyone can sign up to would
+/// otherwise let every one of its accounts in.
 fn admitted(roles: &[Role], groups: &[String]) -> bool {
-    !given_by(roles, groups).is_empty()
+    Access::of(&given_by(roles, groups), roles).somewhere(Level::Viewer)
 }
 
 /// A name the provider sent, made one a git author line can hold: what git cannot hold becomes a space, as
@@ -930,18 +932,14 @@ pub(crate) async fn put_settings(
     State(auth): State<Auth>,
     axum::Extension(actor): axum::Extension<Actor>,
     Json(request): Json<PutSettings>,
-) -> Response {
-    write_settings(&auth, actor, request).await.into_response()
-}
-
-async fn write_settings(auth: &Auth, actor: Actor, request: PutSettings) -> Envelope<OidcSettings> {
-    let refused = write(auth, actor, request).await.err();
-    answer(auth, refused).await
+) -> Envelope<OidcSettings> {
+    let refused = write(&auth, actor, request).await.err();
+    answer(&auth, refused).await
 }
 
 async fn write(auth: &Auth, actor: Actor, request: PutSettings) -> Result<(), Refusal> {
     let invalid = |why: &str| Err(Refusal::invalid(why));
-    let _one_at_a_time = auth.settings_writes.lock().await;
+    let _one_at_a_time = auth.oidc.settings_writes.lock().await;
     let store = auth.store.clone();
     let was = blocking(move || Settings::read(store.as_ref())).await?;
     let settings = Settings {
@@ -1024,7 +1022,7 @@ mod tests {
         Role {
             name: name.to_string(),
             groups: vec![name.to_string()],
-            areas: Default::default(),
+            areas: [("shared".to_string(), Level::Viewer)].into(),
         }
     }
 
@@ -1041,6 +1039,13 @@ mod tests {
         assert!(admitted(&roles, &["other".to_string(), "smeltr-apps".to_string()]));
         assert!(!admitted(&roles, &["smeltr-admins".to_string()]));
         assert!(!admitted(&roles, &[]));
+    }
+
+    #[test]
+    fn a_role_that_gives_no_area_admits_nobody() {
+        let mut empty = role("smeltr-apps");
+        empty.areas.clear();
+        assert!(!admitted(&[empty], &["smeltr-apps".to_string()]));
     }
 
     /// A role is given by its groups, never by its name: a role with no group admits nobody.

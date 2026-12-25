@@ -134,10 +134,9 @@ pub(crate) async fn session(State(auth): State<Auth>, headers: HeaderMap) -> Res
         Err(e) => return store_unavailable_because("the account store could not be read", &e),
     };
 
-    let (Some(user), Some(access)) = (
-        user.filter(|u| admitted(u) && u.generation == session.generation),
-        access,
-    ) else {
+    let Some((user, access)) =
+        (user.zip(access)).filter(|(user, access)| admitted(user, access) && user.generation == session.generation)
+    else {
         auth.sessions.remove(&token);
         return (
             [(header::SET_COOKIE, auth.origin.clear_cookie())],
@@ -223,19 +222,22 @@ pub(crate) async fn login(
         Err(e) => return store_unavailable_because("a sign-in could not be verified", &e),
     };
 
-    let Authenticated::Ok {
-        user,
-        must_change,
-        rehash,
-    } = outcome
-    else {
+    let refused = async |status: StatusCode, why: &str| {
         // The username, never the password -- and a bounded form of it. An unknown name is whatever was sent, so
         // recording it whole would let an unauthenticated caller write a body-sized row per attempt and fill the
         // leader's disk through the throttle.
         let subject = bounded(&canonical);
         tracing::warn!(name: "sign_in_refused", target: "accounts", subject = %subject, %address, "a sign-in was refused");
         accounts::record_async(auth.store.clone(), &Actor::anonymous(), "login", &subject, "refused").await;
-        return refuse(StatusCode::UNAUTHORIZED, GENERIC_REFUSAL);
+        refuse(status, why)
+    };
+    let Authenticated::Ok {
+        user,
+        must_change,
+        rehash,
+    } = outcome
+    else {
+        return refused(StatusCode::UNAUTHORIZED, GENERIC_REFUSAL).await;
     };
 
     // The generation the password was verified against. The session is bound to it, so a reset landing from
@@ -278,10 +280,11 @@ pub(crate) async fn login(
     // A reset, revocation or disable that landed since the hash was checked has moved the account past what
     // was verified. Refused like any other sign-in that no longer matches: the next attempt is judged afresh.
     if current.generation != verified {
-        let subject = bounded(&canonical);
-        tracing::warn!(name: "sign_in_refused", target: "accounts", subject = %subject, %address, "a sign-in was refused");
-        accounts::record_async(auth.store.clone(), &Actor::anonymous(), "login", &subject, "refused").await;
-        return refuse(StatusCode::UNAUTHORIZED, GENERIC_REFUSAL);
+        return refused(StatusCode::UNAUTHORIZED, GENERIC_REFUSAL).await;
+    }
+    // The password was right, so the reason tells a guesser nothing.
+    if !admitted(&current, &access) {
+        return refused(StatusCode::FORBIDDEN, NOTHING_HELD).await;
     }
 
     let Some(issued) = auth
@@ -337,6 +340,9 @@ pub(crate) fn bounded(text: &str) -> String {
 /// One answer for an unknown username, a disabled account and a wrong password. Which of the three it was is
 /// exactly what an attacker is asking.
 const GENERIC_REFUSAL: &str = "that username and password do not match an account that can sign in";
+
+/// What a person whose account holds no area is told.
+const NOTHING_HELD: &str = "your account has no permissions -- ask an administrator to give it a role";
 
 /// `DELETE /api/auth/session`: end this session.
 ///

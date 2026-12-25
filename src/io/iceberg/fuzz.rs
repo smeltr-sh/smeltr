@@ -40,7 +40,7 @@ use futures_util::TryStreamExt;
 use iceberg::spec::PrimitiveLiteral;
 use object_store::memory::InMemory;
 
-use super::tests::{Fake, Fault, serve};
+use super::tests::{Fake, Fault, open, serve};
 use super::*;
 use crate::core::buffer::BufferPool;
 use crate::core::column::{Column, StrBuilder, VarType};
@@ -84,6 +84,8 @@ const COVERED: &[&str] = &[
     "sort order named",
     "second sort order named",
     "sort order named on an open table",
+    "sort order of the destination",
+    "destination's sort order refused by its rows",
     "named table refused",
     "named table closed and opened again",
     "open record, other keys Column(\"rest\")",
@@ -130,6 +132,7 @@ const COVERED: &[&str] = &[
     "file in no order",
     "sort order changed by another writer",
     "sorted files merged",
+    "sorted files merged into several",
     "unsorted files sorted",
     "partition null",
     "partition path shortened",
@@ -200,6 +203,7 @@ const COVERED: &[&str] = &[
     "table tag kept",
     "orphans removed under the table's own paths",
     "table maintenance off",
+    "sorted file cluster size",
     "table not assigned",
     "table page size",
     "table page row limit",
@@ -682,17 +686,17 @@ fn variant_tag(rng: &mut Rng, depth: usize) -> Tag<'static> {
 
 /// The variant `b` as `parquet_variant`'s reader writes what it reads of it: the type the spec holds each value in.
 fn spec_text(b: variant::Encoded) -> String {
-    let (metadata, value) = crate::io::parquet_variant::encode(b);
-    if parquet_variant::Variant::try_new(&metadata, &value).is_err() {
-        return read_variant(&metadata, &value);
-    }
     match variant::read(b) {
         Value::Null => "null".into(),
         Value::Bool(v) => v.to_string(),
         Value::I64(v) | Value::Duration(v) => v.to_string(),
         Value::F64(v) => format!("{v:?}"),
         Value::Str(s) => format!("{s:?}"),
-        Value::DateTime(v) => format!("ts:{v}"),
+        // A time, or its text if it is outside the times that `parquet_variant` reads.
+        Value::DateTime(_) => {
+            let (metadata, value) = crate::io::parquet_variant::encode(b);
+            read_variant(&metadata, &value)
+        }
         Value::Bytes(b) => format!("bin:{b:?}"),
         Value::Array(items) => format!("[{}]", items.map(spec_text).collect::<Vec<_>>().join(",")),
         Value::Object(entries) => {
@@ -985,7 +989,7 @@ fn drive(
     d.finish();
     land(d, &mut waiting, &mut refused, true)?;
     // The worker runs maintenance on the tables assigned to it, beside the other writers' commits.
-    crate::io::table::maintain_now(crate::io::table::Maintenance::Daily);
+    crate::io::table::maintain_now(crate::io::table::Maintenance::Daily, &crate::memory_bank::ample());
     Ok(refused)
 }
 
@@ -1107,15 +1111,13 @@ fn committer(
         catalog,
         d,
         config,
-        loaded.metadata,
-        loaded.metadata_location,
+        loaded,
         schema,
         Objects {
             store: store.clone(),
             runtime: runtime.clone(),
             stall_after: d.stall_after,
             memory: account.clone(),
-            room: None,
         },
     )
     .map_err(refused)
@@ -1168,7 +1170,7 @@ fn key_arrives(
             .and_then(|t| t.schema().cloned())
             .is_some_and(|s| s.fields.iter().any(|f| f.name == "zz_new_key"))
     };
-    match committer.widen(config, record, &DataType::Struct(widened, true)) {
+    match (committer.widen(config, record, &DataType::Struct(widened, true))).map_err(String::from) {
         Ok(_) if config.changes.evolve_schema && added(fake) => Ok("new key added"),
         Err(why) if !config.changes.evolve_schema && why.contains("has no columns for: zz_new_key.") => {
             match schemas(fake) == before {
@@ -1193,6 +1195,7 @@ fn spec_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
         file_interval: SHORT_INTERVAL,
         changes: TableChanges::ALL,
         partition_by: Vec::new(),
+        sort_order: Vec::new(),
         ..w.config.clone()
     };
     let mut dest = writer(&config, w.d, w.secrets, w.record, &store, w.runtime).map_err(|e| format!("{e:?}"))?;
@@ -1249,9 +1252,38 @@ fn spec_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
     Ok(())
 }
 
+/// Sends batch `batch`, up to 20 rows of random values, and adds their ids to `taken`.
+fn send_rows(
+    dest: &mut FileDestination,
+    rng: &mut Rng,
+    w: &Writing,
+    batch: u64,
+    taken: &mut Vec<i64>,
+) -> Result<(), String> {
+    let rows: Vec<_> = (0..1 + rng.below(20))
+        .map(|i| {
+            let id = batch as i64 * 100 + i as i64;
+            let mut row = BTreeMap::from([("id".to_string(), Val::Long(id))]);
+            for (leaf, kind) in w.leaves.iter().skip(1) {
+                row.insert(leaf.clone(), value(rng, kind));
+            }
+            taken.push(id);
+            Some(row)
+        })
+        .collect();
+    let (refused, resent) = drive_one(dest, w.record, w.leaves, batch, &rows)?;
+    if !refused.is_empty() || resent {
+        return Err(format!(
+            "batch {batch}: rows {refused:?} were refused, or it was sent again"
+        ));
+    }
+    Ok(())
+}
+
 /// Another writer gives the table a sort order between batches, twice. No batch is written again: the files after the
 /// commit that read the new order are in it, and every row is in the table once. After a compaction, every file is in
-/// the table's last order, and after another they are one.
+/// the table's last order, and after another they are one. After six more batches and with a smaller target file size,
+/// one merge writes several files, whose rows are in order from one to the next.
 fn order_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result<(), String> {
     let (fake, store) = (Arc::new(Mutex::new(Fake::default())), Arc::new(InMemory::new()));
     let config = IcebergDestinationConfig {
@@ -1262,6 +1294,7 @@ fn order_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Resul
         file_interval: SHORT_INTERVAL,
         changes: TableChanges::ALL,
         partition_by: Vec::new(),
+        sort_order: Vec::new(),
         ..w.config.clone()
     };
     let mut dest = writer(&config, w.d, w.secrets, w.record, &store, w.runtime).map_err(|e| format!("{e:?}"))?;
@@ -1272,23 +1305,7 @@ fn order_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Resul
             let table = fake.table.as_mut().ok_or("no table was made")?;
             declare_order(rng, table, batch as i32, w.leaves, reached)?;
         }
-        let rows: Vec<_> = (0..1 + rng.below(20))
-            .map(|i| {
-                let id = batch as i64 * 100 + i as i64;
-                let mut row = BTreeMap::from([("id".to_string(), Val::Long(id))]);
-                for (leaf, kind) in w.leaves.iter().skip(1) {
-                    row.insert(leaf.clone(), value(rng, kind));
-                }
-                taken.push(id);
-                Some(row)
-            })
-            .collect();
-        let (refused, resent) = drive_one(&mut dest, w.record, w.leaves, batch, &rows)?;
-        if !refused.is_empty() || resent {
-            return Err(format!(
-                "batch {batch}: rows {refused:?} were refused, or it was sent again"
-            ));
-        }
+        send_rows(&mut dest, rng, w, batch, &mut taken)?;
     }
     drop(dest);
     let mut committer =
@@ -1330,7 +1347,71 @@ fn order_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Resul
             _ => {}
         }
     }
+    let table = fake.lock().table.clone().ok_or("no table was made")?;
+    if sorted_by(&table).is_some() {
+        let w = Writing { config: &config, ..*w };
+        merged_into_several(rng, &w, &fake, &store, taken, reached)?;
+    }
     reached.push("sort order changed by another writer".into());
+    Ok(())
+}
+
+/// Adds six files to the one sorted file, of rows `taken`, that the table in `fake` has, and compacts them once the
+/// target file size is just enough for each of them to be small.
+fn merged_into_several(
+    rng: &mut Rng,
+    w: &Writing,
+    fake: &Arc<Mutex<Fake>>,
+    store: &Arc<InMemory>,
+    mut taken: Vec<i64>,
+    reached: &mut Vec<String>,
+) -> Result<(), String> {
+    let mut dest = writer(w.config, w.d, w.secrets, w.record, store, w.runtime).map_err(|e| format!("{e:?}"))?;
+    for batch in 7..=12 {
+        send_rows(&mut dest, rng, w, batch, &mut taken)?;
+    }
+    drop(dest);
+    let mut committer =
+        committer(w.config, w.d, w.secrets, w.record, store, w.runtime).map_err(|e| format!("{e:?}"))?;
+    let live = |committer: &IcebergCommitter| {
+        let table = fake.lock().table.clone().ok_or("no table was made")?;
+        let objects = objects_in(store, w.runtime, &committer.fit.location.at(""))?;
+        let bytes: BTreeMap<String, Vec<u8>> = objects.iter().cloned().collect();
+        let metadata = serde_json::to_value(&table).map_err(|e| e.to_string())?;
+        Ok::<_, String>((read_back::read(&metadata, objects)?, bytes))
+    };
+    let (before, bytes) = live(&committer)?;
+    let largest = before.files.iter().map(|f| bytes[&f.path].len()).max().unwrap_or(0);
+    {
+        let mut fake = fake.lock();
+        let table = fake.table.as_mut().ok_or("no table was made")?;
+        let target = (largest * 4 / 3 + 8).to_string();
+        (table.properties).insert("write.target-file-size-bytes".to_string(), target);
+    }
+    super::tests::compaction(&mut committer, Maintenance::Daily)?;
+    let (after, bytes) = live(&committer)?;
+    let mut rows = Vec::new();
+    for file in &after.files {
+        rows.extend(file_rows(bytes[&file.path].clone(), w.leaves)?);
+    }
+    let mut ids: Vec<i64> = (live_ids(fake, store, w.runtime, w.leaves)?.into_iter())
+        .map(|(id, _)| id)
+        .collect();
+    ids.sort();
+    if ids != taken {
+        return Err(format!(
+            "after a merge into several files, the table holds rows {ids:?}"
+        ));
+    }
+    if let [first, _, ..] = &after.files[..] {
+        in_its_order(&after.metadata, first, &rows, w.leaves, reached).map_err(|why| {
+            format!(
+                "the rows of {} merged files, one after another: {why}",
+                after.files.len()
+            )
+        })?;
+        reached.push("sorted files merged into several".into());
+    }
     Ok(())
 }
 
@@ -1349,6 +1430,7 @@ fn deletes_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> R
         file_interval: SHORT_INTERVAL,
         changes: TableChanges::ALL,
         partition_by: Vec::new(),
+        sort_order: Vec::new(),
         ..w.config.clone()
     };
     // The other writer opens the table first, which creates the table. It can then be set to format version 3 before
@@ -1478,6 +1560,7 @@ fn shredded_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> 
         other_keys: OtherKeys::default(),
         changes: TableChanges::ALL,
         partition_by: Vec::new(),
+        sort_order: Vec::new(),
         ..w.config.clone()
     };
     let columns = [("doc", "variant")];
@@ -1498,6 +1581,10 @@ fn shredded_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> 
         let table = fake.table.as_mut().ok_or("no table was made")?;
         table.format_version = 3;
         table.next_row_id = Some(0);
+        // iceberg-rust cannot read a table that has bounds for a variant column
+        // (https://github.com/apache/iceberg-rust/issues/3705).
+        let counts = ("write.metadata.metrics.default".to_string(), "counts".to_string());
+        table.properties.extend([counts]);
         let doc = table.schemas[0].fields.iter_mut().find(|f| f.name == "doc");
         doc.ok_or("the table has no doc")?.field_type = Type::Primitive(Primitive::Other("variant".into()));
     }
@@ -1540,12 +1627,8 @@ fn shredded_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> 
             .map(|row| {
                 let doc = match kind {
                     0 => {
-                        // No sampled row holds a value the library cannot read: such a row would be left whole.
-                        let (key, value) = match row <= sampled {
-                            true => ("sampled", Tag::Bool(true)),
-                            false => ("later", variant_tag(rng, 2)),
-                        };
-                        let fields = [(key, Tag::I64(row)), ("value", value)];
+                        let key = if row <= sampled { "sampled" } else { "later" };
+                        let fields = [(key, Tag::I64(row)), ("value", variant_tag(rng, 2))];
                         encoded(&Tag::Object(fields.map(|(k, v)| (Cow::Borrowed(k), v)).into()))
                     }
                     1 => encoded(&Tag::Array(vec![Some(variant_tag(rng, 1))])),
@@ -1612,6 +1695,7 @@ fn orphans_removed(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Res
         file_interval: SHORT_INTERVAL,
         changes: TableChanges::ALL,
         partition_by: Vec::new(),
+        sort_order: Vec::new(),
         ..w.config.clone()
     };
     let store = &aged.inner;
@@ -1709,7 +1793,9 @@ fn orphans_removed(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Res
     let ages = aged.aged.lock().clone();
     let kept_old = (listed.iter()).any(|key| !unreached.iter().any(|(k, _)| k == key) && ages[key] >= 3);
 
-    other.maintainer().maintain(Maintenance::Daily);
+    other
+        .maintainer()
+        .maintain(Maintenance::Daily, &crate::memory_bank::ample());
 
     let after: Vec<String> = (w.runtime.block_on(store.list(None).try_collect::<Vec<_>>()))
         .map_err(|e| e.to_string())?
@@ -1920,6 +2006,7 @@ impl Asked {
             other_keys: OtherKeys::default(),
             changes: TableChanges::ALL,
             partition_by: partition_by.iter().map(|term| term.to_string()).collect(),
+            sort_order: Vec::new(),
             // Past any size a table asks for here, so only its properties end a file.
             max_object_bytes: 64 << 20,
             file_interval: SHORT_INTERVAL,
@@ -2107,7 +2194,7 @@ fn files_as_asked(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Resu
         properties.extend([
             ("write.parquet.bloom-filter-enabled.column.msg", "true".to_string()),
             (CODEC, codec.to_string()),
-            ("write.parquet.compression-level", level.to_string()),
+            (LEVEL, level.to_string()),
         ]);
         let asked = Asked::written(w, &columns, &[], location, &properties, &rows)?;
         let mut files = asked.objects(w)?;
@@ -2258,8 +2345,20 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
         file_interval: SHORT_INTERVAL,
         changes: TableChanges::ALL,
         partition_by: Vec::new(),
+        sort_order: Vec::new(),
         ..config.clone()
     };
+    let filterable: Vec<&String> = (leaves.iter())
+        .filter(|(_, kind)| ["str", "i64", "f64", "datetime", "duration", "bytes"].contains(kind))
+        .map(|(leaf, _)| leaf)
+        .collect();
+    // The sort order of a table opened for rows that name none.
+    let default_order: Vec<String> = match rng.chance(3) {
+        true => vec![rng.pick(&filterable).to_string()],
+        false => Vec::new(),
+    };
+    // Whether every row asks for no sort order, so the destination's is not used.
+    let refuses_default = !default_order.is_empty() && rng.chance(2);
     let opened: Arc<Mutex<Opened>> = Arc::default();
     let asked = Arc::new(Mutex::new(Vec::new()));
     let open = {
@@ -2295,6 +2394,7 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
     };
     let tables = Tables {
         default: config.table.name.clone(),
+        sort_order: default_order.clone(),
         records: Records::from([(RecordOf::Route(0), record.clone())]),
         open: Box::new(open),
     };
@@ -2314,10 +2414,6 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
     let mut orders: BTreeMap<String, Vec<String>> = BTreeMap::new();
     // The tables whose rows name one only after the table holds files.
     let mut late: BTreeSet<String> = BTreeSet::new();
-    let filterable: Vec<&String> = (leaves.iter())
-        .filter(|(_, kind)| ["str", "i64", "f64", "datetime", "duration", "bytes"].contains(kind))
-        .map(|(leaf, _)| leaf)
-        .collect();
     let mut next_id = 1i64;
     // The third batch names `two` again after a batch that did not, which closed it. The first names each table.
     let plans: [&[Option<&str>]; 3] = [
@@ -2347,7 +2443,7 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
         }
         let mut rows = delivered(record, leaves, &rows);
         for (row, name) in rows.iter_mut().zip(named) {
-            if rng.chance(3) {
+            if refuses_default || rng.chance(3) {
                 let table = name.clone().unwrap_or_else(|| config.table.name.clone());
                 let held = filters.entry(table.clone()).or_default();
                 // A file written before a filter was added lacks it, so only the batch each table opens for adds any.
@@ -2357,8 +2453,10 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
                     held.extend(named.iter().cloned());
                 }
                 // Repeats aside: a column twice in an order sorts nothing more.
-                let mut sort_order: Vec<String> =
-                    (0..rng.below(3)).map(|_| rng.pick(&filterable).to_string()).collect();
+                let mut sort_order: Vec<String> = match refuses_default {
+                    true => Vec::new(),
+                    false => (0..rng.below(3)).map(|_| rng.pick(&filterable).to_string()).collect(),
+                };
                 sort_order.dedup();
                 if !sort_order.is_empty() {
                     if batch > 1 && !orders.contains_key(&table) {
@@ -2371,11 +2469,18 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
                 }
                 row.listed = Some(Arc::new(ListedColumns {
                     bloom_filters: named,
-                    sort_order,
+                    sort_order: (refuses_default || !sort_order.is_empty()).then_some(sort_order),
                 }));
             }
             row.placement = name;
             row.record_of = Some(RecordOf::Route(0));
+        }
+        // The first batch opens every table, so one whose rows named no order in it has the destination's.
+        for table in taken.keys().filter(|_| !default_order.is_empty() && !refuses_default) {
+            orders.entry(table.clone()).or_insert_with(|| {
+                reached.push("sort order of the destination".into());
+                default_order.clone()
+            });
         }
         let now =
             crate::fake::hand_over(&dest, batch, &rows).map_err(|e| format!("batch {batch} not delivered: {e:?}"))?;
@@ -2419,7 +2524,7 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
             let named = super::super::sort::ascending(&order, table_now.schema().expect("a schema"))?;
             if !super::super::sort::is_default(&table_now, &named) {
                 return Err(format!(
-                    "table {table} is not sorted by {order:?}, the first order its rows named"
+                    "table {table} is not sorted by {order:?}, the first order it was asked for"
                 ));
             }
             // The files from before an open table was given its order stay, and are marked as in none.
@@ -2433,6 +2538,10 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
                 ));
             }
             reached.push("sort order named".into());
+        } else if super::super::sort::default_id(&table_now) != 0 {
+            return Err(format!("table {table} is sorted, and nothing asked for an order"));
+        } else if refuses_default {
+            reached.push("destination's sort order refused by its rows".into());
         }
         let held: BTreeSet<String> = (table_now.properties.iter())
             .filter_map(|(key, on)| Some(key.strip_prefix(BLOOM_FILTER).filter(|_| on == "true")?.to_string()))
@@ -2762,7 +2871,9 @@ fn laid_out_as_asked(bytes: &[u8], properties: &BTreeMap<String, String>) -> Res
 }
 
 /// Err when the table's manifests were merged though its properties turn merging off. A merged manifest carries the
-/// files of the manifests it replaced as existing.
+/// files of the manifests it replaced as existing, and none as deleted. A compaction that replaces some of a
+/// manifest's files rewrites that manifest whether or not merging is on. It lists the replaced files as deleted and the
+/// rest as existing.
 fn merged_as_asked(
     table: &TableMetadata,
     objects: &[(String, Vec<u8>)],
@@ -2776,7 +2887,7 @@ fn merged_as_asked(
         .ok_or(format!("{} is not in the bucket", snapshot.manifest_list))?;
     let merged = manifest::read_manifest_list(&bytes.1)?
         .iter()
-        .any(|m| m.existing_files_count.is_some_and(|n| n > 0));
+        .any(|m| m.existing_files_count.is_some_and(|n| n > 0) && m.deleted_files_count == Some(0));
     let off = table
         .properties
         .get("commit.manifest-merge.enabled")
@@ -2939,6 +3050,25 @@ fn counted_as_written(
     Ok(())
 }
 
+/// Whether the table's column at the dotted path `leaf` is of type `variant`.
+fn holds_variant(schema: &Schema, leaf: &str) -> bool {
+    let path: Vec<&str> = leaf.split('.').collect();
+    field_at(&schema.fields, &path)
+        .is_some_and(|f| matches!(&f.field_type, Type::Primitive(Primitive::Other(t)) if t == "variant"))
+}
+
+/// What `v` reads back as from a `variant` column when `native`, else from a column of its JSON text. A value with no
+/// text, such as an empty object, reads as null from a column of JSON text.
+fn variant_as_read(v: variant::Encoded, native: bool) -> Val {
+    let mut doc = Vec::new();
+    match native {
+        true if matches!(variant::read(v), Value::Null) => Val::Null,
+        true => Val::Str(spec_text(v)),
+        false if json::write_variant(v, &mut doc) => Val::Str(json::as_string(&doc).into_owned()),
+        false => Val::Null,
+    }
+}
+
 fn check_table(
     fake: &Arc<Mutex<Fake>>,
     store: &Arc<InMemory>,
@@ -3056,25 +3186,12 @@ fn check_table(
             for (leaf, _) in leaves {
                 let mut want = sent.get(leaf).cloned().unwrap_or(Val::Null);
                 if let Val::Variant(b) = &want {
-                    let path: Vec<&str> = leaf.split('.').collect();
-                    let held = field_at(&schema.fields, &path).map(|f| &f.field_type);
-                    want = match held {
-                        Some(Type::Primitive(Primitive::Other(t))) if t == "variant" => {
-                            reached.push("variant written as variant".into());
-                            match variant::read(variant::Encoded::check(b)) {
-                                Value::Null => Val::Null,
-                                _ => Val::Str(spec_text(variant::Encoded::check(b))),
-                            }
-                        }
-                        _ => {
-                            reached.push("variant written as text".into());
-                            let mut doc = Vec::new();
-                            match json::write_variant(variant::Encoded::check(b), &mut doc) {
-                                true => Val::Str(json::as_string(&doc).into_owned()),
-                                false => Val::Null,
-                            }
-                        }
-                    };
+                    let native = holds_variant(schema, leaf);
+                    reached.push(format!(
+                        "variant written as {}",
+                        if native { "variant" } else { "text" }
+                    ));
+                    want = variant_as_read(variant::Encoded::check(b), native);
                 }
                 if row.get(leaf) != Some(&want) {
                     return Err(format!("row {id}'s {leaf} reads {:?}, not {want:?}", row.get(leaf)));
@@ -3304,6 +3421,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             storage: None,
         },
         partition_by: partition_by.clone(),
+        sort_order: Vec::new(),
         // Picked by the seed's number rather than drawn, so it shifts no other draw.
         format_version: if seed.is_multiple_of(4) { 3 } else { 2 },
         compression,
@@ -3318,11 +3436,13 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             // The seed turns it off for some tables that set a short retention below; such a table must keep every
             // snapshot.
             maintain_table: seed % 10 != 6,
+            sorted_file_cluster_bytes: [None, Some(1), Some(1 << 20)][(seed % 3) as usize],
         },
         count_distinct_values: seed % 9 != 4,
         listed: Default::default(),
     };
     let mut d = DestinationConfig {
+        refused: Default::default(),
         id: crate::core::id::DestId::new(0),
         name: "d".into(),
         kind: crate::io::settings::DestinationKind::Iceberg(config.clone()),
@@ -3363,12 +3483,15 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             first.1 = if first.1 == "str" { "i64" } else { "str" };
             evolution_refused = Some(first.0);
         }
-        evolve_needed = earlier.len() < columns.len();
+        // A record field of type `null` adds no column to the table.
+        let held = |name: &str| earlier.iter().any(|(n, _)| *n == name);
+        evolve_needed = columns.iter().any(|(name, kind)| *kind != "null" && !held(name));
         if evolve_needed {
             reached.push("existing table evolved".into());
         }
         let earlier_config = IcebergDestinationConfig {
             partition_by: Vec::new(),
+            sort_order: Vec::new(),
             changes: TableChanges::ALL,
             ..config.clone()
         };
@@ -3750,11 +3873,11 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         // or off. The seed decides it; it is not drawn.
         if matches!(seed % 5, 1 | 2) {
             let mut fake = fake.lock();
-            // Its snapshots dated two hours back, past the hour an expiry waits for.
+            // Its snapshots are dated two hours back, past the hour the table keeps them.
             fake.backdate_ms = 2 * 60 * 60 * 1000;
             let table = fake.table.as_mut().ok_or("the earlier table was not made")?;
             let mut set = |key: &str, value: &str| table.properties.insert(key.into(), value.into());
-            set("history.expire.max-snapshot-age-ms", "1");
+            set("history.expire.max-snapshot-age-ms", "3600000");
             set("history.expire.min-snapshots-to-keep", "2");
             if seed % 5 == 2 {
                 set("gc.enabled", "false");
@@ -3779,6 +3902,9 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     }
     if !config.changes.evolve_schema {
         reached.push("evolve schema off".into());
+    }
+    if config.changes.sorted_file_cluster_bytes.is_some() {
+        reached.push("sorted file cluster size".into());
     }
     // Whether the table may not take what the record needs: created, or its columns added. A column of another type
     // is refused first.
@@ -3812,6 +3938,11 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         d.kind = crate::io::settings::DestinationKind::Iceberg(config.clone());
     }
     let writers = if rng.chance(3) { 2 } else { 1 };
+    // With two writers, snapshots are not backdated, so that maintenance does not expire the snapshot by which a writer
+    // finds a commit whose answer was lost.
+    if writers == 2 {
+        fake.lock().backdate_ms = 0;
+    }
     let mut built = Vec::new();
     for _ in 0..writers {
         match writer(&config, &d, &secrets, &record, &store, &runtime) {
@@ -3862,6 +3993,12 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     let mut plans: Vec<Vec<Batch>> = Vec::new();
     let mut batch_id = 0;
     let wide = rng.chance(3) || rolls;
+    let schema = (fake.lock().table.as_ref()).and_then(|t| t.schema().cloned());
+    let schema = schema.ok_or("the table has no schema")?;
+    let reads_null = |leaf: &str, v: &Val| match v {
+        Val::Variant(b) => variant_as_read(variant::Encoded::check(b), holds_variant(&schema, leaf)) == Val::Null,
+        v => *v == Val::Null,
+    };
     for _ in 0..writers {
         let count = 1 + rng.below(4);
         if count > 1 {
@@ -3909,8 +4046,12 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                             None => {}
                         }
                     }
-                    // As the table reads it: a variant that holds null is a null map.
-                    if required.iter().any(|leaf| read.get(leaf) == Some(&Val::Null)) {
+                    // As the table reads it: a variant whose value is null is a null map, and one with no text is null
+                    // in a column of JSON text.
+                    if required
+                        .iter()
+                        .any(|leaf| read.get(leaf).is_some_and(|v| reads_null(leaf, v)))
+                    {
                         reached.push("row null in a required column".into());
                         refused.push(i);
                         return Some(row);

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 /// A destination that writes objects to `Store`, reached and signed as `Access` says and encrypted as `Encryption`
 /// says, one open file per prefix.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ObjectDestinationDto<Store, Access, Encryption> {
     #[serde(flatten)]

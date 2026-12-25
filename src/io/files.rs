@@ -206,7 +206,7 @@ pub struct DataFile {
     /// The distinct values of the columns its format sketched (`Schema::with_sketched`).
     pub(crate) sketches: Vec<Sketch>,
     /// The table's sort order that its rows are in; None when they are in none.
-    pub(crate) sort_order: Option<i32>,
+    pub(crate) sort_order: Option<SortOrder>,
 }
 
 /// Why a commit did not land.
@@ -216,8 +216,9 @@ pub enum CommitError {
     Conflict,
     /// Anything else that may pass.
     Transient(String),
-    /// The commit may have landed: its answer was lost. Retried as `Transient`; the committer looks for it in the table
-    /// before committing again. A destination that gives up after one keeps its files, which the table may name.
+    /// The commit may have landed: its answer was lost, or the store refused it and the log could not be read to look
+    /// for it. Retried as `Transient`; the committer looks for it in the table before committing again. A destination
+    /// that gives up after one keeps its files, which the table may name.
     Unknown(String),
     /// Another writer changed the table so these files do not fit it. Never retried: the file writer sends the rows
     /// again, in the layout [`FileConfig::reopen`] returns, and deletes the files, unless an earlier try of the commit
@@ -231,52 +232,6 @@ impl std::fmt::Display for CommitError {
             CommitError::Conflict => f.write_str("other writers committed first"),
             CommitError::Transient(why) | CommitError::Unknown(why) | CommitError::Unfit(why) => f.write_str(why),
         }
-    }
-}
-
-/// Commits of one set of files whose answers were lost. Any of them may still land, so each commit of those files
-/// first looks for one in the table. `Id` is what the table records of a commit: Delta's transaction version,
-/// Iceberg's snapshot id.
-pub(crate) struct Lost<Id> {
-    /// The files' paths, in the order they were committed, and each lost commit's id.
-    held: Option<(Vec<String>, Vec<Id>)>,
-}
-
-impl<Id> Lost<Id> {
-    /// Nothing lost yet.
-    pub(crate) fn none() -> Lost<Id> {
-        Lost { held: None }
-    }
-
-    /// Forgets lost commits of files other than `paths`: those failed the destination, and their batches come again in
-    /// files of their own.
-    pub(crate) fn forget_others(&mut self, paths: &[&str]) {
-        if self.held.as_ref().is_some_and(|(held, _)| held != paths) {
-            self.held = None;
-        }
-    }
-
-    /// Holds the commit `id` of `paths`, whose answer was lost.
-    pub(crate) fn note(&mut self, paths: &[&str], id: Id) {
-        let (_, ids) = self
-            .held
-            .get_or_insert_with(|| (paths.iter().map(|p| p.to_string()).collect(), Vec::new()));
-        ids.push(id);
-    }
-
-    /// Whether a lost commit is in the table as last read, by `found`; forgets them all when one is, since their
-    /// files are then in it.
-    pub(crate) fn landed(&mut self, found: impl Fn(&Id) -> bool) -> bool {
-        let landed = self.held.as_ref().is_some_and(|(_, ids)| ids.iter().any(found));
-        if landed {
-            self.held = None;
-        }
-        landed
-    }
-
-    /// Forgets the lost commits: a commit of their files landed in plain sight.
-    pub(crate) fn clear(&mut self) {
-        self.held = None;
     }
 }
 
@@ -326,8 +281,8 @@ impl FileRow {
 pub enum Refused {
     /// The row is bad: it cannot be written, and it is refused.
     Row(String),
-    /// Another writer changed the table, so no row can be written until the table is read again: the batch is sent
-    /// again.
+    /// No row can be written until the table is read again, because another writer changed the table or it could not
+    /// be reached. The batch is sent again.
     Unfit(String),
 }
 
@@ -541,7 +496,7 @@ impl FileFormat for ParquetFormat {
         // A widened schema may sort by a column that was missing when `order` was read, so it keeps its own order of
         // the same id.
         let sorted = (order.as_ref())
-            .filter(|order| schema.sort_order() != Some(order.id))
+            .filter(|order| schema.sort_order().map(|own| own.id) != Some(order.id))
             .and_then(|order| (*schema).clone().with_sorted(order).ok());
         let file = FileWriter::of_partition(sorted.as_ref().unwrap_or(&schema), options, &partition.values);
         Box::new(ParquetEncoder(file, self.codec_bytes.clone()))
@@ -678,6 +633,8 @@ pub struct Tables {
     pub default: String,
     /// The record types the rows have; a table is opened for the record type of the first row for it.
     pub records: Records,
+    /// The sort order of a table opened for rows that name none. Empty leaves the table's as it is.
+    pub sort_order: Vec<String>,
     pub open: Opener,
 }
 
@@ -690,8 +647,8 @@ pub type Opener = Box<dyn Fn(&str, &DataType, &ListedColumns) -> Result<Target, 
 pub struct Target {
     /// How rows become files, replaced when the table changes under them (`reopen`).
     layout: RwLock<Arc<Layout>>,
-    /// Reads the table again after another writer changed it (`CommitError::Unfit`) and returns how rows become files
-    /// of it now; None for a destination with no Delta table to read.
+    /// Reads the table again and returns how rows become files of it now; None for a destination with no Delta table
+    /// to read.
     reopen: Option<Reopen>,
     /// None for a destination whose tables take nothing a row lists.
     ask: Option<Ask>,
@@ -759,7 +716,15 @@ impl Target {
 
 /// The tables open, by the name rows give them; `None` is the default table, or the one target. A table that could
 /// not be opened holds why, and its rows are refused until the next commit.
-type Targets = RwLock<HashMap<Option<Arc<str>>, Result<Arc<Target>, String>>>;
+type Open = HashMap<Option<Arc<str>>, Result<Arc<Target>, String>>;
+
+/// The tables a destination writes to.
+struct Targets {
+    open: RwLock<Open>,
+    /// Held while `prepare` opens a batch's tables, which may take longer than a commit interval. No table is closed
+    /// meanwhile, so the first is still open when the last one opens.
+    preparing: Mutex<()>,
+}
 
 /// One table partition's rows in a job, and the layout they were admitted in.
 struct Group {
@@ -780,7 +745,8 @@ struct Job {
     /// The destination's generation when the job was handed over. A failure ends a generation: egress hands every
     /// batch of it over again, so a job of that generation still in the inbox is one the writer must not write.
     generation: u64,
-    /// Why the format took none of its rows: another writer changed the table, which the writer reads again.
+    /// The table the writer must read again, and why the format takes none of the batch's rows until the writer has
+    /// read it.
     unfit: Option<(Arc<Target>, String)>,
 }
 
@@ -818,7 +784,10 @@ impl FileDestination {
             Writes::One(target) => (HashMap::from([(None, Ok(Arc::new(target)))]), None),
             Writes::Tables(tables) => (HashMap::new(), Some(tables)),
         };
-        let targets = Arc::new(RwLock::new(opened));
+        let targets = Arc::new(Targets {
+            open: RwLock::new(opened),
+            preparing: Mutex::new(()),
+        });
         let writing = targets.clone();
         let (jobs, inbox) = channel();
         let (reports, results) = channel();
@@ -920,7 +889,7 @@ impl Destination for FileDestination {
                 Entry::Occupied(known) => known.into_mut(),
                 Entry::Vacant(new) => {
                     let name = table.map(Arc::from);
-                    match self.targets.read().get(&name) {
+                    match self.targets.open.read().get(&name) {
                         None => return Err(Unsent::Waits),
                         Some(Err(why)) => {
                             refused.push(Rejection::of(rows, i, why.clone()));
@@ -993,6 +962,7 @@ impl Destination for FileDestination {
         let Some(tables) = &self.tables else {
             return Ok(());
         };
+        let _preparing = self.targets.preparing.lock();
         // A row whose record type the destination does not write does not decide its table's record type: a table
         // opens for the first row naming it whose record type is written, and is refused, with its rows, when no row
         // has one.
@@ -1007,17 +977,24 @@ impl Destination for FileDestination {
                 lists.push(listed.clone());
             }
         }
-        for (table, (record, lists)) in named {
+        for (table, (record, mut lists)) in named {
             let name = table.map(Arc::from);
             // Read apart, so the lock is free while a catalog is asked: a commit takes it with the table's own held.
-            let opened = self.targets.read().get(&name).cloned();
+            let opened = self.targets.open.read().get(&name).cloned();
             if let Some(opened) = opened {
                 if let Ok(target) = opened {
+                    target.used.store(true, Ordering::Relaxed);
                     target.ask(&lists);
                 }
                 continue;
             }
             let record = record.ok_or_else(|| IoError::rejected(UNKNOWN_RECORD));
+            if !tables.sort_order.is_empty() && lists.iter().all(|l| l.sort_order.is_none()) {
+                lists.push(Arc::new(ListedColumns {
+                    sort_order: Some(tables.sort_order.clone()),
+                    ..Default::default()
+                }));
+            }
             let listed = ListedColumns::joined(&lists);
             let opened =
                 match record.and_then(|record| (tables.open)(table.unwrap_or(&tables.default), record, &listed)) {
@@ -1028,7 +1005,7 @@ impl Destination for FileDestination {
                     Err(e) if e.is_rejection() => Err(e.to_string()),
                     Err(e) => return Err(e),
                 };
-            self.targets.write().insert(name, opened);
+            self.targets.open.write().insert(name, opened);
         }
         Ok(())
     }
@@ -1134,12 +1111,12 @@ impl Shared {
     }
 
     fn target(&self, table: &Option<Arc<str>>) -> Option<Arc<Target>> {
-        self.targets.read().get(table)?.as_ref().ok().cloned()
+        self.targets.open.read().get(table)?.as_ref().ok().cloned()
     }
 
     /// The most the codecs of any open table's format hold.
     fn codec_bytes(&self) -> CodecBytes {
-        let targets = self.targets.read();
+        let targets = self.targets.open.read();
         let formats = targets.values().flatten().map(|t| t.layout().format.codec_bytes());
         formats.fold(CodecBytes::default(), |most, c| CodecBytes {
             file: most.file.max(c.file),
@@ -1209,8 +1186,8 @@ struct Writer {
     /// one is a batch egress has already taken back.
     seen: u64,
     ended: Option<u64>,
-    /// The table that must be read again, and why: another writer changed it, and no read since has succeeded. The
-    /// writer reads it when it next fails, and each batch fails until a read succeeds.
+    /// The table that must be read again, and why. The writer reads it when a batch next fails, and each batch fails
+    /// until a read succeeds.
     unread: Option<(Arc<Target>, String)>,
     /// See `FileDestination::finishing`.
     finishing: Arc<AtomicBool>,
@@ -1415,10 +1392,13 @@ impl Writer {
     }
 
     /// Starts the next commit interval. A table that took no rows since the last commit is closed, and one that could
-    /// not be opened is opened again when a row names it.
+    /// not be opened is opened again when a row names it. While `prepare` opens a batch's tables, neither happens.
     fn next_interval(&mut self) {
         self.next_commit = Instant::now() + self.shared.config.commit_interval;
-        self.shared.targets.write().retain(|table, target| {
+        let Some(_no_prepare) = self.shared.targets.preparing.try_lock() else {
+            return;
+        };
+        self.shared.targets.open.write().retain(|table, target| {
             // A job still queued holds the target too, so its table stays open for the files it is yet to write. The
             // default table, once open, stays open.
             (table.is_none() && target.is_ok())
@@ -1549,8 +1529,8 @@ impl Writer {
         }
     }
 
-    /// Reads `target` again after another writer changed it (`why`), so the rows sent again take the layout the table
-    /// now has. Returns `why`, with what kept the table from being read when it could not be.
+    /// Reads `target` again, so the rows sent again take the layout the table now has. Returns `why`, the reason it is
+    /// read again. If the table could not be read, the returned text also says what stopped the read.
     fn reopen(&mut self, target: Arc<Target>, why: String) -> String {
         match target.reopen.as_ref().map(|reopen| reopen()) {
             Some(Ok(layout)) => {

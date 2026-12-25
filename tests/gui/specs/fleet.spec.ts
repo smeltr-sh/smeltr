@@ -1,11 +1,11 @@
 // The data engineer's view of a running fleet, and the groups it is split into. Rows flow from each worker's own
 // `metrics` source into a fake Elasticsearch the test stands up (`sinks.ts`), which accepts, refuses or is down.
 import type { Locator, Page } from '@playwright/test';
-import dgram from 'node:dgram';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { test as base, expect, freePort, goto, type Api } from '../fleet';
+import { test as base, expect, goto, type Api } from '../fleet';
+import { freePort } from '../ports';
 import { FakeElasticsearch, type SinkMode } from '../sinks';
 import { described, workerDetail } from '../moves/admin';
 
@@ -172,6 +172,32 @@ test('the Status page shows every worker of every group, and one that stops repo
 
   // Back, it is online again and the condition clears by itself.
   await expect(admin.getByText('No active issues.')).toBeVisible({ timeout: 20_000 });
+});
+
+test('the Status page keeps Refresh now in reach with a worker selected', async ({
+  admin,
+  api,
+  fleet,
+  leader,
+  sink,
+}) => {
+  const es = await sink();
+  await deploy(api, 'one-group', ['east'], { east: metricsTo(es.url) });
+  await fleet.startWorker(leader, api, 'east', 'east-1');
+
+  await goto(admin, leader, '#/status');
+  await admin.getByRole('button', { name: /^east-1\b/ }).click();
+  await admin.getByRole('button', { name: 'Docs', exact: true }).click();
+  await expect(admin.getByRole('complementary', { name: 'Docs' })).toBeVisible();
+
+  // A click fails while the worker's details or the docs cover the button.
+  const refresh = admin.getByRole('button', { name: 'Refresh now' });
+  await refresh.click({ timeout: 5_000 });
+
+  // Without the docs, in a window too narrow for the button and the worker's details side by side.
+  await admin.getByRole('button', { name: 'Close the docs' }).click();
+  await admin.setViewportSize({ width: 1050, height: 900 });
+  await refresh.click({ timeout: 5_000 });
 });
 
 test('a source that cannot start is an issue, and the rest of its deployment runs', async ({
@@ -352,7 +378,7 @@ test("a worker's detail names where each receiver it runs listens", async ({
   sink,
 }) => {
   const es = await sink();
-  const port = await freeUdpPort();
+  const port = await freePort();
   const bundle = metricsTo(es.url);
   bundle.sources!.push({
     id: 'firewalls',
@@ -441,15 +467,6 @@ test("the Issues page filters by severity, and tells a stalled destination's log
   await expect(admin.getByText('east-1')).toHaveCount(0);
 });
 
-/** A port on this host that nothing listens on: a connection to it is refused. */
-async function closedPort(): Promise<number> {
-  const server = net.createServer();
-  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
-  const { port } = server.address() as net.AddressInfo;
-  await new Promise((done) => server.close(done));
-  return port;
-}
-
 test('a source that cannot reach its database is a source error that quotes its reason', async ({
   admin,
   api,
@@ -467,7 +484,7 @@ test('a source that cannot reach its database is a source error that quotes its 
           id: 'orders',
           type: 'postgres',
           host: '127.0.0.1',
-          port: await closedPort(),
+          port: await freePort(),
           database: 'shop',
           user: 'reader',
           tls: 'disable',
@@ -1431,12 +1448,3 @@ test("a worker's memory by part reads what an API source holds", async ({
   const reserve = parts.getByRole('row').filter({ hasText: /^\s*reserve\s*source poll/ });
   await expect(reserve.getByRole('cell').nth(1)).toHaveText(/\d/, { timeout: 30_000 });
 });
-
-/** A UDP port nothing on this host holds now. */
-async function freeUdpPort(): Promise<number> {
-  const socket = dgram.createSocket('udp4');
-  await new Promise<void>((resolve) => socket.bind(0, '127.0.0.1', resolve));
-  const { port } = socket.address();
-  await new Promise<void>((resolve) => socket.close(() => resolve()));
-  return port;
-}

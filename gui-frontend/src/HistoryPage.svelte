@@ -90,8 +90,6 @@
       if (res?.ok) {
         location.hash = `#/status?deploying=${encodeURIComponent(commit)}`;
       }
-    } catch (e) {
-      reported(e);
     } finally {
       rollingBack = null;
     }

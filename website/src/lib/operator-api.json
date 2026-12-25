@@ -5,9 +5,6 @@
     "path": "/api/accounts",
     "summary": "List accounts, roles and key metadata",
     "access": "Administrator",
-    "result": {
-      "accounts": []
-    },
     "note": "The list excludes credential values."
   },
   {
@@ -21,23 +18,16 @@
       "displayName": "Reporter",
       "roles": []
     },
-    "result": {
-      "id": "user_1",
-      "authSource": "key"
-    },
     "note": "201. For authSource local, also supply username. Save the returned temporaryPassword securely.",
     "schema": "authSource: string, displayName: string, roles?: array"
   },
   {
     "group": "access",
     "method": "PATCH",
-    "path": "/api/accounts/:id",
+    "path": "/api/accounts/{id}",
     "summary": "Change an account’s name, roles or enabled state",
     "access": "Administrator",
     "body": {
-      "displayName": "Daily report"
-    },
-    "result": {
       "displayName": "Daily report"
     },
     "note": "Send one or more fields to change. If one change is refused, none is saved. enabled is Boolean and roles replaces the role name array.",
@@ -46,7 +36,7 @@
   {
     "group": "access",
     "method": "DELETE",
-    "path": "/api/accounts/:id",
+    "path": "/api/accounts/{id}",
     "summary": "Delete an account",
     "access": "Administrator",
     "note": "Check ownership and active jobs before removal."
@@ -54,16 +44,12 @@
   {
     "group": "access",
     "method": "POST",
-    "path": "/api/accounts/:id/keys",
+    "path": "/api/accounts/{id}/keys",
     "summary": "Issue a Bearer key for an enabled key account",
     "access": "Administrator",
     "body": {
       "label": "Report",
       "expiresInDays": 30
-    },
-    "result": {
-      "id": "key_1",
-      "key": "REDACTED"
     },
     "note": "201. Both fields are optional. Set expiresInDays to the number of days the key works, 1 or more. If you omit it, the key expires after 90 days. Set it to null for a key that never expires. Copy key once.",
     "schema": "label?: string, expiresInDays?: integer|null"
@@ -71,7 +57,7 @@
   {
     "group": "access",
     "method": "DELETE",
-    "path": "/api/accounts/:id/keys/:key",
+    "path": "/api/accounts/{id}/keys/{key}",
     "summary": "Revoke one API key",
     "access": "Administrator",
     "note": "Use the key ID in the path. Never put the credential in the URL."
@@ -79,24 +65,17 @@
   {
     "group": "access",
     "method": "POST",
-    "path": "/api/accounts/:id/reset-password",
+    "path": "/api/accounts/{id}/reset-password",
     "summary": "Reset a local password and issue a temporary one",
     "access": "Administrator",
-    "result": {
-      "username": "alex",
-      "temporaryPassword": "REDACTED"
-    },
     "note": "Deliver the temporary password privately."
   },
   {
     "group": "access",
     "method": "POST",
-    "path": "/api/accounts/:id/revoke-sessions",
+    "path": "/api/accounts/{id}/revoke-sessions",
     "summary": "End the account’s browser sessions",
     "access": "Administrator",
-    "result": {
-      "ended": 2
-    },
     "note": "Use the key revocation operation for scripts."
   },
   {
@@ -109,10 +88,6 @@
       "username": "alex",
       "password": "REDACTED"
     },
-    "result": {
-      "authenticated": true,
-      "csrf": "REDACTED"
-    },
     "note": "Keep the session cookie and csrf token together. Use the browser login flow for single sign-on.",
     "schema": "username: string, password: string"
   },
@@ -122,9 +97,6 @@
     "path": "/api/auth/oidc",
     "summary": "Check whether single sign-on is offered",
     "access": "Public browser flow",
-    "result": {
-      "offered": true
-    },
     "note": "Use the start route only when offered is true."
   },
   {
@@ -157,9 +129,6 @@
       "currentPassword": "REDACTED",
       "newPassword": "REDACTED"
     },
-    "result": {
-      "message": "password changed -- sign in again"
-    },
     "note": "Omit currentPassword only for a forced password change. Set csrf to the value from GET /api/auth/session.",
     "schema": "username: string, currentPassword?: string, newPassword: string"
   },
@@ -169,9 +138,6 @@
     "path": "/api/auth/session",
     "summary": "Check the current browser session",
     "access": "Public browser flow",
-    "result": {
-      "authenticated": false
-    },
     "note": "When signed in, set the shell variable csrf from the response before submitting browser-session changes."
   },
   {
@@ -195,11 +161,7 @@
     "method": "GET",
     "path": "/api/me/agent-permissions",
     "summary": "Read the access you have granted your agent",
-    "access": "Signed-in account",
-    "result": {
-      "default": "viewer",
-      "areas": {}
-    }
+    "access": "Signed-in account"
   },
   {
     "group": "access",
@@ -213,9 +175,6 @@
         "shared": "editor"
       }
     },
-    "result": {
-      "default": "viewer"
-    },
     "note": "An agent cannot grant itself access. areas overrides the default level for individual areas.",
     "schema": "default: string, areas?: object, administrator?: boolean"
   },
@@ -225,11 +184,7 @@
     "path": "/api/me/agent-instructions",
     "summary": "Read the instructions your agent follows",
     "access": "Signed-in account",
-    "result": {
-      "instructions": "Answer in French.",
-      "administratorInstructions": "Map every new source to ECS."
-    },
-    "note": "administratorInstructions are the ones an administrator wrote for every agent."
+    "note": "Administrator instructions are set by an administrator for every agent."
   },
   {
     "group": "access",
@@ -248,20 +203,12 @@
     "method": "GET",
     "path": "/api/roles",
     "summary": "List built-in and custom roles",
-    "access": "Administrator",
-    "result": {
-      "roles": [
-        {
-          "name": "readers",
-          "builtIn": false
-        }
-      ]
-    }
+    "access": "Administrator"
   },
   {
     "group": "access",
     "method": "PUT",
-    "path": "/api/roles/:name",
+    "path": "/api/roles/{name}",
     "summary": "Create or replace a named role",
     "access": "Administrator",
     "body": {
@@ -270,16 +217,13 @@
         "shared": "viewer"
       }
     },
-    "result": {
-      "name": "readers"
-    },
     "note": "groups contains provider group names. Map area IDs to viewer, editor or deployer.",
     "schema": "groups?: array, areas?: object"
   },
   {
     "group": "access",
     "method": "DELETE",
-    "path": "/api/roles/:name",
+    "path": "/api/roles/{name}",
     "summary": "Delete a custom role",
     "access": "Administrator",
     "note": "Check account assignments before deleting the role."
@@ -289,10 +233,7 @@
     "method": "GET",
     "path": "/api/certificates",
     "summary": "List available certificates and their uses",
-    "access": "Viewer in at least one area",
-    "result": {
-      "certificates": []
-    }
+    "access": "Viewer in at least one area"
   },
   {
     "group": "admin",
@@ -311,7 +252,7 @@
   {
     "group": "admin",
     "method": "PUT",
-    "path": "/api/certificates/:name",
+    "path": "/api/certificates/{name}",
     "summary": "Replace a named certificate and its private key",
     "access": "Administrator",
     "body": {
@@ -327,9 +268,6 @@
     "path": "/api/secrets",
     "summary": "List secret names, versions and references",
     "access": "Viewer in at least one area",
-    "result": {
-      "secrets": []
-    },
     "note": "The response contains metadata only."
   },
   {
@@ -348,7 +286,7 @@
   {
     "group": "admin",
     "method": "DELETE",
-    "path": "/api/secrets/:name",
+    "path": "/api/secrets/{name}",
     "summary": "Remove an unused secret",
     "access": "Administrator",
     "note": "409 if references still prevent removal."
@@ -356,16 +294,12 @@
   {
     "group": "admin",
     "method": "POST",
-    "path": "/api/secrets/:name/references",
+    "path": "/api/secrets/{name}/references",
     "summary": "Point credential references at a secret version",
     "access": "Administrator",
     "body": {
       "version": 2,
       "branch": "rotate"
-    },
-    "result": {
-      "references": 2,
-      "openedChange": true
     },
     "note": "Inspect files and groups before deploying the change.",
     "schema": "version: integer, branch: string"
@@ -373,15 +307,12 @@
   {
     "group": "admin",
     "method": "POST",
-    "path": "/api/secrets/:name/verify",
+    "path": "/api/secrets/{name}/verify",
     "summary": "Check whether a candidate matches a stored version",
     "access": "Administrator",
     "body": {
       "version": 2,
       "candidate": "REDACTED"
-    },
-    "result": {
-      "matches": true
     },
     "note": "A mismatch is a successful check with matches false. Observe throttling.",
     "schema": "version: integer, candidate: string"
@@ -389,7 +320,7 @@
   {
     "group": "admin",
     "method": "POST",
-    "path": "/api/secrets/:name/versions",
+    "path": "/api/secrets/{name}/versions",
     "summary": "Store a new version of a leader-held secret",
     "access": "Administrator",
     "body": {
@@ -401,7 +332,7 @@
   {
     "group": "admin",
     "method": "DELETE",
-    "path": "/api/secrets/:name/versions/:version",
+    "path": "/api/secrets/{name}/versions/{version}",
     "summary": "Forget one version of a secret",
     "access": "Administrator",
     "note": "Use the numeric version. Check deployed references first."
@@ -411,12 +342,7 @@
     "method": "GET",
     "path": "/api/settings/agent",
     "summary": "Read the agent provider and model settings",
-    "access": "Administrator",
-    "result": {
-      "settings": {
-        "enabled": false
-      }
-    }
+    "access": "Administrator"
   },
   {
     "group": "admin",
@@ -426,15 +352,11 @@
     "access": "Administrator",
     "body": {
       "enabled": true,
-      "provider": "openai",
-      "endpoint": "https://api.openai.com",
-      "model": "MODEL",
-      "apiKey": "REDACTED"
-    },
-    "result": {
-      "settings": {
-        "enabled": true
-      }
+      "provider": "anthropic",
+      "endpoint": "https://model.example.org",
+      "model": "claude-opus-5-5",
+      "apiKey": "REDACTED",
+      "sites": ["docs.example.com"]
     },
     "note": "Send apiKey the first time you turn agents on, and when you change the provider or endpoint. Otherwise omit it to keep the stored key. Omit keepDays, contextTokens, instructions or sites to keep the stored value. The instructions field, at most 16 KiB, is what every person's agent follows. The sites field lists the sites whose pages agents may read, such as docs.example.com. An agent cannot send either field. When agents are on and the endpoint reports the model's context size, the leader saves that size in place of contextTokens.",
     "schema": "enabled: boolean, provider: string, endpoint: string, model: string, apiKey?: string, keepDays?: integer, contextTokens?: integer, instructions?: string, sites?: string[]"
@@ -444,12 +366,7 @@
     "method": "GET",
     "path": "/api/settings/alerts",
     "summary": "Read alert channels and mail configuration",
-    "access": "Administrator",
-    "result": {
-      "settings": {
-        "channels": []
-      }
-    }
+    "access": "Administrator"
   },
   {
     "group": "admin",
@@ -469,15 +386,6 @@
         }
       ]
     },
-    "result": {
-      "settings": {
-        "channels": [
-          {
-            "name": "Ops"
-          }
-        ]
-      }
-    },
     "note": "Omitted channels are removed. Each channel may specify groups, conditions, includeMessage, mutedUntil and a secret. Use a test channel before changing the list.",
     "schema": "channels: array"
   },
@@ -494,11 +402,6 @@
       "encryption": "startTls",
       "from": "alerts@example.org"
     },
-    "result": {
-      "settings": {
-        "channels": []
-      }
-    },
     "note": "Use tls for immediate TLS. Supply username and password when authentication is required.",
     "schema": "enabled: boolean, host: string, port: integer, encryption: string, from: string, username?: string, password?: string"
   },
@@ -512,12 +415,10 @@
       "id": "ops",
       "name": "Ops",
       "kind": {
-        "type": "email",
-        "to": ["ops@example.org"]
+        "type": "webhook",
+        "url": "https://hooks.example.org/hook",
+        "format": "genericJson"
       }
-    },
-    "result": {
-      "host": "smtp.example.org"
     },
     "note": "This contacts the recipient. Supply secret separately for a channel that requires one.",
     "schema": "id: string, name: string, kind: object, secret?: string, groups?: string[], includeMessage?: boolean, conditions?: array, mutedUntil?: integer"
@@ -528,9 +429,6 @@
     "path": "/api/settings/encryption-key",
     "summary": "Inspect encryption key status and unreadable entries",
     "access": "Administrator",
-    "result": {
-      "unopenable": []
-    },
     "note": "Check state, keyId and path before recovery."
   },
   {
@@ -539,9 +437,6 @@
     "path": "/api/settings/encryption-key/regenerate",
     "summary": "Regenerate the leader’s encryption key",
     "access": "Administrator",
-    "result": {
-      "unopenable": []
-    },
     "note": "Recovery action. Check the current state and back up key material first. A replacement cannot decrypt values sealed only with a lost key."
   },
   {
@@ -549,12 +444,7 @@
     "method": "GET",
     "path": "/api/settings/git-remote",
     "summary": "Read the Git remote and synchronization settings",
-    "access": "Administrator",
-    "result": {
-      "settings": {
-        "pollSeconds": 60
-      }
-    }
+    "access": "Administrator"
   },
   {
     "group": "admin",
@@ -567,11 +457,6 @@
       "pollSeconds": 60,
       "approvePushes": true
     },
-    "result": {
-      "settings": {
-        "pollSeconds": 60
-      }
-    },
     "note": "Optional user and token provide credentials. Review the push policy before enabling.",
     "schema": "url: string, pollSeconds: integer, approvePushes?: boolean, user?: string, token?: string"
   },
@@ -581,11 +466,6 @@
     "path": "/api/settings/git-remote/sync",
     "summary": "Synchronize with the configured Git remote",
     "access": "Administrator",
-    "result": {
-      "settings": {
-        "pollSeconds": 60
-      }
-    },
     "note": "Check remote state before repeating a failed synchronization."
   },
   {
@@ -593,12 +473,7 @@
     "method": "GET",
     "path": "/api/settings/log-levels",
     "summary": "Read log levels and available override targets",
-    "access": "Administrator",
-    "result": {
-      "levels": {
-        "default": "info"
-      }
-    }
+    "access": "Administrator"
   },
   {
     "group": "admin",
@@ -610,11 +485,6 @@
       "default": "info",
       "overrides": []
     },
-    "result": {
-      "levels": {
-        "default": "info"
-      }
-    },
     "note": "Read classes, services and labels from the GET response first.",
     "schema": "default?: string, overrides?: array"
   },
@@ -623,12 +493,7 @@
     "method": "GET",
     "path": "/api/settings/oidc",
     "summary": "Read single sign-on configuration",
-    "access": "Administrator",
-    "result": {
-      "settings": {
-        "enabled": false
-      }
-    }
+    "access": "Administrator"
   },
   {
     "group": "admin",
@@ -642,11 +507,6 @@
       "clientId": "smeltr",
       "clientSecret": "REDACTED"
     },
-    "result": {
-      "settings": {
-        "enabled": true
-      }
-    },
     "note": "Send clientSecret the first time you enable single sign-on, and when you change the issuer or client ID. Otherwise omit it to keep the stored secret. Omit groupsClaim to keep the stored value. Send it empty to go back to the default, \"groups\". Keep a working local administrator while testing.",
     "schema": "enabled: boolean, issuer: string, clientId: string, clientSecret?: string, groupsClaim?: string"
   },
@@ -655,11 +515,7 @@
     "method": "GET",
     "path": "/api/settings/sessions",
     "summary": "Read session lifetimes and their limits",
-    "access": "Administrator",
-    "result": {
-      "idleSeconds": 1800,
-      "absoluteSeconds": 28800
-    }
+    "access": "Administrator"
   },
   {
     "group": "admin",
@@ -668,10 +524,6 @@
     "summary": "Set the idle and absolute session timeouts",
     "access": "Administrator",
     "body": {
-      "idleSeconds": 1800,
-      "absoluteSeconds": 28800
-    },
-    "result": {
       "idleSeconds": 1800,
       "absoluteSeconds": 28800
     },
@@ -684,9 +536,6 @@
     "path": "/api/settings/tls",
     "summary": "Inspect the served TLS certificate and trust rotation",
     "access": "Administrator",
-    "result": {
-      "servingTls": true
-    },
     "note": "Behind a TLS proxy the leader may report false."
   },
   {
@@ -706,10 +555,7 @@
     "method": "GET",
     "path": "/api/settings/tls/acme",
     "summary": "Read automatic certificate ordering settings",
-    "access": "Administrator",
-    "result": {
-      "enabled": false
-    }
+    "access": "Administrator"
   },
   {
     "group": "admin",
@@ -720,7 +566,7 @@
     "body": {
       "enabled": true,
       "directory": "https://ca.example.org/directory",
-      "names": ["leader.example.org"],
+      "names": ["leader.example.com"],
       "challenge": "http-01"
     },
     "note": "Challenges include http-01, tls-alpn-01 and dns-01. Configure DNS credentials only for DNS validation.",
@@ -779,7 +625,7 @@
     "access": "Administrator",
     "body": {
       "incoming": "FINGERPRINT",
-      "deadlineMillis": 1893456000000
+      "deadlineMillis": 1767398400000
     },
     "note": "Use an absolute Unix timestamp in milliseconds.",
     "schema": "incoming: string, deadlineMillis: integer"
@@ -789,12 +635,7 @@
     "method": "GET",
     "path": "/api/settings/updates",
     "summary": "Read the update-check policy",
-    "access": "Administrator",
-    "result": {
-      "settings": {
-        "check": true
-      }
-    }
+    "access": "Administrator"
   },
   {
     "group": "admin",
@@ -804,11 +645,6 @@
     "access": "Administrator",
     "body": {
       "check": true
-    },
-    "result": {
-      "settings": {
-        "check": true
-      }
     },
     "schema": "check: boolean"
   },
@@ -830,12 +666,7 @@
     "method": "GET",
     "path": "/api/settings/workers",
     "summary": "Read the retention policy for ephemeral workers",
-    "access": "Administrator",
-    "result": {
-      "settings": {
-        "ephemeralForgetAfterSeconds": 86400
-      }
-    }
+    "access": "Administrator"
   },
   {
     "group": "admin",
@@ -846,11 +677,6 @@
     "body": {
       "ephemeralForgetAfterSeconds": 86400
     },
-    "result": {
-      "settings": {
-        "ephemeralForgetAfterSeconds": 86400
-      }
-    },
     "note": "Shortening this interval can remove old roster entries.",
     "schema": "ephemeralForgetAfterSeconds: integer"
   },
@@ -859,10 +685,7 @@
     "method": "GET",
     "path": "/api/agent/conversations",
     "summary": "List your agent conversations",
-    "access": "Signed-in account",
-    "result": {
-      "conversations": []
-    }
+    "access": "Signed-in account"
   },
   {
     "group": "docs",
@@ -873,30 +696,22 @@
     "body": {
       "message": "Which groups can I view?"
     },
-    "result": {
-      "id": "chat_1"
-    },
     "note": "202. Optional model, effort and page provide model selection and context. Poll the conversation for the answer.",
     "schema": "message: string, model?: string, effort?: string, page?: object"
   },
   {
     "group": "docs",
     "method": "GET",
-    "path": "/api/agent/conversations/:id",
+    "path": "/api/agent/conversations/{id}",
     "summary": "Read turns or search your conversation",
     "access": "Signed-in account",
     "query": "from=0&to=3",
-    "result": {
-      "conversation": {
-        "id": "chat_1"
-      }
-    },
     "note": "All parameters optional. to is exclusive. Alternatively use since for incremental reads or q and skip for search."
   },
   {
     "group": "docs",
     "method": "DELETE",
-    "path": "/api/agent/conversations/:id",
+    "path": "/api/agent/conversations/{id}",
     "summary": "Delete a conversation you own",
     "access": "Signed-in account",
     "note": "Save any needed turns before deleting."
@@ -904,7 +719,7 @@
   {
     "group": "docs",
     "method": "POST",
-    "path": "/api/agent/conversations/:id/context",
+    "path": "/api/agent/conversations/{id}/context",
     "summary": "Restart conversation context with or without a summary",
     "access": "Signed-in account",
     "body": {
@@ -916,7 +731,7 @@
   {
     "group": "docs",
     "method": "POST",
-    "path": "/api/agent/conversations/:id/messages",
+    "path": "/api/agent/conversations/{id}/messages",
     "summary": "Submit another message to the agent",
     "access": "Signed-in account",
     "body": {
@@ -928,7 +743,7 @@
   {
     "group": "docs",
     "method": "POST",
-    "path": "/api/agent/conversations/:id/stop",
+    "path": "/api/agent/conversations/{id}/stop",
     "summary": "Stop the current agent turn",
     "access": "Signed-in account",
     "note": "Read the conversation again for the final state."
@@ -939,9 +754,6 @@
     "path": "/api/agent/models",
     "summary": "List models and the provider’s default",
     "access": "Signed-in account",
-    "result": {
-      "models": []
-    },
     "note": "409 when disabled or unconfigured. 502 on an upstream failure."
   },
   {
@@ -951,17 +763,8 @@
     "summary": "Read a web page on a site that agents may read",
     "access": "Signed-in account",
     "query": "url=https%3A%2F%2Fdocs.example.com%2Flogs",
-    "result": {
-      "url": "https://docs.example.com/logs",
-      "next": 30720,
-      "text": "<h1>Log fields</h1>…"
-    },
     "nextPart": {
-      "query": "url=https%3A%2F%2Fdocs.example.com%2Flogs&from=30720",
-      "result": {
-        "url": "https://docs.example.com/logs",
-        "text": "…<p>The last field is zone.</p>"
-      }
+      "query": "url=https%3A%2F%2Fdocs.example.com%2Flogs&from=30720"
     },
     "note": "A long page comes in parts. If the response has a next value, send that value as the from query parameter to read the next part. 403 when the address is not allowed, such as when its site is not listed. 409 when agents are off. 502 when the page cannot be read."
   },
@@ -973,7 +776,15 @@
     "access": "Public",
     "query": "q=worker",
     "result": {
-      "hits": []
+      "hits": [
+        {
+          "heading": "Enroll a worker on a host",
+          "path": "/docs/enroll-worker/host",
+          "section": "",
+          "snippet": "# Enroll a worker on a host\n\nThis guide is for a worker running separately from the leader. A [standalone deployment](/docs/install-leade…",
+          "title": "Enroll a worker on a host"
+        }
+      ]
     },
     "note": "Omit q to receive pages and headings instead."
   },
@@ -986,100 +797,61 @@
     "query": "path=%2Fdocs%2Fapi&section=key",
     "result": {
       "path": "/docs/api",
-      "text": "…"
+      "text": "## Make a first request…"
     },
     "note": "Use path from the page list. Omit section to receive the opening and heading IDs."
   },
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area",
-    "summary": "Read the area configuration and its revision",
-    "access": "Viewer in this area",
-    "result": {
-      "config": {
-        "pipelines": []
-      },
-      "commit": "REV"
-    },
-    "note": "Optional branch selects a work branch. Use at for a specific commit."
+    "path": "/api/areas/{area}"
   },
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/files/*path",
-    "summary": "Read the text of a file that failed to load",
-    "access": "Viewer in this area",
-    "result": {
-      "path": "pipelines/broken.json",
-      "text": "{}",
-      "commit": "REV"
-    },
-    "note": "Only paths listed as unreadable can be read here. Keep directory separators. Optional branch selects a work branch."
+    "path": "/api/areas/{area}/files/{path}"
   },
   {
     "group": "configuration",
     "method": "PUT",
-    "path": "/api/areas/:area/files/*path",
-    "summary": "Repair an unreadable file on a branch",
-    "access": "Editor in this area",
+    "path": "/api/areas/{area}/files/{path}",
     "save": true,
     "query": "branch=rename-logs",
     "body": {
       "text": "FILE_CONTENTS"
-    },
-    "result": {
-      "commit": "REV"
-    },
-    "note": "Send the complete corrected file as a string.",
-    "schema": "text: string"
+    }
   },
   {
     "group": "configuration",
     "method": "DELETE",
-    "path": "/api/areas/:area/files/*path",
-    "summary": "Remove an unreadable file from a branch",
-    "access": "Editor in this area",
+    "path": "/api/areas/{area}/files/{path}",
     "save": true,
-    "query": "branch=rename-logs",
-    "result": {
-      "commit": "REV"
-    },
-    "note": "The group manifest is protected from deletion."
+    "query": "branch=rename-logs"
   },
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/:section/:id/connections",
-    "summary": "Find upstream and downstream dependencies",
-    "access": "Viewer in this area",
-    "result": {
-      "upstream": [],
-      "downstream": []
-    },
-    "note": "Use the resource section and its object ID to check the impact of a change. Optional branch selects a work branch."
+    "path": "/api/areas/{area}/{section}/{id}/connections"
   },
   {
     "group": "configuration",
     "method": "PUT",
-    "path": "/api/areas/:area/destinations",
-    "summary": "Replace the area’s destination list",
-    "access": "Editor in this area",
+    "path": "/api/areas/{area}/destinations",
     "save": true,
     "query": "branch=rename-logs",
-    "body": [],
-    "result": {
-      "commit": "REV"
-    },
-    "note": "Use config.destinations from the area read. Replace this empty example before submitting, since it would remove all destinations.",
-    "schema": "destination[]"
+    "body": [
+      {
+        "id": "archive",
+        "type": "kafka",
+        "brokers": "kafka.example.org:9092",
+        "defaultTopic": "archive"
+      }
+    ]
   },
   {
     "group": "configuration",
     "method": "PUT",
-    "path": "/api/areas/:area/grok-patterns",
-    "summary": "Replace the area’s Grok patterns",
-    "access": "Editor in this area",
+    "path": "/api/areas/{area}/grok-patterns",
     "save": true,
     "query": "branch=rename-logs",
     "body": [
@@ -1087,36 +859,21 @@
         "id": "STATUS",
         "pattern": "[0-9]+"
       }
-    ],
-    "result": {
-      "commit": "REV"
-    },
-    "note": "Preserve every pattern still referenced by a pipeline.",
-    "schema": "Grok pattern[]"
+    ]
   },
   {
     "group": "configuration",
     "method": "POST",
-    "path": "/api/areas/:area/imports",
-    "summary": "Import a pipeline archive into the branch",
-    "access": "Editor in this area",
+    "path": "/api/areas/{area}/imports",
     "save": true,
     "query": "branch=rename-logs",
     "file": "export.zip",
-    "result": {
-      "listed": [],
-      "credentials": [],
-      "commit": "REV"
-    },
-    "note": "Preview the same file first. The answers part is required. Send {} if the preview lists nothing to decide. Otherwise send your decisions in taken, secrets, certificates and leftOut.",
     "answers": true
   },
   {
     "group": "configuration",
     "method": "PUT",
-    "path": "/api/areas/:area/lookups",
-    "summary": "Replace the area’s lookup tables",
-    "access": "Editor in this area",
+    "path": "/api/areas/{area}/lookups",
     "save": true,
     "query": "branch=rename-logs",
     "body": [
@@ -1126,318 +883,191 @@
         "headers": ["ip"],
         "rows": [["192.0.2.1"]]
       }
-    ],
-    "result": {
-      "commit": "REV"
-    },
-    "note": "Send the complete list. File-backed entries can include contents as a string.",
-    "schema": "lookup table[]"
+    ]
   },
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/lookups/columns",
-    "summary": "Discover lookup columns and inferred types",
-    "access": "Viewer in this area",
-    "query": "path=lookups/sites.csv&type=csv",
-    "result": {
-      "columns": ["ip"],
-      "guessed": []
-    },
-    "note": "Required type is csv or mmdb. Optional delimiter selects the CSV separator. Optional branch selects a work branch. Use at for a specific commit."
+    "path": "/api/areas/{area}/lookups/columns",
+    "query": "path=lookups/3b47dd3c7c5252e5-sites.csv&type=csv"
   },
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/lookups/file",
-    "summary": "Read a UTF-8 CSV lookup and its revision",
-    "access": "Viewer in this area",
-    "query": "path=lookups/sites.csv",
-    "result": {
-      "text": "ip",
-      "commit": "REV"
-    },
-    "note": "Use a path under lookups/. Optional branch selects a work branch. Use at for a specific commit."
+    "path": "/api/areas/{area}/lookups/file",
+    "query": "path=lookups/3b47dd3c7c5252e5-sites.csv"
   },
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/lookups/mmdb",
-    "summary": "Inspect a MaxMind database and optionally query an IP",
-    "access": "Viewer in this area",
-    "query": "path=lookups/geo.mmdb&ip=192.0.2.1",
-    "result": {
-      "ipVersion": 6,
-      "languages": ["en"]
-    },
-    "note": "path is required. Omit ip for metadata only. Optional branch selects a work branch. Use at for a specific commit."
+    "path": "/api/areas/{area}/lookups/mmdb",
+    "query": "path=lookups/geo.mmdb&ip=10.1.5.5"
   },
   {
     "group": "configuration",
     "method": "POST",
-    "path": "/api/areas/:area/lookups/upload",
-    "summary": "Upload a lookup file and commit it",
-    "access": "Editor in this area",
+    "path": "/api/areas/{area}/lookups/upload",
     "save": true,
     "query": "branch=rename-logs",
-    "file": "sites.csv",
-    "result": {
-      "path": "lookups/sites.csv",
-      "commit": "REV"
-    },
-    "note": "Send a named file part. Optional delimiter query parameter is one ASCII character, default comma."
+    "file": "sites.csv"
   },
   {
     "group": "configuration",
     "method": "POST",
-    "path": "/api/areas/:area/moves",
-    "summary": "Move configuration objects between areas",
-    "access": "Editor in both areas",
+    "path": "/api/areas/{area}/moves",
     "save": true,
     "query": "branch=rename-logs",
     "body": {
       "part": "pipeline",
       "id": "parse",
       "to": "shared"
-    },
-    "result": {
-      "rows": [],
-      "commit": "REV"
-    },
-    "note": "Requires Editor at both ends. Use the preview and review dependencies first. Optional also and ticked are arrays of part and id pairs.",
-    "schema": "part: string, id: string, to: string, also?: object[], ticked?: object[]"
+    }
   },
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/pipeline-callers",
-    "summary": "Find which objects call each pipeline",
-    "access": "Viewer in this area",
-    "result": {
-      "callers": {}
-    },
-    "note": "Optional branch selects a work branch."
+    "path": "/api/areas/{area}/pipeline-callers"
   },
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/pipelines",
-    "summary": "List pipelines and the revision they came from",
-    "access": "Viewer in this area",
-    "result": {
-      "pipelines": [],
-      "commit": "REV"
-    },
-    "note": "Optional branch selects a work branch."
+    "path": "/api/areas/{area}/pipelines"
   },
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/pipelines/:id",
-    "summary": "Read a pipeline by stable ID",
-    "result": {
-      "pipeline": {
-        "id": "parse",
-        "name": "Parse",
-        "steps": []
-      },
-      "commit": "REV"
-    },
-    "note": "404 with a commit means the pipeline was absent at that revision. Optional branch selects a work branch. Use at for a specific commit."
+    "path": "/api/areas/{area}/pipelines/{id}"
   },
   {
     "group": "configuration",
     "method": "PUT",
-    "path": "/api/areas/:area/pipelines/:id",
-    "summary": "Create or replace a pipeline on the branch",
+    "path": "/api/areas/{area}/pipelines/{id}",
     "save": true,
     "query": "branch=rename-logs",
     "body": {
       "id": "parse",
       "name": "Parse",
       "steps": []
-    },
-    "result": {
-      "commit": "REV"
-    },
-    "note": "Send the whole pipeline. The path sets its ID. Preserve folder, steps and produces when renaming."
+    }
   },
   {
     "group": "configuration",
     "method": "DELETE",
-    "path": "/api/areas/:area/pipelines/:id",
-    "summary": "Delete a pipeline from the branch",
-    "access": "Editor in this area",
+    "path": "/api/areas/{area}/pipelines/{id}",
     "save": true,
-    "query": "branch=rename-logs",
-    "result": {
-      "commit": "REV"
-    },
-    "note": "Check callers and routes first."
+    "query": "branch=rename-logs"
   },
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/pipelines/:id/export",
-    "summary": "Download a pipeline and its dependencies",
-    "access": "Viewer in this area",
+    "path": "/api/areas/{area}/pipelines/{id}/export",
     "query": "routes=true",
-    "format": "zip",
-    "note": "Optional routes includes sources and destinations. leftOut is a URL-encoded JSON array of part and id pairs. Optional branch selects a work branch. Use at for a specific commit."
+    "format": "zip"
   },
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/pipelines/:id/export/contents",
-    "summary": "Inspect the contents of a proposed pipeline export",
-    "access": "Viewer in this area",
-    "query": "routes=true",
-    "result": {
-      "pipelines": [],
-      "tests": []
-    },
-    "note": "Use the same routes and leftOut options as the download. Optional branch selects a work branch. Use at for a specific commit."
+    "path": "/api/areas/{area}/pipelines/{id}/export/contents",
+    "query": "routes=true"
   },
   {
     "group": "configuration",
     "method": "POST",
-    "path": "/api/areas/:area/preview/imports",
-    "summary": "Compare an import archive with the target area",
-    "access": "Editor in this area",
+    "path": "/api/areas/{area}/preview/imports",
     "query": "branch=rename-logs",
-    "file": "export.zip",
-    "result": {
-      "listed": [],
-      "credentials": []
-    },
-    "note": "No commit is made. Review matching credentials and conflicts before import."
+    "file": "export.zip"
   },
   {
     "group": "configuration",
     "method": "POST",
-    "path": "/api/areas/:area/preview/moves",
-    "summary": "Preview a move and its dependencies",
-    "access": "Editor in both areas",
+    "path": "/api/areas/{area}/preview/moves",
     "query": "branch=rename-logs",
     "body": {
       "part": "pipeline",
       "id": "parse",
       "to": "shared"
-    },
-    "result": {
-      "rows": [],
-      "exceptions": []
-    },
-    "note": "Requires Editor at both ends. Optional also and ticked select related objects. Nothing is moved.",
-    "schema": "part: string, id: string, to: string, also?: object[], ticked?: object[]"
+    }
   },
   {
     "group": "configuration",
     "method": "POST",
-    "path": "/api/areas/:area/preview/pipeline",
-    "summary": "Run a pipeline over a sample or capture",
-    "access": "Viewer in this area",
+    "path": "/api/areas/{area}/preview/pipeline",
     "body": {
       "config": "{\"version\":6,\"pipelines\":[{\"id\":\"parse\",\"name\":\"Parse\",\"steps\":[]}]}",
       "pipeline": "parse",
       "sample": "example"
-    },
-    "result": {
-      "rows": [],
-      "stage": null
-    },
-    "note": "Encode the area config as a JSON string. Use capture instead of sample for held rows. A filter narrows output and attribution traces changes. Use show_internal for control variables. Optional branch selects a work branch.",
-    "schema": "config: string, pipeline?: string, sample?: string, capture?: string, show_internal?: boolean, filter?: string, attribution?: boolean, as_sample?: object, dictionary?: boolean, after_dot?: object, capture_filter?: object, test?: string"
+    }
   },
   {
     "group": "configuration",
     "method": "POST",
-    "path": "/api/areas/:area/preview/routes",
-    "summary": "Preview how records traverse the area’s routes",
-    "access": "Viewer in this area",
+    "path": "/api/areas/{area}/preview/capture-filter",
     "body": {
-      "config": "CONFIG_JSON",
-      "sample": "example"
-    },
-    "result": {
-      "rows": []
-    },
-    "note": "Supply serialized config and a sample or capture. Optional source selects the input. A test ID enables comparison. Optional branch selects a work branch.",
-    "schema": "config: string, sample?: string, source?: string, capture?: string, test?: string"
+      "config": "{\"version\":6,\"sources\":[{\"id\":\"events\",\"type\":\"kafka\",\"brokers\":\"kafka.example.org:9092\",\"groupId\":\"smeltr\",\"topics\":[\"events\"]}],\"destinations\":[{\"id\":\"archive\",\"type\":\"kafka\",\"brokers\":\"kafka.example.org:9092\",\"defaultTopic\":\"archive\"}],\"pipelines\":[{\"id\":\"parse\",\"name\":\"Parse\",\"steps\":[]}],\"routes\":[{\"id\":\"all\",\"source\":\"events\",\"pipeline\":\"parse\",\"deliver\":[{\"to\":[\"archive\"]}]}]}",
+      "text": "_raw.includes(\"error\")",
+      "destination": "archive"
+    }
   },
   {
     "group": "configuration",
     "method": "POST",
-    "path": "/api/areas/:area/preview/schema-import",
-    "summary": "Infer a schema from text using an importer pipeline",
-    "access": "Viewer in this area",
+    "path": "/api/areas/{area}/preview/completions",
     "body": {
-      "config": "CONFIG_JSON",
+      "config": "{\"version\":6,\"sources\":[{\"id\":\"events\",\"type\":\"kafka\",\"brokers\":\"kafka.example.org:9092\",\"groupId\":\"smeltr\",\"topics\":[\"events\"]}],\"destinations\":[{\"id\":\"archive\",\"type\":\"kafka\",\"brokers\":\"kafka.example.org:9092\",\"defaultTopic\":\"archive\"}],\"pipelines\":[{\"id\":\"parse\",\"name\":\"Parse\",\"steps\":[]}],\"routes\":[{\"id\":\"all\",\"source\":\"events\",\"pipeline\":\"parse\",\"deliver\":[{\"to\":[\"archive\"]}]}]}",
+      "text": "_raw.",
+      "dot": 4,
+      "at": {
+        "source": "events"
+      }
+    }
+  },
+  {
+    "group": "configuration",
+    "method": "POST",
+    "path": "/api/areas/{area}/preview/routes",
+    "body": {
+      "config": "{\"version\":6,\"sources\":[{\"id\":\"events\",\"type\":\"kafka\",\"brokers\":\"kafka.example.org:9092\",\"groupId\":\"smeltr\",\"topics\":[\"events\"]}],\"destinations\":[{\"id\":\"archive\",\"type\":\"kafka\",\"brokers\":\"kafka.example.org:9092\",\"defaultTopic\":\"archive\"}],\"pipelines\":[{\"id\":\"parse\",\"name\":\"Parse\",\"steps\":[]}],\"routes\":[{\"id\":\"all\",\"source\":\"events\",\"pipeline\":\"parse\",\"deliver\":[{\"to\":[\"archive\"]}]}]}",
+      "sample": "example",
+      "source": "events"
+    }
+  },
+  {
+    "group": "configuration",
+    "method": "POST",
+    "path": "/api/areas/{area}/preview/schema-import",
+    "body": {
+      "config": "{\"version\":6,\"pipelines\":[{\"id\":\"parse\",\"name\":\"Parse\",\"steps\":[{\"id\":\"field\",\"type\":\"code\",\"body\":\"$.field = $._raw; $.type = \\\"str\\\";\"}]}]}",
       "pipeline": "parse",
       "id": "events",
-      "text": "test"
-    },
-    "result": {
-      "schema": {
-        "id": "events"
-      }
-    },
-    "note": "Use a serialized configuration. title and lineBreaker are optional.",
-    "schema": "config: string, pipeline: string, id: string, text: string, title?: string, lineBreaker?: string"
+      "text": "host"
+    }
   },
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/samples",
-    "summary": "List saved samples on a branch",
-    "access": "Viewer in this area",
-    "result": {
-      "samples": [],
-      "commit": "REV"
-    },
-    "note": "Read the sample ID before requesting its table. Optional branch selects a work branch."
+    "path": "/api/areas/{area}/samples"
   },
   {
     "group": "configuration",
     "method": "POST",
-    "path": "/api/areas/:area/samples",
-    "summary": "Save a finished capture as a sample",
-    "access": "Editor in this area",
+    "path": "/api/areas/{area}/samples",
     "save": true,
     "query": "branch=rename-logs",
     "body": {
       "capture": "SESSION",
       "id": "example",
       "name": "Example"
-    },
-    "result": {
-      "records": 1,
-      "commit": "REV"
-    },
-    "note": "capture and name are required. Optional source fills missing source names. Saving releases the session.",
-    "schema": "capture: string, id?: string, name: string, source?: string"
+    }
   },
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/samples/:id",
-    "summary": "Read a saved sample and its table",
-    "access": "Viewer in this area",
-    "result": {
-      "sample": {
-        "id": "example",
-        "name": "Example"
-      },
-      "commit": "REV"
-    },
-    "note": "Optional branch selects a work branch. Use at for a specific commit."
+    "path": "/api/areas/{area}/samples/{id}"
   },
   {
     "group": "configuration",
     "method": "PUT",
-    "path": "/api/areas/:area/samples/:id",
-    "summary": "Replace a sample’s metadata and records",
-    "access": "Editor in this area",
+    "path": "/api/areas/{area}/samples/{id}",
     "save": true,
     "query": "branch=rename-logs",
     "body": {
@@ -1445,7 +1075,7 @@
       "name": "Example",
       "columns": [
         {
-          "name": "message",
+          "name": "_raw",
           "type": "str"
         }
       ],
@@ -1454,32 +1084,19 @@
           "values": ["test"]
         }
       ]
-    },
-    "result": {
-      "commit": "REV"
-    },
-    "note": "Each values array follows column order. If a column has a value, every row has that value. Leave that column out of the values arrays. Preserve source when present.",
-    "schema": "id: string, name: string, columns: object[], rows: object[], source?: string"
+    }
   },
   {
     "group": "configuration",
     "method": "DELETE",
-    "path": "/api/areas/:area/samples/:id",
-    "summary": "Delete a sample from the branch",
-    "access": "Editor in this area",
+    "path": "/api/areas/{area}/samples/{id}",
     "save": true,
-    "query": "branch=rename-logs",
-    "result": {
-      "commit": "REV"
-    },
-    "note": "Review tests that depend on the sample before deleting it."
+    "query": "branch=rename-logs"
   },
   {
     "group": "configuration",
     "method": "PUT",
-    "path": "/api/areas/:area/schemas",
-    "summary": "Replace the complete schema list",
-    "access": "Editor in this area",
+    "path": "/api/areas/{area}/schemas",
     "save": true,
     "query": "branch=rename-logs",
     "body": [
@@ -1488,489 +1105,284 @@
         "title": "Events",
         "fields": []
       }
-    ],
-    "result": {
-      "commit": "REV"
-    },
-    "note": "Include unchanged schemas and preserve field definitions.",
-    "schema": "schema[]"
+    ]
   },
   {
     "group": "configuration",
     "method": "PUT",
-    "path": "/api/areas/:area/sources-and-routes",
-    "summary": "Update sources, routes or exception handling together",
-    "access": "Editor in this area",
+    "path": "/api/areas/{area}/sources-and-routes",
     "save": true,
     "query": "branch=rename-logs",
     "body": {
-      "routes": []
-    },
-    "result": {
-      "commit": "REV"
-    },
-    "note": "Omitted sections stay unchanged. This example clears all routes. Set exceptions to null to clear it.",
-    "schema": "routes?: array, sources?: object[], exceptions?: object|null"
-  },
-  {
-    "group": "configuration",
-    "method": "GET",
-    "path": "/api/areas/:area/sources/:id/chart",
-    "summary": "Read a source throughput chart",
-    "access": "Viewer in this area",
-    "query": "fromMillis=1735689600000&toMillis=1735693200000",
-    "result": {
-      "points": [],
-      "expected": []
-    },
-    "note": "Both timestamps are required. Optional windowMillis selects the comparison window."
-  },
-  {
-    "group": "configuration",
-    "method": "POST",
-    "path": "/api/areas/:area/sources/:id/mark",
-    "summary": "Classify a historical warning as normal or an outage",
-    "access": "Editor in this area",
-    "body": {
-      "sinceMillis": 1735689600000,
-      "was": "outage"
-    },
-    "note": "Use the start time from past warnings. was accepts normal or outage.",
-    "schema": "sinceMillis: integer, was: string"
-  },
-  {
-    "group": "configuration",
-    "method": "GET",
-    "path": "/api/areas/:area/sources/:id/past",
-    "summary": "List past throughput warnings and silent periods",
-    "access": "Viewer in this area",
-    "result": {
-      "warnings": [],
-      "silences": []
+      "sources": [
+        {
+          "id": "events",
+          "type": "kafka",
+          "brokers": "kafka.example.org:9092",
+          "groupId": "smeltr",
+          "topics": ["events"]
+        }
+      ],
+      "routes": [
+        {
+          "id": "all",
+          "source": "events",
+          "pipeline": "parse",
+          "deliver": [
+            {
+              "to": ["archive"]
+            }
+          ]
+        }
+      ]
     }
   },
   {
     "group": "configuration",
+    "method": "GET",
+    "path": "/api/areas/{area}/sources/{id}/chart",
+    "query": "fromMillis=1767052800000&toMillis=1767225600000"
+  },
+  {
+    "group": "configuration",
+    "method": "POST",
+    "path": "/api/areas/{area}/sources/{id}/mark",
+    "body": {
+      "sinceMillis": 1767218400000,
+      "was": "outage"
+    }
+  },
+  {
+    "group": "configuration",
+    "method": "GET",
+    "path": "/api/areas/{area}/sources/{id}/past"
+  },
+  {
+    "group": "configuration",
     "method": "PUT",
-    "path": "/api/areas/:area/sources/:id/preset",
-    "summary": "Adjust warning sensitivity for rows or senders",
-    "access": "Editor in this area",
+    "path": "/api/areas/{area}/sources/{id}/preset",
     "body": {
       "rows": "balanced",
       "senders": "quiet"
-    },
-    "note": "Each preset can be fast, sensitive, balanced, quiet or off.",
-    "schema": "rows?: string, senders?: string"
+    }
   },
   {
     "group": "configuration",
     "method": "POST",
-    "path": "/api/areas/:area/sources/:id/reset-history",
-    "summary": "Reset the source’s warning history",
-    "access": "Editor in this area",
-    "note": "This changes the monitoring baseline. Check past warnings first."
+    "path": "/api/areas/{area}/sources/{id}/reset-history"
   },
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/sources/:id/senders",
-    "summary": "List watched sender fields and current observations",
-    "access": "Viewer in this area",
-    "result": {
-      "fields": [],
-      "watchesNew": true
+    "path": "/api/areas/{area}/sources/{id}/senders"
+  },
+  {
+    "group": "configuration",
+    "method": "GET",
+    "path": "/api/areas/{area}/sources/{id}/senders/chart",
+    "query": "field=host&value=web01&fromMillis=1767052800000&toMillis=1767225600000"
+  },
+  {
+    "group": "configuration",
+    "method": "PUT",
+    "path": "/api/areas/{area}/sources/{id}/senders/fields",
+    "body": {
+      "added": ["host"],
+      "unchecked": []
+    }
+  },
+  {
+    "group": "configuration",
+    "method": "POST",
+    "path": "/api/areas/{area}/sources/{id}/senders/mark",
+    "body": {
+      "field": "host",
+      "value": "web01",
+      "sinceMillis": 1767218400000,
+      "was": "normal"
     }
   },
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/sources/:id/senders/chart",
-    "summary": "Read throughput for one sender over a time range",
-    "access": "Viewer in this area",
-    "query": "field=host&value=web01&fromMillis=1735689600000&toMillis=1735693200000",
-    "result": {
-      "points": [],
-      "expected": []
-    },
-    "note": "Identify the sender by field and value. Optional windowMillis controls the comparison window."
-  },
-  {
-    "group": "configuration",
-    "method": "PUT",
-    "path": "/api/areas/:area/sources/:id/senders/fields",
-    "summary": "Change which sender fields are watched",
-    "access": "Editor in this area",
-    "body": {
-      "added": ["host"],
-      "unchecked": []
-    },
-    "note": "Use locked to restrict tracking to a fixed list of fields.",
-    "schema": "added?: array, unchecked?: array, locked?: string[]"
-  },
-  {
-    "group": "configuration",
-    "method": "POST",
-    "path": "/api/areas/:area/sources/:id/senders/mark",
-    "summary": "Classify one sender’s past warning",
-    "access": "Editor in this area",
-    "body": {
-      "field": "host",
-      "value": "web01",
-      "sinceMillis": 1735689600000,
-      "was": "normal"
-    },
-    "note": "Use the warning start and either normal or outage.",
-    "schema": "field: string, value: string, sinceMillis: integer, was: string"
+    "path": "/api/areas/{area}/sources/{id}/senders/past",
+    "query": "field=host&value=web01"
   },
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/sources/:id/senders/past",
-    "summary": "Read past warnings for a specific sender",
-    "access": "Viewer in this area",
-    "query": "field=host&value=web01",
-    "result": {
-      "warnings": [],
-      "silences": []
-    },
-    "note": "Both field and value are required."
-  },
-  {
-    "group": "configuration",
-    "method": "GET",
-    "path": "/api/areas/:area/stats",
-    "summary": "Read recent statistics for a map node",
-    "access": "Viewer in this area",
-    "query": "kind=pipeline&id=parse&windowMinutes=60",
-    "result": {
-      "kind": "pipeline",
-      "id": "parse"
-    },
-    "note": "kind is source, pipeline or destination. Supply the node ID. windowMinutes is optional. Optional branch selects a work branch."
+    "path": "/api/areas/{area}/stats",
+    "query": "kind=pipeline&id=parse&windowMinutes=60"
   },
   {
     "group": "configuration",
     "method": "POST",
-    "path": "/api/areas/:area/test-runs",
-    "summary": "Run tests in one area",
-    "access": "Editor in this area",
+    "path": "/api/areas/{area}/test-runs",
     "body": {
       "ids": ["parse-test"],
       "touched": false
-    },
-    "result": {
-      "results": []
-    },
-    "note": "Omit ids for all tests. touched limits the run to affected objects. Inspect each result. Optional branch selects a work branch.",
-    "schema": "ids?: array, touched?: boolean"
+    }
   },
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/tests",
-    "summary": "List tests in the area",
-    "access": "Viewer in this area",
-    "result": {
-      "tests": []
-    },
-    "note": "Optional branch selects a work branch."
+    "path": "/api/areas/{area}/tests"
   },
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/tests/:id",
-    "summary": "Read a single saved test",
-    "access": "Viewer in this area",
-    "result": {
-      "test": {
-        "id": "parse-test"
-      }
-    },
-    "note": "Optional branch selects a work branch. Use at for a specific commit."
+    "path": "/api/areas/{area}/tests/{id}"
   },
   {
     "group": "configuration",
     "method": "PUT",
-    "path": "/api/areas/:area/tests/:id",
-    "summary": "Lock expected output for a sample as a test",
-    "access": "Editor in this area",
+    "path": "/api/areas/{area}/tests/{id}",
     "save": true,
     "query": "branch=rename-logs",
     "body": {
       "name": "Parse test",
       "sample": "example",
       "pipeline": "parse"
-    },
-    "result": {
-      "commit": "REV"
-    },
-    "note": "Omit pipeline for a route test. Optional fields and rows restrict the comparison.",
-    "schema": "name: string, sample: string, pipeline?: string, fields?: string[], rows?: integer[]"
-  },
-  {
-    "group": "configuration",
-    "method": "DELETE",
-    "path": "/api/areas/:area/tests/:id",
-    "summary": "Remove a saved test from a branch",
-    "access": "Editor in this area",
-    "save": true,
-    "query": "branch=rename-logs",
-    "result": {
-      "commit": "REV"
     }
   },
   {
     "group": "configuration",
+    "method": "DELETE",
+    "path": "/api/areas/{area}/tests/{id}",
+    "save": true,
+    "query": "branch=rename-logs"
+  },
+  {
+    "group": "configuration",
     "method": "POST",
-    "path": "/api/areas/:area/undo",
-    "summary": "Undo changes to one object or file",
-    "access": "Editor in this area",
+    "path": "/api/areas/{area}/undo",
     "save": true,
     "query": "branch=rename-logs",
     "body": {
       "section": "pipelines",
       "id": "parse"
-    },
-    "result": {
-      "commit": "REV"
-    },
-    "note": "To undo one object, send its section and id. The sections are sources, destinations, routes, lookupTables, grokPatterns, schemas and pipelines. To undo a sample, a test, a lookup file or a file that does not load, send only its path within the area.",
-    "schema": "section?: string, id?: string, path?: string"
+    }
   },
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/:area/unreadable",
-    "summary": "List configuration files that could not be loaded",
-    "access": "Viewer in this area",
-    "result": {
-      "files": [],
-      "commit": "REV"
-    },
-    "note": "Each path starts with shared/ or groups/ID/. The file's area is shared or that ID. To read or repair the file, use that area and the rest of the path. Optional branch selects a work branch. Use at for a specific commit."
+    "path": "/api/areas/{area}/unreadable"
   },
   {
     "group": "configuration",
     "method": "GET",
     "path": "/api/worker-groups",
-    "summary": "List worker groups by branch or deployed revision",
-    "access": "Viewer in at least one area",
-    "query": "deployed=true",
-    "result": {
-      "groups": [],
-      "commit": "REV"
-    },
-    "note": "Omit deployed to read a branch. The shared area is separate. Optional branch selects a work branch."
+    "query": "deployed=true"
   },
   {
     "group": "configuration",
     "method": "POST",
     "path": "/api/worker-groups",
-    "summary": "Create a worker group on a branch",
-    "access": "Administrator",
     "save": true,
     "query": "branch=rename-logs",
     "body": {
       "id": "east",
       "name": "East"
-    },
-    "result": {
-      "commit": "REV"
-    },
-    "note": "Optional hue is a color angle in degrees. Deploy the branch to activate the group.",
-    "schema": "id: string, name: string, hue?: integer"
+    }
   },
   {
     "group": "configuration",
     "method": "PUT",
-    "path": "/api/worker-groups/:id",
-    "summary": "Change a worker group’s display name",
-    "access": "Administrator",
+    "path": "/api/worker-groups/{id}",
     "save": true,
     "query": "branch=rename-logs",
     "body": {
       "name": "East region"
-    },
-    "result": {
-      "commit": "REV"
-    },
-    "note": "The ID in the path remains stable.",
-    "schema": "name: string"
+    }
   },
   {
     "group": "configuration",
     "method": "DELETE",
-    "path": "/api/worker-groups/:id",
-    "summary": "Remove a worker group from a branch",
-    "access": "Administrator",
+    "path": "/api/worker-groups/{id}",
     "save": true,
-    "query": "branch=rename-logs",
-    "result": {
-      "commit": "REV"
-    },
-    "note": "Inspect the group’s configuration before removing its subtree."
+    "query": "branch=rename-logs"
   },
   {
     "group": "configuration",
     "method": "PUT",
-    "path": "/api/worker-groups/:id/hue",
-    "summary": "Change the map color for a group immediately",
-    "access": "Administrator",
+    "path": "/api/worker-groups/{id}/hue",
     "body": {
       "hue": 210
-    },
-    "note": "Use degrees. This also accepts shared and does not create a commit.",
-    "schema": "hue: integer"
-  },
-  {
-    "group": "monitoring",
-    "method": "GET",
-    "path": "/api/enrollment-codes",
-    "summary": "List worker enrollment codes and usage limits",
-    "access": "Administrator",
-    "result": {
-      "codes": []
-    },
-    "note": "The original credential is shown only when minted."
-  },
-  {
-    "group": "monitoring",
-    "method": "POST",
-    "path": "/api/enrollment-codes",
-    "summary": "Issue a permanent or ephemeral worker enrollment code",
-    "access": "Administrator",
-    "body": {
-      "kind": "permanent",
-      "maxUses": 1,
-      "lifetimeHours": 1
-    },
-    "result": {
-      "code": {
-        "id": "code_1",
-        "value": "REDACTED"
-      }
-    },
-    "note": "Permanent is the default. Ephemeral codes forbid usage and expiry limits. Optional groupId only pre-fills the command.",
-    "schema": "kind?: string, maxUses?: integer, lifetimeHours?: integer, groupId?: string"
-  },
-  {
-    "group": "monitoring",
-    "method": "DELETE",
-    "path": "/api/enrollment-codes/:id",
-    "summary": "Withdraw an enrollment code",
-    "access": "Administrator",
-    "note": "Already enrolled workers keep their own credentials."
-  },
-  {
-    "group": "monitoring",
-    "method": "GET",
-    "path": "/api/flow",
-    "summary": "Read normal flow ranges for visible groups",
-    "access": "Viewer in at least one area",
-    "result": {
-      "normals": []
     }
   },
   {
     "group": "monitoring",
     "method": "GET",
-    "path": "/api/health",
-    "summary": "Check that the leader is up and read its version",
-    "access": "Public",
-    "result": {
-      "version": "1.5.1"
-    },
-    "note": "503 when the leader cannot read its database."
+    "path": "/api/enrollment-codes"
+  },
+  {
+    "group": "monitoring",
+    "method": "POST",
+    "path": "/api/enrollment-codes",
+    "body": {
+      "kind": "permanent",
+      "maxUses": 1,
+      "lifetimeHours": 1
+    }
+  },
+  {
+    "group": "monitoring",
+    "method": "DELETE",
+    "path": "/api/enrollment-codes/{id}"
+  },
+  {
+    "group": "monitoring",
+    "method": "GET",
+    "path": "/api/flow"
+  },
+  {
+    "group": "monitoring",
+    "method": "GET",
+    "path": "/api/health"
   },
   {
     "group": "monitoring",
     "method": "GET",
     "path": "/api/logs",
-    "summary": "Search log messages and page through matching rows",
-    "access": "Viewer in at least one area",
-    "query": "level=warn,error&limit=50",
-    "result": {
-      "rows": [],
-      "limit": 50
-    },
-    "note": "Optional q, worker, group, class, type, typeExact, service, source, destination, pipeline, pipelineId, sinceMillis and untilMillis. limit defaults to 200, maximum 1000. Pass nextBefore as before or nextAfter as after."
+    "query": "group=east&class=pipelines&level=warn,error&limit=50"
   },
   {
     "group": "monitoring",
     "method": "GET",
-    "path": "/api/map",
-    "summary": "Read the topology of sources, pipelines and destinations",
-    "access": "Viewer in at least one area",
-    "result": {
-      "nodes": [],
-      "routes": []
-    },
-    "note": "Optional branch selects a work branch."
+    "path": "/api/map"
   },
   {
     "group": "monitoring",
     "method": "GET",
-    "path": "/api/map/measurements",
-    "summary": "Read live measurements for nodes on the map",
-    "access": "Viewer in at least one area",
-    "result": {
-      "nodes": [],
-      "groupWarnings": []
-    },
-    "note": "Use commit to associate readings with a topology. Optional branch selects a work branch."
+    "path": "/api/map/measurements"
   },
   {
     "group": "monitoring",
     "method": "GET",
     "path": "/api/metrics",
-    "summary": "Scrape visible warning metrics in Prometheus format",
-    "access": "Viewer in at least one area",
-    "format": "metrics",
-    "note": "Parse as text rather than a JSON envelope."
+    "format": "metrics"
   },
   {
     "group": "monitoring",
     "method": "GET",
     "path": "/api/series",
-    "summary": "Query a metric across a time window",
-    "access": "Viewer in at least one area",
-    "query": "metric=METRIC&windowMinutes=60",
-    "result": {
-      "metric": "METRIC",
-      "series": []
-    },
-    "note": "Use a metric name from the catalog. Optional filter takes comma-separated label:value pairs. by groups labels. draw, agoMinutes and utcOffsetMinutes adjust the chart."
+    "query": "metric=smeltr_rows_polled_total&windowMinutes=1440"
   },
   {
     "group": "monitoring",
     "method": "GET",
-    "path": "/api/series/metrics",
-    "summary": "Discover metrics and available label values",
-    "access": "Viewer in at least one area",
-    "result": {
-      "metrics": []
-    },
-    "note": "Use each metric’s name and labels to construct a series query."
+    "path": "/api/series/metrics"
   },
   {
     "group": "monitoring",
     "method": "GET",
     "path": "/api/streams",
-    "summary": "Inspect parser shapes and unmatched streams",
-    "access": "Viewer in at least one area",
-    "query": "windowMinutes=60",
-    "result": {
-      "parsers": [],
-      "unmatched": []
-    },
-    "note": "Omit windowMinutes to use the maximum window."
+    "query": "windowMinutes=60"
   },
   {
     "group": "monitoring",
     "method": "GET",
     "path": "/api/system",
-    "summary": "Read the running Smeltr version and release information",
-    "access": "Viewer in at least one area",
     "result": {
       "smeltrVersion": "2026.12.16+detached.3b47dd3c7c52",
       "release": "1.5.0"
@@ -1980,534 +1392,336 @@
     "group": "monitoring",
     "method": "GET",
     "path": "/api/warnings",
-    "summary": "List visible warnings and optionally include informational entries",
-    "access": "Viewer in at least one area",
-    "query": "info=true",
-    "result": {
-      "warnings": []
-    },
-    "note": "Omit info to see warnings only."
+    "query": "info=true"
   },
   {
     "group": "monitoring",
     "method": "GET",
-    "path": "/api/workers",
-    "summary": "List workers, status and pending actions",
-    "access": "Viewer in at least one area",
-    "result": {
-      "workers": [],
-      "silentAfterMs": 60000
-    },
-    "note": "Check accepts before requesting an action. Workers without a group may only be visible to administrators."
+    "path": "/api/workers"
   },
   {
     "group": "monitoring",
     "method": "DELETE",
-    "path": "/api/workers/:worker_id",
-    "summary": "Forget a worker from the roster",
-    "access": "Administrator",
-    "note": "Check the worker’s current status before removal."
+    "path": "/api/workers/{worker_id}"
   },
   {
     "group": "monitoring",
     "method": "POST",
-    "path": "/api/workers/:worker_id/restart",
-    "summary": "Request a worker restart",
-    "access": "Administrator",
-    "note": "An accepted request does not mean restart is complete. Watch subsequent heartbeats."
+    "path": "/api/workers/{worker_id}/restart"
   },
   {
     "group": "monitoring",
     "method": "POST",
-    "path": "/api/workers/:worker_id/revoke",
-    "summary": "Revoke a worker’s enrollment credential",
-    "access": "Administrator",
-    "note": "This cuts off the worker’s access. Plan re-enrollment before revoking."
+    "path": "/api/workers/{worker_id}/revoke"
   },
   {
     "group": "monitoring",
     "method": "POST",
-    "path": "/api/workers/:worker_id/shutdown",
-    "summary": "Request an orderly worker shutdown",
-    "access": "Administrator",
-    "note": "Verify the worker stops reporting. Check its service manager for automatic restarts."
+    "path": "/api/workers/{worker_id}/shutdown"
   },
   {
     "group": "deployment",
     "method": "GET",
-    "path": "/api/branches",
-    "summary": "List work branches and review state",
-    "result": {
-      "branches": [],
-      "approvePushes": false
-    },
-    "note": "Excludes main. Check head, behind and touches before editing."
+    "path": "/api/branches"
   },
   {
     "group": "deployment",
     "method": "POST",
     "path": "/api/branches",
-    "summary": "Create a work branch from main",
     "body": {
       "name": "rename-logs"
-    },
-    "result": {
-      "head": "REV"
-    },
-    "note": "Use the returned head as the first save’s base. A duplicate name can cause 409."
+    }
   },
   {
     "group": "deployment",
     "method": "DELETE",
-    "path": "/api/branches/:name",
-    "summary": "Delete a work branch and discard its changes",
-    "access": "Editor in affected areas",
-    "note": "Close the review instead if you need to preserve the commits. main is protected."
+    "path": "/api/branches/{name}"
   },
   {
     "group": "deployment",
     "method": "PATCH",
-    "path": "/api/branches/:name",
-    "summary": "Edit the title and description of a change",
-    "access": "Editor in affected areas",
+    "path": "/api/branches/{name}",
     "body": {
       "title": "Rename logs",
       "description": "Clarify the label"
-    },
-    "note": "Include the existing description to keep it.",
-    "schema": "title: string, description?: string"
+    }
   },
   {
     "group": "deployment",
     "method": "POST",
-    "path": "/api/branches/:name/bring-current",
-    "summary": "Merge current main into the work branch",
-    "access": "Editor in affected areas",
-    "body": {},
-    "note": "Inspect conflicts before retrying with choices. No commit is written when a decision is required.",
-    "schema": "choices?: object"
+    "path": "/api/branches/{name}/bring-current",
+    "body": {}
   },
   {
     "group": "deployment",
     "method": "POST",
-    "path": "/api/branches/:name/close",
-    "summary": "Close a review without deleting its branch",
-    "access": "Editor in affected areas",
+    "path": "/api/branches/{name}/close",
     "body": {
       "reason": "Superseded"
-    },
-    "note": "reason is optional. Send an empty object to omit it.",
-    "schema": "reason?: string"
+    }
   },
   {
     "group": "deployment",
     "method": "POST",
-    "path": "/api/branches/:name/comments",
-    "summary": "Comment on a change or reply in a thread",
-    "access": "Viewer in affected areas",
+    "path": "/api/branches/{name}/comments",
     "body": {
-      "body": "Please check the sample."
-    },
-    "note": "Optional replyTo is the thread’s opening comment ID. Use anchor for a location.",
-    "schema": "body: string, replyTo?: string, anchor?: object"
+      "body": "Please check the sample.",
+      "anchor": {
+        "kind": "object",
+        "area": "east",
+        "section": "pipelines",
+        "objectId": "parse"
+      }
+    }
   },
   {
     "group": "deployment",
     "method": "POST",
-    "path": "/api/branches/:name/deploy",
-    "summary": "Deploy the branch to the fleet",
-    "access": "Deployer in affected areas",
-    "body": {},
-    "note": "Changes production. Leave confirm false until you understand reported deployment problems. Verify main history and worker health.",
-    "schema": "confirm?: boolean"
+    "path": "/api/branches/{name}/deploy",
+    "body": {}
   },
   {
     "group": "deployment",
     "method": "GET",
-    "path": "/api/branches/:name/diff",
-    "summary": "Compare a branch with its base",
-    "access": "Viewer in affected areas",
-    "query": "path=shared%2Fpipelines%2Fparse.json",
-    "result": {
-      "files": [],
-      "diff": ""
-    },
-    "note": "Omit path to return the entire change."
+    "path": "/api/branches/{name}/diff",
+    "query": "path=groups%2Feast%2Fpipelines%2Fparse.json"
   },
   {
     "group": "deployment",
     "method": "POST",
-    "path": "/api/branches/:name/open",
-    "summary": "Open a branch for review",
-    "access": "Editor in affected areas",
+    "path": "/api/branches/{name}/open",
     "body": {
       "title": "Rename logs"
-    },
-    "note": "Optional description adds context. Opening a review leaves the fleet unchanged.",
-    "schema": "title: string, description?: string"
+    }
   },
   {
     "group": "deployment",
     "method": "POST",
-    "path": "/api/branches/:name/overwrite",
-    "summary": "Overwrite a remote branch at a reviewed revision",
-    "access": "Administrator",
+    "path": "/api/branches/{name}/overwrite",
     "body": {
       "tip": "LOCAL_REV",
       "hostTip": "REMOTE_REV"
-    },
-    "note": "Replaces remote work. Omit hostTip only when the remote branch was absent. Read both tips if either changed.",
-    "schema": "tip: string, hostTip?: string"
+    }
   },
   {
     "group": "deployment",
     "method": "POST",
-    "path": "/api/branches/:name/reviews",
-    "summary": "Approve a change or request revisions",
-    "access": "Deployer in affected areas",
+    "path": "/api/branches/{name}/reviews",
     "body": {
       "verdict": "request-changes",
       "body": "Add a test"
-    },
-    "note": "verdict accepts approve or request-changes. body is optional. A review does not deploy the branch.",
-    "schema": "verdict: string, body?: string"
-  },
-  {
-    "group": "deployment",
-    "method": "GET",
-    "path": "/api/branches/:name/schema-findings",
-    "summary": "Read schema findings for a change",
-    "access": "Viewer in affected areas",
-    "result": {
-      "findings": []
     }
   },
   {
     "group": "deployment",
+    "method": "GET",
+    "path": "/api/branches/{name}/schema-findings"
+  },
+  {
+    "group": "deployment",
     "method": "POST",
-    "path": "/api/branches/:name/test-runs",
-    "summary": "Run tests across the change’s affected areas",
-    "access": "Editor in affected areas",
+    "path": "/api/branches/{name}/test-runs",
     "body": {
       "touched": true
-    },
-    "result": {
-      "results": []
-    },
-    "note": "Optional ids narrows the test list. An empty object runs all tests in scope. Inspect results for failures.",
-    "schema": "touched?: boolean, ids?: string[]"
+    }
   },
   {
     "group": "deployment",
     "method": "GET",
-    "path": "/api/branches/:name/tests",
-    "summary": "List the tests in scope for a change",
-    "access": "Viewer in affected areas",
-    "result": {
-      "tests": []
-    }
+    "path": "/api/branches/{name}/tests"
   },
   {
     "group": "deployment",
     "method": "POST",
-    "path": "/api/branches/:name/threads/:id",
-    "summary": "Resolve or reopen a comment thread",
-    "access": "Viewer in affected areas",
+    "path": "/api/branches/{name}/threads/{id}",
     "body": {
       "resolved": true
-    },
-    "note": "Use the opening comment ID. Send false to reopen.",
-    "schema": "resolved: boolean"
+    }
   },
   {
     "group": "deployment",
     "method": "GET",
-    "path": "/api/branches/:name/timeline",
-    "summary": "Read review events and discussion history",
-    "access": "Viewer in affected areas",
-    "result": {
-      "events": []
-    }
+    "path": "/api/branches/{name}/timeline"
   },
   {
     "group": "deployment",
     "method": "POST",
     "path": "/api/main/deploy",
-    "summary": "Deploy a historical main commit or release a rollback hold",
-    "access": "Deployer in affected areas",
     "body": {
       "commit": "REV"
-    },
-    "note": "Changes production. Use a commit from main history. Deploy the current tip to release a hold. Optional confirm overrides specific deployment warnings.",
-    "schema": "commit: string, confirm?: boolean"
+    }
   },
   {
     "group": "deployment",
     "method": "GET",
     "path": "/api/main/diff",
-    "summary": "Compare two commits on main",
-    "access": "Viewer in affected areas",
-    "query": "from=OLD_REV&to=NEW_REV",
-    "result": {
-      "files": [],
-      "diff": ""
-    },
-    "note": "Both revisions are required. Optional path restricts the diff to one repository file."
+    "query": "from=OLD_REV&to=NEW_REV"
   },
   {
     "group": "deployment",
     "method": "GET",
     "path": "/api/main/history",
-    "summary": "Read main history and the current deployment target",
-    "access": "Viewer in at least one area",
-    "query": "limit=5",
-    "result": {
-      "commits": []
-    },
-    "note": "Newest first. Optional limit defaults to 50 and is clamped to 1–500. Check deployed and held when investigating a rollback."
+    "query": "limit=5"
   },
   {
     "group": "preview",
     "method": "POST",
     "path": "/api/captures",
-    "summary": "Start a live capture from a source or destination",
-    "access": "Viewer in the capture group",
     "body": {
       "group": "east",
       "destination": "archive",
       "maxMatches": 10
-    },
-    "result": {
-      "session": "SESSION"
-    },
-    "note": "Reads production records. Supply a source configuration instead of destination for input. Optional filter, start, raw, maxMatches, maxBytes and deadlineSecs constrain collection.",
-    "schema": "group: string, destination?: string, maxMatches?: integer, source?: object, filter?: string, start?: object, raw?: boolean, maxBytes?: integer, deadlineSecs?: integer"
-  },
-  {
-    "group": "preview",
-    "method": "GET",
-    "path": "/api/captures/:session",
-    "summary": "Check the progress of a capture",
-    "access": "Viewer in the capture group",
-    "result": {
-      "capture": {
-        "session": "SESSION",
-        "done": false
-      }
-    },
-    "note": "Read capture.records to track how many rows are available."
-  },
-  {
-    "group": "preview",
-    "method": "DELETE",
-    "path": "/api/captures/:session",
-    "summary": "Discard a capture and its held records",
-    "access": "Viewer in the capture group",
-    "note": "Save a sample first if the rows are needed later."
-  },
-  {
-    "group": "preview",
-    "method": "GET",
-    "path": "/api/captures/:session/records",
-    "summary": "Read captured rows in column order",
-    "access": "Viewer in the capture group",
-    "query": "after=0",
-    "result": {
-      "columns": [],
-      "rows": [],
-      "from": 0,
-      "order": 1
-    },
-    "note": "For subsequent reads send after with the number held and order with the previous token. Replace local data if from resets to zero."
-  },
-  {
-    "group": "preview",
-    "method": "POST",
-    "path": "/api/captures/:session/stop",
-    "summary": "End a live capture but retain collected rows",
-    "access": "Viewer in the capture group",
-    "result": {
-      "capture": {
-        "done": true,
-        "stopped": true
-      }
     }
   },
   {
     "group": "preview",
     "method": "GET",
-    "path": "/api/captures/mine",
-    "summary": "Find the capture currently held for your account",
-    "access": "Viewer in the capture group",
-    "result": {
-      "capture": {
-        "session": "SESSION"
-      }
-    },
-    "note": "The capture field can be absent when there is no active session."
+    "path": "/api/captures/{session}"
+  },
+  {
+    "group": "preview",
+    "method": "DELETE",
+    "path": "/api/captures/{session}"
+  },
+  {
+    "group": "preview",
+    "method": "GET",
+    "path": "/api/captures/{session}/records",
+    "query": "after=0"
+  },
+  {
+    "group": "preview",
+    "method": "POST",
+    "path": "/api/captures/{session}/stop"
+  },
+  {
+    "group": "preview",
+    "method": "GET",
+    "path": "/api/captures/mine"
   },
   {
     "group": "preview",
     "method": "POST",
     "path": "/api/captures/paste",
-    "summary": "Hold synthetic records for a preview",
-    "access": "Viewer in the capture group",
     "body": {
       "group": "east",
       "records": [
         {
-          "message": "test"
+          "_raw": "test"
         }
       ]
-    },
-    "result": {
-      "capture": {
-        "session": "SESSION"
-      }
-    },
-    "note": "Optional source names the input. Use capture.session for the preview.",
-    "schema": "group: string, records: array, source?: string"
-  },
-  {
-    "group": "preview",
-    "method": "POST",
-    "path": "/api/preview/certificate",
-    "summary": "Inspect certificates in a PEM chain",
-    "access": "Viewer in at least one area",
-    "body": {
-      "pem": "CERTIFICATE_PEM"
-    },
-    "result": {
-      "certificates": []
-    },
-    "note": "Use public certificate material only.",
-    "schema": "pem: string"
-  },
-  {
-    "group": "preview",
-    "method": "POST",
-    "path": "/api/preview/format",
-    "summary": "Format a Smeltr expression or code block",
-    "access": "Viewer in at least one area",
-    "body": {
-      "kind": "expr",
-      "code": "1+2"
-    },
-    "result": {
-      "code": "1 + 2"
-    },
-    "note": "kind accepts expr or block. Check for missing code on a parse failure.",
-    "schema": "kind: string, code: string"
-  },
-  {
-    "group": "preview",
-    "method": "POST",
-    "path": "/api/preview/line-breaker",
-    "summary": "Validate a record boundary pattern",
-    "access": "Viewer in at least one area",
-    "body": {
-      "pattern": "([\\r\\n]+)START"
-    },
-    "note": "Put what separates two records in the pattern's first capture group. Smeltr drops the text that group matches. Review validation messages before applying the pattern to a source.",
-    "schema": "pattern: string"
-  },
-  {
-    "group": "preview",
-    "method": "POST",
-    "path": "/api/preview/onboard",
-    "summary": "Suggest parsing steps for example records",
-    "access": "Viewer in at least one area",
-    "body": {
-      "records": [
-        {
-          "message": "test"
-        }
-      ]
-    },
-    "result": {
-      "steps": [],
-      "read": 1,
-      "of": 1
-    },
-    "note": "Optional filed supplies all captured source values for route inference.",
-    "schema": "records: array, filed?: array"
-  },
-  {
-    "group": "preview",
-    "method": "POST",
-    "path": "/api/preview/schema-export",
-    "summary": "Convert a schema to JSON Schema or an Elasticsearch mapping",
-    "access": "Viewer in at least one area",
-    "body": {
-      "schema": {
-        "id": "events",
-        "fields": []
-      },
-      "format": "json-schema"
-    },
-    "result": {
-      "document": {}
-    },
-    "note": "Use elasticsearch for an index creation body.",
-    "schema": "schema: object, format: string"
-  },
-  {
-    "group": "preview",
-    "method": "POST",
-    "path": "/api/preview/schema-read",
-    "summary": "Read a schema definition or a built-in standard",
-    "access": "Viewer in at least one area",
-    "body": {
-      "format": "json-schema",
-      "id": "events",
-      "text": "{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\"}}}"
-    },
-    "result": {
-      "schema": {
-        "id": "events"
-      }
-    },
-    "note": "Formats include json-schema, ecs, ocsf, csv and otlp. Input options include builtIn, release, requirements, class, cut, signal, columns and types.",
-    "schema": "format: string, id?: string, text?: string, builtIn?: boolean, release?: string, requirements?: string, class?: string, cut?: object, signal?: string, columns?: object, types?: object, preview?: boolean"
-  },
-  {
-    "group": "preview",
-    "method": "GET",
-    "path": "/api/preview/schema-standards",
-    "summary": "List available ECS and OCSF releases",
-    "access": "Viewer in at least one area",
-    "result": {
-      "ecs": [],
-      "ocsf": []
     }
   },
   {
     "group": "preview",
     "method": "POST",
+    "path": "/api/preview/certificate",
+    "body": {
+      "pem": "CERTIFICATE_PEM"
+    }
+  },
+  {
+    "group": "preview",
+    "method": "POST",
+    "path": "/api/preview/format",
+    "body": {
+      "code": "status>=500 && method==\"GET\"",
+      "kind": "expr"
+    }
+  },
+  {
+    "group": "preview",
+    "method": "POST",
+    "path": "/api/preview/line-breaker",
+    "body": {
+      "pattern": "([\\r\\n]+)\\d{4}-"
+    }
+  },
+  {
+    "group": "preview",
+    "method": "POST",
+    "path": "/api/preview/onboard",
+    "body": {
+      "records": [
+        {
+          "_raw": "{\"status\": 200, \"path\": \"/\"}",
+          "__source": {
+            "sourcetype": "web"
+          }
+        },
+        {
+          "_raw": "{\"status\": 404, \"path\": \"/old\"}",
+          "__source": {
+            "sourcetype": "web"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "group": "preview",
+    "method": "POST",
+    "path": "/api/preview/schema-export",
+    "body": {
+      "schema": {
+        "id": "events",
+        "fields": [
+          {
+            "field": "message",
+            "type": "str",
+            "requirement": "required"
+          },
+          {
+            "field": "status",
+            "type": "i64"
+          }
+        ]
+      },
+      "format": "json-schema"
+    }
+  },
+  {
+    "group": "preview",
+    "method": "POST",
+    "path": "/api/preview/schema-read",
+    "body": {
+      "id": "events",
+      "format": "json-schema",
+      "text": "{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\"},\"status\":{\"type\":\"integer\"}},\"required\":[\"message\"]}"
+    }
+  },
+  {
+    "group": "preview",
+    "method": "GET",
+    "path": "/api/preview/schema-standards"
+  },
+  {
+    "group": "preview",
+    "method": "POST",
     "path": "/api/preview/sql",
-    "summary": "Preview SQL statements for a database source",
-    "access": "Viewer in at least one area",
     "body": {
       "source": {
-        "id": "s",
+        "id": "orders",
         "type": "postgres",
-        "host": "db",
-        "database": "d",
-        "user": "u",
-        "query": "SELECT id, at FROM t",
+        "host": "db.example.com",
+        "database": "shop",
+        "user": "smeltr",
+        "query": "SELECT id, total FROM orders",
         "mode": {
-          "type": "everyPoll"
+          "type": "incrementing",
+          "position": ["id"]
         },
-        "fields": []
+        "fields": [
+          {
+            "name": "id",
+            "type": "i64"
+          },
+          {
+            "name": "total",
+            "type": "f64"
+          }
+        ]
       }
-    },
-    "result": {
-      "first": {
-        "sql": "SELECT id, at FROM t",
-        "binds": []
-      }
-    },
-    "note": "Supply a complete SQL source. Inspect first, later or run. The preview opens no database connection.",
-    "schema": "source: object"
+    }
   }
 ]

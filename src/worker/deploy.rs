@@ -1,18 +1,17 @@
 //! Running the deployed bundle.
 
 use super::{assigned, capture, child, memory};
-use crate::config_file::{Broken, LoadedSystem};
+use crate::config_file::LoadedSystem;
 use crate::core::buffer::MemoryBudget;
-use crate::core::id::SourceId;
+use crate::core::id::{DestId, SourceId};
 use crate::heartbeat::{self, PartitionRef};
 use crate::io::{IoError, Opener};
-use crate::memory_bank::MemoryBank;
+use crate::memory_bank::{MemoryAccount, MemoryBank};
 use crate::metrics::{Metrics, MetricsHandle};
-use crate::runtime::egress::Egress;
+use crate::runtime::egress::{Egress, EgressHandle};
 use crate::runtime::handoff::{Acks, BlockCause, Ready};
 use crate::runtime::{Depth, DestinationTarget, Lane, Reader, Transform};
 use crate::sync::Mutex;
-use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -120,6 +119,8 @@ pub(crate) struct Deployment {
     /// The banks sized to the worker's memory, the destination queues' and the sources', and where what their accounts
     /// have borrowed is reported ([`Deployment::note_banks`]).
     banks: (Arc<MemoryBank>, Arc<MemoryBank>),
+    /// Table maintenance's account, the only one on its bank.
+    pub(crate) maintenance: Arc<MemoryAccount>,
     registry: Arc<Metrics>,
 }
 
@@ -158,6 +159,11 @@ impl Deployment {
             destinations.borrowed() as f64,
         );
         registry_gauge(registry, "smeltr_source_shared_memory_bytes", sources.borrowed() as f64);
+        registry_gauge(
+            registry,
+            "smeltr_table_maintenance_memory_bytes",
+            self.maintenance.held() as f64,
+        );
         let allocated = crate::core::buffer::allocated_bytes();
         registry_gauge(registry, "smeltr_memory_allocated_bytes", allocated as f64);
     }
@@ -345,16 +351,10 @@ struct Shared {
     sources: Arc<MemoryBank>,
     /// The folder the deployment's sources keep their ledgers in.
     ledgers: std::path::PathBuf,
+    /// Every destination's egress queue.
+    queues: Vec<(DestId, EgressHandle)>,
     /// The Kafka clients the deployment's Kafka sources share: one for each client configuration.
     kafka: Arc<crate::io::kafka::Clients>,
-}
-
-/// Fails the opening of a source or destination whose configuration has the errors `broken`.
-fn refuse_broken(broken: Option<&BTreeSet<String>>) -> Result<(), IoError> {
-    broken.map_or(Ok(()), |errors| {
-        let errors: Vec<&str> = errors.iter().map(String::as_str).collect();
-        Err(IoError::transient(errors.join("; ")))
-    })
 }
 
 /// A reader thread for `config`, and the lane the pool takes its batches from. The source is read through a
@@ -366,16 +366,14 @@ fn spawn_reader(
     shared: &Arc<Shared>,
     depth: Depth,
     secrets: &crate::io::secrets::HeldSecrets,
-    broken: Option<&BTreeSet<String>>,
 ) -> Result<(ReaderHandle, Arc<Lane>), String> {
     let (source_id, source_name, kind) = (config.id, config.name.as_str(), &config.kind);
     // Every thread the source and its reader start runs inside this, so each line they log names the source.
     let _about = tracing::trace_span!(target: "sources", "a source", source = source_name).entered();
     let open: Opener<dyn crate::io::Source> = {
         let (config, shared, secrets) = (config.clone(), shared.clone(), secrets.clone());
-        let broken = broken.cloned();
         let open = move || {
-            refuse_broken(broken.as_ref())?;
+            crate::io::check_refused(&config.refused)?;
             let mut source: Box<dyn crate::io::Source> = match &config.kind {
                 crate::io::settings::SourceKind::Kafka(kafka) => {
                     let tls = config.tls.as_ref();
@@ -434,7 +432,10 @@ fn spawn_reader(
     };
     let metrics = MetricsHandle::new(shared.registry.clone(), &thread_id);
     let (reader, lane, acks) = crate::runtime::lane(topology, of, shared.ready.clone(), depth, metrics);
-    let reader = reader.with_refusals(shared.refusals.clone());
+    let reader = reader.with_refusals(shared.refusals.clone()).with_down({
+        let (shared, lane) = (shared.clone(), lane.clone());
+        move || (shared.queues.iter()).any(|(id, queue)| lane.waits_on(*id) && queue.is_down())
+    });
     let handle = crate::sync::spawn(format!("smeltr-{thread_id}"), {
         let (lane, stop, report) = (lane.clone(), stop.clone(), report.clone());
         move || run_reader_loop(reader, lane, acks, stop, report, batch_bytes)
@@ -466,12 +467,9 @@ fn signs_in(system: &LoadedSystem, d: &crate::io::settings::DestinationConfig) -
 /// A source or a destination that cannot be opened does not stop the others: its reader or its egress thread reports
 /// why and tries again. Rows routed to a destination that has not opened wait, so the sources they came
 /// from stop reading.
-///
-/// `broken` says which of them have an error in the configuration, and so never open.
 pub(crate) fn deploy(
     system: &LoadedSystem,
     topology: Arc<crate::topology::CompiledTopology>,
-    broken: &Broken,
     thread_limit: usize,
     heartbeat_interval: Duration,
     fit: memory::Fit,
@@ -545,11 +543,10 @@ pub(crate) fn deploy(
         // A paced Kafka producer is sized at build for the most its queue may hold, since librdkafka fixes its
         // queue's bound then; the egress queue holds it to the target from the first send.
         let open: Opener<dyn crate::io::Destination> = {
-            let (d, account, handle) = (d.clone(), account.clone(), handle.clone());
+            let (mut d, account, handle) = (d.clone(), account.clone(), handle.clone());
             let (secrets, topology) = (secrets.clone(), topology.clone());
-            let broken = broken.destinations.get(&d.id).cloned();
+            d.kind.take_mappings(topology.mappings.get(&d.id));
             Box::new(move || {
-                refuse_broken(broken.as_ref())?;
                 crate::io::build_destination(&d, &account, handle.clone(), &secrets, topology.records.get(&d.id))
             })
         };
@@ -616,6 +613,7 @@ pub(crate) fn deploy(
         assigned: assigned.clone(),
         sources: source_bank.clone(),
         ledgers: ledgers.clone(),
+        queues: egress.iter().map(|e| (e.id(), e.handle())).collect(),
         // Each Kafka source has a fill queue for each transform thread that fills its batches.
         kafka: Arc::new(crate::io::kafka::Clients::with_fill_queues(thread_limit)),
     });
@@ -630,6 +628,7 @@ pub(crate) fn deploy(
         streams,
         memory_warning: None,
         banks: (egress_bank, source_bank),
+        maintenance: MemoryBank::new(fit.maintenance).open(0),
         registry,
     };
     let mut lanes = Vec::new();
@@ -644,7 +643,6 @@ pub(crate) fn deploy(
                 ack: reader_depth(&topology, source_cfg.id, queue_most),
             },
             secrets,
-            broken.sources.get(&source_cfg.id),
         ) {
             Ok((handle, lane)) => {
                 deployment.readers.push(handle);
@@ -734,6 +732,13 @@ pub(crate) fn deploy(
             fit.egress,
         ));
     }
+    if fit.maintenance > 0 {
+        ceilings.push(memory::Part::worker(
+            "table maintenance",
+            "table maintenance",
+            fit.maintenance,
+        ));
+    }
     // The reserves are counted above, each its source's.
     if fit.sources > 0 {
         ceilings.push(memory::Part::worker(
@@ -790,6 +795,7 @@ fn pool_targets(system: &LoadedSystem, egress: &[Egress]) -> Vec<DestinationTarg
 
 #[cfg(test)]
 mod tests {
+    use crate::port::free_loopback;
     use crate::worker::report::Reporting;
     use crate::worker::report::thread_reports;
     use crate::worker::tests::beat_from;
@@ -889,6 +895,7 @@ mod tests {
             }),
             memory_warning: None,
             banks: (MemoryBank::new(0), MemoryBank::new(0)),
+            maintenance: MemoryBank::new(0).open(0),
             registry: registry.clone(),
         });
 
@@ -982,12 +989,6 @@ mod tests {
         (taken, port)
     }
 
-    /// A port nothing listens on.
-    fn free_port() -> u16 {
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        free.local_addr().unwrap().port()
-    }
-
     /// Waits until `holds`, and panics with `failed` once a minute has passed.
     fn eventually(failed: &str, holds: &dyn Fn() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -1002,7 +1003,7 @@ mod tests {
     fn a_source_that_cannot_open_is_retried_while_the_others_run() {
         install_crypto_provider();
         let (taken, taken_port) = taken_port();
-        let port = free_port();
+        let port = free_loopback().port();
         let (es, delivered) = elasticsearch();
         let receiver = |id: &str, port: u16| {
             format!(
@@ -1068,7 +1069,7 @@ mod tests {
     #[test]
     fn a_destination_that_cannot_be_built_is_reported_while_the_others_run() {
         install_crypto_provider();
-        let port = free_port();
+        let port = free_loopback().port();
         let (es, delivered) = elasticsearch();
         let mut spec = unanswered(
             "destination-cannot-be-built",
@@ -1124,7 +1125,7 @@ mod tests {
             "destination-slow-to-open",
             &format!(
                 r#"[{{"id":"m","type":"socketReceiver","framing":"syslog","port":{},"allowFrom":["127.0.0.1"]}}]"#,
-                free_port()
+                free_loopback().port()
             ),
             r#"[{"id":"r","source":"m","pipeline":"p","deliver":[{"to":["d"]}]}]"#,
         );
@@ -1133,6 +1134,49 @@ mod tests {
         let took = began.elapsed();
         stop_deployment(deployment);
         assert!(took < Duration::from_secs(4), "the start took {took:?}");
+    }
+
+    /// Table maintenance gets a memory part of its own when a destination maintains its table, and what a run holds of
+    /// it is reported.
+    #[test]
+    fn a_deployment_that_maintains_a_table_reports_the_memory_maintenance_has_and_holds() {
+        let mut spec = unanswered(
+            "maintenance-memory",
+            r#"[{"id":"m","type":"metrics","bucketSeconds":1}]"#,
+            r#"[{"id":"r","source":"m","pipeline":"p","deliver":[{"to":["d"]}]}]"#,
+        );
+        write(
+            &spec.repo_dir,
+            "groups/west/destinations.json",
+            r#"[{"id":"d","type":"delta","location":"s3://lake/t"}]"#,
+        );
+        spec.commit = commit(&spec.repo_dir, "a table to maintain");
+        let deployment = crate::worker::supervisor::start_deployment(&spec, &child::Runtime::default()).unwrap();
+        let gauge = |name: &str, part: Option<&str>| {
+            (deployment.registry.snapshot().iter())
+                .find(|s| {
+                    s.key.name == name
+                        && part.is_none_or(|part| s.key.labels.iter().any(|(k, v)| *k == "part" && v == part))
+                })
+                .map(|s| match s.value {
+                    crate::metrics::MetricValue::Gauge(v) => v,
+                    ref other => panic!("{name} is {other:?}"),
+                })
+        };
+
+        let most = deployment.maintenance.largest();
+        assert!(most > 0);
+        let part = |part| gauge("smeltr_memory_part_bytes", Some(part));
+        assert_eq!(part("table maintenance"), Some(most as f64));
+        let destinations = part("destination shared memory").unwrap();
+        assert!(
+            (destinations * 3.0 - most as f64 * 2.0).abs() <= 6.0,
+            "2 to 3 by default, not {destinations} and {most}"
+        );
+        let _held = deployment.maintenance.try_take(1000).unwrap().unwrap();
+        deployment.note_banks();
+        assert_eq!(gauge("smeltr_table_maintenance_memory_bytes", None), Some(1000.0));
+        stop_deployment(deployment);
     }
 
     /// A source that still has records to hand over, one to a batch.

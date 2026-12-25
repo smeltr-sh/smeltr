@@ -17,11 +17,17 @@ let ranOver: (string | null)[];
 let ran: string;
 /** Whether the pipeline reaches Iceberg, and the fields each preview suggests bloom filters for. */
 let iceberg: boolean;
+/** Whether the pipeline reaches a destination that creates data streams, and the long fields that each preview returns. */
+let dataStreams: boolean;
+/** Whether the pipeline reaches Delta. */
+let delta: boolean;
+/** The preview's sort columns, and the destinations each column partitions. */
+let sortColumns: [string, string, string | null][];
+let partitionedBy: Record<string, string[]>;
+let long: string[];
 let suggested: string[];
 /** The steps each saved pipeline opens with. */
 let saved: object[];
-/** The route, as App hands it to the one editor it keeps across a change of pipeline. */
-const route = $state<{ id: string; sample?: string }>({ id: 'a' });
 
 // happy-dom has no popovers, which the sample menu opens in.
 HTMLElement.prototype.showPopover ??= function () {};
@@ -32,6 +38,11 @@ beforeEach(async () => {
   dropAll();
   ranOver = [];
   iceberg = true;
+  dataStreams = true;
+  delta = true;
+  sortColumns = [];
+  partitionedBy = {};
+  long = [];
   suggested = ['source.ip', 'user.name'];
   saved = [];
   const kept = new Map<string, string>();
@@ -81,6 +92,8 @@ beforeEach(async () => {
           rows: [],
           parsers: [],
           bloom_filters: ran.includes('__destination.bloomFilters') ? undefined : suggested,
+          long_text: long,
+          sort_columns: sortColumns,
         };
       } else if (path === '/api/areas/shared') {
         answer = { ok: true, config: { pipelines: [], lookupTables: [] }, errors: [] };
@@ -97,6 +110,9 @@ beforeEach(async () => {
           groups: [],
           drawnIn: [],
           iceberg,
+          delta,
+          partitionedBy,
+          dataStreams,
         };
       } else {
         answer = { ok: false, errors: [] };
@@ -118,6 +134,12 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+/** Opens pipeline `id` in an editor of its own, as App does, by a link that names `sample`. */
+async function openOn(id: string, sample?: string) {
+  if (editor) await unmount(editor);
+  editor = mount(PipelineEditor, { target, props: { id, pipelineId: id, sample } });
+}
+
 /** The sample the editor's last preview ran over, once it ran. */
 async function lastRan(sample: string | null) {
   await vi.advanceTimersByTimeAsync(RECOMPUTE_MS);
@@ -125,37 +147,26 @@ async function lastRan(sample: string | null) {
 }
 
 describe('the sample a pipeline opens on', () => {
-  it('follows the pipeline when the editor is kept across a change of route', async () => {
+  it('is the one its link names, else the one it last ran over, else none', async () => {
     vi.useFakeTimers();
-    Object.assign(route, { id: 'a', sample: 's1' });
-    editor = mount(PipelineEditor, {
-      target,
-      props: {
-        get id() {
-          return route.id;
-        },
-        get sample() {
-          return route.sample;
-        },
-      },
-    });
+    await openOn('a', 's1');
     await lastRan('s1');
 
     // The link's sample, not the one the previous pipeline chose.
-    Object.assign(route, { id: 'c', sample: 's3' });
+    await openOn('c', 's3');
     await lastRan('s3');
-    Object.assign(route, { id: 'b', sample: 's2' });
+    await openOn('b', 's2');
     await lastRan('s2');
 
     // No sample in the link: the one this pipeline last ran over.
-    Object.assign(route, { id: 'c', sample: undefined });
+    await openOn('c');
     await lastRan('s3');
-    Object.assign(route, { id: 'b', sample: 'gone' });
+    await openOn('b', 'gone');
     await lastRan('s2');
 
     // Neither: none, so no preview runs over the previous pipeline's sample.
     ranOver = [];
-    Object.assign(route, { id: 'd', sample: undefined });
+    await openOn('d');
     await vi.waitFor(() => expect(target.querySelector('#pipeline-name')).not.toBeNull());
     await vi.advanceTimersByTimeAsync(600);
     expect(ranOver.filter((s) => s !== null)).toEqual([]);
@@ -163,18 +174,7 @@ describe('the sample a pipeline opens on', () => {
 
   it('keeps its output when the sample already shown is picked again', async () => {
     vi.useFakeTimers();
-    Object.assign(route, { id: 'a', sample: 's1' });
-    editor = mount(PipelineEditor, {
-      target,
-      props: {
-        get id() {
-          return route.id;
-        },
-        get sample() {
-          return route.sample;
-        },
-      },
-    });
+    await openOn('a', 's1');
     await lastRan('s1');
     const chip = () => target.querySelector<HTMLButtonElement>('[aria-label^="Choose a sample"]')!;
     await vi.waitFor(() => expect(chip().textContent).toContain('0 records'));
@@ -197,18 +197,7 @@ describe('the bloom filters suggested for the fields people search', () => {
 
   async function open() {
     vi.useFakeTimers();
-    Object.assign(route, { id: 'a', sample: 's1' });
-    editor = mount(PipelineEditor, {
-      target,
-      props: {
-        get id() {
-          return route.id;
-        },
-        get sample() {
-          return route.sample;
-        },
-      },
-    });
+    await openOn('a', 's1');
     await lastRan('s1');
     await vi.advanceTimersByTimeAsync(RECOMPUTE_MS);
   }
@@ -253,7 +242,7 @@ describe('the bloom filters suggested for the fields people search', () => {
     await open();
     await vi.waitFor(() => expect(suggestion()).toBeDefined());
     ranOver = [];
-    Object.assign(route, { id: 'new', sample: 's1' });
+    await openOn('new', 's1');
     await lastRan('s1');
     await vi.advanceTimersByTimeAsync(RECOMPUTE_MS);
     expect(suggestion()).toBeUndefined();
@@ -269,5 +258,107 @@ describe('the bloom filters suggested for the fields people search', () => {
     suggested = [];
     await open();
     expect(suggestion()).toBeUndefined();
+  });
+});
+
+describe('the warning for text too long to search in Elasticsearch', () => {
+  const warnings = () =>
+    [...target.querySelectorAll('.warning-line')].map((e) => e.textContent!.trim());
+
+  async function open() {
+    vi.useFakeTimers();
+    await openOn('a', 's1');
+    await lastRan('s1');
+    await vi.advanceTimersByTimeAsync(RECOMPUTE_MS);
+  }
+
+  it('names each field, where the pipeline reaches a destination that creates data streams', async () => {
+    long = ['message', 'event.original'];
+    await open();
+    await vi.waitFor(() => expect(warnings()).toHaveLength(1));
+    expect(warnings()[0]).toContain('for message and event.original in a schema');
+  });
+
+  it('is left out where it reaches none', async () => {
+    long = ['message'];
+    dataStreams = false;
+    await open();
+    expect(warnings()).toEqual([]);
+  });
+});
+
+describe('the warnings about what a pipeline writes to Delta', () => {
+  async function open() {
+    saved = [{ id: 'on', type: 'eval', assignments: [{ target: 'n', expr: '1' }] }];
+    sortColumns = [
+      ['on', 'ok', 'bool'],
+      ['on', 'host', null],
+    ];
+    vi.useFakeTimers();
+    await openOn('a', 's1');
+    await lastRan('s1');
+    await vi.advanceTimersByTimeAsync(RECOMPUTE_MS);
+  }
+
+  it('show at their step where the pipeline reaches Delta', async () => {
+    await open();
+    await vi.waitFor(() =>
+      expect(target.querySelector('.builder')!.textContent).toContain('Remove ok from'),
+    );
+    expect(target.textContent).not.toContain('Remove host from');
+  });
+
+  it('are left out where it reaches none', async () => {
+    delta = false;
+    await open();
+    expect(target.textContent).not.toContain('Remove ok from');
+  });
+});
+
+describe('the warning for sorting by a partition column', () => {
+  async function open(
+    columns: typeof sortColumns = [
+      ['on', 'host', null],
+      ['on', 'user', null],
+    ],
+  ) {
+    saved = [{ id: 'on', type: 'eval', assignments: [{ target: 'n', expr: '1' }] }];
+    sortColumns = columns;
+    vi.useFakeTimers();
+    await openOn('a', 's1');
+    await lastRan('s1');
+    await vi.advanceTimersByTimeAsync(RECOMPUTE_MS);
+  }
+
+  it('shows at its step and names each destination the column partitions', async () => {
+    partitionedBy = { host: ['ice', 'lake'], day: ['lake'] };
+    await open();
+    await vi.waitFor(() =>
+      expect(target.querySelector('.builder')!.textContent).toContain(
+        'for ice and lake are partitioned by host.',
+      ),
+    );
+    expect(target.textContent).not.toContain('Sort by user');
+  });
+
+  it('is left out for a column whose Delta warning says to remove it', async () => {
+    partitionedBy = { ok: ['lake'] };
+    await open([['on', 'ok', 'bool']]);
+    await vi.waitFor(() => expect(target.textContent).toContain('Remove ok from'));
+    expect(target.textContent).not.toContain('Sort by ok');
+  });
+
+  it('shows for that column where the pipeline reaches no Delta destination', async () => {
+    delta = false;
+    partitionedBy = { ok: ['ice'] };
+    await open([['on', 'ok', 'bool']]);
+    await vi.waitFor(() => expect(target.textContent).toContain('Sort by ok only if'));
+    expect(target.textContent).not.toContain('Remove ok from');
+  });
+
+  it('is left out where no sort column partitions a table', async () => {
+    partitionedBy = { day: ['lake'] };
+    await open();
+    expect(target.textContent).not.toContain('Sort by');
   });
 });

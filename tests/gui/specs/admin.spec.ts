@@ -3,7 +3,7 @@
 // its own; the API only arranges what a test is not about.
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { test, expect, goto, withKey, type Api } from '../fleet';
+import { test, expect, goto, settled, withKey, type Api } from '../fleet';
 import { FakeModel, MODEL_KEY, request, say, summary } from '../model';
 import {
   described,
@@ -746,6 +746,52 @@ test('a field a person tabs to stops above the Save bar riding on the agent pane
   expect(field.y + field.height).toBeLessThan(bar.y + 1);
 });
 
+test('a list of conversations that answers late leaves the one just started open in the agent panel', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  const model = await FakeModel.start();
+  try {
+    await agentsOn(api, model);
+    // The first list is read before the conversation starts, and answers after it.
+    let answer = () => {};
+    let read = () => {};
+    const held = new Promise<void>((done) => (read = done));
+    const started = new Promise<void>((done) => (answer = done));
+    await admin.route(
+      '**/api/agent/conversations',
+      async (route) => {
+        const listed = await route.fetch();
+        read();
+        await started;
+        await route.fulfill({ response: listed });
+      },
+      { times: 1 },
+    );
+    await goto(admin, leader, '#/admin/secrets');
+    await admin.reload();
+    await admin.getByRole('button', { name: 'Agent panel', exact: true }).click();
+    const agent = admin.getByRole('complementary', { name: 'Agent' });
+    model.answer([say('Three are deployed.')]);
+    const box = agent.getByRole('textbox', { name: 'Message' });
+    await box.fill('Which sources are deployed?');
+    await held;
+    await box.press('Enter');
+    await expect(agent.getByText('Three are deployed.')).toBeVisible();
+    const late = admin.waitForEvent('requestfinished', (r) =>
+      r.url().endsWith('/api/agent/conversations'),
+    );
+    answer();
+    await late;
+    await settled(admin);
+    await expect(agent.getByText('Three are deployed.')).toBeVisible();
+    await expect(agent.getByRole('combobox', { name: 'Conversation' })).not.toHaveValue('');
+  } finally {
+    await model.stop();
+  }
+});
+
 test('the agent panel drags taller within limits, and keeps its height', async ({
   admin,
   api,
@@ -992,7 +1038,10 @@ test('an administrator instructs every agent, and a person adds instructions for
     const everyAgents = admin.getByRole('textbox', { name: /^For every agent\b/ });
     await everyAgents.fill('Map every source to ECS.');
     await admin.getByRole('button', { name: 'Save', exact: true }).click();
-    await expect(admin.getByRole('button', { name: 'Discard', exact: true })).toBeDisabled();
+    // Discard is off while it saves too, so the page does not tell when the leader has them.
+    await expect
+      .poll(async () => (await api.get('/api/settings/agent')).settings.instructions)
+      .toBe('Map every source to ECS.');
 
     await admin.getByRole('button', { name: /^signed in as / }).click();
     await admin.getByRole('button', { name: 'My agent' }).click();
@@ -1124,6 +1173,46 @@ test('a read that a newer one overtook does not hide the turn the person just st
     stale!();
     release();
     await expect(admin.getByText('Second.', { exact: true })).toBeVisible();
+  } finally {
+    await model.stop();
+  }
+});
+
+test('a conversation that answers late leaves the new one started since open to a message', async ({
+  admin,
+  api,
+}) => {
+  const model = await FakeModel.start();
+  try {
+    await agentsOn(api, model);
+    model.answer([say('First.')]);
+    await admin.reload();
+    await openAgent(admin);
+    const box = admin.getByRole('textbox', { name: 'Message' });
+    const release = model.hold(1);
+    await box.fill('One?');
+    await admin.getByRole('button', { name: 'Send', exact: true }).click();
+    await expect(admin.getByRole('button', { name: 'Stop', exact: true })).toBeVisible();
+
+    let answer = () => {};
+    let read = () => {};
+    const held = new Promise<void>((done) => (read = done));
+    const started = new Promise<void>((done) => (answer = done));
+    await admin.route('**/api/agent/conversations/*?since=*', async (route) => {
+      const response = await route.fetch();
+      read();
+      await started;
+      await route.fulfill({ response });
+    });
+    await held;
+    await admin.getByRole('link', { name: 'New conversation' }).click();
+    await expect(admin).toHaveURL(/#\/me\/agent$/);
+    const late = admin.waitForEvent('requestfinished', (r) => r.url().includes('?since='));
+    answer();
+    await late;
+    await settled(admin);
+    await expect(box).toBeEnabled();
+    release();
   } finally {
     await model.stop();
   }

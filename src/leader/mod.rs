@@ -586,7 +586,8 @@ const PRUNE_PROGRESS_EVERY: std::time::Duration = std::time::Duration::from_secs
 /// Forgets the stream shapes of every source, and the assignment and progress of every single-worker source, that no
 /// bundle the fleet runs, or may run next, reads at that place ([`read_sources`]) and no live worker lists
 /// ([`assignments::Assignments::forget_unread`]), so `leader.db` keeps what is deployed rather than all that ever was.
-/// A source that comes back afterwards starts afresh. Nothing is forgotten when a running bundle cannot be read.
+/// A source that comes back afterwards starts afresh. Nothing is forgotten when a running bundle cannot be read, or
+/// while a source's settings are refused.
 async fn prune_source_progress(state: &AppState) {
     let running = running_deployments(state).await;
     let data_dir = state.data_dir.clone();
@@ -653,8 +654,8 @@ struct ReadSources {
     all: Option<std::collections::HashSet<(String, String)>>,
 }
 
-/// What the bundles retention keeps read ([`ReadSources`]). An error when a running bundle cannot be read, since
-/// what it reads is then unknown.
+/// What the bundles retention keeps read ([`ReadSources`]). An error when a running bundle cannot be read or a
+/// source's settings are refused, since what is read is then unknown.
 ///
 /// Blocking; the caller is inside `spawn_blocking`.
 fn read_sources(
@@ -664,12 +665,20 @@ fn read_sources(
     let repo = git::repo_path(data_dir);
     let mut out = std::collections::HashSet::new();
     let mut all = std::collections::HashSet::new();
+    let mut refused = None;
     if !git::repo_ready(&repo) {
         return Ok(ReadSources::default());
     }
     let mut add = |rev: &str, group: &str| {
         tree::resolve_group_at(&repo, rev, group).map(|system| {
             for source in system.topology.sources {
+                // Its settings do not say where it reads, so any progress may be its own.
+                if matches!(source.kind, crate::io::settings::SourceKind::Refused) {
+                    refused = Some(format!(
+                        "source {} of worker group {group} has an error in its settings at {rev}",
+                        source.name
+                    ));
+                }
                 all.insert((group.to_string(), source.name.clone()));
                 if let Some(place) = source.kind.single_worker() {
                     let key = crate::heartbeat::SourceKey {
@@ -707,6 +716,9 @@ fn read_sources(
     }
     if unread > 0 {
         tracing::trace!(name: "sources_unread", target: "heartbeats", bundles = unread, "bundles that do not load were left out of what the fleet reads");
+    }
+    if let Some(why) = refused {
+        return Err(why);
     }
     Ok(ReadSources {
         single: out,
@@ -1366,9 +1378,6 @@ mod authority_delivery_tests {
                 .as_nanos()
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        // A stand-in socket that takes every replacement the moment it is made, so what is on disk is what this
-        // leader is presenting -- which is the condition the bundle is withheld under.
-        tls::on_reload(|dir| tls::socket_took(dir, tls::disk_generation(dir)));
         dir
     }
 
@@ -1424,7 +1433,7 @@ mod authority_delivery_tests {
         let data_dir = a_leader_with_an_authority("supplied");
         let dir = tls::dir_of(&data_dir);
         let materials = tls::current(&dir).expect("an authority");
-        let (_, chain, key) = tls::to_serve(&dir).unwrap();
+        let (chain, key) = tls::to_serve(&dir).unwrap();
         tls::tests::listing(&dir);
         tls::tests::install(&dir, &chain, &key, &materials.ca_pem, &["localhost".to_string()], &[])
             .expect("a supplied set");
@@ -1699,6 +1708,13 @@ mod single_worker_tests {
         assert_eq!(
             read_sources(&data, &running).unwrap().single,
             [at("a/"), at("b/")].into()
+        );
+        // A source whose settings have an error does not say where it reads.
+        let refused = [("g".to_string(), read_at(r#"c/","framing":"fixed"#))].into();
+        assert!(
+            (read_sources(&data, &refused).err())
+                .is_some_and(|why| why.starts_with("source ") && why.contains("group g ")),
+            "its progress is kept until it is fixed"
         );
         let unreadable = [("g".to_string(), "0".repeat(40))].into();
         assert!(

@@ -7,6 +7,7 @@
 //! - a log of consecutive versions, each readable;
 //! - each delivered row in exactly one added file, under the row's own partition values, and no file added twice;
 //! - every added file in the bucket, and every data file in the bucket added or removed;
+//! - each partition column in every file, unless the table leaves them out;
 //! - each checkpoint what replaying the commits up to it gives;
 //! - where the table has an identity column, a value of it in every row, on its grid, within the mark the row's
 //!   commit leaves, and in no other row;
@@ -37,6 +38,8 @@ use std::time::Duration;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, Int64Type};
 use arrow_array::{Array, RecordBatch};
+use arrow_row::{RowConverter, SortField};
+use arrow_schema::SortOptions;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{Map, Value, json};
 use smeltr::io::parquet::Columns;
@@ -46,7 +49,7 @@ use smeltr::io::settings::{
     TableChanges, UnityCatalogTable,
 };
 use smeltr::io::table::Maintenance;
-use smeltr::io::{Destination, OwnedRecord};
+use smeltr::io::{Destination, ListedColumns, OwnedRecord};
 use tokio_util::bytes::Bytes;
 
 const BUCKET: &str = "delta-live";
@@ -90,6 +93,17 @@ const TIMES: [&str; 3] = [
     "1999-12-31T23:59:59.999999Z",
     "2030-06-15T12:30:45.123456Z",
 ];
+
+/// The table properties that say how its files are written, and the values each is drawn from.
+const FILE_PROPERTIES: [(&str, &[&str]); 3] = [
+    (
+        "delta.parquet.compression.codec",
+        &["none", "uncompressed", "snappy", "GZIP", "lz4", "lz4_raw", "zstd"],
+    ),
+    ("delta.parquet.format.version", &["1.0.0", "2.12.0"]),
+    ("delta.writePartitionColumnsToParquet", &["true", "false"]),
+];
+
 const COMPRESSIONS: [(Compression, &str); 5] = [
     (Compression::None, "none"),
     (Compression::Snappy, "snappy"),
@@ -304,8 +318,8 @@ struct Case {
     compression: Compression,
     max_object_bytes: usize,
     file_interval: Duration,
-    /// The `delta.checkpointInterval` another writer sets right after the table is made, or the default's.
-    checkpoint_interval: Option<u32>,
+    /// The table properties another writer sets right after the table is made.
+    properties: Vec<(&'static str, String)>,
     /// The start and step of the identity column `seq` another writer adds before any row is written.
     identity: Option<(i64, i64)>,
     /// Whether another writer enables in-commit timestamps before any row is written.
@@ -318,12 +332,22 @@ struct Case {
     maintain_table: bool,
     /// Whether another writer, once the writers are done, sets the table to keep no removed file and no log entry.
     keep_nothing: bool,
+    /// The columns the table is sorted by; none when it is empty.
+    order: Vec<String>,
+    /// Whether `order` is the destination's `sortOrder`, and not what the rows name.
+    order_by_default: bool,
     writers: Vec<Vec<Batch>>,
     /// Each row's partition values by its id, in `partition_by`'s order.
     rows: BTreeMap<i64, Vec<Option<String>>>,
 }
 
 impl Case {
+    /// Whether the table asks for files without its partition columns.
+    fn leaves_out_partitions(&self) -> bool {
+        let asked = ("delta.writePartitionColumnsToParquet", "false".to_string());
+        self.properties.contains(&asked)
+    }
+
     /// The case without its rows, for a failure's message.
     fn summary(&self) -> String {
         let fields: Vec<String> = self
@@ -340,26 +364,28 @@ impl Case {
             .collect();
         format!(
             "fields [{}], partitionBy {:?}, unity {}, {:?}, maxObjectBytes {}, fileInterval {:?}, \
-             checkpointInterval {:?}, identity {:?}, inCommitTimestamps {}, not nullable {:?}, maintain {}, keep nothing {}, \
-             batches {writers:?}",
+             properties {:?}, identity {:?}, inCommitTimestamps {}, not nullable {:?}, maintain {}, keep nothing {}, \
+             sort order {:?}, the destination's {}, batches {writers:?}",
             fields.join("; "),
             self.partition_by,
             self.unity,
             self.compression,
             self.max_object_bytes,
             self.file_interval,
-            self.checkpoint_interval,
+            self.properties,
             self.identity,
             self.in_commit_timestamps,
             self.not_nullable,
             self.maintain_table,
-            self.keep_nothing
+            self.keep_nothing,
+            self.order,
+            self.order_by_default
         )
     }
 }
 
 /// The case of `seed`. Every eighth is big, since each costs a dozen megabytes.
-fn case(seed: u64, rng: &mut Rng, coverage: &mut Coverage) -> Case {
+fn case(seed: u64, rng: &mut Rng, orders: &mut Rng, coverage: &mut Coverage) -> Case {
     // A big case writes files past a multipart part; a wide one rolls files at their size.
     let size = if seed.is_multiple_of(8) {
         "big"
@@ -427,7 +453,8 @@ fn case(seed: u64, rng: &mut Rng, coverage: &mut Coverage) -> Case {
         *rng.pick(&[64 << 10, 80 << 10, 128 << 10, 1 << 20])
     };
     let file_interval = Duration::from_secs(5 + rng.below(3) as u64);
-    let checkpoint_interval = (!rng.chance(2)).then(|| 2 + rng.below(3) as u32);
+    let mut properties = Vec::new();
+    let mut checkpoint_interval = (!rng.chance(2)).then(|| 2 + rng.below(3));
     coverage.reach(match checkpoint_interval {
         Some(_) => "checkpoint interval set",
         None => "checkpoint interval default",
@@ -542,7 +569,8 @@ fn case(seed: u64, rng: &mut Rng, coverage: &mut Coverage) -> Case {
     });
     // A short interval commits nearly every batch on its own, so a partition gathers the small files compaction
     // rewrites.
-    let file_interval = if rng.chance(3) {
+    let short_interval = rng.chance(3);
+    let file_interval = if short_interval {
         coverage.reach("file interval short");
         Duration::from_millis(20)
     } else {
@@ -565,14 +593,43 @@ fn case(seed: u64, rng: &mut Rng, coverage: &mut Coverage) -> Case {
             }
         }
     }
+    let mut order = Vec::new();
+    if orders.chance(2) {
+        for (name, t) in &fields {
+            if (t.partitionable() || matches!(t, Ty::Double)) && order.len() < 2 && orders.chance(2) {
+                order.push(name.clone());
+            }
+        }
+    }
+    // Compaction then has the small files of a clustered table to merge. It takes only those a checkpoint holds, so one
+    // is due at every version: the last run finds every file, whenever the runs beside the writers came.
+    if order.is_empty() && partition_by.is_empty() && short_interval && maintain_table {
+        order.push("id".to_string());
+        checkpoint_interval = Some(1);
+    }
+    properties.extend(checkpoint_interval.map(|commits| ("delta.checkpointInterval", commits.to_string())));
+    coverage.reach(format!("sort order of {}", order.len()));
+    let order_by_default = !order.is_empty() && orders.chance(2);
+    if order_by_default {
+        coverage.reach("sort order of the destination");
+    }
+    for (property, values) in FILE_PROPERTIES {
+        if orders.chance(2) {
+            let value = *orders.pick(values);
+            coverage.reach(format!("{property} {value}"));
+            properties.push((property, value.to_string()));
+        }
+    }
     Case {
+        order,
+        order_by_default,
         fields,
         partition_by,
         unity,
         compression,
         max_object_bytes,
         file_interval,
-        checkpoint_interval,
+        properties,
         identity,
         in_commit_timestamps,
         not_nullable,
@@ -591,6 +648,14 @@ struct Seen {
     multipart: bool,
     rolled: bool,
     compacted: bool,
+    /// A file of several rows is in the table's sort order.
+    sorted: bool,
+    /// The table was created clustered.
+    clustered: bool,
+    /// A file of a clustered table names Smeltr as its clustering provider.
+    provider: bool,
+    /// A file of a clustered table names no clustering provider.
+    no_provider: bool,
     cleaned: bool,
     orphans_removed: bool,
     /// The log's last version.
@@ -665,14 +730,26 @@ fn live_generated_tables_hold_every_row_once_in_a_consistent_log() {
                 "keep the defaults",
                 "file interval short",
                 "files compacted",
+                "sort order of 0",
+                "sort order of 1",
+                "sort order of 2",
+                "sort order of the destination",
+                "file in the sort order",
+                "created clustered",
+                "file naming a clustering provider",
+                "file naming no clustering provider",
                 "log cleaned",
                 "orphans removed",
             ]
-            .map(String::from),
+            .map(String::from)
+            .into_iter()
+            .chain((FILE_PROPERTIES.iter()).flat_map(|(p, values)| values.iter().map(move |v| format!("{p} {v}")))),
         );
         fuzz::run(SEEDS, |seed| {
             let mut rng = Rng::seeded(seed);
-            let case = case(seed, &mut rng, &mut coverage);
+            // Drawn apart, so that this draw does not change what each seed reaches.
+            let mut orders = Rng::seeded(!seed);
+            let case = case(seed, &mut rng, &mut orders, &mut coverage);
             let seen = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(s3, trino, seed, &case))).map_err(
                 |panic| {
                     let why = (panic.downcast_ref::<String>().cloned())
@@ -692,6 +769,18 @@ fn live_generated_tables_hold_every_row_once_in_a_consistent_log() {
             }
             if seen.compacted {
                 coverage.reach("files compacted");
+            }
+            if seen.sorted {
+                coverage.reach("file in the sort order");
+            }
+            if seen.clustered {
+                coverage.reach("created clustered");
+            }
+            if seen.provider {
+                coverage.reach("file naming a clustering provider");
+            }
+            if seen.no_provider {
+                coverage.reach("file naming no clustering provider");
             }
             if seen.cleaned {
                 coverage.reach("log cleaned");
@@ -759,6 +848,10 @@ fn run(s3: &str, trino: Option<&str>, seed: u64, case: &Case) -> Seen {
             },
         },
         partition_by: case.partition_by.clone(),
+        sort_order: match case.order_by_default {
+            true => case.order.clone(),
+            false => Vec::new(),
+        },
         compression: case.compression,
         in_flight: 2,
         max_object_bytes: case.max_object_bytes,
@@ -768,7 +861,9 @@ fn run(s3: &str, trino: Option<&str>, seed: u64, case: &Case) -> Seen {
             auto_create: false,
             evolve_schema: case.evolve_schema,
             maintain_table: case.maintain_table,
+            sorted_file_cluster_bytes: None,
         },
+        listed: Default::default(),
     };
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([
@@ -803,6 +898,12 @@ fn run(s3: &str, trino: Option<&str>, seed: u64, case: &Case) -> Seen {
         )
         .expect("built")
     };
+    let listed = (!case.order.is_empty() && !case.order_by_default).then(|| {
+        std::sync::Arc::new(ListedColumns {
+            sort_order: Some(case.order.clone()),
+            ..Default::default()
+        })
+    });
     // What the source must send: each row the table takes, by its id.
     let delivered: BTreeMap<i64, Map<String, Value>> = (case.writers.iter().flatten())
         .flat_map(|batch| {
@@ -834,6 +935,7 @@ fn run(s3: &str, trino: Option<&str>, seed: u64, case: &Case) -> Seen {
                             // rows naming none.
                             placement: (case.unity && row % 2 == 0).then(|| "catalog.web.access".to_string()),
                             record_of: Some(smeltr::io::RecordOf::Route(0)),
+                            listed: listed.clone(),
                             ..OwnedRecord::default()
                         })
                         .collect();
@@ -860,29 +962,33 @@ fn run(s3: &str, trino: Option<&str>, seed: u64, case: &Case) -> Seen {
         d.prepare(rows).expect("made");
         d
     };
-    // Setting the interval needs the table: the first writer makes it, and finds the change on its first commit.
-    // An identity column, in-commit timestamps and columns not nullable are there before any writer opens the table,
-    // as they are for a table another engine made. Otherwise the writers race to make it.
-    let before = case.identity.is_some() || case.in_commit_timestamps || !case.not_nullable.is_empty();
-    let mut first = match (before, case.checkpoint_interval) {
-        (true, interval) => {
+    // Setting the properties needs the table: the first writer makes it, and finds the change on its first commit.
+    // An identity column, in-commit timestamps, columns not nullable and files without partition columns are there
+    // before any writer opens the table, as they are for a table another engine made. Otherwise the writers race to
+    // make it.
+    let before = case.identity.is_some()
+        || case.in_commit_timestamps
+        || !case.not_nullable.is_empty()
+        || case.leaves_out_partitions();
+    let mut first = match (before, case.properties.is_empty()) {
+        (true, _) => {
             drop(made());
             amend(
                 s3,
                 &root,
-                interval,
+                &case.properties,
                 case.identity,
                 case.in_commit_timestamps,
                 &case.not_nullable,
             );
             None
         }
-        (false, Some(interval)) => {
+        (false, false) => {
             let d = made();
-            amend(s3, &root, Some(interval), None, false, &[]);
+            amend(s3, &root, &case.properties, None, false, &[]);
             Some(d)
         }
-        (false, None) => None,
+        (false, true) => None,
     };
     // Each writer is built here and opens the table when it first prepares rows, so the writers still race to make it.
     let mut destinations: Vec<_> = writers.iter().map(|_| first.take().unwrap_or_else(build)).collect();
@@ -906,11 +1012,14 @@ fn run(s3: &str, trino: Option<&str>, seed: u64, case: &Case) -> Seen {
             }
         });
         let reading = scope.spawn(|| read_by_source(s3, &config, &case.fields, &delivered));
-        for d in driving {
-            d.join().expect("the writer delivered");
-        }
-        reading.join().expect("the source read the table");
+        let driven: Vec<_> = driving.into_iter().map(|d| d.join()).collect();
+        let read = reading.join();
+        // Before a failure is raised: the scope waits for the maintenance to end.
         written.store(true, std::sync::atomic::Ordering::Release);
+        for d in driven {
+            d.expect("the writer delivered");
+        }
+        read.expect("the source read the table");
         maintaining.join().expect("maintained");
     });
     // With the writers still open, so the table is listed: every file is days younger than the table's retention, so
@@ -1005,8 +1114,9 @@ fn planted(root: &str) -> [String; 6] {
 
 /// Sets the table to keep no removed file and no log entry, as another writer would, plants files no add or remove
 /// names, and maintains the table. A maintained table then loses the planted files under its root, except those of a
-/// path part starting with `_` or `.`, and the log entries before its newest checkpoint. It keeps every file of its
-/// last version. A table not maintained loses nothing.
+/// path part starting with `_` or `.`, and the log entries before its newest checkpoint. It keeps every file of the
+/// version it had, and each commit maintenance adds is a compaction. A table not maintained loses nothing and gains no
+/// commit.
 fn keep_nothing(s3: &str, root: &str, seen: &mut Seen, case: &Case) {
     let mut metadata = (0..=seen.latest)
         .rev()
@@ -1053,11 +1163,25 @@ fn keep_nothing(s3: &str, root: &str, seen: &mut Seen, case: &Case) {
             "the log starts at {first}, where it has no checkpoint"
         );
     }
+    let last = seen.latest.max(*versions.last().expect("a version"));
     assert_eq!(
         versions,
-        (versions[0]..=seen.latest).collect::<Vec<_>>(),
+        (versions[0]..=last).collect::<Vec<_>>(),
         "the log's versions are not consecutive to its last"
     );
+    // Maintenance writes the checkpoint that is due, then may compact files that no earlier checkpoint held.
+    assert!(
+        case.maintain_table || last == seen.latest,
+        "maintenance committed to a table not maintained"
+    );
+    for version in seen.latest + 1..=last {
+        let actions = commit(s3, root, version).unwrap_or_else(|e| panic!("version {version}: {e}"));
+        let mut files = actions.iter().filter_map(|a| a.get("add").or(a.get("remove")));
+        assert!(
+            files.all(|f| f["dataChange"] == json!(false)),
+            "maintenance changed the table's rows in version {version}: {actions:?}"
+        );
+    }
     for key in planted.iter().filter(|k| after.contains(*k)) {
         delete(s3, key);
     }
@@ -1097,13 +1221,13 @@ fn read_by_trino(trino: &str, root: &str, case: &Case) {
     assert_eq!(ids, want, "the rows Trino reads");
 }
 
-/// Sets the table's `delta.checkpointInterval` in commit 1, adds the identity column `seq` of `identity`'s start and
+/// Sets the table's `properties` in commit 1, adds the identity column `seq` of `identity`'s start and
 /// step, enables in-commit timestamps where `timestamps` says, and makes the columns `not_nullable` not nullable, as
 /// another writer would.
 fn amend(
     s3: &str,
     root: &str,
-    interval: Option<u32>,
+    properties: &[(&str, String)],
     identity: Option<(i64, i64)>,
     timestamps: bool,
     not_nullable: &[String],
@@ -1116,10 +1240,12 @@ fn amend(
         .clone();
     let mut actions = vec![json!({"commitInfo": {"timestamp": 0, "operation": "SET TBLPROPERTIES",
                                                   "engineInfo": "fuzz"}})];
-    if let Some(interval) = interval {
-        metadata["configuration"]["delta.checkpointInterval"] = json!(interval.to_string());
+    for (property, value) in properties {
+        metadata["configuration"][property] = json!(value);
     }
-    let mut features = Vec::new();
+    let made: Vec<String> = (created.iter().find_map(|a| a["protocol"].get("writerFeatures")))
+        .map_or_else(Vec::new, |features| serde_json::from_value(features.clone()).unwrap());
+    let mut features: Vec<&str> = made.iter().map(String::as_str).collect();
     if timestamps {
         let now = now_millis();
         actions[0]["commitInfo"]["inCommitTimestamp"] = json!(now);
@@ -1141,7 +1267,7 @@ fn amend(
         features.push("identityColumns");
     }
     metadata["schemaString"] = json!(schema.to_string());
-    if !features.is_empty() {
+    if features.len() > made.len() {
         actions.push(json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 7, "writerFeatures": features}}));
     }
     actions.push(json!({"metaData": metadata}));
@@ -1237,6 +1363,28 @@ fn verify(s3: &str, root: &str, case: &Case) -> Seen {
         (0..versions.len() as i64).collect::<Vec<_>>(),
         "the log's versions are not consecutive from 0"
     );
+
+    // A sort order and no partition columns make a table clustered by the order's columns.
+    let created = commit(s3, root, 0).expect("commit 0");
+    let features = created.iter().find_map(|a| a["protocol"].get("writerFeatures"));
+    let domain = created.iter().find_map(|a| a.get("domainMetadata"));
+    seen.clustered = !case.order.is_empty() && case.partition_by.is_empty();
+    if seen.clustered {
+        let features = features.and_then(Value::as_array).expect("writer features");
+        assert!(
+            ["clustering", "domainMetadata"]
+                .iter()
+                .all(|f| features.contains(&json!(f))),
+            "{features:?}"
+        );
+        let domain = domain.expect("the clustering domain");
+        assert_eq!(domain["domain"], "delta.clustering");
+        let configuration: Value = serde_json::from_str(domain["configuration"].as_str().unwrap()).unwrap();
+        let columns: Vec<[&String; 1]> = case.order.iter().map(|column| [column]).collect();
+        assert_eq!(configuration, json!({"clusteringColumns": columns}));
+    } else {
+        assert_eq!((features, domain), (None, None), "created clustered");
+    }
 
     // Replay, keeping the state at each checkpoint's version.
     let mut state = State::default();
@@ -1337,7 +1485,34 @@ fn verify(s3: &str, root: &str, case: &Case) -> Seen {
         }
         let values = &add["partitionValues"];
         let mut count = 0;
-        for batch in batches(bytes) {
+        let read = batches(bytes);
+        for column in &case.partition_by {
+            let held = read[0].column_by_name(column).is_some();
+            assert_eq!(held, !case.leaves_out_partitions(), "{path} has the column {column}");
+        }
+        if !case.order.is_empty() {
+            let paths: Vec<[&String; 1]> = case.order.iter().map(|column| [column]).collect();
+            assert_eq!(
+                add["tags"],
+                json!({"smeltr.sortOrder": json!(paths).to_string()}),
+                "{path}'s tags"
+            );
+            // A partition column left out has one value in the whole file.
+            let left_out = |column: &String| case.leaves_out_partitions() && case.partition_by.contains(column);
+            let held: Vec<String> = (case.order.iter().filter(|c| !left_out(c)).cloned()).collect();
+            assert!(in_order(&read, &held), "{path} is not in its sort order");
+            seen.sorted |= read.iter().map(RecordBatch::num_rows).sum::<usize>() > 1;
+        }
+        // Every file is written in the table's order and no reader deletes a row, so compaction only merges.
+        let provider = (seen.clustered && add["dataChange"] == false).then_some("smeltr");
+        assert_eq!(
+            add["clusteringProvider"].as_str(),
+            provider,
+            "{path}'s clustering provider"
+        );
+        seen.provider |= provider.is_some();
+        seen.no_provider |= seen.clustered && provider.is_none();
+        for batch in read {
             let ids = (batch.column_by_name("id"))
                 .unwrap_or_else(|| panic!("{path} has no id column"))
                 .as_primitive::<Int64Type>();
@@ -1484,6 +1659,28 @@ fn batches(bytes: Vec<u8>) -> Vec<RecordBatch> {
         .unwrap()
         .map(|b| b.expect("a readable row group"))
         .collect()
+}
+
+/// Whether the rows of `batches`, one after another, are sorted by `columns`, each from its nulls and least values up.
+fn in_order(batches: &[RecordBatch], columns: &[String]) -> bool {
+    let held = |name: &String| {
+        batches[0]
+            .column_by_name(name)
+            .expect("a column of the sort order")
+            .data_type()
+    };
+    let fields = (columns.iter())
+        .map(|name| SortField::new_with_options(held(name).clone(), SortOptions::new(false, true)))
+        .collect();
+    let converter = RowConverter::new(fields).unwrap();
+    let mut rows = converter.empty_rows(0, 0);
+    for batch in batches {
+        let keys: Vec<_> = (columns.iter())
+            .map(|name| batch.column_by_name(name).expect("a column of the sort order").clone())
+            .collect();
+        converter.append(&mut rows, &keys).unwrap();
+    }
+    rows.iter().is_sorted()
 }
 
 /// `key`'s URL. Every byte past the unreserved is escaped: LocalStack reads a `+` in a path as a space.

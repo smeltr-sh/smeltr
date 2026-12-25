@@ -48,12 +48,13 @@ Bearer token, and no request carries both a key and a session cookie.
 A person holds one of three levels in each area (viewer, editor, deployer), or
 is an administrator ([security.md](security.md), Identity and access). Each
 operator route needs one of: a level in the area its path names, a level in
-at least one area, any account, or an administrator. The gate decides the need
-from the method and path alone, against one table. The same table names the
-public routes, which the gate lets through without a credential, and a route the
-table does not name is for administrators. A route whose area is in its
-body or its branch needs a level in at least one area, and its handler checks
-the rest once it knows the area.
+at least one area, a level in every area a change touches, any account, or an
+administrator. The gate decides the need from the method and path alone,
+against one table. The same table names the public routes, which the gate lets
+through without a credential, and a route the table does not name is for
+administrators. For a route whose area is in its body or its change, the gate
+asks for the level in at least one area, and the handler checks the rest once it
+knows the area.
 
 A signed-in person's request may carry a body of up to 1 GiB: a bundle edited
 as JSON, a file to import or preview, a lookup table. The gate refuses a
@@ -122,12 +123,13 @@ grows without bound takes `limit` and a cursor.
 
 ## The route list
 
-An operator route is one entry on the route list: its method and path, what it
-does, and its handler. The router, the AI agent's catalog and the website's API
-reference are all made from that entry. What the route takes and answers is
-read from its handler's types, and who may call it from the gate's table. A
-test calls every listed route on a running leader and checks what it takes and
-answers against that description.
+Each route under `/api/`, outside `/api/worker/`, is one entry on the route
+list: its method and path, what it does, and its handler. The router, the AI
+agent's catalog and the website's API reference are all made from that entry.
+The catalog leaves out the public routes and the uploads. What the route takes
+and answers is read from its handler's types, and who may call it from the
+gate's table. A test calls every listed route on a running leader and checks
+what it takes and answers against that description.
 
 Cutting a release records the whole API reference in the repository. The
 website offers every recorded release's reference and opens on the newest, so

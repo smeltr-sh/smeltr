@@ -14,7 +14,7 @@
   import Button, { BUSY, INCOMPLETE, SAVE_FIRST } from './Button.svelte';
   import StateMark from './StateMark.svelte';
   import InlineError from './InlineError.svelte';
-  import { tick, untrack } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
   import PipelineFindings from './PipelineFindings.svelte';
   import Ticked from './Ticked.svelte';
   import { loadExpanded, opening, saveExpanded } from './StepEditor.svelte';
@@ -82,7 +82,7 @@
     SHARED_SCOPE,
     previewFailure,
     previewPipeline,
-    afterDot,
+    completions,
     type AskAt,
     type DictionaryOut,
     type Dictionary,
@@ -128,7 +128,7 @@
   import SampleMenu from './SampleMenu.svelte';
   import { SampleChoices, recordsOf } from './sampleChoices.svelte';
   import PencilIcon from './PencilIcon.svelte';
-  import { freeName, mintPipelineId } from './ids';
+  import { freeName } from './ids';
   import {
     announcePipelineNames,
     newPipelineHash,
@@ -137,7 +137,7 @@
     addressTest,
     type OpenTest,
   } from './nav';
-  import { ago } from './time';
+  import { ago, listed } from './time';
   import { editable, mayCapture } from './access';
 
   let {
@@ -147,8 +147,11 @@
     for: making,
     back,
     test,
+    pipelineId,
   }: {
     id: string;
+    /** The id this pipeline is saved under. A new one has it before its first save, while `id` is `new`. */
+    pipelineId: string;
     showJson?: boolean;
     sample?: string;
     /** What a route being made takes: a new pipeline starts on a sample of it, with the steps proposed from it. */
@@ -161,11 +164,13 @@
 
   const readOnly = !editable();
 
-  // The id this pipeline is saved under: empty until a new one's first
-  // save, and distinct from the route param `id`, which may be `new`.
+  // Set once this editor is off the screen. A slow answer can still arrive then,
+  // and must leave the address and the next editor alone.
+  let gone = false;
+  onDestroy(() => (gone = true));
+
+  // `pipelineId` once the pipeline is read or saved, and empty before that.
   let loadedId = $state('');
-  let newId = $state('');
-  let pipelineId = $derived(loadedId || newId);
   let pipelineName = $state('New pipeline');
   let steps: Step[] = $state([]);
   /** The schemas its rows are held to, by id (`PipelineDto.produces`). */
@@ -202,12 +207,8 @@
   let savedPipelineName = $state('');
   let savedSteps: Step[] = $state([]);
   let savedProduces: string[] = $state([]);
-  // `loading` guards the window between a route change and the fetch it
-  // starts landing: `steps` still holds whatever the previous route left
-  // there (or the "New pipeline" default) while `savedSignature` has not
-  // yet been set for the id now in the URL, which would otherwise read as
-  // dirty -- backward, and specifically for a pipeline nothing has
-  // touched yet.
+  // Until the pipeline is read, the editor holds the "New pipeline" default and
+  // `savedSignature` is empty, so the default would look like unsaved changes.
   let loaded = $derived(!loading && !loadFailed);
   let isDirty = $derived(loaded && editSignature !== savedSignature);
   // A brand new pipeline that nothing has touched yet is not dirty (its
@@ -217,12 +218,11 @@
   let neverSaved = $derived(!loading && id === 'new' && loadedId === '');
 
   /** The file this editor holds unsaved work for (`edits.ts`). Derived, because
-   * this component is reused across a route change rather than remounted, so
-   * the pipeline it is holding for moves under it. */
+   * a new pipeline's first save moves `id` from `new` to the id it was saved
+   * under. */
   let FILE = $derived(`pipelines/${id}`);
-  /** The commit the loaded pipeline was read at, and what a save carries. Null
-   * for a pipeline that does not exist yet: there is nothing to be stale
-   * against, which is how a first write already behaves. */
+  /** The commit that the saved pipeline was read or written at. Null for a
+   * pipeline that does not exist yet. */
   let readAtCommit: string | null = $state(null);
   /** Set when an edit held from an earlier visit was made against a different
    * pipeline than the one just read. */
@@ -240,6 +240,24 @@
   /** A held draft. A draft held by a build before Produces has none. */
   type Draft = { pipelineName: string; steps: Step[]; produces?: string[] };
 
+  /** Puts `draft` on screen. */
+  function show(draft: Draft) {
+    pipelineName = draft.pipelineName;
+    steps = draft.steps;
+    produces = draft.produces ?? [];
+  }
+
+  /** Marks `draft` as the saved pipeline, as read or written at `commit`. Edits are compared with it, and Discard goes
+   * back to it. "Undo changes" works from `commit`, and does nothing without one. */
+  function markSaved(draft: Draft, commit?: string) {
+    const draftProduces = draft.produces ?? [];
+    savedSignature = editSignatureOf(draft.pipelineName, draft.steps, draftProduces);
+    savedPipelineName = draft.pipelineName;
+    savedSteps = $state.snapshot(draft.steps);
+    savedProduces = [...draftProduces];
+    readAtCommit = commit ?? null;
+  }
+
   /** What to do about an edit held from an earlier visit, now that this
    * editor's own read has landed. Restore says nothing: the pipeline is what
    * the edit was made against. Anything else leaves the pipeline on screen and
@@ -250,9 +268,7 @@
     if (verdict.kind === 'none') return;
     const draft = JSON.parse(verdict.held.value) as Draft;
     if (verdict.kind === 'restore') {
-      pipelineName = draft.pipelineName;
-      steps = draft.steps;
-      produces = draft.produces ?? [];
+      show(draft);
       return;
     }
     const rows = diffSteps(steps, draft.steps, pipelineNames);
@@ -271,23 +287,6 @@
     }
     moved = { value: verdict.held.value, rows };
   }
-
-  // The edit, held for the tab's life rather than this component's. This is the
-  // only thing that writes the record while the id stays put, so there is no
-  // list of paths that must remember to clear it: a clean editor holds nothing.
-  // A new pipeline's first save is the one exception: the key moves from `new`
-  // to the id that save wrote, so that save drops the record it saved under by
-  // hand. The label is the name box, since the key holds an id.
-  $effect(() => {
-    // A pipeline that did not load holds only the defaults, nothing of the person's.
-    if (!loaded || moved) return;
-    hold(FILE, {
-      ...snapshotFor(pipelineName, steps, produces),
-      baseline: savedSignature,
-      readAtCommit,
-      label: pipelineName,
-    });
-  });
 
   // Every other saved pipeline in this scope, and its lookup tables: what a
   // preview sends.
@@ -370,23 +369,14 @@
 
   $effect(() => {
     if (id === 'new') {
-      loadedId = '';
-      newId = mintPipelineId();
-      connections = null;
       result = lastGoodResult = null;
-      pipelineName = newPipelineName();
-      steps = [];
-      produces = [];
+      show({ pipelineName: newPipelineName(), steps: [] });
       loading = false;
       loadFailed = false;
       // Literals, not a read-back of `pipelineName`/`steps`: reading them
       // here, right after this same effect just wrote them, would make the
       // effect depend on its own output and re-run itself indefinitely.
-      savedSignature = editSignatureOf('New pipeline', [], []);
-      savedPipelineName = 'New pipeline';
-      savedSteps = [];
-      savedProduces = [];
-      readAtCommit = null;
+      markSaved({ pipelineName: 'New pipeline', steps: [] });
       // Outside tracking too, for the same reason -- its own reads of
       // `steps`/`pipelineName`/`editSignature` would otherwise attach to
       // this effect as well.
@@ -396,28 +386,22 @@
     // The URL just caught up with a save. The state in hand is newer
     // than a refetch, and a Loading flash would remount JsonEditPage
     // before its "Saved." shows.
-    if (id === loadedId) {
-      loading = false;
-      loadFailed = false;
-      return;
-    }
+    if (id === loadedId) return;
     loading = true;
     loadFailed = false;
     result = lastGoodResult = null;
     getPipeline(id)
       .then((res) => {
         if (res.ok && res.pipeline) {
-          const loadedSteps = stepsFromDto(res.pipeline.steps);
-          loadedId = res.pipeline.id;
-          const loadedProduces = res.pipeline.produces ?? [];
-          pipelineName = res.pipeline.name;
-          steps = loadedSteps;
-          produces = loadedProduces;
-          savedSignature = editSignatureOf(res.pipeline.name, loadedSteps, loadedProduces);
-          savedPipelineName = res.pipeline.name;
-          savedSteps = $state.snapshot(loadedSteps);
-          savedProduces = [...loadedProduces];
-          readAtCommit = res.commit ?? null;
+          const read = res.pipeline;
+          const draft = {
+            pipelineName: read.name,
+            steps: stepsFromDto(read.steps),
+            produces: read.produces,
+          };
+          loadedId = read.id;
+          show(draft);
+          markSaved(draft, res.commit);
           untrack(() => adoptHeld());
         } else {
           loadFailed = true;
@@ -430,6 +414,23 @@
       .finally(() => {
         loading = false;
       });
+  });
+
+  // The edit, held for the tab's life rather than this component's. This is the
+  // only thing that writes the record while the id stays put, so there is no
+  // list of paths that must remember to clear it: a clean editor holds nothing.
+  // A new pipeline's first save is the one exception: the key moves from `new`
+  // to the id that save wrote, so that save drops the record it saved under by
+  // hand. The label is the name box, since the key holds an id.
+  $effect(() => {
+    // A pipeline that did not load holds only the defaults, nothing of the person's.
+    if (!loaded || moved) return;
+    hold(FILE, {
+      ...snapshotFor(pipelineName, steps, produces),
+      baseline: savedSignature,
+      readAtCommit,
+      label: pipelineName,
+    });
   });
 
   // -- changed on this branch -------------------------------------------
@@ -504,7 +505,7 @@
         undoError =
           errorText(res.errors) ||
           (res.conflict ? 'The branch moved since this pipeline was read.' : 'Not undone.');
-      } else if (!existedAtBase) {
+      } else if (!existedAtBase && !gone) {
         location.hash = '#/build/pipelines';
       } else {
         // Clearing what was loaded is what makes the loader read it again.
@@ -527,11 +528,6 @@
    * naming a step can be shown on it. */
   let saveErrors = $state<ApiError[]>([]);
 
-  /** The ids an error might name this pipeline by: the one a save writes, and
-   * the route's while that is a real id. Never the name, which another
-   * pipeline -- an inlined callee among them -- may share. */
-  let myIds = $derived([pipelineId, id === 'new' ? '' : id].filter((v) => v !== ''));
-
   /** A save error belongs to a step only when it names this pipeline and a
    * step this pipeline actually has. An error from an inlined callee names
    * one it does not, and stays in the message above the editor rather than
@@ -540,7 +536,7 @@
     return (
       e.step !== null &&
       e.pipeline !== null &&
-      myIds.includes(e.pipeline) &&
+      e.pipeline === pipelineId &&
       errorsByStep(steps, [e]).size > 0
     );
   }
@@ -580,12 +576,10 @@
 
   /** Save under the pipeline's stable ID, preserving callers through a rename. */
   async function save(): Promise<boolean> {
-    // A slow save can outlive the page it was for: this component is reused
-    // across a route change rather than remounted, so `steps` may belong to
-    // a different pipeline by the time the response lands. Jumping then
-    // would send the reader wherever a step happens to share that id in
-    // whatever is now on screen -- captured here to tell the two apart.
+    // A slow save can outlive this editor. `id` and `pipelineId` follow the
+    // address even then, so the save keeps both as they were when it started.
     const savingId = id;
+    const targetId = pipelineId;
     if (pipelineName.trim() === '') {
       unnamed = true;
       return false;
@@ -605,20 +599,17 @@
       // in the body just sent), and re-reading the live `pipelineName`/
       // `steps` on success would instead mark it saved and clear the draft
       // protecting it.
-      const submittedName = pipelineName;
-      const submittedSteps = $state.snapshot(steps);
-      const submittedProduces = [...produces];
-      const targetId = pipelineId;
+      const submitted = { pipelineName, steps: $state.snapshot(steps), produces: [...produces] };
       const res = await putPipeline(targetId, {
         id: targetId,
-        name: submittedName,
-        steps: submittedSteps.map(stepToDto),
-        ...(submittedProduces.length > 0 ? { produces: submittedProduces } : {}),
+        name: submitted.pipelineName,
+        steps: submitted.steps.map(stepToDto),
+        ...(submitted.produces.length > 0 ? { produces: submitted.produces } : {}),
       });
       // What a save refused, or broke although it was saved, is placed on the steps it concerns.
       if (!res.conflict && res.errors.length > 0) {
         saveErrors = res.errors;
-        const broken = id === savingId ? orderedStepErrors(steps, saveErrorsByStep) : [];
+        const broken = orderedStepErrors(steps, saveErrorsByStep);
         if (broken.length > 0) jumpToStepId = broken[0].step.id;
         // The bar lists what no step takes, and links to each step that holds the rest.
         errors.claim(
@@ -635,19 +626,23 @@
         );
       }
       if (res.ok) {
-        const savedFrom = pipelineId;
-        loadedId = targetId;
-        saveMessage = 'Saved.';
-        savedSignature = editSignatureOf(submittedName, submittedSteps, submittedProduces);
-        savedPipelineName = submittedName;
-        savedSteps = $state.snapshot(submittedSteps);
-        savedProduces = submittedProduces;
-        readAtCommit = res.commit ?? null;
+        // An editor was opened since at the same address. The edits held under
+        // that address are now its own, so this save must not drop them.
+        if (gone && id === savingId) return true;
         // Clear the draft under the URL this save was submitted from,
         // including `#/build/pipelines/new` on a new pipeline's first save.
+        const held = heldFor(`pipelines/${savingId}`);
         drop(`pipelines/${savingId}`);
-        // A save that changes `pipelineId` leaves the tests to the effect on `pipelineId`.
-        if (pipelineId === savedFrom) void runOwnTests();
+        markSaved(submitted, res.commit);
+        // What was typed since stays unsaved, on top of what was saved. While
+        // `moved` is still asking about an older edit, `held` is that edit. The
+        // save has dropped it, so it must not be held again.
+        if (held && !moved)
+          hold(`pipelines/${targetId}`, { ...held, baseline: savedSignature, readAtCommit });
+        if (gone) return true;
+        loadedId = targetId;
+        saveMessage = 'Saved.';
+        void runOwnTests();
         if (back) location.hash = withPipeline(back, targetId);
         else if (id !== targetId) {
           location.hash = `#/build/pipelines/${encodeURIComponent(targetId)}${showJson ? '/json' : ''}`;
@@ -655,9 +650,11 @@
         return true;
       }
       if (res.conflict) {
-        // Its own panel, which offers the retry this dialog could not.
+        // A conflict has its own panel, which offers a retry that the error bar
+        // cannot. When this editor is no longer on screen, the error bar reports
+        // the refusal.
         conflict = res.conflict;
-        errors.shown(res.errors);
+        if (!gone) errors.shown(res.errors);
       }
       return false;
     } catch {
@@ -675,6 +672,7 @@
     } catch (e) {
       return { ok: false, errors: errorMessage(e) };
     }
+    const savingId = id;
     const targetId = pipelineId;
     const res = await putPipeline(targetId, {
       id: targetId,
@@ -683,18 +681,13 @@
       ...(parsed.produces.length > 0 ? { produces: parsed.produces } : {}),
     });
     if (res.ok) {
-      const savedFrom = pipelineId;
-      pipelineName = parsed.pipelineName;
-      steps = parsed.steps;
-      produces = parsed.produces;
+      if (gone && id === savingId) return { ok: true, errors: '' };
+      drop(`pipelines/${savingId}`);
+      if (gone) return { ok: true, errors: '' };
+      show(parsed);
       loadedId = targetId;
-      savedSignature = editSignatureOf(parsed.pipelineName, parsed.steps, parsed.produces);
-      savedPipelineName = parsed.pipelineName;
-      savedSteps = $state.snapshot(parsed.steps);
-      savedProduces = [...parsed.produces];
-      readAtCommit = res.commit ?? null;
-      drop(`pipelines/${id}`);
-      if (pipelineId === savedFrom) void runOwnTests();
+      markSaved(parsed, res.commit);
+      void runOwnTests();
       if (back) location.hash = withPipeline(back, targetId);
       else if (id !== targetId) {
         location.hash = `#/build/pipelines/${encodeURIComponent(targetId)}/json`;
@@ -761,20 +754,36 @@
   let bloomFilters = $derived(
     !readOnly && connections?.iceberg && result?.ok ? (result.bloom_filters ?? []) : [],
   );
+  /** The fields to offer for a sort order, where a table the pipeline writes would have none. */
+  let sortFields = $derived(
+    !readOnly && connections?.unsortedTable && result?.ok
+      ? (result.sort_fields ?? []).filter((f) => !connections?.partitionedBy[f])
+      : [],
+  );
+  /**
+   * At most one warning, which names every text field with a value too long to search in the data
+   * streams the pipeline reaches.
+   */
+  let longText = $derived.by(() => {
+    if (readOnly || !connections?.dataStreams || !result?.ok || !result.long_text?.length)
+      return [];
+    const fields = result.long_text.map((field) => `\`${field}\``);
+    return [
+      `Choose an Elasticsearch type for ${listed(fields, 'and')} in a schema that this pipeline produces. With Smeltr's default type, \`keyword\`, a search does not find values longer than 1,024 characters, and the sample has such values. Choose \`wildcard\` or \`text\` to find them, or \`keyword\` to keep the default and remove this warning. A component template on the destination can also set the type, but Smeltr cannot see it, so this warning stays.`,
+    ];
+  });
   let running = $state(false);
   let autoRun = $state(true);
   let requestError = $state('');
   /** The sample the rows on screen came from. */
   let lastSample = $state('');
 
-  // The pipeline, and the sample in the URL, that the opening choice was last
-  // made for. This component is reused across a route change, so each pipeline
-  // opened chooses afresh and does not keep the previous pipeline's choice.
-  let openedFor = '';
+  // The sample in the URL that the opening choice was last made for. A link can
+  // change it while this pipeline is open.
+  let openedFor: string | undefined;
   $effect(() => {
-    const opened = JSON.stringify([pipelineId, sample]);
-    if (!choices.loaded || loading || !pipelineId || opened === openedFor) return;
-    openedFor = opened;
+    if (!choices.loaded || loading || sample === openedFor) return;
+    openedFor = sample;
     // `sample` came in from the URL (a sample row's "Run in a pipeline"
     // link, or a pipeline opened from the list while it held one). With
     // no sample named, or one that is not on this branch, the editor opens
@@ -803,7 +812,7 @@
   const runOwnTests = () =>
     standings.run(tests.filter((t) => t.pipeline === pipelineId).map((t) => t.id));
   $effect(() => {
-    void [tests, pipelineId];
+    void tests;
     untrack(() => void runOwnTests());
   });
 
@@ -890,9 +899,24 @@
       ? errorsByStep(steps, result.errors)
       : new Map(),
   );
-  let warningsByStep = $derived(
-    result?.ok && result.warnings ? errorsByStep(steps, result.warnings) : new Map(),
+  /**
+   * The warnings for each step that names a sort column. The tables the pipeline reaches decide them.
+   * The partition column warning does not ask to remove the column, because the pipeline may also
+   * write to other tables. A column with a Delta warning gets that one alone.
+   */
+  let sortWarnings = $derived(
+    ((result?.ok && result.sort_columns) || []).flatMap(([step, column, unbounded]) => {
+      const names = connections?.partitionedBy[column]?.map((id) => `\`${id}\``);
+      const message =
+        connections?.delta && unbounded
+          ? `Remove \`${column}\` from \`__destination.sortOrder\`. Sorting by it does not help a query engine skip files, because Smeltr records no lowest or highest value for a \`${unbounded}\` column in a Delta table.`
+          : names &&
+            `Sort by \`${column}\` only if this pipeline also writes to a table that is not partitioned by it. The tables that Smeltr creates for ${listed(names, 'and')} are partitioned by \`${column}\`. Every row in a partition has the same value for it, so sorting by it does not help a query engine skip files.`;
+      return message ? [{ step, function: null, assignmentIndex: null, message }] : [];
+    }),
   );
+  let warnings = $derived(result?.ok ? [...(result.warnings ?? []), ...sortWarnings] : []);
+  let warningsByStep = $derived(errorsByStep(steps, warnings));
   // A refused save's errors stay on the steps until the next save, over the preview's.
   let stepListErrors = $derived(saveErrors.length > 0 ? saveErrorsByStep : compileErrorsByStep);
   /** The steps showing the preview's errors, which the box above the sample jumps to. */
@@ -901,9 +925,8 @@
   );
   /** The preview's warnings no step shows: a field the schemas it produces require and no step writes. */
   let unplacedWarnings = $derived.by(() => {
-    if (!result?.ok || !result.warnings) return [];
     const placed = new Set([...warningsByStep.values()].flat());
-    return result.warnings.filter((w) => !placed.has(w));
+    return warnings.filter((w) => !placed.has(w));
   });
   /** The preview's errors no step shows. */
   let unplacedErrors = $derived.by(() => {
@@ -955,6 +978,7 @@
       showInternal: true,
       filter,
       attribution,
+      stopsEarly: flatSteps(stepsSubset).length < flatSteps(steps).length,
       asSample,
       test,
     });
@@ -1009,7 +1033,7 @@
   /** Asks the engine what may follow a dot in a step's expression, over the steps as they are being written and the
    * sample's columns. */
   const askAt: AskAt = (at) => (text, dot) =>
-    afterDot({
+    completions({
       config: JSON.stringify(
         buildFileConfig(
           pipelineId,
@@ -1390,6 +1414,11 @@
     jumpToStepId = step.id;
   }
 
+  /** Adds a step that sets `target`, a list of columns, to `fields`. */
+  function assignColumns(target: string, fields: string[]) {
+    assignField(target, `[${fields.map((f) => JSON.stringify(f)).join(', ')}]`);
+  }
+
   async function proposeFields(step: Step) {
     proposalStep = step;
     const upTo = truncateSteps(steps, step, true);
@@ -1646,10 +1675,7 @@
           what="this pipeline"
           rows={moved.rows}
           onrestore={() => {
-            const draft = JSON.parse(held) as Draft;
-            pipelineName = draft.pipelineName;
-            steps = draft.steps;
-            produces = draft.produces ?? [];
+            show(JSON.parse(held) as Draft);
             moved = null;
           }}
           ondiscard={() => {
@@ -1701,18 +1727,20 @@
           </div>
 
           <PipelineFindings
-            warnings={unplacedWarnings.map((w) => w.message)}
+            warnings={[...unplacedWarnings.map((w) => w.message), ...longText]}
             recommended={[...recommendedBySchema].map(([schema, missing]) => ({
               schema,
               fields: missing.map((m) => m.path),
             }))}
             {bloomFilters}
             onbloomfilters={() => {
-              assignField(
-                '__destination.bloomFilters',
-                `[${bloomFilters.map((f) => JSON.stringify(f)).join(', ')}]`,
-              );
+              assignColumns('__destination.bloomFilters', bloomFilters);
               result!.bloom_filters = [];
+            }}
+            {sortFields}
+            onsortorder={(fields) => {
+              assignColumns('__destination.sortOrder', fields);
+              result!.sort_fields = [];
             }}
           />
 

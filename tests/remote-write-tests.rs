@@ -17,7 +17,7 @@ use smeltr::io::{IoError, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
 
 use crate::harness::destination::send_and_wait;
-use crate::harness::receiver::free_loopback;
+use crate::harness::port::free_loopback;
 use crate::harness::wait_until;
 use crate::live;
 

@@ -3,12 +3,6 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { flushSync, mount, tick, unmount } from 'svelte';
 import CertificatePicker, { type Use } from './CertificatePicker.svelte';
 
-// Signed in as someone who may list certificates.
-vi.mock('./access', async (actual) => ({
-  ...(await actual<object>()),
-  holdsSomewhere: () => true,
-}));
-
 const listed = (
   name: string,
   forServers: boolean,

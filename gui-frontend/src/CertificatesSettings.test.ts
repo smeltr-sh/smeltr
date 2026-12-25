@@ -9,12 +9,6 @@ vi.mock('./Confirm.svelte', () => ({ ask }));
 
 import CertificatesSettings from './CertificatesSettings.svelte';
 
-// Signed in as someone who may list certificates.
-vi.mock('./access', async (actual) => ({
-  ...(await actual<object>()),
-  holdsSomewhere: () => true,
-}));
-
 let page: ReturnType<typeof mount> | undefined;
 let target: HTMLDivElement;
 let posts: string[];
@@ -42,7 +36,6 @@ const CERTIFICATES = {
   entry: null,
   names: ['localhost', '127.0.0.1', 'leader.example'],
   workerName: null,
-  restartRequired: false,
   unserved: null,
   rotation: {
     incoming: described('smeltr authority 2'),
@@ -361,7 +354,6 @@ describe('a certificate a start could not serve', () => {
       'Serve this certificate',
     );
     expect(target.textContent).toContain(why);
-    expect(target.textContent).not.toContain('Restart the leader');
 
     option('Leader issued')!.click();
     flushSync();

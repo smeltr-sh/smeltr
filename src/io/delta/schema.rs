@@ -20,8 +20,9 @@ use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use serde_json::{Map, Value, json};
 
 use super::default::{self, CURRENT_DEFAULT};
-use super::log::uuid;
+use super::log::{Metadata, Protocol, Snapshot, uuid};
 use crate::core::column::DataType;
+use crate::io::compact;
 use crate::io::parquet::{at, columns, other_keys_columns, variant_group, written_type};
 use crate::io::table::{Kind, fills_map, left_null, mismatch, takes_leaf};
 use crate::plan::config::OtherKeys;
@@ -31,7 +32,7 @@ const COLUMN_ID: &str = "delta.columnMapping.id";
 const TYPE_CHANGES: &str = "delta.typeChanges";
 const NESTED_IDS: &str = "delta.columnMapping.nested.ids";
 /// The type of a column that holds a variant in Parquet's variant encoding, under the `variantType` feature.
-const VARIANT: &str = "variant";
+pub(super) const VARIANT: &str = "variant";
 
 /// Spark's JSON struct: the table's schema, or a struct column's type.
 #[derive(Clone, Debug, PartialEq)]
@@ -73,9 +74,39 @@ impl StructType {
         }
     }
 
+    /// The schema of the table `protocol` and `metadata` describe. A table that maps no columns finds its
+    /// columns by name, so its schema is given no physical names and no ids.
+    pub(crate) fn of(protocol: &Protocol, metadata: &Metadata) -> Result<StructType, String> {
+        let mut schema = StructType::parse(&metadata.schema_string)?;
+        if mapping_mode(protocol, metadata) == "none" {
+            schema.fields.iter_mut().for_each(StructField::unmap);
+        }
+        Ok(schema)
+    }
+
     /// The schema as a `metaData` action's `schemaString` carries it.
     pub(crate) fn to_json(&self) -> String {
         self.value().to_string()
+    }
+
+    /// The fields on the way to the one at `path`, which is last, each found by the name `named` gives it. None when the
+    /// table has no such field, or it is within an array or a map.
+    pub(super) fn path<'a>(
+        &self,
+        path: impl IntoIterator<Item = &'a str>,
+        named: impl Fn(&StructField) -> &str,
+    ) -> Option<Vec<&StructField>> {
+        let mut fields = self.fields.as_slice();
+        (path.into_iter())
+            .map(|name| {
+                let field = fields.iter().find(|field| named(field) == name)?;
+                fields = match &field.data_type {
+                    Type::Struct(inner) => &inner.fields,
+                    _ => &[],
+                };
+                Some(field)
+            })
+            .collect()
     }
 
     fn value(&self) -> Value {
@@ -109,34 +140,21 @@ impl StructField {
         self.metadata.get(COLUMN_ID).and_then(Value::as_i64)
     }
 
-    /// The column without its metadata, at any depth: a column with no physical name goes by its own.
-    pub(crate) fn unmapped(&self) -> StructField {
-        fn unmapped(ty: &Type) -> Type {
+    /// Takes away the column's physical names and ids, at any depth. It then goes by its own name.
+    pub(crate) fn unmap(&mut self) {
+        fn unmap(ty: &mut Type) {
             match ty {
-                Type::Primitive(_) => ty.clone(),
-                Type::Struct(s) => Type::Struct(StructType {
-                    fields: s.fields.iter().map(StructField::unmapped).collect(),
-                }),
-                Type::Array { element, contains_null } => Type::Array {
-                    element: Box::new(unmapped(element)),
-                    contains_null: *contains_null,
-                },
-                Type::Map {
-                    key,
-                    value,
-                    value_contains_null,
-                } => Type::Map {
-                    key: Box::new(unmapped(key)),
-                    value: Box::new(unmapped(value)),
-                    value_contains_null: *value_contains_null,
-                },
+                Type::Primitive(_) => {}
+                Type::Struct(s) => s.fields.iter_mut().for_each(StructField::unmap),
+                Type::Array { element, .. } => unmap(element),
+                Type::Map { key, value, .. } => {
+                    unmap(key);
+                    unmap(value);
+                }
             }
         }
-        StructField {
-            data_type: unmapped(&self.data_type),
-            metadata: Map::new(),
-            ..self.clone()
-        }
+        (self.metadata).retain(|key, _| ![PHYSICAL_NAME, COLUMN_ID, NESTED_IDS].contains(&key.as_str()));
+        unmap(&mut self.data_type);
     }
 }
 
@@ -245,6 +263,13 @@ fn parse_field(value: &Value) -> Result<StructField, String> {
     })
 }
 
+/// The table's `delta.columnMapping.mode`, or `none` when its protocol does not require readers to map columns
+/// (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#column-mapping).
+pub(crate) fn mapping_mode<'a>(protocol: &Protocol, metadata: &'a Metadata) -> &'a str {
+    let mapped = protocol.min_reader_version == 2 || protocol.reads("columnMapping");
+    (metadata.property("delta.columnMapping.mode").filter(|_| mapped)).unwrap_or("none")
+}
+
 /// The table's column mapping: `delta.columnMapping.mode` absent or `none`, or `name` or `id` with
 /// `delta.columnMapping.maxColumnId`. A writer writes `name` and `id` alike.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -298,10 +323,10 @@ pub(crate) enum Variants {
 /// The schema a table must have for `record` to be written to it, its other keys as `other_keys` says. With no
 /// `current` schema the table is new, and the caller passes `Mapping::None`, or `Mapping::name(0)` to map it. Under
 /// `Name` each new column, nested ones too, takes the next id above `max_column_id` and a fresh physical name; under
-/// `None` it takes no metadata. When the table lets its columns widen, `widen` names its partition columns, and every
-/// other column it holds narrower than the record types is widened to the record's type where the protocol allows,
-/// the change recorded under `delta.typeChanges`. A partition column keeps its type: its values are text in the log,
-/// which a reader of the wider type may not read. A new column of a variant is written as `variants` says.
+/// `None` it takes no metadata. When the table lets its columns widen, `widen` says how. A column
+/// with a narrower type than the record's is widened to the record's type where the protocol allows, and the change is
+/// recorded under `delta.typeChanges`. Partition columns are not widened: their values are text in the log, which a
+/// reader of the wider type may not read. A new column of a variant is written as `variants` says.
 ///
 /// Err names the field when the record is no struct, a column holds a type other than the record's, a column is not
 /// nullable, or a new column's name differs only in case from another's.
@@ -310,7 +335,7 @@ pub(crate) fn table_schema(
     other_keys: &OtherKeys,
     current: Option<&StructType>,
     mapping: Mapping,
-    widen: Option<&[String]>,
+    widen: Option<TypeWidening>,
     variants: Variants,
 ) -> Result<Evolution, String> {
     let DataType::Struct(..) = record else {
@@ -327,7 +352,7 @@ pub(crate) fn table_schema(
     let mut ids = Ids {
         mapping,
         other_keys_columns,
-        widen: widen.map(<[String]>::to_vec),
+        widen,
         variants,
         changed: Vec::new(),
         widened: false,
@@ -434,17 +459,69 @@ fn file_type(ty: &Type, nested: Option<&Map<String, Value>>, key: &str) -> Resul
             ]);
             Arrow::Map(Arc::new(Field::new("key_value", Arrow::Struct(entries), false)), false)
         }
-        Type::Primitive(p) if p == VARIANT => variant_group(),
-        Type::Primitive(p) => match (kind(p), decimal(p)) {
-            (Some(kind), _) => default::arrow(&kind),
-            (None, Some((precision, scale))) => Arrow::Decimal128(precision, scale),
-            (None, None) => {
-                return Err(format!(
-                    "the table holds a column of type {p}, which Smeltr does not read"
-                ));
-            }
-        },
+        Type::Primitive(p) => primitive_arrow(p)
+            .ok_or_else(|| format!("the table holds a column of type {p}, which Smeltr does not read"))?,
     })
+}
+
+/// The primitive the log names `p` as a data file has it. None for one this writer does not know.
+fn primitive_arrow(p: &str) -> Option<Arrow> {
+    if p == VARIANT {
+        return Some(variant_group());
+    }
+    let decimal = || decimal(p).map(|(precision, scale)| Arrow::Decimal128(precision, scale));
+    kind(p).map(|kind| default::arrow(&kind)).or_else(decimal)
+}
+
+/// The typed fields a checkpoint's `add` may have: `partitionValues_parsed`, when the table is partitioned, and then
+/// `stats_parsed`. Each column goes by its physical name, and has the type it has in a data file.
+pub(crate) fn typed_fields(snapshot: &Snapshot) -> Result<Vec<Field>, String> {
+    let schema = StructType::of(&snapshot.protocol, &snapshot.metadata)?;
+    let typed = |ty: &Type| match ty {
+        Type::Primitive(p) => primitive_arrow(p).map(|arrow| match arrow {
+            // Arrow parses and writes a zone given by its name only with `chrono-tz`.
+            Arrow::Timestamp(unit, Some(_)) => Arrow::Timestamp(unit, Some("+00:00".into())),
+            other => other,
+        }),
+        _ => None,
+    };
+    let bound = |ty: &Type| typed(ty).filter(|_| matches!(ty, Type::Primitive(p) if has_bounds(p)));
+    let (partitions, data): (Vec<_>, Vec<_>) =
+        (schema.fields.iter()).partition(|field| snapshot.metadata.partition_columns.contains(&field.name));
+    let named = |(name, ty): (&str, Option<Arrow>)| Some(Field::new(name, ty?, true));
+    let statistics = [
+        ("numRecords", Some(Arrow::Int64)),
+        ("tightBounds", Some(Arrow::Boolean)),
+        ("minValues", nested(&data, &bound)),
+        ("maxValues", nested(&data, &bound)),
+        ("nullCount", nested(&data, &|_| Some(Arrow::Int64))),
+    ];
+    let statistics = Arrow::Struct(statistics.into_iter().filter_map(named).collect());
+    let fields = [
+        ("partitionValues_parsed", nested(&partitions, &typed)),
+        ("stats_parsed", Some(statistics)),
+    ];
+    Ok(fields.into_iter().filter_map(named).collect())
+}
+
+/// A struct of `fields` by their physical names, each a struct of its own fields or what `leaf` types it as. A field
+/// `leaf` has no type for is left out. None when no field is left.
+fn nested(fields: &[&StructField], leaf: &impl Fn(&Type) -> Option<Arrow>) -> Option<Arrow> {
+    let typed = |field: &&StructField| {
+        let ty = match &field.data_type {
+            Type::Struct(s) => nested(&s.fields.iter().collect::<Vec<_>>(), leaf),
+            other => leaf(other),
+        };
+        Some(Field::new(field.physical_name(), ty?, true))
+    };
+    let fields: Fields = fields.iter().filter_map(typed).collect();
+    (!fields.is_empty()).then_some(Arrow::Struct(fields))
+}
+
+/// Whether the primitive the log names `from` widens to the one it names `to`: as Iceberg widens it when `iceberg`,
+/// and otherwise as Delta does.
+fn primitive_widens(from: &str, to: &str, iceberg: bool) -> bool {
+    (primitive_arrow(from).zip(primitive_arrow(to))).is_some_and(|(from, to)| compact::widens(&from, &to, !iceberg))
 }
 
 /// The precision and scale of the primitive the log names `t`, when it is a decimal.
@@ -533,6 +610,12 @@ pub(crate) fn kind(primitive: &str) -> Option<Kind> {
     }
 }
 
+/// Whether a file's statistics may have a lowest and a highest value for a column whose primitive type the log calls
+/// `primitive`.
+pub(crate) fn has_bounds(primitive: &str) -> bool {
+    !matches!(primitive, "boolean" | "binary" | VARIANT)
+}
+
 /// The top-level column `name` a table is partitioned by: its physical name and its kind.
 ///
 /// Err when the table has no such column, or holds it as a type no partition value of this writer's takes.
@@ -573,16 +656,7 @@ pub(crate) fn only_widened(old: &StructType, new: &StructType) -> bool {
 /// Whether type `from` is `to`, or widens to it as the protocol's type widening allows.
 fn widens(from: &Type, to: &Type) -> bool {
     match (from, to) {
-        (Type::Primitive(from), Type::Primitive(to)) => {
-            let integers = ["byte", "short", "integer", "long"];
-            let rank = |t: &str| integers.iter().position(|i| *i == t);
-            from == to
-                || rank(from).zip(rank(to)).is_some_and(|(from, to)| from < to)
-                || matches!(
-                    (from.as_str(), to.as_str()),
-                    ("float" | "byte" | "short" | "integer", "double") | ("date", "timestamp_ntz")
-                )
-        }
+        (Type::Primitive(from), Type::Primitive(to)) => from == to || primitive_widens(from, to, false),
         (Type::Struct(from), Type::Struct(to)) => only_widened(from, to),
         (
             Type::Array {
@@ -647,13 +721,15 @@ fn struct_fields<'a>(fields: &'a [StructField], out: &mut Vec<&'a StructField>) 
     }
 }
 
-/// The largest id `delta.columnMapping.nested.ids` gives in `schema`; 0 when it gives none.
-pub(crate) fn max_nested_id(schema: &StructType) -> i64 {
+/// The largest id `schema` gives a column, or an array's element or a map's key or value; 0 when it gives none.
+pub(crate) fn max_id(schema: &StructType) -> i64 {
     let mut fields = Vec::new();
     struct_fields(&schema.fields, &mut fields);
-    (fields.iter())
+    let nested = (fields.iter())
         .filter_map(|f| f.metadata.get(NESTED_IDS).and_then(Value::as_object))
-        .flat_map(|ids| ids.values().filter_map(Value::as_i64))
+        .flat_map(|ids| ids.values().filter_map(Value::as_i64));
+    (fields.iter().filter_map(|f| f.column_id()))
+        .chain(nested)
         .max()
         .unwrap_or(0)
 }
@@ -663,41 +739,48 @@ pub(crate) fn max_nested_id(schema: &StructType) -> i64 {
 pub(crate) fn not_iceberg(schema: &StructType) -> Option<String> {
     let mut fields = Vec::new();
     struct_fields(&schema.fields, &mut fields);
-    fields.into_iter().find_map(|f| {
+    let missing = fields.iter().find_map(|f| {
         let mut keys = Vec::new();
         nested_keys(&f.data_type, f.physical_name(), &mut keys);
         let ids = f.metadata.get(NESTED_IDS).and_then(Value::as_object);
-        let missing = keys
-            .iter()
-            .find(|k| !ids.is_some_and(|ids| ids.get(*k).is_some_and(Value::is_i64)));
-        if let Some(key) = missing {
-            return Some(format!(
-                "the table is IcebergCompatV2, and its column {} gives {key} no id in {NESTED_IDS}",
-                f.name
-            ));
-        }
+        let key = (keys.iter()).find(|k| !ids.is_some_and(|ids| ids.get(*k).is_some_and(Value::is_i64)))?;
+        Some(format!(
+            "the table is IcebergCompatV2, and its column {} gives {key} no id in {NESTED_IDS}",
+            f.name
+        ))
+    });
+    missing.or_else(|| other_change(schema, true))
+}
+
+/// Names the first type change recorded in `schema`, at any depth, that Iceberg does not allow when `iceberg`, or that
+/// Delta does not allow otherwise.
+fn other_change(schema: &StructType, iceberg: bool) -> Option<String> {
+    let mut fields = Vec::new();
+    struct_fields(&schema.fields, &mut fields);
+    fields.into_iter().find_map(|f| {
         let changes = f.metadata.get(TYPE_CHANGES).and_then(Value::as_array);
         let change = changes.into_iter().flatten().find(|c| {
-            let (from, to) = (c["fromType"].as_str(), c["toType"].as_str());
-            !from.zip(to).is_some_and(|(from, to)| iceberg_widens(from, to))
+            let types = c["fromType"].as_str().zip(c["toType"].as_str());
+            !types.is_some_and(|(from, to)| primitive_widens(from, to, iceberg))
         })?;
+        let (whose, format) = match iceberg {
+            true => ("the table is IcebergCompatV2, and its", "Iceberg"),
+            false => ("the table's", "Delta"),
+        };
         Some(format!(
-            "the table is IcebergCompatV2, and its column {} changed type in a way Iceberg does not allow: {change}",
+            "{whose} column {} changed type in a way {format} does not allow: {change}",
             f.name
         ))
     })
 }
 
-/// Whether Iceberg's schema evolution changes primitive `from` to `to`: an integer to a wider one, a float to a double,
-/// a decimal to one of more precision and the same scale. Iceberg holds a `byte` or `short` as an int.
-fn iceberg_widens(from: &str, to: &str) -> bool {
-    let integers = ["byte", "short", "integer", "long"];
-    let rank = |t: &str| integers.iter().position(|i| *i == t);
-    rank(from).zip(rank(to)).is_some_and(|(from, to)| from < to)
-        || (from, to) == ("float", "double")
-        || decimal(from)
-            .zip(decimal(to))
-            .is_some_and(|((p1, s1), (p2, s2))| p1 < p2 && s1 == s2)
+/// Err names the first type change in `schema` that Delta does not allow, when the table supports type widening
+/// (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#reader-requirements-for-type-widening).
+pub(crate) fn reads_changes(protocol: &Protocol, schema: &StructType) -> Result<(), String> {
+    match other_change(schema, false).filter(|_| protocol.reads("typeWidening")) {
+        Some(why) => Err(why),
+        None => Ok(()),
+    }
 }
 
 /// The first column, at any depth, whose metadata asks of a writer what this one does not do: compute a generated
@@ -769,7 +852,7 @@ fn refused_type(t: &Type, path: &str) -> Option<String> {
 }
 
 /// The Delta type's name a record's primitive is written as.
-fn primitive(t: &DataType) -> &'static str {
+pub(crate) fn primitive(t: &DataType) -> &'static str {
     match t {
         DataType::Bool => "boolean",
         DataType::I64 | DataType::Duration => "long",
@@ -792,15 +875,24 @@ fn written(t: &DataType) -> &'static str {
 }
 
 /// The type a column the table holds as `p` widens to for the record's `t`, as the protocol's type widening allows;
-/// None when it holds `t` as it is, or cannot widen to it.
-fn widened(p: &str, t: &DataType) -> Option<&'static str> {
+/// None when it holds `t` as it is, or cannot widen to it. `timestamp_ntz` says whether the table may have a column of
+/// that type.
+fn widened(p: &str, t: &DataType, timestamp_ntz: bool) -> Option<&'static str> {
     match (p, primitive(t)) {
         ("byte" | "short" | "integer", "long") => Some("long"),
         ("float", "double") => Some("double"),
         // A time with a zone is no widening of a date: the closest the protocol allows is one without.
-        ("date", "timestamp") => Some("timestamp_ntz"),
+        ("date", "timestamp") if timestamp_ntz => Some("timestamp_ntz"),
         _ => None,
     }
+}
+
+/// How a table lets its columns widen.
+pub(crate) struct TypeWidening {
+    /// The table's partition columns, which are not widened.
+    pub(crate) partition_columns: Vec<String>,
+    /// Whether the table has the feature `timestampNtz`, without which it may have no column of that type.
+    pub(crate) timestamp_ntz: bool,
 }
 
 /// Makes new columns, each with the next id and a fresh physical name under `Name`, and widens columns where the
@@ -809,8 +901,8 @@ struct Ids {
     mapping: Mapping,
     /// The paths of the record's columns of other keys (`parquet::other_keys_columns`).
     other_keys_columns: Vec<String>,
-    /// The table's partition columns when it lets its columns widen. They are not widened.
-    widen: Option<Vec<String>>,
+    /// None when the table does not let its columns widen.
+    widen: Option<TypeWidening>,
     /// How a new column of a variant is written.
     variants: Variants,
     /// The paths of the columns added to or widened in an existing table.
@@ -920,12 +1012,12 @@ impl Ids {
                 Some((_, t)) => {
                     let mut field = field.clone();
                     let outer = std::mem::take(&mut self.type_changes);
-                    let partition = path == field.name && self.widen.as_ref().is_some_and(|p| p.contains(&field.name));
-                    let widen = if partition { self.widen.take() } else { None };
-                    field.data_type = self.evolve_type(&field.data_type, t, &path, "")?;
-                    if partition {
-                        self.widen = widen;
-                    }
+                    let partition = path == field.name
+                        && (self.widen.as_ref()).is_some_and(|w| w.partition_columns.contains(&field.name));
+                    field.data_type = match partition {
+                        true => self.kept(&field.data_type, t, &path)?,
+                        false => self.evolve_type(&field.data_type, t, &path, "")?,
+                    };
                     let changes = std::mem::replace(&mut self.type_changes, outer);
                     if !changes.is_empty() {
                         // The field's earlier changes are kept, as the protocol asks, and its new ones follow them.
@@ -960,11 +1052,10 @@ impl Ids {
     /// `table`, as `delta.typeChanges` names it: empty at the field, `element` within its array.
     fn evolve_type(&mut self, table: &Type, record: &DataType, path: &str, within: &str) -> Result<Type, String> {
         match (table, record) {
-            (Type::Primitive(p), t)
-                if self.widen.is_some() && !matches!(t, DataType::Array(_) | DataType::Struct(..)) =>
-            {
+            (Type::Primitive(p), t) if !matches!(t, DataType::Array(_) | DataType::Struct(..)) => {
                 let iceberg = matches!(self.mapping, Mapping::Name { iceberg: true, .. });
-                match widened(p, t).filter(|to| !iceberg || iceberg_widens(p, to)) {
+                let to = (self.widen.as_ref()).and_then(|widen| widened(p, t, widen.timestamp_ntz));
+                match to.filter(|to| !iceberg || primitive_widens(p, to, true)) {
                     Some(to) => {
                         let mut change = json!({"fromType": p, "toType": to});
                         if !within.is_empty() {
@@ -978,7 +1069,6 @@ impl Ids {
                     None => self.kept(table, record, path),
                 }
             }
-            (Type::Primitive(_), _) => self.kept(table, record, path),
             (Type::Map { key, value, .. }, t) if self.fills(key, value, t, path) => Ok(table.clone()),
             (Type::Struct(s), DataType::Struct(fields, _)) => Ok(Type::Struct(StructType {
                 fields: self.evolve_fields(&s.fields, &columns(fields), path)?,
@@ -1083,6 +1173,14 @@ mod tests {
                 }
             }
             assert_eq!(names, expected, "{other_keys:?}");
+        }
+    }
+
+    /// The widening of a table that has the feature `timestampNtz`.
+    fn widening(partition_columns: &[&str]) -> TypeWidening {
+        TypeWidening {
+            partition_columns: partition_columns.iter().map(|c| c.to_string()).collect(),
+            timestamp_ntz: true,
         }
     }
 
@@ -1657,7 +1755,7 @@ mod tests {
             &OtherKeys::default(),
             Some(&table),
             Mapping::None,
-            Some(&[]),
+            Some(widening(&[])),
             Variants::Json,
         )
         .unwrap();
@@ -1694,7 +1792,7 @@ mod tests {
             &OtherKeys::default(),
             Some(&widened.schema),
             Mapping::None,
-            Some(&[]),
+            Some(widening(&[])),
             Variants::Json,
         )
         .unwrap();
@@ -1704,7 +1802,7 @@ mod tests {
             &OtherKeys::default(),
             Some(&table),
             Mapping::None,
-            Some(&["f".into()]),
+            Some(widening(&["f"])),
             Variants::Json,
         )
         .unwrap();
@@ -1880,6 +1978,24 @@ mod tests {
         );
     }
 
+    /// A `variant` column that is not nullable takes every variant but a null.
+    #[test]
+    fn a_variant_column_that_is_not_nullable_takes_every_variant_but_a_null() {
+        let record = st(&[("doc", DataType::Variant)], false);
+        let evolve = |table: Option<&StructType>| {
+            let other_keys = OtherKeys::default();
+            let evolved = table_schema(&record, &other_keys, table, Mapping::None, None, Variants::Native);
+            evolved.unwrap().schema
+        };
+        let mut table = evolve(None);
+        table.fields[0].nullable = false;
+        let parquet = crate::io::parquet::Schema::new(&record).unwrap();
+        assert_eq!(
+            crate::io::parquet::tests::unfit_for_required_variant(physical(parquet.named(), &evolve(Some(&table)))),
+            [false, false, false, true]
+        );
+    }
+
     #[test]
     fn a_name_differing_only_in_case_is_refused() {
         let table = table_schema(
@@ -1958,7 +2074,7 @@ mod tests {
             rest.metadata[NESTED_IDS],
             json!({format!("{}.key", rest.physical_name()): 11, format!("{}.value", rest.physical_name()): 12})
         );
-        assert_eq!(max_nested_id(&e.schema), 13);
+        assert_eq!(max_id(&e.schema), 13);
         assert_eq!(not_iceberg(&e.schema), None);
 
         let arrow = physical(crate::io::parquet::Schema::new(&record()).unwrap().named(), &e.schema);
@@ -2022,7 +2138,7 @@ mod tests {
             &OtherKeys::default(),
             Some(&table),
             iceberg,
-            Some(&[]),
+            Some(widening(&[])),
             Variants::Json,
         )
         .unwrap();
@@ -2035,19 +2151,20 @@ mod tests {
             &OtherKeys::default(),
             Some(&table),
             mapped,
-            Some(&[]),
+            Some(widening(&[])),
             Variants::Json,
         )
         .unwrap();
         assert_eq!(field(&ntz.schema, "d").data_type, prim("timestamp_ntz"));
         let why = not_iceberg(&ntz.schema).unwrap();
-        assert!(why.contains("its column d changed type"), "{why}");
+        let expected = "the table is IcebergCompatV2, and its column d changed type in a way Iceberg does not allow: ";
+        assert!(why.starts_with(expected), "{why}");
         let kept = table_schema(
             &date,
             &OtherKeys::default(),
             Some(&table),
             iceberg,
-            Some(&[]),
+            Some(widening(&[])),
             Variants::Json,
         )
         .unwrap();
@@ -2066,7 +2183,7 @@ mod tests {
             ("long", "integer", false),
             ("date", "timestamp_ntz", false),
         ] {
-            assert_eq!(iceberg_widens(from, to), widens, "{from} to {to}");
+            assert_eq!(primitive_widens(from, to, true), widens, "{from} to {to}");
         }
     }
 

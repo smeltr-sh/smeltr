@@ -65,6 +65,7 @@
     expiringSoon,
     expiry,
     fromLocalInput,
+    listed,
     localDateTime,
     toLocalInput,
   } from './time';
@@ -335,13 +336,6 @@
     return { names: `It must cover ${roles.join(' and ')}.`, loopback: loopback ? worker : null };
   }
 
-  /** `a`, `a or b`, `a, b or c`. */
-  function listed(names: string[], word: string): string {
-    return names.length < 2
-      ? names.join('')
-      : `${names.slice(0, -1).join(', ')} ${word} ${names[names.length - 1]}`;
-  }
-
   /** A change to what is served: takes the certificates it answers with, and the choice is spent. */
   function act(
     call: () => Promise<CertificatesDto | AccountRefusal>,
@@ -580,12 +574,6 @@
       </div>
     </div>
   {:else if certificates.authority && certificates.served}
-    {#if certificates.restartRequired}
-      <InlineError>
-        A certificate reached this leader's disk and its socket refused it, so what is shown below
-        is not what clients are being served. Restart the leader to serve it.
-      </InlineError>
-    {/if}
     {#if certificates.unserved}
       <InlineError>
         {certificates.unserved}

@@ -1,12 +1,14 @@
 //! Reading a table's files as a snapshot names them: its manifests, its data files, and the delete files that apply to
 //! each. Compaction reads a table to rewrite its files, and a source to send its rows.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
 use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch};
 use arrow_schema::{DataType as Arrow, Field, Schema as ArrowSchema};
+use futures_util::{StreamExt, TryStreamExt};
 use object_store::ObjectStoreExt;
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use roaring::RoaringTreemap;
@@ -22,6 +24,10 @@ use crate::memory_bank::MemoryGrant;
 /// The most a manifest or manifest list read from the table may hold. Iceberg's writers roll a manifest at 8 MiB by
 /// default, and the whole object is held while it is decoded.
 const MAX_METADATA_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The most manifests read at once for one commit. A merge or a compaction can need many, and each read is a round trip
+/// in which another writer may commit first.
+const READS_AT_ONCE: usize = 32;
 
 /// The field ids the spec reserves for a row's lineage, and for a position delete file's columns.
 const ROW_ID: i32 = 2147483540;
@@ -198,6 +204,22 @@ pub(super) struct Files<'a> {
 impl Files<'_> {
     /// The object at `uri`, whole; its bytes are added to what `held` counts.
     pub(super) fn get(&self, uri: &str, held: &mut MemoryGrant) -> Result<Vec<u8>, ReadFailure> {
+        self.objects.runtime.block_on(self.read(uri, &RefCell::new(held)))
+    }
+
+    /// The objects at `uris`, in their order. Up to [`READS_AT_ONCE`] are read at once. Otherwise as [`Files::get`].
+    /// Err is the first failure.
+    pub(super) fn get_each<'u>(
+        &self,
+        uris: impl Iterator<Item = &'u str>,
+        held: &mut MemoryGrant,
+    ) -> Result<Vec<Vec<u8>>, ReadFailure> {
+        let held = RefCell::new(held);
+        let reads = futures_util::stream::iter(uris.map(|uri| self.read(uri, &held)));
+        (self.objects.runtime).block_on(reads.buffered(READS_AT_ONCE).try_collect())
+    }
+
+    async fn read(&self, uri: &str, held: &RefCell<&mut MemoryGrant>) -> Result<Vec<u8>, ReadFailure> {
         let path = self.location.key_of(uri).map_err(ReadFailure::Later)?;
         let store = self.objects.store.clone();
         let reading = |why: &dyn std::fmt::Display| format!("reading {uri}: {why}");
@@ -214,15 +236,12 @@ impl Files<'_> {
                 return Err(ReadFailure::Lost(reading(&too_large)));
             }
             // `size as usize` is exact: it is at most MAX_METADATA_BYTES.
-            let grown = self.objects.grow(held, got.meta.size as usize);
+            let grown = held.borrow_mut().take_more(got.meta.size as usize);
             grown.map_err(|why| ReadFailure::Later(reading(&why)))?;
             let bytes = got.bytes().await.map_err(|e| ReadFailure::Later(reading(&e)))?;
             Ok(bytes.to_vec())
         };
-        let answered = self
-            .objects
-            .runtime
-            .block_on(object_source::within(self.objects.stall_after, read));
+        let answered = object_source::within(self.objects.stall_after, read).await;
         answered.unwrap_or_else(|why| Err(ReadFailure::Later(reading(&why))))
     }
 
@@ -234,7 +253,7 @@ impl Files<'_> {
     /// The files `manifest` lists, deleted ones too, their sequence numbers explicit.
     pub(super) fn listed(&self, manifest: &ManifestFile, held: &mut MemoryGrant) -> Result<Vec<Listed>, String> {
         let entries = manifest::read_manifest(&self.get(&manifest.manifest_path, held)?, manifest)?;
-        self.objects.grow(held, size_of_val(entries.as_slice()))?;
+        held.take_more(size_of_val(entries.as_slice()))?;
         Ok((entries.into_iter())
             .map(|entry| Listed {
                 spec_id: manifest.partition_spec_id,
@@ -283,7 +302,7 @@ impl Files<'_> {
             by_values.push((columns, self.equality_deleted(&delete.entry, &types, by, held)?));
         }
         let deleted = self.positions_deleted(file, deletes)?;
-        self.objects.grow(held, deleted.serialized_size())?;
+        held.take_more(deleted.serialized_size())?;
         let input = Input {
             deleted,
             path: self.location.key_of(&file.file_path)?,
@@ -369,7 +388,7 @@ impl Files<'_> {
                     .collect::<Result<Vec<_>, String>>()?;
                 let bytes = key.iter().flatten().map(Vec::len).sum::<usize>();
                 if deleted.insert(key) {
-                    self.objects.grow(held, bytes + size_of::<Vec<Option<Vec<u8>>>>())?;
+                    held.take_more(bytes + size_of::<Vec<Option<Vec<u8>>>>())?;
                 }
             }
             Ok(())

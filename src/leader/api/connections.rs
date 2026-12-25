@@ -5,8 +5,37 @@ use std::collections::HashMap;
 use crate::config_file;
 use crate::leader::api;
 use crate::leader::api::map::{group_bundles, visible_groups};
+use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::envelope::{ApiError, Envelope, Refusal};
-use crate::leader::{blocking, blocking_answer};
+use crate::leader::{AppState, blocking, blocking_answer};
+
+pub(crate) fn routes() -> Routes<AppState> {
+    Routes::new()
+        .route(
+            "/api/areas/{area}/pipeline-callers",
+            Methods::new().get(
+                "List which pipelines call each pipeline",
+                "Leave out `branch` to read main. `callers` maps a pipeline's ID to the IDs of \
+                 the pipelines that call it directly. A pipeline that no other pipeline calls \
+                 is not in `callers`. If a file cannot be read, the answer is 500, and `errors` \
+                 names the file.",
+                pipeline_callers,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/{section}/{id}/connections",
+            Methods::new().get(
+                "List what a change to an object would affect",
+                "`section` is `sources`, `routes`, `pipelines`, `destinations`, `lookups` or \
+                 `grok-patterns`. Leave out `branch` to read main. `upstream` and `downstream` \
+                 list the connected objects, each with the area it is in. `groups` lists the \
+                 worker groups that run the object. For an object in `shared`, the answer \
+                 covers every group you can view. If both lists are empty, check the ID. Non-existent \
+                 IDs also return empty lists.",
+                get_connections,
+            ),
+        )
+}
 
 // -- connections --------------------------------------------------------------
 //
@@ -27,7 +56,7 @@ fn kind_of_section(section: &str) -> Option<config_file::Kind> {
     })
 }
 
-pub(crate) async fn get_connections(
+async fn get_connections(
     axum::Extension(access): axum::Extension<crate::leader::access::Access>,
     axum::extract::Path((area, section, id)): axum::extract::Path<(String, String, String)>,
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
@@ -60,14 +89,14 @@ pub(crate) async fn get_connections(
 // drawn. Answered from `Call` steps alone (`config_file::Links`), so a pipeline mid-edit that does not compile still
 // answers it.
 
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PipelineCallers {
     /// Pipeline id -> the pipelines that call it, directly.
     callers: HashMap<String, Vec<String>>,
 }
 
-pub(crate) async fn pipeline_callers(
+async fn pipeline_callers(
     axum::extract::Path(area): axum::extract::Path<String>,
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
 ) -> Envelope<PipelineCallers> {

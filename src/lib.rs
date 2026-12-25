@@ -7,6 +7,8 @@ pub mod config_file;
 pub mod core;
 mod cpu_cache;
 pub mod crypto;
+#[cfg(test)]
+mod delta_read_back;
 mod disk;
 pub mod embedded;
 pub mod enrollment_code;
@@ -31,6 +33,9 @@ pub mod metrics;
 pub mod ops;
 pub mod paths;
 pub mod plan;
+#[cfg(test)]
+#[path = "../tests/harness/port.rs"]
+mod port;
 pub mod process;
 #[cfg(test)]
 mod releases;

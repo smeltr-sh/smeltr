@@ -1165,6 +1165,39 @@ fn a_table_destination_writes_each_row_and_refuses_alone_those_the_table_cannot_
     );
 }
 
+/// A refused try leaves no savepoint open, however many rows the database refuses.
+#[test]
+fn a_refused_row_leaves_no_savepoint_open() {
+    let Some((host, port)) = live::postgres("a_refused_row_leaves_no_savepoint_open") else {
+        return;
+    };
+    let owner = Owner::connect(&host, port);
+    let table = unique("savepoints");
+    // As the good row goes in, the trigger records how many savepoints are open around it. Each has written, so each
+    // counts as a subtransaction of this connection.
+    owner.run(&format!(
+        "CREATE TABLE {table} (id bigint CHECK (id > 0), _raw text, smeltr jsonb, rest jsonb); \
+         CREATE TABLE {table}_open (savepoints int); \
+         CREATE FUNCTION {table}_count() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN \
+           INSERT INTO {table}_open SELECT s.subxact_count FROM pg_stat_get_backend_idset() AS b, \
+             pg_stat_get_backend_subxact(b) AS s WHERE pg_stat_get_backend_pid(b) = pg_backend_pid(); \
+           RETURN NULL; END $$; \
+         CREATE TRIGGER counted AFTER INSERT ON {table} FOR EACH ROW EXECUTE FUNCTION {table}_count(); \
+         GRANT INSERT ON {table} TO {READER};"
+    ));
+    let plan = harness::compile_ok(vec![harness::code(0, "id: i64; Object.assign($, json(_raw));")]);
+    let d = table_destination(&host, port, READER, &table, &plan);
+    // The good row is last, so every refused try comes before it.
+    let texts = [r#"{"id": -1}"#; 7]
+        .into_iter()
+        .chain([r#"{"id": 8}"#])
+        .collect::<Vec<_>>();
+    let refused = deliver(d.as_ref(), &rows(&plan, &texts));
+    let docs: Vec<usize> = refused.iter().map(|(doc, _)| *doc).collect();
+    assert_eq!(docs, [0, 1, 2, 3, 4, 5, 6], "{refused:?}");
+    assert_eq!(owner.one(&format!("SELECT savepoints FROM {table}_open")), "1");
+}
+
 /// A variant's string is a JSON string in a JSON column, whatever its text spells.
 #[test]
 fn a_variant_keeps_its_type_in_a_json_column() {

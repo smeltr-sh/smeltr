@@ -2,6 +2,7 @@
 
 use crate::core::time::now_millis;
 use crate::enrollment_code::{Authority, EnrollmentCode};
+use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::enrollment_codes::{
     DEFAULT_LIFETIME_HOURS, DEFAULT_USES, ENROLLMENT_RETRIED, NamesAuthority, Presenting, Standing, authority_of,
 };
@@ -13,15 +14,45 @@ use crate::leader::{AppState, auth, run_store, tls};
 use axum::Json;
 use axum::extract::{Path, State};
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+pub(crate) fn routes() -> Routes<AppState> {
+    Routes::new()
+        .route(
+            "/api/enrollment-codes",
+            Methods::new()
+                .get(
+                    "List enrollment codes, their limits and the workers that used them",
+                    "The answer never includes the code itself, which is shown only when it is issued.",
+                    list,
+                )
+                .post(
+                    "Issue a permanent or ephemeral worker enrollment code",
+                    "Save the code, which is `value` in the answer. It is not shown again. `kind` is \
+                     permanent when you leave it out. For a permanent code, `maxUses` is 1 and \
+                     `lifetimeHours` is 24 when you leave them out. An ephemeral code takes neither. \
+                     `groupId` must be a deployed worker group. It is only a label. The worker still names \
+                     its own group.",
+                    mint,
+                ),
+        )
+        .route(
+            "/api/enrollment-codes/{id}",
+            Methods::new().delete(
+                "Withdraw an enrollment code",
+                "Workers that already enrolled keep their own credentials.",
+                withdraw,
+            ),
+        )
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct MintRequest {
     /// The group the command will name. Pre-fills it and binds nothing: a worker names its own group.
     #[serde(default)]
     group_id: String,
-    /// `permanent` or `ephemeral`; `permanent` when absent.
+    /// `permanent` when absent.
     #[serde(default)]
-    kind: Option<String>,
+    kind: Option<WorkerKind>,
     /// A permanent enrollment code's only. An ephemeral enrollment code has no cap and no expiry.
     #[serde(default)]
     max_uses: Option<i64>,
@@ -29,12 +60,12 @@ pub(crate) struct MintRequest {
     lifetime_hours: Option<i64>,
 }
 
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct Minted {
     code: Option<MintedEnrollmentCode>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct MintedEnrollmentCode {
     id: String,
@@ -53,23 +84,13 @@ struct MintedEnrollmentCode {
 /// `actor` is what the gate attached. It is optional because the router this handler sits in is composed without a
 /// gate by tests and by anything embedding the leader; in a served process the gate always ran, and there is no
 /// route to here that skips it.
-pub(crate) async fn mint(
+async fn mint(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Json(request): Json<MintRequest>,
 ) -> Envelope<Minted> {
     let actor = actor.map(|a| a.0).unwrap_or_else(Actor::system);
-    let kind = match request.kind.as_deref() {
-        None => WorkerKind::Permanent,
-        Some(kind) => match WorkerKind::parse(kind) {
-            Some(kind) => kind,
-            None => {
-                return Envelope::refused(Refusal::invalid(format!(
-                    "{kind:?} is not a kind of enrollment code: permanent or ephemeral."
-                )));
-            }
-        },
-    };
+    let kind = request.kind.unwrap_or(WorkerKind::Permanent);
     let (max_uses, lifetime_hours) = match kind {
         WorkerKind::Permanent => {
             let max_uses = request.max_uses.unwrap_or(DEFAULT_USES);
@@ -189,7 +210,7 @@ pub(crate) async fn mint(
     })
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct EnrollmentCodeDto {
     id: String,
@@ -212,13 +233,13 @@ struct EnrollmentCodeDto {
 /// What `GET /api/enrollment-codes` answers with, carrying `ok` like every other listing. An empty list and a leader
 /// that cannot read its enrollment code table are different answers, and a page handed a bare array cannot tell them
 /// apart.
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct EnrollmentCodes {
     codes: Vec<EnrollmentCodeDto>,
 }
 
 /// `GET /api/enrollment-codes`: what is outstanding, and what brought a worker in.
-pub(crate) async fn list(State(state): State<AppState>) -> Envelope<EnrollmentCodes> {
+async fn list(State(state): State<AppState>) -> Envelope<EnrollmentCodes> {
     let presenting = Presenting::read(&tls::dir_of(&state.data_dir));
     let now_ms = now_millis();
     let listed = match run_store(state.store, move |s| {
@@ -272,7 +293,7 @@ fn dto(code: EnrollmentCodeRecord, minted_by: String, presenting: &Presenting) -
 }
 
 /// `DELETE /api/enrollment-codes/{id}`: stop it bringing in anybody else.
-pub(crate) async fn withdraw(
+async fn withdraw(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Path(id): Path<String>,

@@ -9,11 +9,9 @@ HTMLElement.prototype.showPopover ??= function () {};
 HTMLElement.prototype.hidePopover ??= function () {};
 
 let administrator = false;
-let mayList = true;
-// Signed in as someone who may list secrets unless a test says not, and an administrator where one says so.
+// Signed in as an administrator only where a test says so.
 vi.mock('./access', async (actual) => ({
   ...(await actual<object>()),
-  holdsSomewhere: () => mayList,
   isAdministrator: () => administrator,
 }));
 
@@ -38,7 +36,6 @@ afterEach(() => {
   if (picker) unmount(picker);
   picker = undefined;
   administrator = false;
-  mayList = true;
   document.body.innerHTML = '';
   vi.unstubAllGlobals();
 });
@@ -104,25 +101,6 @@ it('keeps the secret a field names', async () => {
 it('offers a new secret to an administrator alone', async () => {
   administrator = true;
   expect(await options(['text'])).toContain('+ New secret…');
-});
-
-// A tab signed out and in again as someone who may not list secrets shows them none of the last person's.
-it('offers none of the catalog to someone who may not list it', async () => {
-  await options(['text']);
-  unmount(picker!);
-  picker = undefined;
-  mayList = false;
-  picker = mount(SecretRefInput, {
-    target: document.body,
-    props: { value: undefined, accepts: ['text'], onchange: () => {} },
-  });
-  await vi.waitFor(() => {
-    const box = document.querySelector<HTMLInputElement>('[role="combobox"]')!;
-    expect([box.disabled, box.placeholder]).toEqual([
-      true,
-      'no secrets yet: an administrator adds them',
-    ]);
-  });
 });
 
 // A value added from a key field that holds text is stored, but the field is not pointed at it, and says why.

@@ -84,10 +84,11 @@
       <code>formatVersion</code> sets the format version of the tables Smeltr creates.
     </li>
     <li>
-      <code>evolveSchema</code> adds optional columns for new fields, and the
-      <a href="#bloom-filters">bloom filters</a> and <a href="#sort-order">sort order</a> that your pipelines
-      name. Turn it off if you approve schema changes separately. With this option off, you must add any
-      missing columns before deploying the route.
+      <code>evolveSchema</code> adds an optional column for each new field. It also adds the
+      <a href="#bloom-filters">bloom filters</a> that your pipelines name, and sets the
+      <a href="#sort-order">sort order</a> of a table that never had one. Turn it off if you approve schema
+      changes separately. With this option off, you must add any missing columns before deploying the
+      route.
     </li>
     <li>
       <code>maintainTable</code> expires snapshots, compacts small files and removes orphan files. Turn
@@ -218,13 +219,13 @@
   <p>All workers can continue writing to the table.</p>
   <p>
     Setting <code>gc.enabled</code> to <code>false</code> stops snapshot expiry and orphan removal.
-    Smeltr can still compact files. To stop all three tasks, turn off <code>maintainTable</code>.
-    Smeltr skips all three tasks for
+    Smeltr can still compact files. To stop all three tasks, turn off <code>maintainTable</code>. It
+    is off by default for
     <a
       href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-maintenance-overview.html"
       >Amazon S3 Tables, which manages its own maintenance</a
-    >. With <code>countDistinctValues</code> on, Smeltr still updates the distinct-value counts of those
-    tables.
+    >. With <code>countDistinctValues</code> on, Smeltr updates distinct-value counts even when
+    <code>maintainTable</code> is off.
   </p>
   <h3>Compaction</h3>
   <p>
@@ -246,6 +247,17 @@
       table’s current <a href="#sort-order">sort order</a>.
     </li>
     <li>
+      <strong>Sorted file clusters.</strong> To let queries that filter on the first column of the
+      table’s
+      <a href="#sort-order">sort order</a> skip more files, raise
+      <strong>sorted file cluster size</strong> (<code>sortedFileClusterBytes</code>). The default
+      is 100 GiB. A sorted file cluster is the files that one merge writes, with their rows in order
+      from one file to the next. The hourly and daily checks merge a cluster again once the
+      partition’s smaller files and clusters have at least as much data. The checks stop merging a
+      cluster once it reaches 75% of the sorted file cluster size. Each merge rewrites the whole
+      cluster.
+    </li>
+    <li>
       <strong>Deleted rows.</strong> The daily check also rewrites any file, whatever its size, with more
       than 5% of its rows deleted. Rows deleted by an equality delete file don’t count toward the 5%.
       Neither do rows deleted by a position delete file that covers several data files.
@@ -262,13 +274,65 @@
     assigned worker leaves them for the next compaction. The replaced files stay in older snapshots.
     Orphan removal deletes them after those snapshots expire.
   </p>
+  <h3 id="deletes-during-merges">When another tool deletes or updates rows</h3>
+  <p>
+    If another tool often deletes or updates rows in a table that has a <a href="#sort-order"
+      >sort order</a
+    >, the assigned worker may keep discarding its merges. To prevent this, do one or more of these:
+  </p>
+  <ul>
+    <li>
+      <strong>Have that tool delete less often.</strong> For example, run its deletes together once a
+      day.
+    </li>
+    <li>
+      <strong>Make each merge smaller.</strong> Lower the <strong>sorted file cluster size</strong>
+      (<code>sortedFileClusterBytes</code>). Each merge then finishes sooner, so a delete is less
+      likely to happen during it. The cost is that queries that filter on the first column of the
+      sort order can skip fewer files.
+    </li>
+    <li>
+      <strong>Have that tool write a position delete file for each data file,</strong> if it can. A position
+      delete file that covers several data files makes the assigned worker discard every merge that is
+      running on the table, even in other partitions.
+    </li>
+  </ul>
+  <p>
+    A merge reads a group of files and replaces them with new ones. If another tool deletes or
+    updates a row in any of those files before the merge finishes, the assigned worker discards the
+    whole merge. An equality delete file is the exception, and never causes this. The other tool's
+    change stays, and no rows are lost. A later check starts the merge again.
+  </p>
+  <p>
+    In one test, a merge ran at 25 to 31 MiB/s. At that speed, a merge of 100 GiB takes 55 to 70
+    minutes. If another tool changes the same files more often than that, the assigned worker may
+    discard every large merge. Queries then keep reading more files. Smeltr does not log a discarded
+    merge.
+  </p>
+  <p>
+    A merge can also finish while the other tool is deleting rows from the same files. Check that
+    tool's documentation for what it does when the files it is changing have been replaced.
+  </p>
   <h3>When files are deleted</h3>
   <ul>
     <li>
       <strong>Snapshot expiry.</strong> Every hour, the assigned worker checks the table’s
-      <a href="https://iceberg.apache.org/spec/#snapshot-retention-policy">retention policy</a>. The
-      default retention period is five days. The assigned worker expires all eligible snapshots
-      together.
+      <a href="https://iceberg.apache.org/spec/#snapshot-retention-policy">retention policy</a>. It
+      expires all eligible snapshots together.
+      <p>
+        To choose how long snapshots are kept, whatever their number, set
+        <code>history.expire.max-snapshot-age-ms</code> on the table. If neither the table nor the branch
+        sets an age, a snapshot becomes eligible when either condition is met:
+      </p>
+      <ul>
+        <li>It is more than five days old.</li>
+        <li>Its branch has at least 10,000 newer snapshots.</li>
+      </ul>
+      <p>
+        The assigned worker always keeps the newest snapshots of each branch, as many as <code
+          >history.expire.min-snapshots-to-keep</code
+        > says. If it is not set, the assigned worker keeps the newest one.
+      </p>
     </li>
     <li>
       <strong>Orphan removal.</strong> Give each table its own data and metadata paths. Store no
@@ -361,7 +425,16 @@
     <li>
       Keep <code>maintainTable</code> on, or have another tool compact the files. Smeltr sorts each
       file in memory, which makes the files smaller. <a href="#maintenance">Compaction</a> then merges
-      them into larger sorted files.
+      them into larger sorted files. When one merge writes several files, their rows are in order from
+      one file to the next, which can let a query engine skip whole files.
+    </li>
+    <li>
+      Do not sort a table by a column that partitions it without a transform. For example, do not
+      sort by <code>region</code> if the table is partitioned by <code>region</code>. Every row in a
+      partition has the same value for that column, so sorting by it does not help a query engine
+      skip files. You can sort by a column that partitions the table with a transform, such as
+      <code>time</code>
+      in <code>day(time)</code>, because its values can differ within a partition.
     </li>
     <li>
       To sort full-size files that are not in the current order, rewrite them with your query
@@ -369,17 +442,25 @@
     </li>
   </ul>
   <p>
-    Name the columns in a <a href="/docs/steps/code">Code step</a> of the pipeline that writes the
-    table. Put the column that most of your queries filter on first. Name a nested column by its
-    path, such as <code>source.ip</code>.
+    Set <strong>sort order</strong> in the destination's Advanced section. It applies to every table
+    the destination writes. Put the column that most of your queries filter on first. Name a nested
+    column by its path, such as <code>source.ip</code>.
+  </p>
+  <p>
+    If a pipeline's tables need a different order, name the columns in a
+    <a href="/docs/steps/code">Code step</a> of that pipeline. If they need no sort order, set
+    <code>__destination.sortOrder</code> to <code>[] as array&lt;str&gt;</code>.
   </p>
   <pre><code>{@html highlight('__destination.sortOrder = ["host", "time"];')}</code></pre>
   <ul>
-    <li>When Smeltr creates a table, it sets the sort order that its first records name.</li>
+    <li>
+      When Smeltr creates a table, it sets the sort order that its first records name. If
+      <code>__destination.sortOrder</code> is null or not set in them, it sets the destination's.
+    </li>
     <li>
       To set the sort order of a table that already exists, keep <code>evolveSchema</code> on. Smeltr
-      then sets the order when a record first names one. It does this only if the table never had a sort
-      order.
+      does this only if the table never had a sort order. It sets the destination's sort order when it
+      opens the table, and a pipeline's when a record first names one.
     </li>
     <li>
       Smeltr never changes a sort order that a table already has. To change it, use your query
@@ -390,8 +471,8 @@
       property. Smeltr follows a new sort order without a restart.
     </li>
     <li>
-      If several pipelines name different sort orders for one table, the table keeps the first one
-      it gets.
+      A table keeps the first sort order it gets, even if another pipeline or the destination names
+      a different one.
     </li>
     <li>Each column is sorted from low to high, with nulls first.</li>
   </ul>
@@ -546,6 +627,20 @@
     </dd>
     <dt>
       <strong
+        >Give this worker more memory for table maintenance. Merging 10 of this table's sorted file
+        clusters at once can take … MiB, and table maintenance on this worker has … MiB. Until then,
+        compaction rewrites the table's rows more often.</strong
+      >
+    </dt>
+    <dd>
+      Raise the memory limit of every worker in the worker group, or raise
+      <code>worker.runtime.maintenance_weight</code> to give table maintenance
+      <a href="/docs/enroll-worker/sizing#share-memory">a larger share</a>. A table with more
+      columns needs more memory. For example, with 128 MiB row groups, Smeltr calculates about 1.8
+      GiB for a table with 25 columns and 2.5 GiB for one with 100.
+    </dd>
+    <dt>
+      <strong
         >the table's maintenance ran for more than an hour, so its next run and the other tables'
         runs on this worker started late</strong
       >
@@ -560,9 +655,10 @@
   <dl>
     <dt><strong>Not enough memory</strong></dt>
     <dd>
-      The error contains <code>bytes this worker can hold for it</code>. Give the worker more
-      memory. Merging sorted files needs memory for part of at least two of them at once. Until the
-      worker has that much, Smeltr leaves those files as they are.
+      The error contains <code>bytes this worker can hold for it</code> or
+      <code>this worker has no memory free</code>. Give the worker more memory. Merging sorted files
+      needs memory for part of at least two of them at once. Until the worker has that much, Smeltr
+      leaves those files as they are.
     </dd>
     <dt><strong>No permission in storage</strong></dt>
     <dd>

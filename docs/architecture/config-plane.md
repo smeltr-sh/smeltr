@@ -24,15 +24,19 @@ the person decides**. A save that adds an error lands and answers with the
 errors it added. Approving a change, or deploying a commit from History, asks
 the person to confirm first where a group has an error. A group that does not
 load keeps what it runs. A group that loads runs the commit without the sources
-and destinations its compile errors affect
-([control-plane.md](control-plane.md#lifecycle)). Configuration moves in one direction,
-from the wire format through validation into a resolved topology and then into
-live objects, and no runtime concern reaches back into the file format. A
-save edits the files it read and writes them back; nothing reconstructs a file
-from the compiler's structures. A bundle's problems follow from its files alone, and a
-group's from its own and `shared/`'s, so the leader judges each bundle once for
-what it holds: a save judges only the bundles it changes, against what the
-commit before it already held.
+and destinations its errors affect
+([control-plane.md](control-plane.md#lifecycle)). An error that is not tied
+to one source or destination keeps the group from loading: a repeated id, a
+route whose source does not exist, a grok pattern named like a built-in, an
+error in the group's own exception answers, or a file that cannot be read.
+Configuration moves in one direction, from the wire format through validation
+into a resolved topology and then into live objects, and no runtime concern
+reaches back into the file format. A save edits the files it read and writes
+them back; nothing reconstructs a file from the compiler's structures. A
+bundle's problems follow from its files alone, and a group's from its own and
+`shared/`'s, so the leader judges each bundle once for what it holds: a save
+judges only the bundles it changes, against what the commit before it already
+held.
 
 ## Calls, lookup tables and grok patterns
 
@@ -131,6 +135,52 @@ record has that object. A field several schemas name is a misfit only where ever
 one of them says so, a field one requires is missing only where every schema
 the pipeline produces requires it, and a field is recommended where every one
 of them requires or recommends it.
+
+## An Elasticsearch data stream takes its fields from its pipelines
+
+An Elasticsearch destination with auto-create on creates the data streams it
+writes to, so new data is onboarded in smeltr alone. After that, an admin
+changes a data stream in Elasticsearch, and smeltr leaves the change in place.
+
+```mermaid
+flowchart TD
+  R[first record for a name] --> E{name exists?}
+  E -- "yes, not made by smeltr" --> S[send, change nothing]
+  E -- "yes, made by smeltr" --> A[add missing fields]
+  E -- no --> W{another template has<br/>a higher priority?}
+  W -- yes --> X[refuse the name's records]
+  W -- no --> C[write component template,<br/>then index template]
+  C --> D[create data stream]
+  D --> A
+  A --> S
+```
+
+Each data stream has an index template of its own, which matches that one name.
+It lists smeltr's component template first and the destination's component
+templates after it. The later one wins, so the admin's templates win over the
+types smeltr gives.
+
+- The worker writes the index template once. It adds later fields to smeltr's
+  component template, which the next backing index takes, and to the write
+  index. What else an admin set in the component template stays.
+- A field keeps its first type, because Elasticsearch cannot change the type of
+  an indexed field. The worker logs a warning and keeps sending. It does the
+  same when Elasticsearch refuses a new field.
+- When several pipelines write one data stream, it has the fields of all of
+  them.
+- Elasticsearch applies only the matching index template with the highest
+  priority, and accepts one of a lower priority without an error. So the worker
+  compares the priorities before it writes anything. Elasticsearch itself
+  refuses a template of an equal priority, and the worker then refuses the
+  name's records.
+
+A data stream needs a time in `@timestamp`, so a save refuses a pipeline that
+writes there without one. It refuses a source without one too, when the
+group's answers send its unmatched or unprocessable records there.
+
+The costs: the credential needs the right to manage index templates, each name
+costs requests before its first record, and a template stays in the
+cluster after the destination that made it is gone.
 
 ## Groups and `shared/`
 

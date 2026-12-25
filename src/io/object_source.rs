@@ -47,7 +47,7 @@ use crate::io::{
     SourceRecord, TopicPartition,
 };
 use crate::logs::Relog;
-use crate::memory_bank::{Claim, MemoryAccount, MemoryBank, MemoryGrant, Refused};
+use crate::memory_bank::{Claim, GrowingGrant, MemoryAccount, MemoryBank, MemoryGrant, Refused};
 
 /// How much of an object one GET fetches: what the source holds of an object at most, before decompression.
 const CHUNK: u64 = 8 * 1024 * 1024;
@@ -1062,6 +1062,10 @@ impl Source for ObjectSource {
         self.receive_error.clone()
     }
 
+    fn wanted(&self, down: bool) -> bool {
+        self.account.wanted(down)
+    }
+
     /// What the objects hold outside their readers: the rows the reader has not yet handed out, and what each fetch has
     /// queued and holds besides.
     fn held_bytes(&self) -> Option<u64> {
@@ -1400,7 +1404,6 @@ fn rows(
         runtime: runtime.clone(),
         stall_after: GET_TIMEOUT,
         memory: shared.reading.clone(),
-        room: None,
     };
     let mut held = 0;
     let hold = |bytes: usize| {
@@ -1549,7 +1552,7 @@ struct Waiting {
     /// taken.
     ahead: MemoryGrant,
     /// What it took once its object was the one read.
-    reading: MemoryGrant,
+    reading: GrowingGrant,
     /// The claim that holds the source's place in line for room past its reserve, from a read that got none until its
     /// object is read whole.
     claim: Option<Claim>,
@@ -1582,7 +1585,7 @@ impl Shared {
                 bytes: 0,
                 gone: false,
                 ahead: ahead.grant(),
-                reading: reading.grant(),
+                reading: reading.growing_grant(),
                 claim: None,
             }),
             taken: Condvar::default(),
@@ -1770,7 +1773,7 @@ impl Shared {
         waiting.gone = true;
         waiting.bytes = 0;
         waiting.ahead = self.ahead.grant();
-        waiting.reading = self.reading.grant();
+        waiting.reading = self.reading.growing_grant();
         waiting.claim = None;
         drop(waiting);
         self.changed.notify_waiters();
@@ -2494,7 +2497,9 @@ mod tests {
             let batch = crate::fake::poll(source, 1, 1 << 20, Duration::from_millis(50)).unwrap();
             source.commit(&batch.ids).unwrap();
         };
-        poll(&mut source);
+        while source.fetching.is_empty() {
+            poll(&mut source);
+        }
         let fetch = Arc::downgrade(&source.fetching[&0].shared);
         while source.fetching[&0].shared.waiting().bytes < QUEUED {
             assert!(

@@ -12,6 +12,7 @@
     { id: 'example', title: 'Configure the destination' },
     { id: 'verify', title: 'Verify the first write' },
     { id: 'maintenance', title: 'Manage retention, cleanup and compaction' },
+    { id: 'sort-order', title: 'Sort order' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
     { id: 'settings', title: 'Settings' },
     { id: 'fields-it-reads', title: 'Per-record overrides' },
@@ -42,7 +43,7 @@
     00000000000000000000.json                 the table, created
     00000000000000000001.json                 a commit: a version of the table
     …
-    00000000000000000010.checkpoint.parquet   the table's whole state at version 10
+    00000000000000000100.checkpoint.parquet   the table's whole state at version 100
     _last_checkpoint
   host=web-1/
     5f0c…e1.parquet
@@ -93,12 +94,16 @@
           <code>timestampNtz</code>, <code>clustering</code>, <code>rowTracking</code>,
           <code>typeWidening</code>, <code>identityColumns</code>,
           <code>inCommitTimestamp</code>, <code>materializePartitionColumns</code>,
-          <code>icebergCompatV2</code>, <code>variantType</code> and
+          <code>icebergCompatV2</code>, <code>variantType</code>, <code>variantShredding</code> and
           <code>allowColumnDefaults</code>;
         </li>
         <li>its files are Parquet;</li>
         <li>it maps columns by name or by id, or not at all;</li>
         <li>it sets no check constraint;</li>
+        <li>
+          if it sets <code>delta.parquet.format.version</code>, the value is <code>1.0.0</code> or a
+          version 2, such as <code>2.12.0</code>;
+        </li>
         <li>
           if it sets <code>delta.enableIcebergCompatV2</code> to <code>true</code>, it maps columns,
           does not enable deletion vectors, gives every array's element an id in
@@ -114,13 +119,6 @@
           is an <a href="#identity-columns">identity column</a>;
         </li>
         <li>it has a column a data file can hold, one that is not <code>void</code> alone;</li>
-        <li>
-          its checkpoints keep file statistics as JSON: <code
-            >delta.checkpoint.writeStatsAsJson</code
-          >
-          is not <code>false</code> and <code>delta.checkpoint.writeStatsAsStruct</code> is not
-          <code>true</code>;
-        </li>
         <li>
           it is partitioned by columns of type <code>boolean</code>, <code>byte</code>,
           <code>short</code>, <code>integer</code>, <code>long</code>, <code>double</code>,
@@ -205,17 +203,28 @@
     old log entries and orphan files, and stops compacting small files.
   </p>
   <p>
-    Smeltr writes a checkpoint every 10 commits by default. Set
+    Smeltr writes a checkpoint every 100 commits by default. Set
     <code>delta.checkpointInterval</code> on the table to change this interval. Smeltr writes
-    checkpoints even when <code>maintainTable</code> is off.
+    checkpoints and compacted commits even when <code>maintainTable</code> is off.
+  </p>
+  <p>
+    To have Smeltr write V2 checkpoints, set <code>delta.checkpointPolicy</code> to <code>v2</code>
+    on the table. The table must also have the <code>v2Checkpoint</code> feature. Smeltr writes classic
+    checkpoints for every other table.
   </p>
   <p>
     Smeltr assigns one worker in the group to maintain each table. The assigned worker runs
     maintenance in the background while it has the table open:
   </p>
   <ul>
+    <li>Every minute, it writes a checkpoint if one is due.</li>
+    <li>
+      It also writes a compacted commit for every 10 commits since the last checkpoint. This is a
+      <code>.compacted.json</code> file in <code>_delta_log/</code>. A reader that supports
+      compacted commits can then open the table from fewer files.
+    </li>
     <li>Every hour, it checks for old log entries to delete and small files to compact.</li>
-    <li>Once a day, it also checks for orphan files to delete.</li>
+    <li>Once a day, it also checks for orphan files and unused sidecar files to delete.</li>
   </ul>
   <h3>Old log entries</h3>
   <p>
@@ -223,6 +232,14 @@
     default retention period is 30 days. The assigned worker keeps the checkpoint needed to read the
     retained history. Set <code>delta.enableExpiredLogCleanup</code> to <code>false</code> to keep every
     log entry.
+  </p>
+  <h3>Unused sidecar files</h3>
+  <p>
+    V2 checkpoints keep their lists of data files in sidecar files, in <code
+      >_delta_log/_sidecars/</code
+    >. Once a day, the assigned worker deletes sidecar files that no checkpoint uses. It keeps every
+    sidecar file for at least a day. Set <code>delta.enableExpiredLogCleanup</code> to
+    <code>false</code> to keep them all, along with old log entries.
   </p>
   <h3>Orphan files</h3>
   <p>
@@ -237,9 +254,9 @@
     </li>
   </ul>
   <p>
-    Orphan files include files removed from the table and files left behind by failed writes. The
-    assigned worker never deletes a file whose name, or the name of a folder it is in, starts with
-    <code>_</code> or <code>.</code>, such as the files in <code>_delta_log/</code>.
+    Orphan files include files removed from the table and files left behind by failed writes. A file
+    is not an orphan file if its name, or the name of a folder it is in, starts with <code>_</code>
+    or <code>.</code>, such as the files in <code>_delta_log/</code>.
   </p>
   <h3>Compaction</h3>
   <p>
@@ -256,12 +273,28 @@
       size.
     </li>
     <li>
-      <strong>Daily check.</strong> A partition qualifies if it has at least two small files, even if
-      their combined size is below the target.
+      <strong>Daily check.</strong> A partition qualifies if it has at least two small files, even
+      if their combined size is below the target. One small file is enough if it is not in the
+      table's current <a href="#sort-order">sort order</a>.
+    </li>
+    <li>
+      <strong>Sorted file clusters.</strong> To let queries that filter on the first column of the
+      table's
+      <a href="#sort-order">sort order</a> skip more files, raise
+      <strong>sorted file cluster size</strong> (<code>sortedFileClusterBytes</code>). The default
+      is 100 GiB. A sorted file cluster is the files that one merge writes, with their rows in order
+      from one file to the next. The hourly and daily checks merge a cluster again once the
+      partition's smaller files and clusters have at least as much data. The checks stop merging a
+      cluster once it reaches 75% of the sorted file cluster size. Each merge rewrites the whole
+      cluster.
     </li>
     <li>
       <strong>Deleted rows.</strong> The daily check also rewrites any file, whatever its size, with more
       than 5% of its rows deleted.
+    </li>
+    <li>
+      <strong>Files that another tool clustered.</strong> Run that tool's own compaction for these files.
+      Smeltr does not rewrite them, even if they are small or have deleted rows.
     </li>
   </ul>
   <p>
@@ -278,6 +311,40 @@
     no longer references them and their last modification is older than
     <code>delta.deletedFileRetentionDuration</code> (seven days by default).
   </p>
+  <h3 id="deletes-during-merges">When another tool deletes or updates rows</h3>
+  <p>
+    If another tool often deletes or updates rows in a table that has a <a href="#sort-order"
+      >sort order</a
+    >, the assigned worker may keep discarding its merges. To prevent this, do one or more of these:
+  </p>
+  <ul>
+    <li>
+      <strong>Have that tool delete less often.</strong> For example, run its deletes together once a
+      day.
+    </li>
+    <li>
+      <strong>Make each merge smaller.</strong> Lower the <strong>sorted file cluster size</strong>
+      (<code>sortedFileClusterBytes</code>). Each merge then finishes sooner, so a delete is less
+      likely to happen during it. The cost is that queries that filter on the first column of the
+      sort order can skip fewer files.
+    </li>
+  </ul>
+  <p>
+    A merge reads a group of files and replaces them with new ones. If another tool deletes or
+    updates a row in any of those files before the merge finishes, the assigned worker discards the
+    whole merge. The other tool's change stays, and no rows are lost. A later check starts the merge
+    again.
+  </p>
+  <p>
+    In one test, a merge ran at 25 to 31 MiB/s. At that speed, a merge of 100 GiB takes 55 to 70
+    minutes. If another tool changes the same files more often than that, the assigned worker may
+    discard every large merge. Queries then keep reading more files. Smeltr does not log a discarded
+    merge.
+  </p>
+  <p>
+    A merge can also finish while the other tool is deleting rows from the same files. Check that
+    tool's documentation for what it does when the files it is changing have been replaced.
+  </p>
   <h3>Incomplete uploads in S3</h3>
   <p>
     Large files go up as multipart uploads, and a worker that stops without shutting down can leave
@@ -287,6 +354,101 @@
       >lifecycle rule that aborts incomplete multipart uploads</a
     > after a day.
   </p>
+
+  <h2 id="sort-order">Sort order</h2>
+  <p>
+    If most of your queries filter on the same column, such as <code>host</code>, give the table a
+    sort order that starts with that column. Each file then keeps rows with the same value together,
+    which can let a query engine read less of the file.
+  </p>
+  <ul>
+    <li>
+      Check that your workers have CPU to spare before you set or change the sort order. The next
+      daily compaction sorts every small file that is not in the new order.
+    </li>
+    <li>
+      Keep <code>maintainTable</code> on, or have another tool compact the files. Smeltr sorts each
+      file in memory, which makes the files smaller. <a href="#maintenance">Compaction</a> then merges
+      them into larger sorted files. When one merge writes several files, their rows are in order from
+      one file to the next, which can let a query engine skip whole files.
+    </li>
+    <li>
+      Name only text, number and time columns. Smeltr also sorts by <code>bytes</code> and
+      <code>bool</code> columns, but it records no lowest or highest value for them, so a query engine
+      cannot use those values to skip files.
+    </li>
+    <li>
+      Do not sort a table by one of its partition columns. Every row in a partition has the same
+      value for that column, so sorting by it does not help a query engine skip files.
+    </li>
+    <li>
+      Before you name a sort order for a table that Smeltr will create without
+      <code>partitionBy</code>, check every other tool that writes to the table. Each must support
+      Delta's <code>clustering</code> and <code>domainMetadata</code> writer features. Smeltr
+      creates a <a href="https://docs.delta.io/delta-clustering/">clustered table</a>, and the sort
+      order's columns are its clustering columns.
+    </li>
+    <li>
+      If you run Spark's <code>OPTIMIZE</code> on that table, name 9 sort columns or fewer. In Delta
+      Lake 4.0.0, <code>OPTIMIZE</code> fails on a table clustered by 10 or more columns.
+    </li>
+  </ul>
+  <p>
+    Set <strong>sort order</strong> in the destination's Advanced section. It applies to every table
+    the destination writes. Put the column that most of your queries filter on first. Name a nested
+    column by its path, such as <code>source.ip</code>.
+  </p>
+  <p>
+    If a pipeline's tables need a different order, name the columns in a
+    <a href="/docs/steps/code">Code step</a> of that pipeline. If they need no sort order, set
+    <code>__destination.sortOrder</code> to <code>[] as array&lt;str&gt;</code>.
+  </p>
+  <pre><code>{@html highlight('__destination.sortOrder = ["host", "time"];')}</code></pre>
+  <ul>
+    <li>
+      When Smeltr creates a table, it sets the sort order that its first records name. If
+      <code>__destination.sortOrder</code> is null or not set in them, it sets the destination's.
+    </li>
+    <li>
+      To set the sort order of a table that already exists, keep <code>evolveSchema</code> on. Smeltr
+      does this only if the table has no sort order. It sets the destination's sort order when it opens
+      the table, and a pipeline's when a record first names one.
+    </li>
+    <li>
+      A table keeps the first sort order it gets, even if another pipeline or the destination names
+      a different one.
+    </li>
+    <li>
+      If a table uses liquid clustering, Smeltr sorts its files by the table's clustering columns,
+      whatever sort order a pipeline or the destination names.
+    </li>
+    <li>Each column is sorted from low to high, with nulls first.</li>
+  </ul>
+  <p>
+    Smeltr never changes a sort order that a table already has. If the table uses liquid clustering,
+    change its clustering columns in your query engine. In Spark, use
+    <a href="https://docs.delta.io/delta-clustering/#change-clustering-columns"
+      ><code>ALTER TABLE … CLUSTER BY</code></a
+    >.
+  </p>
+  <p>
+    For any other table, keep <code>evolveSchema</code> on and follow these steps in order. A pipeline
+    or destination that still names the old columns can set the old order again.
+  </p>
+  <ol>
+    <li>
+      Clear <strong>sort order</strong> on the destination, and remove
+      <code>__destination.sortOrder</code> from every pipeline that writes the table. Then deploy. Until
+      step 3, a table that the destination creates gets a sort order only if a pipeline names one.
+    </li>
+    <li>
+      In your query engine, remove the table's <code>smeltr.sortOrder</code> property. In Spark, use
+      <a href="https://spark.apache.org/docs/latest/sql-ref-syntax-ddl-alter-table.html"
+        ><code>ALTER TABLE … UNSET TBLPROPERTIES ('smeltr.sortOrder')</code></a
+      >.
+    </li>
+    <li>Name the new columns in the same places, and deploy.</li>
+  </ol>
 
   <h2 id="troubleshooting">Troubleshooting</h2>
   <dl>
@@ -323,12 +485,12 @@
       The table's protocol asks for more than this writer does. Write to a table whose protocol
       <a href="#before-you-start">Check table compatibility</a> lists.
     </dd>
-    <dt><strong>the table maps columns by …, which this writer does not</strong></dt>
+    <dt><strong>column mapping mode … is not supported</strong></dt>
     <dd>Write to a table that maps columns by name or by id, or not at all.</dd>
     <dt>
       <strong
-        >the table maps columns and has no <code>delta.columnMapping.maxColumnId</code>, so the
-        record's new columns can take no id</strong
+        >the table uses column mapping but lacks <code>delta.columnMapping.maxColumnId</code>, so
+        new record columns cannot be assigned IDs</strong
       >
     </dt>
     <dd>
@@ -356,6 +518,11 @@
     <dt><strong>the table has the check constraint …</strong></dt>
     <dd>
       The destination does not check constraints. Drop the constraint, or write another table.
+    </dd>
+    <dt><strong>the table property <code>delta.parquet.format.version</code> is …</strong></dt>
+    <dd>
+      Set the property to <code>1.0.0</code> or to a version 2, such as <code>2.12.0</code>. Or
+      remove it, and Smeltr uses <code>1.0.0</code>.
     </dd>
     <dt><strong>the table's column … carries …, which this writer cannot honour</strong></dt>
     <dd>
@@ -411,6 +578,16 @@
       Other writers kept committing first for <code>stallAfterSecs</code>. The destination writes
       the records again by itself.
     </dd>
+    <dt>
+      <strong>the table's sort order cannot be applied, so its files are written unsorted</strong>
+    </dt>
+    <dd>
+      The rows are written. To have new files sorted, <a href="#sort-order">change the sort order</a
+      >
+      to columns that Smeltr can sort by: text, number, time, <code>bytes</code> or
+      <code>bool</code>
+      columns.
+    </dd>
     <dt><strong>Access denied writing to storage</strong></dt>
     <dd>
       Check that whatever signs for storage has every permission
@@ -431,6 +608,20 @@
       The warning ends with an error. Find that error under <a href="#compaction-errors"
         >Compaction errors</a
       >.
+    </dd>
+    <dt>
+      <strong
+        >Give this worker more memory for table maintenance. Merging 10 of this table's sorted file
+        clusters at once can take … MiB, and table maintenance on this worker has … MiB. Until then,
+        compaction rewrites the table's rows more often.</strong
+      >
+    </dt>
+    <dd>
+      Raise the memory limit of every worker in the worker group, or raise
+      <code>worker.runtime.maintenance_weight</code> to give table maintenance
+      <a href="/docs/enroll-worker/sizing#share-memory">a larger share</a>. A table with more
+      columns needs more memory. For example, with 128 MiB row groups, Smeltr calculates about 1.8
+      GiB for a table with 25 columns and 2.5 GiB for one with 100.
     </dd>
     <dt>
       <strong
@@ -502,8 +693,10 @@
   <dl>
     <dt><strong>Not enough memory</strong></dt>
     <dd>
-      The error contains <code>bytes this worker can hold for it</code>. Give the worker more
-      memory. Until it has enough, Smeltr leaves the files it could not compact as they are.
+      The error contains <code>bytes this worker can hold for it</code> or
+      <code>this worker has no memory free</code>. Give the worker more memory. Merging sorted files
+      needs memory for part of at least two of them at once. Until the worker has enough, Smeltr
+      leaves the files it could not compact as they are.
     </dd>
     <dt><strong>Unity Catalog refuses a request</strong></dt>
     <dd>
@@ -549,6 +742,10 @@
   <KindSettings group={DESTINATIONS} type="delta" />
 
   <h2 id="fields-it-reads">Per-record overrides</h2>
+  <p>
+    A <a href="#sort-order">sort order</a> belongs to the whole table, not only to the record that names
+    it.
+  </p>
   <FieldsTable names={kind(DESTINATIONS, 'delta').reads ?? []} />
 
   <h2 id="unity-catalog">Unity Catalog</h2>
@@ -645,8 +842,9 @@
         <tr><th scope="row"><code>str</code></th><td><code>string</code></td></tr>
         <tr
           ><th scope="row"><code>variant</code></th><td
-            >JSON <code>string</code>, or native <code>variant</code> in a table with the
-            <code>variantType</code> feature</td
+            >JSON <code>string</code>. A new column is native <code>variant</code> if the table has
+            the <code>variantType</code> feature and <code>delta.enableIcebergCompatV2</code> is not
+            <code>true</code>.</td
           ></tr
         >
         <tr><th scope="row"><code>datetime</code></th><td><code>timestamp</code>, in UTC</td></tr>
@@ -722,11 +920,37 @@
   <pre><code>{layout}</code></pre>
   <p>
     A null or empty partition value is written as <code>__HIVE_DEFAULT_PARTITION__</code> in the
-    path. Each file also holds the partition columns, which a table that names
-    <code>materializePartitionColumns</code> requires. Where a partition value is empty, the file
-    holds null for that column. A row whose partition values would make a file's key longer than
-    1024 bytes is
+    path. A row whose partition values would make a file's key longer than 1024 bytes is
     <a href="/docs/delivery#refused">refused</a>.
+  </p>
+  <p>
+    Each data file also has the partition columns. Where a partition value is empty, the file has
+    null in that column. To leave the partition columns out of new data files, set
+    <code>delta.writePartitionColumnsToParquet</code> to <code>false</code> on the table. Before you do,
+    check that no tool reads the data files directly and needs those columns. Smeltr still writes them
+    in these tables:
+  </p>
+  <ul>
+    <li>a table that has the <code>materializePartitionColumns</code> feature;</li>
+    <li>
+      a table that sets <code>delta.enableIcebergCompatV2</code> to <code>true</code>;
+    </li>
+    <li>a table whose data files would have no other column.</li>
+  </ul>
+  <p>
+    To choose how new data files and checkpoints are compressed, set
+    <code>delta.parquet.compression.codec</code> on the table to <code>zstd</code>,
+    <code>snappy</code>, <code>gzip</code>, <code>lz4_raw</code>, <code>lz4</code>,
+    <code>none</code> or <code>uncompressed</code>. Smeltr uses that codec instead of the
+    destination's
+    <code>compression</code>. If the property names any other codec, Smeltr logs a warning and uses
+    the destination's. The destination's default is <code>zstd</code>.
+  </p>
+  <p>
+    To choose the version of the Parquet data pages in new data files and checkpoints, set
+    <code>delta.parquet.format.version</code> on the table. Before you set it to a version 2, such
+    as <code>2.12.0</code>, check that every tool that reads the table supports version 2 data
+    pages. The default is <code>1.0.0</code>.
   </p>
   <p>
     The destination commits its files as the table's next version when

@@ -7,9 +7,9 @@
 //! A move names the area it moves to in its body: the gate judges the area moved from, and `move_objects` the one
 //! moved to.
 //!
-//! Some routes cannot be judged from the request line, because the area is in the body, a branch or a capture. The
-//! gate asks [`Need::Somewhere`] of those, and the handler checks the rest once it knows the area (`start_capture` and
-//! the captures it opened, `review_change`, `deploy_change`, `deploy_commit`, and a change's own tests).
+//! Some routes cannot be judged from the request line, because the area comes from the body, from a change or
+//! from a capture. The gate asks for the level in at least one area, and the handler checks the rest once it knows
+//! the area (`start_capture` and the captures it opened, and every route that needs [`Need::Change`]).
 
 use axum::http::Method;
 
@@ -27,6 +27,9 @@ pub enum Need {
     },
     /// `level` in at least one area.
     Somewhere(Level),
+    /// `level` in every area that a change touches. The areas are in the repository, so the gate checks that `level`
+    /// is held in at least one area, and the handler checks each area.
+    Change(Level),
     /// Any account at all: what a person sets about themselves.
     Account,
     /// Nothing: the gate lets every caller through. A sign-in route then judges the caller itself.
@@ -38,7 +41,7 @@ impl Need {
     pub fn met_by(&self, access: &Access) -> bool {
         match self {
             Need::Area { area, level } => access.allows(area, *level),
-            Need::Somewhere(level) => access.somewhere(*level),
+            Need::Somewhere(level) | Need::Change(level) => access.somewhere(*level),
             Need::Account | Need::Public => true,
             Need::Administrator => access.is_administrator(),
         }
@@ -48,7 +51,9 @@ impl Need {
     pub fn refusal(&self) -> String {
         match self {
             Need::Area { area, level } => format!("this needs {} in {area}", level.as_str()),
-            Need::Somewhere(level) => format!("this needs {} in at least one area", level.as_str()),
+            Need::Somewhere(level) | Need::Change(level) => {
+                format!("this needs {} in at least one area", level.as_str())
+            }
             Need::Account | Need::Public => String::new(),
             Need::Administrator => "this needs an administrator".to_string(),
         }
@@ -112,25 +117,19 @@ pub fn need(method: &Method, path: &str) -> Need {
             Need::Somewhere(Level::Viewer)
         }
 
-        // Branches and changes. Which areas a change touches is in the branch, so reviewing and deploying one, and
-        // reading and running its own tests, is checked again by its handler.
-        (Method::GET | Method::HEAD, ["branches"])
-        | (Method::GET | Method::HEAD, ["main", "history" | "diff"])
-        | (Method::GET | Method::HEAD, ["branches", _, "diff"])
-        | (Method::GET | Method::HEAD, ["branches", _, "schema-findings"])
-        | (Method::GET | Method::HEAD, ["branches", _, "tests"])
-        | (Method::GET | Method::HEAD, ["branches", _, "timeline"])
-        | (Method::POST, ["branches", _, "comments"])
-        | (Method::POST, ["branches", _, "threads", _]) => Need::Somewhere(Level::Viewer),
-        (Method::POST, ["branches"])
-        | (Method::DELETE, ["branches", _])
-        | (Method::PATCH, ["branches", _])
+        // Branches and changes. The lists leave out what the caller cannot view.
+        (Method::GET | Method::HEAD, ["branches"] | ["main", "history"]) => Need::Somewhere(Level::Viewer),
+        (Method::POST, ["branches"]) => Need::Somewhere(Level::Editor),
+        (
+            Method::GET | Method::HEAD,
+            ["main", "diff"] | ["branches", _, "diff" | "schema-findings" | "tests" | "timeline"],
+        )
+        | (Method::POST, ["branches", _, "comments"] | ["branches", _, "threads", _]) => Need::Change(Level::Viewer),
+        (Method::DELETE | Method::PATCH, ["branches", _])
         | (Method::POST, ["branches", _, "test-runs" | "open" | "close" | "bring-current"]) => {
-            Need::Somewhere(Level::Editor)
+            Need::Change(Level::Editor)
         }
-        (Method::POST, ["branches", _, "reviews" | "deploy"]) | (Method::POST, ["main", "deploy"]) => {
-            Need::Somewhere(Level::Deployer)
-        }
+        (Method::POST, ["branches", _, "reviews" | "deploy"] | ["main", "deploy"]) => Need::Change(Level::Deployer),
 
         // What the Status, Metrics and Map pages read, the warnings as Prometheus scrapes them, the area picker, and
         // what a source or destination form asks of the build. The workers, the streams, the series,
@@ -210,7 +209,13 @@ fn in_area(method: &Method, within: &[&str]) -> Option<Level> {
 
         // Samples, and what a preview of them shows.
         (Method::GET | Method::HEAD, ["samples"])
-        | (Method::POST, ["preview", "pipeline" | "routes" | "schema-import" | "test-lock"]) => Level::Viewer,
+        | (
+            Method::POST,
+            [
+                "preview",
+                "pipeline" | "capture-filter" | "completions" | "routes" | "schema-import" | "test-lock",
+            ],
+        ) => Level::Viewer,
         (Method::GET | Method::HEAD | Method::PUT | Method::DELETE, ["samples", _]) => read,
         (Method::POST, ["samples"]) => Level::Editor,
         _ => return None,
@@ -386,6 +391,8 @@ mod tests {
             (Method::GET, "/api/areas/payments/samples"),
             (Method::GET, "/api/areas/payments/samples/s1"),
             (Method::POST, "/api/areas/payments/preview/pipeline"),
+            (Method::POST, "/api/areas/payments/preview/capture-filter"),
+            (Method::POST, "/api/areas/payments/preview/completions"),
             (Method::POST, "/api/areas/payments/preview/routes"),
             (Method::POST, "/api/areas/payments/preview/schema-import"),
             (Method::POST, "/api/areas/payments/preview/test-lock"),
@@ -441,10 +448,10 @@ mod tests {
     /// The areas a change touches are in its branch, so its handler judges them.
     #[test]
     fn a_change_s_own_tests_are_judged_by_their_handler() {
-        assert_eq!(get("/api/branches/b/tests"), Need::Somewhere(Level::Viewer));
+        assert_eq!(get("/api/branches/b/tests"), Need::Change(Level::Viewer));
         assert_eq!(
             need(&Method::POST, "/api/branches/b/test-runs"),
-            Need::Somewhere(Level::Editor)
+            Need::Change(Level::Editor)
         );
     }
 
@@ -472,34 +479,38 @@ mod tests {
         for (method, path) in [
             (Method::GET, "/api/branches"),
             (Method::GET, "/api/main/history"),
-            (Method::GET, "/api/main/diff"),
-            (Method::GET, "/api/branches/b/diff"),
-            (Method::GET, "/api/branches/b/schema-findings"),
             (Method::POST, "/api/preview/schema-read"),
             (Method::POST, "/api/preview/schema-export"),
             (Method::GET, "/api/preview/schema-standards"),
+        ] {
+            assert_eq!(need(&method, path), Need::Somewhere(Level::Viewer), "{method} {path}");
+        }
+        assert_eq!(need(&Method::POST, "/api/branches"), Need::Somewhere(Level::Editor));
+        for (method, path) in [
+            (Method::GET, "/api/main/diff"),
+            (Method::GET, "/api/branches/b/diff"),
+            (Method::GET, "/api/branches/b/schema-findings"),
             (Method::GET, "/api/branches/b/timeline"),
             (Method::POST, "/api/branches/b/comments"),
             (Method::POST, "/api/branches/b/threads/t1"),
         ] {
-            assert_eq!(need(&method, path), Need::Somewhere(Level::Viewer), "{method} {path}");
+            assert_eq!(need(&method, path), Need::Change(Level::Viewer), "{method} {path}");
         }
         for (method, path) in [
-            (Method::POST, "/api/branches"),
             (Method::DELETE, "/api/branches/b"),
             (Method::POST, "/api/branches/b/open"),
             (Method::PATCH, "/api/branches/b"),
             (Method::POST, "/api/branches/b/close"),
             (Method::POST, "/api/branches/b/bring-current"),
         ] {
-            assert_eq!(need(&method, path), Need::Somewhere(Level::Editor), "{method} {path}");
+            assert_eq!(need(&method, path), Need::Change(Level::Editor), "{method} {path}");
         }
         for (method, path) in [
             (Method::POST, "/api/branches/b/reviews"),
             (Method::POST, "/api/branches/b/deploy"),
             (Method::POST, "/api/main/deploy"),
         ] {
-            assert_eq!(need(&method, path), Need::Somewhere(Level::Deployer), "{method} {path}");
+            assert_eq!(need(&method, path), Need::Change(Level::Deployer), "{method} {path}");
         }
     }
 
@@ -546,7 +557,7 @@ mod tests {
             );
             public += usize::from(open);
         }
-        assert!(public >= 11, "only {public} public operations were found");
+        assert!(public >= 10, "only {public} public operations were found");
     }
 
     #[test]

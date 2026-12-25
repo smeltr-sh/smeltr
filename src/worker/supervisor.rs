@@ -96,7 +96,8 @@ pub(crate) struct Supervisor {
     resources: Mutex<crate::resources::Sampler>,
     /// What the leader lists, and the invitations waiting for the deployer. With a runtime running, the runtime
     /// decides -- it is what knows which sources it reads, and a second consumer opened here against one would be
-    /// two on one source -- except for a session this process still holds, which stays here.
+    /// two on one source -- except for a session this process still holds, which stays here. While the runtime stops, a
+    /// new capture that reads its source itself is served here.
     invitations: Mutex<Invitations>,
     /// Capture reports waiting for the leader.
     outbox: Mutex<super::outbox::Outbox>,
@@ -137,13 +138,13 @@ pub(crate) struct Supervisor {
 const ASSIGNMENT_RETRY_MIN: Duration = Duration::from_secs(5);
 const ASSIGNMENT_RETRY_MAX: Duration = Duration::from_secs(300);
 
-/// What the leader last sent of a setting the runtime keeps too, whole on every answer, and whether the running
-/// runtime has it.
+/// What the leader last sent of a setting the runtime keeps too, whole on every answer, and what the running runtime
+/// was last told of it: `None` for one that has just started.
 #[derive(Default)]
-pub(crate) struct Relayed<T>(Mutex<(T, bool)>);
+pub(crate) struct Relayed<T>(Mutex<(T, Option<T>)>);
 
 impl<T: Clone + PartialEq> Relayed<T> {
-    fn held(&self) -> crate::sync::MutexGuard<'_, (T, bool)> {
+    fn held(&self) -> crate::sync::MutexGuard<'_, (T, Option<T>)> {
         self.0.lock()
     }
 
@@ -153,13 +154,13 @@ impl<T: Clone + PartialEq> Relayed<T> {
         if held.0 == *value {
             return false;
         }
-        *held = (value.clone(), false);
+        held.0 = value.clone();
         true
     }
 
     /// A runtime has started, which holds nothing yet.
     fn restarted(&self) {
-        self.held().1 = false;
+        self.held().1 = None;
     }
 
     /// Hand the running runtime what was kept, with `send`, when it does not have it. Returns whether the control pipe
@@ -173,14 +174,14 @@ impl<T: Clone + PartialEq> Relayed<T> {
         let Some(handle) = running else { return false };
         let value = {
             let held = self.held();
-            if held.1 {
+            if held.1.as_ref() == Some(&held.0) {
                 return false;
             }
             held.0.clone()
         };
-        match send(handle, value) {
+        match send(handle, value.clone()) {
             Ok(()) => {
-                self.held().1 = true;
+                self.held().1 = Some(value);
                 false
             }
             Err(e) => {
@@ -260,7 +261,7 @@ impl Assignments {
         granted: &[heartbeat::SourceKey],
         applied: u64,
         now: Instant,
-    ) -> Option<Vec<(heartbeat::Assignment, Offer)>> {
+    ) -> Option<Vec<(assigned::Granted, Offer)>> {
         let listed = |key: &heartbeat::SourceKey| self.listed.iter().any(|h| &h.key == key);
         let mut due = self.listed.len() != self.told.len()
             || self.listed.iter().any(|h| !self.told.contains_key(&h.key))
@@ -277,7 +278,11 @@ impl Assignments {
                     Some(_) => Offer::Grant,
                 };
                 due |= offer == Offer::Grant;
-                (assignment.clone(), offer)
+                let granted = assigned::Granted {
+                    assignment: assignment.clone(),
+                    ledger_file: None,
+                };
+                (granted, offer)
             })
             .collect();
         due.then_some(planned)
@@ -558,9 +563,7 @@ impl Supervisor {
 
     /// Takes the authority the leader is serving now, for a worker running inside that leader's own process.
     fn follow_replaced_authority(&self, dir: &Path) {
-        // Asked as one answer. The disk moving while the socket has not followed describes a leader this worker
-        // cannot reach, and adopting it would replace trust that works with trust that does not, over a change no
-        // client has seen -- and asking that separately from the read lets a replacement happen between the two.
+        // Refused while the leader presents a stand-in under another root: this worker keeps the trust it has.
         let materials = match crate::leader::tls::current_if_agreed(dir) {
             Ok(materials) => materials,
             Err(crate::leader::tls::Refused::Conflict(_)) => return,
@@ -995,16 +998,22 @@ impl Supervisor {
         outbox.keep_listed(&listed);
 
         let inv = &mut *held;
-        if inv.listed != listed {
-            inv.listed = listed;
-            inv.changed = true;
-        }
+        let listed_before = std::mem::replace(&mut inv.listed, listed);
+        inv.changed |= listed_before != inv.listed;
+        let stopping = self.supervising.lock().phase.as_deref() == Some("stopping");
         inv.answered.retain(|s| inv.listed.contains(s));
         let queued = std::mem::take(&mut inv.queued);
         inv.queued = queued.into_iter().filter(|i| inv.wants(&i.session)).collect();
         let mut unreadable = Vec::new();
         for invitation in invited {
             match invitation {
+                // Served here while the deployer waits for the runtime to stop. A capture that an earlier answer from the
+                // leader listed is left alone, because that runtime may be filling it.
+                crate::heartbeat::Invited::Readable(invitation)
+                    if stopping && invitation.reads_source_itself() && !listed_before.contains(&invitation.session) =>
+                {
+                    self.serve_here(*invitation);
+                }
                 crate::heartbeat::Invited::Readable(invitation) => {
                     if inv.wants(&invitation.session) && !inv.queued.iter().any(|q| q.session == invitation.session) {
                         inv.queued.push(*invitation);
@@ -1445,6 +1454,7 @@ impl Supervisor {
             Slot::Vacant(_) => return slot,
             Slot::Running { handle, inbox, .. } | Slot::Blocked { handle, inbox } => (handle, inbox),
         };
+        self.phase("stopping");
         match self.end(handle, &inbox) {
             Ok(vacant) => {
                 self.retired(&inbox);
@@ -1600,7 +1610,6 @@ impl Supervisor {
         }
         if let Slot::Running { handle, .. } = &slot {
             tracing::info!(name: "restarting", target: "processes", subject = %handle.commit, "restarting the deployment");
-            self.phase("stopping");
             slot = self.stop(slot);
         }
         s.acted = None;
@@ -1650,9 +1659,6 @@ impl Supervisor {
 
         // Nothing may start while something might still be consuming, so the old runtime is confirmed dead
         // before the new one is asked to exist.
-        if matches!(slot, Slot::Running { .. }) {
-            self.phase("stopping");
-        }
         match self.stop(slot) {
             // A process asked to end while the old runtime stopped starts nothing it would only stop again.
             Slot::Vacant(vacant) if self.exiting() => Slot::Vacant(vacant),
@@ -1771,6 +1777,7 @@ impl Supervisor {
             group_id: self.config.group_id.clone(),
             thread_limit: self.config.thread_limit,
             memory: self.config.memory,
+            memory_weights: self.config.memory_weights,
             heartbeat_interval: self.heartbeat_interval(),
             worker_id: self.worker_id.clone(),
             // Only what this commit quotes. A runtime is not handed credentials its own bundle does not name,
@@ -1990,10 +1997,7 @@ impl Supervisor {
     /// that is ending anyway.
     fn end_for_exit(&self, slot: Slot) -> ! {
         let _held = match slot {
-            running @ Slot::Running { .. } => {
-                self.phase("stopping");
-                self.stop(running)
-            }
+            running @ Slot::Running { .. } => self.stop(running),
             slot => slot,
         };
         self.phase("stopped");
@@ -2055,6 +2059,12 @@ impl Supervisor {
                 true
             }
         }
+    }
+
+    /// Serves a capture in this process. The caller holds the invitations lock.
+    fn serve_here(&self, invitation: crate::heartbeat::CaptureInvitation) {
+        let secrets = self.secrets.lock().clone();
+        serve_capture(&self.captures, invitation, &self.registry, &secrets);
     }
 
     /// Hand each waiting invitation to the runtime, or serve it here when none is running. A worker with nothing
@@ -2132,10 +2142,7 @@ impl Supervisor {
                         wedged = true;
                     }
                 }
-                None => {
-                    let secrets = self.secrets.lock().clone();
-                    serve_capture(&self.captures, invitation, &self.registry, &secrets);
-                }
+                None => self.serve_here(invitation),
             }
         }
         if !requeue.is_empty() {
@@ -2181,21 +2188,10 @@ impl Supervisor {
                         return false;
                     };
                     if plan.iter().any(|(_, offer)| *offer == Offer::Grant) {
-                        assignments.fetching = Some(assignments.epoch);
-                        self.fetch_ledgers(assignments.epoch, plan);
+                        assignments.fetching = self.fetch_ledgers(assignments.epoch, plan);
                         return false;
                     }
-                    plan.into_iter()
-                        .map(|(assignment, offer)| {
-                            (
-                                assigned::Granted {
-                                    assignment,
-                                    ledger_file: None,
-                                },
-                                offer,
-                            )
-                        })
-                        .collect()
+                    plan
                 }
             };
             assignments.seq += 1;
@@ -2320,56 +2316,50 @@ impl Supervisor {
     /// Fetch the ledger of each source `plan` grants, on a thread of its own, and leave the frame for the deployer.
     /// A ledger that could not be fetched leaves its source kept rather than granted, and so offered again after its
     /// backoff. A frame whose epoch has moved on by the time it is ready is thrown away with its files.
-    fn fetch_ledgers(&self, epoch: u64, plan: Vec<(heartbeat::Assignment, Offer)>) {
+    ///
+    /// Returns the epoch it fetches for, or `None` when the thread did not start. The caller holds the lock on
+    /// `assignments`, so this must not take it.
+    fn fetch_ledgers(&self, epoch: u64, mut plan: Vec<(assigned::Granted, Offer)>) -> Option<u64> {
         let assignments = self.assignments.clone();
         let client = self.client.lock().clone();
         let dir = self.config.state_dir.join("ledgers");
-        let spawned =
-            std::thread::Builder::new()
-                .name("smeltr-ledger-fetch".to_string())
-                .spawn(move || {
-                    let frame: Vec<(assigned::Granted, Offer)> = plan
-                    .into_iter()
-                    .map(|(assignment, offer)| {
-                        if offer == Offer::Keep {
-                            return (assigned::Granted { assignment, ledger_file: None }, offer);
-                        }
-                        match fetch_ledger(&client, &dir, &assignment.key, epoch) {
-                            Ok(file) => (assigned::Granted { assignment, ledger_file: Some(file) }, offer),
-                            Err(e) => {
-                                tracing::warn!(
-                                    name: "ledger_not_fetched", target: "deploy",
-                                    subject = %assignment.key.source,
-                                    error = %e,
-                                    "could not fetch the ledger of a source the leader assigns to this worker, so it \
-                                     is not read until it is fetched"
-                                );
-                                // Offered all the same, so the backoff counts this try.
-                                (assigned::Granted { assignment, ledger_file: None }, offer)
-                            }
-                        }
-                    })
-                    .collect();
-                    let mut assigned = assignments.lock();
-                    if assigned.fetching == Some(epoch) {
-                        assigned.fetching = None;
+        let spawned = std::thread::Builder::new()
+            .name("smeltr-ledger-fetch".to_string())
+            .spawn(move || {
+                for (granted, _) in plan.iter_mut().filter(|(_, offer)| *offer == Offer::Grant) {
+                    match fetch_ledger(&client, &dir, &granted.assignment.key, epoch) {
+                        Ok(file) => granted.ledger_file = Some(file),
+                        // Offered all the same, so the backoff counts this try.
+                        Err(e) => tracing::warn!(
+                            name: "ledger_not_fetched", target: "deploy",
+                            subject = %granted.assignment.key.source,
+                            error = %e,
+                            "could not fetch the ledger of a source the leader assigns to this worker, so it is not \
+                             read until it is fetched"
+                        ),
                     }
-                    if assigned.epoch == epoch {
-                        assigned.fetched = Some((epoch, frame));
-                    } else {
-                        for (granted, _) in frame {
-                            granted.discard_ledger();
-                        }
+                }
+                let mut assigned = assignments.lock();
+                if assigned.fetching == Some(epoch) {
+                    assigned.fetching = None;
+                }
+                if assigned.epoch == epoch {
+                    assigned.fetched = Some((epoch, plan));
+                } else {
+                    for (granted, _) in plan {
+                        granted.discard_ledger();
                     }
-                });
+                }
+            });
         if let Err(e) = spawned {
             tracing::warn!(
                 name: "ledger_fetch_not_started", target: "deploy",
                 error = %e,
                 "could not start the thread that fetches ledgers, so the sources waiting on one are not read yet"
             );
-            self.assignments.lock().fetching = None;
+            return None;
         }
+        Some(epoch)
     }
 
     /// Hand the leader whatever captures a runtime finished. They arrive on the runtime's pipe and leave on the
@@ -2509,7 +2499,7 @@ fn committer_time(repo_dir: &Path, commit: &str) -> Result<i64, String> {
 /// anything is consumed, and the supervisor tries the latest target again.
 pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime) -> Result<Deployment, String> {
     let mut system = load_target(&spec.repo_dir, &spec.commit, &spec.group_id)?;
-    let (topology, broken) = system.compile_runnable();
+    let topology = system.compile_runnable();
     // What differs between the workers of a group, which the bundle they all run cannot say.
     let zone = crate::startup_config::worker_zone();
     for source in &mut system.topology.sources {
@@ -2532,13 +2522,13 @@ pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime
         spec.memory,
         spec.thread_limit,
         crate::startup_config::stated_memory_budget_bytes(),
+        spec.memory_weights,
     );
     tracing::debug!(name: "memory_fitted", target: "processes", columnar_bytes = fitted.columnar, "the deployment was sized to this worker's memory");
     process_memory_budget().set_limit(fitted.columnar);
     deploy(
         &system,
         Arc::new(topology),
-        &broken,
         spec.thread_limit,
         spec.heartbeat_interval,
         fitted,
@@ -2547,8 +2537,9 @@ pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime
     .map_err(|e| e.to_string())
 }
 
-/// The captures the supervisor serves itself, while no runtime runs. They are charged to the memory a runtime would
-/// otherwise be sized to, which is idle while none runs.
+/// The captures the supervisor serves itself, while no runtime runs or while the runtime stops. They are charged to the
+/// memory a runtime would otherwise be sized to. A stopping runtime still uses its own, so the two together can use
+/// more than that.
 fn own_captures(memory: usize) -> Arc<capture::session::Captures> {
     let captures = capture::session::Captures::default();
     captures.charge_to(
@@ -2677,6 +2668,7 @@ const BLOCKED_EXIT: i32 = 75;
 mod tests {
 
     use crate::core::id::DestId;
+    use crate::port::free_loopback;
     use crate::worker::deploy::reader_depth;
     use crate::worker::deploy::stop_deployment;
     use crate::worker::report::DEPLOY_LABEL;
@@ -2800,6 +2792,7 @@ mod tests {
             },
             dlq_of: std::collections::HashMap::from([(DestId::new(1), vec![DestId::new(2)])]),
             records: std::collections::HashMap::new(),
+            mappings: Default::default(),
             native_variants: Default::default(),
             payloads: std::collections::HashMap::new(),
             id_fields: Vec::new(),
@@ -3229,6 +3222,31 @@ mod tests {
         let held = supervisor.invitations.lock();
         let sessions: Vec<&str> = held.queued.iter().map(|i| i.session.as_str()).collect();
         assert_eq!(sessions, vec!["s1", "s2"], "a repeated invitation was queued again");
+    }
+
+    /// While a runtime stops, the deployer takes nothing from the queue. A new capture that reads its source itself is
+    /// still served at once. One that taps the deployment waits for the next runtime. So does one listed before the
+    /// stop, which the stopping runtime may be filling.
+    #[test]
+    fn a_capture_that_reads_its_source_itself_is_served_while_the_runtime_stops() {
+        let supervisor = supervisor_for(temp_dir("invitation-stopping"));
+        let reads_itself = |session: &str| {
+            crate::heartbeat::Invited::Readable(Box::new(crate::heartbeat::CaptureInvitation {
+                start: Some(crate::config_file::StartPositionDto::Earliest {}),
+                ..capture_invitation(session)
+            }))
+        };
+        supervisor.follow_captures(vec![reads_itself("before")]);
+
+        supervisor.phase("stopping");
+        for _ in 0..2 {
+            supervisor.follow_captures(vec![reads_itself("before"), invited("taps"), reads_itself("new")]);
+        }
+
+        assert!(supervisor.captures.holds("new"), "a new capture waited for the stop");
+        for waiting in ["before", "taps"] {
+            assert!(!supervisor.captures.holds(waiting), "{waiting} was served here");
+        }
     }
 
     /// The leader lists every capture it still wants on every answer, and wants nothing more of a session it leaves
@@ -4131,8 +4149,8 @@ mod tests {
             listed: vec![assignment_of("a", "c1")],
             ..Default::default()
         };
-        let offers = |plan: Option<Vec<(heartbeat::Assignment, Offer)>>| {
-            plan.map(|p| p.into_iter().map(|(h, o)| (h.key.source, o)).collect::<Vec<_>>())
+        let offers = |plan: Option<Vec<(assigned::Granted, Offer)>>| {
+            plan.map(|p| (p.into_iter().map(|(g, o)| (g.assignment.key.source, o))).collect::<Vec<_>>())
         };
         assert_eq!(
             offers(assignments.plan(&[], 0, t0)),
@@ -4293,6 +4311,24 @@ mod tests {
         supervisor.log_levels.restarted();
         assert!(!supervisor.route_log_levels(Some(&mut handle)));
         assert_eq!(frames(3).len(), 3, "a runtime that restarted is told again");
+    }
+
+    /// A setting that arrives while the one before it is being sent is sent too.
+    #[test]
+    fn a_setting_that_changes_while_it_is_sent_is_sent_again() {
+        static SETTING: Relayed<u32> = Relayed(Mutex::new((1, None)));
+        static SENT: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        fn send(_: &mut child::RuntimeHandle, value: u32) -> std::io::Result<()> {
+            SENT.lock().push(value);
+            // The leader's next answer, heard before the send returns.
+            SETTING.follow(&2);
+            Ok(())
+        }
+        let mut handle = dead_pipe_runtime(&Arc::new(child::RuntimeInbox::default()));
+        for _ in 0..3 {
+            assert!(!SETTING.route(Some(&mut handle), send, "the setting"));
+        }
+        assert_eq!(*SENT.lock(), [1, 2]);
     }
 
     #[test]
@@ -4582,11 +4618,7 @@ mod tests {
     #[test]
     fn a_fitted_deployment_reports_each_memory_part_by_what_it_is_and_whose() {
         let dir = repo("memory-parts");
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = free_loopback().port();
         let head = receiver_into_elasticsearch(&dir, port);
         let spec = child::StartSpec {
             state_dir: dir.clone(),
@@ -4595,6 +4627,7 @@ mod tests {
             group_id: "west".to_string(),
             thread_limit: 1,
             memory: 1024 * 1024 * 1024,
+            memory_weights: Default::default(),
             heartbeat_interval: Duration::from_secs(1),
             worker_id: "w1".to_string(),
             secrets: vec![],
@@ -4710,6 +4743,7 @@ mod tests {
             group_id: "west".to_string(),
             thread_limit: 1,
             memory: 4 << 30,
+            memory_weights: Default::default(),
             heartbeat_interval: Duration::from_secs(1),
             worker_id: "w1".to_string(),
             secrets: vec![],
@@ -4747,16 +4781,17 @@ mod tests {
         );
     }
 
-    /// Whatever is wrong with one source or destination is why it does not open, and the deployment starts: a pipeline's
-    /// error for the source feeding it, a certificate this worker lacks for the source serving it, and a credential it
-    /// lacks for the destination signing in with it.
+    /// Anything wrong with one source or destination keeps only it from opening, and the deployment still starts: a
+    /// setting a save would refuse, a pipeline's error for the source feeding it, a certificate this worker lacks for
+    /// the source serving it, and a credential it lacks for the destination signing in with it.
     #[test]
     fn what_is_wrong_with_a_source_or_a_destination_keeps_only_it_from_opening() {
         let dir = repo("one-part-broken");
         write(
             &dir,
             "groups/west/sources.json",
-            r#"[{"id":"broken","type":"metrics","bucketSeconds":1},
+            r#"[{"id":"unset","type":"kafka","brokers":"","topics":["t"],"groupId":"g"},
+                {"id":"broken","type":"metrics","bucketSeconds":1},
                 {"id":"receiver","type":"socketReceiver","framing":"syslog","port":1514,"allowFrom":["10.0.0.0/8"],"certificate":"rx"},
                 {"id":"works","type":"metrics","bucketSeconds":1}]"#,
         );
@@ -4791,6 +4826,7 @@ mod tests {
             group_id: "west".to_string(),
             thread_limit: 1,
             memory: 4 << 30,
+            memory_weights: Default::default(),
             heartbeat_interval: Duration::from_secs(1),
             worker_id: "w1".to_string(),
             secrets: vec![],
@@ -4818,15 +4854,19 @@ mod tests {
                     && matches!(s.value, crate::metrics::MetricValue::Gauge(v) if v == 0.0)
             })
         };
-        while (errors().iter().flatten().count() < 2 || !destination_down()) && Instant::now() < deadline {
+        while (errors().iter().flatten().count() < 3 || !destination_down()) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
         let (errors, destination_down) = (errors(), destination_down());
         stop_deployment(deployment);
         assert!(destination_down, "the destination lacks its credential");
-        let [Some(broken), Some(receiver), None] = &errors[..] else {
-            panic!("only the two that cannot open report an error: {errors:?}")
+        let [Some(unset), Some(broken), Some(receiver), None] = &errors[..] else {
+            panic!("only the three that cannot open report an error: {errors:?}")
         };
+        assert!(
+            unset.contains("source \"unset\"") && unset.contains("brokers"),
+            "{unset}"
+        );
         assert!(
             broken.contains("pipeline Bad, step s") && broken.contains("nope"),
             "{broken}"
@@ -4983,6 +5023,67 @@ mod tests {
         assert_eq!(fetches.load(Ordering::SeqCst), 2, "the regrant fetched no ledger");
     }
 
+    /// A worker that cannot start the thread that fetches ledgers offers the source again on a later turn. The limit
+    /// on memory that stops the thread is the whole process's, so this test needs a process of its own, as nextest
+    /// gives it.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_ledger_fetch_that_cannot_start_is_tried_again() {
+        /// Less than a thread's stack, and enough for what else runs here to allocate.
+        const LEFT: u64 = 1 << 20;
+        let limit_memory = |soft: Option<u64>| {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: `limit` is a valid `rlimit` for the call to fill.
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut limit) }, 0);
+            limit.rlim_cur = soft.unwrap_or(limit.rlim_max);
+            // SAFETY: `limit` is a valid `rlimit`.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) }, 0);
+        };
+        let dir = temp_dir("ledger-fetch-not-started");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("frames");
+        let mut handle = recording_runtime(&file, &Arc::new(child::RuntimeInbox::default()));
+        let supervisor = supervisor_for(dir.join("supervisor"));
+        supervisor.follow_assignments(vec![assignment_of("a", "c1")]);
+
+        // Freed at once, for the allocator to hand out again while the limit lets it take no more.
+        let set_aside = || drop(std::hint::black_box(vec![1u8; 4 << 20]));
+        let (routed, turn) = std::sync::mpsc::channel();
+        let (ready, is_ready) = std::sync::mpsc::channel();
+        let (limited, go) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            set_aside();
+            ready.send(()).unwrap();
+            go.recv().unwrap();
+            let wedged = supervisor.route_assignments(Some(&mut handle));
+            routed.send((wedged, supervisor, handle)).ok();
+        });
+        is_ready.recv().unwrap();
+        set_aside();
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let held = (status.lines().find_map(|l| l.strip_prefix("VmSize:")))
+            .and_then(|l| l.trim().strip_suffix(" kB")?.parse::<u64>().ok())
+            .expect("the memory this process has");
+        limit_memory(Some(held * 1024 + LEFT));
+        // A thread that ended leaves its stack for the next one, so those are taken first.
+        while std::thread::Builder::new().spawn(std::thread::park).is_ok() {}
+        limited.send(()).unwrap();
+        let turn = turn.recv_timeout(RUNTIME_WRITES_WITHIN);
+        limit_memory(None);
+
+        let (wedged, supervisor, mut handle) = turn.expect("the turn deadlocked");
+        assert!(!wedged);
+        assert_eq!(
+            supervisor.assignments.lock().fetching,
+            None,
+            "a fetch that never started is waited for"
+        );
+        routed_until(&supervisor, &mut handle, &file, 1);
+    }
+
     /// Returns a supervisor that trusts no authority yet, with its git copy of the leader's roots at the path
     /// `git_roots` gives from the state directory.
     fn trusting_nothing_yet(name: &str, git_roots: impl FnOnce(&Path) -> PathBuf) -> Supervisor {
@@ -5050,6 +5151,7 @@ mod tests {
                 group_id: "g".to_string(),
                 thread_limit: 1,
                 memory: 4 << 30,
+                memory_weights: Default::default(),
                 state_dir,
                 enrollment_code: None,
                 stop_after_unreachable_secs: None,
