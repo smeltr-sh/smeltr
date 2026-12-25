@@ -1226,11 +1226,11 @@ export class DemoLeader {
 
   /** `name`'s change renamed, as `git::retitle_change` renames it: whoever opened it still did. */
   private retitle(name: string, req: { title?: string; description?: string }): Answer {
-    const title = (req.title ?? '').trim();
-    const description = (req.description ?? '').trim();
-    if (!title) return refused(422, [bareError(NO_TITLE)]);
     const found = this.reviewed(name, true);
     if ('refusal' in found) return found.refusal;
+    const title = (req.title ?? found.change.title).trim();
+    const description = (req.description ?? found.change.description).trim();
+    if (!title) return refused(422, [bareError(NO_TITLE)]);
     Object.assign(found.change, { title, description, updated: Math.floor(this.now() / 1000) });
     return this.marked(found.branch, { kind: 'renamed', title, description });
   }

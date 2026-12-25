@@ -727,9 +727,15 @@ describe('DemoLeader', () => {
     const renamed = await leader.answer(
       'PATCH',
       at('/api/branches/mine'),
-      JSON.stringify({ title: 'Fix the feed', description: 'Why' }),
+      JSON.stringify({ title: 'Fix the feed' }),
     );
     expect(renamed.body).toMatchObject({ ok: true });
+    const detail = await leader.answer('GET', at('/api/branches/mine/timeline'), null);
+    expect((detail.body as { events: unknown[] }).events.at(-1)).toMatchObject({
+      kind: 'renamed',
+      title: 'Fix the feed',
+      description: 'Why',
+    });
     const anchor = { kind: 'object', area: 'network', section: 'sources', objectId: 'fw' };
     await post('comments', { body: 'Is this topic right?', anchor });
     const timeline = async () =>
