@@ -37311,7 +37311,7 @@
     },
     "/api/settings/tls": {
       "get": {
-        "description": "`authority` is what a worker needs to verify the leader, and `served` is the certificate that the leader serves. `source` is `own` for one the leader issued, `upload` for one you added, or `acme` for one it ordered. `unserved` says why the leader cannot serve the certificate you chose. `rotation` is there while the leader moves to another authority, and its `workers` says which workers hold that authority.\n\nIf `servingTls` is false, the leader serves plain HTTP and has no certificate to show.",
+        "description": "`authority` is what a worker needs to verify the leader, and `served` is the certificate that the leader serves. `source` is `own` for the certificate `leader`, `acme` for one the leader ordered, or `upload` for any other. `unserved` says why the leader cannot serve the certificate you chose. `rotation` is there while the leader moves to another authority, and its `workers` says which workers hold that authority.\n\nIf `servingTls` is false, the leader serves plain HTTP and has no certificate to show.",
         "parameters": [],
         "responses": {
           "200": {
@@ -38019,7 +38019,7 @@
         "x-smeltr-query": null
       },
       "put": {
-        "description": "This saves the settings and orders nothing. To order now, use `POST /api/settings/tls/acme/order`. While `enabled` is true, the leader renews the certificate it ordered.\n\n`directory` is the authority's directory URL. `challenge` is how the authority checks each of the `names`. For `tls-alpn-01`, port 443 of each name must reach the leader. For `http-01`, port 80 of each name must reach the leader. For `dns-01`, nothing has to reach the leader, but `cloudflareToken` must be an API token that can edit the DNS zones of the names.\n\nSet `authority` to the root of a private authority, as PEM. Set `eabKeyId` and `eabHmac` if the authority gave them to you. If you leave out `eabHmac`, the stored one is kept, unless you change `directory` or `eabKeyId`. If you leave out `cloudflareToken`, the stored one is kept. To remove either, send it empty. If you leave out `dnsProvider`, the stored one is kept. Every other optional field that you leave out goes back to its default, so `names` becomes empty.",
+        "description": "This saves the settings and orders nothing. To order now, use `POST /api/settings/tls/acme/order`. While `enabled` is true, the leader renews the certificate it ordered.\n\n`directory` is the authority's directory URL. `challenge` is how the authority checks each of the `names`. For `tls-alpn-01`, port 443 of each name must reach the leader. For `http-01`, port 80 of each name must reach the leader. For `dns-01`, nothing has to reach the leader, but `cloudflareToken` must be an API token that can edit the DNS zones of the names. `keyType` cannot be `mldsa87`.\n\nSet `authority` to the root of a private authority, as PEM. Set `eabKeyId` and `eabHmac` if the authority gave them to you. If you leave out `eabHmac`, the stored one is kept, unless you change `directory` or `eabKeyId`. If you leave out `cloudflareToken`, the stored one is kept. To remove either, send it empty. If you leave out `dnsProvider`, the stored one is kept. Every other optional field that you leave out goes back to its default, so `names` becomes empty.",
         "parameters": [],
         "requestBody": {
           "content": {

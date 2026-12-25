@@ -74,8 +74,6 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
         ));
     let routes = compose(state.clone(), stateful);
 
-    // Account administration needs `State<Auth>` of its own, so it is here rather than on the route list. It must be
-    // inside the gate, so the `route_layer` below covers it.
     let people = listed_with_auth()
         .router
         .route(
