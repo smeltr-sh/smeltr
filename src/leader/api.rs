@@ -66,15 +66,6 @@ const BODY_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
 /// the GUI for any path that is not an API route. `certificates` is `None` on a leader serving plain HTTP.
 pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certificates::Tls>>) -> Router {
     let stateful = admin_router()
-        .route("/api/captures", post(capture::start_capture))
-        .route(
-            "/api/captures/{session}",
-            get(capture::capture_status).delete(capture::discard_capture),
-        )
-        .route("/api/captures/{session}/stop", post(capture::stop_capture))
-        .route("/api/captures/{session}/records", get(capture::capture_records))
-        .route("/api/captures/mine", get(capture::my_capture))
-        .route("/api/captures/paste", post(capture::hold_paste))
         .layer(axum::extract::DefaultBodyLimit::max(PEOPLE_BODY_LIMIT))
         .route_layer(axum::middleware::from_fn_with_state(
             auth.clone(),
@@ -82,55 +73,48 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
         ));
     let routes = compose(state.clone(), stateful);
 
-    let people = Router::new().route(
-        "/api/areas/{area}/files/{*path}",
-        get(config::get_file).put(config::put_file).delete(config::delete_file),
-    );
-
-    // Account administration needs `State<Auth>` of its own, so it is merged here rather than declared with the
-    // config routes above -- and it must be inside the gate, which is what `route_layer` below covers.
-    let people = people.merge(
-        Router::new()
-            .route(
-                "/api/accounts",
-                get(accounts::list_accounts).post(accounts::create_account),
-            )
-            .route(
-                "/api/accounts/{id}",
-                patch(accounts::patch_account).delete(accounts::delete_account),
-            )
-            .route("/api/accounts/{id}/reset-password", post(accounts::reset_password))
-            .route("/api/accounts/{id}/revoke-sessions", post(accounts::revoke_sessions))
-            .route("/api/accounts/{id}/keys", post(key_accounts::create_key))
-            .route("/api/accounts/{id}/keys/{key}", delete(key_accounts::revoke_key))
-            .route(
-                "/api/me/agent-permissions",
-                get(agents::get_permissions).put(agents::put_permissions),
-            )
-            .route(
-                "/api/me/agent-instructions",
-                get(agents::get_instructions).put(agents::put_instructions),
-            )
-            .route("/api/roles", get(roles::list_roles))
-            .route("/api/roles/{name}", put(roles::put_role).delete(roles::delete_role))
-            .route(
-                "/api/settings/sessions",
-                get(accounts::get_session_settings).put(accounts::put_session_settings),
-            )
-            .route("/api/settings/oidc", get(oidc::get_settings).put(oidc::put_settings))
-            .route(
-                "/api/settings/agent",
-                get(agents::get_settings).put(agents::put_settings),
-            )
-            .route("/api/agent/models", get(chat::models))
-            .route("/api/agent/web-page", get(agents::web_page))
-            .route("/api/agent/conversations", get(chat::list).post(chat::start))
-            .route("/api/agent/conversations/{id}", get(chat::read).delete(chat::delete))
-            .route("/api/agent/conversations/{id}/messages", post(chat::add_message))
-            .route("/api/agent/conversations/{id}/stop", post(chat::stop))
-            .route("/api/agent/conversations/{id}/context", post(chat::context))
-            .with_state(auth.clone()),
-    );
+    // Account administration needs `State<Auth>` of its own, so it is here rather than on the route list. It must be
+    // inside the gate, so the `route_layer` below covers it.
+    let people = Router::new()
+        .route(
+            "/api/accounts",
+            get(accounts::list_accounts).post(accounts::create_account),
+        )
+        .route(
+            "/api/accounts/{id}",
+            patch(accounts::patch_account).delete(accounts::delete_account),
+        )
+        .route("/api/accounts/{id}/reset-password", post(accounts::reset_password))
+        .route("/api/accounts/{id}/revoke-sessions", post(accounts::revoke_sessions))
+        .route("/api/accounts/{id}/keys", post(key_accounts::create_key))
+        .route("/api/accounts/{id}/keys/{key}", delete(key_accounts::revoke_key))
+        .route(
+            "/api/me/agent-permissions",
+            get(agents::get_permissions).put(agents::put_permissions),
+        )
+        .route(
+            "/api/me/agent-instructions",
+            get(agents::get_instructions).put(agents::put_instructions),
+        )
+        .route("/api/roles", get(roles::list_roles))
+        .route("/api/roles/{name}", put(roles::put_role).delete(roles::delete_role))
+        .route(
+            "/api/settings/sessions",
+            get(accounts::get_session_settings).put(accounts::put_session_settings),
+        )
+        .route("/api/settings/oidc", get(oidc::get_settings).put(oidc::put_settings))
+        .route(
+            "/api/settings/agent",
+            get(agents::get_settings).put(agents::put_settings),
+        )
+        .route("/api/agent/models", get(chat::models))
+        .route("/api/agent/web-page", get(agents::web_page))
+        .route("/api/agent/conversations", get(chat::list).post(chat::start))
+        .route("/api/agent/conversations/{id}", get(chat::read).delete(chat::delete))
+        .route("/api/agent/conversations/{id}/messages", post(chat::add_message))
+        .route("/api/agent/conversations/{id}/stop", post(chat::stop))
+        .route("/api/agent/conversations/{id}/context", post(chat::context))
+        .with_state(auth.clone());
 
     // Merged after the limit, so a caller nobody knows cannot send a large body.
     let people = people

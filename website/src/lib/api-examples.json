@@ -667,6 +667,7 @@
     "iceberg": false,
     "ok": true,
     "partitionedBy": {},
+    "unsortedTable": false,
     "upstream": [
       {
         "area": "east",
@@ -795,36 +796,50 @@
   },
   "GET /api/captures/mine": {
     "capture": {
-      "done": true,
+      "destination": "archive",
+      "done": false,
       "ended": [],
-      "maxMatches": 1,
-      "pasted": true,
-      "records": 1,
+      "maxMatches": 100,
+      "records": 2,
       "revision": 1,
-      "secondsLeft": 0,
+      "secondsLeft": 29,
       "session": "3b47dd3c7c5252e5",
-      "stopped": true,
+      "stopped": false,
       "truncated": false,
-      "waitingOn": [],
-      "workers": []
+      "waitingOn": [
+        "worker-1"
+      ],
+      "workers": [
+        {
+          "state": "filling",
+          "worker": "worker-1"
+        }
+      ]
     },
     "errors": [],
     "ok": true
   },
   "GET /api/captures/{session}": {
     "capture": {
-      "done": true,
+      "destination": "archive",
+      "done": false,
       "ended": [],
-      "maxMatches": 1,
-      "pasted": true,
-      "records": 1,
+      "maxMatches": 100,
+      "records": 2,
       "revision": 1,
-      "secondsLeft": 0,
+      "secondsLeft": 29,
       "session": "3b47dd3c7c5252e5",
-      "stopped": true,
+      "stopped": false,
       "truncated": false,
-      "waitingOn": [],
-      "workers": []
+      "waitingOn": [
+        "worker-1"
+      ],
+      "workers": [
+        {
+          "state": "filling",
+          "worker": "worker-1"
+        }
+      ]
     },
     "errors": [],
     "ok": true
@@ -832,8 +847,8 @@
   "GET /api/captures/{session}/records": {
     "columns": [
       {
-        "name": "...",
-        "type": "variant"
+        "name": "host",
+        "type": "str"
       }
     ],
     "errors": [],
@@ -843,10 +858,9 @@
     "rows": [
       {
         "values": [
-          {
-            "_raw": "test"
-          }
-        ]
+          "web01"
+        ],
+        "worker": "worker-1"
       }
     ]
   },
@@ -1926,18 +1940,25 @@
   },
   "POST /api/captures/{session}/stop": {
     "capture": {
+      "destination": "archive",
       "done": true,
       "ended": [],
-      "maxMatches": 1,
-      "pasted": true,
-      "records": 1,
+      "maxMatches": 100,
+      "records": 2,
       "revision": 1,
-      "secondsLeft": 0,
+      "secondsLeft": 29,
       "session": "3b47dd3c7c5252e5",
       "stopped": true,
       "truncated": false,
-      "waitingOn": [],
-      "workers": []
+      "waitingOn": [
+        "worker-1"
+      ],
+      "workers": [
+        {
+          "state": "filling",
+          "worker": "worker-1"
+        }
+      ]
     },
     "errors": [],
     "ok": true

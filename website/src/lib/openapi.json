@@ -430,6 +430,25 @@
         ],
         "type": "object"
       },
+      "AnswerAvroField": {
+        "properties": {
+          "avroType": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "suggested": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "avroType",
+          "suggested"
+        ],
+        "type": "object"
+      },
       "AnswerBindDto": {
         "oneOf": [
           {
@@ -557,6 +576,164 @@
         "required": [
           "columns",
           "rows"
+        ],
+        "type": "object"
+      },
+      "AnswerCaptureEnd": {
+        "oneOf": [
+          {
+            "enum": [
+              "matches",
+              "bytes",
+              "deadline"
+            ],
+            "type": "string"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "failed": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "failed"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "AnswerCaptureStatus": {
+        "properties": {
+          "avro": {
+            "items": {
+              "$ref": "#/components/schemas/AnswerAvroField"
+            },
+            "type": "array"
+          },
+          "destination": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "ended": {
+            "items": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "$ref": "#/components/schemas/AnswerCaptureEnd"
+                }
+              ],
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "hostKey": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnswerHostKey"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "maxMatches": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pasted": {
+            "type": "boolean"
+          },
+          "records": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "secondsLeft": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session": {
+            "type": "string"
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sql": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnswerSqlRun"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "stopped": {
+            "type": "boolean"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "waitingOn": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "workers": {
+            "items": {
+              "$ref": "#/components/schemas/AnswerCaptureWorker"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "session",
+          "done",
+          "stopped",
+          "maxMatches",
+          "workers",
+          "records",
+          "revision",
+          "ended",
+          "secondsLeft",
+          "waitingOn",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "AnswerCaptureWorker": {
+        "properties": {
+          "state": {
+            "$ref": "#/components/schemas/AnswerWorkerState"
+          },
+          "worker": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "worker",
+          "state"
         ],
         "type": "object"
       },
@@ -2754,6 +2931,21 @@
           "by",
           "since",
           "rolledBack"
+        ],
+        "type": "object"
+      },
+      "AnswerHostKey": {
+        "properties": {
+          "fingerprint": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "fingerprint"
         ],
         "type": "object"
       },
@@ -9178,6 +9370,36 @@
         "minimum": 0,
         "type": "integer"
       },
+      "AnswerSqlColumn": {
+        "properties": {
+          "databaseType": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "suggested": {
+            "type": "string"
+          },
+          "table": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "unique": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "databaseType",
+          "suggested",
+          "unique"
+        ],
+        "type": "object"
+      },
       "AnswerSqlFieldDto": {
         "additionalProperties": false,
         "properties": {
@@ -9295,6 +9517,30 @@
           }
         ]
       },
+      "AnswerSqlRun": {
+        "properties": {
+          "columns": {
+            "items": {
+              "$ref": "#/components/schemas/AnswerSqlColumn"
+            },
+            "type": "array"
+          },
+          "verdict": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnswerSqlVerdict"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "columns"
+        ],
+        "type": "object"
+      },
       "AnswerSqlSourceDto": {
         "properties": {
           "batch": {
@@ -9397,6 +9643,57 @@
           "disable"
         ],
         "type": "string"
+      },
+      "AnswerSqlVerdict": {
+        "oneOf": [
+          {
+            "properties": {
+              "indexes": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "rows": {
+                "default": 0,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": {
+                "const": "indexed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "rows"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "relation": {
+                "type": "string"
+              },
+              "rows": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": {
+                "const": "fullScan",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "relation",
+              "rows"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "AnswerStallAfter": {
         "format": "uint64",
@@ -11298,6 +11595,14 @@
           "threads"
         ],
         "type": "object"
+      },
+      "AnswerWorkerState": {
+        "enum": [
+          "waiting",
+          "filling",
+          "answered"
+        ],
+        "type": "string"
       },
       "AnswerWorkerStatus": {
         "oneOf": [
@@ -18588,6 +18893,421 @@
         "x-smeltr-query": "branch: string"
       }
     },
+    "/api/areas/{area}/files/{path}": {
+      "delete": {
+        "description": "Name a work branch in `branch`. Main cannot be edited directly. Only a file that `GET /api/areas/{area}/unreadable` lists for the branch can be deleted this way, and only if its `deletable` is true.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "area",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "branch",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-smeltr-base-commit",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "commit": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "conflict": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerConflict2"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "commit": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "conflict": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerConflict2"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Delete a configuration file that cannot be read",
+        "x-smeltr-access": "Editor in this area",
+        "x-smeltr-body": null,
+        "x-smeltr-query": "branch: string"
+      },
+      "get": {
+        "description": "`GET /api/areas/{area}/unreadable` lists these files. Leave out `shared/`, or `groups/` and the worker group's ID, from the start of the path. For `groups/east/pipelines/broken.json`, `area` is `east` and `path` is `pipelines/broken.json`. For a file under `shared/`, `area` is `shared`, even if a worker group's list names it. Any other file is refused with 404. Leave out `branch` to read main. To repair the file, use PUT on the same path.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "area",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "branch",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "commit": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "path": {
+                      "type": "string"
+                    },
+                    "text": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "path",
+                    "text"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "commit": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "path": {
+                      "type": "string"
+                    },
+                    "text": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Read a configuration file that cannot be read as configuration",
+        "x-smeltr-access": "Viewer in this area",
+        "x-smeltr-body": null,
+        "x-smeltr-query": "branch?: string"
+      },
+      "put": {
+        "description": "Name a work branch in `branch`. Main cannot be edited directly. Send the whole corrected file in `text`. Only a file that `GET /api/areas/{area}/unreadable` lists for the branch can be repaired this way. The file is saved even if it still cannot be read, so read that list again afterwards.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "area",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "branch",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-smeltr-base-commit",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "text"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "commit": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "conflict": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerConflict2"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "commit": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "conflict": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerConflict2"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Repair a configuration file that cannot be read",
+        "x-smeltr-access": "Editor in this area",
+        "x-smeltr-body": "{\n  \"text\": string\n}",
+        "x-smeltr-query": "branch: string"
+      }
+    },
     "/api/areas/{area}/grok-patterns": {
       "put": {
         "description": "Name a work branch in `branch`. Main cannot be edited directly. Send every pattern that the area should have; any omitted patterns will be removed. Start from `config.grokPatterns` in `GET /api/areas/{area}`. The save goes through even if it breaks something, and `errors` then says what is broken.",
@@ -21807,6 +22527,12 @@
                       },
                       "type": "array"
                     },
+                    "sort_fields": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
                     "stage": {
                       "type": [
                         "string",
@@ -21961,6 +22687,12 @@
                           }
                         ],
                         "type": "array"
+                      },
+                      "type": "array"
+                    },
+                    "sort_fields": {
+                      "items": {
+                        "type": "string"
                       },
                       "type": "array"
                     },
@@ -26195,6 +26927,9 @@
                       },
                       "type": "object"
                     },
+                    "unsortedTable": {
+                      "type": "boolean"
+                    },
                     "upstream": {
                       "items": {
                         "$ref": "#/components/schemas/AnswerConnected"
@@ -26211,6 +26946,7 @@
                     "drawnIn",
                     "iceberg",
                     "delta",
+                    "unsortedTable",
                     "partitionedBy",
                     "dataStreams"
                   ],
@@ -26270,6 +27006,9 @@
                         "uniqueItems": true
                       },
                       "type": "object"
+                    },
+                    "unsortedTable": {
+                      "type": "boolean"
                     },
                     "upstream": {
                       "items": {
@@ -26685,7 +27424,7 @@
         "x-smeltr-query": null
       },
       "patch": {
-        "description": "The change must be open for review. The request replaces both fields. If you leave out `description`, the change has no description. When the change deploys, its commit on main has this title and description.",
+        "description": "The change must be open for review. A field that you leave out stays as it is. To remove the description, send an empty `description`. When the change deploys, its commit on main has the change's title and description.",
         "parameters": [
           {
             "in": "path",
@@ -26703,16 +27442,18 @@
                 "additionalProperties": false,
                 "properties": {
                   "description": {
-                    "default": "",
-                    "type": "string"
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   },
                   "title": {
-                    "type": "string"
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
-                "required": [
-                  "title"
-                ],
                 "type": "object"
               }
             }
@@ -26836,9 +27577,9 @@
             "session": []
           }
         ],
-        "summary": "Change the title and description of a change",
+        "summary": "Change the title or description of a change",
         "x-smeltr-access": "Editor in every area the change touches",
-        "x-smeltr-body": "{\n  \"description\"?: string = \"\",\n  \"title\": string\n}",
+        "x-smeltr-body": "{\n  \"description\"?: string,\n  \"title\"?: string\n}",
         "x-smeltr-query": null
       }
     },
@@ -28575,6 +29316,866 @@
         ],
         "summary": "Read a change's comments, reviews and saves",
         "x-smeltr-access": "Viewer in every area the change touches",
+        "x-smeltr-body": null,
+        "x-smeltr-query": null
+      }
+    },
+    "/api/captures": {
+      "post": {
+        "description": "Set `group` to the ID of a worker group, and set either `source` or `destination`. You need Viewer in that worker group. `destination` is the ID of a deployed destination. `source` is a whole source, in the form that `GET /api/areas/{area}` lists in `config.sources`. It does not have to be saved or deployed.\n\nTo capture only some records, set `filter` to an expression. For a Kafka or Event Hubs source, `start` says where to start reading. Leave it out to capture only new records. To capture what a receiver gets before it is split into records, set `raw` to true and leave out `filter`.\n\nThe capture ends when it has `maxMatches` records, when `deadlineSecs` have passed, or when every worker has stopped. A worker stops when the records it sent reach `maxBytes`. `maxMatches` is 100 records by default and 1000 at most. `maxBytes` is 8 MiB by default and 64 MiB at most. `deadlineSecs` is 30 seconds by default and 300 at most. If you send a higher value, the leader uses the maximum, and the answer says which limits apply.\n\nPoll `GET /api/captures/{session}` until `done` is true. Your account has one capture at a time, so a new capture replaces the last one, even if it is still running.",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "deadlineSecs": {
+                    "default": null,
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "destination": {
+                    "default": null,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "filter": {
+                    "default": null,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "group": {
+                    "type": "string"
+                  },
+                  "maxBytes": {
+                    "default": null,
+                    "format": "uint",
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "maxMatches": {
+                    "default": null,
+                    "format": "uint",
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "raw": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "source": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/SourceDto"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null
+                  },
+                  "start": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/StartPositionDto"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null
+                  }
+                },
+                "required": [
+                  "group"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "deadlineSecs": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "maxBytes": {
+                      "format": "uint",
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "maxMatches": {
+                      "format": "uint",
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "session": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "deadlineSecs": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "maxBytes": {
+                      "format": "uint",
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "maxMatches": {
+                      "format": "uint",
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "session": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Capture live records from a source or a destination",
+        "x-smeltr-access": "Viewer in at least one area",
+        "x-smeltr-body": "{\n  \"deadlineSecs\"?: integer,\n  \"destination\"?: string,\n  \"filter\"?: string,\n  \"group\": string,\n  \"maxBytes\"?: integer,\n  \"maxMatches\"?: integer,\n  \"raw\"?: boolean = false,\n  \"source\"?: Source,\n  \"start\"?: StartPosition\n}",
+        "x-smeltr-query": null
+      }
+    },
+    "/api/captures/mine": {
+      "get": {
+        "description": "Use this if you no longer have the capture's session ID. If your account has no capture, `capture` is left out.",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "capture": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerCaptureStatus"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "capture": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerCaptureStatus"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Read your account's capture",
+        "x-smeltr-access": "Viewer in at least one area",
+        "x-smeltr-body": null,
+        "x-smeltr-query": null
+      }
+    },
+    "/api/captures/paste": {
+      "post": {
+        "description": "Send up to 1000 JSON objects in `records`. Set `group` to the ID of a worker group, or to `shared`. You need Viewer there. If the records stand for a source, set `source` to its ID. To preview the records, send the answer's `capture.session` as `capture` in the preview. This replaces your account's capture, even if it is still running.",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "group": {
+                    "type": "string"
+                  },
+                  "records": {
+                    "items": {
+                      "additionalProperties": true,
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "source": {
+                    "default": null,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "group",
+                  "records"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "capture": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerCaptureStatus"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "capture": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerCaptureStatus"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Use your own records as a capture",
+        "x-smeltr-access": "Viewer in at least one area",
+        "x-smeltr-body": "{\n  \"group\": string,\n  \"records\": object[],\n  \"source\"?: string\n}",
+        "x-smeltr-query": null
+      }
+    },
+    "/api/captures/{session}": {
+      "delete": {
+        "description": "You cannot undo this. To keep the records, save them with `POST /api/areas/{area}/samples` first.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Discard a capture and its records",
+        "x-smeltr-access": "Viewer in at least one area",
+        "x-smeltr-body": null,
+        "x-smeltr-query": null
+      },
+      "get": {
+        "description": "Poll this until `done` is true. `records` is how many records the capture has. `waitingOn` lists the workers that have not finished yet, and `ended` says why each of the others stopped. If `truncated` is true, the combined records exceeded 64 MiB, and the leader dropped the rest.\n\nThen read the records with `GET /api/captures/{session}/records`, or save them with `POST /api/areas/{area}/samples`. Do this soon, because the leader drops a finished capture that nobody has read for 20 minutes, and every capture 12 hours after it started. It can drop the oldest captures earlier to make room for a new one. A dropped capture answers 404.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "capture": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerCaptureStatus"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "capture": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerCaptureStatus"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Read a capture's progress",
+        "x-smeltr-access": "Viewer in at least one area",
+        "x-smeltr-body": null,
+        "x-smeltr-query": null
+      }
+    },
+    "/api/captures/{session}/records": {
+      "get": {
+        "description": "The records are a table. A column that has a `value` has that value in every row, and the rows leave it out. A row's `values` are for the other columns, in order.\n\nTo read only the new rows of a running capture, set `after` to how many rows you have, and set `order` to the `order` of the last answer. If the answer's `from` is 0, replace the rows you have. Otherwise add the new rows to them. Match the columns by `name`, because the columns, and which of them have a `value`, can differ between answers.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "order",
+            "required": false,
+            "schema": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "columns": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerColumn"
+                      },
+                      "type": "array"
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "from": {
+                      "format": "uint",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "order": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "rows": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerRow"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "columns",
+                    "rows",
+                    "from",
+                    "order"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "columns": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerColumn"
+                      },
+                      "type": "array"
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "from": {
+                      "format": "uint",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "order": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "rows": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerRow"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Read a capture's records",
+        "x-smeltr-access": "Viewer in at least one area",
+        "x-smeltr-body": null,
+        "x-smeltr-query": "after?: integer = 0, order?: integer"
+      }
+    },
+    "/api/captures/{session}/stop": {
+      "post": {
+        "description": "You can then read the records, save them as a sample or use them in a preview. A capture that has already ended does not change.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "capture": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerCaptureStatus"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "capture": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerCaptureStatus"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Stop a capture and keep its records",
+        "x-smeltr-access": "Viewer in at least one area",
         "x-smeltr-body": null,
         "x-smeltr-query": null
       }

@@ -1308,7 +1308,7 @@ pub struct CaptureReport {
 }
 
 /// The key an SFTP server offered.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct HostKey {
     /// As OpenSSH writes it, `ssh-ed25519 AAAA…`: what `hostKey` takes.
@@ -1318,7 +1318,7 @@ pub struct HostKey {
 }
 
 /// One field an Avro writer's schema declares: a leaf, a nested record's named with dots.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AvroField {
     pub(crate) name: String,
@@ -1330,7 +1330,7 @@ pub struct AvroField {
 
 /// What a capture found out about an SQL source's query or a source's table: its columns, and what the database plans
 /// for a poll of a query.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SqlRun {
     pub columns: Vec<SqlColumn>,
@@ -1340,7 +1340,7 @@ pub struct SqlRun {
 }
 
 /// One column of a query's result or of a table.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SqlColumn {
     pub name: String,
@@ -1357,7 +1357,7 @@ pub struct SqlColumn {
 }
 
 /// What the database plans for a poll's statement.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", tag = "type")]
 pub enum SqlVerdict {
     /// Every relation is reached through an index, or is small. Both fields default, so a verdict from a build that
@@ -1374,7 +1374,7 @@ pub enum SqlVerdict {
     FullScan { relation: String, rows: u64 },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 /// Which bound ended a worker's capture. Named for the bound so the leader can say why a sample is the size it is.
 pub enum CaptureEnd {

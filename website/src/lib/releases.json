@@ -269,6 +269,10 @@
             "prs": [1752, 1769]
           },
           {
+            "text": "The pipeline editor now helps you choose a sort order for a pipeline that writes to an Iceberg or Delta table. Choose the field that most of your queries filter on, and a second one if many queries filter on it too. Then select Add to put them in the pipeline. The editor lists the fields whose values vary enough in the sample. It does not offer a sort order when the pipeline sets one, or when each table destination it sends to has a default sort order.",
+            "prs": [1970]
+          },
+          {
             "text": "An Iceberg destination now follows six more of the table's properties: `write.parquet.page-size-bytes`, `write.parquet.page-row-limit`, `write.parquet.page-version`, `write.parquet.dict-size-bytes`, `write.parquet.dict-encoding-enabled.column.<name>` and `write.parquet.stats-enabled.column.<name>`. Before, it ignored them. A table that does not set `write.parquet.dict-size-bytes` now gets dictionaries of up to 2 MiB. Before, they were up to 1 MiB.",
             "prs": [1697]
           },
