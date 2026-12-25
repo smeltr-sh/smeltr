@@ -1422,189 +1422,133 @@
   {
     "group": "deployment",
     "method": "DELETE",
-    "path": "/api/branches/{name}",
-    "summary": "Delete a work branch and discard its changes",
-    "access": "Editor in affected areas",
-    "note": "Close the review instead if you need to preserve the commits. main is protected."
+    "path": "/api/branches/{name}"
   },
   {
     "group": "deployment",
     "method": "PATCH",
     "path": "/api/branches/{name}",
-    "summary": "Edit the title and description of a change",
-    "access": "Editor in affected areas",
     "body": {
       "title": "Rename logs",
       "description": "Clarify the label"
-    },
-    "note": "Include the existing description to keep it.",
-    "schema": "title: string, description?: string"
+    }
   },
   {
     "group": "deployment",
     "method": "POST",
     "path": "/api/branches/{name}/bring-current",
-    "summary": "Merge current main into the work branch",
-    "access": "Editor in affected areas",
-    "body": {},
-    "note": "Inspect conflicts before retrying with choices. No commit is written when a decision is required.",
-    "schema": "choices?: object"
+    "body": {}
   },
   {
     "group": "deployment",
     "method": "POST",
     "path": "/api/branches/{name}/close",
-    "summary": "Close a review without deleting its branch",
-    "access": "Editor in affected areas",
     "body": {
       "reason": "Superseded"
-    },
-    "note": "reason is optional. Send an empty object to omit it.",
-    "schema": "reason?: string"
+    }
   },
   {
     "group": "deployment",
     "method": "POST",
     "path": "/api/branches/{name}/comments",
-    "summary": "Comment on a change or reply in a thread",
-    "access": "Viewer in affected areas",
     "body": {
-      "body": "Please check the sample."
-    },
-    "note": "Optional replyTo is the thread’s opening comment ID. Use anchor for a location.",
-    "schema": "body: string, replyTo?: string, anchor?: object"
+      "body": "Please check the sample.",
+      "anchor": {
+        "kind": "object",
+        "area": "east",
+        "section": "pipelines",
+        "objectId": "parse"
+      }
+    }
   },
   {
     "group": "deployment",
     "method": "POST",
     "path": "/api/branches/{name}/deploy",
-    "summary": "Deploy the branch to the fleet",
-    "access": "Deployer in affected areas",
-    "body": {},
-    "note": "Changes production. Leave confirm false until you understand reported deployment problems. Verify main history and worker health.",
-    "schema": "confirm?: boolean"
+    "body": {}
   },
   {
     "group": "deployment",
     "method": "GET",
     "path": "/api/branches/{name}/diff",
-    "summary": "Compare a branch with its base",
-    "access": "Viewer in affected areas",
-    "query": "path=groups%2Feast%2Fpipelines%2Fparse.json",
-    "note": "Omit path to return the entire change."
+    "query": "path=groups%2Feast%2Fpipelines%2Fparse.json"
   },
   {
     "group": "deployment",
     "method": "POST",
     "path": "/api/branches/{name}/open",
-    "summary": "Open a branch for review",
-    "access": "Editor in affected areas",
     "body": {
       "title": "Rename logs"
-    },
-    "note": "Optional description adds context. Opening a review leaves the fleet unchanged.",
-    "schema": "title: string, description?: string"
+    }
   },
   {
     "group": "deployment",
     "method": "POST",
     "path": "/api/branches/{name}/overwrite",
-    "summary": "Overwrite a remote branch at a reviewed revision",
-    "access": "Administrator",
     "body": {
       "tip": "LOCAL_REV",
       "hostTip": "REMOTE_REV"
-    },
-    "note": "Replaces remote work. Omit hostTip only when the remote branch was absent. Read both tips if either changed.",
-    "schema": "tip: string, hostTip?: string"
+    }
   },
   {
     "group": "deployment",
     "method": "POST",
     "path": "/api/branches/{name}/reviews",
-    "summary": "Approve a change or request revisions",
-    "access": "Deployer in affected areas",
     "body": {
       "verdict": "request-changes",
       "body": "Add a test"
-    },
-    "note": "verdict accepts approve or request-changes. body is optional. A review does not deploy the branch.",
-    "schema": "verdict: string, body?: string"
+    }
   },
   {
     "group": "deployment",
     "method": "GET",
-    "path": "/api/branches/{name}/schema-findings",
-    "summary": "Read schema findings for a change",
-    "access": "Viewer in affected areas"
+    "path": "/api/branches/{name}/schema-findings"
   },
   {
     "group": "deployment",
     "method": "POST",
     "path": "/api/branches/{name}/test-runs",
-    "summary": "Run tests across the change’s affected areas",
-    "access": "Editor in affected areas",
     "body": {
       "touched": true
-    },
-    "note": "Optional ids narrows the test list. An empty object runs all tests in scope. Inspect results for failures.",
-    "schema": "touched?: boolean, ids?: string[]"
+    }
   },
   {
     "group": "deployment",
     "method": "GET",
-    "path": "/api/branches/{name}/tests",
-    "summary": "List the tests in scope for a change",
-    "access": "Viewer in affected areas"
+    "path": "/api/branches/{name}/tests"
   },
   {
     "group": "deployment",
     "method": "POST",
     "path": "/api/branches/{name}/threads/{id}",
-    "summary": "Resolve or reopen a comment thread",
-    "access": "Viewer in affected areas",
     "body": {
       "resolved": true
-    },
-    "note": "Use the opening comment ID. Send false to reopen.",
-    "schema": "resolved: boolean"
+    }
   },
   {
     "group": "deployment",
     "method": "GET",
-    "path": "/api/branches/{name}/timeline",
-    "summary": "Read review events and discussion history",
-    "access": "Viewer in affected areas"
+    "path": "/api/branches/{name}/timeline"
   },
   {
     "group": "deployment",
     "method": "POST",
     "path": "/api/main/deploy",
-    "summary": "Deploy a historical main commit or release a rollback hold",
-    "access": "Deployer in affected areas",
     "body": {
       "commit": "REV"
-    },
-    "note": "Changes production. Use a commit from main history. Deploy the current tip to release a hold. Optional confirm overrides specific deployment warnings.",
-    "schema": "commit: string, confirm?: boolean"
+    }
   },
   {
     "group": "deployment",
     "method": "GET",
     "path": "/api/main/diff",
-    "summary": "Compare two commits on main",
-    "access": "Viewer in affected areas",
-    "query": "from=OLD_REV&to=NEW_REV",
-    "note": "Both revisions are required. Optional path restricts the diff to one repository file."
+    "query": "from=OLD_REV&to=NEW_REV"
   },
   {
     "group": "deployment",
     "method": "GET",
     "path": "/api/main/history",
-    "summary": "Read main history and the current deployment target",
-    "access": "Viewer in at least one area",
-    "query": "limit=5",
-    "note": "Newest first. Optional limit defaults to 50 and is clamped to 1–500. Check deployed and held when investigating a rollback."
+    "query": "limit=5"
   },
   {
     "group": "preview",

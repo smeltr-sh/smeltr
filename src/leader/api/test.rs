@@ -83,6 +83,32 @@ pub(crate) fn routes() -> Routes<AppState> {
                 run_tests,
             ),
         )
+        .route(
+            "/api/branches/{name}/tests",
+            Methods::new().get(
+                "List the tests of every area a branch changes",
+                "A change to `shared` also lists the tests of every worker group. The answer \
+                 says what each test checks, not whether it passes. To run the tests, send \
+                 `POST /api/branches/{name}/test-runs`. If a file cannot be read, the answer is \
+                 500. `errors` then names the file, and the tests from the other files are \
+                 still listed.",
+                list_change_tests,
+            ),
+        )
+        .route(
+            "/api/branches/{name}/test-runs",
+            Methods::new().post(
+                "Run the tests of every area a branch changes",
+                "A change to `shared` also runs the tests of every worker group. Nothing is \
+                 saved. `ids` names the tests to run. Leave it out to run them all. Set \
+                 `touched` to true to run only the tests that the branch's changes affect. The \
+                 answer's `touched` then lists each pipeline and route the changes affect, and \
+                 why. The request succeeds even when tests fail, so check every result. \
+                 `verdict.passed` says whether the test passed, and `error` says why it could \
+                 not run.",
+                run_change_tests,
+            ),
+        )
 }
 
 /// Which tests a list or a run covers: one area's, the same as every other config call, or -- what a review asks
@@ -146,10 +172,7 @@ async fn list_tests(
 }
 
 /// The tests of every area the change on branch `{name}` reaches.
-pub(crate) async fn list_change_tests(
-    Extension(access): Extension<Access>,
-    AxPath(branch): AxPath<String>,
-) -> Envelope<Tests> {
+async fn list_change_tests(Extension(access): Extension<Access>, AxPath(branch): AxPath<String>) -> Envelope<Tests> {
     blocking_answer(move || list_in(&leader_data_dir(), &branch, &Covers::Change, &access)).await
 }
 
@@ -336,7 +359,7 @@ async fn run_tests(
 }
 
 /// [`run_tests`] over every area the change on branch `{name}` reaches.
-pub(crate) async fn run_change_tests(
+async fn run_change_tests(
     Extension(access): Extension<Access>,
     AxPath(branch): AxPath<String>,
     Json(req): Json<RunRequest>,

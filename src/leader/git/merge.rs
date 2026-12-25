@@ -45,7 +45,7 @@ pub struct Conflict {
 }
 
 /// The author's answer to `Conflicts`: the two tips they were shown, and a side for every conflict.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Choices {
     pub(crate) main: String,
@@ -53,7 +53,7 @@ pub struct Choices {
     pub(crate) picks: Vec<Pick>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Pick {
     pub(crate) path: String,

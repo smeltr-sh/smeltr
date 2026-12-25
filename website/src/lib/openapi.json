@@ -54,6 +54,64 @@
         ],
         "type": "object"
       },
+      "AnchorJson": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "area": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "object",
+                "type": "string"
+              },
+              "objectId": {
+                "type": "string"
+              },
+              "section": {
+                "type": "string"
+              },
+              "step": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind",
+              "area",
+              "section",
+              "objectId"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "line",
+                "type": "string"
+              },
+              "line": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "path",
+              "line"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "Answer": {
         "anyOf": [
           {
@@ -147,6 +205,64 @@
           "methods"
         ],
         "type": "object"
+      },
+      "AnswerAnchorJson": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "area": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "object",
+                "type": "string"
+              },
+              "objectId": {
+                "type": "string"
+              },
+              "section": {
+                "type": "string"
+              },
+              "step": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind",
+              "area",
+              "section",
+              "objectId"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "line",
+                "type": "string"
+              },
+              "line": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "path",
+              "line"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "AnswerAnswer": {
         "anyOf": [
@@ -663,6 +779,59 @@
           "description",
           "example",
           "elasticsearch"
+        ],
+        "type": "object"
+      },
+      "AnswerCommitOut": {
+        "properties": {
+          "author": {
+            "type": "string"
+          },
+          "authorId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "body": {
+            "type": "string"
+          },
+          "commit": {
+            "type": "string"
+          },
+          "deployer": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "deployerId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "files": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "time": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "commit",
+          "subject",
+          "body",
+          "time",
+          "files",
+          "author"
         ],
         "type": "object"
       },
@@ -2372,6 +2541,33 @@
           }
         ]
       },
+      "AnswerFileChange": {
+        "properties": {
+          "added": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          },
+          "removed": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "status",
+          "added",
+          "removed"
+        ],
+        "type": "object"
+      },
       "AnswerFileConfig": {
         "additionalProperties": false,
         "properties": {
@@ -2601,6 +2797,42 @@
         },
         "required": [
           "token"
+        ],
+        "type": "object"
+      },
+      "AnswerHeldOut": {
+        "properties": {
+          "behind": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "by": {
+            "type": "string"
+          },
+          "byId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "head": {
+            "type": "string"
+          },
+          "rolledBack": {
+            "type": "boolean"
+          },
+          "since": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "head",
+          "behind",
+          "by",
+          "since",
+          "rolledBack"
         ],
         "type": "object"
       },
@@ -7223,6 +7455,24 @@
         ],
         "type": "object"
       },
+      "AnswerRecommended": {
+        "properties": {
+          "fields": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "schema": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema",
+          "fields"
+        ],
+        "type": "object"
+      },
       "AnswerRelease": {
         "properties": {
           "classes": {
@@ -7843,6 +8093,45 @@
         "required": [
           "field",
           "type"
+        ],
+        "type": "object"
+      },
+      "AnswerSchemaFindingOut": {
+        "properties": {
+          "breaks": {
+            "type": "boolean"
+          },
+          "group": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "pipeline": {
+            "type": "string"
+          },
+          "recommended": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnswerRecommended"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "step": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "group",
+          "pipeline",
+          "message",
+          "breaks"
         ],
         "type": "object"
       },
@@ -10665,6 +10954,96 @@
           }
         ]
       },
+      "AnswerTimelineEventOut": {
+        "properties": {
+          "anchor": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnswerAnchorJson"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "author": {
+            "type": "string"
+          },
+          "authorId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "commit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": "string"
+          },
+          "outdated": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "parent": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "replyTo": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "time": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "time",
+          "author"
+        ],
+        "type": "object"
+      },
       "AnswerTransport": {
         "oneOf": [
           {
@@ -11112,6 +11491,29 @@
         "required": [
           "text",
           "destination"
+        ],
+        "type": "object"
+      },
+      "Choices": {
+        "additionalProperties": false,
+        "properties": {
+          "main": {
+            "type": "string"
+          },
+          "picks": {
+            "items": {
+              "$ref": "#/components/schemas/Pick"
+            },
+            "type": "array"
+          },
+          "work": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "main",
+          "work",
+          "picks"
         ],
         "type": "object"
       },
@@ -15002,6 +15404,29 @@
         ],
         "type": "object"
       },
+      "Pick": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "type": "string"
+          },
+          "side": {
+            "$ref": "#/components/schemas/Side"
+          }
+        },
+        "required": [
+          "path",
+          "side"
+        ],
+        "type": "object"
+      },
       "PollIntervalSecs": {
         "format": "uint64",
         "minimum": 0,
@@ -16350,6 +16775,13 @@
           "rows"
         ],
         "type": "object"
+      },
+      "Side": {
+        "enum": [
+          "main",
+          "work"
+        ],
+        "type": "string"
       },
       "Signal": {
         "enum": [
@@ -17916,6 +18348,13 @@
         "enum": [
           "json",
           "native"
+        ],
+        "type": "string"
+      },
+      "VerdictIn": {
+        "enum": [
+          "approve",
+          "request-changes"
         ],
         "type": "string"
       },
@@ -25857,6 +26296,2036 @@
         "x-smeltr-query": null
       }
     },
+    "/api/branches/{name}": {
+      "delete": {
+        "description": "You cannot undo this. To end the review and keep the changes, send `POST /api/branches/{name}/close` instead. If the leader follows a Git remote, the branch is deleted there too, unless the remote's branch has commits that the leader did not push. Main cannot be deleted.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "conflicts": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerConflicts"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "head": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "problems": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerDeployProblem"
+                      },
+                      "type": "array"
+                    },
+                    "warning": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "conflicts": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerConflicts"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "head": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "problems": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerDeployProblem"
+                      },
+                      "type": "array"
+                    },
+                    "warning": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Delete a branch and discard its changes",
+        "x-smeltr-access": "Editor in every area the change touches",
+        "x-smeltr-body": null,
+        "x-smeltr-query": null
+      },
+      "patch": {
+        "description": "The change must be open for review. The request replaces both fields. If you leave out `description`, the change has no description. When the change deploys, its commit on main has this title and description.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "description": {
+                    "default": "",
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "title"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "conflicts": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerConflicts"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "head": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "problems": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerDeployProblem"
+                      },
+                      "type": "array"
+                    },
+                    "warning": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "conflicts": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerConflicts"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "head": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "problems": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerDeployProblem"
+                      },
+                      "type": "array"
+                    },
+                    "warning": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Change the title and description of a change",
+        "x-smeltr-access": "Editor in every area the change touches",
+        "x-smeltr-body": "{\n  \"description\"?: string = \"\",\n  \"title\": string\n}",
+        "x-smeltr-query": null
+      }
+    },
+    "/api/branches/{name}/bring-current": {
+      "post": {
+        "description": "A branch that is behind main cannot deploy. It is behind if `behind` in `GET /api/branches` is more than 0. Send `{}` first. `head` is the branch's new commit, and is left out if the branch was not behind. If `warning` is present, fix what it says before you deploy.\n\nIf main and the branch changed the same thing in different ways, the answer is 409 with `conflicts`, and nothing is saved. Send the request again with `choices`. Copy the commit IDs `main` and `work` from the top level of `conflicts`. In `picks`, add one entry for each item in `conflicts.conflicts`, with its `path`, and its `id` if it has one. Set `side` to `main` to keep main's version, or to `work` to keep the branch's.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "choices": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/Choices"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "conflicts": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerConflicts"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "head": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "problems": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerDeployProblem"
+                      },
+                      "type": "array"
+                    },
+                    "warning": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "conflicts": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerConflicts"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "head": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "problems": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerDeployProblem"
+                      },
+                      "type": "array"
+                    },
+                    "warning": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Merge main into a branch",
+        "x-smeltr-access": "Editor in every area the change touches",
+        "x-smeltr-body": "{\n  \"choices\"?: Choices\n}",
+        "x-smeltr-query": null
+      }
+    },
+    "/api/branches/{name}/close": {
+      "post": {
+        "description": "The branch keeps its changes. To open the change again, send `POST /api/branches/{name}/open`. If the change is not open, the request is refused with 409.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "reason": {
+                    "default": "",
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "conflicts": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerConflicts"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "head": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "problems": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerDeployProblem"
+                      },
+                      "type": "array"
+                    },
+                    "warning": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "conflicts": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerConflicts"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "head": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "problems": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerDeployProblem"
+                      },
+                      "type": "array"
+                    },
+                    "warning": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Close a change without deploying it",
+        "x-smeltr-access": "Editor in every area the change touches",
+        "x-smeltr-body": "{\n  \"reason\"?: string = \"\"\n}",
+        "x-smeltr-query": null
+      }
+    },
+    "/api/branches/{name}/comments": {
+      "post": {
+        "description": "The branch must have been opened for review. A closed change can still take comments. To comment on one part of the change, set `anchor`. In an anchor of the kind `object`, `section` is `sources`, `destinations`, `routes`, `lookupTables`, `grokPatterns`, `schemas` or `pipelines`, and `step` is the ID of a pipeline's step. In one of the kind `line`, `path` is a file from `GET /api/branches/{name}/diff`, and `line` is counted from 1. To reply, leave out `anchor` and set `replyTo` to the ID of the comment that started the thread. Read the ID of the new comment from `GET /api/branches/{name}/timeline`.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "anchor": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/AnchorJson"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "body": {
+                    "type": "string"
+                  },
+                  "replyTo": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "body"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "conflicts": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerConflicts"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "head": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "problems": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerDeployProblem"
+                      },
+                      "type": "array"
+                    },
+                    "warning": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "conflicts": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerConflicts"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "head": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "problems": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerDeployProblem"
+                      },
+                      "type": "array"
+                    },
+                    "warning": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Comment on a change",
+        "x-smeltr-access": "Viewer in every area the change touches",
+        "x-smeltr-body": "{\n  \"anchor\"?: AnchorJson,\n  \"body\": string,\n  \"replyTo\"?: string\n}",
+        "x-smeltr-query": null
+      }
+    },
+    "/api/branches/{name}/deploy": {
+      "post": {
+        "description": "This changes what the workers run. The branch must be open for review and must not be behind main. Its changes become one commit on main, `head`, and the branch is deleted.\n\nIf the new configuration has problems, the answer is 409 with `problems`, and nothing is deployed. In `problems`, `why` says what is wrong in a worker group, and `effect` says what its workers will do if you deploy. To deploy anyway, send `confirm` as true.\n\nAfter a rollback, the change goes onto main, but the workers do not run it until you deploy main's newest commit with `POST /api/main/deploy`. If the leader follows a Git remote and `approvePushes` in `GET /api/branches` is false, the request is refused. Merge the change on the remote instead.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "confirm": {
+                    "default": false,
+                    "type": "boolean"
+                  }
+                },
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "conflicts": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerConflicts"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "head": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "problems": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerDeployProblem"
+                      },
+                      "type": "array"
+                    },
+                    "warning": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "conflicts": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerConflicts"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "head": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "problems": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerDeployProblem"
+                      },
+                      "type": "array"
+                    },
+                    "warning": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Deploy a change",
+        "x-smeltr-access": "Deployer in every area the change touches",
+        "x-smeltr-body": "{\n  \"confirm\"?: boolean = false\n}",
+        "x-smeltr-query": null
+      }
+    },
+    "/api/branches/{name}/diff": {
+      "get": {
+        "description": "The branch is compared with the commit it left main at, so what has landed on main since then is not shown. Set `path` to read one file. In `files`, a `status` of `A` means added, `M` means modified and `D` means deleted.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "path",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "diff": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "files": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerFileChange"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "files",
+                    "diff"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "diff": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "files": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerFileChange"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Read what a branch changes",
+        "x-smeltr-access": "Viewer in every area the change touches",
+        "x-smeltr-body": null,
+        "x-smeltr-query": "path?: string"
+      }
+    },
+    "/api/branches/{name}/open": {
+      "post": {
+        "description": "A branch must be open for review before it can deploy. Opening it does not deploy it. When the change deploys, its commit on main has this title and description. If the branch has no saves, or is already open, the request is refused with 409. A closed change can be opened again.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "description": {
+                    "default": "",
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "title"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "conflicts": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerConflicts"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "head": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "problems": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerDeployProblem"
+                      },
+                      "type": "array"
+                    },
+                    "warning": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "conflicts": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerConflicts"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "head": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "problems": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerDeployProblem"
+                      },
+                      "type": "array"
+                    },
+                    "warning": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Open a branch for review",
+        "x-smeltr-access": "Editor in every area the change touches",
+        "x-smeltr-body": "{\n  \"description\"?: string = \"\",\n  \"title\": string\n}",
+        "x-smeltr-query": null
+      }
+    },
+    "/api/branches/{name}/overwrite": {
+      "post": {
+        "description": "This discards the commits that only the remote's branch has. Use it if `push.state` of the branch in `GET /api/branches` is `refused`. Send the branch's `head` as `tip` and its `push.hostTip` as `hostTip`. If `push.hostTip` is left out, leave out `hostTip` too. If either branch has moved since, the request is refused with 409. Read `GET /api/branches` again before you retry.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "hostTip": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "tip": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "tip"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Replace a branch on the Git remote with the leader's",
+        "x-smeltr-access": "Administrator",
+        "x-smeltr-body": "{\n  \"hostTip\"?: string,\n  \"tip\": string\n}",
+        "x-smeltr-query": null
+      }
+    },
+    "/api/branches/{name}/reviews": {
+      "post": {
+        "description": "This does not deploy the change. A change can deploy without an approval, and even after someone requests changes. The change must be open for review. If you set `verdict` to `request-changes`, say in `body` what to change.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "body": {
+                    "default": "",
+                    "type": "string"
+                  },
+                  "verdict": {
+                    "$ref": "#/components/schemas/VerdictIn"
+                  }
+                },
+                "required": [
+                  "verdict"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "conflicts": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerConflicts"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "head": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "problems": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerDeployProblem"
+                      },
+                      "type": "array"
+                    },
+                    "warning": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "conflicts": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerConflicts"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "head": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "problems": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerDeployProblem"
+                      },
+                      "type": "array"
+                    },
+                    "warning": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Approve a change or request changes",
+        "x-smeltr-access": "Deployer in every area the change touches",
+        "x-smeltr-body": "{\n  \"body\"?: string = \"\",\n  \"verdict\": \"approve\"|\"request-changes\"\n}",
+        "x-smeltr-query": null
+      }
+    },
+    "/api/branches/{name}/schema-findings": {
+      "get": {
+        "description": "Problems that main already had when the branch left it are not listed. `step` is the ID of the step where the problem is. If `breaks` is false, the pipeline only lacks fields that the schema recommends, and `recommended` lists them. If a worker group's configuration does not load, none of its problems are listed.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "findings": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerSchemaFindingOut"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "findings"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "findings": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerSchemaFindingOut"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "List the schema problems that a branch adds",
+        "x-smeltr-access": "Viewer in every area the change touches",
+        "x-smeltr-body": null,
+        "x-smeltr-query": null
+      }
+    },
+    "/api/branches/{name}/test-runs": {
+      "post": {
+        "description": "A change to `shared` also runs the tests of every worker group. Nothing is saved. `ids` names the tests to run. Leave it out to run them all. Set `touched` to true to run only the tests that the branch's changes affect. The answer's `touched` then lists each pipeline and route the changes affect, and why. The request succeeds even when tests fail, so check every result. `verdict.passed` says whether the test passed, and `error` says why it could not run.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "ids": {
+                    "default": [],
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "touched": {
+                    "default": false,
+                    "type": "boolean"
+                  }
+                },
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "results": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerTestResult"
+                      },
+                      "type": "array"
+                    },
+                    "touched": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerAreaImpact"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "results"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "results": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerTestResult"
+                      },
+                      "type": "array"
+                    },
+                    "touched": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerAreaImpact"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Run the tests of every area a branch changes",
+        "x-smeltr-access": "Editor in every area the change touches",
+        "x-smeltr-body": "{\n  \"ids\"?: string[] = [],\n  \"touched\"?: boolean = false\n}",
+        "x-smeltr-query": null
+      }
+    },
+    "/api/branches/{name}/tests": {
+      "get": {
+        "description": "A change to `shared` also lists the tests of every worker group. The answer says what each test checks, not whether it passes. To run the tests, send `POST /api/branches/{name}/test-runs`. If a file cannot be read, the answer is 500. `errors` then names the file, and the tests from the other files are still listed.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "tests": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerAreaTestSummary"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "tests"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "tests": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerAreaTestSummary"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "List the tests of every area a branch changes",
+        "x-smeltr-access": "Viewer in every area the change touches",
+        "x-smeltr-body": null,
+        "x-smeltr-query": null
+      }
+    },
+    "/api/branches/{name}/threads/{id}": {
+      "post": {
+        "description": "`{id}` is the ID of the comment that started the thread. Read it from `GET /api/branches/{name}/timeline`. Send `resolved` as true to resolve the thread, or as false to reopen it. If the thread is already in that state, the request is refused with 409.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "resolved": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "resolved"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "conflicts": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerConflicts"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "head": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "problems": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerDeployProblem"
+                      },
+                      "type": "array"
+                    },
+                    "warning": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "conflicts": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerConflicts"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "head": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "problems": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerDeployProblem"
+                      },
+                      "type": "array"
+                    },
+                    "warning": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Resolve or reopen a comment thread",
+        "x-smeltr-access": "Viewer in every area the change touches",
+        "x-smeltr-body": "{\n  \"resolved\": boolean\n}",
+        "x-smeltr-query": null
+      }
+    },
+    "/api/branches/{name}/timeline": {
+      "get": {
+        "description": "The oldest event is first. `kind` is `opened`, `renamed`, `closed`, `reopened`, `saved`, `comment`, `resolved`, `unresolved`, `approved` or `changes-requested`. To reply to a comment or resolve its thread, use the `id` of the comment that started the thread. In a reply, `replyTo` is that ID. If `outdated` is true, the file that the thread is about has changed since the thread started. If the branch was never opened for review, the request is refused with 409.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "events": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerTimelineEventOut"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "events"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "events": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerTimelineEventOut"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Read a change's comments, reviews and saves",
+        "x-smeltr-access": "Viewer in every area the change touches",
+        "x-smeltr-body": null,
+        "x-smeltr-query": null
+      }
+    },
     "/api/enrollment-codes": {
       "get": {
         "description": "The answer never includes the code itself, which is shown only when it is issued.",
@@ -26673,6 +29142,403 @@
         "x-smeltr-access": "Viewer in at least one area",
         "x-smeltr-body": null,
         "x-smeltr-query": "after?: integer, before?: integer, class?: string, destination?: string, group?: string, level?: string, limit?: integer, pipeline?: string, pipelineId?: string, q?: string, service?: string, sinceMillis?: integer, source?: string, type?: string, typeExact?: boolean = false, untilMillis?: integer, worker?: string"
+      }
+    },
+    "/api/main/deploy": {
+      "post": {
+        "description": "This changes what the workers in every worker group run. You need Deployer in every area that differs between the deployed commit and this one. Send a commit ID from `GET /api/main/history` in `commit`. An older commit is a rollback. The workers stay on it, even when a change deploys, until you deploy main's newest commit. To end a rollback, send the `held.head` that `GET /api/main/history` answers. If the commit is already deployed, the request is refused with 409.\n\nIf the configuration at that commit has problems, the answer is 409 with `problems`, and nothing is deployed. In `problems`, `why` says what is wrong in a worker group, and `effect` says what its workers will do if you deploy. To deploy anyway, send `confirm` as true.",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "commit": {
+                    "type": "string"
+                  },
+                  "confirm": {
+                    "default": false,
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "commit"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "conflicts": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerConflicts"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "head": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "problems": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerDeployProblem"
+                      },
+                      "type": "array"
+                    },
+                    "warning": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "conflicts": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerConflicts"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "head": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "problems": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerDeployProblem"
+                      },
+                      "type": "array"
+                    },
+                    "warning": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Roll back to an older commit, or end a rollback",
+        "x-smeltr-access": "Deployer in every area the change touches",
+        "x-smeltr-body": "{\n  \"commit\": string,\n  \"confirm\"?: boolean = false\n}",
+        "x-smeltr-query": null
+      }
+    },
+    "/api/main/diff": {
+      "get": {
+        "description": "Send commit IDs in `from` and `to`. They can be on main or on a branch. You need Viewer in every area that differs between the two commits. To see what a rollback changes, send `deployed` from `GET /api/main/history` as `from` and the commit to return to as `to`. Set `path` to get the `diff` of one file. `files` still lists every file that differs. In `files`, a `status` of `A` means added, `M` means modified and `D` means deleted.",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "from",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "path",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "to",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "diff": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "files": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerFileChange"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "files",
+                    "diff"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "diff": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "files": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerFileChange"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Compare two commits",
+        "x-smeltr-access": "Viewer in every area the change touches",
+        "x-smeltr-body": null,
+        "x-smeltr-query": "from: string, path?: string, to: string"
+      }
+    },
+    "/api/main/history": {
+      "get": {
+        "description": "The newest commit is first. `deployed` is the commit that the workers run. `held` is present only if `deployed` is not main's newest commit. `held.head` is then the newest commit, and `held.behind` is how many commits the workers do not run yet. `limit` is 50 by default and 500 at most. Commits that change an area you cannot view are left out.",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "commits": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerCommitOut"
+                      },
+                      "type": "array"
+                    },
+                    "deployed": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "held": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerHeldOut"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "commits"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "commits": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerCommitOut"
+                      },
+                      "type": "array"
+                    },
+                    "deployed": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "held": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerHeldOut"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Read main's history and which commit is deployed",
+        "x-smeltr-access": "Viewer in at least one area",
+        "x-smeltr-body": null,
+        "x-smeltr-query": "limit?: integer"
       }
     },
     "/api/map": {
@@ -29771,9 +32637,11 @@
   },
   "x-smeltr-types": {
     "AfterDotRequest": "{\n  \"at\": DotAt,\n  \"dot\": integer,\n  \"text\": string\n}",
+    "AnchorJson": "{\n  \"kind\": \"object\",\n  \"area\": string,\n  \"objectId\": string,\n  \"section\": string,\n  \"step\"?: string\n}\nor\n{\n  \"kind\": \"line\",\n  \"line\": integer,\n  \"path\": string\n}",
     "Answers": "{\n  \"certificates\"?: { [name]: string } = {},\n  \"leftOut\"?: PartId[] = [],\n  \"secrets\"?: { [name]: string } = {},\n  \"taken\"?: TakenAnswer[]\n}",
     "Assignment": "{\n  \"expr\": string,\n  \"target\": string\n}",
     "CaptureFilterRequest": "{\n  \"destination\": string,\n  \"text\": string\n}",
+    "Choices": "{\n  \"main\": string,\n  \"picks\": Pick[],\n  \"work\": string\n}",
     "Column": "{\n  \"name\": string,\n  \"type\": string,\n  \"value\"?: any\n}",
     "Columns": "{\n  \"description\"?: integer,\n  \"elasticsearch\"?: integer,\n  \"example\"?: integer,\n  \"field\"?: integer,\n  \"requirement\"?: integer,\n  \"type\"?: integer\n}",
     "CompoundType": "{\n  \"type\": \"array\",\n  \"of\": string|CompoundType\n}\nor\n{\n  \"type\": \"struct\",\n  \"fields\": Field[],\n  \"open\"?: boolean\n}\nor\n{\n  \"type\": \"datetime\",\n  \"format\": string\n}",
@@ -29791,6 +32659,7 @@
     "OnException": "{\n  \"categories\"?: { [name]: \"ignore\"|\"tag\"|\"drop\"|\"block\"|{ \"deliver\": string[] } },\n  \"kinds\"?: { [name]: \"ignore\"|\"tag\"|\"drop\"|\"block\"|{ \"deliver\": string[] } },\n  \"tagField\"?: string\n}",
     "ParserKind": "{\n  \"type\": \"json\",\n  \"splitDots\"?: boolean\n}\nor\n{\n  \"type\": \"cef\",\n  \"splitDots\"?: boolean\n}\nor\n{\n  \"type\": \"csv\",\n  \"delimiter\": string,\n  \"rebuild\"?: boolean,\n  \"splitDots\"?: boolean\n}\nor\n{\n  \"type\": \"keyValue\",\n  \"kvSep\": string,\n  \"nextKey\"?: boolean,\n  \"pairSep\": string,\n  \"quote\"?: string,\n  \"rebuild\"?: boolean,\n  \"splitDots\"?: boolean\n}\nor\n{\n  \"type\": \"xml\",\n  \"splitDots\"?: boolean\n}\nor\n{\n  \"type\": \"grok\",\n  \"customPatterns\"?: CustomPattern[] = [],\n  \"patterns\": string[],\n  \"splitDots\"?: boolean\n}",
     "PartId": "{\n  \"id\": string,\n  \"part\": \"pipeline\"|\"lookupTable\"|\"grokPattern\"|\"schema\"|\"sample\"|\"test\"|\"route\"|\"source\"|\"destination\"\n}",
+    "Pick": "{\n  \"id\"?: string,\n  \"path\": string,\n  \"side\": \"main\"|\"work\"\n}",
     "RenamePair": "{\n  \"from\": string,\n  \"to\": string\n}",
     "Route": "{\n  \"condition\"?: string,\n  \"deliver\"?: DeliverRule[],\n  \"exceptions\"?: OnException,\n  \"id\": string,\n  \"pipeline\": string,\n  \"source\": string\n}",
     "Row": "{\n  \"failed\"?: integer[],\n  \"values\": any[],\n  \"worker\"?: string\n}",
