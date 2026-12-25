@@ -27,7 +27,6 @@
   import ModelPicker from './ModelPicker.svelte';
   import ContextGauge from './ContextGauge.svelte';
   import { ask } from './Confirm.svelte';
-  import { reported } from './errors.svelte';
   import InlineError from './InlineError.svelte';
   import {
     currentBranch,
@@ -200,12 +199,8 @@
       });
       if (!sure) return;
     }
-    try {
-      if (refused(await restartConversation(open, summarize))) return;
-      conversation.now();
-    } catch (e) {
-      reported(e);
-    }
+    if (refused(await restartConversation(open, summarize))) return;
+    conversation.now();
   }
 
   /** Each call with the result it came back with, beside what was said. */

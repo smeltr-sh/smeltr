@@ -1735,10 +1735,10 @@ pub(crate) enum OtherKeysDto {
     Each,
 }
 
-/// What a table destination may change of its table: `autoCreate`, create it when missing, `evolveSchema`, add a
+/// What a table destination may change of its table: `autoCreate`, create it when missing, and `evolveSchema`, add a
 /// column for each field of the record that the table lacks, and for Iceberg the bloom filters and the sort order its
-/// rows name, and `maintainTable`, expire what the table no longer needs after a commit. Each is on unless the config
-/// sets it to `false`, and the config names it only then.
+/// rows name. Each is on unless the config sets it to `false`, and the config names it only then. Each destination
+/// has a `maintainTable` of its own, because their defaults differ.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TableChangesDto {
@@ -1746,8 +1746,6 @@ pub(crate) struct TableChangesDto {
     auto_create: bool,
     #[serde(default = "on", skip_serializing_if = "is_on")]
     evolve_schema: bool,
-    #[serde(default = "on", skip_serializing_if = "is_on")]
-    maintain_table: bool,
 }
 
 pub(super) fn on() -> bool {
@@ -1759,11 +1757,11 @@ pub(super) fn is_on(b: &bool) -> bool {
 }
 
 impl TableChangesDto {
-    pub(crate) fn to_plan(self) -> crate::io::settings::TableChanges {
+    pub(crate) fn to_plan(self, maintain_table: bool) -> crate::io::settings::TableChanges {
         crate::io::settings::TableChanges {
             auto_create: self.auto_create,
             evolve_schema: self.evolve_schema,
-            maintain_table: self.maintain_table,
+            maintain_table,
         }
     }
 }
@@ -2700,17 +2698,14 @@ mod tests {
     fn a_table_change_is_on_unless_turned_off_and_written_only_when_off() {
         let read = |json: &str| serde_json::from_str::<TableChangesDto>(json).unwrap();
         let on = read("{}");
-        assert_eq!(on.to_plan(), crate::io::settings::TableChanges::ALL);
+        assert_eq!(on.to_plan(true), crate::io::settings::TableChanges::ALL);
         assert_eq!(
             serde_json::to_string(&read(r#"{"autoCreate":true,"evolveSchema":true}"#)).unwrap(),
             "{}"
         );
         let off = read(r#"{"evolveSchema":false}"#);
-        assert!(off.to_plan().auto_create && !off.to_plan().evolve_schema);
+        assert!(off.to_plan(true).auto_create && !off.to_plan(true).evolve_schema);
         assert_eq!(serde_json::to_string(&off).unwrap(), r#"{"evolveSchema":false}"#);
-        let off = read(r#"{"maintainTable":false}"#);
-        assert!(off.to_plan().evolve_schema && !off.to_plan().maintain_table);
-        assert_eq!(serde_json::to_string(&off).unwrap(), r#"{"maintainTable":false}"#);
     }
 
     /// A postgres source as an earlier build stored it: every field it has, in the order it writes them.

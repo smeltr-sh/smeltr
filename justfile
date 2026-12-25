@@ -426,15 +426,22 @@ check-rust: need-nextest stable fips-dll (fresh-tmp "check-rust")
     -cargo test --test integration language_tests:: -- --ignored
 
 # Every offline fuzzer, by the `fuzz` its tests are named for. They run many
-# seeds each and take a minute or more, so `check` leaves them here.
+# seeds each and take a minute or more, so `check` leaves them here. Add a new
+# recipe to the list in `.github/workflows/nightly.yml` too, because the
+# nightly runs only the recipes in that list.
 [doc("Every offline fuzzer.")]
+check-fuzz: fuzz-crate fuzz-gui fuzz-journey fuzz-pipeline fuzz-demo
+
+# The crate's offline fuzzers. One that fails does not stop the others, so a run reports every failure.
+# `SMELTR_FUZZ_ROUND=n` runs seeds no other round does.
+[doc("The crate's offline fuzzers.")]
 [env("SMELTR_NO_GUI", "1")]
 [env("SMELTR_WORKER_LISTEN_ADDRESS", "127.0.0.1")]
-[env("TMPDIR", check_tmp / "check-fuzz")]
-[env("TMP", check_tmp / "check-fuzz")]
-[env("TEMP", check_tmp / "check-fuzz")]
-check-fuzz: need-nextest fips-dll (fresh-tmp "check-fuzz") && fuzz-gui fuzz-journey fuzz-pipeline fuzz-demo
-    cargo nextest run --workspace -j {{test_threads}} -E "test(/fuzz/)"
+[env("TMPDIR", check_tmp / "fuzz-crate")]
+[env("TMP", check_tmp / "fuzz-crate")]
+[env("TEMP", check_tmp / "fuzz-crate")]
+fuzz-crate: need-nextest fips-dll (fresh-tmp "fuzz-crate")
+    cargo nextest run --workspace --no-fail-fast -j {{test_threads}} -E "test(/fuzz/)"
 
 # The GUI fuzzer, `tests/gui/specs/gui-fuzz.spec.ts`, over more seeds than
 # `check-gui` gives it: 64. `SMELTR_FUZZ_SEED=n` replays one.

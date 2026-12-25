@@ -409,9 +409,7 @@ fn ecs_reads_the_same_from_its_csv_and_its_yaml_and_maps_as_ecs_says() {
         }
         Ok(())
     });
-    if !fuzz::replaying() {
-        cov.assert_complete();
-    }
+    cov.assert_complete();
 }
 
 /// The types a field of a CSV of fields holds of itself.
@@ -729,9 +727,7 @@ fn a_csv_of_fields_reads_as_the_fields_it_lists_and_names_a_row_it_cannot() {
             false => Err(format!("reads as {read:?}, not {trimmed:?}")),
         }
     });
-    if !fuzz::replaying() {
-        cov.assert_complete();
-    }
+    cov.assert_complete();
 }
 
 /// OCSF's types, and the requirements an attribute may have, a missing one being optional.
@@ -1005,7 +1001,5 @@ fn an_ocsf_class_reads_as_deep_as_its_cut_and_at_the_levels_taken() {
         }
         Ok(())
     });
-    if !fuzz::replaying() {
-        cov.assert_complete();
-    }
+    cov.assert_complete();
 }

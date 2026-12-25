@@ -823,7 +823,8 @@ export type DestinationSettings =
     } & OtherKeys);
 
 /** Whether a table destination creates its missing table, adds the record's new fields to it as columns, and
- * maintains it after each commit. Absent is on: the config names one only to turn it off. */
+ * maintains it after each commit. Absent is on, except that `maintainTable` is off by default for a
+ * table in S3 Tables (`iceberg.ts`, `inS3Tables`). */
 export interface TableChanges {
   autoCreate?: boolean;
   evolveSchema?: boolean;
@@ -1498,8 +1499,9 @@ export function needsBranch(current: string, method: string | undefined): boolea
 
 /** How a write asks which branch to go to when the editor is on `main` (W1).
  * The shell registers this once; a write that finds nobody registered is
- * refused rather than moved somewhere nobody chose. Answering `null` is the
- * writer changing their mind, and the write does not happen. */
+ * refused rather than moved somewhere nobody chose. Answering `null` refuses
+ * the write, as when the writer chooses not to save or the prompt is already
+ * open for another write. */
 let askForBranch: ((suggested: string) => Promise<string | null>) | null = null;
 
 export function onBranchNeeded(ask: (suggested: string) => Promise<string | null>) {
@@ -1521,7 +1523,7 @@ async function branchFor(what: string): Promise<string> {
 }
 
 /** What a write refused for want of a branch answers. Not a failure: nothing
- * broke, and the writer is the one who said no. */
+ * broke, and the writer can save again. */
 function noBranchChosen<T>(): T {
   return {
     ok: false,

@@ -1,9 +1,11 @@
-//! The memory one stage's sources or egress queues share, and what each of them holds of it.
+//! The memory one stage's sources or egress queues share, and what each of them holds of it. Table maintenance has a
+//! bank to itself.
 //!
 //! A [`MemoryBank`] is one stage's memory: `fit` sizes it to what the worker may use. Each source or queue opens a
 //! [`MemoryAccount`] on it with a reserve, counted inside the bank's capacity and never borrowed by another. What one
 //! payload, request, delivery unit or sender holds is a [`MemoryGrant`], which goes wherever that thing goes and gives
-//! its bytes back when it is dropped.
+//! its bytes back when it is dropped. A [`MemoryGrant`] takes its bytes whole. What arrives piece by piece takes them
+//! with a [`GrowingGrant`], which becomes a [`MemoryGrant`] when it is done growing.
 //!
 //! ```text
 //! MemoryBank (capacity)
@@ -18,8 +20,9 @@
 //!
 //! 1. A reserve is its account's alone, and the rest may be borrowed.
 //! 2. A grant takes its account's reserve first, then borrows.
-//! 3. One grant at a time grows into its account's reserve: the reserve's turn. So a payload of up to the reserve
-//!    always finishes, whatever its account's other grants hold, and a grant waits for room only within its reserve.
+//! 3. One [`GrowingGrant`] at a time grows into its account's reserve: the reserve's turn. So a payload of up to the
+//!    reserve always finishes, whatever its account's other grants hold, and a grant waits for room only within its
+//!    reserve.
 //! 4. An account borrows at most its share: an equal part of what may be borrowed, split among the accounts that want
 //!    to borrow now, those that hold borrowed bytes or have a claim waiting. A grant past its share gets no room.
 //! 5. A grant refused room past its reserve never waits holding borrowed bytes. Its taker gives back what it holds and
@@ -28,7 +31,7 @@
 //!    only the oldest claim borrows.
 //! 6. A grant of more than its account's reserve and all it may borrow could never fit, and is [`TooLarge`].
 //!
-//! A grant taken whole holds no turn. It holds what it took until it is dropped.
+//! A [`MemoryGrant`] never holds the turn. It keeps what it took until it is dropped.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -126,14 +129,14 @@ impl BankState {
         true
     }
 
-    /// How much of `bytes` `grant` of `account` takes of the reserve now: all the reserve has left while the reserve's
-    /// turn is free or `grant`'s, otherwise none.
-    fn of_reserve(&self, account: u64, grant: u64, bytes: usize) -> usize {
+    /// How much of `bytes` a grant of `account` takes of the reserve now: all the reserve has left while the reserve's
+    /// turn is free or `growing` has it, otherwise none.
+    fn of_reserve(&self, account: u64, growing: Option<u64>, bytes: usize) -> usize {
         let account = self
             .accounts
             .get(&account)
             .expect("an account is open while it has grants");
-        match account.turn.is_none_or(|t| t == grant) {
+        match account.turn.is_none() || account.turn == growing {
             true => bytes.min(account.reserve.saturating_sub(account.of_reserve)),
             false => 0,
         }
@@ -144,9 +147,9 @@ impl BankState {
         borrowed <= self.borrowable(capacity).saturating_sub(self.borrowed)
     }
 
-    /// Takes `of_reserve` of `account`'s reserve and `borrowed` of the bank for `grant`, which takes the reserve's turn
-    /// when it takes any of the reserve.
-    fn hold(&mut self, account: u64, grant: u64, of_reserve: usize, borrowed: usize) {
+    /// Takes `of_reserve` of `account`'s reserve and `borrowed` of the bank. `growing` is the [`GrowingGrant`] that
+    /// takes them, which gets the reserve's turn if any of the reserve is taken. It is None for bytes taken whole.
+    fn hold(&mut self, account: u64, growing: Option<u64>, of_reserve: usize, borrowed: usize) {
         self.borrowed += borrowed;
         assert!(
             self.accounts.contains_key(&account),
@@ -155,8 +158,8 @@ impl BankState {
         self.change(account, |account| {
             account.of_reserve += of_reserve;
             account.borrowed += borrowed;
-            if of_reserve > 0 {
-                account.turn = Some(grant);
+            if of_reserve > 0 && growing.is_some() {
+                account.turn = growing;
             }
         });
     }
@@ -266,23 +269,24 @@ impl MemoryAccount {
     /// A grant of `bytes`, taken whole, or `None` while there is no room.
     pub fn try_take(self: &Arc<Self>, bytes: usize) -> Result<Option<MemoryGrant>, TooLarge> {
         let mut grant = self.grant();
-        Ok(match grant.try_grow(bytes)? {
-            true => {
-                grant.done_growing();
-                Some(grant)
-            }
-            false => None,
-        })
+        Ok(grant.take(bytes, None)?.then_some(grant))
     }
 
-    /// A grant of nothing yet, for something that grows as it arrives, such as a request whose body arrives read by read.
+    /// A grant of nothing yet, which takes its bytes whole.
     pub(crate) fn grant(self: &Arc<Self>) -> MemoryGrant {
-        let id = self.bank.state.lock().id();
         MemoryGrant {
             account: self.clone(),
-            id,
             of_reserve: 0,
             borrowed: 0,
+        }
+    }
+
+    /// A grant of nothing yet, for something that grows as it arrives, such as a request whose body arrives read by
+    /// read.
+    pub(crate) fn growing_grant(self: &Arc<Self>) -> GrowingGrant {
+        GrowingGrant {
+            id: self.bank.state.lock().id(),
+            grant: self.grant(),
         }
     }
 
@@ -338,9 +342,9 @@ impl MemoryAccount {
 
 /// Bytes granted to one payload, request, delivery unit or sender. They go wherever it goes and are given back when it
 /// is dropped.
+#[derive(Debug)]
 pub struct MemoryGrant {
     account: Arc<MemoryAccount>,
-    id: u64,
     of_reserve: usize,
     borrowed: usize,
 }
@@ -358,33 +362,19 @@ impl MemoryGrant {
         self.of_reserve + self.borrowed
     }
 
-    /// Takes `bytes` more, waiting until there is room while what it then holds fits its account's reserve. Past the
-    /// reserve it waits for nothing (rule 5).
-    pub(crate) async fn grow(&mut self, bytes: usize) -> Result<(), Refused> {
-        self.grow_from(None, bytes).await
-    }
-
-    /// [`MemoryGrant::grow`], taking what `claim` was granted first.
-    pub(crate) async fn grow_from(&mut self, mut claim: Option<&mut Claim>, bytes: usize) -> Result<(), Refused> {
-        let bank = self.account.bank.clone();
-        loop {
-            let mut freed = std::pin::pin!(bank.freed.notified());
-            freed.as_mut().enable();
-            match self.try_grow_from(claim.as_deref_mut(), bytes) {
-                Err(Refused::NoRoom { need }) if need <= self.account.reserve => freed.await,
-                grown => return grown,
-            }
-        }
-    }
-
-    /// Takes `bytes` more as [`MemoryGrant::try_grow`] does, taking what `claim` was granted first. When there is no
-    /// room now, the refusal's `need` is what the grant holds and `bytes`, in all.
+    /// Takes `bytes` more as [`MemoryGrant::try_take_more`] does, using what `claim` was granted first. When there is
+    /// no room now, the refusal's `need` is what the grant has and `bytes`, in all.
     ///
     /// # Panics
     /// When `claim` is of another account.
-    pub(crate) fn try_grow_from(&mut self, claim: Option<&mut Claim>, bytes: usize) -> Result<(), Refused> {
+    pub(crate) fn try_take_more_from(&mut self, claim: Option<&mut Claim>, bytes: usize) -> Result<(), Refused> {
+        self.take_from(claim, bytes, None)
+    }
+
+    /// Takes `bytes` more as [`MemoryGrant::take`] does, taking what `claim` was granted first.
+    fn take_from(&mut self, claim: Option<&mut Claim>, bytes: usize, growing: Option<u64>) -> Result<(), Refused> {
         let from_room = claim.as_ref().map_or(0, |claim| bytes.min(claim.room.bytes()));
-        if !self.try_grow(bytes - from_room)? {
+        if !self.take(bytes - from_room, growing)? {
             return Err(Refused::NoRoom {
                 need: self.bytes() + bytes,
             });
@@ -395,9 +385,10 @@ impl MemoryGrant {
         Ok(())
     }
 
-    /// Takes `bytes` more if there is room now: from its account's reserve while the reserve's turn is free or its own,
-    /// then borrowed, within its account's share and while no claim waits. All or nothing: `false` takes nothing.
-    pub(crate) fn try_grow(&mut self, bytes: usize) -> Result<bool, TooLarge> {
+    /// Takes `bytes` more if there is room now: from its account's reserve while the reserve's turn is free or
+    /// `growing` has it, then borrowed, within its account's share and while no claim waits. All or nothing: on `false`
+    /// it takes nothing. `growing` is as in [`BankState::hold`].
+    fn take(&mut self, bytes: usize, growing: Option<u64>) -> Result<bool, TooLarge> {
         let bank = &self.account.bank;
         let account = self.account.id;
         let mut state = bank.state.lock();
@@ -406,7 +397,7 @@ impl MemoryGrant {
         if total > most {
             return Err(TooLarge { bytes: total, most });
         }
-        let of_reserve = state.of_reserve(account, self.id, bytes);
+        let of_reserve = state.of_reserve(account, growing, bytes);
         let borrowed = bytes - of_reserve;
         if borrowed > 0 {
             let held = state.accounts.get(&account).map_or(0, |a| a.borrowed);
@@ -415,39 +406,32 @@ impl MemoryGrant {
                 return Ok(false);
             }
         }
-        state.hold(account, self.id, of_reserve, borrowed);
+        state.hold(account, growing, of_reserve, borrowed);
         self.of_reserve += of_reserve;
         self.borrowed += borrowed;
         Ok(true)
     }
 
     /// Takes `bytes` more if the bank has room now, whole, as [`MemoryAccount::try_take`] does, and answers whether it
-    /// did; `false` takes nothing. It holds no turn, so grants that grow piece by piece for as long as they are held
-    /// grow side by side.
-    pub(crate) fn try_add(&mut self, bytes: usize) -> Result<bool, TooLarge> {
-        Ok(match self.account.try_take(bytes)? {
-            Some(more) => {
-                self.join(more);
-                true
-            }
-            None => false,
-        })
+    /// did; `false` takes nothing.
+    pub(crate) fn try_take_more(&mut self, bytes: usize) -> Result<bool, TooLarge> {
+        self.take(bytes, None)
     }
 
-    /// Takes `bytes` more, as [`MemoryGrant::try_add`] does. Err says why it cannot: the bank has no room now, or never
-    /// could.
-    pub(crate) fn add(&mut self, bytes: usize) -> Result<(), String> {
-        match self.try_add(bytes) {
+    /// Takes `bytes` more, as [`MemoryGrant::try_take_more`] does. Err says why it cannot: the bank has no room now, or
+    /// never could.
+    pub(crate) fn take_more(&mut self, bytes: usize) -> Result<(), String> {
+        match self.try_take_more(bytes) {
             Ok(true) => Ok(()),
             Ok(false) => Err(format!("this worker has no memory free for {bytes} more bytes now")),
             Err(e) => Err(e.to_string()),
         }
     }
 
-    /// Sets what it holds to `bytes`: takes more as [`MemoryGrant::add`] does, or gives back the excess.
+    /// Sets what it holds to `bytes`: takes more as [`MemoryGrant::take_more`] does, or gives back the excess.
     pub(crate) fn resize(&mut self, bytes: usize) -> Result<(), String> {
         match bytes.checked_sub(self.bytes()) {
-            Some(more) => self.add(more),
+            Some(more) => self.take_more(more),
             None => {
                 drop(self.split(self.bytes() - bytes));
                 Ok(())
@@ -455,7 +439,7 @@ impl MemoryGrant {
         }
     }
 
-    /// Adds `other`, which is done growing: its turns are let go.
+    /// Adds what `other` has.
     ///
     /// # Panics
     /// When `other` is of another account: memory is never moved between accounts.
@@ -464,13 +448,11 @@ impl MemoryGrant {
             Arc::ptr_eq(&self.account, &other.account),
             "a grant joins only one of its own account"
         );
-        other.done_growing();
         self.of_reserve += std::mem::take(&mut other.of_reserve);
         self.borrowed += std::mem::take(&mut other.borrowed);
     }
 
-    /// Splits off `bytes` as a new grant, taken of the reserve first so that the reserve frees soonest. The new grant
-    /// holds no turn. This grant keeps the reserve's turn while it still holds reserve bytes.
+    /// Splits off `bytes` as a new grant, taken of the reserve first so that the reserve frees soonest.
     ///
     /// # Panics
     /// When `bytes` is more than it holds.
@@ -479,24 +461,77 @@ impl MemoryGrant {
         let of_reserve = bytes.min(self.of_reserve);
         self.of_reserve -= of_reserve;
         self.borrowed -= bytes - of_reserve;
-        let id = self.account.bank.state.lock().id();
-        let part = MemoryGrant {
+        MemoryGrant {
             account: self.account.clone(),
-            id,
             of_reserve,
             borrowed: bytes - of_reserve,
-        };
-        if self.of_reserve == 0 {
-            self.done_growing();
+        }
+    }
+}
+
+/// A grant that takes its bytes piece by piece, as the data it is for arrives. It takes the reserve's turn with the
+/// first bytes it takes of its account's reserve (rule 3), so the rest of the reserve is kept for its next pieces.
+#[derive(Debug)]
+pub(crate) struct GrowingGrant {
+    grant: MemoryGrant,
+    id: u64,
+}
+
+impl GrowingGrant {
+    pub(crate) fn bytes(&self) -> usize {
+        self.grant.bytes()
+    }
+
+    /// Takes `bytes` more, waiting until there is room while what it then holds fits its account's reserve. Past the
+    /// reserve it waits for nothing (rule 5).
+    pub(crate) async fn grow(&mut self, bytes: usize) -> Result<(), Refused> {
+        self.grow_from(None, bytes).await
+    }
+
+    /// [`GrowingGrant::grow`], taking what `claim` was granted first.
+    pub(crate) async fn grow_from(&mut self, mut claim: Option<&mut Claim>, bytes: usize) -> Result<(), Refused> {
+        let account = self.grant.account.clone();
+        loop {
+            let mut freed = std::pin::pin!(account.freed());
+            freed.as_mut().enable();
+            match self.try_grow_from(claim.as_deref_mut(), bytes) {
+                Err(Refused::NoRoom { need }) if need <= account.reserve => freed.await,
+                grown => return grown,
+            }
+        }
+    }
+
+    /// Takes `bytes` more as [`GrowingGrant::try_grow`] does, using what `claim` was granted first. It refuses and
+    /// panics as [`MemoryGrant::try_take_more_from`] does.
+    pub(crate) fn try_grow_from(&mut self, claim: Option<&mut Claim>, bytes: usize) -> Result<(), Refused> {
+        self.grant.take_from(claim, bytes, Some(self.id))
+    }
+
+    /// Takes `bytes` more if there is room now, and answers whether it did; on `false` it takes nothing.
+    pub(crate) fn try_grow(&mut self, bytes: usize) -> Result<bool, TooLarge> {
+        self.grant.take(bytes, Some(self.id))
+    }
+
+    /// Splits off `bytes` as [`MemoryGrant::split`] does. This grant keeps the reserve's turn while it still has
+    /// reserve bytes.
+    pub(crate) fn split(&mut self, bytes: usize) -> MemoryGrant {
+        let part = self.grant.split(bytes);
+        if self.grant.of_reserve == 0 {
+            self.release_turn();
         }
         part
     }
 
-    /// Lets go of the reserve's turn, when it holds it.
-    pub(crate) fn done_growing(&mut self) {
-        let bank = &self.account.bank;
+    /// Returns the bytes as a [`MemoryGrant`] once done growing, and lets go of the reserve's turn.
+    pub(crate) fn finished(mut self) -> MemoryGrant {
+        self.split(self.bytes())
+    }
+
+    /// Lets go of the reserve's turn, if it has it, for a grant that keeps its bytes and grows again later.
+    pub(crate) fn release_turn(&mut self) {
+        let MemoryAccount { bank, id, .. } = &*self.grant.account;
         let mut state = bank.state.lock();
-        let Some(account) = state.accounts.get_mut(&self.account.id) else {
+        let Some(account) = state.accounts.get_mut(id) else {
             return;
         };
         if account.turn != Some(self.id) {
@@ -553,7 +588,8 @@ impl Claim {
         }
     }
 
-    /// Fills its room to `need` if it is the oldest claim waiting and there is room for it whole; otherwise it waits in line.
+    /// Fills its room to `need` if it is the oldest claim waiting and there is room for it whole; otherwise it waits in
+    /// line.
     fn try_fill(&mut self, need: usize) -> Result<bool, TooLarge> {
         let bank = &self.account.bank;
         let account = self.account.id;
@@ -569,7 +605,7 @@ impl Claim {
         }
         let more = need.saturating_sub(self.room.bytes());
         let first = state.claims.keys().next().is_none_or(|&c| c >= self.id);
-        let of_reserve = state.of_reserve(account, self.room.id, more);
+        let of_reserve = state.of_reserve(account, None, more);
         let borrowed = more - of_reserve;
         if !first || !state.free(borrowed, bank.capacity) {
             state.wait_in_line(self.id, account, need);
@@ -580,12 +616,7 @@ impl Claim {
             return Ok(false);
         }
         state.leave_line(self.id);
-        state.hold(account, self.room.id, of_reserve, borrowed);
-        if let Some(a) = state.accounts.get_mut(&account)
-            && a.turn == Some(self.room.id)
-        {
-            a.turn = None;
-        }
+        state.hold(account, None, of_reserve, borrowed);
         drop(state);
         self.room.of_reserve += of_reserve;
         self.room.borrowed += borrowed;
@@ -612,18 +643,14 @@ impl Drop for Claim {
     }
 }
 
-impl std::fmt::Debug for MemoryGrant {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MemoryGrant")
-            .field("of_reserve", &self.of_reserve)
-            .field("borrowed", &self.borrowed)
-            .finish()
+impl Drop for GrowingGrant {
+    fn drop(&mut self) {
+        self.release_turn();
     }
 }
 
 impl Drop for MemoryGrant {
     fn drop(&mut self) {
-        self.done_growing();
         if self.bytes() == 0 {
             return;
         }
@@ -679,21 +706,43 @@ mod tests {
         );
     }
 
-    /// Grants that grow with `try_add` hold no turn, so two that grow piece by piece past their reserves grow side by
-    /// side; with `try_grow` the second would wait on the first.
+    /// A `MemoryGrant` never holds the turn, so two of one account take more side by side.
     #[test]
-    fn grants_that_add_whole_takes_grow_side_by_side() {
+    fn grants_that_take_more_whole_do_so_side_by_side() {
         let bank = MemoryBank::new(100);
         let account = bank.open(0);
         let (mut a, mut b) = (account.grant(), account.grant());
         for _ in 0..3 {
-            assert!(a.try_add(10).unwrap(), "a has room");
-            assert!(b.try_add(10).unwrap(), "b has room beside a");
+            assert!(a.try_take_more(10).unwrap(), "a has room");
+            assert!(b.try_take_more(10).unwrap(), "b has room beside a");
         }
         assert_eq!((a.bytes(), b.bytes(), bank.borrowed()), (30, 30, 60));
-        assert!(!a.try_add(41).unwrap(), "nor more than the bank has left");
+        assert!(!a.try_take_more(41).unwrap(), "nor more than the bank has left");
+        assert_eq!(
+            a.try_take_more(71),
+            Err(TooLarge { bytes: 101, most: 100 }),
+            "never room for all it would hold"
+        );
         drop(a);
         assert_eq!(bank.borrowed(), 30, "a gives back all it added");
+    }
+
+    /// A reserve with room for every taker refuses none of them, even when they take at the same moment.
+    #[test]
+    fn grants_taken_whole_at_the_same_moment_all_take_the_reserve() {
+        let account = MemoryBank::new(0).open(80);
+        std::thread::scope(|threads| {
+            for _ in 0..8 {
+                threads.spawn(|| {
+                    for _ in 0..10_000 {
+                        assert!(
+                            account.try_take(10).unwrap().is_some(),
+                            "the reserve has room for all eight"
+                        );
+                    }
+                });
+            }
+        });
     }
 
     /// Rule 2: a grant takes its account's reserve first, then borrows.
@@ -727,9 +776,9 @@ mod tests {
             .try_take(10)
             .unwrap()
             .expect("another account empties the bank");
-        let mut first = account.grant();
+        let mut first = account.growing_grant();
         assert!(first.try_grow(4).unwrap(), "it takes the reserve's turn");
-        let mut second = account.grant();
+        let mut second = account.growing_grant();
         assert!(!second.try_grow(4).unwrap(), "the turn is taken, and the bank is dry");
         assert!(
             first.try_grow(6).unwrap(),
@@ -746,14 +795,14 @@ mod tests {
     fn an_account_borrows_at_most_its_share() {
         let bank = MemoryBank::new(120);
         let (a, b) = (bank.open(10), bank.open(10));
-        let mut first = a.grant();
+        let mut first = a.growing_grant();
         assert!(first.try_grow(60).unwrap(), "alone, a may borrow all 100");
-        let mut second = b.grant();
+        let mut second = b.growing_grant();
         assert!(second.try_grow(10).unwrap(), "up to its reserve");
         assert!(second.try_grow(50).unwrap(), "b borrows its half");
         assert!(!second.try_grow(1).unwrap(), "and no more");
         assert!(!first.try_grow(1).unwrap(), "a holds its half too");
-        let mut beside = a.grant();
+        let mut beside = a.growing_grant();
         assert!(!beside.try_grow(1).unwrap(), "a's share is a's, whichever grant asks");
         drop(second);
         assert!(beside.try_grow(50).unwrap(), "alone again, a borrows all there is");
@@ -770,7 +819,7 @@ mod tests {
             .try_take(10)
             .unwrap()
             .expect("another account empties the bank");
-        let mut grant = account.grant();
+        let mut grant = account.growing_grant();
         assert_eq!(grant.grow(11).await, Err(Refused::NoRoom { need: 11 }));
         assert_eq!(grant.bytes(), 0, "a refused grant takes nothing");
         drop(other);
@@ -803,9 +852,9 @@ mod tests {
         let bank = MemoryBank::new(100);
         let (a, b) = (bank.open(10), bank.open(10));
         let whole = a.try_take(80).unwrap().expect("room");
-        let mut growing = b.grant();
+        let mut growing = b.growing_grant();
         assert!(growing.try_grow(20).unwrap(), "no turn holds it back");
-        let mut reserve = a.grant();
+        let mut reserve = a.growing_grant();
         assert!(
             !reserve.try_grow(1).unwrap(),
             "the bank is dry, and the whole grant took the reserve"
@@ -848,7 +897,7 @@ mod tests {
         assert!(b.try_take(10).unwrap().is_some(), "a reserve is still its account's");
         drop(held);
         assert!(first.try_fill(60).unwrap(), "70 are free: a's claim is granted whole");
-        let mut payload = a.grant();
+        let mut payload = a.growing_grant();
         assert!(
             payload.try_grow_from(Some(&mut first), 60).is_ok(),
             "out of the claim's room"
@@ -912,27 +961,25 @@ mod tests {
         assert_eq!(granted.expect("woken").expect("joined"), Ok(8));
     }
 
+    /// Its taker keeps the finished grant while the next one grows, as a receiver's inbox does.
     #[test]
-    fn joining_lets_the_turn_go_and_keeps_the_bytes() {
-        let bank = MemoryBank::new(10);
-        let account = bank.open(10);
-        let mut inbox = account.grant();
-        let mut request = account.grant();
+    fn a_finished_grant_keeps_its_bytes_and_lets_the_turn_go() {
+        let account = MemoryBank::new(0).open(10);
+        let mut request = account.growing_grant();
         assert!(request.try_grow(6).unwrap());
-        inbox.join(request);
+        let mut next = account.growing_grant();
+        assert!(!next.try_grow(4).unwrap(), "the request holds the turn");
+        let mut inbox = account.grant();
+        inbox.join(request.finished());
         assert_eq!((inbox.bytes(), account.held()), (6, 6));
-        let mut next = account.grant();
-        assert!(
-            next.try_grow(4).unwrap(),
-            "the next request takes what is left of the reserve"
-        );
+        assert!(next.try_grow(4).unwrap(), "the turn is free");
     }
 
     #[test]
     fn a_split_part_goes_back_on_its_own() {
         let bank = MemoryBank::new(30);
         let account = bank.open(10);
-        let mut object = account.grant();
+        let mut object = account.growing_grant();
         assert!(object.try_grow(30).unwrap(), "10 of the reserve, 20 borrowed");
         let payload = object.split(12);
         assert_eq!((payload.bytes(), object.bytes()), (12, 18));
@@ -949,10 +996,10 @@ mod tests {
     fn splitting_off_its_reserve_lets_the_turn_go() {
         let bank = MemoryBank::new(10);
         let account = bank.open(10);
-        let mut connection = account.grant();
+        let mut connection = account.growing_grant();
         assert!(connection.try_grow(6).unwrap());
         let request = connection.split(6);
-        let mut other = account.grant();
+        let mut other = account.growing_grant();
         assert!(
             other.try_grow(4).unwrap(),
             "the connection holds none of the reserve, so its turn is free"
@@ -969,7 +1016,7 @@ mod tests {
         let waiting = tokio::spawn({
             let account = account.clone();
             async move {
-                let mut grant = account.grant();
+                let mut grant = account.growing_grant();
                 grant.grow(5).await.map(|()| grant.bytes())
             }
         });

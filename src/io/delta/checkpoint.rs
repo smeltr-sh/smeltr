@@ -30,7 +30,6 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, Int64Type};
 use arrow_array::{
     Array, ArrayRef, BooleanArray, Int32Array, Int64Array, ListArray, MapArray, RecordBatch, StringArray, StructArray,
-    new_null_array,
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType as Arrow, Field, Fields, Schema as ArrowSchema};
@@ -85,8 +84,7 @@ pub(crate) fn write(log: &Log, snapshot: &Snapshot) -> Result<Checkpoint, String
     let (mut touched, mut held, mut at) = (HashMap::new(), log.grant(), 0);
     each_since(log, snapshot, |f, ours| {
         if !ours && touched.insert(f.key.clone(), at).is_none() {
-            log.objects()
-                .grow(&mut held, f.key.len() + size_of::<(String, usize)>())?;
+            held.take_more(f.key.len() + size_of::<(String, usize)>())?;
         }
         at += 1;
         Ok(())
@@ -117,7 +115,7 @@ pub(crate) fn write(log: &Log, snapshot: &Snapshot) -> Result<Checkpoint, String
     out.write(&rows.take()?)?;
 
     if let Some(last) = &snapshot.checkpoint {
-        for_each_file_batch(log, last, |batch| out.write_files(filtered(batch, &keep)?))?;
+        for_each_file_batch(log, last, |batch| out.write(&filtered(batch, &keep)?))?;
     }
     write_since(log, snapshot, &keep, &mut out)?;
     let (size, actions) = out.finish()?;
@@ -146,9 +144,7 @@ pub(crate) fn for_each_live(
     mut each: impl FnMut(Live, Value) -> Result<(), String>,
 ) -> Result<(), String> {
     for_each_file_batch(log, checkpoint, |batch| {
-        let Some(adds) = batch.column_by_name("add") else {
-            return Ok(());
-        };
+        let adds = batch.column_by_name("add").expect("a column of the checkpoint");
         for row in (0..adds.len()).filter(|&row| adds.is_valid(row)) {
             let add = to_json(adds, row)?;
             let live =
@@ -159,9 +155,9 @@ pub(crate) fn for_each_live(
     })
 }
 
-/// Calls `each` with every `RecordBatch` of the file actions in `checkpoint`'s `add` and `remove` columns: from each
-/// of its parts, Parquet or JSON, and, for a V2 checkpoint, from its sidecars, which list the actions its parts point
-/// to. Err when a part or sidecar cannot be read, or `each` fails.
+/// Calls `each` with every `RecordBatch` of the file actions in `checkpoint`'s `add` and `remove` columns, in this
+/// writer's checkpoint schema: from each of its parts, Parquet or JSON, and, for a V2 checkpoint, from its sidecars,
+/// which list the actions its parts point to. Err when a part or sidecar cannot be read, or `each` fails.
 pub(crate) fn for_each_file_batch(
     log: &Log,
     checkpoint: &Checkpoint,
@@ -187,7 +183,9 @@ pub(crate) fn for_each_file_batch(
         } else {
             let path = log.path(&name)?;
             let files = |f: &Field| ["add", "remove"].contains(&f.name().as_str());
-            table::for_each_batch(log.objects(), &path, size, files, &mut each)?;
+            table::for_each_batch(log.objects(), &path, size, files, |batch| {
+                each(conformed(&batch, checkpoint_schema())?)
+            })?;
         }
     }
     Ok(())
@@ -213,7 +211,7 @@ pub(crate) fn sweep(log: &Log, root: &Location, fit: &Fit) -> Result<usize, Stri
         for key in [Some(object(root, &names.path)?), dv].into_iter().flatten() {
             let len = key.as_ref().len();
             if reachable.insert(key) {
-                log.objects().grow(&mut held, len)?;
+                held.take_more(len)?;
             }
         }
         Ok(())
@@ -221,7 +219,7 @@ pub(crate) fn sweep(log: &Log, root: &Location, fit: &Fit) -> Result<usize, Stri
     if let Some(checkpoint) = &snapshot.checkpoint {
         for_each_file_batch(log, checkpoint, |batch| {
             for column in ["add", "remove"].iter().filter_map(|c| batch.column_by_name(c)) {
-                actions(column.as_struct())?
+                actions(column.as_struct())
                     .into_iter()
                     .flatten()
                     .try_for_each(&mut reach)?;
@@ -289,7 +287,7 @@ pub(crate) fn input(log: &Log, root: &Location, live: &Live, held: &mut MemoryGr
         Some(dv) => deleted_rows(log, root, dv)?,
         None => RoaringTreemap::new(),
     };
-    log.objects().grow(held, deleted.serialized_size())?;
+    held.take_more(deleted.serialized_size())?;
     Ok(Input {
         path: object(root, &live.path)?,
         size: live.size,
@@ -363,22 +361,19 @@ struct Out {
     writer: ArrowWriter<Vec<u8>>,
     /// Counts the row group the writer holds and the bytes the upload has yet to put.
     held: MemoryGrant,
-    schema: Arc<ArrowSchema>,
     rows: i64,
 }
 
 impl Out {
     fn new(log: &Log, name: &str) -> Result<Out, String> {
-        let schema = checkpoint_schema();
         // Snappy, as Spark writes its checkpoints.
         let props = WriterProperties::builder().set_compression(Compression::SNAPPY).build();
-        let writer = ArrowWriter::try_new(Vec::new(), schema.clone(), Some(props))
+        let writer = ArrowWriter::try_new(Vec::new(), checkpoint_schema(), Some(props))
             .map_err(|e| format!("a checkpoint's schema: {e}"))?;
         Ok(Out {
             upload: log.upload(name)?,
             writer,
             held: log.grant(),
-            schema,
             rows: 0,
         })
     }
@@ -399,20 +394,6 @@ impl Out {
         self.held.resize(self.writer.memory_size() + self.upload.pending())
     }
 
-    /// Adds a batch of file actions read from a checkpoint or a sidecar, whatever else its `add` and `remove` hold.
-    fn write_files(&mut self, batch: RecordBatch) -> Result<(), String> {
-        let rows = batch.num_rows();
-        let columns = (self.schema.fields().iter())
-            .map(|field| match batch.column_by_name(field.name()) {
-                Some(column) => conform(column, field.data_type()),
-                None => Ok(new_null_array(field.data_type(), rows)),
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        let batch =
-            RecordBatch::try_new(self.schema.clone(), columns).map_err(|e| format!("a checkpoint's rows: {e}"))?;
-        self.write(&batch)
-    }
-
     /// Ends the file. Gives its size, and how many actions it holds.
     fn finish(mut self) -> Result<(u64, i64), String> {
         self.writer.finish().map_err(|e| format!("writing a checkpoint: {e}"))?;
@@ -421,6 +402,15 @@ impl Out {
         self.upload.finish()?;
         Ok((size, self.rows))
     }
+}
+
+/// Returns `batch`, read from a checkpoint or a sidecar, in `schema`. A column `batch` lacks is null. A field `schema`
+/// lacks is dropped, as the protocol says to ignore a field not recognized
+/// (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#protocol-evolution).
+fn conformed(batch: &RecordBatch, schema: Arc<ArrowSchema>) -> Result<RecordBatch, String> {
+    let rows: ArrayRef = Arc::new(StructArray::from(batch.clone()));
+    let conformed = conform(&rows, &Arrow::Struct(schema.fields().clone()))?;
+    Ok(RecordBatch::from(conformed.as_struct()))
 }
 
 /// Returns `array` as a column of type `to`. Fields are matched by name. A struct field `array` lacks is filled with
@@ -481,8 +471,14 @@ impl Rows {
     }
 }
 
-/// The schema of a classic checkpoint: every field the protocol gives each action in one.
+/// The schema of a classic checkpoint.
 fn checkpoint_schema() -> Arc<ArrowSchema> {
+    schema_of(&COLUMNS)
+}
+
+/// A checkpoint's schema with only the columns `actions`, in their order: every field the protocol gives each action
+/// except `stats_parsed` and `partitionValues_parsed`, which are typed copies of `stats` and `partitionValues`.
+fn schema_of(actions: &[&str]) -> Arc<ArrowSchema> {
     let string_map = || {
         let entries = Fields::from(vec![
             Field::new("key", Arrow::Utf8, false),
@@ -557,10 +553,30 @@ fn checkpoint_schema() -> Arc<ArrowSchema> {
         Field::new("configuration", Arrow::Utf8, true),
         Field::new("removed", Arrow::Boolean, true),
     ]);
-    let columns = [txn, add, remove, metadata, protocol, domain];
+    let sidecar = Fields::from(vec![
+        Field::new("path", Arrow::Utf8, true),
+        Field::new("sizeInBytes", Arrow::Int64, true),
+        Field::new("modificationTime", Arrow::Int64, true),
+        Field::new("tags", string_map(), true),
+    ]);
+    let checkpoint_metadata = Fields::from(vec![
+        Field::new("version", Arrow::Int64, true),
+        Field::new("tags", string_map(), true),
+    ]);
+    let columns = [
+        ("txn", txn),
+        ("add", add),
+        ("remove", remove),
+        ("metaData", metadata),
+        ("protocol", protocol),
+        ("domainMetadata", domain),
+        ("sidecar", sidecar),
+        ("checkpointMetadata", checkpoint_metadata),
+    ];
     Arc::new(ArrowSchema::new(
-        (COLUMNS.iter().zip(columns))
-            .map(|(name, fields)| Field::new(*name, Arrow::Struct(fields), true))
+        (actions.iter())
+            .filter_map(|action| columns.iter().find(|(name, _)| name == action))
+            .map(|(name, fields)| Field::new(*name, Arrow::Struct(fields.clone()), true))
             .collect::<Vec<_>>(),
     ))
 }
@@ -583,20 +599,17 @@ fn write_since(log: &Log, snapshot: &Snapshot, keep: &Keep, out: &mut Out) -> Re
 
 /// `batch`'s rows the checkpoint keeps.
 fn filtered(batch: RecordBatch, keep: &Keep) -> Result<RecordBatch, String> {
-    let add = batch.column_by_name("add").map(|c| c.as_struct());
-    let remove = batch.column_by_name("remove").map(|c| c.as_struct());
-    let add_keys = add.map(keys).transpose()?;
-    let remove_keys = remove.map(keys).transpose()?;
-    let deleted = remove.and_then(|r| r.column_by_name("deletionTimestamp"));
+    let [add, remove] = ["add", "remove"].map(|name| batch.column_by_name(name).expect("a column of the checkpoint"));
+    let (add_keys, remove_keys) = (keys(add.as_struct()), keys(remove.as_struct()));
+    let deleted = (remove.as_struct().column_by_name("deletionTimestamp"))
+        .expect("a field of a remove")
+        .as_primitive::<Int64Type>();
     let mut mask = BooleanBuilder::with_capacity(batch.num_rows());
     for row in 0..batch.num_rows() {
-        let kept = if let Some(key) = add_keys.as_ref().and_then(|k| k[row].as_deref()) {
+        let kept = if let Some(key) = &add_keys[row] {
             keep.keeps(key, None, None)
-        } else if let Some(key) = remove_keys.as_ref().and_then(|k| k[row].as_deref()) {
-            let at = deleted
-                .filter(|d| d.is_valid(row))
-                .and_then(|d| d.as_primitive_opt::<Int64Type>().map(|d| d.value(row)));
-            keep.keeps(key, at, None)
+        } else if let Some(key) = &remove_keys[row] {
+            keep.keeps(key, deleted.is_valid(row).then(|| deleted.value(row)), None)
         } else {
             false
         };
@@ -606,13 +619,11 @@ fn filtered(batch: RecordBatch, keep: &Keep) -> Result<RecordBatch, String> {
         .map_err(|e| format!("filtering a checkpoint: {e}"))
 }
 
-/// Each row's file key, from a column of `add` or `remove` structs; None where the row holds none.
-fn keys(column: &StructArray) -> Result<Vec<Option<String>>, String> {
-    let actions = actions(column)?;
-    Ok(actions
-        .iter()
+/// Each row's file key, from a checkpoint's column of `add` or `remove` structs; None where the row holds none.
+fn keys(column: &StructArray) -> Vec<Option<String>> {
+    (actions(column).iter())
         .map(|a| a.as_ref().map(|a| file_key(&a.path, a.deletion_vector.as_ref())))
-        .collect())
+        .collect()
 }
 
 /// What a file action names: its file and its deletion vector.
@@ -623,44 +634,30 @@ struct Names {
     deletion_vector: Option<DeletionVector>,
 }
 
-/// Returns what each row names, from a column of `add` or `remove` structs; None when the row holds none.
-fn actions(column: &StructArray) -> Result<Vec<Option<Names>>, String> {
-    let path = column
-        .column_by_name("path")
-        .and_then(|p| p.as_string_opt::<i32>())
-        .ok_or("a file action column has no string path")?;
-    let dv = column.column_by_name("deletionVector").and_then(|d| d.as_struct_opt());
-    let dv_string = |name: &str| {
-        dv.and_then(|d| d.column_by_name(name))
-            .and_then(|c| c.as_string_opt::<i32>())
-    };
-    let (storage, inline) = (dv_string("storageType"), dv_string("pathOrInlineDv"));
-    let offset = dv
-        .and_then(|d| d.column_by_name("offset"))
-        .and_then(|c| c.as_primitive_opt::<Int32Type>());
-    let size = dv
-        .and_then(|d| d.column_by_name("sizeInBytes"))
-        .and_then(|c| c.as_primitive_opt::<Int32Type>());
-    Ok((0..column.len())
+/// Returns what each row names, from a checkpoint's column of `add` or `remove` structs; None when the row holds none.
+fn actions(column: &StructArray) -> Vec<Option<Names>> {
+    let field = |of: &StructArray, name: &str| of.column_by_name(name).expect("a field of the checkpoint").clone();
+    let path = field(column, "path");
+    let path = path.as_string::<i32>();
+    let vectors = field(column, "deletionVector");
+    let vectors = vectors.as_struct();
+    let (storage, inline) = (field(vectors, "storageType"), field(vectors, "pathOrInlineDv"));
+    let (storage, inline) = (storage.as_string::<i32>(), inline.as_string::<i32>());
+    let (offset, size) = (field(vectors, "offset"), field(vectors, "sizeInBytes"));
+    let (offset, size) = (offset.as_primitive::<Int32Type>(), size.as_primitive::<Int32Type>());
+    (0..column.len())
         .map(|row| {
-            if column.is_null(row) || path.is_null(row) {
-                return None;
-            }
-            let dv = match (dv, storage, inline) {
-                (Some(d), Some(s), Some(i)) if d.is_valid(row) => Some(DeletionVector {
-                    storage_type: s.value(row).to_string(),
-                    path_or_inline_dv: i.value(row).to_string(),
-                    offset: offset.filter(|o| o.is_valid(row)).map(|o| o.value(row)),
-                    size_in_bytes: size.filter(|s| s.is_valid(row)).map_or(0, |s| s.value(row)),
-                }),
-                _ => None,
-            };
-            Some(Names {
+            (column.is_valid(row) && path.is_valid(row)).then(|| Names {
                 path: path.value(row).to_string(),
-                deletion_vector: dv,
+                deletion_vector: vectors.is_valid(row).then(|| DeletionVector {
+                    storage_type: storage.value(row).to_string(),
+                    path_or_inline_dv: inline.value(row).to_string(),
+                    offset: offset.is_valid(row).then(|| offset.value(row)),
+                    size_in_bytes: if size.is_valid(row) { size.value(row) } else { 0 },
+                }),
             })
         })
-        .collect())
+        .collect()
 }
 
 /// `values` as one column of type `to`; None and JSON null are null. A key `to` does not name is left out.
@@ -844,6 +841,7 @@ pub(crate) fn top_level(log: &Log, name: &str, size: u64) -> Result<Vec<Action>,
     let mut actions = Vec::new();
     let roots = |f: &Field| ROOTS.contains(&f.name().as_str());
     table::for_each_batch(log.objects(), &log.path(name)?, size, roots, |batch| {
+        let batch = conformed(&batch, schema_of(&ROOTS))?;
         for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
             for row in (0..batch.num_rows()).filter(|&row| column.is_valid(row)) {
                 let mut object = Map::new();
@@ -956,6 +954,7 @@ pub(crate) mod tests {
     use std::time::Duration;
 
     use arrow_array::builder::{ListBuilder, StringBuilder};
+    use arrow_array::{Date32Array, Decimal128Array, Float64Array, TimestampMillisecondArray};
     use futures_util::StreamExt;
     use object_store::path::Path;
     use object_store::{ObjectStore, ObjectStoreExt};
@@ -984,7 +983,6 @@ pub(crate) mod tests {
                 runtime,
                 stall_after: Duration::from_secs(5),
                 memory,
-                room: None,
             },
             "t",
         )
@@ -1095,9 +1093,13 @@ pub(crate) mod tests {
             let (kind, action) = line.as_object().unwrap().iter().next().unwrap();
             rows.push(kind, action.clone());
         }
-        let batch = rows.take().unwrap();
+        put_batch(log, name, &rows.take().unwrap())
+    }
+
+    /// A Parquet file of `batch`, put at `name`.
+    fn put_batch(log: &Log, name: &str, batch: &RecordBatch) -> Entry {
         let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
-        writer.write(&batch).unwrap();
+        writer.write(batch).unwrap();
         let bytes = writer.into_inner().unwrap();
         let size = bytes.len() as u64;
         log.put(name, bytes).unwrap();
@@ -1513,6 +1515,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_checkpoints_actions_of_a_field_not_known_are_read_without_it() {
+        let (_, log) = table();
+        let parts: Vec<(&str, ArrayRef)> = vec![
+            ("appId", Arc::new(StringArray::from(vec![ME]))),
+            ("version", Arc::new(Int64Array::from(vec![1]))),
+            ("unknown", Arc::new(TimestampMillisecondArray::from(vec![1]))),
+        ];
+        let txns = StructArray::try_from(parts).unwrap();
+        let batch = RecordBatch::try_from_iter([("txn", Arc::new(txns) as ArrayRef)]).unwrap();
+        let file = put_batch(&log, "theirs.parquet", &batch);
+
+        let actions = top_level(&log, &file.name, file.size).unwrap();
+
+        assert!(
+            matches!(&actions[..], [Action::Txn(t)] if t.app_id == ME && t.version == 1),
+            "{actions:?}"
+        );
+    }
+
+    #[test]
     fn a_file_added_and_removed_since_the_last_checkpoint_leaves_only_its_remove() {
         let (_, log) = table();
         create(&log, &[], &["a0", "x"]);
@@ -1586,37 +1608,53 @@ pub(crate) mod tests {
         );
     }
 
+    /// Trino's checkpoints have each file's statistics twice: as JSON in `stats`, and typed as the table's columns are
+    /// in `stats_parsed`.
     #[test]
-    fn a_checkpoints_add_of_another_shape_is_carried_by_its_fields_names() {
+    fn a_checkpoints_add_of_another_shape_is_read_by_the_names_of_its_fields() {
         let (_, log) = table();
-        let add_type = Arrow::Struct(Fields::from(vec![
-            Field::new("size", Arrow::Int32, true),
-            Field::new("path", Arrow::Utf8, true),
-            Field::new(
-                "stats_parsed",
-                Arrow::Struct(Fields::from(vec![Field::new("numRecords", Arrow::Int64, true)])),
-                true,
-            ),
-        ]));
-        let adds = to_arrow(
-            &[Some(
-                &json!({"size": 3, "path": "p0", "stats_parsed": {"numRecords": 2}}),
-            )],
-            &add_type,
+        let known = to_arrow(
+            &[Some(&json!({"size": 3, "path": "p0"}))],
+            &Arrow::Struct(Fields::from(vec![
+                Field::new("size", Arrow::Int32, true),
+                Field::new("path", Arrow::Utf8, true),
+            ])),
         )
         .unwrap();
-        let theirs = RecordBatch::try_new(
-            Arc::new(ArrowSchema::new(vec![Field::new("add", add_type, true)])),
-            vec![adds],
-        )
+        let typed: Vec<(&str, ArrayRef)> = vec![
+            ("at", Arc::new(TimestampMillisecondArray::from(vec![1]))),
+            ("day", Arc::new(Date32Array::from(vec![1]))),
+            ("price", Arc::new(Decimal128Array::from(vec![1]))),
+            ("ratio", Arc::new(Float64Array::from(vec![1.5]))),
+        ];
+        let typed = StructArray::try_from(typed).unwrap();
+        let adds = StructArray::try_from(vec![
+            ("size", known.as_struct().column(0).clone()),
+            ("path", known.as_struct().column(1).clone()),
+            ("partitionValues_parsed", Arc::new(typed.clone()) as ArrayRef),
+            ("stats_parsed", Arc::new(typed)),
+        ])
         .unwrap();
-        let mut out = Out::new(&log, "x.parquet").unwrap();
+        let theirs = RecordBatch::try_from_iter([("add", Arc::new(adds) as ArrayRef)]).unwrap();
+        create(&log, &[], &[]);
+        let mut snapshot = load(&log);
+        snapshot.checkpoint = Some(Checkpoint {
+            version: 0,
+            files: vec![put_batch(&log, "theirs.parquet", &theirs)],
+            sidecars: Vec::new(),
+        });
 
-        out.write_files(theirs).unwrap();
-        out.finish().unwrap();
+        let mut live = Vec::new();
+        for_each_live(&log, snapshot.checkpoint.as_ref().unwrap(), |file, add| {
+            live.push((file.size, add));
+            Ok(())
+        })
+        .unwrap();
+        let carried = write(&log, &snapshot).unwrap();
 
-        let rows = parquet_rows(log.get("x.parquet").unwrap().unwrap().0);
-        assert_eq!(rows, [json!({"add": {"size": 3, "path": "p0"}})]);
+        let add = json!({"size": 3, "path": "p0"});
+        assert_eq!(live, [(3, add.clone())]);
+        assert_eq!(file_rows(&log, &carried).last(), Some(&json!({"add": add})));
     }
 
     #[test]
@@ -1698,6 +1736,21 @@ pub(crate) mod tests {
 
         assert_eq!(behind.advance(&log), Ok(2));
         assert_eq!((behind.version, behind.our_version()), (2, Some(2)));
+    }
+
+    #[test]
+    fn a_snapshot_behind_a_cleaned_up_commit_reads_the_later_checkpoint_though_commits_after_it_remain() {
+        let (_, log) = table();
+        create(&log, &[], &["a0"]);
+        let mut behind = load(&log);
+        ours(&log, 1, &["a1"]);
+        ours(&log, 2, &["a2"]);
+        ours(&log, 3, &["a3"]);
+        write(&log, &load(&log)).unwrap();
+        log.delete(&commit_name(1)).unwrap();
+
+        assert_eq!(behind.advance(&log), Ok(3));
+        assert_eq!((behind.version, behind.our_version()), (3, Some(3)));
     }
 
     #[test]

@@ -2849,7 +2849,10 @@
             "$ref": "#/components/schemas/AnswerInFlight"
           },
           "maintainTable": {
-            "type": "boolean"
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "maxObjectBytes": {
             "$ref": "#/components/schemas/AnswerObjectBytes"
@@ -12271,7 +12274,10 @@
             "$ref": "#/components/schemas/InFlight"
           },
           "maintainTable": {
-            "type": "boolean"
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "maxObjectBytes": {
             "$ref": "#/components/schemas/ObjectBytes"
