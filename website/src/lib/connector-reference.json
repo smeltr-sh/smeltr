@@ -8144,7 +8144,7 @@
             "type": "bool",
             "default": true,
             "examples": [false],
-            "what": "Whether a column is added to the table for each field of the record that the table lacks. With `false`, the destination never changes the table's columns: it refuses to start while the record has a field the table lacks, and under `otherKeys` `each` refuses a row whose key the table has no column for. When on, it also sets the [sort order](/docs/destinations/delta#sort-order) that records name if the table has none."
+            "what": "Whether a column is added to the table for each field of the record that the table lacks. With `false`, the destination never changes the table's columns: it refuses to start while the record has a field the table lacks, and under `otherKeys` `each` refuses a row whose key the table has no column for. When on, it also sets the [sort order](/docs/destinations/delta#sort-order) if the table has none."
           },
           {
             "name": "maintainTable",
