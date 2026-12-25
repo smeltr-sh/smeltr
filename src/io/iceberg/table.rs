@@ -1082,7 +1082,7 @@ impl Committer for IcebergCommitter {
                     return Ok(());
                 }
                 Err(CommitError::Unknown(format!(
-                    "the commit's answer was lost, and the table is looked at before committing again: {why}"
+                    "the commit's answer was lost, and the table is checked before committing again: {why}"
                 )))
             }
             Err(CommitFailure::Failed(why)) => Err(CommitError::Transient(why)),

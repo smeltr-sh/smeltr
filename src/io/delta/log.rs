@@ -309,6 +309,13 @@ pub struct Protocol {
     pub(crate) writer_features: Option<Vec<String>>,
 }
 
+impl Protocol {
+    /// Whether the table's readers must support `feature`.
+    pub(crate) fn reads(&self, feature: &str) -> bool {
+        self.reader_features.iter().flatten().any(|f| f == feature)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Metadata {
@@ -746,7 +753,7 @@ impl Snapshot {
         }
         // Cleanup deleted the next commit once a later checkpoint held it: writing that commit again would put a
         // second commit in the gap, and no reader reads it.
-        if !checkpoints(log, Some(self.version), self.version)?.is_empty() {
+        if !checkpoints(log, Some(self.version), i64::MAX)?.is_empty() {
             let behind = self.version;
             *self = Snapshot::load(log, &self.app_id)?.ok_or("the table is gone")?;
             read += usize::try_from(self.version - behind).map_err(|e| e.to_string())?;

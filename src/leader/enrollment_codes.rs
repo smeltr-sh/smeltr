@@ -223,7 +223,7 @@ pub(crate) fn authority_of(state: &AppState) -> Result<(Authority, Option<i64>),
 /// Three states rather than a yes and a no: during a rotation an enrollment code naming the outgoing root still works,
 /// and an operator told only that it does not match what is coming would withdraw the one thing they still have a
 /// window to spend.
-#[derive(Debug, serde::Serialize, PartialEq, Eq)]
+#[derive(Debug, serde::Serialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum NamesAuthority {
     /// The one this leader serves under, and will still serve under when any open rotation finishes.

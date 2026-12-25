@@ -6,7 +6,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::routing::{delete, get, patch, post, put};
 
-use crate::leader::api::route_list::Routes;
+use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::{self, AppState};
 
 pub(crate) mod accounts;
@@ -66,9 +66,6 @@ const BODY_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
 /// the GUI for any path that is not an API route. `certificates` is `None` on a leader serving plain HTTP.
 pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certificates::Tls>>) -> Router {
     let stateful = admin_router()
-        .route("/api/map", get(map::get_map))
-        .route("/api/map/measurements", get(map::get_map_measurements))
-        .route("/api/areas/{area}/stats", get(map::get_stats))
         .route("/api/branches/{name}/deploy", post(branch::deploy_change))
         .route("/api/main/deploy", post(branch::deploy_commit))
         // Here for `State<AppState>`: deleting one records who did, in the store.
@@ -89,14 +86,6 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
         // Here for `State<AppState>`: a preview may run over a capture the leader holds.
         .route("/api/areas/{area}/preview/pipeline", post(preview::preview))
         .route("/api/areas/{area}/preview/routes", post(preview::route_preview))
-        // Not on `app` below with the rest of the worker-groups routes: both need `State<AppState>` -- the listing
-        // for `shared`'s hue, the create for a new group's -- the same reason `get_map` is here. `deploy_change`
-        // asks the store whether a remote owns `main`.
-        .route(
-            "/api/worker-groups",
-            get(worker_groups::list_worker_groups).post(worker_groups::create_worker_group),
-        )
-        .route("/api/worker-groups/{id}/hue", put(worker_groups::set_group_hue))
         // Not on `app` below with the rest of the config routes: saving a connector asks the certificate list whether
         // it holds the certificate named.
         .route(
@@ -150,12 +139,6 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
         .route("/api/areas/{area}/lookups/file", get(config::get_lookup_file))
         .route("/api/areas/{area}/lookups/mmdb", get(config::get_lookup_mmdb))
         .route("/api/areas/{area}/lookups/columns", get(config::get_lookup_columns))
-        // GET/POST `/api/worker-groups` and PUT `/api/worker-groups/{id}/hue` are on `stateful` instead:
-        // both need `State<AppState>`, which only that router carries.
-        .route(
-            "/api/worker-groups/{id}",
-            put(worker_groups::update_worker_group).delete(worker_groups::delete_worker_group),
-        )
         .route("/api/branches/{name}/open", post(branch::open_change))
         .route("/api/branches/{name}/close", post(branch::close_change))
         .route("/api/branches/{name}/comments", post(branch::comment_on_change))
@@ -288,35 +271,434 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
 fn listed() -> Routes<()> {
     Routes::new().route(
         "/api/areas/{area}/pipelines/{id}",
-        route_list::get(
-            "One pipeline's config, and the commit it was read at.",
-            config::get_pipeline,
-        )
-        .put(
-            "Create or replace a pipeline by id on a branch, with its steps in the form GET returns them. The path's id wins \
-             over the body's.",
-            config::put_pipeline,
-        ),
+        Methods::new()
+            .get(
+                "Read a pipeline by its ID, and the commit it was read at",
+                "Leave out `branch` to read main. Set `at` to read a specific commit. A 404 with a \
+                 commit means that the commit does not have the pipeline.",
+                config::get_pipeline,
+            )
+            .put(
+                "Create or replace a pipeline on a branch",
+                "Send the whole pipeline, with its steps in the form GET returns them. A field you leave \
+                 out is removed, so send `folder`, `steps` and `produces` when you rename a pipeline. \
+                 The ID in the path wins over the ID in the body.",
+                config::put_pipeline,
+            ),
     )
 }
 
-/// The listed routes that need `State<AppState>`.
+/// The listed routes that need `State<AppState>` and the operator gate.
 fn listed_stateful() -> Routes<AppState> {
     Routes::new().route(
         "/api/branches",
-        route_list::get(
-            "Every branch except main, with its change, base and remote push state, filtered to what the caller sees.",
-            branch::list_branches,
+        Methods::new()
+            .get(
+                "List work branches and their review state",
+                "The answer leaves out main and any branch you cannot view. Check `head`, `behind` and \
+                 `touches` before you edit a branch.",
+                branch::list_branches,
+            )
+            .post(
+                "Create a work branch from main",
+                "Send the returned `head` as the base commit of your first save. A name that is already \
+                 taken is refused with 409.",
+                branch::create_branch,
+            ),
+    )
+}
+
+/// The listed routes that read the fleet and act on its workers.
+fn monitoring() -> Routes<AppState> {
+    Routes::new()
+        .route(
+            "/api/system",
+            Methods::new().get(
+                "Read the running Smeltr version and release information",
+                "`newerRelease` is there only when a newer release is published. `saslMechanisms` lists \
+                 the Kafka SASL mechanisms that this leader's build offers.",
+                status::system_info,
+            ),
         )
-        .post("Create a branch off main.", branch::create_branch),
+        .route(
+            "/api/warnings",
+            Methods::new().get(
+                "List current warnings",
+                "Set `info=true` to add informational entries, which need no action. The answer includes \
+                 only the warnings you can view.",
+                status::list_warnings,
+            ),
+        )
+        .route(
+            "/api/metrics",
+            Methods::new().get(
+                "Scrape current warnings as Prometheus metrics",
+                "The answer is text, not JSON. To read the same warnings as JSON, send `GET \
+                 /api/warnings?info=true`.",
+                status::warning_metrics,
+            ),
+        )
+        .route(
+            "/api/flow",
+            Methods::new().get(
+                "Read each source's rate against its normal range",
+                "`now`, `low` and `high` are in rows per second. The answer includes only the worker \
+                 groups you can view.",
+                status::get_flow,
+            ),
+        )
+        .route(
+            "/api/map",
+            Methods::new().get(
+                "Read the topology of sources, pipelines and destinations",
+                "Leave out `branch` to read main. The answer includes only the worker groups you can \
+                 view.",
+                map::get_map,
+            ),
+        )
+        .route(
+            "/api/map/measurements",
+            Methods::new().get(
+                "Read live measurements for nodes on the map",
+                "If `commit` is not the commit of the map you read, read the map again. Leave out \
+                 `branch` to read main. The answer includes only the worker groups you can view.",
+                map::get_map_measurements,
+            ),
+        )
+        .route(
+            "/api/series",
+            Methods::new().get(
+                "Query a metric across a time window",
+                "Take `metric` from `GET /api/series/metrics`. `filter` takes label:value pairs, \
+                 separated by commas. `by` takes the labels to split the answer by, separated by commas. \
+                 Leave out `by` to add everything into one series. `windowMinutes` is at most 43200, \
+                 which is 30 days. `agoMinutes` ends the window that many minutes before now. A counter \
+                 is drawn as a rate. Set `draw=totals` to read what each minute, hour or day added up to \
+                 instead. `utcOffsetMinutes` sets where those hours and days begin.",
+                query::get_series,
+            ),
+        )
+        .route(
+            "/api/series/metrics",
+            Methods::new().get(
+                "List the stored metrics and their label values",
+                "Use a metric's name and labels to build a `GET /api/series` query. `counter` says \
+                 whether the metric only counts up. The `group` label is the worker group.",
+                query::get_metrics,
+            ),
+        )
+        .route(
+            "/api/streams",
+            Methods::new().get(
+                "Read the fields each parser produced and the keys of unmatched rows",
+                "`windowMinutes` sets how far back the parser counts reach. The answer includes only the \
+                 worker groups you can view.",
+                status::get_streams,
+            ),
+        )
+        .route(
+            "/api/logs",
+            Methods::new().get(
+                "Search log messages and page through matching rows",
+                "Every filter is optional. `level` takes one or more of error, warn, info, debug and \
+                 trace, separated by commas. The answer's `classes` and `services` list what `class` and \
+                 `service` can be. `type` matches any part of a type. Set `typeExact=true` to match the \
+                 whole type. `q` matches any part of the message. `source`, `destination` and \
+                 `pipelineId` take IDs, and `pipeline` takes a name. `limit` is 200 when you leave it \
+                 out, and at most 1000. For older rows, send `nextBefore` as `before`. For newer rows, \
+                 send `nextAfter` as `after`. Stop when that field has no value. An administrator reads \
+                 every row. Anyone else reads only the rows of the worker groups they can view.",
+                logs::get_logs,
+            ),
+        )
+        .route(
+            "/api/enrollment-codes",
+            Methods::new()
+                .get(
+                    "List enrollment codes, their limits and the workers that used them",
+                    "The answer never includes the code itself, which is shown only when it is issued.",
+                    enrollment_codes::list,
+                )
+                .post(
+                    "Issue a permanent or ephemeral worker enrollment code",
+                    "Save the code, which is `value` in the answer. It is not shown again. `kind` is \
+                     permanent when you leave it out. For a permanent code, `maxUses` is 1 and \
+                     `lifetimeHours` is 24 when you leave them out. An ephemeral code takes neither. \
+                     `groupId` must be a deployed worker group. It is only a label. The worker still names \
+                     its own group.",
+                    enrollment_codes::mint,
+                ),
+        )
+        .route(
+            "/api/enrollment-codes/{id}",
+            Methods::new().delete(
+                "Withdraw an enrollment code",
+                "Workers that already enrolled keep their own credentials.",
+                enrollment_codes::withdraw,
+            ),
+        )
+        .route(
+            "/api/workers",
+            Methods::new().get(
+                "List workers, their status and what each can be asked to do",
+                "Check `accepts` before you ask a worker to restart or shut down. A worker is silent \
+                 after `silentAfterMs` without a heartbeat. An administrator sees every worker. Anyone \
+                 else sees only the workers running in a worker group they can view.",
+                status::list_workers,
+            ),
+        )
+        .route(
+            "/api/workers/{worker_id}",
+            Methods::new().delete(
+                "Remove a worker for good",
+                "You cannot undo this, and the worker's ID cannot enroll again. If the worker is online, \
+                 shut it down or revoke it first.",
+                forget::remove_worker,
+            ),
+        )
+        .route(
+            "/api/workers/{worker_id}/revoke",
+            Methods::new().post(
+                "Revoke a worker's credential",
+                "Plan how to enroll a replacement first. The worker loses its access to the leader, and \
+                 its single-worker sources move to another worker.",
+                forget::revoke_worker,
+            ),
+        )
+        .route(
+            "/api/workers/{worker_id}/restart",
+            Methods::new().post(
+                "Ask a worker to restart its deployment",
+                "The worker must be online. It restarts on its next heartbeat, so an accepted request \
+                 does not mean that it has restarted. Watch `GET /api/workers`.",
+                directives::restart_worker,
+            ),
+        )
+        .route(
+            "/api/workers/{worker_id}/shutdown",
+            Methods::new().post(
+                "Ask a worker to stop and exit",
+                "The worker must be online. It stops on its next heartbeat, so an accepted request does \
+                 not mean that it has stopped. Watch `GET /api/workers`. If a service manager runs the \
+                 worker, check whether it starts the worker again.",
+                directives::shutdown_worker,
+            ),
+        )
+}
+
+/// The listed routes that tune the warnings of sources and senders, read an object's counts and edit worker groups.
+fn fleet_configuration() -> Routes<AppState> {
+    Routes::new()
+        .route(
+            "/api/areas/{area}/sources/{id}/past",
+            Methods::new().get(
+                "List a source's past below-normal warnings and its longest quiet spells",
+                "The area is the source's worker group. `warnings` covers the past \
+                 year, newest first, and includes a warning that is still up. \
+                 `silences` lists the longest quiet spells of the year, longest first. \
+                 `learned`, on each warning and quiet spell, says whether the source's \
+                 normal range is learned from its time. `judgedFromMillis` is there \
+                 while the source has less than a week of history, and says when \
+                 judging starts.",
+                marks::past,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/sources/{id}/chart",
+            Methods::new().get(
+                "Read a source's rate over a time range, against its normal range",
+                "The area is the source's worker group. `fromMillis` and `toMillis` are \
+                 in milliseconds since the Unix epoch. `points` pairs the time each \
+                 point began with its rows per second, and `pointMillis` is the width \
+                 of a point. Set `windowMillis` to 300000, 1800000, 21600000 or \
+                 86400000 to average each point over that long before the point ends. \
+                 Any other value is ignored.",
+                marks::chart,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/sources/{id}/mark",
+            Methods::new().post(
+                "Mark one of a source's past warnings as normal or as an outage",
+                "The area is the source's worker group. For `sinceMillis`, send the \
+                 warning's `fromMillis` from `GET /api/areas/{area}/sources/{id}/past`. \
+                 The source's normal range is learned from the time of a warning marked \
+                 `normal`, and not from the time of one marked `outage`. Either mark \
+                 makes the warning informational and replaces an earlier mark. If no \
+                 warning of the past year began at that time, the answer is 404.",
+                marks::mark,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/sources/{id}/preset",
+            Methods::new().put(
+                "Choose how soon a source or its senders warn below normal",
+                "The area is the source's worker group. `rows` is for the source's own \
+                 rate, and is `balanced` until you choose. `senders` is for each \
+                 sender's rate, and is `quiet` until you choose. A preset you leave out \
+                 stays as it is. A reading is taken every 5 minutes, and the preset \
+                 sets how many in a row must be below normal before a warning comes: 1 \
+                 at `fast`, 3 at `sensitive`, 4 at `balanced` and 6 at `quiet`. A \
+                 faster preset also warns on more dips. `off` never warns.",
+                marks::put_preset,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/sources/{id}/reset-history",
+            Methods::new().post(
+                "Forget a source's history and learn its normal range again",
+                "The area is the source's worker group. You cannot undo a reset. Do it \
+                 only after a lasting change in how much the source reads. The source \
+                 gives no below-normal warnings for the next 7 days.",
+                marks::reset_history,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/sources/{id}/senders",
+            Methods::new().get(
+                "List a source's sender fields, and each sender's rate against its normal range",
+                "The area is the source's worker group. `checked` says whether the \
+                 field is watched for senders. `points` gives each sender's rows per \
+                 second over the last day. `now`, `low` and `high` are in rows per \
+                 second too, and are null while the sender is not judged. `watchesNew` \
+                 says whether a new field is watched when it first arrives.",
+                senders::get,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/sources/{id}/senders/fields",
+            Methods::new().put(
+                "Choose which of a source's fields are watched for senders",
+                "The area is the source's worker group. The request replaces all three \
+                 lists, so send every field you want to keep in each. `unchecked` names \
+                 the fields to stop watching, and `added` the fields to watch as well. \
+                 To stop watching new fields, send `locked` with the fields to keep \
+                 watching. To watch new fields, leave `locked` out. Workers follow the \
+                 change from their next heartbeat.",
+                marks::put_sender_fields,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/sources/{id}/senders/past",
+            Methods::new().get(
+                "List one sender's past below-normal warnings",
+                "The area is the source's worker group. `field` and `value` name the \
+                 sender, as in `GET /api/areas/{area}/sources/{id}/senders`. `warnings` \
+                 covers the past year, newest first, and includes a warning that is \
+                 still up. `silences` is always empty for a sender.",
+                marks::past_sender,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/sources/{id}/senders/chart",
+            Methods::new().get(
+                "Read one sender's rate over a time range, against its normal range",
+                "The area is the source's worker group. `field` and `value` name the \
+                 sender, as in `GET /api/areas/{area}/sources/{id}/senders`. The times, \
+                 `windowMillis` and the answer are the same as in `GET \
+                 /api/areas/{area}/sources/{id}/chart`.",
+                marks::chart_sender,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/sources/{id}/senders/mark",
+            Methods::new().post(
+                "Mark one of a sender's past warnings as normal or as an outage",
+                "The area is the source's worker group. `field` and `value` name the \
+                 sender. For `sinceMillis`, send the warning's `fromMillis` from `GET \
+                 /api/areas/{area}/sources/{id}/senders/past`. The sender's normal \
+                 range is learned from the time of a warning marked `normal`, and not \
+                 from the time of one marked `outage`. The source's warning about \
+                 senders below normal becomes informational once every sender still \
+                 below normal is marked.",
+                marks::mark_sender,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/stats",
+            Methods::new().get(
+                "Read the recent counts of one source, pipeline or destination",
+                "The area is the ID of a worker group. `id` is the ID of the source, \
+                 pipeline or destination. `windowMinutes` can be from 1 to 43200, which \
+                 is 30 days. The answer has `source`, `pipeline` or `destination`, \
+                 whichever `kind` names. Leave out `branch` to read main.",
+                map::get_stats,
+            ),
+        )
+        .route(
+            "/api/worker-groups",
+            Methods::new()
+                .get(
+                    "List the worker groups on a branch, or the deployed ones",
+                    "Leave out `branch` to read main. Set `deployed=true` to list the \
+                     groups that the workers run now, whatever the branch. The answer \
+                     includes only the groups you can view. To save on a branch, list \
+                     that branch first, and send its `commit` as the base commit. \
+                     `sharedHue` is the map color of the shared area.",
+                    worker_groups::list_worker_groups,
+                )
+                .post(
+                    "Create a worker group on a branch",
+                    "Name a work branch in `branch`. Main cannot be edited directly. \
+                     Deploy the branch to start using the group. `hue` is the group's \
+                     map color, in degrees. Leave it out to get one of 12 default \
+                     colors, one that no other group has, while any are left. An ID \
+                     that is already taken is refused with 409.",
+                    worker_groups::create_worker_group,
+                ),
+        )
+        .route(
+            "/api/worker-groups/{id}",
+            Methods::new()
+                .put(
+                    "Change a worker group's display name on a branch",
+                    "Name a work branch in `branch`. Main cannot be edited directly. \
+                     The group's ID stays the same.",
+                    worker_groups::update_worker_group,
+                )
+                .delete(
+                    "Delete a worker group and its configuration on a branch",
+                    "Name a work branch in `branch`. Main cannot be edited directly. \
+                     Before you deploy the branch, move the group's workers to another \
+                     group or shut them down. Workers still in the group stop their \
+                     pipelines and wait.",
+                    worker_groups::delete_worker_group,
+                ),
+        )
+        .route(
+            "/api/worker-groups/{id}/hue",
+            Methods::new().put(
+                "Change a worker group's map color",
+                "The change applies at once, without a branch or a deploy. `hue` is in \
+                 degrees. Use `shared` as the ID to change the color of the shared \
+                 area.",
+                worker_groups::set_group_hue,
+            ),
+        )
+}
+
+/// The listed routes that need no session.
+fn listed_public() -> Routes<gate::Auth> {
+    Routes::new().route(
+        "/api/health",
+        Methods::new().get(
+            "Check that the leader is up and read its version",
+            "503 means that the leader cannot read its database.",
+            status::health,
+        ),
     )
 }
 
 /// Every route on the route list.
 pub(crate) fn listed_routes() -> Vec<route_list::Listed> {
-    let mut list = listed().list;
-    list.extend(listed_stateful().list);
-    list
+    let lists = [
+        listed().list,
+        listed_stateful().list,
+        monitoring().list,
+        fleet_configuration().list,
+        listed_public().list,
+    ];
+    lists.into_iter().flatten().collect()
 }
 
 /// The route list as an OpenAPI 3.1 document.
@@ -328,7 +710,7 @@ pub fn openapi() -> serde_json::Value {
 /// session checks for it itself.
 fn public_router(auth: gate::Auth) -> Router {
     Router::new()
-        .route("/api/health", get(status::health))
+        .merge(listed_public().router)
         .route("/api/docs", get(docs::list))
         .route("/api/docs/page", get(docs::page))
         .route("/api/auth/session", get(auth::session).delete(auth::logout))
@@ -336,8 +718,8 @@ fn public_router(auth: gate::Auth) -> Router {
         .route("/api/auth/session/activity", post(auth::activity))
         .route("/api/auth/password", put(auth::password))
         .route("/api/auth/oidc", get(oidc::offered))
-        .route(oidc::START_PATH, get(oidc::start))
-        .route(oidc::CALLBACK_PATH, get(oidc::callback))
+        .route("/api/auth/oidc/start", get(oidc::start))
+        .route("/api/auth/oidc/callback", get(oidc::callback))
         .with_state(auth)
 }
 
@@ -353,24 +735,8 @@ async fn unknown_api(uri: axum::http::Uri) -> axum::response::Response {
 /// [`compose`] takes this back with whatever gate the caller wrapped around it.
 fn admin_router() -> Router<AppState> {
     Router::new()
-        .route("/api/system", get(status::system_info))
-        .route("/api/warnings", get(status::list_warnings))
-        .route("/api/metrics", get(status::warning_metrics))
-        .route("/api/flow", get(status::get_flow))
-        .route("/api/series", get(query::get_series))
-        .route("/api/series/metrics", get(query::get_metrics))
-        .route("/api/streams", get(status::get_streams))
-        .route("/api/logs", get(logs::get_logs))
-        .route(
-            "/api/enrollment-codes",
-            get(enrollment_codes::list).post(enrollment_codes::mint),
-        )
-        .route("/api/enrollment-codes/{id}", delete(enrollment_codes::withdraw))
-        .route("/api/workers", get(status::list_workers))
-        .route("/api/workers/{worker_id}/revoke", post(forget::revoke_worker))
-        .route("/api/workers/{worker_id}/restart", post(directives::restart_worker))
-        .route("/api/workers/{worker_id}/shutdown", post(directives::shutdown_worker))
-        .route("/api/workers/{worker_id}", delete(forget::remove_worker))
+        .merge(monitoring().router)
+        .merge(fleet_configuration().router)
         .route(
             "/api/settings/workers",
             get(forget::get_settings).put(forget::put_settings),
@@ -394,22 +760,6 @@ fn admin_router() -> Router<AppState> {
         .route("/api/settings/alerts/test", post(alerts::post_test))
         .route("/api/settings/git-remote/sync", post(remote::post_sync))
         .route("/api/branches/{name}/overwrite", post(remote::overwrite))
-        .route(
-            "/api/areas/{area}/sources/{id}/reset-history",
-            post(marks::reset_history),
-        )
-        .route("/api/areas/{area}/sources/{id}/mark", post(marks::mark))
-        .route("/api/areas/{area}/sources/{id}/preset", put(marks::put_preset))
-        .route("/api/areas/{area}/sources/{id}/past", get(marks::past))
-        .route("/api/areas/{area}/sources/{id}/chart", get(marks::chart))
-        .route("/api/areas/{area}/sources/{id}/senders", get(senders::get))
-        .route("/api/areas/{area}/sources/{id}/senders/mark", post(marks::mark_sender))
-        .route("/api/areas/{area}/sources/{id}/senders/past", get(marks::past_sender))
-        .route("/api/areas/{area}/sources/{id}/senders/chart", get(marks::chart_sender))
-        .route(
-            "/api/areas/{area}/sources/{id}/senders/fields",
-            put(marks::put_sender_fields),
-        )
         .route("/api/secrets", get(secrets::list_secrets).post(secrets::create_secret))
         .route("/api/secrets/{name}", delete(secrets::delete_secret))
         .route("/api/secrets/{name}/versions", post(secrets::store_secret_value))

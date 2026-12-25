@@ -16,15 +16,17 @@
 use serde::{Deserialize, Serialize};
 
 use super::AppState;
-use super::envelope::{Envelope, Refusal};
+use super::envelope::{Empty, Envelope, Refusal};
 use super::senders::Sender;
 use super::series::YEAR_MS;
 use super::store::{Actor, Store};
 use super::throughput::{Presets, Subject};
 use super::warnings::{self, Condition, SubjectKind};
+use super::{git, tree};
 use crate::core::time::now_millis;
 use crate::heartbeat::SenderFields;
 use crate::leader::api::marks::{Marked, Picking};
+use crate::startup_config::leader_data_dir;
 
 /// Where the marks are kept, as JSON.
 const MARKS_KEY: &str = "warnings.source_rows_marks";
@@ -75,11 +77,12 @@ pub(super) fn answer<'a>(
 
 /// One source's sender fields as an editor changed them: `edits` as its group's workers are sent them, and which fields
 /// stay watched once new ones are not watched.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SourceFields {
     /// Absent from the body of [`put_sender_fields`], which names it in its path.
     #[serde(default)]
+    #[schemars(skip)]
     pub(crate) group: String,
     #[serde(flatten)]
     pub(crate) edits: SenderFields,
@@ -131,7 +134,7 @@ pub(crate) struct Reset {
 }
 
 /// What an editor answered a below-normal warning was.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Was {
     Normal,
@@ -268,6 +271,19 @@ impl Marking {
         }
     }
 
+    /// Refuses a source that is not deployed in its worker group, so that a wrong name is not taken for a change that
+    /// worked.
+    fn check_deployed(&self) -> Result<(), Refusal> {
+        let Marking { group, source, .. } = self;
+        let repo = git::repo_path(&leader_data_dir());
+        let running = git::deployed(&repo).map_or(Ok(None), |commit| tree::known_group_at(&repo, &commit, group))?;
+        if running.is_some_and(|system| system.topology.sources.iter().any(|s| s.name == *source)) {
+            return Ok(());
+        }
+        let why = format!("source {source} is not deployed in worker group {group}; deploy it first");
+        Err(Refusal::not_found(why))
+    }
+
     /// Makes `change` to the stored marks and writes them with who made it. Off the async runtime.
     pub(crate) async fn write(
         self,
@@ -283,6 +299,7 @@ impl Marking {
                 let why = "the stored marks on rows warnings cannot be read, so the change was not made";
                 Refusal::new(cause.status, format!("{why}: {}", cause.message()))
             })?;
+            self.check_deployed()?;
             change(&mut marks, &self, &actor, now_ms)?;
             let target = match &self.sender {
                 Some(sender) => format!("{}/{}/{}={}", self.group, self.source, sender.field, sender.value),
@@ -293,10 +310,7 @@ impl Marking {
             Ok(state.store.put_settings(&[(MARKS_KEY, text)], Some(&event))?)
         })
         .await;
-        match written {
-            Ok(()) => Envelope::done(),
-            Err(refusal) => Envelope::refused(refusal),
-        }
+        written.map(|()| Empty).into()
     }
 }
 
@@ -478,7 +492,7 @@ mod tests {
     }
 
     /// A change made while the stored marks cannot be read is refused and leaves them as they are, since a change
-    /// starts from them.
+    /// starts from them. Once they can be read, it is refused only because this leader has deployed nothing.
     #[tokio::test]
     async fn a_change_to_marks_that_cannot_be_read_is_refused_and_writes_nothing() {
         let state = crate::leader::secrets_delivery_tests::state("marks-unreadable-write");
@@ -501,8 +515,8 @@ mod tests {
         assert_eq!(state.store.setting(MARKS_KEY).unwrap().as_deref(), Some("not json"));
 
         state.store.put_settings(&[(MARKS_KEY, "{}".into())], None).unwrap();
-        assert!(put_preset(State(state.clone()), None, path(), pick()).await.succeeded());
-        assert_eq!(Marks::read(&state.store).presets_of("g", "s").rows, Preset::Quiet);
+        let refused = put_preset(State(state.clone()), None, path(), pick()).await;
+        assert!(refused.why_failed().unwrap().contains("deployed"), "{refused:?}");
     }
 
     #[test]
