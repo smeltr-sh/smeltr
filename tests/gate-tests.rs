@@ -5116,7 +5116,8 @@ fn two_alert_channels_with_one_id_are_not_saved() {
     let (status, body) = put([channel("c1", "first"), channel("c1", "second")]);
     assert_eq!(status, 422, "{body}");
     assert!(
-        body.to_string().contains("second: another channel has the same id"),
+        body.to_string()
+            .contains("second: another channel already uses this ID"),
         "{body}"
     );
     let (_, read) = leader.get_as(&op.session, "/api/settings/alerts");

@@ -184,7 +184,7 @@ pub(crate) async fn put_channels(
         }
         if !ids.insert(put.channel.id.clone()) {
             return answer(Err(Refusal::invalid(format!(
-                "{}: another channel has the same id. Give the new channel an unused id, or leave its id empty to have the leader assign it one.",
+                "{}: another channel already uses this ID. Choose a unique ID, or leave it blank to assign one automatically.",
                 put.channel.name
             ))));
         }
