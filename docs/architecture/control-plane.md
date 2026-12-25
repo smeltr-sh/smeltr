@@ -160,7 +160,8 @@ Maintenance has its own thread and its own
   this even when the destination does not maintain the table.
 - Every hour, it expires an Iceberg table's snapshots or cleans a Delta table's
   log, and rewrites a partition's small files once they add up to the table's
-  target file size.
+  target file size. With them it merges the partition's sorted file clusters that
+  are not full.
 - Once a day, it also removes the table's orphan files, and rewrites any
   partition's small files once there are two.
 - Once a day, it also removes a Delta table's sidecars that no checkpoint
@@ -199,11 +200,48 @@ each near the target file size. Rows are in order within each file and from one
 file to the next, so a query that filters on the order's first column can skip
 whole files.
 
-A merge takes small sorted files, oldest first, until they add up to the sorted
-file cluster size. That size is never less than the target file size. A merge
-takes at least two files. It has a part of each file in memory at once, so it
-takes fewer files when a part of each would not fit in the worker's memory for
-table maintenance. The partition's other small files go to the next merge.
+The files that one merge writes are a sorted file cluster. A query that filters
+on the order's first column can read as little as one file of each cluster, so the fewer
+the clusters, the fewer files it reads. Clusters are merged until they are full,
+at three quarters of the sorted file cluster size. That size is never less than
+the target file size, and is 100 GiB unless the destination sets it.
+
+A merge takes all of a partition's small sorted files, then the clusters that are
+not full, smallest first. It ends at the largest cluster that is no larger than
+everything smaller together:
+
+```text
+  small files   clusters    merged               waiting
+  1 GB          1, 2, 8     1 + 1 + 2 = 4        8
+  1 GB          1, 2, 4     1 + 1 + 2 + 4 = 8    none
+  1 GB          2, 8        the small files      2, 8
+```
+
+So each cluster merged at least doubles, as long as they all fit in one merge,
+and a row is rewritten few times, not every hour. A partition keeps some
+clusters that are not full, and once data stops arriving they stay. One run takes
+clusters only until they add up to the sorted file cluster size, so a partition
+with many small clusters is rewritten over several runs.
+
+A cluster's files are in order from one to the next, so a merge reads them as one
+file, a part at a time. It needs memory for a part of each cluster, and for the
+footer of each of its files. It takes fewer clusters when a part of each would
+not fit in the worker's memory for table maintenance, but at least two. Of those
+that fit, it also leaves out the last while it is larger than all before it
+together. The others go to the next merge of the same run. That merge may
+rewrite a large cluster for little new data. A cluster left over alone waits.
+
+The fewer clusters a merge has memory for, the more often a row is rewritten
+before its cluster is full. When a merge leaves clusters out for lack of memory
+and has room for fewer than 10, the run logs a warning that says how much memory
+10 would take.
+
+A file's name says which cluster it is in: `<cluster id>-<place>.parquet`, on
+both formats. The name counts only in a file marked as in the table's order. Any
+other file is a cluster of its own, so files written by another tool or an
+earlier release are merged into clusters too. If a name is wrong, every row is
+kept, but the rows can come out of order. Then the new files are not marked as
+sorted.
 
 Small files not in the table's sort order (such as files written before the
 order was set, or left unsorted by another writer) are sorted during compaction.
