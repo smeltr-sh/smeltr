@@ -41,7 +41,7 @@ const PICK_DAYS: i64 = 7;
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// One value of one field.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Sender {
     pub(crate) field: String,
@@ -193,7 +193,7 @@ pub(crate) struct FieldDays {
 }
 
 /// What one field of one source is, as of the day the pick read.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase", tag = "state")]
 pub(crate) enum FieldPick {
     /// Its senders, which may be none.
@@ -397,7 +397,7 @@ pub(super) fn each_held(day_ms: i64, kept: &[u8]) -> impl Iterator<Item = (i64, 
 }
 
 /// One source's sender fields, as the Senders tab shows them.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SourceSenders {
     /// Those with a sender below normal first, then by what the pick read of each.
@@ -421,7 +421,7 @@ impl Default for SourceSenders {
 }
 
 /// One field of a source, and its senders.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FieldNow {
     field: String,
@@ -438,7 +438,7 @@ pub(crate) struct FieldNow {
 }
 
 /// One sender, and what it reads.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct SenderNow {
     value: String,

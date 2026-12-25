@@ -10,8 +10,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use ureq::http::Method;
 
 use super::IoError;
+use super::elastic::Client;
 use super::http::{HttpTransport, Response, Transport};
 use crate::io::settings::Sniff;
 use crate::logs::Relog;
@@ -50,8 +52,7 @@ pub struct Node {
 pub struct Nodes {
     url: String,
     sniff: Sniff,
-    auth: Option<String>,
-    agent: ureq::Agent,
+    client: Client,
     /// The destination, as its warnings name it.
     subject: String,
     state: Mutex<State>,
@@ -96,8 +97,7 @@ impl Nodes {
         Arc::new(Nodes {
             url: url.trim_end_matches('/').to_string(),
             sniff: sniff.clone(),
-            auth,
-            agent: crate::io::http::agent(config.clone()),
+            client: Client::new(auth, config),
             subject,
             state: Mutex::default(),
         })
@@ -240,29 +240,12 @@ impl Nodes {
 
     /// The nodes `address` says the cluster has.
     fn look_up(&self, address: &str, budget: Duration) -> Result<Vec<Node>, String> {
-        let mut request = self
-            .agent
-            .get(format!(
-                "{address}/_nodes/http?filter_path=nodes.*.http.publish_address,nodes.*.roles,nodes.*.attributes"
-            ))
-            .config()
-            .timeout_global(Some(budget))
-            .timeout_connect(Some(CONNECT_WITHIN))
-            // The credential goes with the request, and must not follow a redirect to another host.
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .build();
-        if let Some(auth) = &self.auth {
-            request = request.header("Authorization", auth);
-        }
-        let mut response = request.call().map_err(|e| format!("GET _nodes/http failed: {e}"))?;
-        let status = response.status().as_u16();
-        let body = response
-            .body_mut()
-            .with_config()
-            .limit(super::http::MAX_ANSWER_BYTES)
-            .read_to_string()
-            .map_err(|e| format!("GET _nodes/http: HTTP {status}: could not read the answer: {e}"))?;
+        let path = "_nodes/http?filter_path=nodes.*.http.publish_address,nodes.*.roles,nodes.*.attributes";
+        let answer = (self
+            .client
+            .call(Method::GET, &format!("{address}/{path}"), None, budget))
+        .map_err(|e| format!("GET _nodes/http: {e}"))?;
+        let status = answer.status;
         match status {
             200 => {}
             401 | 403 => {
@@ -273,11 +256,11 @@ impl Nodes {
             _ => {
                 return Err(format!(
                     "GET _nodes/http answered {status}: {}",
-                    super::http::said(body.as_bytes())
+                    super::http::said(&answer.body)
                 ));
             }
         }
-        let nodes = parse(&body, scheme(&self.url), &self.sniff)?;
+        let nodes = parse(&answer.body, scheme(&self.url), &self.sniff)?;
         if nodes.is_empty() {
             return Err("GET _nodes/http named no node that takes requests".to_string());
         }
@@ -291,9 +274,9 @@ fn scheme(url: &str) -> &str {
 
 /// The nodes a `_nodes/http` answer names, but dedicated masters, in address order. A node publishes
 /// `host/ip:port` when it knows its name, and is reached by the name, which a certificate is likelier to cover.
-fn parse(body: &str, scheme: &str, sniff: &Sniff) -> Result<Vec<Node>, String> {
+fn parse(body: &[u8], scheme: &str, sniff: &Sniff) -> Result<Vec<Node>, String> {
     let answer: Value =
-        serde_json::from_str(body).map_err(|e| format!("GET _nodes/http answered what is not JSON: {e}"))?;
+        serde_json::from_slice(body).map_err(|e| format!("GET _nodes/http answered what is not JSON: {e}"))?;
     let mut nodes: Vec<Node> = (answer["nodes"].as_object().into_iter().flatten())
         .filter(|(_, node)| {
             let roles: Vec<&str> = (node["roles"].as_array().into_iter().flatten())
@@ -368,9 +351,7 @@ mod tests {
 
     /// Nodes whose every lookup fails: `url` names a port nothing listens on.
     fn unlearnable() -> Arc<Nodes> {
-        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", gone.local_addr().unwrap());
-        drop(gone);
+        let url = format!("http://{}", crate::port::free_loopback());
         let config = crate::io::http::agent_config(None, &Default::default()).unwrap();
         Nodes::new(&url, &sniff(None), None, &config, "es".to_string())
     }
@@ -420,7 +401,7 @@ mod tests {
 
     #[test]
     fn a_node_is_reached_by_the_name_it_publishes_and_a_dedicated_master_is_left_out() {
-        let nodes = parse(ANSWER, "https", &sniff(Some("us-east-1a"))).unwrap();
+        let nodes = parse(ANSWER.as_bytes(), "https", &sniff(Some("us-east-1a"))).unwrap();
         assert_eq!(
             nodes,
             vec![
@@ -442,12 +423,12 @@ mod tests {
 
     #[test]
     fn a_worker_with_no_zone_has_no_node_in_its_zone() {
-        let nodes = parse(ANSWER, "http", &sniff(None)).unwrap();
+        let nodes = parse(ANSWER.as_bytes(), "http", &sniff(None)).unwrap();
         assert!(nodes.iter().all(|n| !n.in_zone), "{nodes:?}");
     }
 
     #[test]
     fn an_answer_that_is_not_json_is_an_error() {
-        assert!(parse("<html>", "http", &sniff(None)).is_err());
+        assert!(parse(b"<html>", "http", &sniff(None)).is_err());
     }
 }

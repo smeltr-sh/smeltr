@@ -5,7 +5,7 @@
 //! observable from inside one process.
 
 use crate::harness;
-use crate::harness::receiver::free_loopback;
+use crate::harness::port::free_loopback;
 use smeltr::sync::Mutex;
 use std::io::BufRead;
 use std::process::{Child, Command, Stdio};

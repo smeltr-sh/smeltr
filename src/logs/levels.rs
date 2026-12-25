@@ -95,6 +95,7 @@ const SERVICES: &[(&str, &str)] = &[
     ("smeltr::io::elastic", "elasticsearch"),
     ("smeltr::io::elastic_mapping", "elasticsearch"),
     ("smeltr::io::elastic_nodes", "elasticsearch"),
+    ("smeltr::io::elastic_templates", "elasticsearch"),
     ("smeltr::io::iceberg", "iceberg"),
     ("smeltr::io::delta", "delta"),
     ("smeltr::io::files", "files"),

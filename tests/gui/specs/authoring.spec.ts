@@ -22,6 +22,7 @@ import { drag } from '../moves/docs';
 import { openSettings, pill, pillDests, routeFrom, showExceptions } from '../moves/routes';
 import { REPO } from '../demo';
 import { onScreen } from '../onscreen';
+import { freePort } from '../ports';
 import type { Download, Page, Request } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1445,17 +1446,6 @@ test('A1: a receiver is captured as sent, warned of, and downloaded', async ({
   expect(lines[0].__source.remote).toBe('127.0.0.1');
   expect(lines[0].__source.transport).toBe('tcp');
 });
-
-/** A TCP port nothing listens on. */
-async function freePort(): Promise<number> {
-  const net = await import('node:net');
-  return new Promise((resolve) => {
-    const server = net.createServer().listen(0, '127.0.0.1', () => {
-      const { port } = server.address() as { port: number };
-      server.close(() => resolve(port));
-    });
-  });
-}
 
 /** Write `text` to `port` on one connection, and close it. */
 async function send(port: number, text: string): Promise<void> {
@@ -5294,6 +5284,19 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
   });
   await aboutCounts.click();
   await dialog.screenshot({ path: test.info().outputPath('iceberg-form.png') });
+  // Maintain table turns off once the form looks like S3 Tables, and the admin can turn it back on.
+  const maintain = dialog.getByRole('switch', { name: 'maintain table' });
+  await expect(maintain).toBeChecked();
+  const warehouse = dialog.getByRole('textbox', { name: /^warehouse/ });
+  await warehouse.fill('123456789012:s3tablescatalog/lake');
+  await expect(maintain).not.toBeChecked();
+  const aboutMaintain = dialog.getByRole('button', { name: 'About maintain table', exact: true });
+  await aboutMaintain.click();
+  await expect(admin.getByRole('link', { name: /^Amazon S3 Tables/ })).toBeVisible();
+  await admin.screenshot({ path: test.info().outputPath('iceberg-s3-tables.png') });
+  await aboutMaintain.click();
+  await maintain.click();
+  await expect(maintain).toBeChecked();
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
   await admin.getByRole('button', { name: 'Save', exact: true }).click();
@@ -5306,7 +5309,7 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
       id: 'lake-ice',
       type: 'iceberg',
       catalog: 'https://polaris.example.com/api/catalog',
-      warehouse: 'analytics',
+      warehouse: '123456789012:s3tablescatalog/lake',
       namespace: 'web',
       table: 'access_log',
       clientId: 'smeltr',
@@ -5315,6 +5318,7 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
       scope: 'PRINCIPAL_ROLE:ALL',
       region: 'eu-west-1',
       formatVersion: 3,
+      maintainTable: true,
       countDistinctValues: false,
     },
   ]);
@@ -5878,6 +5882,68 @@ test('A10: an Elasticsearch destination sends from each zone to its own address,
       defaultIndex: 'logs',
       sniff: true,
       zoneAttribute: 'rack',
+    },
+  ]);
+});
+
+test('an Elasticsearch destination that creates data streams names their templates', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await goto(admin, leader, '#/build/destinations');
+  await admin.getByRole('button', { name: '+ Add destination' }).click();
+  const dialog = admin.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'Elasticsearch', exact: true }).click();
+  await dialog.getByRole('textbox', { name: /^id/ }).fill('logs');
+  await dialog.getByRole('textbox', { name: /^url/ }).fill('https://es.internal:9200');
+  await dialog.getByRole('textbox', { name: /^default index/ }).fill('logs-app-prod');
+  await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
+
+  const creates = dialog.getByRole('switch', { name: 'auto-create' });
+  const components = dialog
+    .getByRole('group', { name: /^component templates/ })
+    .getByRole('textbox');
+  const priority = dialog.getByRole('spinbutton', { name: /^template priority/ });
+  await expect(creates).not.toBeChecked();
+  await expect(components).toHaveCount(0);
+  await expect(priority).toHaveCount(0);
+  await creates.click();
+  await components.fill('logs-ilm');
+  await components.press('Enter');
+  await components.fill('logs-settings');
+  await components.press('Enter');
+  await priority.fill('2000');
+  await priority.blur();
+  await dialog.screenshot({ path: test.info().outputPath('elasticsearch-auto-create.png') });
+
+  // Data streams take no `index`, so choosing it takes the settings away, and they come back empty.
+  const action = dialog.getByRole('combobox', { name: /^bulk action/ });
+  await action.selectOption('index');
+  await expect(creates).toHaveCount(0);
+  await expect(priority).toHaveCount(0);
+  await action.selectOption('create');
+  await expect(creates).not.toBeChecked();
+  await creates.click();
+  await components.fill('logs-ilm');
+  await components.press('Enter');
+  await priority.fill('2000');
+  await priority.blur();
+  await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+
+  const saved = await api.get(`/api/areas/shared${ON}`);
+  expect(saved.config.destinations).toEqual([
+    {
+      id: 'logs',
+      type: 'elasticsearch',
+      url: 'https://es.internal:9200',
+      defaultIndex: 'logs-app-prod',
+      autoCreate: true,
+      componentTemplates: ['logs-ilm'],
+      templatePriority: 2000,
     },
   ]);
 });

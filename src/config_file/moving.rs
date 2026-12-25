@@ -31,7 +31,7 @@ struct Names {
 }
 
 /// One object a move lists: how it stands where it goes, whether it is chosen, and whether the move needs it.
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct MoveRow {
     #[serde(flatten)]

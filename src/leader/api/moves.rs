@@ -18,7 +18,7 @@ use crate::leader::api::config::{Addressed, NotWritten, Writing};
 use crate::leader::api::import::scope_objects;
 
 /// What the mover asks: the object, where it goes, and once the mover has chosen, what goes with it.
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MoveAsk {
     pub(crate) part: Part,
@@ -36,7 +36,7 @@ pub struct MoveAsk {
 
 /// Each object the move lists, what the ticks leave broken, the commit both areas were read at, and once written,
 /// the commit the move made.
-#[derive(Default, Debug, serde::Serialize)]
+#[derive(Default, Debug, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct MoveAnswer {
     pub(crate) rows: Vec<MoveRow>,

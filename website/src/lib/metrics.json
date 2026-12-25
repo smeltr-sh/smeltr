@@ -442,6 +442,13 @@
   },
   {
     "group": "Memory",
+    "name": "smeltr_table_maintenance_memory_bytes",
+    "kind": "gauge",
+    "labels": [],
+    "what": "Bytes table maintenance holds now. The most it may hold is the `table maintenance` part of smeltr_memory_part_bytes."
+  },
+  {
+    "group": "Memory",
     "name": "smeltr_memory_part_bytes",
     "kind": "gauge",
     "labels": ["part", "source", "destination"],

@@ -16,7 +16,7 @@ use crate::config_file::{self, DestinationKindDto, FileConfig, Kind, Links, Obje
 use super::map::{GroupBundle, merged_file};
 
 /// One object linked to the one asked about.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 struct Connected {
     kind: Kind,
     id: String,
@@ -25,7 +25,7 @@ struct Connected {
 }
 
 /// What a change to one object reaches, and the groups that run it.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ObjectConnections {
     /// What it holds a contract with on fields, though upstream ([`config_file::Connections::upstream`]).
