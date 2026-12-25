@@ -3505,12 +3505,11 @@ mod tests {
 
     #[test]
     fn an_event_hubs_namespace_holding_an_at_sign_is_refused() {
-        let hubs = [
-            ("sources", "eventHubs", "[\"logs\"]"),
-            ("destinations", "defaultEventHub", "\"logs\""),
-        ];
-        for (section, field, hub) in hubs {
-            let item = format!(r#"{{ "id": "hubs", "type": "eventHubs", "namespace": "me@acme", "{field}": {hub} }}"#);
+        for (section, hub) in [
+            ("sources", r#""consumerGroup": "g", "eventHubs": ["logs"]"#),
+            ("destinations", r#""defaultEventHub": "logs""#),
+        ] {
+            let item = format!(r#"{{ "id": "hubs", "type": "eventHubs", "namespace": "me@acme", {hub} }}"#);
             let mut file: serde_json::Value = serde_json::from_str(example_json()).unwrap();
             let items = file[section].as_array_mut().unwrap();
             items.push(serde_json::from_str(&item).unwrap());
