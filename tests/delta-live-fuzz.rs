@@ -1041,7 +1041,8 @@ fn planted(root: &str) -> [String; 6] {
 /// Sets the table to keep no removed file and no log entry, as another writer would, plants files no add or remove
 /// names, and maintains the table. A maintained table then loses the planted files under its root, except those of a
 /// path part starting with `_` or `.`, and the log entries before its newest checkpoint. It keeps every file of the
-/// version it had, and each commit maintenance adds is a compaction. A table not maintained loses and gains nothing.
+/// version it had, and each commit maintenance adds is a compaction. A table not maintained loses nothing and gains no
+/// commit.
 fn keep_nothing(s3: &str, root: &str, seen: &mut Seen, case: &Case) {
     let mut metadata = (0..=seen.latest)
         .rev()
