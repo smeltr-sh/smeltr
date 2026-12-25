@@ -1782,6 +1782,7 @@ impl Supervisor {
             group_id: self.config.group_id.clone(),
             thread_limit: self.config.thread_limit,
             memory: self.config.memory,
+            memory_weights: self.config.memory_weights,
             heartbeat_interval: self.heartbeat_interval(),
             worker_id: self.worker_id.clone(),
             // Only what this commit quotes. A runtime is not handed credentials its own bundle does not name,
@@ -2529,6 +2530,7 @@ pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime
         spec.memory,
         spec.thread_limit,
         crate::startup_config::stated_memory_budget_bytes(),
+        spec.memory_weights,
     );
     tracing::debug!(name: "memory_fitted", target: "processes", columnar_bytes = fitted.columnar, "the deployment was sized to this worker's memory");
     process_memory_budget().set_limit(fitted.columnar);
@@ -4634,6 +4636,7 @@ mod tests {
             group_id: "west".to_string(),
             thread_limit: 1,
             memory: 1024 * 1024 * 1024,
+            memory_weights: Default::default(),
             heartbeat_interval: Duration::from_secs(1),
             worker_id: "w1".to_string(),
             secrets: vec![],
@@ -4749,6 +4752,7 @@ mod tests {
             group_id: "west".to_string(),
             thread_limit: 1,
             memory: 4 << 30,
+            memory_weights: Default::default(),
             heartbeat_interval: Duration::from_secs(1),
             worker_id: "w1".to_string(),
             secrets: vec![],
@@ -4830,6 +4834,7 @@ mod tests {
             group_id: "west".to_string(),
             thread_limit: 1,
             memory: 4 << 30,
+            memory_weights: Default::default(),
             heartbeat_interval: Duration::from_secs(1),
             worker_id: "w1".to_string(),
             secrets: vec![],
@@ -5150,6 +5155,7 @@ mod tests {
                 group_id: "g".to_string(),
                 thread_limit: 1,
                 memory: 4 << 30,
+                memory_weights: Default::default(),
                 state_dir,
                 enrollment_code: None,
                 stop_after_unreachable_secs: None,

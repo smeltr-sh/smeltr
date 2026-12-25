@@ -154,10 +154,20 @@ thread and its own [memory bank](runtime-stages.md#queues-are-the-memory-budget)
   target file size.
 - Once a day, it also removes the table's orphan files, and rewrites any
   partition's small files once there are two.
+- Once a day, it also removes a Delta table's sidecars that no checkpoint
+  references, unless the table sets `delta.enableExpiredLogCleanup` to `false`.
 - Once a day, it also rewrites any file, whatever its size, with more than 5% of
   its rows deleted. Until then, each query reads the deleted rows and leaves
   them out. In Iceberg, only deletes that name one data file count, because the
   count comes from the table's metadata.
+
+An Iceberg table or branch can set how old its snapshots may get. When neither
+does, a default age applies, and a default snapshot count shortens it on a
+branch with many commits. Every commit reads the table's metadata, which lists
+every snapshot. With frequent commits, five days of snapshots can make it too
+large for the catalog or for smeltr, and commits then fail. An age or a minimum
+count that the table or branch sets is always followed, so its metadata can
+still grow that large.
 
 A partition's small files are merged in the order they were written. When rows
 arrive in time order, each new file has rows from a short stretch of time, and a
@@ -165,14 +175,18 @@ query for a time range can skip the other files. The order decides only which
 files are merged together. A wrong write time can make a query slower, but never
 changes a row.
 
-An Iceberg table can have a sort order. A pipeline can name one: the destination
-sets it on a table it creates, and, with `evolve schema` on, on a table that
-never had one. Smeltr sorts each file as it writes it, so rows are only sorted
-once. When Smeltr cannot sort by the order, it writes the files unsorted.
-Compacting sorted files merges them without re-sorting. A merge can write
-several files, each near the target file size. Rows are in order within each
-file and from one file to the next, so a query that filters on the order's first
-column can skip whole files.
+An Iceberg or Delta table can have a sort order. A pipeline can name one: the
+destination sets it on a table it creates. With `evolve schema` on, it also sets
+it on an Iceberg table that never had one, or a Delta table that has none. Delta
+defines no sort order, so Smeltr keeps the order in the table property
+`smeltr.sortOrder`, and names it in a tag of each file it sorts. The property
+and the tag name each column by its physical path, which stays the same when the
+column is renamed. A clustered Delta table takes no sort order. Smeltr sorts
+each file as it writes it, so rows are only sorted once. When Smeltr cannot sort
+by the order, it writes the files unsorted. Compacting sorted files merges them
+without re-sorting. A merge can write several files, each near the target file
+size. Rows are in order within each file and from one file to the next, so a
+query that filters on the order's first column can skip whole files.
 
 A merge takes small sorted files, oldest first, until they add up to the sorted
 file cluster size. That size is never less than the target file size. A merge
