@@ -32,7 +32,7 @@ const COLUMN_ID: &str = "delta.columnMapping.id";
 const TYPE_CHANGES: &str = "delta.typeChanges";
 const NESTED_IDS: &str = "delta.columnMapping.nested.ids";
 /// The type of a column that holds a variant in Parquet's variant encoding, under the `variantType` feature.
-const VARIANT: &str = "variant";
+pub(super) const VARIANT: &str = "variant";
 
 /// Spark's JSON struct: the table's schema, or a struct column's type.
 #[derive(Clone, Debug, PartialEq)]
@@ -87,6 +87,26 @@ impl StructType {
     /// The schema as a `metaData` action's `schemaString` carries it.
     pub(crate) fn to_json(&self) -> String {
         self.value().to_string()
+    }
+
+    /// The fields on the way to the one at `path`, which is last, each found by the name `named` gives it. None when the
+    /// table has no such field, or it is within an array or a map.
+    pub(super) fn path<'a>(
+        &self,
+        path: impl IntoIterator<Item = &'a str>,
+        named: impl Fn(&StructField) -> &str,
+    ) -> Option<Vec<&StructField>> {
+        let mut fields = self.fields.as_slice();
+        (path.into_iter())
+            .map(|name| {
+                let field = fields.iter().find(|field| named(field) == name)?;
+                fields = match &field.data_type {
+                    Type::Struct(inner) => &inner.fields,
+                    _ => &[],
+                };
+                Some(field)
+            })
+            .collect()
     }
 
     fn value(&self) -> Value {
