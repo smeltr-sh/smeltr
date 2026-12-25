@@ -427,17 +427,19 @@ impl<'a> Batches<'a> {
     }
 
     /// An estimate of the most memory the read uses at once: the file's metadata, a row group's columns as fetched, what
-    /// is decoded of them ([`Batches::decoded_bytes`]), and a batch.
+    /// is decoded of them ([`Batches::decoded_bytes`]), and a batch. It is never less than the size of the tail that the
+    /// read fetches first, to find the footer.
     pub(crate) fn most_bytes(&self) -> usize {
         let metadata = self.metadata.metadata().memory_size();
-        metadata
-            + self.most_of_group(|rows, column| {
-                let uncompressed = column.uncompressed_size();
-                // Nulls and repeated values take little space in the file, but their full size in a batch.
-                let in_arrow = uncompressed.max(8 * rows + column.unencoded_byte_array_data_bytes().unwrap_or(0));
-                let batch = in_arrow * rows.min(self.rows_per_batch as i64) / rows.max(1);
-                column.compressed_size() + uncompressed.min(DECODED_COLUMN_BYTES) + batch
-            })
+        let rows = self.most_of_group(|rows, column| {
+            let uncompressed = column.uncompressed_size();
+            // Nulls and repeated values take little space in the file, but their full size in a batch.
+            let in_arrow = uncompressed.max(8 * rows + column.unencoded_byte_array_data_bytes().unwrap_or(0));
+            let batch = in_arrow * rows.min(self.rows_per_batch as i64) / rows.max(1);
+            column.compressed_size() + uncompressed.min(DECODED_COLUMN_BYTES) + batch
+        });
+        let tail = usize::try_from(FOOTER_GUESS.min(self.size)).unwrap_or(usize::MAX);
+        (metadata + rows).max(tail)
     }
 
     /// The largest sum, over all row groups, of `bytes` for each column read. `bytes` is given the group's row count and
@@ -1333,5 +1335,37 @@ mod tests {
             .unwrap();
         let footer = footer(&objects, &path, size, |_| Ok::<_, String>(())).unwrap();
         assert_eq!(footer.row_group(0).num_columns(), 900);
+    }
+
+    #[test]
+    fn a_read_that_skips_a_large_column_counts_the_tail_it_fetches_for_the_footer() {
+        let few = Arc::new(Int64Array::from(vec![7])) as ArrayRef;
+        let mut rng = crate::fuzz::Rng::seeded(1);
+        let large: Vec<u8> = (0..2 * FOOTER_GUESS).map(|_| rng.next_u64() as u8).collect();
+        let large = Arc::new(BinaryArray::from(vec![&large[..]])) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("few", few), ("large", large)]).unwrap();
+        let mut file = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let objects = Objects {
+            store: Arc::new(object_store::memory::InMemory::new()),
+            runtime: crate::io::objects::runtime().unwrap(),
+            stall_after: Duration::from_secs(10),
+            memory: crate::memory_bank::ample(),
+        };
+        let (path, size) = (Path::from("large.parquet"), file.len() as u64);
+        (objects.runtime)
+            .block_on(objects.store.put(&path, file.into()))
+            .unwrap();
+        let most_held = std::cell::Cell::new(0);
+        let mut hold = |bytes: usize| {
+            most_held.set(most_held.get().max(bytes));
+            Ok::<_, String>(())
+        };
+        let mut batches = Batches::open(&objects, &path, size, |f| f.name() == "few", 1, &mut hold).unwrap();
+        while batches.next(&mut hold).unwrap().is_some() {}
+        assert_eq!(most_held.get() as u64, FOOTER_GUESS);
+        assert!(batches.most_bytes() >= most_held.get());
     }
 }
