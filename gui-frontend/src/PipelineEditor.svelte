@@ -640,6 +640,10 @@
         );
       }
       if (res.ok) {
+        // Clear the draft under the URL this save was submitted from,
+        // including `#/build/pipelines/new` on a new pipeline's first save.
+        drop(`pipelines/${savingId}`);
+        if (id !== savingId) return true;
         const savedFrom = pipelineId;
         loadedId = targetId;
         saveMessage = 'Saved.';
@@ -648,9 +652,6 @@
         savedSteps = $state.snapshot(submittedSteps);
         savedProduces = submittedProduces;
         readAtCommit = res.commit ?? null;
-        // Clear the draft under the URL this save was submitted from,
-        // including `#/build/pipelines/new` on a new pipeline's first save.
-        drop(`pipelines/${savingId}`);
         // A save that changes `pipelineId` leaves the tests to the effect on `pipelineId`.
         if (pipelineId === savedFrom) void runOwnTests();
         if (back) location.hash = withPipeline(back, targetId);
