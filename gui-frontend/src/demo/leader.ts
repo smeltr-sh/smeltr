@@ -230,6 +230,8 @@ export const WAKING_EVENT = 'smeltr-demo:waking';
 /** The service failing to answer, as the leader refuses. */
 const unreachable = (message: string, status: number): Answer =>
   refused(status, [bareError(message)]);
+const noSample = (id: string): Answer =>
+  refused(404, [bareError(`there is no sample ${JSON.stringify(id)} on this branch`)]);
 
 /** Maps each section a bundle keeps in one file to that file's name, by the section's key. */
 const FILES: Record<string, string> = {
@@ -986,6 +988,8 @@ export class DemoLeader {
 
     if (method === 'POST') {
       if (within === '/preview/pipeline') return this.preview(name, scope, json());
+      if (within === '/preview/capture-filter') return this.captureFilter(name, scope, json());
+      if (within === '/preview/completions') return this.completions(name, scope, json());
       if (within === '/preview/routes') return this.routePreview(name, scope, json());
       if (within === '/samples') {
         const { capture, ...save } = json() as {
@@ -1491,38 +1495,61 @@ export class DemoLeader {
       attribution?: boolean;
       as_sample?: { fields: string[]; rows: number[] } | null;
       dictionary?: boolean;
-      after_dot: unknown;
-      capture_filter: unknown;
     },
   ): Promise<Answer> {
     const branch = this.branch(name) ?? this.state.branches.main;
     const sample = req.sample === null ? undefined : this.sampleOn(branch, scope, req.sample);
-    if (req.sample !== null && !sample) {
-      return refused(404, [
-        bareError(`there is no sample ${JSON.stringify(req.sample)} on this branch`),
-      ]);
-    }
-    // The leader adds the schemas the branch holds that the config's pipelines produce and the config does not
-    // declare, as `with_branch_schemas` does. The editor declares none.
-    const config: Bundle = JSON.parse(req.config);
-    const named = new Set((config.pipelines ?? []).flatMap((p) => p.produces ?? []));
-    for (const s of config.schemas ?? []) named.delete(s.id);
-    const branchHolds = branch.bundles[scope]?.schemas ?? [];
-    config.schemas = [...(config.schemas ?? []), ...branchHolds.filter((s) => named.has(s.id))];
+    if (req.sample !== null && !sample) return noSample(req.sample);
     return this.ask('/preview', {
-      ...this.bundleOf(branch, scope, config),
+      ...this.previewed(branch, scope, req.config),
       pipeline: req.pipeline,
-      // What follows a dot reads the sample's columns, never its records: only the one a sample must hold crosses
-      // the network.
-      sample: sample && req.after_dot ? { ...sample, rows: sample.rows.slice(0, 1) } : sample,
+      sample,
       showInternal: req.show_internal,
       filter: req.filter,
       attribution: req.attribution ?? false,
       asSample: req.as_sample ?? null,
       dictionary: req.dictionary ?? false,
-      afterDot: req.after_dot ?? undefined,
-      captureFilter: req.capture_filter ?? undefined,
     });
+  }
+
+  private captureFilter(
+    name: string,
+    scope: string,
+    { config, ...asked }: { config: string; text: string; destination: string },
+  ): Promise<Answer> {
+    const branch = this.branch(name) ?? this.state.branches.main;
+    return this.ask('/preview/capture-filter', {
+      ...this.previewed(branch, scope, config),
+      ...asked,
+    });
+  }
+
+  private async completions(
+    name: string,
+    scope: string,
+    { config, ...asked }: { config: string; sample: string | null },
+  ): Promise<Answer> {
+    const branch = this.branch(name) ?? this.state.branches.main;
+    const sample = asked.sample === null ? undefined : this.sampleOn(branch, scope, asked.sample);
+    if (asked.sample !== null && !sample) return noSample(asked.sample);
+    return this.ask('/preview/completions', {
+      ...this.previewed(branch, scope, config),
+      ...asked,
+      // The answer reads the sample's columns, never its records: only the one a sample must hold crosses the network.
+      sample: sample && { ...sample, rows: sample.rows.slice(0, 1) },
+    });
+  }
+
+  /** The bundle a request about `text`, a scope's own, sends the service. The leader adds the schemas the branch holds
+   * that the config's pipelines produce and the config does not declare, as `with_branch_schemas` does. The editor
+   * declares none. */
+  private previewed(branch: Branch, scope: string, text: string) {
+    const config: Bundle = JSON.parse(text);
+    const named = new Set((config.pipelines ?? []).flatMap((p) => p.produces ?? []));
+    for (const s of config.schemas ?? []) named.delete(s.id);
+    const branchHolds = branch.bundles[scope]?.schemas ?? [];
+    config.schemas = [...(config.schemas ?? []), ...branchHolds.filter((s) => named.has(s.id))];
+    return this.bundleOf(branch, scope, config);
   }
 
   private async routePreview(
@@ -1532,10 +1559,7 @@ export class DemoLeader {
   ): Promise<Answer> {
     const branch = this.branch(name) ?? this.state.branches.main;
     const sample = this.sampleOn(branch, scope, req.sample);
-    if (!sample)
-      return refused(404, [
-        bareError(`there is no sample ${JSON.stringify(req.sample)} on this branch`),
-      ]);
+    if (!sample) return noSample(req.sample);
     return this.ask('/route-preview', {
       ...this.bundleOf(branch, scope, JSON.parse(req.config)),
       sample: { ...sample, source: sample.source ?? req.source ?? undefined },

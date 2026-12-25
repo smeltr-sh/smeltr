@@ -27,8 +27,9 @@ use smeltr::leader::api::docs;
 use smeltr::leader::envelope::{ApiError, Empty, Envelope, Refusal};
 use smeltr::leader::git;
 use smeltr::leader::preview::{
-    AfterDotRequest, CaptureFilterRequest, FormatRequest, Formatted, LineBreakerRequest, Preview, PreviewRequest,
-    RoutePreview, TestResult, format_code, line_breaker_verdict, lock_test, run_preview, run_route_preview, run_test,
+    self, CaptureFilterCheck, CaptureFilterRequest, Completions, CompletionsRequest, DotAt, FormatRequest, Formatted,
+    LineBreakerRequest, Preview, PreviewRequest, RoutePreview, TestResult, format_code, line_breaker_verdict,
+    lock_test, run_preview, run_route_preview, run_test,
 };
 use smeltr::leader::schema_catalog as catalog;
 use tokio::sync::Semaphore;
@@ -142,6 +143,29 @@ impl Service {
         Ok((config, declared_at))
     }
 
+    /// `run` on a core, over `bundle` as it runs and `samples`.
+    async fn over<T, S>(
+        &self,
+        bundle: Bundle,
+        samples: S,
+        run: impl FnOnce(String, DeclaredAt, S) -> Envelope<T> + Send + 'static,
+    ) -> Envelope<T>
+    where
+        T: Default + Send + 'static,
+        S: Send + 'static,
+        for<'a> &'a S: IntoIterator<Item = &'a SampleDto>,
+    {
+        if let Err(e) = refuse_oversized(bundle.files(), &samples) {
+            return Envelope::refused(e);
+        }
+        let s = self.clone();
+        self.run(unavailable, move || match s.runnable(bundle) {
+            Ok((config, declared_at)) => run(config, declared_at, samples),
+            Err(e) => Envelope::refused(e),
+        })
+        .await
+    }
+
     /// `work` on a core, or a failure once [`REQUEST_TIMEOUT`] passes.
     async fn run<T: Send + 'static>(
         &self,
@@ -184,9 +208,6 @@ struct PreviewBody {
     as_sample: Option<smeltr::leader::preview::ShownCut>,
     #[serde(default)]
     dictionary: bool,
-    after_dot: Option<AfterDotRequest>,
-    #[serde(default)]
-    capture_filter: Option<CaptureFilterRequest>,
 }
 
 async fn preview(State(service): State<Service>, Json(body): Json<PreviewBody>) -> Envelope<Preview> {
@@ -216,8 +237,6 @@ async fn preview(State(service): State<Service>, Json(body): Json<PreviewBody>) 
                 attribution: body.attribution,
                 as_sample: body.as_sample,
                 dictionary: body.dictionary,
-                after_dot: body.after_dot,
-                capture_filter: body.capture_filter,
                 test: None,
                 locked: None,
             };
@@ -235,16 +254,63 @@ struct RoutePreviewBody {
 }
 
 async fn route_preview(State(service): State<Service>, Json(body): Json<RoutePreviewBody>) -> Envelope<RoutePreview> {
-    if let Err(e) = refuse_oversized(body.bundle.files(), [&body.sample]) {
-        return Envelope::refused(e);
-    }
-    let s = service.clone();
-    service
-        .run(unavailable, move || match s.runnable(body.bundle) {
-            Ok((config, declared_at)) => run_route_preview(&config, body.sample, declared_at),
-            Err(e) => Envelope::refused(e),
-        })
-        .await
+    let run = |config: String, declared_at, [sample]: [_; 1]| run_route_preview(&config, sample, declared_at);
+    service.over(body.bundle, [body.sample], run).await
+}
+
+#[derive(serde::Deserialize)]
+struct CaptureFilterCheckBody {
+    #[serde(flatten)]
+    bundle: Bundle,
+    text: String,
+    destination: String,
+}
+
+/// How a capture filter at a destination reads each route delivering there.
+async fn check_capture_filter(
+    State(service): State<Service>,
+    Json(body): Json<CaptureFilterCheckBody>,
+) -> Envelope<CaptureFilterCheck> {
+    let (text, destination) = (body.text, body.destination);
+    let check = move |config, declared_at, _| {
+        let asked = CaptureFilterRequest {
+            config,
+            text,
+            destination,
+        };
+        preview::check_capture_filter(&asked, &declared_at).into()
+    };
+    service.over(body.bundle, None, check).await
+}
+
+#[derive(serde::Deserialize)]
+struct CompletionsBody {
+    #[serde(flatten)]
+    bundle: Bundle,
+    #[serde(default)]
+    pipeline: Option<String>,
+    #[serde(default)]
+    sample: Option<SampleDto>,
+    text: String,
+    dot: usize,
+    at: DotAt,
+}
+
+async fn completions(State(service): State<Service>, Json(body): Json<CompletionsBody>) -> Envelope<Completions> {
+    let (pipeline, text, dot, at) = (body.pipeline, body.text, body.dot, body.at);
+    let complete = move |config, declared_at, sample: Option<SampleDto>| {
+        let asked = CompletionsRequest {
+            config,
+            pipeline,
+            sample: None,
+            text,
+            dot,
+            at,
+        };
+        let columns = sample.map(|s| s.table.columns).unwrap_or_default();
+        preview::completions(&asked, &declared_at, &columns).into()
+    };
+    service.over(body.bundle, body.sample, complete).await
 }
 
 /// What a save of this bundle would refuse it for, each error where the editor puts it. `ok` when a save would take
@@ -700,6 +766,8 @@ fn app(service: Service) -> Router {
     Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/preview", post(preview))
+        .route("/preview/capture-filter", post(check_capture_filter))
+        .route("/preview/completions", post(completions))
         .route("/route-preview", post(route_preview))
         .route("/validate", post(validate))
         .route("/line-breaker", post(line_breaker))

@@ -7,7 +7,8 @@ use crate::config_file::{self, NoUnknownKeys};
 use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::envelope::{ApiError, Envelope, Refusal};
 use crate::leader::preview::{
-    FormatRequest, Formatted, LineBreakerRequest, Preview, PreviewRequest, RoutePreview, RoutePreviewRequest,
+    self as engine, CaptureFilterCheck, CaptureFilterRequest, Completions, CompletionsRequest, FormatRequest,
+    Formatted, LineBreakerRequest, Preview, PreviewRequest, RoutePreview, RoutePreviewRequest, check_capture_filter,
     format_code, line_breaker_verdict, route_run, run_preview, run_route_preview, single_origin_declared_at,
 };
 use crate::leader::{AppState, api, blocking_answer};
@@ -18,24 +19,56 @@ pub(crate) fn routes() -> Routes<AppState> {
             "/api/areas/{area}/preview/pipeline",
             Methods::new().post(
                 "Run a pipeline over a sample, without saving",
-                "Take `config` from `GET /api/areas/{area}`, make your changes, and send it as \
-                 a JSON string. `pipeline` is the pipeline's ID. `sample` is the ID of a sample \
-                 on the branch in `branch`, or on main if you leave `branch` out. To use \
-                 records you captured instead, send the capture's session ID in `capture`. Each \
-                 entry of `rows` is one output of the pipeline. `row` says which record it came \
-                 from, counted from 0, and `json` is null if the pipeline dropped the record. \
-                 If the pipeline cannot run, the answer is 422, and `stage` says where it \
-                 stopped. A record can fail a step even when the request succeeds, so check \
-                 `exceptions`. To check a test, set `test` to the ID of one of the pipeline's \
-                 tests over this sample. `verdict.passed` then says whether it passes. To get \
-                 only some rows, set `filter` to a condition on the output, such as \
-                 `status >= 500`. To see which steps changed each field, set `attribution` to \
-                 true and read `steps` in each row. `droppedBy` then names the step that dropped \
-                 the record. To include the internal fields, whose names start with `__`, set \
-                 `show_internal` to true. To list every field the pipeline can write, with its \
-                 type, set `dictionary` to true. That answer is large. Leave out `after_dot`, \
-                 `as_sample` and `capture_filter`, which are for the pipeline editor.",
+                "Take `config` from `GET /api/areas/{area}`, make your changes, and send it as a \
+                 JSON string. `pipeline` is the pipeline's ID. `sample` is the ID of a sample on \
+                 the branch in `branch`, or on main if you leave `branch` out. To use records \
+                 you captured instead, send the capture's session ID in `capture`. Each entry of \
+                 `rows` is one output of the pipeline. `row` says which record it came from, \
+                 counted from 0, and `json` is null if the pipeline dropped the record. If the \
+                 pipeline cannot run, the answer is 422, and `stage` says where it stopped. A \
+                 record can fail a step even when the request succeeds, so check `exceptions`. \
+                 To check a test, set `test` to the ID of one of the pipeline's tests over this \
+                 sample. `verdict.passed` then says whether it passes. To get only some rows, \
+                 set `filter` to a condition on the output, such as `status >= 500`. To see \
+                 which steps changed each field, set `attribution` to true and read `steps` in \
+                 each row. `droppedBy` then names the step that dropped the record. To include \
+                 the internal fields, whose names start with `__`, set `show_internal` to true. \
+                 To list every field the pipeline can write, with its type, set `dictionary` to \
+                 true. That answer is large. To get rows of the output as a sample, send \
+                 `as_sample`. Its `rows` has the `row` number of each record to keep, and its \
+                 `fields` has the names of the fields to keep. Leave out `fields` to keep every \
+                 field. To save the sample, add an `id` and a `name` to the answer's `as_sample` \
+                 and send it to `PUT /api/areas/{area}/samples/{id}`.",
                 preview,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/preview/capture-filter",
+            Methods::new().post(
+                "Check a capture filter at a destination",
+                "Take `config` from `GET /api/areas/{area}`, make your changes, and send it as a \
+                 JSON string. `text` is the filter, and `destination` is the destination's ID. \
+                 `reads` is how many of the routes to that destination the filter works on, and \
+                 `skips` says why it fails on the others.",
+                capture_filter,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/preview/completions",
+            Methods::new().post(
+                "List what can follow a `.` in an expression",
+                "Take `config` from `GET /api/areas/{area}`, make your changes, and send it as a \
+                 JSON string. `text` is the expression, and `dot` is the position of the `.`, in \
+                 bytes counted from 0. `at` says where the expression is: `{\"step\": ID}`, \
+                 `{\"source\": ID}` for a route's condition, `{\"when\": route ID}` for a \
+                 delivery condition, or `{\"destination\": ID}` for a capture filter. For a \
+                 step, send the pipeline's ID in `pipeline`. To include the fields of a sample, \
+                 send its ID in `sample`, or send a capture's session ID in `capture`. `ty` is \
+                 the type of the value before the `.`, and is left out if it is not known. \
+                 `fields` lists the value's fields, each with its type. `methods` lists \
+                 functions, and `fits` says whether each one takes that type. `value` is false \
+                 if the `.` does not follow a value, such as a `.` in a string.",
+                completions,
             ),
         )
         .route(
@@ -81,14 +114,8 @@ async fn route_preview(
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
     Json(body): Json<OverCapture<RoutePreviewRequest>>,
 ) -> Envelope<RoutePreview> {
-    let OverCapture {
-        req,
-        capture,
-        unknown: NoUnknownKeys {},
-    } = body;
-    let held = |session: String| api::capture::held_for_preview(&state.captures, &access, &actor, &session);
-    let given = match capture.map(held).transpose() {
-        Ok(given) => given,
+    let (req, given) = match body.opened(&state, &access, &actor) {
+        Ok(opened) => opened,
         Err(message) => return Envelope::refused(Refusal::conflict(message)),
     };
     let branch = q.name().to_string();
@@ -104,7 +131,7 @@ fn route_preview_on(
     data_dir: &std::path::Path,
     branch: &str,
     scope: &str,
-    req: RoutePreviewRequest,
+    mut req: RoutePreviewRequest,
     given: Option<config_file::SampleDto>,
 ) -> Envelope<RoutePreview> {
     let reading = match api::config::Reading::open_in(data_dir, branch, scope) {
@@ -120,13 +147,8 @@ fn route_preview_on(
         Ok(Some(mut sample)) => {
             sample.source = sample.source.or(req.source.clone());
             let rows_in = sample.table.rows.len();
-            let mut answer = match own_bundle(&req.config).and_then(|own| reading.runnable(own).ok()) {
-                Some(run) => run_route_preview(&run.config, sample, run.declared_at),
-                None => {
-                    let declared_at = single_origin_declared_at(&req.config, &reading.at());
-                    run_route_preview(&req.config, sample, declared_at)
-                }
-            };
+            let declared_at = as_it_runs(&mut req.config, &reading);
+            let mut answer = run_route_preview(&req.config, sample, declared_at);
             if answer.succeeded()
                 && let Some(test) = locked
             {
@@ -139,6 +161,83 @@ fn route_preview_on(
         Ok(None) => Envelope::refused(Refusal::invalid("name a sample or a held capture to route")),
         Err(refusal) => Envelope::refused(refusal),
     }
+}
+
+/// Leaves `config`, a scope's own bundle, as it runs ([`api::config::Reading::runnable`]), and answers where each table
+/// in it resolves. A config that does not parse, or one whose `shared/` cannot be read, stays as it was.
+fn as_it_runs(config: &mut String, reading: &api::config::Reading) -> config_file::DeclaredAt {
+    match own_bundle(config).and_then(|own| reading.runnable(own).ok()) {
+        Some(run) => {
+            *config = run.config;
+            run.declared_at
+        }
+        None => single_origin_declared_at(config, &reading.at()),
+    }
+}
+
+async fn capture_filter(
+    axum::extract::Path(area): axum::extract::Path<String>,
+    axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
+    Json(mut req): Json<CaptureFilterRequest>,
+) -> Envelope<CaptureFilterCheck> {
+    let branch = q.name().to_string();
+    blocking_answer(move || {
+        as_it_runs_on(
+            &crate::startup_config::leader_data_dir(),
+            &branch,
+            &area,
+            &mut req.config,
+        )
+        .and_then(|(_, declared_at)| check_capture_filter(&req, &declared_at))
+        .into()
+    })
+    .await
+}
+
+/// The branch a request about `config`, unsaved, reads, and where each table in `config` resolves, with `config` left
+/// as it runs there. `data_dir` explicit, as for `Reading::open_in`.
+fn as_it_runs_on(
+    data_dir: &std::path::Path,
+    branch: &str,
+    scope: &str,
+    config: &mut String,
+) -> Result<(api::config::Reading, config_file::DeclaredAt), Refusal> {
+    let reading = api::config::Reading::open_in(data_dir, branch, scope)?;
+    with_branch_schemas(config, &reading);
+    let declared_at = as_it_runs(config, &reading);
+    Ok((reading, declared_at))
+}
+
+async fn completions(
+    axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
+    axum::extract::Extension(actor): axum::extract::Extension<crate::leader::store::Actor>,
+    axum::extract::Extension(access): axum::extract::Extension<crate::leader::access::Access>,
+    axum::extract::Path(area): axum::extract::Path<String>,
+    axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
+    Json(body): Json<OverCapture<CompletionsRequest>>,
+) -> Envelope<Completions> {
+    let (req, given) = match body.opened(&state, &access, &actor) {
+        Ok(opened) => opened,
+        Err(message) => return Envelope::refused(Refusal::conflict(message)),
+    };
+    let branch = q.name().to_string();
+    let data_dir = crate::startup_config::leader_data_dir();
+    blocking_answer(move || completions_on(&data_dir, &branch, &area, req, given).into()).await
+}
+
+/// The completions `req` asks for, over its config on `branch` and the columns of `given` or else its sample.
+/// `data_dir` explicit, as for `Reading::open_in`.
+fn completions_on(
+    data_dir: &std::path::Path,
+    branch: &str,
+    scope: &str,
+    mut req: CompletionsRequest,
+    given: Option<config_file::SampleDto>,
+) -> Result<Completions, Refusal> {
+    let (reading, declared_at) = as_it_runs_on(data_dir, branch, scope, &mut req.config)?;
+    let sample = sample_to_run(&reading, given, req.sample.as_deref())?;
+    let columns = sample.map(|s| s.table.columns).unwrap_or_default();
+    engine::completions(&req, &declared_at, &columns)
 }
 
 /// The sample a preview runs: `given` if there is one, else the sample `id` names on the branch `reading` reads, else
@@ -197,6 +296,24 @@ pub(crate) struct OverCapture<T> {
     unknown: NoUnknownKeys,
 }
 
+impl<T> OverCapture<T> {
+    /// The request, and the records of the capture it names. `Err` says why they cannot be read.
+    fn opened(
+        self,
+        state: &crate::leader::AppState,
+        access: &crate::leader::access::Access,
+        actor: &crate::leader::store::Actor,
+    ) -> Result<(T, Option<config_file::SampleDto>), String> {
+        let Self {
+            req,
+            capture,
+            unknown: NoUnknownKeys {},
+        } = self;
+        let held = |session: String| api::capture::held_for_preview(&state.captures, access, actor, &session);
+        Ok((req, capture.map(held).transpose()?))
+    }
+}
+
 async fn preview(
     axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     axum::extract::Extension(actor): axum::extract::Extension<crate::leader::store::Actor>,
@@ -205,14 +322,8 @@ async fn preview(
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
     Json(body): Json<OverCapture<PreviewRequest>>,
 ) -> Envelope<Preview> {
-    let OverCapture {
-        req,
-        capture,
-        unknown: NoUnknownKeys {},
-    } = body;
-    let held = |session: String| api::capture::held_for_preview(&state.captures, &access, &actor, &session);
-    let given = match capture.map(held).transpose() {
-        Ok(given) => given,
+    let (req, given) = match body.opened(&state, &access, &actor) {
+        Ok(opened) => opened,
         Err(message) => return Preview::failed("sample", vec![ApiError::new(message)], vec![]),
     };
     // Reading the branch reads the repository from disk, so it goes off the async executor.
@@ -246,7 +357,7 @@ fn preview_on(
         sample_to_run(&reading, given, req.sample.as_deref()).map(|sample| sample.map(|s| s.table).unwrap_or_default());
     match sample {
         Ok(table) => {
-            with_branch_schemas(&mut req, &reading);
+            with_branch_schemas(&mut req.config, &reading);
             let declared_at = merge_shared_into(&mut req, &reading)
                 .unwrap_or_else(|| single_origin_declared_at(&req.config, &reading.at()));
             run_preview(req, declared_at, &table)
@@ -297,8 +408,6 @@ async fn import_schema(
                 attribution: false,
                 as_sample: None,
                 dictionary: false,
-                after_dot: None,
-                capture_filter: None,
                 test: None,
                 locked: None,
             },
@@ -320,11 +429,11 @@ async fn import_schema(
     .await
 }
 
-/// `req.config` with each schema it names but does not declare taken from `reading`, the area as the branch holds
+/// `config` with each schema it names but does not declare taken from `reading`, the area as the branch holds
 /// it. The pipeline editor sends none: a standard's runs to megabytes, and sending it with every preview stalls the
 /// page that builds the request. A schema the config declares wins over the branch's.
-fn with_branch_schemas(req: &mut PreviewRequest, reading: &api::config::Reading) {
-    let Ok(mut file) = serde_json::from_str::<config_file::FileConfig>(&req.config) else {
+fn with_branch_schemas(config: &mut String, reading: &api::config::Reading) {
+    let Ok(mut file) = serde_json::from_str::<config_file::FileConfig>(config) else {
         return;
     };
     let declared: std::collections::HashSet<&str> = file.schemas.iter().map(|s| s.id.as_str()).collect();
@@ -338,8 +447,8 @@ fn with_branch_schemas(req: &mut PreviewRequest, reading: &api::config::Reading)
     let branch = reading.raw().file.schemas;
     file.schemas
         .extend(branch.into_iter().filter(|s| missing.contains(&s.id)));
-    if let Ok(config) = serde_json::to_string(&file) {
-        req.config = config;
+    if let Ok(whole) = serde_json::to_string(&file) {
+        *config = whole;
     }
 }
 
@@ -572,8 +681,6 @@ mod tests {
                 attribution: false,
                 as_sample: None,
                 dictionary: false,
-                after_dot: None,
-                capture_filter: None,
                 test: None,
                 locked: None,
             },
@@ -620,8 +727,6 @@ mod tests {
                 attribution: true,
                 as_sample: None,
                 dictionary: false,
-                after_dot: None,
-                capture_filter: None,
                 test: None,
                 locked: None,
             },
@@ -664,8 +769,6 @@ mod tests {
                 attribution: true,
                 as_sample: None,
                 dictionary: false,
-                after_dot: None,
-                capture_filter: None,
                 test: None,
                 locked: None,
             },
@@ -726,8 +829,6 @@ mod tests {
                 attribution: false,
                 as_sample: None,
                 dictionary: false,
-                after_dot: None,
-                capture_filter: None,
                 test: None,
                 locked: None,
             },
@@ -751,8 +852,6 @@ mod tests {
                 attribution: false,
                 as_sample: None,
                 dictionary: true,
-                after_dot: None,
-                capture_filter: None,
                 test: None,
                 locked: None,
             },
@@ -816,8 +915,6 @@ mod tests {
                 attribution: false,
                 as_sample: None,
                 dictionary: false,
-                after_dot: None,
-                capture_filter: None,
                 test: Some("t".to_string()),
                 locked: Some(test),
             },
@@ -849,8 +946,6 @@ mod tests {
                 attribution: false,
                 as_sample: None,
                 dictionary: false,
-                after_dot: None,
-                capture_filter: None,
                 test: None,
                 locked: None,
             },
@@ -905,8 +1000,6 @@ mod tests {
                 attribution: false,
                 as_sample: None,
                 dictionary: false,
-                after_dot: None,
-                capture_filter: None,
                 test: None,
                 locked: None,
             },
@@ -1161,8 +1254,6 @@ mod tests {
                 attribution: false,
                 as_sample: None,
                 dictionary: false,
-                after_dot: None,
-                capture_filter: None,
                 test: None,
                 locked: None,
             },
@@ -1200,8 +1291,6 @@ mod tests {
                 attribution: false,
                 as_sample: None,
                 dictionary: false,
-                after_dot: None,
-                capture_filter: None,
                 test: None,
                 locked: None,
             },
@@ -1253,8 +1342,6 @@ mod tests {
                 attribution: false,
                 as_sample: None,
                 dictionary: false,
-                after_dot: None,
-                capture_filter: None,
                 test: None,
                 locked: None,
             },
