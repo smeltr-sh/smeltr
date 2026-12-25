@@ -4586,7 +4586,7 @@ mod tests {
     }
 
     /// `committer`'s objects in a store that takes `ROUND_TRIP` for each read and each write.
-    fn slowed(committer: &mut IcebergCommitter, store: &Arc<InMemory>) {
+    pub(super) fn slowed(committer: &mut IcebergCommitter, store: &Arc<InMemory>) {
         let wait = object_store::throttle::ThrottleConfig {
             wait_get_per_call: ROUND_TRIP,
             wait_put_per_call: ROUND_TRIP,
@@ -4596,7 +4596,7 @@ mod tests {
         committer.fit.objects.store = Arc::new(slow);
     }
 
-    const ROUND_TRIP: Duration = Duration::from_millis(300);
+    pub(super) const ROUND_TRIP: Duration = Duration::from_millis(300);
 
     #[test]
     fn a_merge_reads_its_manifests_side_by_side() {
