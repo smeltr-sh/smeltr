@@ -101,6 +101,10 @@
         <li>it maps columns by name or by id, or not at all;</li>
         <li>it sets no check constraint;</li>
         <li>
+          if it sets <code>delta.parquet.format.version</code>, the value is <code>1.0.0</code> or a
+          version 2, such as <code>2.12.0</code>;
+        </li>
+        <li>
           if it sets <code>delta.enableIcebergCompatV2</code> to <code>true</code>, it maps columns,
           does not enable deletion vectors, gives every array's element an id in
           <code>delta.columnMapping.nested.ids</code>, and records only type changes Iceberg allows;
@@ -515,6 +519,11 @@
     <dd>
       The destination does not check constraints. Drop the constraint, or write another table.
     </dd>
+    <dt><strong>the table property <code>delta.parquet.format.version</code> is …</strong></dt>
+    <dd>
+      Set the property to <code>1.0.0</code> or to a version 2, such as <code>2.12.0</code>. Or
+      remove it, and Smeltr uses <code>1.0.0</code>.
+    </dd>
     <dt><strong>the table's column … carries …, which this writer cannot honour</strong></dt>
     <dd>
       The column is generated, carries an invariant, is an identity column inside a struct, or has a
@@ -911,11 +920,37 @@
   <pre><code>{layout}</code></pre>
   <p>
     A null or empty partition value is written as <code>__HIVE_DEFAULT_PARTITION__</code> in the
-    path. Each file also holds the partition columns, which a table that names
-    <code>materializePartitionColumns</code> requires. Where a partition value is empty, the file
-    holds null for that column. A row whose partition values would make a file's key longer than
-    1024 bytes is
+    path. A row whose partition values would make a file's key longer than 1024 bytes is
     <a href="/docs/delivery#refused">refused</a>.
+  </p>
+  <p>
+    Each data file also has the partition columns. Where a partition value is empty, the file has
+    null in that column. To leave the partition columns out of new data files, set
+    <code>delta.writePartitionColumnsToParquet</code> to <code>false</code> on the table. Before you do,
+    check that no tool reads the data files directly and needs those columns. Smeltr still writes them
+    in these tables:
+  </p>
+  <ul>
+    <li>a table that has the <code>materializePartitionColumns</code> feature;</li>
+    <li>
+      a table that sets <code>delta.enableIcebergCompatV2</code> to <code>true</code>;
+    </li>
+    <li>a table whose data files would have no other column.</li>
+  </ul>
+  <p>
+    To choose how new data files and checkpoints are compressed, set
+    <code>delta.parquet.compression.codec</code> on the table to <code>zstd</code>,
+    <code>snappy</code>, <code>gzip</code>, <code>lz4_raw</code>, <code>lz4</code>,
+    <code>none</code> or <code>uncompressed</code>. Smeltr uses that codec instead of the
+    destination's
+    <code>compression</code>. If the property names any other codec, Smeltr logs a warning and uses
+    the destination's. The destination's default is <code>zstd</code>.
+  </p>
+  <p>
+    To choose the version of the Parquet data pages in new data files and checkpoints, set
+    <code>delta.parquet.format.version</code> on the table. Before you set it to a version 2, such
+    as <code>2.12.0</code>, check that every tool that reads the table supports version 2 data
+    pages. The default is <code>1.0.0</code>.
   </p>
   <p>
     The destination commits its files as the table's next version when

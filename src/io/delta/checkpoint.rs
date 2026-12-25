@@ -26,6 +26,8 @@ use crate::core::time::now_millis;
 use crate::io::compact::{self, By, Input};
 use crate::io::files::Upload;
 use crate::io::objects::Location;
+use crate::io::parquet::columns_codec_bytes;
+use crate::io::settings::Compression;
 use crate::io::table;
 use crate::memory_bank::MemoryGrant;
 use crate::ops::webops::percent_decode;
@@ -38,9 +40,8 @@ use arrow_json::writer::{EncoderOptions, make_encoder};
 use arrow_schema::{ArrowError, DataType as Arrow, Field, FieldRef, Fields, Schema as ArrowSchema};
 use object_store::path::Path;
 use parquet::arrow::{ArrowSchemaConverter, ArrowWriter, parquet_to_arrow_schema};
-use parquet::basic::Compression;
 use parquet::errors::ParquetError;
-use parquet::file::properties::WriterProperties;
+use parquet::file::properties::{DEFAULT_PAGE_SIZE, WriterPropertiesBuilder};
 use roaring::RoaringTreemap;
 use serde_json::{Value, json};
 use tokio_util::bytes::Bytes;
@@ -50,7 +51,7 @@ use super::log::{
     each_since, file_key, last_checkpoint, uuid,
 };
 use super::schema;
-use super::table::{Fit, partition_values};
+use super::table::{Fit, options, partition_values};
 
 /// Where a V2 checkpoint's sidecars are, under `_delta_log/`.
 const SIDECARS: &str = "_sidecars";
@@ -75,6 +76,10 @@ const TOP_LEVEL: [&str; 6] = [
 /// group does.
 const ROW_GROUP_BYTES: usize = 32 * 1024 * 1024;
 
+/// The level a checkpoint is compressed at, whatever the destination's: a zstd codec holds megabytes at a high one, and
+/// a checkpoint has a codec for each of its columns.
+const CHECKPOINT_LEVEL: i32 = 1;
+
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// Whether `snapshot` is due for a checkpoint: the table has reached a version that is a multiple of its interval since
@@ -90,13 +95,20 @@ pub(crate) fn due(snapshot: &Snapshot) -> bool {
 }
 
 /// Writes the checkpoint of `snapshot`'s version, and returns it. It is a V2 checkpoint with sidecars where the table
-/// has the feature `v2Checkpoint` and sets `delta.checkpointPolicy` to `v2`.
-pub(crate) fn write(log: &Log, snapshot: &Snapshot) -> Result<Checkpoint, String> {
-    write_split(log, snapshot, ROW_GROUP_BYTES)
+/// has the feature `v2Checkpoint` and sets `delta.checkpointPolicy` to `v2`. Its codec is `compression`'s when the
+/// table names none.
+pub(crate) fn write(log: &Log, snapshot: &Snapshot, compression: Compression) -> Result<Checkpoint, String> {
+    write_split(log, snapshot, compression, ROW_GROUP_BYTES)
 }
 
 /// `write`, with a row group, and so a sidecar, of `group_bytes`.
-pub(super) fn write_split(log: &Log, snapshot: &Snapshot, group_bytes: usize) -> Result<Checkpoint, String> {
+pub(super) fn write_split(
+    log: &Log,
+    snapshot: &Snapshot,
+    compression: Compression,
+    group_bytes: usize,
+) -> Result<Checkpoint, String> {
+    let options = || options(&snapshot.metadata, compression, Some(CHECKPOINT_LEVEL));
     let now = now_millis();
     let metadata = &snapshot.metadata;
     // A retention not read keeps every remove.
@@ -119,11 +131,12 @@ pub(super) fn write_split(log: &Log, snapshot: &Snapshot, group_bytes: usize) ->
     let v2 = snapshot.protocol.reads("v2Checkpoint") && metadata.property("delta.checkpointPolicy") == Some("v2");
     let columns = if v2 { &TOP_LEVEL } else { &COLUMNS };
     let name = format!("{:020}.checkpoint.parquet", snapshot.version);
-    let mut out = Out::new(log, &name, table_schema(snapshot, columns)?, group_bytes)?;
+    let mut out = Out::new(log, &name, table_schema(snapshot, columns)?, options(), group_bytes)?;
     let schema = table_schema(snapshot, &FILES)?;
     let mut sidecars = v2.then(|| Sidecars {
         log,
         schema,
+        options: options(),
         group_bytes,
         open: None,
         done: Vec::new(),
@@ -453,14 +466,28 @@ struct Out {
     held: MemoryGrant,
     rows: i64,
     group_bytes: usize,
+    /// What the columns' codecs hold, which the writer's own count leaves out.
+    codec_bytes: usize,
 }
 
 impl Out {
-    fn new(log: &Log, name: &str, schema: Arc<ArrowSchema>, group_bytes: usize) -> Result<Out, String> {
-        // Snappy, as Spark writes its checkpoints.
-        let props = WriterProperties::builder().set_compression(Compression::SNAPPY).build();
-        let writer = ArrowWriter::try_new(Vec::new(), schema.clone(), Some(props))
-            .map_err(|e| format!("a checkpoint's schema: {e}"))?;
+    fn new(
+        log: &Log,
+        name: &str,
+        schema: Arc<ArrowSchema>,
+        options: WriterPropertiesBuilder,
+        group_bytes: usize,
+    ) -> Result<Out, String> {
+        let failed = |e| format!("a checkpoint's schema: {e}");
+        let columns = (ArrowSchemaConverter::new().convert(&schema).map_err(failed)?).num_columns();
+        // A zstd codec holds more the larger its pages are, and typed statistics give a wide table's checkpoint
+        // thousands of columns.
+        let page_bytes = DEFAULT_PAGE_SIZE.min(ROW_GROUP_BYTES / columns);
+        let options = (options.set_data_page_size_limit(page_bytes))
+            .set_dictionary_page_size_limit(page_bytes)
+            .build();
+        let codec_bytes = columns_codec_bytes(columns, &options);
+        let writer = ArrowWriter::try_new(Vec::new(), schema.clone(), Some(options)).map_err(failed)?;
         Ok(Out {
             schema,
             upload: log.upload(name)?,
@@ -468,6 +495,7 @@ impl Out {
             held: log.grant(),
             rows: 0,
             group_bytes,
+            codec_bytes,
         })
     }
 
@@ -492,7 +520,7 @@ impl Out {
             // The writer counts the bytes it wrote; those already in the upload are not asked for again.
             self.upload.write(std::mem::take(self.writer.inner_mut()))?;
         }
-        self.held.resize(self.writer.memory_size() + self.upload.pending())
+        (self.held).resize(self.codec_bytes + self.writer.memory_size() + self.upload.pending())
     }
 
     /// Ends the file. Gives its size, and how many actions it holds.
@@ -509,6 +537,7 @@ impl Out {
 struct Sidecars<'a> {
     log: &'a Log,
     schema: Arc<ArrowSchema>,
+    options: WriterPropertiesBuilder,
     /// A sidecar is full once it has a row group of this size.
     group_bytes: usize,
     /// The sidecar being written, and its name.
@@ -556,7 +585,8 @@ impl Sidecars<'_> {
             Some(open) => open,
             None => {
                 let name = format!("{}.parquet", uuid());
-                let out = Out::new(self.log, &sidecar_name(&name), self.schema.clone(), self.group_bytes)?;
+                let (schema, options) = (self.schema.clone(), self.options.clone());
+                let out = Out::new(self.log, &sidecar_name(&name), schema, options, self.group_bytes)?;
                 (name, out)
             }
         };
@@ -1140,6 +1170,16 @@ pub(crate) mod tests {
     use tokio_util::bytes::Bytes;
 
     const ME: &str = "me";
+
+    /// [`super::write`] for a destination that compresses with snappy.
+    fn write(log: &Log, snapshot: &Snapshot) -> Result<Checkpoint, String> {
+        super::write(log, snapshot, Compression::Snappy)
+    }
+
+    /// [`super::write_split`] for a destination that compresses with snappy.
+    fn write_split(log: &Log, snapshot: &Snapshot, group_bytes: usize) -> Result<Checkpoint, String> {
+        super::write_split(log, snapshot, Compression::Snappy, group_bytes)
+    }
 
     fn table() -> (Arc<FakeStore>, Log) {
         let store = Arc::new(FakeStore::default());
@@ -1869,7 +1909,7 @@ pub(crate) mod tests {
         // Four actions of the table's state, three sidecars and the three file actions in them.
         assert_eq!(last["size"], 10);
 
-        let merged = super::write(&log, &load(&log)).unwrap();
+        let merged = super::write(&log, &load(&log), Compression::Snappy).unwrap();
         assert_eq!(merged.sidecars.len(), 1, "small sidecars are merged");
         assert_eq!(named(&log, &merged), ["add a1", "add a0", "remove b0"]);
     }
