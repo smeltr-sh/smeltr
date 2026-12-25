@@ -773,8 +773,8 @@ pub(crate) fn column_type<'p>(plan: &'p Plan, name: &str) -> Option<Option<&'p D
     })
 }
 
-/// Why `list` cannot name `name`, a field written as `column_type` expects it. `None` when it can. The text returned goes
-/// after the name of the list, which the caller puts first.
+/// Why `list` cannot name `name`, a field written as `column_type` expects it. `None` when it can. The text returned
+/// goes after the name of the list, which the caller puts first.
 pub(crate) fn column_misfit(plan: &Plan, list: ColumnList, name: &str) -> Option<String> {
     let found = column_type(plan, name);
     use DataType::{Bool, Bytes, DateTime, Duration, F64, I64, Str};
