@@ -320,8 +320,10 @@ struct Case {
     maintain_table: bool,
     /// Whether another writer, once the writers are done, sets the table to keep no removed file and no log entry.
     keep_nothing: bool,
-    /// The columns the rows name to sort the table by; none when it is empty.
+    /// The columns the table is sorted by; none when it is empty.
     order: Vec<String>,
+    /// Whether `order` is the destination's `sortOrder`, and not what the rows name.
+    order_by_default: bool,
     writers: Vec<Vec<Batch>>,
     /// Each row's partition values by its id, in `partition_by`'s order.
     rows: BTreeMap<i64, Vec<Option<String>>>,
@@ -345,7 +347,7 @@ impl Case {
         format!(
             "fields [{}], partitionBy {:?}, unity {}, {:?}, maxObjectBytes {}, fileInterval {:?}, \
              checkpointInterval {:?}, identity {:?}, inCommitTimestamps {}, not nullable {:?}, maintain {}, keep nothing {}, \
-             sort order {:?}, batches {writers:?}",
+             sort order {:?}, the destination's {}, batches {writers:?}",
             fields.join("; "),
             self.partition_by,
             self.unity,
@@ -358,7 +360,8 @@ impl Case {
             self.not_nullable,
             self.maintain_table,
             self.keep_nothing,
-            self.order
+            self.order,
+            self.order_by_default
         )
     }
 }
@@ -579,8 +582,13 @@ fn case(seed: u64, rng: &mut Rng, orders: &mut Rng, coverage: &mut Coverage) -> 
         }
     }
     coverage.reach(format!("sort order of {}", order.len()));
+    let order_by_default = !order.is_empty() && orders.chance(2);
+    if order_by_default {
+        coverage.reach("sort order of the destination");
+    }
     Case {
         order,
+        order_by_default,
         fields,
         partition_by,
         unity,
@@ -685,6 +693,7 @@ fn live_generated_tables_hold_every_row_once_in_a_consistent_log() {
                 "sort order of 0",
                 "sort order of 1",
                 "sort order of 2",
+                "sort order of the destination",
                 "file in the sort order",
                 "log cleaned",
                 "orphans removed",
@@ -785,6 +794,10 @@ fn run(s3: &str, trino: Option<&str>, seed: u64, case: &Case) -> Seen {
             },
         },
         partition_by: case.partition_by.clone(),
+        sort_order: match case.order_by_default {
+            true => case.order.clone(),
+            false => Vec::new(),
+        },
         compression: case.compression,
         in_flight: 2,
         max_object_bytes: case.max_object_bytes,
@@ -831,9 +844,9 @@ fn run(s3: &str, trino: Option<&str>, seed: u64, case: &Case) -> Seen {
         )
         .expect("built")
     };
-    let listed = (!case.order.is_empty()).then(|| {
+    let listed = (!case.order.is_empty() && !case.order_by_default).then(|| {
         std::sync::Arc::new(ListedColumns {
-            sort_order: case.order.clone(),
+            sort_order: Some(case.order.clone()),
             ..Default::default()
         })
     });

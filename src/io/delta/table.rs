@@ -149,6 +149,7 @@ pub(crate) fn destination(
     let tables = Tables {
         default,
         records: records.cloned().unwrap_or_default(),
+        sort_order: config.sort_order.clone(),
         open: Box::new(open),
     };
     let files = FileConfig::new(d, config.file_interval, config.in_flight);
@@ -211,7 +212,7 @@ fn target(
         let (table, options) = (committer.clone(), WriterProperties::from(config.compression));
         move |listed, format| {
             let mut held = table.lock();
-            held.ask(&listed.sort_order);
+            held.ask(listed.sort_order.as_deref().unwrap_or_default());
             format.set_options(options.clone(), Some(held.order.clone()));
         }
     });
@@ -1140,9 +1141,8 @@ fn create(record: &DataType, config: &DeltaDestinationConfig) -> Result<String, 
     };
     let now = now_millis();
     // The rows that name the order may have a column that `record` lacks. The table is then created unsorted.
-    let order = sort::paths(&config.listed.sort_order, &evolution.schema)
-        .ok()
-        .filter(|_| !config.listed.sort_order.is_empty())
+    let order = (config.listed.sort_order.as_ref())
+        .and_then(|columns| sort::paths(columns, &evolution.schema).ok())
         .map(|paths| (sort::SORT_ORDER.to_string(), json!(paths).to_string()));
     let metadata = Metadata {
         id: uuid(),
@@ -1789,6 +1789,7 @@ mod tests {
                 storage: crate::io::settings::S3Access::default(),
             },
             partition_by: partition_by.iter().map(|p| p.to_string()).collect(),
+            sort_order: Vec::new(),
             compression: crate::io::settings::Compression::Snappy,
             in_flight: 1,
             max_object_bytes: 1 << 20,
@@ -4646,7 +4647,7 @@ mod tests {
     pub(super) fn sorted_config(partition_by: &[&str], columns: &[&str]) -> DeltaDestinationConfig {
         DeltaDestinationConfig {
             listed: ListedColumns {
-                sort_order: columns.iter().map(|c| c.to_string()).collect(),
+                sort_order: Some(columns.iter().map(|c| c.to_string()).collect()),
                 ..ListedColumns::default()
             },
             ..config(partition_by)

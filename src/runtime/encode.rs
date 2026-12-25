@@ -519,16 +519,21 @@ pub(crate) fn run_and_encode(
         let set = placed.set(&dests, &egress);
         let encoder = tag_or_not(&tagged, &plain, &marked, row);
         let Reached { reads, id_fields } = &placed.reached[set as usize];
-        let lists = plan.column_list_slots.map(|slot| read_texts(&batch, slot, row));
-        let listed = lists.iter().any(|list| list.clone().next().is_some()).then(|| {
+        let lists = plan.column_list_slots.map(|slot| read_texts(&batch, slot?, row));
+        let listed = lists.iter().any(Option::is_some).then(|| {
             let held = listings.iter().find(|held| {
-                ([&held.bloom_filters, &held.sort_order].into_iter().zip(&lists))
-                    .all(|(held, list)| held.iter().map(String::as_str).eq(list.clone()))
+                let [bloom_filters, sort_order] = &lists;
+                let same_order = match (&held.sort_order, sort_order) {
+                    (Some(held), Some(named)) => held.iter().eq(named.clone()),
+                    (held, named) => held.is_none() && named.is_none(),
+                };
+                same_order && held.bloom_filters.iter().eq(bloom_filters.iter().cloned().flatten())
             });
             held.cloned().unwrap_or_else(|| {
-                let [bloom_filters, sort_order] = lists.map(|list| list.map(str::to_string).collect());
+                let [bloom_filters, sort_order] =
+                    lists.map(|list| list.map(|names| names.map(str::to_string).collect()));
                 let listed = Arc::new(ListedColumns {
-                    bloom_filters,
+                    bloom_filters: bloom_filters.unwrap_or_default(),
                     sort_order,
                 });
                 listings.push_mut(listed).clone()
