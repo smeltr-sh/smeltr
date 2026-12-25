@@ -63,7 +63,7 @@ fn resolve_scopes(
 /// collision a group-scoped `Warning::subject_id` or `MapNode::author_id` already carries a group to
 /// resolve (`src/leader/warnings.rs`, `src/leader/map.rs`) -- necessary here once a review can run more
 /// than one area's tests in a single answer.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AreaTestSummary {
     pub area: String,
@@ -71,7 +71,7 @@ pub(crate) struct AreaTestSummary {
     pub summary: TestSummary,
 }
 
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Tests {
     tests: Vec<AreaTestSummary>,
@@ -126,7 +126,7 @@ fn list_in(data_dir: &Path, branch: &str, covers: &Covers, access: &Access) -> E
     }
 }
 
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Test {
     test: Option<TestDto>,
@@ -223,7 +223,7 @@ pub(crate) async fn delete_test(
 
 // -- running ------------------------------------------------------------
 
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Run {
     /// One per test run, in the order they were named, across every scope this run covered.
@@ -238,7 +238,7 @@ pub(crate) struct Run {
 
 /// One area's `Impact`, tagged with the area: `Reached.id` is unique only within an area, the same
 /// collision `AreaTestSummary`'s doc names.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AreaImpact {
     pub area: String,
@@ -251,7 +251,7 @@ fn impact_is_empty(impact: &Impact) -> bool {
     impact.pipelines.is_empty() && impact.routes.is_empty()
 }
 
-#[derive(serde::Deserialize, Default)]
+#[derive(serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RunRequest {
     /// Which tests to run. Empty runs every test on the branch, which is what a review asks for.

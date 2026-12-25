@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use axum::extract::{Extension, Multipart, State};
+use axum::extract::multipart::MultipartRejection;
+use axum::extract::{Extension, FromRequest, Multipart, Request, State};
 use axum::http::StatusCode;
 
 use crate::config_file::{
@@ -20,13 +21,14 @@ use crate::leader::{blocking, blocking_answer};
 
 use crate::leader::api::config::{Addressed, Naming, Touches, Writing, group_of, merged_file, store_lookup_file};
 use crate::leader::api::moves::Go;
+use crate::leader::api::route_list::{Shaped, Shapes, Types};
 
 /// The most entries an export may hold: far more than one pipeline's objects, and few enough to unpack at once.
 const MAX_ENTRIES: usize = 10_000;
 
 /// What an import answers: each object it holds and how it stands, the credentials it names, and the commit the area
 /// was read at, which the answers are sent against.
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Import {
     listed: Vec<Listed>,
@@ -41,7 +43,7 @@ pub struct Import {
 
 /// The importer's answers: a side or a new id for each taken id, and the secret or certificate here for each one
 /// the import names.
-#[derive(Default, serde::Deserialize)]
+#[derive(Default, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Answers {
     #[serde(default)]
@@ -56,7 +58,7 @@ pub struct Answers {
     left_out: Vec<PartId>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct TakenAnswer {
     part: Part,
@@ -65,13 +67,34 @@ struct TakenAnswer {
     keep: Keep,
 }
 
+/// An upload of an export in `file`, and of the importer's [`Answers`] in `answers`.
+pub struct Answered(Multipart);
+
+impl<S: Send + Sync> FromRequest<S> for Answered {
+    type Rejection = MultipartRejection;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        Multipart::from_request(request, state).await.map(Answered)
+    }
+}
+
+impl Shaped for Answered {
+    fn shape(types: &mut Types, shapes: &mut Shapes) {
+        Multipart::shape(types, shapes);
+        if let Some(parts) = &mut shapes.upload {
+            parts.pointer_mut("/properties").expect("an upload has parts")["answers"] = types.request_part::<Answers>();
+            parts.insert("required".into(), serde_json::json!(["file", "answers"]));
+        }
+    }
+}
+
 /// Import the export in the `file` field into the area and branch the request names, by the importer's `answers`
 /// field: it saves, or answers 409 with what still needs an answer.
 pub async fn import(
     state: State<crate::leader::AppState>,
     actor: Extension<Actor>,
     at: Addressed,
-    multipart: Multipart,
+    Answered(multipart): Answered,
 ) -> Envelope<Import> {
     received(state, actor, at, multipart, Go::Write).await
 }

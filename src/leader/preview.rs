@@ -1429,7 +1429,7 @@ fn leaves(record: &serde_json::Value) -> BTreeSet<String> {
 }
 
 /// What one test made of the config on a branch.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TestResult {
     pub id: String,
