@@ -1649,32 +1649,33 @@ pub fn close_change(repo_path: &Path, branch: &str, reason: &str, author: &Actor
     )
 }
 
-/// Rename `branch`'s change: a new title and description, in place of the ones it was opened with. Only an
-/// open change can be renamed -- the mirror image of `open_change`'s guard -- and the rename is just another
-/// `Open` marker on top of the chain, which `read_change` already prefers.
+/// Rename `branch`'s change: a new title, a new description or both. `None` keeps the one it has. Only an open
+/// change can be renamed -- the mirror image of `open_change`'s guard -- and the rename is just another `Open`
+/// marker on top of the chain, which `read_change` already prefers.
 pub fn retitle_change(
     repo_path: &Path,
     branch: &str,
-    title: &str,
-    description: &str,
+    title: Option<String>,
+    description: Option<String>,
     author: &Actor,
 ) -> Result<(), GitError> {
     check_branch_name(branch)?;
+    let tip = change_tip(repo_path, branch)?;
+    let change = match read_change(repo_path, branch)? {
+        Some(change) if change.state == ChangeState::Open => change,
+        Some(_) => return Err(GitError::conflict(format!("{branch:?} is not open for review"))),
+        None => return Err(GitError::conflict(format!("{branch:?} was never opened for review"))),
+    };
+    let title = title.unwrap_or(change.title);
     if title.trim().is_empty() {
         return Err(GitError::invalid(
             "a change needs a title: it is what the deploy commit is called",
         ));
     }
-    let tip = change_tip(repo_path, branch)?;
-    match read_change(repo_path, branch)? {
-        Some(change) if change.state == ChangeState::Open => {}
-        Some(_) => return Err(GitError::conflict(format!("{branch:?} is not open for review"))),
-        None => return Err(GitError::conflict(format!("{branch:?} was never opened for review"))),
-    }
     write_marker(
         repo_path,
         branch,
-        &titled(title.trim(), description),
+        &titled(title.trim(), &description.unwrap_or(change.description)),
         MarkerKind::State(ChangeState::Open),
         &[],
         tip.as_deref(),
@@ -5606,8 +5607,8 @@ mod tests {
         retitle_change(
             &repo,
             "work",
-            "Retain the vendor discount field",
-            "renamed for clarity",
+            Some("Retain the vendor discount field".into()),
+            Some("renamed for clarity".into()),
             &Actor::system(),
         )
         .unwrap();
@@ -5627,8 +5628,8 @@ mod tests {
         retitle_change(
             &repo,
             "work",
-            "Keep the vendor discount field",
-            "now it has one",
+            Some("Keep the vendor discount field".into()),
+            Some("now it has one".into()),
             &Actor::system(),
         )
         .unwrap();
@@ -5637,20 +5638,65 @@ mod tests {
             "now it has one"
         );
 
-        retitle_change(&repo, "work", "Keep the vendor discount field", "", &Actor::system()).unwrap();
+        retitle_change(
+            &repo,
+            "work",
+            Some("Keep the vendor discount field".into()),
+            Some("".into()),
+            &Actor::system(),
+        )
+        .unwrap();
         assert_eq!(read_change(&repo, "work").unwrap().unwrap().description, "");
+    }
+
+    #[test]
+    fn retitling_keeps_what_is_left_out() {
+        let data = data_with_branch("retitle-left-out", "work");
+        let repo = repo_path(&data);
+        open_change(&repo, "work", "First title", "why", &Actor::system()).unwrap();
+
+        retitle_change(&repo, "work", Some("Second title".into()), None, &Actor::system()).unwrap();
+        let change = read_change(&repo, "work").unwrap().unwrap();
+        assert_eq!(
+            (change.title.as_str(), change.description.as_str()),
+            ("Second title", "why")
+        );
+
+        retitle_change(&repo, "work", None, Some("because".into()), &Actor::system()).unwrap();
+        let change = read_change(&repo, "work").unwrap().unwrap();
+        assert_eq!(
+            (change.title.as_str(), change.description.as_str()),
+            ("Second title", "because")
+        );
+
+        let err = retitle_change(&repo, "work", Some(" ".into()), None, &Actor::system()).unwrap_err();
+        assert!(err.to_string().contains("a change needs a title"), "{err}");
     }
 
     #[test]
     fn retitling_needs_an_open_change() {
         let data = data_with_branch("retitle-guard", "work");
         let repo = repo_path(&data);
-        let err = retitle_change(&repo, "work", "New title", "", &Actor::system()).unwrap_err();
+        let err = retitle_change(
+            &repo,
+            "work",
+            Some("New title".into()),
+            Some("".into()),
+            &Actor::system(),
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("was never opened for review"), "{err}");
 
         open_change(&repo, "work", "First", "", &Actor::system()).unwrap();
         close_change(&repo, "work", "not yet", &Actor::system()).unwrap();
-        let err = retitle_change(&repo, "work", "New title", "", &Actor::system()).unwrap_err();
+        let err = retitle_change(
+            &repo,
+            "work",
+            Some("New title".into()),
+            Some("".into()),
+            &Actor::system(),
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("is not open for review"), "{err}");
     }
 
@@ -5666,7 +5712,14 @@ mod tests {
         // Commit times are unix seconds: without the gap a rename lands in the same second, and a moved
         // `opened` would be indistinguishable from one that stayed put.
         std::thread::sleep(std::time::Duration::from_millis(1100));
-        retitle_change(&repo, "work", "Second title", "", &Actor::system()).unwrap();
+        retitle_change(
+            &repo,
+            "work",
+            Some("Second title".into()),
+            Some("".into()),
+            &Actor::system(),
+        )
+        .unwrap();
 
         let change = read_change(&repo, "work").unwrap().unwrap();
         assert_eq!(change.state, ChangeState::Open);
@@ -6190,7 +6243,7 @@ mod tests {
         review_change(&repo, "work", Verdict::Approved, "", &bob()).unwrap();
         assert_eq!(read_change(&repo, "work").unwrap().unwrap(), before);
 
-        retitle_change(&repo, "work", "Renamed", "", &ann()).unwrap();
+        retitle_change(&repo, "work", Some("Renamed".into()), Some("".into()), &ann()).unwrap();
         assert!(matches!(
             change_timeline(&repo, "work").unwrap().last().unwrap().kind,
             EventKind::Renamed { .. }
@@ -6212,7 +6265,7 @@ mod tests {
         let second = save(&data, "work", &[("sources.json", "[]")], "drop the source\n\nbody");
         tick();
         comment_on_change(&repo, "work", "is that right?", None, None, &bob).unwrap();
-        retitle_change(&repo, "work", "Second title", "", &ann).unwrap();
+        retitle_change(&repo, "work", Some("Second title".into()), Some("".into()), &ann).unwrap();
         close_change(&repo, "work", "", &bob).unwrap();
         open_change(&repo, "work", "Second title", "again", &ann).unwrap();
 
@@ -6319,8 +6372,8 @@ mod tests {
         retitle_change(
             &repo,
             "al-vendor",
-            "Retain the vendor discount field",
-            "renamed for clarity",
+            Some("Retain the vendor discount field".into()),
+            Some("renamed for clarity".into()),
             &Actor::system(),
         )
         .unwrap();

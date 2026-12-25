@@ -27424,7 +27424,7 @@
         "x-smeltr-query": null
       },
       "patch": {
-        "description": "The change must be open for review. The request replaces both fields. If you leave out `description`, the change has no description. When the change deploys, its commit on main has this title and description.",
+        "description": "The change must be open for review. A field that you leave out stays as it is. To remove the description, send an empty `description`. When the change deploys, its commit on main has the change's title and description.",
         "parameters": [
           {
             "in": "path",
@@ -27442,16 +27442,18 @@
                 "additionalProperties": false,
                 "properties": {
                   "description": {
-                    "default": "",
-                    "type": "string"
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   },
                   "title": {
-                    "type": "string"
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
-                "required": [
-                  "title"
-                ],
                 "type": "object"
               }
             }
@@ -27575,9 +27577,9 @@
             "session": []
           }
         ],
-        "summary": "Change the title and description of a change",
+        "summary": "Change the title or description of a change",
         "x-smeltr-access": "Editor in every area the change touches",
-        "x-smeltr-body": "{\n  \"description\"?: string = \"\",\n  \"title\": string\n}",
+        "x-smeltr-body": "{\n  \"description\"?: string,\n  \"title\"?: string\n}",
         "x-smeltr-query": null
       }
     },
