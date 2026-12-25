@@ -99,6 +99,7 @@ pub(crate) async fn reset_history(
 
 /// The preset to pick for a source, for its senders, or for both.
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Picking {
     pub(crate) rows: Option<Preset>,
     pub(crate) senders: Option<Preset>,
