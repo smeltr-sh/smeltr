@@ -307,8 +307,8 @@ pub(crate) async fn require_principal(
     };
 
     let Some((user, access)) = user.filter(|(u, _)| u.generation == session.generation) else {
-        // Disabled, holding nothing, or the generation moved under it -- a password change, a reset or a revocation. The
-        // session is worth nothing from here on, so it goes rather than being refused one request at a time.
+        // Disabled, holding nothing, or the generation moved under it -- a password change, a reset or a revocation.
+        // The session is worth nothing from here on, so it goes rather than being refused one request at a time.
         auth.sessions.remove(&token);
         return (
             [(header::SET_COOKIE, auth.origin.clear_cookie())],
