@@ -296,20 +296,6 @@ impl Scope {
     }
 }
 
-/// Refuses the area at `prefix` when it is a worker group that `commit` does not hold.
-fn refuse_missing_group(repo: &Path, commit: &str, prefix: &str) -> Result<(), Refusal> {
-    match group_of(prefix) {
-        Some(group)
-            if !crate::leader::tree::groups_at(repo, commit)?
-                .iter()
-                .any(|held| held == group) =>
-        {
-            Err(Refusal::not_found(format!("this branch has no worker group {group:?}")))
-        }
-        _ => Ok(()),
-    }
-}
-
 /// The commit the editor read, as a save's headers give it.
 pub(crate) struct BaseCommit(pub Option<String>);
 
@@ -436,6 +422,7 @@ impl Reading {
         let branch = if started { branch } else { git::MAIN_BRANCH };
         let commit = git::branch_tip(&repo, branch)
             .ok_or_else(|| Refusal::not_found(format!("Branch {branch:?} does not exist")))?;
+        crate::leader::tree::refuse_missing_group(&repo, &commit, &prefix)?;
         Ok(Reading {
             repo,
             branch: branch.to_string(),
@@ -454,7 +441,9 @@ impl Reading {
                 "{commit:?} is not a whole commit id: 40 hexadecimal characters"
             )));
         }
-        let reading = Reading::open_in(data_dir, branch, scope)?;
+        // Opens `shared`, which every commit has. The group this reads at an older commit may since have been deleted
+        // from the branch.
+        let reading = Reading::open_in(data_dir, branch, config_file::SHARED_DIR)?;
         let commit = commit.to_ascii_lowercase();
         let in_history = |rev: &str| git::reachable_from(&reading.repo, &commit, rev);
         // The tip just read, not the branch's name: a deploy deletes the branch, and its commits outlive it.
@@ -621,10 +610,7 @@ impl Writing {
     /// `base` is the commit the editor read. It is checked here so the answer can name it, and again by the swap,
     /// which is what makes the answer true.
     pub fn open(branch: &str, base: Option<&str>, scope: &str) -> Result<Writing, NotWritten> {
-        let writing = Writing::open_in(&leader_data_dir(), branch, base, scope)?;
-        // A save would write a group it does not find, which starts one.
-        refuse_missing_group(&writing.repo, &writing.parent, &writing.prefix)?;
-        Ok(writing)
+        Writing::open_in(&leader_data_dir(), branch, base, scope)?.of_existing_area()
     }
 
     /// `data_dir` explicit rather than read from the environment -- what a test needs to run against a scratch
@@ -668,6 +654,12 @@ impl Writing {
             expected,
             staged: Vec::new(),
         })
+    }
+
+    /// This, refused when it would write a group the branch does not have, since the save would create that group.
+    pub(crate) fn of_existing_area(self) -> Result<Writing, NotWritten> {
+        crate::leader::tree::refuse_missing_group(&self.repo, &self.parent, &self.prefix)?;
+        Ok(self)
     }
 
     pub(crate) fn read(&self) -> RawBundle {
@@ -1308,7 +1300,7 @@ impl Writing {
         }
     }
 
-    /// Refused when objects in this area cannot move to another area `to`: a branch that moved between the two reads.
+    /// Refused when the branch moved between the two reads, of this area and of the area `to`.
     pub(crate) fn can_move_to(&self, to: &Writing) -> Result<(), NotWritten> {
         if to.parent != self.parent {
             return Err(moved_since_you_loaded_it(&self.parent, Some(&to.parent)));
@@ -1468,11 +1460,7 @@ impl ConfigQuery {
         let branch = self.branch.name();
         match &self.at {
             Some(at) => Reading::open_commit_in(data_dir, branch, area, at),
-            None => {
-                let reading = Reading::open_in(data_dir, branch, area)?;
-                refuse_missing_group(&reading.repo, &reading.commit, &reading.prefix)?;
-                Ok(reading)
-            }
+            None => Reading::open_in(data_dir, branch, area),
         }
     }
 }
@@ -3306,7 +3294,11 @@ mod tests {
             path: "samples/old.json".to_string(),
             content: Some(br#"{"id": "old", "name": "old", "records": ["x"]}"#.to_vec()),
         };
-        writing.commit(vec![old], "seed", &Actor::system()).unwrap();
+        let manifest = git::FileEdit {
+            path: "system.json".to_string(),
+            content: Some(br#"{"version": 1}"#.to_vec()),
+        };
+        writing.commit(vec![manifest, old], "seed", &Actor::system()).unwrap();
 
         assert!(listed(&data, "west").contains(&(path.to_string(), true)));
         let within = "samples/old.json";
@@ -4013,13 +4005,6 @@ mod tests {
         (log[0].subject.clone(), files)
     }
 
-    /// Asserts that `response` was refused and that `work` still ends at `before`.
-    fn refused_and_unwritten(data: &Path, before: &str, response: &Envelope<crate::leader::api::moves::MoveAnswer>) {
-        assert!(!response.succeeded(), "refused: {response:?}");
-        let now = Reading::open_in(data, "work", "shared").unwrap().commit;
-        assert_eq!(now, before, "nothing written");
-    }
-
     /// A source leaves `shared/` for a group with the route that starts at it, in one commit, so no commit on the
     /// branch has it in both areas or in neither.
     #[test]
@@ -4145,13 +4130,24 @@ mod tests {
         std::fs::remove_dir_all(&data).ok();
     }
 
+    /// A group the branch deleted is refused to a save and to a read of the branch's tip, and still reads at the
+    /// commit before.
     #[test]
-    fn a_move_into_a_group_the_branch_does_not_hold_is_refused() {
-        let data = a_shared_repo("move-nowhere");
-        let before = Reading::open_in(&data, "work", "shared").unwrap().commit;
-        let response = move_to(&data, "shared", "north", Part::Source, "fleet-audit");
-        refused_and_unwritten(&data, &before, &response);
-        assert_eq!(response.errors[0].message, "this branch has no worker group \"north\"");
+    fn a_deleted_group_reads_only_at_an_older_commit() {
+        let data = a_shared_repo("deleted-group");
+        let before = Reading::open_in(&data, "work", "west").unwrap().commit;
+        let west = Writing::open_in(&data, "work", None, "west").unwrap();
+        west.remove_scope("delete west", &Actor::system()).unwrap();
+
+        let refused = |e: Refusal| {
+            assert_eq!(e.status, StatusCode::NOT_FOUND);
+            assert_eq!(e.message(), "this branch has no worker group \"west\"");
+        };
+        let read = |at: Option<&str>| read_of("work", at).open_in(&data, "west");
+        refused(read(None).err().expect("a read of the tip"));
+        let write = Writing::open_in(&data, "work", None, "west").and_then(Writing::of_existing_area);
+        refused(write.err().expect("a save").refusal);
+        assert_eq!(read(Some(&before)).unwrap().commit, before);
         std::fs::remove_dir_all(&data).ok();
     }
 

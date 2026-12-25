@@ -2990,7 +2990,7 @@ fn a_source_or_group_that_is_not_deployed_is_refused() {
     let sender_mark = serde_json::json!({ "field": "host", "value": "web01", "sinceMillis": 0, "was": "outage" });
     for (area, no_stats) in [
         ("default", "declares no source"),
-        ("nosuch", "there is no worker group"),
+        ("nosuch", "this branch has no worker group"),
         ("shared", "there is no worker group"),
     ] {
         let not_deployed = format!("source nosuch is not deployed in worker group {area}; deploy it first");
@@ -4295,6 +4295,39 @@ fn dana(groups: &[&str]) -> Person {
 /// A source to save, which every scope accepts.
 fn a_source() -> serde_json::Value {
     serde_json::json!({ "sources": [{ "id": "storefront", "type": "logs" }] })
+}
+
+/// A misspelled worker group is refused to a read, a save and a move, and none of them creates it.
+#[test]
+fn a_worker_group_the_branch_does_not_have_is_refused() {
+    let leader = start("missing-group");
+    let op = operator(&leader);
+    let (status, body) = leader.put_as(&op, "/api/areas/shared/sources-and-routes?branch=work", a_source());
+    assert_eq!(status, 200, "{body}");
+    let to_wset = serde_json::json!({ "part": "source", "id": "storefront", "to": "wset" });
+    for (what, (status, body)) in [
+        ("read", leader.get_as(&op.session, "/api/areas/wset?branch=work")),
+        (
+            "samples",
+            leader.get_as(&op.session, "/api/areas/wset/samples?branch=work"),
+        ),
+        (
+            "save",
+            leader.put_as(&op, "/api/areas/wset/sources-and-routes?branch=work", a_source()),
+        ),
+        (
+            "move",
+            leader.post_as(&op, "/api/areas/shared/moves?branch=work", to_wset),
+        ),
+    ] {
+        assert_eq!(status, 404, "{what}: {body}");
+        assert_eq!(
+            body["errors"][0]["message"], "this branch has no worker group \"wset\"",
+            "{what}"
+        );
+    }
+    let (_, listed) = leader.get_as(&op.session, "/api/worker-groups?branch=work");
+    assert!(!listed.to_string().contains("wset"), "{listed}");
 }
 
 /// A viewer reads their group and nothing else, and changes nothing in it.

@@ -320,13 +320,6 @@ fn new_manifest(name: Option<String>) -> FileConfig {
     }
 }
 
-/// Whether `id` is a group at the commit `writing` is based on: whether its subtree there holds a file. The listing
-/// reads the same function, so what lists and what a write finds are one rule.
-fn group_held(writing: &Writing, id: &str) -> Result<bool, String> {
-    let ids = tree::groups_at(writing.repo(), &writing.parent).map_err(|e| e.to_string())?;
-    Ok(ids.iter().any(|g| g == id))
-}
-
 /// The group a fresh install starts with, written into `main`'s first commit. Answers whether this call was the one
 /// that seeded it.
 ///
@@ -401,10 +394,10 @@ fn create_group_in(
         Ok(w) => w,
         Err(e) => return Save::refused(e),
     };
-    match group_held(&writing, &req.id) {
+    match tree::has_group(writing.repo(), &writing.parent, &req.id) {
         Ok(false) => {}
         Ok(true) => return Envelope::refused(Refusal::conflict(format!("worker group {:?} already exists", req.id))),
-        Err(e) => return Envelope::refused(Refusal::internal(e)),
+        Err(e) => return Envelope::refused(e),
     }
 
     let hue = match req.hue.map_or_else(|| Ok(next_hue(&taken)), on_the_wheel) {
@@ -455,7 +448,7 @@ fn update_group_in(
         return Envelope::refused(Refusal::invalid(config_file::unsafe_group_name(&req.name)));
     }
 
-    let writing = match Writing::open_in(data_dir, branch, base, id) {
+    let writing = match Writing::open_in(data_dir, branch, base, id).and_then(Writing::of_existing_area) {
         Ok(w) => w,
         Err(e) => return Save::refused(e),
     };
@@ -468,8 +461,8 @@ fn update_group_in(
                 )));
             }
         },
-        Ok(None) if matches!(group_held(&writing, id), Ok(true)) => new_manifest(None),
-        _ => return Envelope::refused(Refusal::not_found(format!("there is no worker group {id:?} to edit"))),
+        Ok(None) => new_manifest(None),
+        Err(e) => return Envelope::refused(Refusal::internal(e.to_string())),
     };
 
     let amended = FileConfig {
@@ -500,18 +493,10 @@ fn delete_group_in(data_dir: &Path, branch: &str, base: Option<&str>, id: &str, 
     if let Err(e) = config_file::group_subtree(id) {
         return Envelope::refused(Refusal::invalid(e));
     }
-    let writing = match Writing::open_in(data_dir, branch, base, id) {
+    let writing = match Writing::open_in(data_dir, branch, base, id).and_then(Writing::of_existing_area) {
         Ok(w) => w,
         Err(e) => return Save::refused(e),
     };
-    match group_held(&writing, id) {
-        Ok(true) => {}
-        Ok(false) => {
-            return Envelope::refused(Refusal::not_found(format!("there is no worker group {id:?} to delete")));
-        }
-        Err(e) => return Envelope::refused(Refusal::internal(e)),
-    }
-
     match writing.remove_scope(&format!("delete worker group {id}"), author) {
         Ok(commit) => Save::done(commit),
         Err(e) => Save::refused(e),

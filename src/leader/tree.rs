@@ -118,7 +118,7 @@ pub(crate) fn known_group_at(
     rev: &str,
     group_id: &str,
 ) -> Result<Option<crate::config_file::LoadedSystem>, Refusal> {
-    if !groups_at(repo, rev)?.iter().any(|group| group == group_id) {
+    if !has_group(repo, rev, group_id)? {
         return Ok(None);
     }
     let system = resolve_group_at(repo, rev, group_id).map_err(|e| Refusal::internal(e.to_string()))?;
@@ -133,6 +133,21 @@ pub fn groups_at(repo: &Path, rev: &str) -> Result<Vec<String>, git::GitError> {
         .filter(|e| e.is_dir() && crate::config_file::group_subtree(&e.name).is_ok())
         .map(|e| e.name)
         .collect())
+}
+
+/// Whether `rev` has the group `group_id`.
+pub(crate) fn has_group(repo: &Path, rev: &str, group_id: &str) -> Result<bool, git::GitError> {
+    Ok(groups_at(repo, rev)?.iter().any(|group| group == group_id))
+}
+
+/// Refuses the area at `prefix` when it is a group that `rev` does not have.
+pub(crate) fn refuse_missing_group(repo: &Path, rev: &str, prefix: &str) -> Result<(), Refusal> {
+    match crate::leader::api::config::group_of(prefix) {
+        Some(group) if !has_group(repo, rev, group)? => {
+            Err(Refusal::not_found(format!("this branch has no worker group {group:?}")))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The pointers of the lookup files that the bundles under `prefixes` name at `rev`, each with the path it is committed
