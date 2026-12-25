@@ -664,12 +664,15 @@ fn read_sources(
     let repo = git::repo_path(data_dir);
     let mut out = std::collections::HashSet::new();
     let mut all = std::collections::HashSet::new();
+    let mut refused = false;
     if !git::repo_ready(&repo) {
         return Ok(ReadSources::default());
     }
     let mut add = |rev: &str, group: &str| {
         tree::resolve_group_at(&repo, rev, group).map(|system| {
             for source in system.topology.sources {
+                // Its settings do not say where it reads, so any progress may be its own.
+                refused |= matches!(source.kind, crate::io::settings::SourceKind::Refused);
                 all.insert((group.to_string(), source.name.clone()));
                 if let Some(place) = source.kind.single_worker() {
                     let key = crate::heartbeat::SourceKey {
@@ -707,6 +710,9 @@ fn read_sources(
     }
     if unread > 0 {
         tracing::trace!(name: "sources_unread", target: "heartbeats", bundles = unread, "bundles that do not load were left out of what the fleet reads");
+    }
+    if refused {
+        return Err("a source has an error in its settings, so the place it reads is not known".to_string());
     }
     Ok(ReadSources {
         single: out,
@@ -1699,6 +1705,12 @@ mod single_worker_tests {
         assert_eq!(
             read_sources(&data, &running).unwrap().single,
             [at("a/"), at("b/")].into()
+        );
+        // A source whose settings have an error does not say where it reads.
+        let refused = [("g".to_string(), read_at(r#"c/","framing":"fixed"#))].into();
+        assert!(
+            read_sources(&data, &refused).is_err(),
+            "its progress is kept until it is fixed"
         );
         let unreadable = [("g".to_string(), "0".repeat(40))].into();
         assert!(

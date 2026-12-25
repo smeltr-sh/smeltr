@@ -46,10 +46,14 @@
     <li>
       <strong>Main comes in.</strong> The leader fetches the host on a timer and on
       <strong>Sync now</strong>. When the host's <code>main</code> moves, the leader deploys the new
-      commit. If a pipeline's code or a route's condition has an error, the sources that feed it
-      stop, and Status reports <strong>Source error</strong> with the reason. If a worker group does
-      not load the commit, the group keeps running what it ran, and Status reports
-      <strong>Deployed config does not load</strong>. Either lasts until a later commit fixes it.
+      commit. If a source has an error, it stops. If a pipeline's code or a route's condition has an
+      error, the sources that feed it stop. In both cases Status reports
+      <strong>Source error</strong>
+      with the reason. If a destination has an error, the sources that send to it wait, and Status
+      reports
+      <strong>Destination unreachable</strong> with the reason. If a worker group does not load the
+      commit, the group keeps running what it ran, and Status reports
+      <strong>Deployed config does not load</strong>. Each lasts until a later commit fixes it.
       While a sync fails, Status reports <strong>Remote not followed</strong> with the reason.
     </li>
   </ol>

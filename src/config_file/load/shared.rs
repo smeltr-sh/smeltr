@@ -106,9 +106,8 @@ impl<'a> ItemErrors<'a> {
             self.item.id
         );
         self.errors.push(ValidationError {
-            item: Some(self.item.clone()),
             field: self.field,
-            ..message.into()
+            ..ValidationError::about(self.item.section, &self.item.id, message)
         });
     }
 
@@ -129,23 +128,29 @@ impl std::fmt::Display for ValidationError {
 }
 
 impl ValidationError {
+    /// A problem with item `id` of the bundle's `section`.
+    pub(super) fn about(section: &'static str, id: &str, message: String) -> Self {
+        let id = id.to_string();
+        ValidationError {
+            item: Some(ItemRef { section, id }),
+            ..message.into()
+        }
+    }
+
+    pub(super) fn is_about(&self, section: &str, id: &str) -> bool {
+        self.item.as_ref().is_some_and(|i| i.section == section && i.id == id)
+    }
+
+    /// Whether this is about pipeline `id` or a step of it.
+    pub(super) fn is_in_pipeline(&self, id: &str) -> bool {
+        self.pipeline.as_deref() == Some(id) || self.is_about("pipelines", id)
+    }
+
     /// Reads the message text alone, so callers that only ever cared what the problem said do not have to learn
     /// about attribution to keep asking.
     pub fn contains(&self, needle: &str) -> bool {
         self.message.contains(needle)
     }
-}
-
-pub(super) fn collect<T>(items: impl Iterator<Item = Result<T, String>>) -> (Vec<T>, Vec<String>) {
-    let mut oks = Vec::new();
-    let mut errs = Vec::new();
-    for r in items {
-        match r {
-            Ok(v) => oks.push(v),
-            Err(e) => errs.push(e),
-        }
-    }
-    (oks, errs)
 }
 
 /// The TLS `of` speaks, or `None` for a connector that says nothing about it. A receiver trusts no public root:

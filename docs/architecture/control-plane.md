@@ -256,6 +256,8 @@ flowchart LR
 Opening is the only place a source or destination of a commit that was read can
 fail. A problem with one keeps only that one from opening:
 
+- One of its settings is not valid, or it names something the commit does not
+  have. A save reports the same error.
 - Something it needs is not there, such as a receiver's port that is in use or a
   Kerberos server that does not respond.
 - The worker does not have a credential or certificate it names, or cannot use

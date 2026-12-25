@@ -95,7 +95,7 @@
             "prs": [1734]
           },
           {
-            "text": "Alerts and log filters on `commit_refused`: before you upgrade, make them match `source_error` and `stalled` too. An error in a pipeline, a missing secret or an unusable certificate now logs one of those two, at warn. The worker still logs `commit_refused` for a configuration that does not load.",
+            "text": "Alerts and log filters on `commit_refused`: before you upgrade, make them match `source_error` and `stalled` too. An invalid setting, an error in a pipeline, a missing secret or an unusable certificate now logs one of those two, at warn. The worker still logs `commit_refused` for a configuration that does not load.",
             "prs": [1799]
           },
           {
@@ -544,6 +544,10 @@
           {
             "text": "When a destination can't be set up (for example, while its Kerberos server isn't responding), the worker now runs the rest of the deployment. The worker keeps trying to set up the destination. Until then, the sources that send to it wait, and a Destination unreachable issue on the Issues page gives the reason. Before, the worker went back to its last working deployment. It tried the new one again only after another deploy or a restart.",
             "prs": [1755]
+          },
+          {
+            "text": "An invalid setting now stops only the source or destination it belongs to, and sources that send to a stopped destination wait. The rest of the worker group runs the new configuration. The Issues page gives the reason. Before, the whole group kept its old configuration.",
+            "prs": []
           },
           {
             "text": "An error in a pipeline's code, or in a route's condition, now stops only the sources that feed it, with all their pipelines. A Source error on the Issues page gives the reason. Everything else runs the new configuration. Before, the whole worker group kept its old configuration.",

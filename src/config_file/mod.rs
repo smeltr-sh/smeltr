@@ -42,7 +42,7 @@ mod sample;
 mod test;
 mod upgrade;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::core::column::DataType;
@@ -143,6 +143,8 @@ pub struct LoadedSystem {
     pub(crate) pipeline_ids: Vec<String>,
     /// The schemas each pipeline produces, by `PipelineConfig::id`.
     produces: Vec<Vec<Arc<crate::schema::Schema>>>,
+    /// What loading found wrong. Each source and destination these affect is refused (`SourceKind::Refused`).
+    errors: Vec<ValidationError>,
     /// What `validate` compiled; `None` for a system loaded without validating it.
     pub compiled: Option<CompiledTopology>,
 }
@@ -155,21 +157,23 @@ struct CheckedRoute<'a> {
     misfits: Option<(&'a crate::plan::compile::Plan, Vec<crate::schema::Finding>)>,
 }
 
-/// The sources and destinations that a configuration's errors keep from opening, each with its errors.
-#[derive(Debug, Default)]
-pub(crate) struct Broken {
-    pub(crate) sources: HashMap<SourceId, BTreeSet<String>>,
-    pub(crate) destinations: HashMap<DestId, BTreeSet<String>>,
-}
-
 impl LoadedSystem {
     /// This system compiled, or every compile error.
-    pub(crate) fn validated(mut self) -> Result<Self, LoadError> {
-        let compiled = self
+    pub(crate) fn validated(self) -> Result<Self, LoadError> {
+        let mut system = self.without_errors()?;
+        let compiled = system
             .compile_topology()
-            .map_err(|errs| LoadError::Validation(errs.into_iter().map(|e| self.to_validation_error(e)).collect()))?;
-        self.compiled = Some(compiled);
-        Ok(self)
+            .map_err(|errs| LoadError::Validation(errs.into_iter().map(|e| system.to_validation_error(e)).collect()))?;
+        system.compiled = Some(compiled);
+        Ok(system)
+    }
+
+    /// This system, or every error loading it found.
+    fn without_errors(self) -> Result<Self, LoadError> {
+        match self.errors.is_empty() {
+            true => Ok(self),
+            false => Err(LoadError::Validation(self.errors)),
+        }
     }
 
     /// Compile every pipeline and route. Expression errors surface here, as a `CompileError` naming the function.
@@ -178,21 +182,23 @@ impl LoadedSystem {
         if refused.is_empty() { Ok(compiled) } else { Err(refused) }
     }
 
-    /// Compile what a worker can run. A source whose route or pipeline has an error is broken whole and loses its
-    /// routes: its other pipelines would commit records the broken one never took. A pipeline no route names is left
-    /// out, so what is wrong with it breaks nothing.
-    pub(crate) fn compile_runnable(&mut self) -> (CompiledTopology, Broken) {
-        let mut broken = Broken::default();
+    /// Compiles what a worker can run. A source whose route or pipeline has an error is refused whole and loses its
+    /// routes: its other pipelines would commit records the broken one never took. A destination that cannot write its
+    /// records is refused alone. A pipeline no route names is left out, so what is wrong with it breaks nothing.
+    pub(crate) fn compile_runnable(&mut self) -> CompiledTopology {
         loop {
-            let routes = &mut self.topology.routes;
+            let routes = &self.topology.routes;
             self.pipelines.retain(|p| routes.iter().any(|r| r.pipeline == p.id));
             let errors = match self.compile_routes() {
                 Ok((compiled, refused)) => {
                     for e in refused {
-                        let d = e.destination.expect("what a destination cannot write names it");
-                        broken.destinations.entry(d).or_default().insert(self.describe(e));
+                        let id = e.destination.expect("what a destination cannot write names it");
+                        let why = self.describe(e);
+                        for d in self.topology.destinations.iter_mut().filter(|d| d.id == id) {
+                            d.refused.insert(why.clone());
+                        }
                     }
-                    return (compiled, broken);
+                    return compiled;
                 }
                 Err(errors) => errors,
             };
@@ -203,12 +209,18 @@ impl LoadedSystem {
                     .collect();
                 let why = self.describe(e);
                 assert!(!faulty.is_empty(), "a compile error names its route or pipeline: {why}");
-                for source in faulty {
-                    broken.sources.entry(source).or_default().insert(why.clone());
+                for s in self.topology.sources.iter_mut().filter(|s| faulty.contains(&s.id)) {
+                    s.refused.insert(why.clone());
                 }
             }
-            self.topology.routes.retain(|r| !broken.sources.contains_key(&r.source));
+            self.drop_refused_routes();
         }
+    }
+
+    /// Drops the routes of every refused source, so each route left names a pipeline that loaded.
+    fn drop_refused_routes(&mut self) {
+        let TopologyConfig { sources, routes, .. } = &mut self.topology;
+        routes.retain(|r| (sources.iter()).any(|s| s.id == r.source && s.refused.is_empty()));
     }
 
     /// Every pipeline and route compiled, with what the destinations cannot write of their records.
@@ -801,6 +813,132 @@ mod tests {
         )
     }
 
+    /// Each error of each refused source and destination, paired with the id it refuses.
+    fn refused(system: &LoadedSystem) -> Vec<String> {
+        let sources = (system.topology.sources.iter()).map(|s| (&s.name, &s.refused));
+        let destinations = (system.topology.destinations.iter()).map(|d| (&d.name, &d.refused));
+        (sources.chain(destinations))
+            .flat_map(|(name, why)| why.iter().map(move |why| format!("{name}: {why}")))
+            .collect()
+    }
+
+    /// A worker runs everything but what each error affects, and a save still refuses the file.
+    #[test]
+    fn an_error_in_loading_refuses_only_what_it_affects() {
+        let sound = serde_json::json!({
+          "version": CURRENT_VERSION,
+          "sources": [{ "id": "a", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g" },
+                      { "id": "b", "type": "kafka", "brokers": "b:9092", "topics": ["u"], "groupId": "g" },
+                      { "id": "files", "type": "s3List", "bucket": "logs", "region": "us-east-1", "framing": "lines" }],
+          "destinations": [{ "id": "x", "type": "kafka", "brokers": "b:9092", "defaultTopic": "t" },
+                           { "id": "y", "type": "http", "url": "https://y.example.com" }],
+          "pipelines": [{ "id": "p", "name": "P", "steps": [{ "id": "s", "type": "eval",
+                                                              "assignments": [{ "target": "n", "expr": "1" }] }] },
+                        { "id": "q", "name": "Q", "steps": [] },
+                        { "id": "unrouted", "name": "U", "steps": [] }],
+          "routes": [{ "id": "r1", "source": "a", "pipeline": "p", "deliver": [{ "to": ["x"] }] },
+                     { "id": "r2", "source": "b", "pipeline": "q", "deliver": [{ "to": ["x", "y"] }] },
+                     { "id": "r3", "source": "files", "pipeline": "q", "deliver": [{ "to": ["x"] }] }]
+        });
+        let load = |file: &serde_json::Value| {
+            let file = serde_json::from_value(file.clone()).unwrap();
+            load::from_file_config_at(file, &load::DeclaredAt::new(), &Resolved::default())
+        };
+        assert_eq!(refused(&load(&sound).unwrap()), [""; 0]);
+        load(&sound).unwrap().validated().unwrap();
+
+        let answers = |to: &str| serde_json::json!({ "kinds": { "Refused": { "deliver": [to] } } });
+        // For each error: where the test writes it, what it writes, and what it refuses.
+        let one_owner: [(&str, serde_json::Value, &[&str]); 12] = [
+            ("/sources/0/brokers", "".into(), &["a"]),
+            ("/sources/2/framing", "fixed".into(), &["files"]),
+            ("/destinations/1/url", "nope".into(), &["y"]),
+            ("/destinations/1/exceptions", answers("gone"), &["y"]),
+            ("/destinations/1/exceptions", answers("y"), &["y"]),
+            ("/routes/0/pipeline", "gone".into(), &["a"]),
+            ("/routes/1/deliver/0/to", serde_json::json!(["gone"]), &["b"]),
+            ("/pipelines/0/steps/0/assignments/0/target", "".into(), &["a"]),
+            ("/pipelines/1/produces", serde_json::json!(["gone"]), &["b", "files"]),
+            (
+                "/pipelines/1/steps",
+                serde_json::json!([{ "id": "c", "type": "call", "pipeline": "gone" }]),
+                &["b", "files"],
+            ),
+            (
+                "/pipelines/2/steps",
+                serde_json::json!([{ "id": "c", "type": "call", "pipeline": "gone" }]),
+                &[],
+            ),
+            (
+                "/schemas",
+                serde_json::json!([{ "id": "s", "title": "S", "fields": [{ "field": "", "type": "nope" }] }]),
+                &[],
+            ),
+        ];
+        let with = |at: &str, value: &serde_json::Value| {
+            let mut file = sound.clone();
+            let (parent, key) = at.rsplit_once('/').unwrap();
+            let parent = file.pointer_mut(parent).unwrap();
+            match key.parse::<usize>() {
+                Ok(index) => parent[index] = value.clone(),
+                Err(_) => parent[key] = value.clone(),
+            }
+            file
+        };
+        for (at, value, affected) in one_owner {
+            let file = with(at, &value);
+            let mut system = load(&file).unwrap_or_else(|e| panic!("{at}: {e}"));
+            assert!(load(&file).unwrap().validated().is_err(), "a save reports {at}");
+            let compiled = system.compile_runnable();
+            let said = refused(&system);
+            let mut names: Vec<_> = said.iter().map(|why| why.split_once(": ").unwrap().0).collect();
+            names.dedup();
+            assert_eq!(names, affected, "{at}: {said:?}");
+            assert!(said.iter().all(|why| !why.ends_with(": ")), "{at}: {said:?}");
+            let running: Vec<_> = compiled.routes.iter().map(|r| r.id.as_str()).collect();
+            let expected: Vec<_> = (file["routes"].as_array().unwrap().iter())
+                .filter(|r| !affected.contains(&r["source"].as_str().unwrap()))
+                .map(|r| r["id"].as_str().unwrap())
+                .collect();
+            assert_eq!(running, expected, "{at}");
+        }
+
+        for (at, value) in [
+            ("/sources/1/id", "a".into()),
+            ("/routes/1/id", "r1".into()),
+            ("/routes/0/source", "gone".into()),
+            ("/exceptions", answers("gone")),
+        ] {
+            assert!(load(&with(at, &value)).is_err(), "{at} affects the whole worker group");
+        }
+    }
+
+    /// A refused OTLP receiver keeps its port, so its senders are told to retry, unless another kind of receiver has it.
+    #[test]
+    fn a_refused_otlp_receiver_keeps_only_a_port_it_may_share() {
+        let listens = |first: &str| {
+            let json = format!(
+                r#"{{ "version": {CURRENT_VERSION},
+                     "sources": [{first},
+                                 {{ "id": "traces", "type": "otlpReceiver", "signal": "traces", "port": 4318,
+                                    "tokens": {{ "t": "" }} }}],
+                     "destinations": [], "pipelines": [], "routes": [] }}"#
+            );
+            let file = serde_json::from_str(&json).unwrap();
+            let system = load::from_file_config_at(file, &load::DeclaredAt::new(), &Resolved::default()).unwrap();
+            let traces = &system.topology.sources[1];
+            assert!(!traces.refused.is_empty(), "{traces:?}");
+            traces.kind.listens().is_some()
+        };
+        let token = r#""tokens": { "t": "TOKEN" }"#;
+        assert!(listens(&format!(
+            r#"{{ "id": "logs", "type": "otlpReceiver", "port": 4318, {token} }}"#
+        )));
+        assert!(!listens(&format!(
+            r#"{{ "id": "http", "type": "httpReceiver", "framing": "lines", "port": 4318, {token} }}"#
+        )));
+    }
+
     /// Two sources through one pipeline each, `a` through one that contains an error and `b` through one that compiles. `a` also
     /// feeds `b`'s, and an unrouted pipeline does not compile either.
     #[test]
@@ -818,14 +956,12 @@ mod tests {
                      { "id": "r3", "source": "b", "pipeline": "good", "deliver": [{ "to": ["out"] }] }]
         }"#;
         let mut system = load_str(json).unwrap();
-        let ids: Vec<SourceId> = system.topology.sources.iter().map(|s| s.id).collect();
-        let (compiled, broken) = system.compile_runnable();
-        assert_eq!(broken.sources.keys().collect::<Vec<_>>(), [&ids[0]]);
+        let compiled = system.compile_runnable();
+        let refused = refused(&system);
         assert!(
-            (broken.sources[&ids[0]].iter()).all(|why| why.starts_with("pipeline Bad, step s: ")),
-            "{broken:?}"
+            refused.len() == 1 && refused[0].starts_with("a: pipeline Bad, step s: "),
+            "{refused:?}"
         );
-        assert!(broken.destinations.is_empty(), "{broken:?}");
         let routes: Vec<_> = compiled.routes.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(routes, ["r3"], "a's other pipeline does not run without its broken one");
     }
@@ -835,8 +971,8 @@ mod tests {
     fn a_route_that_does_not_compile_breaks_its_source() {
         for json in [route_json("nope(", "true"), route_json("true", "nope(")] {
             let mut system = load_str(&json).unwrap();
-            let (compiled, broken) = system.compile_runnable();
-            assert_eq!(broken.sources.len(), 1, "{broken:?}");
+            let compiled = system.compile_runnable();
+            assert_eq!(refused(&system).len(), 1, "{:?}", refused(&system));
             assert!(compiled.routes.is_empty());
         }
     }
@@ -854,9 +990,9 @@ mod tests {
         }"#;
         let mut system = load_str(json).unwrap();
         assert!(system.compile_topology().is_err(), "a save reports it");
-        let (compiled, broken) = system.compile_runnable();
-        assert!(broken.sources.is_empty(), "{broken:?}");
-        assert_eq!(broken.destinations.len(), 1, "{broken:?}");
+        let compiled = system.compile_runnable();
+        let refused = refused(&system);
+        assert!(refused.len() == 1 && refused[0].starts_with("table: "), "{refused:?}");
         assert_eq!(compiled.routes.len(), 1);
     }
 

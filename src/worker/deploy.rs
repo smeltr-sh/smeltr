@@ -1,7 +1,7 @@
 //! Running the deployed bundle.
 
 use super::{assigned, capture, child, memory};
-use crate::config_file::{Broken, LoadedSystem};
+use crate::config_file::LoadedSystem;
 use crate::core::buffer::MemoryBudget;
 use crate::core::id::SourceId;
 use crate::heartbeat::{self, PartitionRef};
@@ -12,7 +12,6 @@ use crate::runtime::egress::Egress;
 use crate::runtime::handoff::{Acks, BlockCause, Ready};
 use crate::runtime::{Depth, DestinationTarget, Lane, Reader, Transform};
 use crate::sync::Mutex;
-use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -356,14 +355,6 @@ struct Shared {
     kafka: Arc<crate::io::kafka::Clients>,
 }
 
-/// Fails the opening of a source or destination whose configuration has the errors `broken`.
-fn refuse_broken(broken: Option<&BTreeSet<String>>) -> Result<(), IoError> {
-    broken.map_or(Ok(()), |errors| {
-        let errors: Vec<&str> = errors.iter().map(String::as_str).collect();
-        Err(IoError::transient(errors.join("; ")))
-    })
-}
-
 /// A reader thread for `config`, and the lane the pool takes its batches from. The source is read through a
 /// [`assigned::DeployedSource`]: one that cannot be opened is tried again, and a single-worker source is open only
 /// while the leader assigns it here.
@@ -373,16 +364,14 @@ fn spawn_reader(
     shared: &Arc<Shared>,
     depth: Depth,
     secrets: &crate::io::secrets::HeldSecrets,
-    broken: Option<&BTreeSet<String>>,
 ) -> Result<(ReaderHandle, Arc<Lane>), String> {
     let (source_id, source_name, kind) = (config.id, config.name.as_str(), &config.kind);
     // Every thread the source and its reader start runs inside this, so each line they log names the source.
     let _about = tracing::trace_span!(target: "sources", "a source", source = source_name).entered();
     let open: Opener<dyn crate::io::Source> = {
         let (config, shared, secrets) = (config.clone(), shared.clone(), secrets.clone());
-        let broken = broken.cloned();
         let open = move || {
-            refuse_broken(broken.as_ref())?;
+            crate::io::check_refused(&config.refused)?;
             let mut source: Box<dyn crate::io::Source> = match &config.kind {
                 crate::io::settings::SourceKind::Kafka(kafka) => {
                     let tls = config.tls.as_ref();
@@ -473,12 +462,9 @@ fn signs_in(system: &LoadedSystem, d: &crate::io::settings::DestinationConfig) -
 /// A source or a destination that cannot be opened does not stop the others: its reader or its egress thread reports
 /// why and tries again. Rows routed to a destination that has not opened wait, so the sources they came
 /// from stop reading.
-///
-/// `broken` says which of them have an error in the configuration, and so never open.
 pub(crate) fn deploy(
     system: &LoadedSystem,
     topology: Arc<crate::topology::CompiledTopology>,
-    broken: &Broken,
     thread_limit: usize,
     heartbeat_interval: Duration,
     fit: memory::Fit,
@@ -556,9 +542,7 @@ pub(crate) fn deploy(
             let (mut d, account, handle) = (d.clone(), account.clone(), handle.clone());
             let (secrets, topology) = (secrets.clone(), topology.clone());
             d.kind.take_mappings(topology.mappings.get(&d.id));
-            let broken = broken.destinations.get(&d.id).cloned();
             Box::new(move || {
-                refuse_broken(broken.as_ref())?;
                 crate::io::build_destination(&d, &account, handle.clone(), &secrets, topology.records.get(&d.id))
             })
         };
@@ -654,7 +638,6 @@ pub(crate) fn deploy(
                 ack: reader_depth(&topology, source_cfg.id, queue_most),
             },
             secrets,
-            broken.sources.get(&source_cfg.id),
         ) {
             Ok((handle, lane)) => {
                 deployment.readers.push(handle);
