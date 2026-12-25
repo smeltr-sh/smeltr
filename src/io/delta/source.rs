@@ -191,7 +191,7 @@ impl DeltaLog {
         };
         // The last action on each file since the checkpoint, by its place among them.
         let (mut last, mut last_held, mut at) = (HashMap::new(), self.log.grant(), 0);
-        each_since(&self.log, snapshot, |action, _| {
+        each_since(&self.log, snapshot, |action| {
             if last.insert(action.key.clone(), at).is_none() {
                 last_held.take_more(action.key.len() + size_of::<(String, usize)>())?;
             }
@@ -206,7 +206,7 @@ impl DeltaLog {
             Ok(())
         })?;
         at = 0;
-        each_since(&self.log, snapshot, |action, _| {
+        each_since(&self.log, snapshot, |action| {
             if action.add && last.get(&action.key) == Some(&at) {
                 give(action.live()?);
             }
