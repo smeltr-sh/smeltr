@@ -5147,6 +5147,42 @@ fn a_pagerduty_channel_is_saved_only_with_its_routing_key() {
     assert_eq!(status, 422, "a new URL forgets the stored key: {body}");
 }
 
+/// Two channels sent with one id would share one secret, so one channel's secret would go to the other's URL. Neither
+/// is saved.
+#[test]
+fn two_alert_channels_with_one_id_are_not_saved() {
+    let leader = start("alerts-one-id");
+    let op = operator(&leader);
+    let channel = |id: &str, name: &str| {
+        serde_json::json!({
+            "id": id,
+            "name": name,
+            "kind": { "type": "webhook", "url": format!("https://{name}.example.com/hook"), "format": "genericJson" },
+            "conditions": ["sourceUnreachable"],
+        })
+    };
+    let put = |channels: [serde_json::Value; 2]| {
+        leader.put_as(
+            &op,
+            "/api/settings/alerts/channels",
+            serde_json::json!({ "channels": channels }),
+        )
+    };
+    let (status, body) = put([channel("c1", "first"), channel("c1", "second")]);
+    assert_eq!(status, 422, "{body}");
+    assert!(
+        body.to_string()
+            .contains("second: another channel already uses this ID"),
+        "{body}"
+    );
+    let (_, read) = leader.get_as(&op.session, "/api/settings/alerts");
+    assert_eq!(read["settings"]["channels"], serde_json::json!([]), "{read}");
+
+    // Two new channels are each sent with an empty id, and each is given its own.
+    let (status, body) = put([channel("", "first"), channel("", "second")]);
+    assert_eq!(status, 200, "{body}");
+}
+
 /// What a channel is, and the mail server's, is the administrator's: a viewer reads none of it.
 #[test]
 fn only_an_administrator_reads_the_alert_settings() {
