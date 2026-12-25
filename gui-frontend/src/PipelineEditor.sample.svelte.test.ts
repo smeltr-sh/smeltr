@@ -9,8 +9,13 @@ import { dropAll } from './edits';
 import { load, signedOut } from './session';
 import { saveExpanded } from './StepEditor.svelte';
 
+const { downloadRecords } = vi.hoisted(() => ({ downloadRecords: vi.fn() }));
+vi.mock('./download', async (actual) => ({ ...(await actual<object>()), downloadRecords }));
+
 let editor: ReturnType<typeof mount> | undefined;
 let target: HTMLDivElement;
+/** Holds back the answer to a request until the promise that this gives for the request's path and body settles. */
+let gate: (path: string, body: string) => Promise<void> | undefined;
 /** The sample each preview ran over. */
 let ranOver: (string | null)[];
 /** The last preview's config, as it was sent. */
@@ -36,6 +41,7 @@ HTMLElement.prototype.hidePopover ??= function () {};
 beforeEach(async () => {
   setBranch('pipeline-sample-test');
   dropAll();
+  gate = () => undefined;
   ranOver = [];
   iceberg = true;
   dataStreams = true;
@@ -117,7 +123,9 @@ beforeEach(async () => {
       } else {
         answer = { ok: false, errors: [] };
       }
-      return new Response(JSON.stringify(answer), { status: 200 });
+      const body = JSON.stringify(answer);
+      await gate(path, String(init?.body ?? ''));
+      return new Response(body, { status: 200 });
     }),
   );
   await load();
@@ -186,6 +194,67 @@ describe('the sample a pipeline opens on', () => {
     target.querySelector<HTMLButtonElement>('[role="option"][aria-selected="true"]')!.click();
     await vi.advanceTimersByTimeAsync(RECOMPUTE_MS * 2);
     expect(chip().textContent).toContain('0 records');
+  });
+});
+
+describe('an answer that comes after a newer one', () => {
+  const button = (label: string) =>
+    target.querySelector<HTMLButtonElement>(`[aria-label^="${label}"]`)!;
+  const named = (text: string) =>
+    [...target.querySelectorAll('button')].find((b) => b.textContent!.trim().startsWith(text))!;
+
+  it("does not put an earlier run's output back on screen", async () => {
+    saved = [{ id: 'on', type: 'eval', assignments: [{ target: 'n', expr: '1' }] }];
+    const { promise: held, resolve: answer } = Promise.withResolvers<void>();
+    let holding = false;
+    gate = (path, body) =>
+      holding && path.endsWith('/preview/pipeline') && /disabled\W+true/.test(body)
+        ? held
+        : undefined;
+    vi.useFakeTimers();
+    await openOn('a', 's1');
+    await lastRan('s1');
+    await vi.waitFor(() => expect(target.textContent).toContain('source.ip and user.name'));
+
+    holding = true;
+    suggested = ['of.the.disabled.step'];
+    button('Disable this step').click();
+    await vi.advanceTimersByTimeAsync(RECOMPUTE_MS);
+    expect(ran).toMatch(/disabled\W+true/);
+    suggested = ['of.the.enabled.step'];
+    button('Enable this step').click();
+    await vi.advanceTimersByTimeAsync(RECOMPUTE_MS);
+    await vi.waitFor(() => expect(target.textContent).toContain('of.the.enabled.step'));
+
+    answer();
+    await vi.advanceTimersByTimeAsync(RECOMPUTE_MS);
+    expect(target.textContent).toContain('of.the.enabled.step');
+    expect(target.textContent).not.toContain('of.the.disabled.step');
+  });
+
+  it("does not put an earlier sample's records under the one chosen since", async () => {
+    const { promise: held, resolve: answer } = Promise.withResolvers<void>();
+    gate = (path) => (path.endsWith('/samples/s1') ? held : undefined);
+    vi.useFakeTimers();
+    await openOn('a', 's1');
+    await lastRan('s1');
+    button('Choose a sample').click();
+    const option = await vi.waitFor(() => {
+      const found = [...target.querySelectorAll<HTMLElement>('[role="option"]')].find((o) =>
+        o.textContent!.includes('s2'),
+      );
+      expect(found).toBeDefined();
+      return found!;
+    });
+    option.click();
+    await lastRan('s2');
+    answer();
+    await vi.advanceTimersByTimeAsync(RECOMPUTE_MS);
+
+    named('Save or download').click();
+    await tick();
+    named('Download input').click();
+    expect(downloadRecords.mock.lastCall![1]).toEqual([{ _raw: 's2' }]);
   });
 });
 

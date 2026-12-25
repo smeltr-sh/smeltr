@@ -6,7 +6,6 @@
 <script lang="ts">
   import Sparkline from './Sparkline.svelte';
   import {
-    errorMessage,
     errorText,
     getSourceChart,
     type Sender,
@@ -14,6 +13,7 @@
     type WarningReason,
   } from './api';
   import { expectedSlots } from './focus';
+  import { Latest } from './latest.svelte';
   import { lasted } from './time';
 
   type Mark = {
@@ -49,22 +49,17 @@
   } = $props();
 
   let answer = $state<SourceChartResponse | null>(null);
-  let problem = $state('');
 
-  /** The newest ask, so an older answer arriving late is dropped. The chart keeps the last answer
-   * while the next is read, so a span that moves with now does not blink. */
-  let asked = 0;
+  /** The chart keeps the last answer while the next is read, so a span that moves with now does not blink. */
+  const chart = new Latest();
   $effect(() => {
-    const mine = ++asked;
-    getSourceChart(group, source, fromMillis, toMillis, sender, windowMillis)
-      .then((got) => {
-        if (mine !== asked) return;
+    void chart.ask(
+      () => getSourceChart(group, source, fromMillis, toMillis, sender, windowMillis),
+      (got) => {
         answer = got.ok ? got : null;
-        problem = got.ok ? '' : errorText(got.errors);
-      })
-      .catch((e) => {
-        if (mine === asked) problem = errorMessage(e);
-      });
+        if (!got.ok) chart.error = errorText(got.errors);
+      },
+    );
   });
 
   /** When each point began, from the one `fromMillis` is in until `toMillis`. */
@@ -83,8 +78,8 @@
   });
 </script>
 
-{#if problem}
-  <p class="problem">{problem}</p>
+{#if chart.error}
+  <p class="problem">{chart.error}</p>
 {:else if !answer}
   <p class="dim small">Reading&hellip;</p>
 {:else if answer.points.length === 0}

@@ -14,6 +14,7 @@
   import RecordsGrid, { type FindChip, type GridRow, type LeadColumn } from './RecordsGrid.svelte';
   import { untrack } from 'svelte';
   import { unreported } from './errors.svelte';
+  import { Latest } from './latest.svelte';
   import InlineError from './InlineError.svelte';
   import RouteDiagram from './RouteDiagram.svelte';
   import LockTestDialog from './LockTestDialog.svelte';
@@ -55,7 +56,7 @@
     test?: OpenTest;
   } = $props();
 
-  const choices = new SampleChoices((e) => (error = unreported(e)));
+  const choices = new SampleChoices((e) => (preview.error = unreported(e)));
   let selected = $state('');
   /** The source the chosen records stand for where they name none, such as a paste with none or a capture at a
    * destination. */
@@ -66,8 +67,7 @@
   let ran = $state('');
   /** The routes `result` ran on. */
   let ranOn = $state('');
-  let running = $state(false);
-  let error = $state('');
+  const preview = new Latest();
   // Arriving on the tab runs the first choice, once the samples and the bundle are read: nothing is delivered and no
   // destination is opened, so there is no reason to wait for a click.
   $effect(() => {
@@ -147,27 +147,25 @@
 
   async function run() {
     if (!config || !selected) return;
-    running = true;
-    error = '';
-    try {
-      const [sample, sent] = [selected, JSON.stringify(config)];
-      const judging = opened?.sample === sample ? opened.test : undefined;
-      const res = await routePreview(sent, sample, { source: named ?? standsFor, test: judging });
-      if (!res.ok) {
-        error = errorText(res.errors);
-        result = null;
-      } else {
+    const [sample, sent] = [selected, JSON.stringify(config)];
+    const judging = opened?.sample === sample ? opened.test : undefined;
+    await preview.ask(
+      async () => {
+        const res = await routePreview(sent, sample, {
+          source: named ?? standsFor,
+          test: judging,
+        });
+        if (!res.ok) throw new Error(errorText(res.errors));
+        return res;
+      },
+      (res) => {
         result = res;
         ran = sample;
         ranOn = sent;
         judged = judging;
-      }
-    } catch (e) {
-      error = unreported(e);
-      result = null;
-    } finally {
-      running = false;
-    }
+      },
+      () => (result = null),
+    );
   }
 
   // The sample's records, the side of each row before its route ran.
@@ -180,7 +178,7 @@
       (records) => {
         if (id === ran) sampleRecords = records;
       },
-      (e) => (error = unreported(e)),
+      (e) => (preview.error = unreported(e)),
     );
   });
 
@@ -413,7 +411,7 @@
     <Button
       class="primary"
       onclick={run}
-      disabled={running
+      disabled={preview.running
         ? BUSY
         : !selected
           ? 'Choose a sample first.'
@@ -423,7 +421,7 @@
               ? LOADING
               : ''}
     >
-      {running ? 'Running…' : 'Run'}
+      {preview.running ? 'Running…' : 'Run'}
     </Button>
     {#if editable()}
       <span class="grow"></span>
@@ -433,7 +431,7 @@
     {/if}
   </div>
 
-  <InlineError message={error} />
+  <InlineError message={preview.error} />
 
   {#if result}
     {#if counts && result.rows.length > 0}

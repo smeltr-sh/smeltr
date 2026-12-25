@@ -114,6 +114,7 @@
   import { setFunctionUsage } from './usage.svelte';
   import { ask } from './Confirm.svelte';
   import { errors, reported, unreported } from './errors.svelte';
+  import { Latest } from './latest.svelte';
   import { canonicalJson } from './objectChanges';
   import { Standings } from './standings.svelte';
   import SaveConflictPanel from './SaveConflict.svelte';
@@ -772,9 +773,8 @@
       `Choose an Elasticsearch type for ${listed(fields, 'and')} in a schema that this pipeline produces. With Smeltr's default type, \`keyword\`, a search does not find values longer than 1,024 characters, and the sample has such values. Choose \`wildcard\` or \`text\` to find them, or \`keyword\` to keep the default and remove this warning. A component template on the destination can also set the type, but Smeltr cannot see it, so this warning stays.`,
     ];
   });
-  let running = $state(false);
+  const wholeRun = new Latest();
   let autoRun = $state(true);
-  let requestError = $state('');
   /** The sample the rows on screen came from. */
   let lastSample = $state('');
 
@@ -821,8 +821,13 @@
     adding = false;
     captureAt = null;
     await choices.load().catch(reported);
+    await chooseCapture(id);
+  }
+
+  /** Runs the preview over a capture's records. A pipeline being made also gets the steps proposed from them. */
+  async function chooseCapture(id: string) {
     await chooseSample(id);
-    if (making) await proposeFrom(sampleRows);
+    if (making && selectedSample === id) await proposeFrom(sampleRows);
   }
 
   /** Once the output is saved as a sample, the editor keeps running over the sample it had: the new one is for
@@ -847,9 +852,7 @@
     capturing = false;
     adding = false;
     captureAt = null;
-    void chooseSample(heldChoice(status.session)).then(() => {
-      if (making) void proposeFrom(sampleRows);
-    });
+    void chooseCapture(heldChoice(status.session));
     return undefined;
   }
 
@@ -885,7 +888,8 @@
     records?.clearFind();
     if (!id) return;
     try {
-      sampleRows = await recordsOf(id);
+      const rows = await recordsOf(id);
+      if (selectedSample === id) sampleRows = rows;
     } catch (e) {
       reported(e);
     }
@@ -1052,30 +1056,26 @@
       dot,
     });
 
-  async function run() {
-    running = true;
-    requestError = '';
+  function run() {
     const sample = selectedSample;
     const at = Date.now() * 1000;
-    try {
-      const ran = $state.snapshot(steps);
-      const judging = opened?.test;
-      const res = await fetchPreview(ran, sample, { attribution: true, test: judging });
-      // A run of a sample put away while it ran answers for nothing on screen.
-      if (sample !== selectedSample) return;
-      result = res;
-      judged = judging;
-      if (res.ok) [lastGoodResult, lastGoodRun] = [res, ran];
-      lastSample = sample;
-      if (res.ok && proposedSteps && at >= proposedSteps.at) {
-        if (proposedSteps.signature === signatureOf(ran)) takeSchemaTypes(steps, res.fixes ?? []);
-        proposedSteps = null;
-      }
-    } catch (e) {
-      requestError = unreported(e);
-    } finally {
-      running = false;
-    }
+    const ran = $state.snapshot(steps);
+    const judging = opened?.test;
+    return wholeRun.ask(
+      () => fetchPreview(ran, sample, { attribution: true, test: judging }),
+      (res) => {
+        // A run of a sample put away while it ran answers for nothing on screen.
+        if (sample !== selectedSample) return;
+        result = res;
+        judged = judging;
+        if (res.ok) [lastGoodResult, lastGoodRun] = [res, ran];
+        lastSample = sample;
+        if (res.ok && proposedSteps && at >= proposedSteps.at) {
+          if (proposedSteps.signature === signatureOf(ran)) takeSchemaTypes(steps, res.fixes ?? []);
+          proposedSteps = null;
+        }
+      },
+    );
   }
 
   /** The test on screen, chosen in the sample menu: the one `test` names until another test or a sample is chosen
@@ -1230,53 +1230,39 @@
   let pauseRun = $state<PauseRun | null>(null);
   /** The steps the pause ran, up to and including its step. */
   let pauseRan: Step[] = [];
-  let pauseLoading = $state(false);
+  const pausedRun = new Latest();
   let errorsOpen = $state(false);
   /** A failed stage as the error chip names it. */
   const stageName = (stage: string | null) =>
     stage ? stage[0].toUpperCase() + stage.slice(1) : 'Preview';
-  let pauseError = $state('');
 
   function onPause(step: Step | null) {
     pauseChoice = step;
   }
 
-  let pauseAsked = 0;
-  async function loadPause(pause: Pause | null, sample: string) {
-    pauseError = '';
-    const asked = ++pauseAsked;
-    if (!pause || !sample) {
-      pauseRun = null;
-      return;
-    }
-    const { before, after } = pause;
-    pauseLoading = true;
-    try {
-      pauseRan = $state.snapshot(after);
-      const [beforeRes, afterRes] = await Promise.all([
-        fetchPreview(before, sample),
-        fetchPreview(after, sample, { attribution: true }),
-      ]);
-      // A later pause answers for the screen.
-      if (asked !== pauseAsked) return;
-      const failed = !beforeRes.ok ? beforeRes : !afterRes.ok ? afterRes : null;
-      if (failed) {
-        pauseError = previewFailure(failed);
-        pauseRun = null;
-        return;
-      }
-      pauseRun = {
-        before: beforeRes.rows,
-        after: afterRes.rows,
-        declared: { before: declaredOf(beforeRes), after: declaredOf(afterRes) },
-      };
-    } catch (e) {
-      if (asked !== pauseAsked) return;
-      pauseError = unreported(e);
-      pauseRun = null;
-    } finally {
-      if (asked === pauseAsked) pauseLoading = false;
-    }
+  function loadPause(pause: Pause | null, sample: string) {
+    const after = $state.snapshot(pause?.after) ?? [];
+    return pausedRun.ask(
+      async () => {
+        if (!pause || !sample) return null;
+        const [beforeRes, afterRes] = await Promise.all([
+          fetchPreview(pause.before, sample),
+          fetchPreview(pause.after, sample, { attribution: true }),
+        ]);
+        const failed = !beforeRes.ok ? beforeRes : !afterRes.ok ? afterRes : null;
+        if (failed) throw new Error(previewFailure(failed));
+        return {
+          before: beforeRes.rows,
+          after: afterRes.rows,
+          declared: { before: declaredOf(beforeRes), after: declaredOf(afterRes) },
+        };
+      },
+      (answer) => {
+        pauseRun = answer;
+        pauseRan = after;
+      },
+      () => (pauseRun = null),
+    );
   }
 
   // Run as the steps settle, as the whole pipeline's preview is.
@@ -1590,13 +1576,13 @@
             ? `After step ${pause.number} · ${STEP_LABELS[pause.step.type].toUpperCase()}`
             : 'Input records'}
         </RemovableChip>
-        {#if pauseLoading}<span class="dim">loading…</span>{/if}
+        {#if pausedRun.running}<span class="dim">loading…</span>{/if}
       {/if}
       {#if result && !result.ok && !pause && lastGoodResult && selectedSample}
         <span class="dim">Showing the sample from before this.</span>
       {/if}
     </div>
-    <InlineError message={pauseError} />
+    <InlineError message={pausedRun.error} />
   {/if}
 {/snippet}
 
@@ -1746,8 +1732,8 @@
 
           {#if !readOnly}
             <div class="run-row">
-              <Button type="button" onclick={run} disabled={running ? BUSY : ''}>
-                {running ? 'Running…' : 'Run now'}
+              <Button type="button" onclick={run} disabled={wholeRun.running ? BUSY : ''}>
+                {wholeRun.running ? 'Running…' : 'Run now'}
               </Button>
               <label class="inline-checkbox">
                 <Toggle bind:checked={autoRun} ariaLabel="recompute as I type" />
@@ -1766,7 +1752,7 @@
           <InlineError
             message={unnamed && pipelineName.trim() === '' ? 'the pipeline needs a name' : ''}
           />
-          <InlineError message={requestError} />
+          <InlineError message={wholeRun.error} />
         </section>
 
         <Divider
