@@ -587,7 +587,7 @@ impl Captures {
     ) -> Result<(CaptureReport, MemoryGrant), ReportRefused> {
         use futures_util::StreamExt;
         let mut grant = self.reading.grant();
-        let take = |grant: &mut MemoryGrant, bytes: usize| match grant.try_add(bytes) {
+        let take = |grant: &mut MemoryGrant, bytes: usize| match grant.try_take_more(bytes) {
             Ok(true) => Ok(()),
             Ok(false) => Err(ReportRefused::Busy),
             Err(too_large) => Err(ReportRefused::TooLarge(too_large.to_string())),
@@ -1878,7 +1878,7 @@ mod tests {
         assert_eq!(captures.reading.held(), 0, "and gives it back");
 
         let mut others = captures.reading.grant();
-        assert!(others.try_add(READING_BYTES - MAX_BYTES_CEILING).unwrap());
+        assert!(others.try_take_more(READING_BYTES - MAX_BYTES_CEILING).unwrap());
         assert_eq!(captures.read_report(body()).await.unwrap_err(), ReportRefused::Busy);
         drop(others);
         assert!(captures.read_report(body()).await.is_ok(), "read once there is room");
