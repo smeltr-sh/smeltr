@@ -21,24 +21,27 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "Run a pipeline over a sample, without saving",
                 "Take `config` from `GET /api/areas/{area}`, make your changes, and send it as a \
                  JSON string. `pipeline` is the pipeline's ID. `sample` is the ID of a sample on \
-                 the branch in `branch`, or on main if you leave `branch` out. To use records \
-                 you captured instead, send the capture's session ID in `capture`. Each entry of \
+                 the branch in `branch`, or on main if you leave `branch` out. To use records you \
+                 captured instead, send the capture's session ID in `capture`. Each entry of \
                  `rows` is one output of the pipeline. `row` says which record it came from, \
                  counted from 0, and `json` is null if the pipeline dropped the record. If the \
                  pipeline cannot run, the answer is 422, and `stage` says where it stopped. A \
-                 record can fail a step even when the request succeeds, so check `exceptions`. \
-                 To check a test, set `test` to the ID of one of the pipeline's tests over this \
-                 sample. `verdict.passed` then says whether it passes. To get only some rows, \
-                 set `filter` to a condition on the output, such as `status >= 500`. To see \
-                 which steps changed each field, set `attribution` to true and read `steps` in \
-                 each row. `droppedBy` then names the step that dropped the record. To include \
-                 the internal fields, whose names start with `__`, set `show_internal` to true. \
-                 To list every field the pipeline can write, with its type, set `dictionary` to \
-                 true. That answer is large. To get rows of the output as a sample, send \
-                 `as_sample`. Its `rows` has the `row` number of each record to keep, and its \
-                 `fields` has the names of the fields to keep. Leave out `fields` to keep every \
-                 field. To save the sample, add an `id` and a `name` to the answer's `as_sample` \
-                 and send it to `PUT /api/areas/{area}/samples/{id}`.",
+                 record can fail a step even when the request succeeds, so check `exceptions`. To \
+                 check a test, set `test` to the ID of one of the pipeline's tests over this \
+                 sample. `verdict.passed` then says whether it passes. To get only some rows, set \
+                 `filter` to a condition on the output, such as `status >= 500`. To see which \
+                 steps changed each field, set `attribution` to true and read `steps` in each \
+                 row. `droppedBy` then names the step that dropped the record. To include the \
+                 internal fields, whose names start with `__`, set `show_internal` to true. To \
+                 list every field the pipeline can write, with its type, set `dictionary` to \
+                 true. That answer is large. If `config` has only the pipeline's first steps, set \
+                 `stops_early` to true. `__destination.bloomFilters` and \
+                 `__destination.sortOrder` can then name fields that a later step makes. To get \
+                 rows of the output as a sample, send `as_sample`. Its `rows` has the `row` \
+                 number of each record to keep, and its `fields` has the names of the fields to \
+                 keep. Leave out `fields` to keep every field. To save the sample, add an `id` \
+                 and a `name` to the answer's `as_sample` and send it to `PUT \
+                 /api/areas/{area}/samples/{id}`.",
                 preview,
             ),
         )
@@ -448,6 +451,7 @@ async fn import_schema(
                 show_internal: false,
                 filter: None,
                 attribution: false,
+                stops_early: false,
                 as_sample: None,
                 dictionary: false,
                 test: None,
@@ -718,6 +722,7 @@ mod tests {
                 show_internal: false,
                 filter: None,
                 attribution: false,
+                stops_early: false,
                 as_sample: None,
                 dictionary: false,
                 test: None,
@@ -764,6 +769,7 @@ mod tests {
                 show_internal: false,
                 filter: None,
                 attribution: true,
+                stops_early: false,
                 as_sample: None,
                 dictionary: false,
                 test: None,
@@ -806,6 +812,7 @@ mod tests {
                 show_internal: false,
                 filter: None,
                 attribution: true,
+                stops_early: false,
                 as_sample: None,
                 dictionary: false,
                 test: None,
@@ -866,6 +873,7 @@ mod tests {
                 show_internal: false,
                 filter: None,
                 attribution: false,
+                stops_early: false,
                 as_sample: None,
                 dictionary: false,
                 test: None,
@@ -889,6 +897,7 @@ mod tests {
                 show_internal: false,
                 filter: Some(filter.to_string()),
                 attribution: false,
+                stops_early: false,
                 as_sample: None,
                 dictionary: true,
                 test: None,
@@ -952,6 +961,7 @@ mod tests {
                 show_internal: false,
                 filter: Some(r#"x != "c""#.to_string()),
                 attribution: false,
+                stops_early: false,
                 as_sample: None,
                 dictionary: false,
                 test: Some("t".to_string()),
@@ -983,6 +993,7 @@ mod tests {
                 show_internal: false,
                 filter: None,
                 attribution: false,
+                stops_early: false,
                 as_sample: None,
                 dictionary: false,
                 test: None,
@@ -1023,6 +1034,36 @@ mod tests {
         }
     }
 
+    /// A step can list a field that a later step makes, or one whose type a later step changes. Such a field can be
+    /// checked only against the whole pipeline's record.
+    #[test]
+    fn a_preview_that_stops_early_takes_a_listed_field_that_is_not_made_yet() {
+        let config = r#"{"version":1,"sources":[],"destinations":[],"routes":[],"pipelines":[{"id":"p","name":"p",
+            "steps":[{"id":"c","type":"code","body":"list = [1]; __destination.bloomFilters = [\"later\"]; __destination.sortOrder = [\"list\"];"}]}]}"#;
+        let sorted = vec![("c".to_string(), "list".to_string(), None)];
+        for (stops_early, stage, sort_columns) in [(false, Some("compile"), vec![]), (true, None, sorted)] {
+            let previewed = super::run_preview(
+                super::PreviewRequest {
+                    config: config.to_string(),
+                    pipeline: None,
+                    sample: None,
+                    show_internal: false,
+                    filter: None,
+                    attribution: false,
+                    stops_early,
+                    as_sample: None,
+                    dictionary: false,
+                    test: None,
+                    locked: None,
+                },
+                Default::default(),
+                &Default::default(),
+            );
+            assert_eq!(previewed.stage, stage, "{:?}", previewed.errors);
+            assert_eq!(previewed.sort_columns, sort_columns);
+        }
+    }
+
     /// A preview names its pipeline by id: a renamed pipeline's name no longer matches it.
     #[test]
     fn a_preview_finds_its_pipeline_by_id() {
@@ -1037,6 +1078,7 @@ mod tests {
                 show_internal: false,
                 filter: None,
                 attribution: false,
+                stops_early: false,
                 as_sample: None,
                 dictionary: false,
                 test: None,
@@ -1291,6 +1333,7 @@ mod tests {
                 show_internal: false,
                 filter: None,
                 attribution: false,
+                stops_early: false,
                 as_sample: None,
                 dictionary: false,
                 test: None,
@@ -1328,6 +1371,7 @@ mod tests {
                 show_internal: false,
                 filter: None,
                 attribution: false,
+                stops_early: false,
                 as_sample: None,
                 dictionary: false,
                 test: None,
@@ -1478,6 +1522,7 @@ mod tests {
                 show_internal: false,
                 filter: None,
                 attribution: false,
+                stops_early: false,
                 as_sample: None,
                 dictionary: false,
                 test: None,

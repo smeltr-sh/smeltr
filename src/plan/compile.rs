@@ -663,8 +663,15 @@ impl<'p> Compiler<'p> {
     }
 }
 
-/// Compile one pipeline against the fields `meta` declares: the instructions, in one pass, then slot liveness. Every
-/// error is collected rather than the first one returned, so one compile reports everything wrong with a pipeline.
+/// Compile one pipeline against the fields `meta` declares. Every error is collected rather than the first one
+/// returned, so one compile reports everything wrong with a pipeline.
+pub fn compile(p: &PipelineConfig, meta: &SourceMeta) -> Result<Plan, Vec<CompileError>> {
+    compile_steps(p, meta, false)
+}
+
+/// `compile`, with `stops_early` for a pipeline that has more steps than `p` has. A later step can still make a field
+/// that a `ColumnList` names, so the final record is then not checked for it. The instructions are compiled in one
+/// pass, then slot liveness.
 #[tracing::instrument(
     level = "trace",
     target = "pipelines",
@@ -672,7 +679,11 @@ impl<'p> Compiler<'p> {
     skip_all,
     fields(pipeline = %p.name)
 )]
-pub fn compile(p: &PipelineConfig, meta: &SourceMeta) -> Result<Plan, Vec<CompileError>> {
+pub(crate) fn compile_steps(
+    p: &PipelineConfig,
+    meta: &SourceMeta,
+    stops_early: bool,
+) -> Result<Plan, Vec<CompileError>> {
     let ingest = ingest_fields(meta);
     let mut c = Compiler::new(p, &ingest, None);
 
@@ -735,7 +746,7 @@ pub fn compile(p: &PipelineConfig, meta: &SourceMeta) -> Result<Plan, Vec<Compil
             Some(CompileError::new(Some(*step), format!("`{}` {why}", list.field())))
         })
         .collect();
-    if !misfits.is_empty() {
+    if !stops_early && !misfits.is_empty() {
         return Err(misfits);
     }
     let mut instrs = std::mem::take(&mut plan.instrs);

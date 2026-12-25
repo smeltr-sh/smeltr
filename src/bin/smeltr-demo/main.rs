@@ -205,6 +205,8 @@ struct PreviewBody {
     #[serde(default)]
     attribution: bool,
     #[serde(default)]
+    stops_early: bool,
+    #[serde(default)]
     as_sample: Option<smeltr::leader::preview::ShownCut>,
     #[serde(default)]
     dictionary: bool,
@@ -235,6 +237,7 @@ async fn preview(State(service): State<Service>, Json(body): Json<PreviewBody>) 
                 show_internal: body.show_internal,
                 filter: body.filter,
                 attribution: body.attribution,
+                stops_early: body.stops_early,
                 as_sample: body.as_sample,
                 dictionary: body.dictionary,
                 test: None,

@@ -972,6 +972,7 @@
       showInternal: true,
       filter,
       attribution,
+      stopsEarly: flatSteps(stepsSubset).length < flatSteps(steps).length,
       asSample,
       test,
     });

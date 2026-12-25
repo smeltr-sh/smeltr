@@ -21155,7 +21155,7 @@
     },
     "/api/areas/{area}/preview/pipeline": {
       "post": {
-        "description": "Take `config` from `GET /api/areas/{area}`, make your changes, and send it as a JSON string. `pipeline` is the pipeline's ID. `sample` is the ID of a sample on the branch in `branch`, or on main if you leave `branch` out. To use records you captured instead, send the capture's session ID in `capture`. Each entry of `rows` is one output of the pipeline. `row` says which record it came from, counted from 0, and `json` is null if the pipeline dropped the record. If the pipeline cannot run, the answer is 422, and `stage` says where it stopped. A record can fail a step even when the request succeeds, so check `exceptions`. To check a test, set `test` to the ID of one of the pipeline's tests over this sample. `verdict.passed` then says whether it passes. To get only some rows, set `filter` to a condition on the output, such as `status >= 500`. To see which steps changed each field, set `attribution` to true and read `steps` in each row. `droppedBy` then names the step that dropped the record. To include the internal fields, whose names start with `__`, set `show_internal` to true. To list every field the pipeline can write, with its type, set `dictionary` to true. That answer is large. To get rows of the output as a sample, send `as_sample`. Its `rows` has the `row` number of each record to keep, and its `fields` has the names of the fields to keep. Leave out `fields` to keep every field. To save the sample, add an `id` and a `name` to the answer's `as_sample` and send it to `PUT /api/areas/{area}/samples/{id}`.",
+        "description": "Take `config` from `GET /api/areas/{area}`, make your changes, and send it as a JSON string. `pipeline` is the pipeline's ID. `sample` is the ID of a sample on the branch in `branch`, or on main if you leave `branch` out. To use records you captured instead, send the capture's session ID in `capture`. Each entry of `rows` is one output of the pipeline. `row` says which record it came from, counted from 0, and `json` is null if the pipeline dropped the record. If the pipeline cannot run, the answer is 422, and `stage` says where it stopped. A record can fail a step even when the request succeeds, so check `exceptions`. To check a test, set `test` to the ID of one of the pipeline's tests over this sample. `verdict.passed` then says whether it passes. To get only some rows, set `filter` to a condition on the output, such as `status >= 500`. To see which steps changed each field, set `attribution` to true and read `steps` in each row. `droppedBy` then names the step that dropped the record. To include the internal fields, whose names start with `__`, set `show_internal` to true. To list every field the pipeline can write, with its type, set `dictionary` to true. That answer is large. If `config` has only the pipeline's first steps, set `stops_early` to true. `__destination.bloomFilters` and `__destination.sortOrder` can then name fields that a later step makes. To get rows of the output as a sample, send `as_sample`. Its `rows` has the `row` number of each record to keep, and its `fields` has the names of the fields to keep. Leave out `fields` to keep every field. To save the sample, add an `id` and a `name` to the answer's `as_sample` and send it to `PUT /api/areas/{area}/samples/{id}`.",
         "parameters": [
           {
             "in": "path",
@@ -21231,6 +21231,10 @@
                     ]
                   },
                   "show_internal": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "stops_early": {
                     "default": false,
                     "type": "boolean"
                   },
@@ -21574,7 +21578,7 @@
         ],
         "summary": "Run a pipeline over a sample, without saving",
         "x-smeltr-access": "Viewer in this area",
-        "x-smeltr-body": "{\n  \"as_sample\"?: ShownCut,\n  \"attribution\"?: boolean = false,\n  \"capture\"?: string,\n  \"config\": string,\n  \"dictionary\"?: boolean = false,\n  \"filter\"?: string,\n  \"pipeline\"?: string,\n  \"sample\"?: string,\n  \"show_internal\"?: boolean = false,\n  \"test\"?: string\n}",
+        "x-smeltr-body": "{\n  \"as_sample\"?: ShownCut,\n  \"attribution\"?: boolean = false,\n  \"capture\"?: string,\n  \"config\": string,\n  \"dictionary\"?: boolean = false,\n  \"filter\"?: string,\n  \"pipeline\"?: string,\n  \"sample\"?: string,\n  \"show_internal\"?: boolean = false,\n  \"stops_early\"?: boolean = false,\n  \"test\"?: string\n}",
         "x-smeltr-query": "branch?: string"
       }
     },
