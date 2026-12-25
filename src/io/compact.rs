@@ -222,7 +222,7 @@ pub(crate) fn run<T, F, A>(
     target: u64,
     worn: impl Fn(&F) -> bool,
     rewrite: impl Fn(&mut T, &[Cluster<F>]) -> Result<Rewritten<A>, String>,
-    commit: impl Fn(&mut T, Vec<Replacement<F, A>>) -> Result<usize, String>,
+    mut commit: impl FnMut(&mut T, Vec<Replacement<F, A>>) -> Result<usize, String>,
 ) -> Result<usize, String> {
     let mut batch = Vec::new();
     let mut bytes = 0;

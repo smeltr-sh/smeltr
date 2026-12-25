@@ -3712,7 +3712,7 @@ impl Run {
             (false, false) => reach("table maintenance off"),
             (false, true) => {}
         }
-        let mut snapshot = self.load()?;
+        let snapshot = self.load()?;
         if snapshot.version != latest {
             return Err(format!(
                 "the log loads at {}, not its newest {latest}",
@@ -3737,33 +3737,29 @@ impl Run {
         if loaded != replayed {
             return Err(format!("the log loads as {loaded:?}, and replays to {replayed:?}"));
         }
-        if !snapshot.since.compacted.is_empty() {
+        if !snapshot.compacted.0.is_empty() {
             reach("table read from a compacted commit");
         }
         let live: BTreeSet<&String> = (replayed.files.iter())
             .filter(|(_, (add, _))| *add)
             .map(|(key, _)| key)
             .collect();
-        // Once with the file actions held, and once with them read from the log again.
-        for _ in 0..2 {
-            // Each file's last action since the checkpoint, and then the checkpoint's files that none of them is of.
-            let mut last = BTreeMap::new();
-            each_since(&self.log, &snapshot, |action| {
-                last.insert(action.key.clone(), action.add);
-                Ok(())
-            })?;
-            checkpoint::for_each_live(&self.log, &snapshot, |file, _| {
-                last.entry(file_key(&file.path, file.deletion_vector.as_ref()))
-                    .or_insert(true);
-                Ok(())
-            })?;
-            let read: BTreeSet<&String> = last.iter().filter(|(_, add)| **add).map(|(key, _)| key).collect();
-            if read != live {
-                return Err(format!(
-                    "the table reads the files {read:?}, and its commits replay to {live:?}"
-                ));
-            }
-            snapshot.since.let_go();
+        // Each file's last action since the checkpoint, and then the checkpoint's files that none of them is of.
+        let mut last = BTreeMap::new();
+        each_since(&self.log, &snapshot, |action| {
+            last.insert(action.key.clone(), action.add);
+            Ok(())
+        })?;
+        checkpoint::for_each_live(&self.log, &snapshot, |file, _| {
+            last.entry(file_key(&file.path, file.deletion_vector.as_ref()))
+                .or_insert(true);
+            Ok(())
+        })?;
+        let read: BTreeSet<&String> = last.iter().filter(|(_, add)| **add).map(|(key, _)| key).collect();
+        if read != live {
+            return Err(format!(
+                "the table reads the files {read:?}, and its commits replay to {live:?}"
+            ));
         }
 
         let mut added: BTreeMap<String, usize> = BTreeMap::new();
@@ -3956,7 +3952,7 @@ impl Run {
                 reach("deletion vector read back by delta_kernel");
             }
         }
-        if !snapshot.since.compacted.is_empty() {
+        if !snapshot.compacted.0.is_empty() {
             reach("compacted commit read back by delta_kernel");
         }
         Ok(())
