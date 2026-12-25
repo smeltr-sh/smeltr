@@ -843,8 +843,7 @@ fn refusal_cycles(destinations: &[DestinationConfig]) -> Vec<ValidationError> {
                     if path.iter().all(|id| *id >= start.id) {
                         let named: Vec<&str> = path.iter().chain([&to]).map(|&id| name(id)).collect();
                         let why = format!(
-                            "destination {:?}'s refusals lead back to it ({}); this would cause an infinite \
-                             refusal loop",
+                            "Destination {:?}'s refusal path leads back to itself ({}); this would cause an infinite loop",
                             start.name,
                             named.join(" → ")
                         );
