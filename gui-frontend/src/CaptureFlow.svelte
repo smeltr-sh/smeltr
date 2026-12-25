@@ -61,7 +61,7 @@
     type FileConfigDto,
     type AskAt,
     type CaptureFilterCheck,
-    afterDot,
+    completions,
     checkCaptureFilter,
   } from './api';
 
@@ -192,7 +192,7 @@
   /** Asks the engine what may follow a dot in the filter: over the bundle the targets came from, or over the edited
    * source alone. */
   const askAt: AskAt = (at) => (text, dot) =>
-    afterDot({
+    completions({
       config: JSON.stringify(
         loaded ?? {
           version: 1,

@@ -180,6 +180,7 @@ describe('memberSuggestions', () => {
   /** The engine's answer for a value of `ty`, the functions taking what `fits` names. */
   const typed = (ty: string, fits: string[], fields: [string, string][] = []): Member => ({
     kind: 'typed',
+    value: true,
     ty,
     fields,
     methods: [

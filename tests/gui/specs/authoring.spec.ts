@@ -1714,6 +1714,46 @@ async function send(port: number, text: string): Promise<void> {
 }
 
 // A1, at a destination: the same form, wherever it is opened, offers sources and destinations.
+test('A1: a capture filter at a destination suggests what follows a dot and says when no route can use it', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await jsonPipeline(api, 'orders', [{ name: 'id', type: 'i64' }], {
+    id: 'orders-sample',
+    name: 'orders',
+    records: ORDERS,
+  });
+  await api.put(`/api/areas/shared/destinations${ON}`, [
+    { id: 'es-web', type: 'elasticsearch', url: 'http://127.0.0.1:9', defaultIndex: 'web' },
+  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [{ id: 'storefront', type: 'logs' }],
+    routes: [
+      { id: 'all', source: 'storefront', pipeline: 'orders', deliver: [{ to: ['es-web'] }] },
+    ],
+  });
+
+  await goto(admin, leader, '#/build');
+  await admin.getByRole('button', { name: 'Add sample' }).click();
+  await admin.getByRole('dialog').getByRole('button', { name: 'Capture' }).click();
+  const dialog = admin.getByRole('dialog', { name: /capture/i });
+  await dialog.getByRole('combobox', { name: /^Capture target/ }).selectOption({ label: 'es-web' });
+  const filter = dialog.getByRole('textbox', { name: /Keep records where/ });
+  await filter.click();
+  await filter.pressSequentially('id.');
+  const sign = admin.getByRole('option').filter({ hasText: 'sign()' });
+  await expect(sign).toBeVisible();
+  await expect(sign).not.toHaveClass(/misfit/);
+  await admin.screenshot({ path: 'results/capture-filter-completions.png' });
+
+  await filter.fill('id.toLowerCase() == "a"');
+  await expect(dialog.getByText('No route can use this filter')).toBeVisible();
+  await admin.screenshot({ path: 'results/capture-filter-warning.png' });
+  await filter.fill('id > 1');
+  await expect(dialog.getByText('No route can use this filter')).toHaveCount(0);
+});
+
 test('A1: a capture from the pipeline page can target a destination', async ({
   admin,
   leader,
