@@ -621,7 +621,7 @@ impl Writing {
     /// `base` is the commit the editor read. It is checked here so the answer can name it, and again by the swap,
     /// which is what makes the answer true.
     pub fn open(branch: &str, base: Option<&str>, scope: &str) -> Result<Writing, NotWritten> {
-        Writing::open_in(&leader_data_dir(), branch, base, scope)
+        Writing::open_in(&leader_data_dir(), branch, base, scope)?.of_existing_area()
     }
 
     /// `data_dir` explicit rather than read from the environment -- what a test needs to run against a scratch
@@ -665,6 +665,16 @@ impl Writing {
             expected,
             staged: Vec::new(),
         })
+    }
+
+    /// This, refused when it would write a group the branch does not have, since the save would create that group.
+    pub(crate) fn of_existing_area(self) -> Result<Writing, NotWritten> {
+        if let Some(group) = group_of(&self.prefix)
+            && !crate::leader::tree::has_group(&self.repo, &self.parent, group)?
+        {
+            return Err(Refusal::not_found(format!("this branch has no worker group {group:?}")).into());
+        }
+        Ok(self)
     }
 
     pub(crate) fn read(&self) -> RawBundle {
@@ -1320,17 +1330,10 @@ impl Writing {
         }
     }
 
-    /// Refused when objects in this area cannot move to another area `to`: a branch that moved between the two reads,
-    /// or a group the branch does not hold.
+    /// Refused when the branch moved between the two reads, of this area and of the area `to`.
     pub(crate) fn can_move_to(&self, to: &Writing) -> Result<(), NotWritten> {
         if to.parent != self.parent {
             return Err(moved_since_you_loaded_it(&self.parent, Some(&to.parent)));
-        }
-        // A save would write a group it does not find, and the objects would land where no page reads them.
-        if let Some(group) = group_of(&to.prefix)
-            && !crate::leader::tree::groups_at(&self.repo, &self.parent).is_ok_and(|g| g.iter().any(|g| g == group))
-        {
-            return Err(Refusal::not_found(format!("this branch has no worker group {group:?}")).into());
         }
         Ok(())
     }
@@ -4079,13 +4082,6 @@ mod tests {
         (log[0].subject.clone(), files)
     }
 
-    /// Asserts that `response` was refused and that `work` still ends at `before`.
-    fn refused_and_unwritten(data: &Path, before: &str, response: &Envelope<crate::leader::api::moves::MoveAnswer>) {
-        assert!(!response.succeeded(), "refused: {response:?}");
-        let now = Reading::open_in(data, "work", "shared").unwrap().commit;
-        assert_eq!(now, before, "nothing written");
-    }
-
     /// A source leaves `shared/` for a group with the route that starts at it, in one commit, so no commit on the
     /// branch has it in both areas or in neither.
     #[test]
@@ -4211,13 +4207,16 @@ mod tests {
         std::fs::remove_dir_all(&data).ok();
     }
 
+    /// A save to a group the branch deleted is refused, where it would bring the group back.
     #[test]
-    fn a_move_into_a_group_the_branch_does_not_hold_is_refused() {
-        let data = a_shared_repo("move-nowhere");
-        let before = Reading::open_in(&data, "work", "shared").unwrap().commit;
-        let response = move_to(&data, "shared", "north", Part::Source, "fleet-audit");
-        refused_and_unwritten(&data, &before, &response);
-        assert_eq!(response.errors[0].message, "this branch has no worker group \"north\"");
+    fn a_save_to_a_deleted_group_is_refused() {
+        let data = a_shared_repo("deleted-group");
+        let open = || Writing::open_in(&data, "work", None, "west").and_then(Writing::of_existing_area);
+        let west = open().unwrap();
+        west.remove_scope("delete west", &Actor::system()).unwrap();
+        let refusal = open().expect_err("a save").refusal;
+        assert_eq!(refusal.status, StatusCode::NOT_FOUND);
+        assert_eq!(refusal.message(), "this branch has no worker group \"west\"");
         std::fs::remove_dir_all(&data).ok();
     }
 
@@ -4228,7 +4227,8 @@ mod tests {
         seed(&data, "west", serde_json::json!({ "sources.json": "[{ broken" }));
         let before = Reading::open_in(&data, "work", "shared").unwrap().commit;
         let response = move_to(&data, "shared", "west", Part::Source, "fleet-audit");
-        refused_and_unwritten(&data, &before, &response);
+        let after = Reading::open_in(&data, "work", "shared").unwrap().commit;
+        assert_eq!(after, before, "nothing written: {response:?}");
         let said = &response.errors[0].message;
         assert!(
             said.starts_with(
