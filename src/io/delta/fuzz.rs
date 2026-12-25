@@ -2779,9 +2779,13 @@ impl Run {
                 for _ in 0..record_count {
                     match computed.iter().try_for_each(|c| c.admit(&any)) {
                         Ok(()) => admitted += 1,
-                        Err(why) if why.contains("no value left in a long's range") => reach("identity exhausted"),
-                        Err(why) if why.contains("changed the identity column") => reach("identity changed refused"),
-                        Err(why) => return Err(format!("a row was refused its identity: {why}")),
+                        Err(Refused::Row(why)) if why.contains("no value left in a long's range") => {
+                            reach("identity exhausted")
+                        }
+                        Err(Refused::Unfit(why)) if why.contains("changed the identity column") => {
+                            reach("identity changed refused")
+                        }
+                        Err(why) => return Err(format!("a row was refused its identity: {why:?}")),
                     }
                 }
                 if admitted == 0 {
