@@ -2116,12 +2116,11 @@ fn a_destination_that_throttles_everything_gives_back_what_another_waits_for() {
     assert!(given_up.filter(|r| matches!(r, Report::GivenUp { .. })).count() > 0);
 }
 
-/// A destination that takes part of every delivery unit is up, however long it keeps the rest back: its queue still
-/// borrows.
-#[test]
-fn a_destination_that_takes_part_of_each_unit_is_not_down() {
+/// Whether a queue still borrows after its destination gave `answer` to every delivery unit for longer than its stall
+/// threshold. Each unit handed over has two rows, and `answer` is given how many the unit to answer has.
+fn borrows_after(answer: impl Fn(&AsyncDestination, BatchId, usize)) -> bool {
     const STALL_AFTER: Duration = Duration::from_millis(200);
-    const ROW: usize = 1000;
+    const ROW: usize = 10_000;
     let unit = smeltr::io::held_bytes(&[OwnedRecord::from(&OutgoingRecord::new(&[0; ROW]))]);
     let bank = MemoryBank::new(unit * 8);
     let dest = AsyncDestination::new();
@@ -2135,29 +2134,45 @@ fn a_destination_that_takes_part_of_each_unit_is_not_down() {
         metrics(),
     );
     let mut h = Handle::of(&egress);
-    // One row of each unit is kept back for good, and the other is taken.
     let started = std::time::Instant::now();
     let mut batch = 0;
     while started.elapsed() < STALL_AFTER * 2 {
         hand(
             &mut h,
             batch,
-            &[OutgoingRecord::new(b"taken"), OutgoingRecord::new(b"kept")],
+            &[OutgoingRecord::new(b"first"), OutgoingRecord::new(b"kept")],
         );
-        let sent = wait_for("the unit to reach the destination", timeout(), || {
-            dest.outstanding().first().copied()
-        })
-        .unwrap();
-        dest.throttle_rows(sent, vec![1], timeout());
-        wait_until("the answer to be read", timeout(), || dest.outstanding().is_empty());
+        wait_until("the unit to reach the destination", timeout(), || {
+            !dest.outstanding().is_empty()
+        });
+        for sent in dest.outstanding() {
+            let rows = dest.units().iter().rfind(|u| u.0 == sent).unwrap().1.len();
+            answer(&dest, sent, rows);
+        }
         std::thread::sleep(STALL_AFTER / 10);
         batch += 1;
     }
     let wants: Vec<OwnedRecord> = (0..2)
         .map(|_| OwnedRecord::from(&OutgoingRecord::new(&[1; ROW])))
         .collect();
-    assert!(
-        h.try_take(&wants).unwrap().is_some(),
-        "a destination that takes records could not borrow"
-    );
+    h.try_take(&wants).unwrap().is_some()
+}
+
+/// A destination that takes part of every delivery unit is up, however long it keeps the rest back.
+#[test]
+fn a_destination_that_takes_part_of_each_unit_is_not_down() {
+    assert!(borrows_after(|dest, sent, _| dest.throttle_rows(
+        sent,
+        vec![1],
+        timeout()
+    )));
+}
+
+/// A row refused before it reached the destination is not one it took: a destination that fails the rest is down.
+#[test]
+fn a_destination_that_takes_none_of_a_unit_with_a_refused_row_is_down() {
+    assert!(!borrows_after(|dest, sent, rows| {
+        let refused = (0..rows - 1).map(|doc| smeltr::io::Rejection::of(&[], doc, "refused it"));
+        dest.fail_rows(sent, vec![rows - 1], refused.collect(), "down");
+    }));
 }
