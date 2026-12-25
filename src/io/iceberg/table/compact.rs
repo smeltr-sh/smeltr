@@ -584,12 +584,38 @@ pub(super) mod tests {
             committer.config.count_distinct_values = counting;
 
             assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(1));
-            committer.maintainer().maintain(Maintenance::Hourly);
+            (committer.maintainer()).maintain(Maintenance::Hourly, &crate::memory_bank::ample());
 
             assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 1);
             assert_eq!(live_files(&committer).len(), 1, "the two files were rewritten as one");
             assert_eq!(counted(&fake, id).as_deref(), counting.then_some("20"));
         }
+    }
+
+    /// Maintenance has memory of its own, so a destination whose own is all taken still has its table compacted.
+    #[test]
+    fn maintenance_compacts_while_the_destination_has_no_memory_free() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let record = st(&[("id", DataType::I64), ("host", DataType::Str)]);
+        let store = Arc::new(InMemory::new());
+        let mut committer = committer(&url, &config(&url, &["host"]), &record, &store);
+        commit_rows(&mut committer, &store, "a", &[1]);
+        commit_rows(&mut committer, &store, "a", &[2]);
+        let mut maintainer = committer.maintainer();
+        maintainer.objects.memory = crate::memory_bank::MemoryBank::new(0).open(0);
+        let fit = maintainer.read().unwrap();
+        assert!(
+            fit.sweep(std::time::SystemTime::UNIX_EPOCH).is_err(),
+            "the destination has no memory for a read"
+        );
+
+        let memory = crate::memory_bank::ample();
+        maintainer.maintain(Maintenance::Daily, &memory);
+
+        committer.reload().unwrap();
+        assert_eq!(live_files(&committer).len(), 1, "the two files were rewritten as one");
+        assert_eq!(memory.held(), 0, "a run gives back all it held");
     }
 
     #[test]
@@ -1145,10 +1171,9 @@ pub(super) mod tests {
         };
 
         // Host b's two sorted files are more than this, and host a's two unsorted ones are not.
-        committer.fit.objects.memory = crate::memory_bank::MemoryBank::new(3 << 20).open(0);
-        let said = crate::logs::said(|| committer.maintainer().maintain(Maintenance::Daily));
-        let too_large =
-            |fields: &[(String, String)]| fields.iter().any(|(_, v)| v.contains("more than the 3145728 bytes"));
+        let memory = crate::memory_bank::MemoryBank::new(3 << 20).open(0);
+        let said = crate::logs::said(|| committer.maintainer().maintain(Maintenance::Daily, &memory));
+        let too_large = |fields: &[(String, String)]| fields.iter().any(|(_, v)| v.contains("no memory free"));
         assert!(
             (said.iter()).any(|(_, _, name, fields)| name == "files_not_compacted" && too_large(fields)),
             "{said:?}"
