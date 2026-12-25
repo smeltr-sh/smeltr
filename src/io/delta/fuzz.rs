@@ -63,7 +63,6 @@ const COVERED: &[&str] = &[
     "deletion vector read back by delta_kernel",
     "another writer's table refused by delta_kernel",
     "far partition year refused by delta_kernel",
-    "names that differ in case refused by delta_kernel",
     "type null",
     "type bool",
     "type i64",
@@ -2209,6 +2208,11 @@ impl Run {
                 }
             }
         }
+        // This writer's code made these actions, but they stand for a table that another writer made, so commit 0 names
+        // that writer.
+        for info in actions.iter_mut().filter_map(|action| action.get_mut("commitInfo")) {
+            info["engineInfo"] = json!(OTHER);
+        }
         // Too few seeds draw a table whose dates the writer must not widen. The draws are from copies, so they do not
         // change what each seed reaches.
         if !refused && !iceberg && conforms && !Rng::seeded(self.apart.0.rotate_left(13)).chance(4) {
@@ -3586,7 +3590,7 @@ impl Run {
 
 impl Run {
     /// Delta's own reader reads the table as the commits leave it, through its newest checkpoint and from the commits
-    /// alone. It may refuse the table only at or after a commit that another writer made.
+    /// alone. It may refuse the table only for a reason that `refused_by_delta` knows.
     fn read_back(&self, snapshot: &Snapshot, replayed: &Replay) -> Result<(), String> {
         let through_checkpoint = self.table.store.objects();
         let from_commits = self.without_checkpoints(&through_checkpoint);
@@ -3671,10 +3675,9 @@ impl Run {
             ));
         };
         let commit = String::from_utf8_lossy(&self.history[&version]);
-        let ours = version != 0 && !commit.contains(&format!(r#""engineInfo":"{OTHER}""#));
+        let ours = !commit.contains(&format!(r#""engineInfo":"{OTHER}""#));
         reach(match () {
             _ if delta_read_back::far_year(&first) => "far partition year refused by delta_kernel",
-            _ if delta_read_back::names_differ_in_case(&first) => "names that differ in case refused by delta_kernel",
             _ if !ours && delta_read_back::not_allowed(&first) => "another writer's table refused by delta_kernel",
             _ => return Err(format!("delta_kernel refuses commit {version}: {first}")),
         });
