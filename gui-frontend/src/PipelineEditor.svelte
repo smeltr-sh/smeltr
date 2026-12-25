@@ -272,23 +272,6 @@
     moved = { value: verdict.held.value, rows };
   }
 
-  // The edit, held for the tab's life rather than this component's. This is the
-  // only thing that writes the record while the id stays put, so there is no
-  // list of paths that must remember to clear it: a clean editor holds nothing.
-  // A new pipeline's first save is the one exception: the key moves from `new`
-  // to the id that save wrote, so that save drops the record it saved under by
-  // hand. The label is the name box, since the key holds an id.
-  $effect(() => {
-    // A pipeline that did not load holds only the defaults, nothing of the person's.
-    if (!loaded || moved) return;
-    hold(FILE, {
-      ...snapshotFor(pipelineName, steps, produces),
-      baseline: savedSignature,
-      readAtCommit,
-      label: pipelineName,
-    });
-  });
-
   // Every other saved pipeline in this scope, and its lookup tables: what a
   // preview sends.
   let ownPipelines: PipelineDto[] = $state([]);
@@ -435,6 +418,26 @@
     return () => {
       current = false;
     };
+  });
+
+  // The edit, held for the tab's life rather than this component's. This is the
+  // only thing that writes the record while the id stays put, so there is no
+  // list of paths that must remember to clear it: a clean editor holds nothing.
+  // A new pipeline's first save is the one exception: the key moves from `new`
+  // to the id that save wrote, so that save drops the record it saved under by
+  // hand. The label is the name box, since the key holds an id.
+  // Keep this below the load above, which first marks the next pipeline as
+  // loading. If this ran before the load, it would keep the last pipeline's
+  // edits as the next one's.
+  $effect(() => {
+    // A pipeline that did not load holds only the defaults, nothing of the person's.
+    if (!loaded || moved) return;
+    hold(FILE, {
+      ...snapshotFor(pipelineName, steps, produces),
+      baseline: savedSignature,
+      readAtCommit,
+      label: pipelineName,
+    });
   });
 
   // -- changed on this branch -------------------------------------------
