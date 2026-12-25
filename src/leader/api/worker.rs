@@ -355,18 +355,19 @@ pub(crate) fn enroll_router() -> Router<AppState> {
         .route("/api/worker/authority", get(authority))
 }
 
+/// What a worker is told in place of an authority that would not verify the certificate it is shown.
+const STAND_IN: &str = "Workers cannot verify the certificate this leader is serving in place of the one chosen. Its \
+     Leader certificate page, under Admin → System, says why and what to do.";
+
 /// `GET /api/worker/authority`: `ca.pem`, for a worker to pin against and an operator to hand around.
 async fn authority(State(state): State<AppState>) -> Response {
-    // This file's whole purpose is to be pinned. While the socket is still presenting the certificate before the
-    // last one, the disk describes a leader no handshake reaches: a worker that fetched this would pin a root its
-    // very next request refuses, and treat that as permanent.
-    // Asked as one answer: a check that the socket agrees, followed by a separate read, can be told yes and then
-    // hand back a set an upload swapped in underneath -- which is the pinning failure above by another route.
     let materials = match tls::current_if_agreed(&tls::dir_of(&state.data_dir)) {
         Ok(materials) => materials,
-        Err(e) => {
-            return (StatusCode::SERVICE_UNAVAILABLE, e.message().to_string()).into_response();
+        // Not the reason itself: this route is public, and the reason names the leader's certificates and files.
+        Err(tls::Refused::Conflict(_)) => {
+            return (StatusCode::SERVICE_UNAVAILABLE, STAND_IN).into_response();
         }
+        Err(tls::Refused::Unavailable(e)) => return (StatusCode::SERVICE_UNAVAILABLE, e).into_response(),
     };
     (
         [

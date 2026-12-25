@@ -16,7 +16,6 @@ use axum::routing::{get, post, put};
 use crate::core::time::now_millis;
 use crate::leader::certificates::{CertificateRequest, NewCertificate};
 use crate::leader::envelope::{Envelope, Refusal};
-use crate::leader::resolver::Resolver;
 use crate::leader::store::Actor;
 use crate::leader::{accounts, acme, blocking, tls};
 
@@ -25,9 +24,6 @@ use crate::leader::api::gate::{Auth, refuse};
 /// The live TLS material: where it lives, what is serving it, and what a certificate written here must carry.
 pub struct Tls {
     pub dir: PathBuf,
-    /// What the socket presents. A swap here reaches every handshake after it and no connection already open,
-    /// which is why replacing a certificate does not end the session that replaced it.
-    pub resolver: Arc<Resolver>,
     /// Where a certificate authority's proof goes while an order is validated (`leader::acme`).
     pub proving: Arc<acme::Proving>,
     pub names: Vec<String>,
@@ -99,9 +95,6 @@ struct CertificatesDto {
     names: Vec<String>,
     /// The name the worker inside this leader reaches it by, where one runs. A supplied certificate covers it.
     worker_name: Option<String>,
-    /// Set when a certificate reached the disk and the socket refused it. Everything above is then what `dir`
-    /// holds rather than what a client is shown, and only a restart closes the gap.
-    restart_required: bool,
     /// Set while the list entry above is not what clients are shown: a start could not serve it, and serves this
     /// leader's own certificate until one is served again (`tls::unserved`). Says why, and what to do.
     unserved: Option<String>,
@@ -151,7 +144,6 @@ async fn read(tls: Option<&Arc<Tls>>) -> Result<CertificatesDto, String> {
             entry: None,
             names: Vec::new(),
             worker_name: None,
-            restart_required: false,
             unserved: None,
             rotation: None,
         });
@@ -159,7 +151,6 @@ async fn read(tls: Option<&Arc<Tls>>) -> Result<CertificatesDto, String> {
     let materials = tls::current(&serving.dir)?;
     let served = materials.served;
     let rotation = tls::rotation(&serving.dir)?;
-    let unserved = tls::unserved(&serving.dir);
     let workers = match &rotation {
         Some(state) => {
             crate::leader::registry::rotation_workers(&serving.leader, &state.incoming, state.started_millis)
@@ -182,8 +173,7 @@ async fn read(tls: Option<&Arc<Tls>>) -> Result<CertificatesDto, String> {
         entry: tls::served(&serving.dir)?.map(|entry| entry.name),
         names: serving.names.clone(),
         worker_name: serving.from_inside.clone(),
-        restart_required: !tls::socket_has_what_is_on_disk(&serving.dir) && unserved.is_none(),
-        unserved,
+        unserved: tls::unserved(&serving.dir),
         rotation: rotation
             .map(|state| {
                 Ok::<_, String>(RotationDto {
@@ -387,8 +377,7 @@ async fn serve_newest(
             .map_err(Refusal::conflict)?;
         return Ok(());
     }
-    tls::serve(&serving.dir, &entry, &serving.names, &required).map_err(Refusal::invalid)?;
-    reload_socket(serving).map_err(unavailable)
+    tls::serve(&serving.dir, &entry, &serving.names, &required).map_err(Refusal::invalid)
 }
 
 /// Keeps what this leader issues and orders up to date, for as long as it runs. Each hour, and at once after the
@@ -631,7 +620,7 @@ async fn cut_over(
     // The same withdrawal the deadline performs, through the same function: an enrollment code naming the root just
     // retired brings nobody in, and which of the two paths reached the cutover is not something it should depend on.
     crate::leader::enrollment_codes::withdraw_off_authority(&serving.leader, &actor).await;
-    serve_what_is_on_disk(&state, &serving).await
+    answer(&state).await
 }
 
 /// The rotation a request acts on, by its incoming root's fingerprint: the one the page showed when it was pressed.
@@ -718,29 +707,4 @@ async fn abandon_rotation(
 pub(crate) fn root_in_force(dir: &std::path::Path) -> Result<String, String> {
     let materials = tls::current(dir)?;
     Ok(tls::signing_root(&materials.ca_pem, &materials.served)?.fingerprint)
-}
-
-async fn serve_what_is_on_disk(state: &Certificates, serving: &Arc<Tls>) -> Response {
-    if let Err(e) = reload_socket(serving) {
-        return refuse(StatusCode::SERVICE_UNAVAILABLE, &e);
-    }
-    answer(state).await
-}
-
-/// Makes the socket present whatever `tls/` now holds.
-///
-/// A reload reaches every handshake after it and no connection already open, which is why replacing a certificate
-/// does not end the session that replaced it.
-pub fn reload_socket(serving: &Tls) -> Result<(), String> {
-    // The state of the disk this reload is for, taken with the files themselves. A replacement landing while the
-    // reload below runs leaves the socket on this one, which is what says the two have parted.
-    let (generation, chain, key) = tls::to_serve(&serving.dir)?;
-    serving.resolver.reload(&chain, &key).map_err(|e| {
-        // Nothing recorded: the socket still presents whatever it had. From now on every read says so, because
-        // the disk has moved past it -- a page or a downloaded `ca.pem` taken at face value would describe a
-        // certificate nothing is being shown.
-        format!("the certificate is on disk and this leader is still serving the previous one: {e}")
-    })?;
-    tls::socket_took(&serving.dir, generation);
-    Ok(())
 }
