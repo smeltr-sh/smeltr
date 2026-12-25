@@ -1233,10 +1233,9 @@ fn find_long_text(
         Value::String(text) => {
             // Elasticsearch counts the length in UTF-16 units, not characters.
             let long = |limit| text.encode_utf16().count() as u64 > limit;
-            if mapping["ignore_above"].as_u64().is_some_and(long) && !mapped.contains_key(keys) {
-                let mut name = String::new();
-                keys.iter().for_each(|key| plan::tree::push_key(&mut name, key));
-                found.insert(name);
+            let path = keys.join(".");
+            if mapping["ignore_above"].as_u64().is_some_and(long) && !mapped.contains_key(path.as_str()) {
+                found.insert(path);
             }
         }
         _ => {}
@@ -1814,17 +1813,17 @@ mod tests {
         let config = producing(r#"["stamped"]"#)
             .replace(
                 r#"{"field":"@timestamp","type":"datetime"}"#,
-                r#"{"field":"chosen","type":"str","elasticsearch":{"type":"wildcard"}}"#,
+                r#"{"field":"chosen.text","type":"str","elasticsearch":{"type":"wildcard"}}"#,
             )
             .replace(
                 r#""body":"x = 1;""#,
-                r#""body":"let long = \"é\".repeat(1025); event.original = long; tags = [\"a\", long]; emoji = \"😀\".repeat(513); chosen = long; fits = \"é\".repeat(1024); events = [{message: \"a\"}, {message: long}];""#,
+                r#""body":"let long = \"é\".repeat(1025); event.original = long; tags = [\"a\", long]; emoji = \"😀\".repeat(513); $[\"chosen.text\"] = long; $[\"host.name\"] = long; fits = \"é\".repeat(1024); events = [{message: \"a\"}, {message: long}];""#,
             );
         let row = serde_json::from_value(serde_json::json!({"_raw": "x"})).unwrap();
         let table = crate::heartbeat::CaptureBatch::pasted(vec![row]);
         assert_eq!(
             previewed_over(config, &table).long_text,
-            ["emoji", "event.original", "events.message", "tags"]
+            ["emoji", "event.original", "events.message", "host.name", "tags"]
         );
     }
 
