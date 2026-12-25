@@ -312,9 +312,14 @@ pub(crate) fn from_file_config_at(
     for r in &file.routes {
         match to_route(r, &names[&r.id], &maps, &group) {
             Ok(route) => routes.push(route),
-            Err(e) if maps.sources.contains_key(&r.source) => errors.push(ValidationError::about("routes", &r.id, e)),
-            // A source renamed without its routes would run without them, and its records would match none.
-            Err(e) => errors.push(e.into()),
+            Err(e) => match sources.iter_mut().find(|s| s.name == r.source) {
+                Some(source) => {
+                    source.refused.insert(e.clone());
+                    errors.push(ValidationError::about("routes", &r.id, e));
+                }
+                // A source renamed without its routes would run without them, and its records would match none.
+                None => errors.push(e.into()),
+            },
         }
     }
     let mut pipelines = Vec::new();
@@ -345,20 +350,6 @@ pub(crate) fn from_file_config_at(
         return Err(LoadError::Validation(errors));
     }
 
-    for e in &errors {
-        let refuses = |s: &SourceConfig| {
-            e.is_about("sources", &s.name)
-                || (file.routes.iter())
-                    .any(|r| r.source == s.name && (e.is_about("routes", &r.id) || e.is_in_pipeline(&r.pipeline)))
-        };
-        for source in sources.iter_mut().filter(|s| refuses(s)) {
-            source.refused.insert(e.message.clone());
-        }
-        for destination in destinations.iter_mut().filter(|d| e.is_about("destinations", &d.name)) {
-            destination.refused.insert(e.message.clone());
-        }
-    }
-
     let (named_secrets, named_certificates) = named_by(&file);
     let mut system = super::LoadedSystem {
         topology: TopologyConfig {
@@ -372,9 +363,13 @@ pub(crate) fn from_file_config_at(
         pipelines,
         pipeline_ids: file.pipelines.iter().map(|p| p.id.clone()).collect(),
         produces,
-        errors,
+        errors: Vec::new(),
         compiled: None,
     };
+    for e in &errors {
+        system.refuse(e, &e.message);
+    }
+    system.errors = errors;
     system.drop_refused_routes();
     Ok(system)
 }
@@ -386,24 +381,19 @@ fn impossible_answers_of(
     routes: &[RouteConfig],
     destinations: &[DestinationConfig],
 ) -> Vec<ValidationError> {
-    let mut errors = impossible_answers("the worker group", group, None, Layer::Group, Into::into);
+    let of_group = impossible_answers("the worker group", group, None, Layer::Group);
+    let mut errors: Vec<ValidationError> = of_group.into_iter().map(Into::into).collect();
     for r in routes {
         let what = format!("route {}", r.name);
-        let about = |e| ValidationError::about("routes", &r.id, e);
-        errors.extend(impossible_answers(
-            &what,
-            &r.on_exception,
-            Some(group),
-            Layer::Route,
-            about,
-        ));
+        let impossible = impossible_answers(&what, &r.on_exception, Some(group), Layer::Route);
+        errors.extend((impossible.into_iter()).map(|e| ValidationError::about("routes", &r.id, e)));
     }
     for d in destinations {
         let mut own = OnException::default();
         own.answers[ExceptionKind::Refused.index()] = d.on_reject.clone();
         let what = format!("destination {:?}", d.name);
         let about = |e| ValidationError::about("destinations", &d.name, e);
-        errors.extend(impossible_answers(&what, &own, Some(group), Layer::Destination, about));
+        errors.extend((impossible_answers(&what, &own, Some(group), Layer::Destination).into_iter()).map(about));
         if d.on_reject.targets().contains(&d.id) {
             errors.push(about(format!(
                 "destination {:?} delivers what it refuses to itself, where it would be refused again; give it \
@@ -535,8 +525,7 @@ fn impossible_answers(
     on_exception: &OnException,
     under: Option<&OnException>,
     layer: Layer,
-    error: impl Fn(String) -> ValidationError,
-) -> Vec<ValidationError> {
+) -> Vec<String> {
     let mut errors = Vec::new();
     for (i, ((kind, category), answer)) in ExceptionKind::KINDS.iter().zip(&on_exception.answers).enumerate() {
         if !layer.answers(kind, *category) || under.is_some_and(|u| u.answers[i] == *answer) {
@@ -549,10 +538,7 @@ fn impossible_answers(
             _ => None,
         };
         if let Some(lacks) = lacks {
-            errors.push(error(format!(
-                "{what} answers {kind} with {}, but {lacks}",
-                answer.label()
-            )));
+            errors.push(format!("{what} answers {kind} with {}, but {lacks}", answer.label()));
         }
     }
     errors

@@ -138,12 +138,12 @@ impl ValidationError {
         }
     }
 
-    pub(super) fn is_about(&self, section: &str, id: &str) -> bool {
+    pub(crate) fn is_about(&self, section: &str, id: &str) -> bool {
         self.item.as_ref().is_some_and(|i| i.section == section && i.id == id)
     }
 
     /// Whether this is about pipeline `id` or a step of it.
-    pub(super) fn is_in_pipeline(&self, id: &str) -> bool {
+    pub(crate) fn is_in_pipeline(&self, id: &str) -> bool {
         self.pipeline.as_deref() == Some(id) || self.is_about("pipelines", id)
     }
 

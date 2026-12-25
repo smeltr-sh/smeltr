@@ -47,7 +47,7 @@ use std::sync::Arc;
 
 use crate::core::column::DataType;
 use crate::core::error::ExceptionKind;
-use crate::core::id::{DestId, FunctionId, SourceId};
+use crate::core::id::{DestId, FunctionId};
 use crate::io::elastic_mapping::Mapped;
 use crate::io::settings::{DestinationKind, Mappings, RecordOf, Records};
 use crate::plan::config::{Answer, CompileError, PipelineConfig};
@@ -190,31 +190,39 @@ impl LoadedSystem {
         loop {
             let routes = &self.topology.routes;
             self.pipelines.retain(|p| routes.iter().any(|r| r.pipeline == p.id));
-            let errors = match self.compile_routes() {
-                Ok((compiled, refused)) => {
-                    for e in refused {
-                        let id = e.destination.expect("what a destination cannot write names it");
-                        let why = self.describe(e);
-                        for d in self.topology.destinations.iter_mut().filter(|d| d.id == id) {
-                            d.refused.insert(why.clone());
-                        }
-                    }
-                    return compiled;
-                }
-                Err(errors) => errors,
+            let (compiled, errors) = match self.compile_routes() {
+                Ok((compiled, errors)) => (Some(compiled), errors),
+                Err(errors) => (None, errors),
             };
             for e in errors {
-                let faulty: HashSet<SourceId> = (self.topology.routes.iter().enumerate())
-                    .filter(|(i, r)| e.route == Some(*i) || e.pipeline == Some(r.pipeline))
-                    .map(|(_, r)| r.source)
-                    .collect();
-                let why = self.describe(e);
-                assert!(!faulty.is_empty(), "a compile error names its route or pipeline: {why}");
-                for s in self.topology.sources.iter_mut().filter(|s| faulty.contains(&s.id)) {
-                    s.refused.insert(why.clone());
-                }
+                let why = self.describe(e.clone());
+                self.refuse(&self.to_validation_error(e), &why);
             }
+            if let Some(compiled) = compiled {
+                return compiled;
+            }
+            let routes = self.topology.routes.len();
             self.drop_refused_routes();
+            assert!(
+                self.topology.routes.len() < routes,
+                "a compile error names its route or pipeline"
+            );
+        }
+    }
+
+    /// Refuses, because of `why`, each source and destination that `e` affects: the one it is about, or the sources
+    /// that feed its route or pipeline.
+    fn refuse(&mut self, e: &ValidationError, why: &str) {
+        let topology = &mut self.topology;
+        let feeds = |s: &crate::io::settings::SourceConfig| {
+            (topology.routes.iter().filter(|r| r.source == s.id))
+                .any(|r| e.is_about("routes", &r.id) || e.is_in_pipeline(&self.pipeline_ids[r.pipeline]))
+        };
+        for s in (topology.sources.iter_mut()).filter(|s| e.is_about("sources", &s.name) || feeds(s)) {
+            s.refused.insert(why.to_string());
+        }
+        for d in (topology.destinations.iter_mut()).filter(|d| e.is_about("destinations", &d.name)) {
+            d.refused.insert(why.to_string());
         }
     }
 
