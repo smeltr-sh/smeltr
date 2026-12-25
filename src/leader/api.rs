@@ -404,8 +404,8 @@ fn area_configuration() -> Routes<AppState> {
                  patterns and schemas. To replace one of those lists, start from the one here \
                  and change it. Samples and tests are not included. If a file cannot be read, \
                  the answer is 500. `errors` then names the file, and `config` has what is in \
-                 the other files. Do not send an incomplete list back, because the objects \
-                 missing from it are removed.",
+                 the other files. Do not send an incomplete list back, as any missing objects \
+                 will be removed.",
                 config::get_config,
             ),
         )
@@ -415,10 +415,11 @@ fn area_configuration() -> Routes<AppState> {
                 "List an area's configuration files that cannot be read",
                 "Leave out `branch` to read main. Set `at` to read a specific commit. For a \
                  worker group, the list includes the files of `shared`. `why` says what is \
-                 wrong with a file. Its `path` starts with its area: `shared/`, or `groups/` \
-                 and the worker group's ID. To read or repair the file, send that area and the \
-                 rest of the path to `/api/areas/{area}/files/{path}`. You can delete the file \
-                 only if its `deletable` is true.",
+                 wrong with a file. Its `path` starts with `shared/`, or with `groups/` and the \
+                 worker group's ID. To read or repair the file, use \
+                 `/api/areas/{area}/files/{path}`. For `groups/east/pipelines/broken.json`, \
+                 `area` is `east` and `path` is `pipelines/broken.json`. You can delete the \
+                 file only if `deletable` is true.",
                 config::get_unreadable,
             ),
         )
@@ -441,7 +442,7 @@ fn area_configuration() -> Routes<AppState> {
             Methods::new().put(
                 "Replace an area's destinations on a branch",
                 "Name a work branch in `branch`. Main cannot be edited directly. Send every \
-                 destination that the area should have, because one that you leave out is \
+                 destination that the area should have; any omitted destinations will be \
                  removed. Start from `config.destinations` in `GET /api/areas/{area}`. The save \
                  goes through even if it breaks something, and `errors` then says what is \
                  broken.",
@@ -453,9 +454,9 @@ fn area_configuration() -> Routes<AppState> {
             Methods::new().put(
                 "Replace an area's grok patterns on a branch",
                 "Name a work branch in `branch`. Main cannot be edited directly. Send every \
-                 pattern that the area should have, because one that you leave out is removed. \
-                 Start from `config.grokPatterns` in `GET /api/areas/{area}`. The save goes \
-                 through even if it breaks something, and `errors` then says what is broken.",
+                 pattern that the area should have; any omitted patterns will be removed. Start \
+                 from `config.grokPatterns` in `GET /api/areas/{area}`. The save goes through \
+                 even if it breaks something, and `errors` then says what is broken.",
                 config::put_grok_patterns,
             ),
         )
@@ -464,8 +465,9 @@ fn area_configuration() -> Routes<AppState> {
             Methods::new().put(
                 "Replace an area's schemas on a branch",
                 "Name a work branch in `branch`. Main cannot be edited directly. Send every \
-                 schema that the area should have, with all its fields, because one that you \
-                 leave out is removed. Start from `config.schemas` in `GET /api/areas/{area}`.",
+                 schema that the area should have, including all its fields; any omitted \
+                 schemas will be removed. Start from `config.schemas` in `GET \
+                 /api/areas/{area}`.",
                 config::put_schemas,
             ),
         )
@@ -474,11 +476,11 @@ fn area_configuration() -> Routes<AppState> {
             Methods::new().put(
                 "Replace an area's lookup tables on a branch",
                 "Name a work branch in `branch`. Main cannot be edited directly. Send every \
-                 table that the area should have, because one that you leave out is removed. \
-                 Start from `config.lookupTables` in `GET /api/areas/{area}`. To replace the \
-                 rows of a `csv` table, send the file's whole text in `contents`. For a new \
-                 `csv` table, also set `path` to an empty string. To use a file you uploaded, \
-                 set `path` to the path that `POST /api/areas/{area}/lookups/upload` returns.",
+                 table that the area should have; any omitted tables will be removed. Start \
+                 from `config.lookupTables` in `GET /api/areas/{area}`. To replace the rows of \
+                 a `csv` table, send the entire file text in `contents`. For a new `csv` \
+                 table, also set `path` to an empty string. To use a file you uploaded, set \
+                 `path` to the path that `POST /api/areas/{area}/lookups/upload` returns.",
                 config::put_lookup_tables,
             ),
         )
@@ -542,9 +544,14 @@ fn area_configuration() -> Routes<AppState> {
                  If the pipeline cannot run, the answer is 422, and `stage` says where it \
                  stopped. A record can fail a step even when the request succeeds, so check \
                  `exceptions`. To check a test, set `test` to the ID of one of the pipeline's \
-                 tests over this sample. `verdict.passed` then says whether it passes. Leave \
-                 out `after_dot`, `as_sample` and `capture_filter`, which are for the pipeline \
-                 editor.",
+                 tests over this sample. `verdict.passed` then says whether it passes. To get \
+                 only some rows, set `filter` to a condition on the output, such as \
+                 `status >= 500`. To see which steps changed each field, set `attribution` to \
+                 true and read `steps` in each row. `droppedBy` then names the step that dropped \
+                 the record. To include the internal fields, whose names start with `__`, set \
+                 `show_internal` to true. To list every field the pipeline can write, with its \
+                 type, set `dictionary` to true. That answer is large. Leave out `after_dot`, \
+                 `as_sample` and `capture_filter`, which are for the pipeline editor.",
                 preview::preview,
             ),
         )
@@ -560,7 +567,9 @@ fn area_configuration() -> Routes<AppState> {
                  lists the routes that take the record. `through` says what each route's \
                  pipeline wrote, and which destinations it goes to. Look up a route's number in \
                  `route_ids`, counted from 0, and a destination's in `destination_names`. \
-                 `unmatched` says what happens to a record that no route takes.",
+                 `unmatched` says what happens to a record that no route takes. To check a test, \
+                 set `test` to the ID of a test over this sample that has no `pipeline`. \
+                 `verdict.passed` then says whether it passes.",
                 preview::route_preview,
             ),
         )
@@ -1009,9 +1018,9 @@ fn fleet_configuration() -> Routes<AppState> {
                     "Create a worker group on a branch",
                     "Name a work branch in `branch`. Main cannot be edited directly. \
                      Deploy the branch to start using the group. `hue` is the group's \
-                     map color, in degrees. Leave it out to get one of 12 default \
-                     colors, one that no other group has, while any are left. An ID \
-                     that is already taken is refused with 409.",
+                     map color, from 0 to 359 degrees. Leave it out to get one of 12 \
+                     default colors, one that no other group has, while any are left. \
+                     An ID that is already taken is refused with 409.",
                     worker_groups::create_worker_group,
                 ),
         )
@@ -1037,9 +1046,9 @@ fn fleet_configuration() -> Routes<AppState> {
             "/api/worker-groups/{id}/hue",
             Methods::new().put(
                 "Change a worker group's map color",
-                "The change applies at once, without a branch or a deploy. `hue` is in \
-                 degrees. Use `shared` as the ID to change the color of the shared \
-                 area.",
+                "The change applies at once, without a branch or a deploy. `hue` is \
+                 from 0 to 359 degrees. Use `shared` as the ID to change the color of \
+                 the shared area.",
                 worker_groups::set_group_hue,
             ),
         )

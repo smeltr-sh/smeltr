@@ -553,6 +553,7 @@ export const LIMITS = {
   kafkaLz4Level: { min: 0, max: 12, default: 0 },
   parquetGzipLevel: { min: 1, max: 9, default: 6 },
   parquetZstdLevel: { min: 1, max: 22, default: 1 },
+  templatePriority: { min: 0, max: 4294967295, default: 1000 },
   maxBulkBytes: { min: 64 * 1024, max: 100 * 1024 * 1024, default: 5 * 1024 * 1024 },
   maxRequestBytes: { min: 4 * 1024, max: 100 * 1024 * 1024, default: 1024 * 1024 },
   /** An HTTP destination's `maxRequestBytes` (`HttpRequestBytes`): one whole batch by default. */
@@ -663,6 +664,12 @@ export type DestinationSettings =
       sniff?: boolean;
       /** The node attribute naming a node's zone. Only with `sniff`; absent is `zone`. */
       zoneAttribute?: string;
+      /** Whether a worker creates the data streams it writes to. Only with `create`. */
+      autoCreate?: boolean;
+      /** The admin's component templates each created index template lists. Only with `autoCreate`. */
+      componentTemplates?: string[];
+      /** Only with `autoCreate`. */
+      templatePriority?: number;
     })
   | (TlsDto & {
       id: string;
@@ -823,11 +830,14 @@ export type DestinationSettings =
     } & OtherKeys);
 
 /** Whether a table destination creates its missing table, adds the record's new fields to it as columns, and
- * maintains it after each commit. Absent is on: the config names one only to turn it off. */
+ * maintains it after each commit. Absent is on, except that `maintainTable` is off by default for a
+ * table in S3 Tables (`iceberg.ts`, `inS3Tables`). */
 export interface TableChanges {
   autoCreate?: boolean;
   evolveSchema?: boolean;
   maintainTable?: boolean;
+  /** How much sorted data one merge takes. If absent, the worker sizes it based on available memory. */
+  sortedFileClusterBytes?: ByteCount;
 }
 
 /** What a destination that writes the route's record type writes of an object's other keys, the keys an open
@@ -1498,8 +1508,9 @@ export function needsBranch(current: string, method: string | undefined): boolea
 
 /** How a write asks which branch to go to when the editor is on `main` (W1).
  * The shell registers this once; a write that finds nobody registered is
- * refused rather than moved somewhere nobody chose. Answering `null` is the
- * writer changing their mind, and the write does not happen. */
+ * refused rather than moved somewhere nobody chose. Answering `null` refuses
+ * the write, as when the writer chooses not to save or the prompt is already
+ * open for another write. */
 let askForBranch: ((suggested: string) => Promise<string | null>) | null = null;
 
 export function onBranchNeeded(ask: (suggested: string) => Promise<string | null>) {
@@ -1521,7 +1532,7 @@ async function branchFor(what: string): Promise<string> {
 }
 
 /** What a write refused for want of a branch answers. Not a failure: nothing
- * broke, and the writer is the one who said no. */
+ * broke, and the writer can save again. */
 function noBranchChosen<T>(): T {
   return {
     ok: false,
@@ -2452,6 +2463,8 @@ export interface PreviewResult {
   missing?: MissingField[];
   /** The fields the rows show to be worth a bloom filter. Absent where the pipeline sets its own. */
   bloom_filters?: string[];
+  /** The text fields with no Elasticsearch type in a schema that have a value in the rows too long to search there. */
+  long_text?: string[];
   /** Answers `PreviewRequest.asSample`. */
   as_sample?: CaptureBatchDto;
 }
@@ -5155,6 +5168,8 @@ export type ConnectionsResponse = {
   drawnIn: string[];
   /** Whether any destination in `downstream` is an Iceberg one. */
   iceberg: boolean;
+  /** Whether any destination in `downstream` creates Elasticsearch data streams. */
+  dataStreams: boolean;
 };
 
 /** The section of an area's path that holds each kind of object. */

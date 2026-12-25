@@ -42,44 +42,26 @@ pub(crate) async fn put_sender_fields(
     };
     marking
         .write(state, actor, move |marks, m, _, _| {
+            let refuse = |why: String| Err(Refusal::invalid(format!("source {} in {}: {why}", m.source, m.group)));
+            let kept = edits.locked.as_deref().unwrap_or_default();
             if edits.added.len() > ADDED_FIELDS {
-                return Err(Refusal::invalid(format!(
-                    "source {} in {}: at most {ADDED_FIELDS} fields can be added",
-                    m.source, m.group
-                )));
+                return refuse(format!("at most {ADDED_FIELDS} fields can be added"));
             }
             if edits.unchecked.len() > LISTED_FIELDS {
-                return Err(Refusal::invalid(format!(
-                    "source {} in {}: at most {LISTED_FIELDS} fields can be left unwatched",
-                    m.source, m.group
-                )));
+                return refuse(format!("at most {LISTED_FIELDS} fields can be left unwatched"));
             }
-            if edits.locked.as_ref().is_some_and(|kept| kept.len() > LISTED_FIELDS) {
-                return Err(Refusal::invalid(format!(
-                    "source {} in {}: at most {LISTED_FIELDS} fields can be kept watched",
-                    m.source, m.group
-                )));
+            if kept.len() > LISTED_FIELDS {
+                return refuse(format!("at most {LISTED_FIELDS} fields can be kept watched"));
             }
             let longest = crate::heartbeat::STREAM_NAME_LEN;
-            if edits
-                .added
-                .iter()
-                .chain(&edits.unchecked)
-                .chain(edits.locked.iter().flatten())
-                .any(|name| name.len() > longest)
-            {
-                return Err(Refusal::invalid(format!(
-                    "source {} in {}: a field's name is at most {longest} bytes",
-                    m.source, m.group
-                )));
+            let mut named = edits.added.iter().chain(&edits.unchecked).chain(kept);
+            if named.any(|name| name.len() > longest) {
+                return refuse(format!("a field's name is at most {longest} bytes"));
             }
             for name in &edits.added {
-                crate::plan::tree::parse_name(name).map_err(|e| {
-                    Refusal::invalid(format!(
-                        "source {} in {}: {name:?} is not a field name: {e}",
-                        m.source, m.group
-                    ))
-                })?;
+                if let Err(e) = crate::plan::tree::parse_name(name) {
+                    return refuse(format!("{name:?} is not a field name: {e}"));
+                }
             }
             marks
                 .fields

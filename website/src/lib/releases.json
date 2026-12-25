@@ -39,7 +39,7 @@
             "prs": [1627, 1633]
           },
           {
-            "text": "If Smeltr maintains your Iceberg tables, grant the destination read access to their data files before upgrading, or turn off maintain table. Skip this step for Amazon S3 Tables, which manages its own maintenance. With maintain table on, the destination now compacts small files, which reads the data files. Without read access, compaction fails and the destination logs a warning.",
+            "text": "If Smeltr maintains your Iceberg tables, grant the destination read access to their data files before upgrading, or turn off maintain table. Skip this step for an Amazon S3 Tables destination that leaves maintain table off, which is the default. With maintain table on, the destination now compacts small files, which reads the data files. Without read access, compaction fails and the destination logs a warning.",
             "prs": [1640]
           },
           {
@@ -59,8 +59,16 @@
             "prs": [1714]
           },
           {
+            "text": "Editors and scripts that change a source's warning settings: deploy the source before picking its warning preset, choosing its sender fields, or resetting its history. The leader now refuses these changes with 404 if the source is not deployed. Before, it saved them, even for a source that did not exist.",
+            "prs": [1849]
+          },
+          {
             "text": "Scripts that send `POST /api/branches/{name}/close` or `POST /api/branches/{name}/deploy`: before you upgrade, check what they send as the body. Send either the JSON that the route takes, with the header `Content-Type: application/json`, or no body and no `Content-Type` header. With curl, `curl -X POST` without `-d` sends no body. The leader now refuses any other body. Before, it ignored a body it could not read.",
             "prs": [1714]
+          },
+          {
+            "text": "Scripts that set a worker group's map color: before you upgrade, check that they send `hue` as a number from 0 to 359, and an ID that is a worker group or `shared`. The leader now refuses a higher number, and an ID that is neither `shared` nor a worker group on any branch. Before, it saved both.",
+            "prs": [1858]
           },
           {
             "text": "Scripts that read `GET /api/health`: before you upgrade, change them to read `GET /api/workers`. Each worker there lists its own `threads`, and the response has `silentAfterMs` too. After the upgrade, `GET /api/health` still answers 200, but it no longer lists worker threads.",
@@ -169,6 +177,10 @@
         "title": "Sources and destinations",
         "items": [
           {
+            "text": "Turn on auto-create on an Elasticsearch destination to create data streams from your pipelines. Smeltr creates an index template for each one, with the field types from your pipelines and schemas. To set an ILM policy, name your own component templates on the destination. Auto-create is off by default. The pipeline editor warns when a text value is too long to search.",
+            "prs": [1871, 1883]
+          },
+          {
             "text": "A Kafka source's or destination's certificate field now says when a certificate has an ML-DSA key. Choose another certificate before you deploy: a Kafka source or destination does not open with one.",
             "prs": [1670]
           },
@@ -253,15 +265,15 @@
             "prs": [1618]
           },
           {
-            "text": "Iceberg and Delta destinations now have a maintain table switch under Advanced. It's on by default. Smeltr assigns one worker in the group to maintain each table. Turn it off if another tool maintains the table. Smeltr then stops expiring Iceberg snapshots and deleting old Delta log entries. It also stops compacting small files and removing orphan files in either kind of table.",
-            "prs": [1621, 1640]
+            "text": "Iceberg and Delta destinations now have a maintain table switch under Advanced. It's on by default, except for Amazon S3 Tables, which manages its own maintenance. Smeltr assigns one worker in the group to maintain each table. Turn it off if another tool maintains the table. Smeltr then stops expiring Iceberg snapshots and deleting old Delta log entries. It also stops compacting small files and removing orphan files in either kind of table.",
+            "prs": [1621, 1640, 1868]
           },
           {
             "text": "An Iceberg destination now expires all the snapshots that are due together, in one commit. A table it creates now sets `write.metadata.delete-after-commit.enabled` to `true`. With maintain table on, it logs once when a table it opens does not set it.",
             "prs": [1625]
           },
           {
-            "text": "An Iceberg destination with maintain table on now removes a table's orphan files once a day. Those are the files under its data and metadata locations that are older than 3 days and that the table no longer uses. These include old metadata files the table no longer lists. Files that only expired snapshots used are now deleted this way, not when the snapshots expire. The destination never maintains a table in S3 Tables.",
+            "text": "An Iceberg destination with maintain table on now removes a table's orphan files once a day. Those are the files under its data and metadata locations that are older than 3 days and that the table no longer uses. These include old metadata files the table no longer lists. Files that only expired snapshots used are now deleted this way, not when the snapshots expire.",
             "prs": [1627]
           },
           {
@@ -273,12 +285,16 @@
             "prs": [1640, 1693, 1798]
           },
           {
+            "text": "If your destinations fall behind after the upgrade, give more memory to each worker that has an Iceberg or Delta destination with maintain table on. These workers now allocate half of the shared memory to table maintenance, such as compacting small files. On every other worker, destinations still share all of the memory.",
+            "prs": [1868]
+          },
+          {
             "text": "An Iceberg destination now counts distinct values in up to 100 of the table's top-level columns, in table order. It skips structs, lists, maps, variants, geometries and geographies. Every commit adds its rows to the counts in the table's statistics, where a query engine can read them to plan queries. If a table already holds rows, recompute its statistics once with your query engine. In Trino, run `ANALYZE`. Smeltr logs a warning when a table needs this. To stop counting, turn off count distinct values.",
             "prs": [1693]
           },
           {
-            "text": "An Iceberg destination now sorts each file it writes by the table's sort order. This can let a query engine read less when it filters on the first column of the order. Compaction merges sorted files into larger sorted files. It also sorts small files that are not in the table's current sort order. It leaves full-size files as they are until more than 5% of their rows are deleted. To set the order in Trino, use the `sorted_by` table property. Before, the destination ignored the sort order.",
-            "prs": [1737, 1762, 1798]
+            "text": "An Iceberg destination now sorts each file it writes by the table's sort order. This can let a query engine read less when it filters on the first column of the order. Compaction merges sorted files into larger sorted files. When one merge writes several files, their rows are in order from one file to the next, which can let a query engine skip whole files. To let a query engine skip more files, raise the destination's `sorted file cluster size`. Compaction also sorts small files that are not in the table's current sort order. It leaves full-size files as they are until more than 5% of their rows are deleted. To set the order in Trino, use the `sorted_by` table property. Before, the destination ignored the sort order.",
+            "prs": [1737, 1762, 1798, 1869]
           },
           {
             "text": "A pipeline can now set the sort order of the Iceberg tables it writes. Set `__destination.sortOrder` to the columns that most of your queries filter on, the most important first, such as `[\"host\", \"time\"]`. Smeltr sets the order on each table it creates. An existing table gets the order only if evolve schema is on and the table never had one. Before, you had to set the order with another tool.",
@@ -463,6 +479,10 @@
           {
             "text": "A Delta destination can now open a table whose checkpoint has a footer larger than 64 KiB. A table with hundreds of columns can have one. Before, the destination failed with the error `Parquet file too small`.",
             "prs": [1737]
+          },
+          {
+            "text": "Delta and Iceberg destinations now leave a table unchanged when they cannot write a partition column's type. An Iceberg destination also leaves a table unchanged when it cannot use the table's data or metadata location. Before, these destinations could add columns for new record fields before refusing the table.",
+            "prs": [1852, 1862, 1876]
           },
           {
             "text": "You can now choose Stop while Run waits for a slow query in a PostgreSQL or MySQL source's form. The worker then asks the database to cancel the query. The form keeps the columns the worker found, and you can change the query and run it again. If you do not choose Stop, Run waits up to 5 minutes for a row. Before, the form could keep waiting until you closed it.",

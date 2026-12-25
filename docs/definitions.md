@@ -25,6 +25,7 @@ flowchart LR
 | stream | The bytes a source receives over one connection or from one object, before they are framed into payloads, and the bytes a destination sends, once its payloads are framed. |
 | payload | The bytes of one thing outside smeltr: a Kafka message's value, or one line of an object in storage. A source hands over the payloads it received, and transform decodes them into records. Transform encodes records into the payloads a destination sends. A source and a destination change nothing within a payload. A received payload is a value in the batch's payload column, the field `__source.bytes`. |
 | source fields | The `__source` fields of a record: where it came from. Such as its topic, partition, offset and headers, and the payload column, `__source.bytes`. |
+| sorted file cluster | The files that one merge of a compaction writes, with their rows in the table's sort order within each file and from one file to the next. |
 
 ## What is done to data
 
@@ -74,8 +75,8 @@ The five stages a batch passes through, as [runtime stages](architecture/runtime
 
 | name | what it is |
 |---|---|
-| memory bank | The memory that one stage's sources or queues share: one bank for sources, one for egress queues. A worker sizes each bank to the memory it may use when a deployment starts. Each source or queue borrows only from its own stage's bank, so a source waits only on its reader and a queue only on its destination. |
-| memory account | What one source, one source's ledger or one destination's egress queue holds: its reserve, plus whatever it borrows from its stage's memory bank. It waits when the bank has no room. A source gives its bytes back once its reader takes them, and a queue once its destination acknowledges them. A destination's queue takes what sending a delivery unit holds, such as the copies a Kafka destination's client keeps, with the delivery unit's rows, so a delivery unit is queued only with room for its own sending. |
+| memory bank | The memory that one stage's sources or queues share: one bank for sources, one for egress queues. Table maintenance has a third bank to itself. A worker sizes each bank to the memory it may use when a deployment starts. Each source or queue borrows only from its own stage's bank, so a source waits only on its reader and a queue only on its destination. |
+| memory account | What one source, one source's ledger, one destination's egress queue or table maintenance holds: its reserve, plus whatever it borrows from its memory bank. It waits when the bank has no room. A source gives its bytes back once its reader takes them, and a queue once its destination acknowledges them. A destination's queue takes what sending a delivery unit holds, such as the copies a Kafka destination's client keeps, with the delivery unit's rows, so a delivery unit is queued only with room for its own sending. |
 | share | The most a memory account may borrow now: an equal part of what may be borrowed from its memory bank, split among the accounts that want to borrow now. |
 | claim | A memory account's place in its bank's line for room past its reserve, taken when it was refused that room, and the room it is then granted. Claims are served oldest first, each whole. |
 | turn | The one grant at a time that may grow into its account's reserve holds the reserve's turn until it is done growing; a grant taken whole holds none. |

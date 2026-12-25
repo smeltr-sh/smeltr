@@ -88,9 +88,7 @@
       if (read) ticksForm.adopt(read);
       return read;
     });
-    listWorkerGroups()
-      .then((result) => (groupNames = result.groups.map((g) => g.id)))
-      .catch(reported);
+    listWorkerGroups().then((result) => (groupNames = result.groups.map((g) => g.id)));
   });
 
   const mailOn = $derived(settings?.mail?.enabled ?? false);
@@ -115,8 +113,6 @@
     busy = true;
     try {
       answer(await putAlertMail(mailSent()), mailForm);
-    } catch (e) {
-      reported(e);
     } finally {
       busy = false;
     }
@@ -129,8 +125,6 @@
     try {
       const { passwordSet: _, ...mail } = settings.mail;
       answer(await putAlertMail({ ...mail, enabled: false }), mailForm);
-    } catch (e) {
-      reported(e);
     } finally {
       busy = false;
     }
@@ -148,9 +142,6 @@
     busy = true;
     try {
       return answer(await putAlertChannels(channels), ticksForm);
-    } catch (e) {
-      reported(e);
-      return false;
     } finally {
       busy = false;
     }

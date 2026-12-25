@@ -242,7 +242,6 @@ impl Lake {
             runtime: objects::runtime().unwrap(),
             stall_after: Duration::from_secs(5),
             memory: MemoryBank::new(1 << 28).open(RESERVE),
-            room: None,
         };
         let uuid = self.change(|table| table.table_uuid.clone());
         let location = self.committer.fit.location.clone();

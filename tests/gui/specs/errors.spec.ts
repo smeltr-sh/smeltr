@@ -1,6 +1,6 @@
 // What a person sees when the leader refuses or fails: the error bar under the nav, a link from it to the step or
 // field that holds an error, and the popup a failed deploy opens first (`docs/gui-design.md`, "Errors").
-import { test, expect, goto } from '../fleet';
+import { test, expect, goto, signInThroughGui, ADMIN_PASSWORD } from '../fleet';
 import type { Page } from '@playwright/test';
 import { openRowMenu } from '../moves/admin';
 import { openSettings, pill, pillDests } from '../moves/routes';
@@ -361,4 +361,70 @@ test('a page whose readings are refused asks again no sooner than a fresh one wo
   await expect.poll(() => reads).toBeGreaterThan(0);
   await admin.waitForTimeout(POLL_WATCHED_MS);
   expect(reads).toBeLessThanOrEqual(2);
+});
+
+test('a failed request no page caught is in the error bar once, and throws nothing on the page', async ({
+  admin,
+  leader,
+}) => {
+  const threw: string[] = [];
+  admin.on('pageerror', (e) => threw.push(e.message));
+  await admin.route('**/api/certificates', (r) =>
+    r.fulfill({ status: 500, json: { error: 'the store could not be read' } }),
+  );
+
+  await goto(admin, leader, '#/admin/certificates');
+  await expect(errorBar(admin).getByRole('alert')).toHaveCount(1);
+  await expect(errorBar(admin)).toContainText('the store could not be read');
+  await expect(admin.getByText('Loading…')).toBeHidden();
+  expect(threw).toEqual([]);
+});
+
+test('an error in a page that nothing caught is in the error bar, and still thrown on the page', async ({
+  admin,
+  leader,
+}) => {
+  const threw: string[] = [];
+  admin.on('pageerror', (e) => threw.push(e.message));
+  // An answer that is JSON but holds no list, which the page fails to read.
+  await admin.route('**/api/certificates', (r) => r.fulfill({ json: null }));
+
+  await goto(admin, leader, '#/admin/certificates');
+  await expect(errorBar(admin).getByRole('alert')).toHaveCount(1);
+  await expect(errorBar(admin)).toContainText('Cannot read properties of null');
+  await expect(admin.getByText('Loading…')).toBeHidden();
+  await expect.poll(() => threw).toHaveLength(1);
+});
+
+test('an error in the reload after a group is renamed is in the error bar', async ({
+  admin,
+  leader,
+}) => {
+  await goto(admin, leader, '#/admin/groups');
+  await openRowMenu(admin, 'More actions for default');
+  await admin.getByRole('button', { name: 'Rename', exact: true }).click();
+  await admin.getByLabel('Name', { exact: true }).fill('Default fleet');
+  // An answer that is JSON but holds no codes, which the page fails to read.
+  await admin.route('**/api/enrollment-codes', (r) => r.fulfill({ json: null }));
+  await admin.getByRole('button', { name: 'Save name' }).click();
+
+  // The form the save's own error shows in has closed.
+  await expect(admin.getByRole('button', { name: 'Save name' })).toBeHidden();
+  await expect(errorBar(admin)).toContainText('Cannot read properties of null');
+});
+
+test('a sign-out the leader does not answer signs out, and leaves no error behind', async ({
+  admin,
+  leader,
+}) => {
+  await admin.route('**/api/auth/session', (r) =>
+    r.request().method() === 'DELETE' ? r.abort() : r.fallback(),
+  );
+  await admin.getByRole('button', { name: /^signed in as / }).click();
+  await admin.getByRole('button', { name: 'Sign out' }).click();
+  await expect(admin.getByRole('heading', { name: 'Sign in to smeltr' })).toBeVisible();
+
+  await signInThroughGui(admin, leader.username, ADMIN_PASSWORD);
+  await expect(admin.getByRole('button', { name: /^signed in as / })).toBeVisible();
+  await expect(errorBar(admin)).toBeHidden();
 });

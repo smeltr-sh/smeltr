@@ -1100,6 +1100,16 @@
               }
             ]
           },
+          "sortedFileClusterBytes": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnswerSortedFileClusterBytes"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "stallAfterSecs": {
             "$ref": "#/components/schemas/AnswerStallAfter"
           },
@@ -1602,11 +1612,20 @@
               }
             ]
           },
+          "autoCreate": {
+            "type": "boolean"
+          },
           "certificate": {
             "type": [
               "string",
               "null"
             ]
+          },
+          "componentTemplates": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "compression": {
             "$ref": "#/components/schemas/AnswerCompressionDto"
@@ -1650,6 +1669,14 @@
           },
           "stallAfterSecs": {
             "$ref": "#/components/schemas/AnswerStallAfter"
+          },
+          "templatePriority": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "trustPublic": {
             "type": [
@@ -2850,7 +2877,10 @@
             "$ref": "#/components/schemas/AnswerInFlight"
           },
           "maintainTable": {
-            "type": "boolean"
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "maxObjectBytes": {
             "$ref": "#/components/schemas/AnswerObjectBytes"
@@ -2924,6 +2954,16 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "sortedFileClusterBytes": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnswerSortedFileClusterBytes"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "stallAfterSecs": {
@@ -8144,6 +8184,9 @@
         ],
         "type": "string"
       },
+      "AnswerSortedFileClusterBytes": {
+        "type": "string"
+      },
       "AnswerSourceDto": {
         "oneOf": [
           {
@@ -11195,6 +11238,16 @@
               }
             ]
           },
+          "sortedFileClusterBytes": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SortedFileClusterBytes"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "stallAfterSecs": {
             "$ref": "#/components/schemas/StallAfter"
           },
@@ -11527,11 +11580,20 @@
               }
             ]
           },
+          "autoCreate": {
+            "type": "boolean"
+          },
           "certificate": {
             "type": [
               "string",
               "null"
             ]
+          },
+          "componentTemplates": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "compression": {
             "$ref": "#/components/schemas/CompressionDto"
@@ -11575,6 +11637,14 @@
           },
           "stallAfterSecs": {
             "$ref": "#/components/schemas/StallAfter"
+          },
+          "templatePriority": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "trustPublic": {
             "type": [
@@ -12273,7 +12343,10 @@
             "$ref": "#/components/schemas/InFlight"
           },
           "maintainTable": {
-            "type": "boolean"
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "maxObjectBytes": {
             "$ref": "#/components/schemas/ObjectBytes"
@@ -12347,6 +12420,16 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "sortedFileClusterBytes": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SortedFileClusterBytes"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "stallAfterSecs": {
@@ -15975,6 +16058,9 @@
         ],
         "type": "string"
       },
+      "SortedFileClusterBytes": {
+        "type": "string"
+      },
       "SourceDto": {
         "oneOf": [
           {
@@ -17578,7 +17664,7 @@
   "paths": {
     "/api/areas/{area}": {
       "get": {
-        "description": "Leave out `branch` to read main. Set `at` to read a specific commit. `config` has the area's sources, routes, pipelines, destinations, lookup tables, grok patterns and schemas. To replace one of those lists, start from the one here and change it. Samples and tests are not included. If a file cannot be read, the answer is 500. `errors` then names the file, and `config` has what is in the other files. Do not send an incomplete list back, because the objects missing from it are removed.",
+        "description": "Leave out `branch` to read main. Set `at` to read a specific commit. `config` has the area's sources, routes, pipelines, destinations, lookup tables, grok patterns and schemas. To replace one of those lists, start from the one here and change it. Samples and tests are not included. If a file cannot be read, the answer is 500. `errors` then names the file, and `config` has what is in the other files. Do not send an incomplete list back, as any missing objects will be removed.",
         "parameters": [
           {
             "in": "path",
@@ -17712,7 +17798,7 @@
     },
     "/api/areas/{area}/destinations": {
       "put": {
-        "description": "Name a work branch in `branch`. Main cannot be edited directly. Send every destination that the area should have, because one that you leave out is removed. Start from `config.destinations` in `GET /api/areas/{area}`. The save goes through even if it breaks something, and `errors` then says what is broken.",
+        "description": "Name a work branch in `branch`. Main cannot be edited directly. Send every destination that the area should have; any omitted destinations will be removed. Start from `config.destinations` in `GET /api/areas/{area}`. The save goes through even if it breaks something, and `errors` then says what is broken.",
         "parameters": [
           {
             "in": "path",
@@ -17855,7 +17941,7 @@
     },
     "/api/areas/{area}/grok-patterns": {
       "put": {
-        "description": "Name a work branch in `branch`. Main cannot be edited directly. Send every pattern that the area should have, because one that you leave out is removed. Start from `config.grokPatterns` in `GET /api/areas/{area}`. The save goes through even if it breaks something, and `errors` then says what is broken.",
+        "description": "Name a work branch in `branch`. Main cannot be edited directly. Send every pattern that the area should have; any omitted patterns will be removed. Start from `config.grokPatterns` in `GET /api/areas/{area}`. The save goes through even if it breaks something, and `errors` then says what is broken.",
         "parameters": [
           {
             "in": "path",
@@ -18169,7 +18255,7 @@
     },
     "/api/areas/{area}/lookups": {
       "put": {
-        "description": "Name a work branch in `branch`. Main cannot be edited directly. Send every table that the area should have, because one that you leave out is removed. Start from `config.lookupTables` in `GET /api/areas/{area}`. To replace the rows of a `csv` table, send the file's whole text in `contents`. For a new `csv` table, also set `path` to an empty string. To use a file you uploaded, set `path` to the path that `POST /api/areas/{area}/lookups/upload` returns.",
+        "description": "Name a work branch in `branch`. Main cannot be edited directly. Send every table that the area should have; any omitted tables will be removed. Start from `config.lookupTables` in `GET /api/areas/{area}`. To replace the rows of a `csv` table, send the entire file text in `contents`. For a new `csv` table, also set `path` to an empty string. To use a file you uploaded, set `path` to the path that `POST /api/areas/{area}/lookups/upload` returns.",
         "parameters": [
           {
             "in": "path",
@@ -20508,7 +20594,7 @@
     },
     "/api/areas/{area}/preview/pipeline": {
       "post": {
-        "description": "Take `config` from `GET /api/areas/{area}`, make your changes, and send it as a JSON string. `pipeline` is the pipeline's ID. `sample` is the ID of a sample on the branch in `branch`, or on main if you leave `branch` out. To use records you captured instead, send the capture's session ID in `capture`. Each entry of `rows` is one output of the pipeline. `row` says which record it came from, counted from 0, and `json` is null if the pipeline dropped the record. If the pipeline cannot run, the answer is 422, and `stage` says where it stopped. A record can fail a step even when the request succeeds, so check `exceptions`. To check a test, set `test` to the ID of one of the pipeline's tests over this sample. `verdict.passed` then says whether it passes. Leave out `after_dot`, `as_sample` and `capture_filter`, which are for the pipeline editor.",
+        "description": "Take `config` from `GET /api/areas/{area}`, make your changes, and send it as a JSON string. `pipeline` is the pipeline's ID. `sample` is the ID of a sample on the branch in `branch`, or on main if you leave `branch` out. To use records you captured instead, send the capture's session ID in `capture`. Each entry of `rows` is one output of the pipeline. `row` says which record it came from, counted from 0, and `json` is null if the pipeline dropped the record. If the pipeline cannot run, the answer is 422, and `stage` says where it stopped. A record can fail a step even when the request succeeds, so check `exceptions`. To check a test, set `test` to the ID of one of the pipeline's tests over this sample. `verdict.passed` then says whether it passes. To get only some rows, set `filter` to a condition on the output, such as `status >= 500`. To see which steps changed each field, set `attribution` to true and read `steps` in each row. `droppedBy` then names the step that dropped the record. To include the internal fields, whose names start with `__`, set `show_internal` to true. To list every field the pipeline can write, with its type, set `dictionary` to true. That answer is large. Leave out `after_dot`, `as_sample` and `capture_filter`, which are for the pipeline editor.",
         "parameters": [
           {
             "in": "path",
@@ -20688,6 +20774,12 @@
                       },
                       "type": "array"
                     },
+                    "long_text": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
                     "missing": {
                       "items": {
                         "$ref": "#/components/schemas/AnswerMissing"
@@ -20837,6 +20929,12 @@
                       },
                       "type": "array"
                     },
+                    "long_text": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
                     "missing": {
                       "items": {
                         "$ref": "#/components/schemas/AnswerMissing"
@@ -20937,7 +21035,7 @@
     },
     "/api/areas/{area}/preview/routes": {
       "post": {
-        "description": "Take `config` from `GET /api/areas/{area}`, make your changes, and send it as a JSON string. `sample` is the ID of a sample on the branch in `branch`, or on main if you leave `branch` out. To use records you captured instead, send the capture's session ID in `capture`. If the sample does not say which source it is from, set `source` to a source's ID. In each entry of `rows`, `matched` lists the routes that take the record. `through` says what each route's pipeline wrote, and which destinations it goes to. Look up a route's number in `route_ids`, counted from 0, and a destination's in `destination_names`. `unmatched` says what happens to a record that no route takes.",
+        "description": "Take `config` from `GET /api/areas/{area}`, make your changes, and send it as a JSON string. `sample` is the ID of a sample on the branch in `branch`, or on main if you leave `branch` out. To use records you captured instead, send the capture's session ID in `capture`. If the sample does not say which source it is from, set `source` to a source's ID. In each entry of `rows`, `matched` lists the routes that take the record. `through` says what each route's pipeline wrote, and which destinations it goes to. Look up a route's number in `route_ids`, counted from 0, and a destination's in `destination_names`. `unmatched` says what happens to a record that no route takes. To check a test, set `test` to the ID of a test over this sample that has no `pipeline`. `verdict.passed` then says whether it passes.",
         "parameters": [
           {
             "in": "path",
@@ -22089,7 +22187,7 @@
     },
     "/api/areas/{area}/schemas": {
       "put": {
-        "description": "Name a work branch in `branch`. Main cannot be edited directly. Send every schema that the area should have, with all its fields, because one that you leave out is removed. Start from `config.schemas` in `GET /api/areas/{area}`.",
+        "description": "Name a work branch in `branch`. Main cannot be edited directly. Send every schema that the area should have, including all its fields; any omitted schemas will be removed. Start from `config.schemas` in `GET /api/areas/{area}`.",
         "parameters": [
           {
             "in": "path",
@@ -24893,7 +24991,7 @@
     },
     "/api/areas/{area}/unreadable": {
       "get": {
-        "description": "Leave out `branch` to read main. Set `at` to read a specific commit. For a worker group, the list includes the files of `shared`. `why` says what is wrong with a file. Its `path` starts with its area: `shared/`, or `groups/` and the worker group's ID. To read or repair the file, send that area and the rest of the path to `/api/areas/{area}/files/{path}`. You can delete the file only if its `deletable` is true.",
+        "description": "Leave out `branch` to read main. Set `at` to read a specific commit. For a worker group, the list includes the files of `shared`. `why` says what is wrong with a file. Its `path` starts with `shared/`, or with `groups/` and the worker group's ID. To read or repair the file, use `/api/areas/{area}/files/{path}`. For `groups/east/pipelines/broken.json`, `area` is `east` and `path` is `pipelines/broken.json`. You can delete the file only if `deletable` is true.",
         "parameters": [
           {
             "in": "path",
@@ -25063,6 +25161,9 @@
               "application/json": {
                 "schema": {
                   "properties": {
+                    "dataStreams": {
+                      "type": "boolean"
+                    },
                     "downstream": {
                       "items": {
                         "$ref": "#/components/schemas/AnswerConnected"
@@ -25107,7 +25208,8 @@
                     "downstream",
                     "groups",
                     "drawnIn",
-                    "iceberg"
+                    "iceberg",
+                    "dataStreams"
                   ],
                   "type": "object"
                 }
@@ -25120,6 +25222,9 @@
               "application/json": {
                 "schema": {
                   "properties": {
+                    "dataStreams": {
+                      "type": "boolean"
+                    },
                     "downstream": {
                       "items": {
                         "$ref": "#/components/schemas/AnswerConnected"
@@ -27393,7 +27498,7 @@
         "x-smeltr-query": "branch?: string, deployed?: boolean = false"
       },
       "post": {
-        "description": "Name a work branch in `branch`. Main cannot be edited directly. Deploy the branch to start using the group. `hue` is the group's map color, in degrees. Leave it out to get one of 12 default colors, one that no other group has, while any are left. An ID that is already taken is refused with 409.",
+        "description": "Name a work branch in `branch`. Main cannot be edited directly. Deploy the branch to start using the group. `hue` is the group's map color, from 0 to 359 degrees. Leave it out to get one of 12 default colors, one that no other group has, while any are left. An ID that is already taken is refused with 409.",
         "parameters": [
           {
             "in": "query",
@@ -27422,8 +27527,8 @@
                 "properties": {
                   "hue": {
                     "default": null,
-                    "format": "uint16",
-                    "maximum": 65535,
+                    "format": "int64",
+                    "maximum": 359,
                     "minimum": 0,
                     "type": [
                       "integer",
@@ -27825,7 +27930,7 @@
     },
     "/api/worker-groups/{id}/hue": {
       "put": {
-        "description": "The change applies at once, without a branch or a deploy. `hue` is in degrees. Use `shared` as the ID to change the color of the shared area.",
+        "description": "The change applies at once, without a branch or a deploy. `hue` is from 0 to 359 degrees. Use `shared` as the ID to change the color of the shared area.",
         "parameters": [
           {
             "in": "path",
@@ -27843,8 +27948,8 @@
                 "additionalProperties": false,
                 "properties": {
                   "hue": {
-                    "format": "uint16",
-                    "maximum": 65535,
+                    "format": "int64",
+                    "maximum": 359,
                     "minimum": 0,
                     "type": "integer"
                   }
