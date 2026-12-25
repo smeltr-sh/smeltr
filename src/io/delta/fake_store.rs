@@ -1,20 +1,22 @@
 //! The store the table tests write to and read from.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
+use futures_util::{StreamExt, TryStreamExt};
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMode,
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
 };
+
+use tokio_util::bytes::Bytes;
 
 use crate::sync::Mutex;
 
@@ -55,6 +57,22 @@ impl FakeStore {
             Some((left, then)) if left.try_update(Ordering::Relaxed, Ordering::Relaxed, one_less).is_err() => then,
             _ => &self.inner,
         }
+    }
+
+    /// Every object in the bucket, by its key.
+    pub(super) fn objects(&self) -> BTreeMap<String, Bytes> {
+        let all = async {
+            let listed: Vec<ObjectMeta> = self.inner.list(None).try_collect().await?;
+            let mut objects = BTreeMap::new();
+            for meta in listed {
+                let bytes = self.inner.get(&meta.location).await?.bytes().await?;
+                objects.insert(meta.location.to_string(), bytes);
+            }
+            Ok::<_, object_store::Error>(objects)
+        };
+        futures_util::FutureExt::now_or_never(all)
+            .expect("memory never waits")
+            .expect("every object it lists is there")
     }
 }
 
