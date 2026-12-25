@@ -345,6 +345,8 @@ fn a_write_that_cannot_blend_with_the_writes_before_it_is_refused() {
         "let l = []; l = [1]; if (length(_raw) > 2) { l = \"s\"; }",
         "let l = []; l = [1]; for (let i of [1]) { l = \"s\"; }",
         "let l = []; if (length(_raw) > 2) { l = [1]; if (length(_raw) > 3) { l = \"s\"; } }",
+        "if (length(_raw) > 2) { let l = []; l = [1]; l = \"s\"; }",
+        "let c = 0; while (c < 2) { c = c + 1; let l = []; l = [1]; l = \"s\"; }",
     ] {
         let e = err(vec![code(0, body)]);
         assert!(e.contains("`\"s\"` is str, not"), "{body}: {e}");
