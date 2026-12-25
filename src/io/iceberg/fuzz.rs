@@ -686,17 +686,17 @@ fn variant_tag(rng: &mut Rng, depth: usize) -> Tag<'static> {
 
 /// The variant `b` as `parquet_variant`'s reader writes what it reads of it: the type the spec holds each value in.
 fn spec_text(b: variant::Encoded) -> String {
-    let (metadata, value) = crate::io::parquet_variant::encode(b);
-    if parquet_variant::Variant::try_new(&metadata, &value).is_err() {
-        return read_variant(&metadata, &value);
-    }
     match variant::read(b) {
         Value::Null => "null".into(),
         Value::Bool(v) => v.to_string(),
         Value::I64(v) | Value::Duration(v) => v.to_string(),
         Value::F64(v) => format!("{v:?}"),
         Value::Str(s) => format!("{s:?}"),
-        Value::DateTime(v) => format!("ts:{v}"),
+        // A time, or its text if it is outside the times that `parquet_variant` reads.
+        Value::DateTime(_) => {
+            let (metadata, value) = crate::io::parquet_variant::encode(b);
+            read_variant(&metadata, &value)
+        }
         Value::Bytes(b) => format!("bin:{b:?}"),
         Value::Array(items) => format!("[{}]", items.map(spec_text).collect::<Vec<_>>().join(",")),
         Value::Object(entries) => {
@@ -1627,12 +1627,8 @@ fn shredded_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> 
             .map(|row| {
                 let doc = match kind {
                     0 => {
-                        // No sampled row holds a value the library cannot read: such a row would be left whole.
-                        let (key, value) = match row <= sampled {
-                            true => ("sampled", Tag::Bool(true)),
-                            false => ("later", variant_tag(rng, 2)),
-                        };
-                        let fields = [(key, Tag::I64(row)), ("value", value)];
+                        let key = if row <= sampled { "sampled" } else { "later" };
+                        let fields = [(key, Tag::I64(row)), ("value", variant_tag(rng, 2))];
                         encoded(&Tag::Object(fields.map(|(k, v)| (Cow::Borrowed(k), v)).into()))
                     }
                     1 => encoded(&Tag::Array(vec![Some(variant_tag(rng, 1))])),

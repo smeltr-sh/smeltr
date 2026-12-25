@@ -978,7 +978,7 @@ pub(crate) fn column_stats(metadata: &ParquetMetaData, column: usize, kind: Opti
 /// the bound. A string is cut to `length` code points. `None` when no key has bounds.
 ///
 /// A key has bounds when each of its values is an integer, a float, a time or a string, all of one type, and none is
-/// NaN. No key has bounds when the file has a variant that is not an object, or one kept whole.
+/// NaN. A variant that is not an object has no keys, so it does not change their bounds.
 pub(crate) fn variant_bounds(file: &ParquetMetaData, column: usize, length: usize) -> Option<(Vec<u8>, Vec<u8>)> {
     let schema = file.file_metadata().schema_descr();
     let metadata = schema.column(column);
@@ -999,18 +999,10 @@ pub(crate) fn variant_bounds(file: &ParquetMetaData, column: usize, length: usiz
         // The leaf before a typed one has the key's values of other types.
         let untyped = column_stats(file, typed - 1, None);
         let every_one_typed = untyped.nulls == Some(untyped.values);
-        // The objects' typed columns, just below the variant itself, are null for a variant that is not an object, and
-        // for one that `parquet_variant::shredded` could not read. That second kind may have the key, although its
-        // typed column is null.
-        let every_one_split = within.len() == 1
-            || file.row_groups().iter().all(|group| {
-                let levels = group.column(typed).definition_level_histogram();
-                levels.is_some_and(|levels| levels.values()[metadata.max_def_level() as usize] == 0)
-            });
         let Some((low, high)) = column_stats(file, typed, Some(&kind)).bounds else {
             continue;
         };
-        if every_one_typed && every_one_split {
+        if every_one_typed {
             let path = normalized_path(within);
             lows.extend(variant_bound(low, &kind, length, false).map(|low| (path.clone(), low)));
             highs.extend(variant_bound(high, &kind, length, true).map(|high| (path, high)));
@@ -1225,21 +1217,34 @@ pub(crate) mod tests {
         );
     }
 
-    /// The library that shreds cannot read a time past the year 262142. A variant with such a time is then kept whole
-    /// beside the typed columns, which lack some of the keys' values.
     #[test]
-    fn a_variant_kept_whole_beside_the_typed_columns_leaves_the_file_without_bounds() {
-        let mut far = Vec::new();
-        let open = variant::begin_object(&mut far);
-        variant::put_key(&mut far, "n");
-        variant::put_i64(&mut far, 1000);
-        variant::put_key(&mut far, "at");
-        variant::put_datetime(&mut far, i64::MAX);
-        variant::end(&mut far, open, 2);
-        let mut rows = encoded(&[r#"{"n": 1}"#; 5]);
-        assert!(bounds_of(&rows, 100, 16).is_some());
-        rows.push(far);
-        assert_eq!(bounds_of(&rows, 100, 16), None);
+    fn a_variant_that_is_not_an_object_leaves_the_keys_bounds() {
+        let sampled = [r#"{"n": 1}"#; 100];
+        for odd in ["7", "\"text\"", "[1]", "null"] {
+            let rows = encoded(&[&sampled[..], &[odd, r#"{"n": 9}"#]].concat());
+            for group in [1, 1000] {
+                let [low, high] = bounds_of(&rows, group, 16).unwrap();
+                let only_n = |bound: &str| BTreeMap::from([("$['n']".to_string(), bound.to_string())]);
+                assert_eq!((low, high), (only_n("1"), only_n("9")), "{odd}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_with_a_time_kept_as_text_has_no_bounds_and_the_other_keys_do() {
+        let row = |n: i64, at: i64| {
+            let mut row = Vec::new();
+            let open = variant::begin_object(&mut row);
+            variant::put_key(&mut row, "at");
+            variant::put_datetime(&mut row, at);
+            variant::put_key(&mut row, "n");
+            variant::put_i64(&mut row, n);
+            variant::end(&mut row, open, 2);
+            row
+        };
+        let [low, high] = bounds_of(&[row(1, 0), row(2, 1), row(1000, i64::MAX)], 100, 16).unwrap();
+        let only_n = |bound: &str| BTreeMap::from([("$['n']".to_string(), bound.to_string())]);
+        assert_eq!((low, high), (only_n("1"), only_n("1000")));
     }
 
     #[test]
@@ -1278,6 +1283,7 @@ pub(crate) mod tests {
             }
             V::I64(v) => ("integer", Bound::Long(v)),
             V::F64(v) => ("float", Bound::Double(v)),
+            V::DateTime(FAR) => ("string", Bound::Bytes(FAR_TEXT.as_bytes().to_vec())),
             V::DateTime(v) => ("time", Bound::Long(v)),
             V::Str(v) => ("string", Bound::Bytes(v.as_bytes().to_vec())),
             _ => ("other", Bound::Boolean(true)),
@@ -1285,12 +1291,15 @@ pub(crate) mod tests {
         into.entry(path).or_default().push(held);
     }
 
+    /// A time that a variant keeps as text.
+    const FAR: i64 = i64::MAX - 5;
+    const FAR_TEXT: &str = "294247-01-10T04:00:54.775802Z";
+
     #[test]
     fn variant_bounds_fuzz_hold_every_value_of_their_key() {
         use crate::fuzz::{Coverage, Rng, run};
 
         const KEYS: [&str; 7] = ["a", "it's", "q\"", "\\", "\n\u{1}", "typed_value", "value"];
-        const FAR: i64 = i64::MAX - 5;
 
         /// Appends a value for a key, most of whose values are of type `kind`.
         fn put(rng: &mut Rng, kind: usize, depth: usize, out: &mut Vec<u8>) {
@@ -1337,7 +1346,7 @@ pub(crate) mod tests {
             "lowest without a highest",
             "nested",
             "root",
-            "variant kept whole",
+            "time kept as text",
         ]);
         run(1..301, |seed| {
             let mut rng = Rng::seeded(seed);
@@ -1356,8 +1365,9 @@ pub(crate) mod tests {
             for row in &rows {
                 walk(variant::Encoded::check(row), "$".to_string(), &mut held);
             }
-            if held.values().flatten().any(|v| *v == ("time", Bound::Long(FAR))) {
-                coverage.reach("variant kept whole");
+            let far = ("string", Bound::Bytes(FAR_TEXT.as_bytes().to_vec()));
+            if held.values().flatten().any(|v| *v == far) {
+                coverage.reach("time kept as text");
             }
             let length = 1 + rng.below(4);
             let Some([low, high]) = bounds_of(&rows, 1 + rng.below(4), length) else {
