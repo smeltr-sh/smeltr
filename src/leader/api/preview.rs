@@ -56,18 +56,20 @@ pub(crate) fn routes() -> Routes<AppState> {
         .route(
             "/api/areas/{area}/preview/completions",
             Methods::new().post(
-                "List what can follow a `.` in an expression",
+                "List what can follow a dot in an expression",
                 "Take `config` from `GET /api/areas/{area}`, make your changes, and send it as a \
                  JSON string. `text` is the expression, and `dot` is the position of the `.`, in \
                  bytes counted from 0. `at` says where the expression is: `{\"step\": ID}`, \
-                 `{\"source\": ID}` for a route's condition, `{\"when\": route ID}` for a \
-                 delivery condition, or `{\"destination\": ID}` for a capture filter. For a \
-                 step, send the pipeline's ID in `pipeline`. To include the fields of a sample, \
-                 send its ID in `sample`, or send a capture's session ID in `capture`. `ty` is \
-                 the type of the value before the `.`, and is left out if it is not known. \
-                 `fields` lists the value's fields, each with its type. `methods` lists \
-                 functions, and `fits` says whether each one takes that type. `value` is false \
-                 if the `.` does not follow a value, such as a `.` in a string.",
+                 `{\"source\": ID}` for a route's condition or a capture filter at a source, \
+                 `{\"when\": route ID}` for a delivery condition, or `{\"destination\": ID}` for \
+                 a capture filter at a destination. For a step, send the pipeline's ID in \
+                 `pipeline`. To include the fields of a sample, send its ID in `sample`, or send \
+                 a capture's session ID in `capture`. `ty` is the type of the value before the \
+                 `.`, and is left out if it is not known. `fields` lists the value's fields, each \
+                 with its type. `methods` lists functions, and `fits` says whether each one takes \
+                 that type. `methods` is empty if the type is a variant, null or not known, \
+                 because which functions fit is then unknown. `value` is false if the `.` does \
+                 not follow a value, such as a `.` in a string.",
                 completions,
             ),
         )
@@ -163,8 +165,8 @@ fn route_preview_on(
     }
 }
 
-/// Leaves `config`, a scope's own bundle, as it runs ([`api::config::Reading::runnable`]), and answers where each table
-/// in it resolves. A config that does not parse, or one whose `shared/` cannot be read, stays as it was.
+/// Turns `config`, a scope's own bundle, into the bundle as it runs ([`api::config::Reading::runnable`]), and returns
+/// where each table in it resolves. A config that does not parse, or one whose `shared/` cannot be read, stays as it was.
 fn as_it_runs(config: &mut String, reading: &api::config::Reading) -> config_file::DeclaredAt {
     match own_bundle(config).and_then(|own| reading.runnable(own).ok()) {
         Some(run) => {
@@ -194,8 +196,8 @@ async fn capture_filter(
     .await
 }
 
-/// The branch a request about `config`, unsaved, reads, and where each table in `config` resolves, with `config` left
-/// as it runs there. `data_dir` explicit, as for `Reading::open_in`.
+/// Returns the branch that a request about the unsaved `config` reads, and where each table in `config` resolves.
+/// `config` becomes the bundle as it runs there. `data_dir` explicit, as for `Reading::open_in`.
 fn as_it_runs_on(
     data_dir: &std::path::Path,
     branch: &str,
@@ -225,7 +227,8 @@ async fn completions(
     blocking_answer(move || completions_on(&data_dir, &branch, &area, req, given).into()).await
 }
 
-/// The completions `req` asks for, over its config on `branch` and the columns of `given` or else its sample.
+/// The completions `req` asks for, over its config on `branch` and the columns of `given`, or of its sample if there is
+/// no `given`.
 /// `data_dir` explicit, as for `Reading::open_in`.
 fn completions_on(
     data_dir: &std::path::Path,
@@ -1297,6 +1300,100 @@ mod tests {
             None,
         );
         assert!(!response.succeeded(), "{} rows", response.rows.len());
+        std::fs::remove_dir_all(&data).ok();
+    }
+
+    /// A step's completions read the sample's columns and what `shared/`'s pipelines and tables write, as a preview of
+    /// the group's pipeline does.
+    #[test]
+    fn a_group_s_completions_read_its_sample_and_shared() {
+        use crate::config_file;
+
+        let data = std::env::temp_dir().join(format!("smeltr-completions-shared-{}", std::process::id()));
+        let mut group = audit_calling_shared();
+        (group.pipelines[0].steps).push(eval_step("last", "copied", "country"));
+        let config = serde_json::to_string(&group).unwrap();
+        let mut sample = config_file::SampleDto {
+            id: "s".to_string(),
+            name: "s".to_string(),
+            source: None,
+            table: crate::heartbeat::CaptureBatch::pasted(vec![crate::io::raw_object("{}".to_string())]),
+            unknown: Default::default(),
+        };
+        seed_west_over_shared(&data, &group, &sample);
+        let ask = |text: &str, sample: Option<&str>, given| {
+            let asked = CompletionsRequest {
+                config: config.clone(),
+                pipeline: Some("audit".to_string()),
+                sample: sample.map(str::to_string),
+                text: text.to_string(),
+                dot: text.len() - 1,
+                at: engine::DotAt::Step("last".to_string()),
+            };
+            let answer =
+                super::completions_on(&data, "work", "west", asked, given).map(|c| serde_json::json!(c)["ty"].clone());
+            answer.map_err(|refusal| refusal.message())
+        };
+        assert_eq!(
+            ask("enriched.", None, None),
+            Ok("bool".into()),
+            "a shared pipeline wrote it"
+        );
+        assert_eq!(
+            ask("country.", None, None),
+            Ok("variant".into()),
+            "a shared table holds it"
+        );
+        assert_eq!(ask("attempt.", Some("s"), None), Ok(serde_json::Value::Null));
+
+        // The records of a capture stand in for the branch's sample.
+        sample.table = table(
+            &[column("_raw", "str"), column("attempt", "i64")],
+            vec![serde_json::from_value(serde_json::json!({ "_raw": "{}", "attempt": 1 })).unwrap()],
+        );
+        assert_eq!(ask("attempt.", Some("s"), Some(sample)), Ok("i64".into()));
+        let missing = ask("attempt.", Some("gone"), None).unwrap_err();
+        assert!(missing.contains("gone"), "{missing}");
+        std::fs::remove_dir_all(&data).ok();
+    }
+
+    /// A capture filter's check reads the route's pipeline through `shared/`, which the group's config calls.
+    #[test]
+    fn a_group_s_capture_filter_check_reads_shared() {
+        let data = std::env::temp_dir().join(format!("smeltr-filter-shared-{}", std::process::id()));
+        let mut group = audit_calling_shared();
+        let bundle = serde_json::json!({
+            "version": crate::config_file::CURRENT_VERSION,
+            "destinations": [{ "id": "out", "type": "kafka", "brokers": "b1:9092", "defaultTopic": "out" }],
+            "routes": [{ "id": "r", "source": "orders", "pipeline": "audit", "deliver": [{ "to": ["out"] }] }],
+        });
+        let routed: crate::config_file::FileConfig = serde_json::from_value(bundle).unwrap();
+        (group.destinations, group.routes) = (routed.destinations, routed.routes);
+        let sample = crate::config_file::SampleDto {
+            id: "s".to_string(),
+            name: "s".to_string(),
+            source: None,
+            table: crate::heartbeat::CaptureBatch::pasted(vec![crate::io::raw_object("{}".to_string())]),
+            unknown: Default::default(),
+        };
+        seed_west_over_shared(&data, &group, &sample);
+        let check = |text: &str| {
+            let mut config = serde_json::to_string(&group).unwrap();
+            let (_, declared_at) = super::as_it_runs_on(&data, "work", "west", &mut config).unwrap();
+            let asked = CaptureFilterRequest {
+                config,
+                text: text.to_string(),
+                destination: "out".to_string(),
+            };
+            let answer = check_capture_filter(&asked, &declared_at).unwrap_or_else(|e| panic!("{}", e.message()));
+            serde_json::json!(answer)
+        };
+        assert_eq!(check("enriched")["reads"], 1);
+        let skipped = check("enriched + 1 > 1");
+        assert_eq!(
+            (&skipped["reads"], skipped["skips"].as_array().unwrap().len()),
+            (&0.into(), 1)
+        );
         std::fs::remove_dir_all(&data).ok();
     }
 

@@ -77,7 +77,7 @@ pub struct ShownCut {
     rows: Vec<u32>,
 }
 
-/// A capture filter's text, and the destination of `config`, by its id, it would run at.
+/// A capture filter's text, and the id of the destination in `config` where it would run.
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CaptureFilterRequest {
@@ -107,10 +107,10 @@ struct RouteSkip {
 #[serde(deny_unknown_fields)]
 pub struct CompletionsRequest {
     pub config: String,
-    /// The pipeline whose step `at` names, by id.
+    /// The id of the pipeline that has the step `at` names.
     #[serde(default)]
     pub pipeline: Option<String>,
-    /// The saved sample that pipeline runs over, by id: a step's names read its columns.
+    /// The id of the saved sample that pipeline runs over. The names in a step read its columns.
     #[serde(default)]
     pub sample: Option<String>,
     pub text: String,
@@ -651,7 +651,7 @@ pub fn check_capture_filter(
     Ok(check)
 }
 
-/// The answer to `asked`, over `columns`, its sample's.
+/// The answer to `asked`. `columns` are those of its sample.
 pub fn completions(
     asked: &CompletionsRequest,
     declared_at: &config_file::DeclaredAt,

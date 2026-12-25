@@ -1535,14 +1535,15 @@ export class DemoLeader {
     return this.ask('/preview/completions', {
       ...this.previewed(branch, scope, config),
       ...asked,
-      // The answer reads the sample's columns, never its records: only the one a sample must hold crosses the network.
+      // The answer reads the sample's columns, never its records: only the one record that a sample must have crosses
+      // the network.
       sample: sample && { ...sample, rows: sample.rows.slice(0, 1) },
     });
   }
 
-  /** The bundle a request about `text`, a scope's own, sends the service. The leader adds the schemas the branch holds
-   * that the config's pipelines produce and the config does not declare, as `with_branch_schemas` does. The editor
-   * declares none. */
+  /** The bundle that a request about `text`, a scope's own bundle, sends to the service. The leader adds the schemas
+   * the branch holds that the config's pipelines produce and the config does not declare, as `with_branch_schemas`
+   * does. The editor declares none. */
   private previewed(branch: Branch, scope: string, text: string) {
     const config: Bundle = JSON.parse(text);
     const named = new Set((config.pipelines ?? []).flatMap((p) => p.produces ?? []));

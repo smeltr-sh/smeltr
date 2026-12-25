@@ -143,7 +143,7 @@ impl Service {
         Ok((config, declared_at))
     }
 
-    /// `run` on a core, over `bundle` as it runs and `samples`.
+    /// Runs `run` on a core, giving it `bundle` as it runs, and `samples`.
     async fn over<T, S>(
         &self,
         bundle: Bundle,
@@ -875,6 +875,51 @@ mod tests {
             assert_eq!(answer["ok"], false, "{path}: {answer}");
             assert!(!answer.to_string().contains("leaked"), "{path}: {answer}");
         }
+    }
+
+    #[tokio::test]
+    async fn completions_read_the_sample_s_columns_and_refuse_too_many_records() {
+        let complete = |text: &str, records: serde_json::Value| {
+            let mut body = looking_up("lookups/users.csv");
+            body["pipeline"] = "p".into();
+            body["sample"] = sample(records);
+            body["text"] = text.into();
+            body["dot"] = (text.len() - 1).into();
+            body["at"] = serde_json::json!({"step": "l"});
+            let body = Json(serde_json::from_value(body).unwrap());
+            async { completions(State(service("completions")), body).await.to_json() }
+        };
+        let raw = complete("_raw.", serde_json::json!([{"_raw": "ann"}])).await;
+        assert_eq!((&raw["ok"], &raw["ty"]), (&true.into(), &"str".into()), "{raw}");
+        let in_string = complete("\"a.", serde_json::json!([{"_raw": "ann"}])).await;
+        assert_eq!((&in_string["ok"], &in_string["value"]), (&true.into(), &false.into()));
+
+        let many = vec![serde_json::json!({"_raw": "x"}); config_file::MAX_SAMPLE_RECORDS + 1];
+        let refused = complete("_raw.", many.into()).await;
+        assert_eq!(refused["ok"], false, "{refused}");
+    }
+
+    #[tokio::test]
+    async fn a_capture_filter_is_checked_against_the_routes_delivering_there() {
+        let mut body = looking_up("lookups/users.csv");
+        let shared = body["shared"].as_object_mut().unwrap();
+        let bundle = serde_json::json!({
+            "sources": [{"id": "in", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g"}],
+            "destinations": [{"id": "out", "type": "kafka", "brokers": "b:9092", "defaultTopic": "t"}],
+            "routes": [{"id": "r", "source": "in", "pipeline": "p", "deliver": [{"to": ["out"]}]}],
+        });
+        shared.extend(bundle.as_object().unwrap().clone());
+        body["destination"] = "out".into();
+        body["text"] = "_raw == \"ann\"".into();
+        let body = Json(serde_json::from_value(body).unwrap());
+        let answer = check_capture_filter(State(service("capture-filter")), body)
+            .await
+            .to_json();
+        assert_eq!(
+            (&answer["reads"], &answer["skips"]),
+            (&1.into(), &serde_json::json!([])),
+            "{answer}"
+        );
     }
 
     #[tokio::test]
