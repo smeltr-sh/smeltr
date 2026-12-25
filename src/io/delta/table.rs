@@ -778,14 +778,14 @@ fn add_action(
         "modificationTime": now,
         "dataChange": data_change,
     });
-    if let Some(order) = &file.sort_order {
-        action["tags"] = json!({ sort::SORT_ORDER: sort::text(order) });
-    }
     if let Some(metadata) = file.metadata.as_deref() {
         // A sort order that cannot be read asks for no statistics. Clustering columns that cannot be read are an error.
         let ordered = sort::columns(snapshot).or_else(|_| clustering_columns(snapshot))?;
         let stats = stats(metadata, schema, &snapshot.metadata, &ordered, file.record_count);
         action["stats"] = json!(stats.to_string());
+    }
+    if let Some(order) = &file.sort_order {
+        action["tags"] = json!({ sort::SORT_ORDER: sort::text(order) });
     }
     Ok(Added {
         action,
