@@ -2512,12 +2512,74 @@ mod tests {
         schema.admit(&rows[0]).unwrap();
         schema.admit(&rows[1]).unwrap();
         let refused = schema.admit(&rows[2]).unwrap_err();
-        assert!(refused.contains("identity column id has no value left"), "{refused}");
+        assert!(
+            matches!(&refused, Refused::Row(why) if why.contains("identity column id has no value left")),
+            "{refused:?}"
+        );
         assert_eq!(
             identity_field(&table, 1).metadata["delta.identity.highWaterMark"],
             json!(i64::MAX)
         );
         assert!(table.commit(2).is_none());
+    }
+
+    #[test]
+    fn a_batch_no_identity_value_could_be_reserved_for_is_sent_again_and_none_of_its_rows_refused() {
+        let record = st(&[("host", DataType::Str)]);
+        let metadata = json!({"delta.identity.start": 1, "delta.identity.step": 1});
+        let table = identity_table(&record, &[], true, metadata);
+        let log = Log::new(
+            objects::Objects {
+                stall_after: Duration::from_millis(200),
+                ..table.log().objects().clone()
+            },
+            "tbl",
+        );
+        let root = Location::parse("s3://b/tbl").unwrap();
+        let committer = DeltaCommitter::open(log, root, &record, &config(&[])).unwrap();
+        let schema = committer.file_schema().unwrap();
+        let row = OwnedRecord {
+            columns: host_rows(&schema, 1).pop(),
+            ..Default::default()
+        };
+        let committer = Arc::new(Mutex::new(committer));
+        let mut partition = Partition {
+            table: None,
+            part: 0,
+            path: Vec::new(),
+            values: Vec::new(),
+        };
+
+        let open = layout(&committer, &record, &config(&[])).unwrap();
+        for _ in 0..10_000 {
+            table.arm(Fault::Dropped);
+        }
+        let down = open.format.admit(&row, &mut partition).map(|_| ());
+        assert!(
+            matches!(&down, Err(Refused::Unfit(why)) if why.contains("no identity values could be reserved")),
+            "{down:?}"
+        );
+        table.store.faults.lock().clear();
+        assert!(open.format.admit(&row, &mut partition).is_ok(), "the store is back");
+
+        // Another writer changes the column before a row needs a value.
+        committer.lock().reopen().unwrap();
+        let open = layout(&committer, &record, &config(&[])).unwrap();
+        let mut meta = action(&table.commit(1).unwrap(), "metaData").clone();
+        let schema = meta["schemaString"].as_str().unwrap();
+        meta["schemaString"] = json!(schema.replace("\"delta.identity.step\":1", "\"delta.identity.step\":3"));
+        table.put(2, &[json!({"metaData": meta})]);
+        let changed = open.format.admit(&row, &mut partition).map(|_| ());
+        assert!(
+            matches!(&changed, Err(Refused::Unfit(why)) if why.contains("changed the identity column id")),
+            "{changed:?}"
+        );
+        committer.lock().reopen().unwrap();
+        let open = layout(&committer, &record, &config(&[])).unwrap();
+        assert!(
+            open.format.admit(&row, &mut partition).is_ok(),
+            "the table is read again"
+        );
     }
 
     #[test]

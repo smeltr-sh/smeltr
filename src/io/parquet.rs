@@ -58,7 +58,7 @@ use crate::core::variant::{self, Encoded, Value};
 use crate::format::json;
 use crate::format::record::{self, RecordView};
 use crate::format::tag;
-use crate::io::files::TAKE_BYTES;
+use crate::io::files::{Refused, TAKE_BYTES};
 use crate::io::parquet_variant;
 use crate::io::settings::Compression;
 use crate::io::sketch::{Sketch, Sketching};
@@ -142,7 +142,7 @@ pub(crate) trait Computed: std::fmt::Debug + Send + Sync {
     /// The column as the file carries it.
     fn field(&self) -> Arc<Field>;
     /// Why `columns`' row can take no value. Each row admitted is filled at most once, after it is admitted.
-    fn admit(&self, columns: &Columns) -> Result<(), String>;
+    fn admit(&self, columns: &Columns) -> Result<(), Refused>;
     /// The column's values for `batch`'s rows, each admitted, `batch` under the record's own names.
     fn fill(&self, batch: &RecordBatch) -> ArrayRef;
 }
@@ -436,7 +436,7 @@ impl Schema {
     }
 
     /// Admits `columns`' row to every computed column: Err is why one can give it no value.
-    pub(crate) fn admit(&self, columns: &Columns) -> Result<(), String> {
+    pub(crate) fn admit(&self, columns: &Columns) -> Result<(), Refused> {
         self.computed.iter().try_for_each(|c| c.admit(columns))
     }
 
