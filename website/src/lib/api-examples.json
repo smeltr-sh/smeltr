@@ -667,6 +667,7 @@
     "iceberg": false,
     "ok": true,
     "partitionedBy": {},
+    "unsortedTable": false,
     "upstream": [
       {
         "area": "east",

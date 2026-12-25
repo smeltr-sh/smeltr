@@ -44,10 +44,11 @@ pub(crate) fn routes() -> Routes<AppState> {
             "/api/branches/{name}",
             Methods::new()
                 .patch(
-                    "Change the title and description of a change",
-                    "The change must be open for review. The request replaces both fields. If you \
-                     leave out `description`, the change has no description. When the change \
-                     deploys, its commit on main has this title and description.",
+                    "Change the title or description of a change",
+                    "The change must be open for review. A field that you leave out \
+                     stays as it is. To remove the description, send an empty `description`. \
+                     When the change deploys, its commit on main has the change's title and \
+                     description.",
                     retitle_change,
                 )
                 .delete(
@@ -737,9 +738,8 @@ pub struct CloseChangeRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RetitleChangeRequest {
     /// What the change is called from here on. It becomes the commit message the deploy carries onto `main`.
-    title: String,
-    #[serde(default)]
-    description: String,
+    title: Option<String>,
+    description: Option<String>,
 }
 
 /// Open a branch for review against `main`. A branch that changes nothing is refused: the review would have nothing
@@ -783,8 +783,8 @@ async fn close_change(
     .await
 }
 
-/// Rename a change: a new title and description, in place of the ones it was opened with. Only a change still
-/// open for review takes a rename -- the same guard `open_change` and `close_change` share.
+/// Rename a change: a new title, a new description or both. Only a change still open for review takes a rename --
+/// the same guard `open_change` and `close_change` share.
 async fn retitle_change(
     Extension(actor): Extension<Actor>,
     Extension(access): Extension<Access>,
@@ -794,7 +794,7 @@ async fn retitle_change(
     blocking(move || {
         refused_to_change(&access, &leader_data_dir(), &branch, Level::Editor)?;
         // No write lock, for the reason `open_change` gives.
-        git::retitle_change(&repo()?, &branch, &req.title, &req.description, &actor)?;
+        git::retitle_change(&repo()?, &branch, req.title, req.description, &actor)?;
         Ok(BranchMutation::done(None))
     })
     .await
