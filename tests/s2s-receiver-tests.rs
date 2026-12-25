@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::harness::fake;
-use crate::harness::receiver::{commit, free_loopback, poll_rows, poll_until};
+use crate::harness::port::free_loopback;
+use crate::harness::receiver::{commit, poll_rows, poll_until};
 use crate::harness::s2s::{Forwarder, V4, v3};
 use smeltr::io::line_breaker::LineBreaker;
 use smeltr::io::secrets::HeldSecrets;

@@ -16,7 +16,7 @@ use crate::config_file::{self, DestinationKindDto, FileConfig, Kind, Links, Obje
 use super::map::{GroupBundle, merged_file};
 
 /// One object linked to the one asked about.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 struct Connected {
     kind: Kind,
     id: String,
@@ -25,7 +25,7 @@ struct Connected {
 }
 
 /// What a change to one object reaches, and the groups that run it.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ObjectConnections {
     /// What it holds a contract with on fields, though upstream ([`config_file::Connections::upstream`]).
@@ -39,6 +39,8 @@ pub struct ObjectConnections {
     pub drawn_in: Vec<String>,
     /// Whether any destination in `downstream` is an Iceberg one.
     iceberg: bool,
+    /// Whether any destination in `downstream` creates Elasticsearch data streams.
+    data_streams: bool,
 }
 
 /// `object` as `groups` run it. `groups` holds the declaring group alone for a group's own object, and every group the
@@ -46,7 +48,7 @@ pub struct ObjectConnections {
 pub fn of(shared: &config_file::RawBundle, groups: &[GroupBundle], object: &Object) -> ObjectConnections {
     let (mut upstream, mut downstream) = (BTreeSet::new(), BTreeSet::new());
     let (mut running, mut drawn_in) = (Vec::new(), Vec::new());
-    let mut iceberg = false;
+    let (mut iceberg, mut data_streams) = (false, false);
     for group in groups {
         let file = merged_file(shared, &group.raw, &group.id);
         let links = Links::of(&file);
@@ -60,10 +62,12 @@ pub fn of(shared: &config_file::RawBundle, groups: &[GroupBundle], object: &Obje
             kind: o.kind,
             id: o.id,
         };
-        iceberg |= file.destinations.iter().any(|d| {
-            matches!(d.kind, DestinationKindDto::Iceberg(_))
-                && found.downstream.contains(&Object::new(Kind::Destination, &d.id))
-        });
+        for d in &file.destinations {
+            if found.downstream.contains(&Object::new(Kind::Destination, &d.id)) {
+                iceberg |= matches!(d.kind, DestinationKindDto::Iceberg(_));
+                data_streams |= matches!(&d.kind, DestinationKindDto::Elasticsearch(e) if e.auto_create);
+            }
+        }
         upstream.extend(found.upstream.into_iter().map(named));
         downstream.extend(found.downstream.into_iter().map(named));
         running.push(group.id.clone());
@@ -82,6 +86,7 @@ pub fn of(shared: &config_file::RawBundle, groups: &[GroupBundle], object: &Obje
         groups: running,
         drawn_in,
         iceberg,
+        data_streams,
     }
 }
 
@@ -191,5 +196,21 @@ mod tests {
             "routes": [{"id": "r", "source": "fw", "pipeline": "normalize", "deliver": [{"to": ["tables"]}]}]}),
         ));
         assert!(of(&shared, &groups, &normalize).iceberg);
+    }
+
+    #[test]
+    fn a_pipeline_reaches_data_streams_where_its_destination_creates_them() {
+        let normalize = Object::new(Kind::Pipeline, "normalize");
+        for creates in [false, true] {
+            let (shared, mut groups) = fleet();
+            groups.push(group(
+                "lab",
+                json!({"version": 1, "destinations": [{"id": "es", "type": "elasticsearch", "url": "https://es:9200",
+                    "defaultIndex": "logs", "autoCreate": creates}],
+                "sources": [{"id": "fw", "type": "kafka", "brokers": "b:9092", "topics": ["fw"], "groupId": "g"}],
+                "routes": [{"id": "r", "source": "fw", "pipeline": "normalize", "deliver": [{"to": ["es"]}]}]}),
+            ));
+            assert_eq!(of(&shared, &groups, &normalize).data_streams, creates);
+        }
     }
 }

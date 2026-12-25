@@ -17,7 +17,7 @@ use smeltr::io::settings::{
 use smeltr::io::{Source, build_source};
 
 use crate::certs::Authority;
-use crate::harness::receiver::free_loopback;
+use crate::harness::port::free_loopback;
 
 /// One thing a tap was offered, owned.
 #[derive(Clone, Debug)]
@@ -98,19 +98,23 @@ fn http(listen: SocketAddr) -> SourceConfig {
     }))
 }
 
-/// `config` opened as a deployment opens it, tapped by what is returned beside it.
-fn tapped(config: SourceConfig, secrets: &HeldSecrets) -> (Box<dyn Source>, Arc<Kept>) {
+/// `config` opened as a deployment opens it.
+fn deployed(config: &SourceConfig, secrets: &HeldSecrets) -> Result<Box<dyn Source>, smeltr::io::IoError> {
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let subjects = Arc::new(smeltr::metrics::Subjects::default());
-    let mut source = build_source(
-        &config,
+    build_source(
+        config,
         &registry,
         &subjects,
         secrets,
         &smeltr::memory_bank::MemoryBank::new(0),
         &crate::harness::ledgers(),
     )
-    .expect("opens");
+}
+
+/// `config` opened as a deployment opens it, tapped by what is returned beside it.
+fn tapped(config: SourceConfig, secrets: &HeldSecrets) -> (Box<dyn Source>, Arc<Kept>) {
+    let mut source = deployed(&config, secrets).expect("opens");
     let kept = Arc::new(Kept::default());
     source.tap_raw(kept.clone());
     (source, kept)
@@ -275,5 +279,29 @@ fn a_capture_listener_is_refused_a_port_a_receiver_holds() {
         let (_source, _kept) = tapped(config.clone(), &HeldSecrets::default());
         let refused = open_raw(&config, &HeldSecrets::default());
         assert!(refused.is_err(), "{transport:?} was shared");
+    }
+}
+
+/// A capture ends while a sender is still connected, so the worker closes the connection first and the kernel keeps
+/// the port for a minute. The next capture opens the port all the same, and so does the receiver itself.
+#[test]
+fn a_port_a_capture_left_opens_again() {
+    let at = free_loopback();
+    let config = syslog(at, Transport::Tcp, &["127.0.0.1"], None);
+    let limit = Duration::from_secs(10);
+    for open in [open_raw, open_raw, deployed] {
+        // Waited for, since a capture that ends closes its listener on another thread, but for less than the minute.
+        let mut source = crate::harness::wait_for("the port to open", limit, || {
+            open(&config, &HeldSecrets::default()).ok()
+        })
+        .unwrap();
+        let kept = Arc::new(Kept::default());
+        source.tap_raw(kept.clone());
+        let mut sender = TcpStream::connect(at).unwrap();
+        sender.set_read_timeout(Some(limit)).unwrap();
+        sender.write_all(b"hi").unwrap();
+        kept.until(|o| Kept::bytes(o) == b"hi");
+        drop(source);
+        assert_eq!(sender.read(&mut [0; 1]).unwrap(), 0, "the worker closes first");
     }
 }

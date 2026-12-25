@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
 
+use axum::body::Body;
 use axum::extract::{Path as AxPath, Query};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
@@ -19,8 +20,9 @@ use crate::leader::{blocking, blocking_answer, streamed};
 use crate::startup_config::leader_data_dir;
 
 use crate::leader::api::config::{ConfigQuery, Reading, merged_file};
+use crate::leader::api::route_list::{Shaped, Shapes, Types};
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 pub struct ExportQuery {
     #[serde(flatten)]
     config: ConfigQuery,
@@ -45,26 +47,51 @@ impl ExportQuery {
 
 /// Pipeline `id`'s export from `area`, as a zip to download. The zip is written as it is sent, so a large lookup file
 /// is never held in memory.
-pub async fn export_pipeline(AxPath((area, id)): AxPath<(String, String)>, Query(q): Query<ExportQuery>) -> Response {
+pub async fn export_pipeline(
+    AxPath((area, id)): AxPath<(String, String)>,
+    Query(q): Query<ExportQuery>,
+) -> Result<Zip, Refusal> {
     let files = blocking(move || {
         let left_out = q.left_out()?;
         exported(&leader_data_dir(), &area, &id, &q, &left_out)
             .map(|(export, files)| (export.file.pipeline_name(&id).to_string(), files))
     });
-    let (name, files) = match files.await {
-        Ok(found) => found,
-        Err(e) => return Envelope::<()>::refused(e).into_response(),
-    };
-    let disposition = format!("attachment; filename=\"{}.zip\"", slugify(&name));
-    let headers = [
-        (header::CONTENT_TYPE, "application/zip".to_string()),
-        (header::CONTENT_DISPOSITION, disposition),
-    ];
-    (headers, streamed(move |out| zipped(&files, out))).into_response()
+    let (name, files) = files.await?;
+    Ok(Zip {
+        name: format!("{}.zip", slugify(&name)),
+        body: streamed(move |out| zipped(&files, out)),
+    })
+}
+
+/// A zip to download.
+pub struct Zip {
+    name: String,
+    body: Body,
+}
+
+const CONTENT_TYPE: &str = "application/zip";
+
+impl IntoResponse for Zip {
+    fn into_response(self) -> Response {
+        let headers = [
+            (header::CONTENT_TYPE, CONTENT_TYPE.to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{}\"", self.name),
+            ),
+        ];
+        (headers, self.body).into_response()
+    }
+}
+
+impl Shaped for Zip {
+    fn shape(_types: &mut Types, shapes: &mut Shapes) {
+        shapes.content_type = Some(CONTENT_TYPE);
+    }
 }
 
 /// What pipeline `id`'s export from `area` holds, by kind and id, for a person to see before downloading it.
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Contents {
     pipelines: Vec<Named>,
@@ -80,21 +107,21 @@ pub struct Contents {
 }
 
 /// A pipeline or route: its id, and its name, which a reader sees in place of an id nobody chose.
-#[derive(Debug, PartialEq, serde::Serialize)]
+#[derive(Debug, PartialEq, serde::Serialize, schemars::JsonSchema)]
 struct Named {
     id: String,
     name: String,
 }
 
 /// A test and the sample it runs over. The export holds a sample while it holds a test that reads it.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 struct TestContents {
     id: String,
     sample: String,
 }
 
 /// A lookup table, and the file it reads with that file's size. An inline table has no file.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct TableContents {
     id: String,

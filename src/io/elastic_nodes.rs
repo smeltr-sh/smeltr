@@ -351,9 +351,7 @@ mod tests {
 
     /// Nodes whose every lookup fails: `url` names a port nothing listens on.
     fn unlearnable() -> Arc<Nodes> {
-        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", gone.local_addr().unwrap());
-        drop(gone);
+        let url = format!("http://{}", crate::port::free_loopback());
         let config = crate::io::http::agent_config(None, &Default::default()).unwrap();
         Nodes::new(&url, &sniff(None), None, &config, "es".to_string())
     }

@@ -3370,10 +3370,11 @@ pub fn bind(listen: Listen) -> std::io::Result<socket2::Socket> {
     bind_reusing(listen, cfg!(unix))
 }
 
-/// Binds `listen` without `SO_REUSEADDR`, so no socket shares it: a UDP port another socket holds is refused rather
-/// than split between the two, as a TCP port that is listened on already is.
+/// Binds `listen` so that no socket shares it. On unix, TCP sets `SO_REUSEADDR`, so a port that was left a moment ago
+/// binds again, and a port that is listened on is still refused. UDP leaves it unset, because it would split the
+/// port's datagrams between two sockets.
 fn bind_alone(listen: Listen) -> std::io::Result<socket2::Socket> {
-    bind_reusing(listen, false)
+    bind_reusing(listen, cfg!(unix) && listen.transport == Transport::Tcp)
 }
 
 fn bind_reusing(listen: Listen, reuse: bool) -> std::io::Result<socket2::Socket> {
@@ -3500,6 +3501,7 @@ mod tests {
     /// The batch every take in these tests is, unless a test names its own.
     const BATCH: BatchId = 1;
     use crate::io::batch_wait::SMALL_BATCH_WAIT;
+    use crate::port::free_loopback;
 
     /// A plain HTTP receiver and a Prometheus one answer alike, except to a delivery (200 and 202) and to a request
     /// sent too slowly (408, and 503 with a `Retry-After`, which a Prometheus sender sends again on).
@@ -4621,7 +4623,7 @@ mod tests {
     #[test]
     fn a_held_socket_is_kept_until_its_address_is_dropped() {
         let mut sockets = Sockets::default();
-        let address = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let address = free_loopback();
         let tcp = Listen {
             transport: Transport::Tcp,
             address,
@@ -4670,7 +4672,7 @@ mod tests {
             }),
             ..http.clone()
         };
-        let address = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let address = free_loopback();
         let receivers = [http, syslog].map(|receiver| ReceiverConfig {
             listen: address,
             ..receiver
@@ -4699,7 +4701,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn an_otlp_receiver_that_cannot_open_leaves_its_port_to_the_others() {
-        let address = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let address = free_loopback();
         let of = |signal| ReceiverConfig {
             receiver: Receiver::Otlp(signal),
             listen: address,
