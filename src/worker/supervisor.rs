@@ -3234,7 +3234,7 @@ mod tests {
         let supervisor = supervisor_for(temp_dir("invitation-stopping"));
         let reads_itself = |session: &str| {
             crate::heartbeat::Invited::Readable(Box::new(crate::heartbeat::CaptureInvitation {
-                start: Some(crate::config_file::StartPositionDto::Earliest),
+                start: Some(crate::config_file::StartPositionDto::Earliest {}),
                 ..capture_invitation(session)
             }))
         };
