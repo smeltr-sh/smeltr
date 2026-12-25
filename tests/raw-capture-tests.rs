@@ -277,3 +277,22 @@ fn a_capture_listener_is_refused_a_port_a_receiver_holds() {
         assert!(refused.is_err(), "{transport:?} was shared");
     }
 }
+
+/// A capture ends while a sender is still connected, so the worker closes the connection first and the kernel keeps
+/// the port for a minute. The next capture opens the port at once all the same, and so does the receiver itself.
+#[test]
+fn a_port_a_capture_left_opens_at_once() {
+    let at = free_loopback();
+    let config = http(at);
+    for _ in 0..2 {
+        let mut source = open_raw(&config, &HeldSecrets::default()).expect("the capture listens");
+        let kept = Arc::new(Kept::default());
+        source.tap_raw(kept.clone());
+        let mut sender = TcpStream::connect(at).unwrap();
+        sender.write_all(b"hi").unwrap();
+        kept.until(|o| Kept::bytes(o) == b"hi");
+        drop(source);
+        assert_eq!(sender.read(&mut [0; 1]).unwrap(), 0, "the worker closes first");
+    }
+    tapped(config, &HeldSecrets::default());
+}
