@@ -9,6 +9,7 @@
 -->
 <script lang="ts">
   import Field from './Field.svelte';
+  import LimitedInput from './LimitedInput.svelte';
 
   let { value = $bindable(0), label }: { value: number; label: string } = $props();
 
@@ -71,8 +72,17 @@
     <span class="eye" style="background: oklch(var(--scope-l) var(--scope-c) {value});"></span>
   </div>
   <div class="degrees">
-    <Field label="degrees" help="Any hue. The three the app already uses are marked on the wheel.">
-      <input type="number" min="0" max="359" bind:value aria-label="{label} hue in degrees" />
+    <Field
+      required
+      label="Degrees"
+      help="Any hue. The three the app already uses are marked on the wheel."
+    >
+      <LimitedInput
+        required
+        {value}
+        limit={{ min: 0, max: 359 }}
+        onchange={(degrees) => (value = degrees)}
+      />
     </Field>
   </div>
 </div>
@@ -128,10 +138,5 @@
 
   .degrees {
     max-width: 26ch;
-  }
-
-  input {
-    width: 5rem;
-    font-family: var(--mono);
   }
 </style>

@@ -15,12 +15,42 @@ use crate::config_file::{
     self, Credential, FileConfig, FileSet, Objects, Part, PartId, TestSummary, list_tests, sample_path, slugify,
     test_path,
 };
+use crate::leader::api::route_list::{Methods, Routes, Shaped, Shapes, Types};
 use crate::leader::envelope::{Envelope, Refusal};
-use crate::leader::{blocking, blocking_answer, streamed};
+use crate::leader::{AppState, blocking, blocking_answer, streamed};
 use crate::startup_config::leader_data_dir;
 
 use crate::leader::api::config::{ConfigQuery, Reading, merged_file};
-use crate::leader::api::route_list::{Shaped, Shapes, Types};
+
+pub(crate) fn routes() -> Routes<AppState> {
+    Routes::new()
+        .route(
+            "/api/areas/{area}/pipelines/{id}/export",
+            Methods::new().get(
+                "Download a pipeline and everything it uses, as a zip",
+                "Leave out `branch` to read main. Set `at` to read a specific commit. The zip \
+                 includes the pipelines it calls, its lookup tables and their files, its grok \
+                 patterns and schemas, and its tests with their samples. Set `routes=true` to \
+                 include the routes that run it, with their sources and destinations. To leave \
+                 objects out, set `leftOut` to a JSON list such as \
+                 `[{\"part\":\"test\",\"id\":\"parse-test\"}]`, URL-encoded. Before you import \
+                 the zip, preview it with `POST /api/areas/{area}/preview/imports`.",
+                export_pipeline,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/pipelines/{id}/export/contents",
+            Methods::new().get(
+                "List what a pipeline's export would include",
+                "Set `branch`, `at` and `routes` as for the export. `leftOut` changes \
+                 nothing here, so the answer lists every object that you can leave out. \
+                 `bytes` is the size of a lookup table's file. `credentials` names each \
+                 secret and certificate that the exported sources and destinations use. \
+                 Their values are never exported.",
+                export_contents,
+            ),
+        )
+}
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 pub struct ExportQuery {
@@ -47,7 +77,7 @@ impl ExportQuery {
 
 /// Pipeline `id`'s export from `area`, as a zip to download. The zip is written as it is sent, so a large lookup file
 /// is never held in memory.
-pub async fn export_pipeline(
+async fn export_pipeline(
     AxPath((area, id)): AxPath<(String, String)>,
     Query(q): Query<ExportQuery>,
 ) -> Result<Zip, Refusal> {
@@ -131,7 +161,7 @@ struct TableContents {
     bytes: Option<usize>,
 }
 
-pub async fn export_contents(
+async fn export_contents(
     AxPath((area, id)): AxPath<(String, String)>,
     Query(q): Query<ExportQuery>,
 ) -> Envelope<Contents> {

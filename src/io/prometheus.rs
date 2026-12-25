@@ -1489,7 +1489,7 @@ fn held(len: usize, symbol_count: usize, series_count: usize, widest: usize) -> 
 /// What a decompressed request of `version` holds, read from its bytes without decoding it, so a receiver answers
 /// with it before transform decodes it: a 2.0 request's [`Written`], `None` for 1.0's and for one that does not
 /// read, which decoding notes. Why it holds more decoded than `limit`, which a receiver refuses before it takes it.
-pub(crate) fn taken(body: &[u8], version: Version, limit: usize) -> Result<Option<Written>, String> {
+pub fn taken(body: &[u8], version: Version, limit: usize) -> Result<Option<Written>, String> {
     match Scan::of(body, version, limit) {
         Ok(scan) if scan.size(body.len()) > limit => Err(format!(
             "a request holds {} bytes decoded, and a request decodes within {limit}",
