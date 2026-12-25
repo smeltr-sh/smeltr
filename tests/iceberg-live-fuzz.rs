@@ -325,10 +325,11 @@ fn case(rng: &mut Rng, orders: &mut Rng, coverage: &mut Coverage) -> Case {
         coverage.reach("new table");
         coverage.reach("auto-create refused");
     }
-    let changes = TableChanges {
+    let mut changes = TableChanges {
         auto_create: earlier.is_none() || rng.chance(2),
         evolve_schema: earlier.as_ref().is_some_and(|e| e.len() < columns.len()) || rng.chance(2),
         maintain_table: rng.chance(2),
+        sorted_file_cluster_bytes: None,
     };
     for (off, name) in [
         (changes.auto_create, "auto-create off"),
@@ -470,6 +471,10 @@ fn case(rng: &mut Rng, orders: &mut Rng, coverage: &mut Coverage) -> Case {
     if !default_order.is_empty() {
         coverage.reach("sort order of the destination");
     }
+    changes.sorted_file_cluster_bytes = *orders.pick(&[None, Some(1), Some(256 << 20)]);
+    if changes.sorted_file_cluster_bytes.is_some() {
+        coverage.reach("sorted file cluster size");
+    }
     Case {
         columns,
         partition_by,
@@ -565,6 +570,7 @@ fn live_generated_tables_hold_every_row_once() {
             "sort order truncate",
             "sort order of the destination",
             "file in the sort order",
+            "sorted file cluster size",
         ]
         .map(String::from),
     );

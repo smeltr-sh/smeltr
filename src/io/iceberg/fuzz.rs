@@ -131,6 +131,7 @@ const COVERED: &[&str] = &[
     "file in no order",
     "sort order changed by another writer",
     "sorted files merged",
+    "sorted files merged into several",
     "unsorted files sorted",
     "partition null",
     "partition path shortened",
@@ -201,6 +202,7 @@ const COVERED: &[&str] = &[
     "table tag kept",
     "orphans removed under the table's own paths",
     "table maintenance off",
+    "sorted file cluster size",
     "table not assigned",
     "table page size",
     "table page row limit",
@@ -1249,9 +1251,38 @@ fn spec_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
     Ok(())
 }
 
+/// Sends batch `batch`, up to 20 rows of random values, and adds their ids to `taken`.
+fn send_rows(
+    dest: &mut FileDestination,
+    rng: &mut Rng,
+    w: &Writing,
+    batch: u64,
+    taken: &mut Vec<i64>,
+) -> Result<(), String> {
+    let rows: Vec<_> = (0..1 + rng.below(20))
+        .map(|i| {
+            let id = batch as i64 * 100 + i as i64;
+            let mut row = BTreeMap::from([("id".to_string(), Val::Long(id))]);
+            for (leaf, kind) in w.leaves.iter().skip(1) {
+                row.insert(leaf.clone(), value(rng, kind));
+            }
+            taken.push(id);
+            Some(row)
+        })
+        .collect();
+    let (refused, resent) = drive_one(dest, w.record, w.leaves, batch, &rows)?;
+    if !refused.is_empty() || resent {
+        return Err(format!(
+            "batch {batch}: rows {refused:?} were refused, or it was sent again"
+        ));
+    }
+    Ok(())
+}
+
 /// Another writer gives the table a sort order between batches, twice. No batch is written again: the files after the
 /// commit that read the new order are in it, and every row is in the table once. After a compaction, every file is in
-/// the table's last order, and after another they are one.
+/// the table's last order, and after another they are one. After six more batches and with a smaller target file size,
+/// one merge writes several files, whose rows are in order from one to the next.
 fn order_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result<(), String> {
     let (fake, store) = (Arc::new(Mutex::new(Fake::default())), Arc::new(InMemory::new()));
     let config = IcebergDestinationConfig {
@@ -1273,23 +1304,7 @@ fn order_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Resul
             let table = fake.table.as_mut().ok_or("no table was made")?;
             declare_order(rng, table, batch as i32, w.leaves, reached)?;
         }
-        let rows: Vec<_> = (0..1 + rng.below(20))
-            .map(|i| {
-                let id = batch as i64 * 100 + i as i64;
-                let mut row = BTreeMap::from([("id".to_string(), Val::Long(id))]);
-                for (leaf, kind) in w.leaves.iter().skip(1) {
-                    row.insert(leaf.clone(), value(rng, kind));
-                }
-                taken.push(id);
-                Some(row)
-            })
-            .collect();
-        let (refused, resent) = drive_one(&mut dest, w.record, w.leaves, batch, &rows)?;
-        if !refused.is_empty() || resent {
-            return Err(format!(
-                "batch {batch}: rows {refused:?} were refused, or it was sent again"
-            ));
-        }
+        send_rows(&mut dest, rng, w, batch, &mut taken)?;
     }
     drop(dest);
     let mut committer =
@@ -1331,7 +1346,71 @@ fn order_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Resul
             _ => {}
         }
     }
+    let table = fake.lock().table.clone().ok_or("no table was made")?;
+    if sorted_by(&table).is_some() {
+        let w = Writing { config: &config, ..*w };
+        merged_into_several(rng, &w, &fake, &store, taken, reached)?;
+    }
     reached.push("sort order changed by another writer".into());
+    Ok(())
+}
+
+/// Adds six files to the one sorted file, of rows `taken`, that the table in `fake` has, and compacts them once the
+/// target file size is just enough for each of them to be small.
+fn merged_into_several(
+    rng: &mut Rng,
+    w: &Writing,
+    fake: &Arc<Mutex<Fake>>,
+    store: &Arc<InMemory>,
+    mut taken: Vec<i64>,
+    reached: &mut Vec<String>,
+) -> Result<(), String> {
+    let mut dest = writer(w.config, w.d, w.secrets, w.record, store, w.runtime).map_err(|e| format!("{e:?}"))?;
+    for batch in 7..=12 {
+        send_rows(&mut dest, rng, w, batch, &mut taken)?;
+    }
+    drop(dest);
+    let mut committer =
+        committer(w.config, w.d, w.secrets, w.record, store, w.runtime).map_err(|e| format!("{e:?}"))?;
+    let live = |committer: &IcebergCommitter| {
+        let table = fake.lock().table.clone().ok_or("no table was made")?;
+        let objects = objects_in(store, w.runtime, &committer.fit.location.at(""))?;
+        let bytes: BTreeMap<String, Vec<u8>> = objects.iter().cloned().collect();
+        let metadata = serde_json::to_value(&table).map_err(|e| e.to_string())?;
+        Ok::<_, String>((read_back::read(&metadata, objects)?, bytes))
+    };
+    let (before, bytes) = live(&committer)?;
+    let largest = before.files.iter().map(|f| bytes[&f.path].len()).max().unwrap_or(0);
+    {
+        let mut fake = fake.lock();
+        let table = fake.table.as_mut().ok_or("no table was made")?;
+        let target = (largest * 4 / 3 + 8).to_string();
+        (table.properties).insert("write.target-file-size-bytes".to_string(), target);
+    }
+    super::tests::compaction(&mut committer, Maintenance::Daily)?;
+    let (after, bytes) = live(&committer)?;
+    let mut rows = Vec::new();
+    for file in &after.files {
+        rows.extend(file_rows(bytes[&file.path].clone(), w.leaves)?);
+    }
+    let mut ids: Vec<i64> = (live_ids(fake, store, w.runtime, w.leaves)?.into_iter())
+        .map(|(id, _)| id)
+        .collect();
+    ids.sort();
+    if ids != taken {
+        return Err(format!(
+            "after a merge into several files, the table holds rows {ids:?}"
+        ));
+    }
+    if let [first, _, ..] = &after.files[..] {
+        in_its_order(&after.metadata, first, &rows, w.leaves, reached).map_err(|why| {
+            format!(
+                "the rows of {} merged files, one after another: {why}",
+                after.files.len()
+            )
+        })?;
+        reached.push("sorted files merged into several".into());
+    }
     Ok(())
 }
 
@@ -3348,6 +3427,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             // The seed turns it off for some tables that set a short retention below; such a table must keep every
             // snapshot.
             maintain_table: seed % 10 != 6,
+            sorted_file_cluster_bytes: [None, Some(1), Some(1 << 20)][(seed % 3) as usize],
         },
         count_distinct_values: seed % 9 != 4,
         listed: Default::default(),
@@ -3393,7 +3473,9 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             first.1 = if first.1 == "str" { "i64" } else { "str" };
             evolution_refused = Some(first.0);
         }
-        evolve_needed = earlier.len() < columns.len();
+        // A record field of type `null` adds no column to the table.
+        let held = |name: &str| earlier.iter().any(|(n, _)| *n == name);
+        evolve_needed = columns.iter().any(|(name, kind)| *kind != "null" && !held(name));
         if evolve_needed {
             reached.push("existing table evolved".into());
         }
@@ -3810,6 +3892,9 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     }
     if !config.changes.evolve_schema {
         reached.push("evolve schema off".into());
+    }
+    if config.changes.sorted_file_cluster_bytes.is_some() {
+        reached.push("sorted file cluster size".into());
     }
     // Whether the table may not take what the record needs: created, or its columns added. A column of another type
     // is refused first.

@@ -54,7 +54,7 @@ const nullable = ({ type, anyOf = [] }) =>
   [type].flat().includes('null') || anyOf.some((one) => one.type === 'null');
 for (const [path, operations] of Object.entries(openapi.paths))
   for (const [method, operation] of Object.entries(operations)) {
-    const body = operation.requestBody?.content['application/json'].schema;
+    const body = operation.requestBody?.content['application/json']?.schema;
     for (const [field, schema] of Object.entries(body?.properties ?? {})) {
       if (body.required?.includes(field) || nullable(schema)) continue;
       // An optional field that cannot be null has a default, which the reader must see.

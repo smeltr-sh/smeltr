@@ -116,7 +116,7 @@ impl IntoResponse for Exposition {
 
 impl Shaped for Exposition {
     fn shape(_types: &mut Types, shapes: &mut Shapes) {
-        shapes.text = Some(CONTENT_TYPE);
+        shapes.content_type = Some(CONTENT_TYPE);
     }
 }
 

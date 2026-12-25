@@ -24,6 +24,7 @@ use smeltr::plan::fields::SourceMeta;
 
 use crate::harness::docker::{Container, Hook, Scratch, container_logs, share};
 use crate::harness::fuzz::{self, Coverage, Rng};
+use crate::harness::port;
 use crate::harness::receiver::{self, Answer, Pki, Presents, Request, Tls};
 use crate::harness::wait_for;
 
@@ -71,7 +72,7 @@ const RECEIVER_LIMITS: &[(usize, &str)] = &[
 
 fn random_settings(rng: &mut Rng, ipv6: bool) -> Settings {
     let (listen, connect) = receiver::random_addresses(rng, ipv6);
-    let port = receiver::free_port(connect);
+    let port = port::free_port(connect);
     let tls = receiver::random_tls(rng);
     // Each token, and whether its sender wants acknowledgements.
     let tokens = receiver::random_tokens(rng, tls, |rng, i| {

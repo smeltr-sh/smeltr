@@ -4,7 +4,7 @@
 //! ```mermaid
 //! flowchart LR
 //!   L["route list<br/>(path, method, what it does, handler)"] --> R[the leader's router]
-//!   L --> A["the AI agent's catalog,<br/>without the public routes"]
+//!   L --> A["the AI agent's catalog,<br/>without the public routes and the uploads"]
 //!   L --> O["website/src/lib/openapi.json"] --> W[the website's API reference]
 //! ```
 //!
@@ -12,14 +12,14 @@
 //! `api::listed_routes` gathers the list. Routes not on it are registered in `api::router` and described in
 //! `api::agent_catalog`.
 
-use axum::extract::{Extension, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Extension, Multipart, Path, Query, State};
 use axum::handler::Handler;
 use axum::http::Method;
 use axum::routing::{MethodFilter, MethodRouter};
 use axum::{Json, Router};
 use schemars::generate::SchemaSettings;
 use schemars::transform::{RecursiveTransform, Transform};
-use schemars::{JsonSchema, Schema, SchemaGenerator};
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde_json::{Map, Value, json};
 
 use crate::leader::access::Level;
@@ -46,6 +46,11 @@ impl Types {
             answers: at(format!("{COMPONENTS}/Answer")).for_serialize().into_generator(),
         }
     }
+
+    /// The schema of `T` as one field of a request.
+    pub(crate) fn request_part<T: JsonSchema>(&mut self) -> Value {
+        self.requests.subschema_for::<T>().into()
+    }
 }
 
 /// Drops the descriptions. They are the code's comments, written for whoever reads the code.
@@ -65,9 +70,11 @@ fn shape<T: JsonSchema>(types: &mut SchemaGenerator) -> Schema {
 pub(crate) struct Shapes {
     pub query: Option<Schema>,
     pub body: Option<Schema>,
+    /// The parts of a request that is an upload rather than JSON.
+    pub upload: Option<Schema>,
     pub answer: Option<Schema>,
-    /// The content type of an answer that is text rather than JSON.
-    pub text: Option<&'static str>,
+    /// The content type of an answer that is not JSON.
+    pub content_type: Option<&'static str>,
     /// A header it reads, beside its caller's credential.
     pub header: Option<&'static str>,
 }
@@ -105,6 +112,16 @@ impl<T: JsonSchema> Shaped for Query<T> {
 impl<T: JsonSchema> Shaped for Json<T> {
     fn shape(types: &mut Types, shapes: &mut Shapes) {
         shapes.body = Some(shape::<T>(&mut types.requests));
+    }
+}
+
+impl Shaped for Multipart {
+    fn shape(_types: &mut Types, shapes: &mut Shapes) {
+        shapes.upload = Some(json_schema!({
+            "type": "object",
+            "properties": { "file": { "type": "string", "contentMediaType": "application/octet-stream" } },
+            "required": ["file"],
+        }));
     }
 }
 
@@ -217,6 +234,12 @@ impl<S: Clone + Send + Sync + 'static> Methods<S> {
         self.on(Method::DELETE, summary, note, handler)
     }
 
+    /// Takes a request body of up to `bytes`, for the methods added before it.
+    pub(crate) fn up_to(mut self, bytes: usize) -> Self {
+        self.router = self.router.layer(DefaultBodyLimit::max(bytes));
+        self
+    }
+
     fn on<H, T, A>(mut self, method: Method, summary: &'static str, note: &'static str, handler: H) -> Self
     where
         H: Handler<T, S> + Described<A>,
@@ -256,8 +279,8 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
     }
 }
 
-/// `list` as the AI agent's catalog has a route, without the public ones, which are not the agent's to call. The text
-/// is leaked: the catalog is built once and lives as long as the process.
+/// `list` as the AI agent's catalog has a route, without the public ones, which are not the agent's to call, and the
+/// uploads, which it cannot send. The text is leaked: the catalog is built once and lives as long as the process.
 pub(crate) fn for_agent(list: &[Listed]) -> Vec<agent::Route> {
     let mut types = Types::new();
     let mut described = Vec::new();
@@ -266,6 +289,9 @@ pub(crate) fn for_agent(list: &[Listed]) -> Vec<agent::Route> {
             continue;
         }
         let shapes = (operation.shapes)(&mut types);
+        if shapes.upload.is_some() {
+            continue;
+        }
         let query = match &shapes.query {
             Some(query) => format!("Query: {}.", in_short(query, &types.requests)),
             None => "No query.".to_string(),
@@ -287,6 +313,10 @@ pub(crate) fn for_agent(list: &[Listed]) -> Vec<agent::Route> {
 /// The fields of the request type `object` in one line, as the API reference and the AI agent show them. A `?` marks
 /// a field that may be left out, and `=` gives its default.
 fn in_short(object: &Schema, types: &SchemaGenerator) -> String {
+    if let Some(forms) = object.get("anyOf").and_then(Value::as_array) {
+        let form = |form: &Value| in_short(form.try_into().expect("a schema's forms are schemas"), types);
+        return forms.iter().map(form).collect::<Vec<_>>().join(" or ");
+    }
     let field = |(name, schema): (String, Value)| {
         let optional = if requires(object, &name) { "" } else { "?" };
         // A null default says only that the field may be left out.
@@ -358,8 +388,8 @@ pub(crate) fn openapi(list: &[Listed]) -> Value {
             parameters.push(json!({ "name": name, "in": "header", "schema": { "type": "string" } }));
         }
         let answer = shapes.answer.unwrap_or_default();
-        let answers = |ok: bool| match shapes.text {
-            Some(content_type) if ok => json!({ content_type: { "schema": { "type": "string" } } }),
+        let answers = |ok: bool| match shapes.content_type {
+            Some(content_type) if ok => json!({ content_type: {} }),
             _ => json!({ "application/json": { "schema": enveloped(&answer, &error, ok) } }),
         };
         let session = match operation.method.is_safe() {
@@ -385,9 +415,9 @@ pub(crate) fn openapi(list: &[Listed]) -> Value {
                 "default": { "description": "Refused. `errors` says why.", "content": answers(false) },
             },
         });
-        if let Some(body) = shapes.body {
-            described["requestBody"] =
-                json!({ "required": true, "content": { "application/json": { "schema": body } } });
+        let json = shapes.body.map(|body| ("application/json", body));
+        if let Some((content_type, body)) = json.or(shapes.upload.map(|parts| ("multipart/form-data", parts))) {
+            described["requestBody"] = json!({ "required": true, "content": { content_type: { "schema": body } } });
         }
         let methods = paths.entry(named_path).or_insert_with(|| json!({}));
         methods[operation.method.as_str().to_lowercase()] = described;
@@ -499,6 +529,23 @@ mod tests {
         assert_eq!(pipeline["x-smeltr-query"], "branch: string");
         let body = pipeline["x-smeltr-body"].as_str().unwrap();
         assert!(body.contains("steps?: Step[] = []"), "{body}");
+        // An undo takes one of two forms.
+        let undo = paths["/api/areas/{area}/undo"]["post"]["x-smeltr-body"]
+            .as_str()
+            .unwrap();
+        assert!(undo.starts_with("id: string, section: \"sources\"|"), "{undo}");
+        assert!(undo.ends_with("|\"pipelines\" or path: string"), "{undo}");
+    }
+
+    #[test]
+    fn an_upload_says_its_parts() {
+        let document = openapi(&listed_routes());
+        let required = |path: &str| {
+            let body = &document["paths"][path]["post"]["requestBody"]["content"];
+            body["multipart/form-data"]["schema"]["required"].clone()
+        };
+        assert_eq!(required("/api/areas/{area}/preview/imports"), json!(["file"]));
+        assert_eq!(required("/api/areas/{area}/imports"), json!(["file", "answers"]));
     }
 
     /// `Envelope<serde_json::Value>` compiles, and tells a reader nothing.
@@ -511,7 +558,7 @@ mod tests {
             // `Empty`, an answer with no fields of its own, is `null`.
             let described = [Some(&json!("object")), Some(&json!("null"))].contains(&answer.get("type"));
             assert!(
-                described || shapes.text.is_some(),
+                described || shapes.content_type.is_some(),
                 "{} {path} answers {answer:?}. Give the answer a struct.",
                 operation.method
             );

@@ -801,6 +801,9 @@ pub struct TableChanges {
     /// Whether the destination removes what the table no longer needs: an Iceberg table's old snapshots, a Delta
     /// table's old log entries, and either table's orphan files.
     pub maintain_table: bool,
+    /// How much sorted data one merge of a compaction takes, as far as memory allows. When None, the worker sizes it to
+    /// its memory.
+    pub sorted_file_cluster_bytes: Option<usize>,
 }
 
 impl TableChanges {
@@ -809,6 +812,7 @@ impl TableChanges {
         auto_create: true,
         evolve_schema: true,
         maintain_table: true,
+        sorted_file_cluster_bytes: None,
     };
 }
 

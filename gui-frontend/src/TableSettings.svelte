@@ -2,16 +2,19 @@
   The table settings that open a table destination's Advanced section: how a
   created table is partitioned, how a table is sorted, what the destination writes of an object's
   other keys, whether it creates a missing table, whether it adds the
-  record's new fields to the table as columns, and whether it maintains the
-  table after each commit. Each switch is on by default, except maintain
-  table, whose default depends on the destination. The config names a switch
-  only when it differs from its default.
+  record's new fields to the table as columns, whether it maintains the
+  table after each commit, and while it does, how much sorted data one merge
+  takes. Each switch is on by default, except maintain table, whose default
+  depends on the destination. The config names a switch only when it differs
+  from its default.
   Mutates `value` in place.
 -->
 <script lang="ts" module>
   import type { OtherKeys, TableChanges } from './api';
+  import type { ByteCount } from './bytes';
 
-  type TableShape = TableChanges & OtherKeys & { partitionBy?: string[]; sortOrder?: string[] };
+  type TableShape = TableChanges &
+    OtherKeys & { partitionBy?: string[]; sortOrder?: string[]; maxObjectBytes?: ByteCount };
 
   /** Returns whether a table setting differs from its default, for the Advanced header's marker. */
   export function tableModified(d: TableShape): boolean {
@@ -22,7 +25,8 @@
       d.otherKeysColumn !== undefined ||
       d.autoCreate === false ||
       d.evolveSchema === false ||
-      d.maintainTable !== undefined
+      d.maintainTable !== undefined ||
+      d.sortedFileClusterBytes !== undefined
     );
   }
 </script>
@@ -30,9 +34,13 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import Field from './Field.svelte';
+  import LimitedInput from './LimitedInput.svelte';
+  import Nested from './Nested.svelte';
   import OtherKeysField from './OtherKeysField.svelte';
   import Toggle from './Toggle.svelte';
   import TokenListInput from './TokenListInput.svelte';
+  import { LIMITS } from './api';
+  import { byteCount } from './bytes';
 
   let {
     value: d,
@@ -46,6 +54,8 @@
     /** The destination's own partition by field. */
     children: Snippet;
   } = $props();
+
+  let maintained = $derived(d.maintainTable ?? !inS3Tables);
 </script>
 
 {@render children()}
@@ -112,9 +122,32 @@
   {/snippet}
   <Toggle
     bind:checked={
-      () => d.maintainTable ?? !inS3Tables,
-      (on) => (d.maintainTable = on === !inS3Tables ? undefined : on)
+      () => maintained,
+      (on) => {
+        d.maintainTable = on === !inS3Tables ? undefined : on;
+        if (!on) delete d.sortedFileClusterBytes;
+      }
     }
     ariaLabel="maintain table"
   />
 </Field>
+{#if maintained}
+  <Nested>
+    <Field optional field="sortedFileClusterBytes" label="sorted file cluster size">
+      {#snippet help()}
+        This has no effect on a table without a sort order. Raise this so that queries that filter
+        on a table's sort order can skip more files. A sorted file cluster is the files that Smeltr
+        writes when table maintenance merges small files, with their rows in order from one file to
+        the next. It is smaller than this setting when memory runs short. A value below the table's
+        target file size counts as the target file size. The default is the size of the worker's
+        memory for table maintenance, up to 16 GiB.
+      {/snippet}
+      <LimitedInput
+        bytes
+        value={d.sortedFileClusterBytes}
+        limit={{ min: byteCount(d.maxObjectBytes, LIMITS.maxObjectBytes.default) }}
+        onchange={(n) => (d.sortedFileClusterBytes = n)}
+      />
+    </Field>
+  </Nested>
+{/if}

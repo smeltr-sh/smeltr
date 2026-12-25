@@ -22,7 +22,7 @@ use smeltr::plan::fields::{Signal, SourceMeta};
 
 use crate::harness::destination::send_and_wait;
 use crate::harness::fake;
-use crate::harness::receiver::free_loopback;
+use crate::harness::port::free_loopback;
 use crate::harness::{Env, code, compile_ok_for};
 
 /// The step that carries what a receiver's record came under into the fields the destination sends it under.

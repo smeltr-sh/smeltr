@@ -51,7 +51,7 @@ use serde_json::{Value, json};
 
 use clock::{Gauge, Paced, Ran, Speed, Sweep, ran_out_at};
 use engines::results;
-use harness::receiver::{free_loopback, free_port};
+use harness::port::{free_loopback, free_port};
 use harness::s2s::{Forwarder, V4};
 use table::{Ended, Run, Subject};
 

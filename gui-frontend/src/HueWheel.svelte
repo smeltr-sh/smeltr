@@ -36,7 +36,7 @@
     const box = wheel.getBoundingClientRect();
     const x = event.clientX - (box.left + box.width / 2);
     const y = event.clientY - (box.top + box.height / 2);
-    value = Math.round(((Math.atan2(x, -y) * 180) / Math.PI + 360) % 360);
+    value = Math.round((Math.atan2(x, -y) * 180) / Math.PI + 360) % 360;
   }
 </script>
 
