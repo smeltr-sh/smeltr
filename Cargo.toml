@@ -233,6 +233,8 @@ parquet-variant = "60"
 # table's type.
 arrow-cast = "60"
 arrow-schema = "60"
+# Reads the Delta log's JSON as a checkpoint's typed columns, and writes typed statistics back as JSON.
+arrow-json = "60"
 arrow-buffer = "60"
 # Compares rows of several columns to sort a table's files.
 arrow-row = "60"

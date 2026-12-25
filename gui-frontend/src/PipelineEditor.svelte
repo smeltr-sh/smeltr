@@ -137,7 +137,7 @@
     addressTest,
     type OpenTest,
   } from './nav';
-  import { ago } from './time';
+  import { ago, listed } from './time';
   import { editable, mayCapture } from './access';
 
   let {
@@ -767,6 +767,18 @@
   let bloomFilters = $derived(
     !readOnly && connections?.iceberg && result?.ok ? (result.bloom_filters ?? []) : [],
   );
+  /**
+   * At most one warning, which names every text field with a value too long to search in the data
+   * streams the pipeline reaches.
+   */
+  let longText = $derived.by(() => {
+    if (readOnly || !connections?.dataStreams || !result?.ok || !result.long_text?.length)
+      return [];
+    const fields = result.long_text.map((field) => `\`${field}\``);
+    return [
+      `Choose an Elasticsearch type for ${listed(fields, 'and')} in a schema that this pipeline produces. With Smeltr's default type, \`keyword\`, a search does not find values longer than 1,024 characters, and the sample has such values. Choose \`wildcard\` or \`text\` to find them, or \`keyword\` to keep the default and remove this warning. A component template on the destination can also set the type, but Smeltr cannot see it, so this warning stays.`,
+    ];
+  });
   let running = $state(false);
   let autoRun = $state(true);
   let requestError = $state('');
@@ -1704,7 +1716,7 @@
           </div>
 
           <PipelineFindings
-            warnings={unplacedWarnings.map((w) => w.message)}
+            warnings={[...unplacedWarnings.map((w) => w.message), ...longText]}
             recommended={[...recommendedBySchema].map(([schema, missing]) => ({
               schema,
               fields: missing.map((m) => m.path),

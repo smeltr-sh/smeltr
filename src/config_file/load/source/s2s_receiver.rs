@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 pub type S2sReceiverSourceDto = ReceiverSourceDto<S2sReceiverDto, NoFramingDto>;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct S2sReceiverDto {
     /// Token name -> the credential holding a token a forwarder may present, its outputs.conf `token`. A

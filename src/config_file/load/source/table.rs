@@ -90,7 +90,7 @@ impl TableDto for IcebergTableDto {
 pub type DeltaSourceDto = TableSourceDto<DeltaTableDto>;
 pub type IcebergSourceDto = TableSourceDto<IcebergTableDto>;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TableSourceDto<T> {
     #[serde(flatten)]
@@ -116,7 +116,7 @@ pub struct TableSourceDto<T> {
     unknown: NoUnknownKeys,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum RewrittenFilesDto {
     /// Every row of the new files, so a row the commit did not change is sent again.

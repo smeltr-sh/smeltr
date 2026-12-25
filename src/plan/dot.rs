@@ -124,7 +124,7 @@ pub(crate) fn fields_of(ty: &DataType) -> &[(String, DataType)] {
 }
 
 /// A function a call on a value may name: what its first parameter takes, and whether that takes `ty`.
-#[derive(Debug, PartialEq, serde::Serialize)]
+#[derive(Debug, PartialEq, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct Method {
     pub(crate) name: &'static str,
     /// The types it takes, as a type error spells them: `i64/f64`.

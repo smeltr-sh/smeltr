@@ -1209,7 +1209,7 @@ fn new_in(
 
 // -- GET /api/areas/{area} -------------------------------------------------
 
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct Config {
     config: Option<FileConfig>,
     /// The commit this was read at. An editor sends it back on the save, and a save is refused if the branch has
@@ -1298,7 +1298,7 @@ async fn refuse_unlisted_source_certificates(
 
 /// Any of an area's sources, its routes and, in a group, its `exceptions` setting. A part left out stays as it is; a
 /// `null` `exceptions` gives the built-in answers. An unknown key is refused: a misspelt part would otherwise be left out.
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SourcesAndRoutes {
     sources: Option<Vec<SourceDto>>,
@@ -1473,7 +1473,7 @@ pub(crate) async fn put_schemas(
 
 /// A table as the editor sends it. A CSV table may carry its file's new text in `contents`, which is committed under
 /// `lookups/` in the same commit as the table and never stored in the table itself.
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 pub(crate) struct LookupTableEdit {
     #[serde(flatten)]
     table: LookupTableDto,
@@ -1637,41 +1637,54 @@ fn sanitize_filename(name: &str) -> String {
     }
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 pub(crate) struct LookupFileQuery {
     #[serde(flatten)]
     read: ConfigQuery,
     path: String,
-    ip: Option<String>,
 }
 
-/// A CSV lookup file's text, for the editor to page, search and change, and the commit it was read at. The text is
-/// written into the answer from the mapped file as it is sent, so the leader holds no copy of it.
-pub(crate) async fn get_lookup_file(AxPath(area): AxPath<String>, Query(q): Query<LookupFileQuery>) -> Response {
-    lookup_file_in(leader_data_dir(), area, q).await
+/// A CSV lookup file's text, for the editor to page, search and change, and the commit it was read at.
+pub(crate) async fn get_lookup_file(
+    AxPath(area): AxPath<String>,
+    Query(q): Query<LookupFileQuery>,
+) -> Result<LookupFileText, Refusal> {
+    blocking(move || lookup_text_in(&leader_data_dir(), &area, &q)).await
 }
 
-async fn lookup_file_in(data_dir: PathBuf, area: String, q: LookupFileQuery) -> Response {
-    let (map, commit) = match blocking(move || lookup_text_in(&data_dir, &area, &q)).await {
-        Ok(found) => found,
-        Err(e) => return Envelope::<()>::refused(e).into_response(),
-    };
-    let body = streamed(move |out| {
-        let text = std::str::from_utf8(&map).map_err(std::io::Error::other)?;
-        Ok(Envelope::ok(LookupFileText { commit: &commit, text }).write_json(out)?)
-    });
-    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+/// A CSV lookup file, mapped and checked to be UTF-8, and the commit it was read at.
+#[derive(Debug)]
+pub(crate) struct LookupFileText {
+    map: memmap2::Mmap,
+    commit: String,
 }
 
-/// A lookup file's text and the commit it was read at: the data of the answer.
-#[derive(serde::Serialize)]
-struct LookupFileText<'a> {
+/// [`LookupFileText`] as it is sent.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+struct SentText<'a> {
     text: &'a str,
     commit: &'a str,
 }
 
-/// A CSV lookup file, mapped and checked to be UTF-8, and the commit it was read at.
-fn lookup_text_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<(memmap2::Mmap, String), Refusal> {
+/// The text is written into the answer from the mapped file as it is sent, so the leader holds no copy of it.
+impl IntoResponse for LookupFileText {
+    fn into_response(self) -> Response {
+        let body = streamed(move |out| {
+            let text = std::str::from_utf8(&self.map).map_err(std::io::Error::other)?;
+            let commit = &self.commit;
+            Ok(Envelope::ok(SentText { text, commit }).write_json(out)?)
+        });
+        ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+    }
+}
+
+impl Shaped for LookupFileText {
+    fn shape(types: &mut Types, shapes: &mut Shapes) {
+        Envelope::<SentText>::shape(types, shapes);
+    }
+}
+
+fn lookup_text_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<LookupFileText, Refusal> {
     let (file, commit) = read_lookup_file_in(data_dir, area, q)?;
     let map = file.map().map_err(|e| Refusal::internal(e.to_string()))?;
     std::str::from_utf8(&map).map_err(|e| {
@@ -1680,7 +1693,7 @@ fn lookup_text_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<(m
             q.path
         ))
     })?;
-    Ok((map, commit))
+    Ok(LookupFileText { map, commit })
 }
 
 /// A lookup file at the branch's current commit or at `at`, and that commit. Only a path in `lookups/` is read.
@@ -1694,12 +1707,31 @@ fn read_lookup_file_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Resu
     Ok((file, reading.commit))
 }
 
-/// What an MMDB file says about itself, and the record for `ip` when one is named: null when no network holds it.
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+pub(crate) struct MmdbQuery {
+    #[serde(flatten)]
+    file: LookupFileQuery,
+    ip: Option<String>,
+}
+
+/// What an MMDB file says about itself.
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MmdbInfo {
+    database_type: String,
+    build_epoch: u64,
+    ip_version: u16,
+    languages: Vec<String>,
+    networks: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    /// The record for the `ip` asked for: null when no network has it, and absent when none was asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    record: Option<serde_json::Value>,
+}
+
 /// The file is read-only here.
-pub(crate) async fn get_lookup_mmdb(
-    AxPath(area): AxPath<String>,
-    Query(q): Query<LookupFileQuery>,
-) -> Envelope<serde_json::Value> {
+pub(crate) async fn get_lookup_mmdb(AxPath(area): AxPath<String>, Query(q): Query<MmdbQuery>) -> Envelope<MmdbInfo> {
     blocking_answer(move || mmdb_info_in(&leader_data_dir(), &area, &q).into()).await
 }
 
@@ -1726,7 +1758,7 @@ fn surveyed_mmdb(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<(Mm
     Ok((table, survey))
 }
 
-fn mmdb_info_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<serde_json::Value, Refusal> {
+fn mmdb_info_in(data_dir: &Path, area: &str, q: &MmdbQuery) -> Result<MmdbInfo, Refusal> {
     let ip: Option<std::net::IpAddr> = (q.ip.as_deref())
         .map(|ip| {
             ip.trim()
@@ -1734,37 +1766,32 @@ fn mmdb_info_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<serd
                 .map_err(|_| Refusal::invalid(format!("{ip:?} is not an IP address")))
         })
         .transpose()?;
-    let (table, survey) = surveyed_mmdb(data_dir, area, q)?;
-    let networks = survey.networks;
+    let (table, survey) = surveyed_mmdb(data_dir, area, &q.file)?;
     let meta = table.metadata();
-    let mut info = serde_json::json!({
-        "databaseType": meta.database_type,
-        "buildEpoch": meta.build_epoch,
-        "ipVersion": meta.ip_version,
-        "languages": meta.languages,
-        "networks": networks,
-    });
-    if let Some(english) = meta.description.get("en") {
-        info["description"] = english.as_str().into();
-    }
-    if let Some(ip) = ip {
-        let record = table
-            .find(ip)
-            .and_then(|record| record.decode::<serde_json::Value>().ok().flatten());
-        info["record"] = record.unwrap_or_default();
-    }
-    Ok(info)
+    let record = |ip| {
+        let record = table.find(ip)?;
+        record.decode::<serde_json::Value>().ok().flatten()
+    };
+    Ok(MmdbInfo {
+        database_type: meta.database_type.clone(),
+        build_epoch: meta.build_epoch,
+        ip_version: meta.ip_version,
+        languages: meta.languages.clone(),
+        networks: survey.networks,
+        description: meta.description.get("en").cloned(),
+        record: ip.map(|ip| record(ip).unwrap_or_default()),
+    })
 }
 
 /// What a file-backed lookup table is read as.
-#[derive(serde::Deserialize, Clone, Copy)]
+#[derive(serde::Deserialize, Clone, Copy, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum LookupFileKind {
     Csv,
     Mmdb,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 pub(crate) struct LookupColumnsQuery {
     #[serde(flatten)]
     file: LookupFileQuery,
@@ -1776,14 +1803,27 @@ pub(crate) struct LookupColumnsQuery {
 
 /// The columns a lookup step can read from a lookup file: a CSV's header row, or every path an MMDB file's records
 /// give a value at. `guessed` gives each one the type its values are guessed to have, as a table's `fields` would.
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct LookupColumns {
+    columns: Vec<String>,
+    guessed: Vec<GuessedColumn>,
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+struct GuessedColumn {
+    name: String,
+    #[serde(rename = "type")]
+    ty: String,
+}
+
 pub(crate) async fn get_lookup_columns(
     AxPath(area): AxPath<String>,
     Query(q): Query<LookupColumnsQuery>,
-) -> Envelope<serde_json::Value> {
+) -> Envelope<LookupColumns> {
     blocking_answer(move || columns_in(&leader_data_dir(), &area, &q).into()).await
 }
 
-fn columns_in(data_dir: &Path, area: &str, q: &LookupColumnsQuery) -> Result<serde_json::Value, Refusal> {
+fn columns_in(data_dir: &Path, area: &str, q: &LookupColumnsQuery) -> Result<LookupColumns, Refusal> {
     let columns = match q.kind {
         LookupFileKind::Mmdb => surveyed_mmdb(data_dir, area, &q.file)?.1.paths,
         LookupFileKind::Csv => {
@@ -1794,11 +1834,14 @@ fn columns_in(data_dir: &Path, area: &str, q: &LookupColumnsQuery) -> Result<ser
             crate::lookup::csv_columns(&q.file.path, &map, delimiter).map_err(|e| Refusal::invalid(e.to_string()))?
         }
     };
-    let guessed: Vec<_> = (columns.iter())
-        .map(|c| serde_json::json!({ "name": c.name, "type": c.ty.to_string() }))
-        .collect();
-    let columns: Vec<_> = columns.into_iter().map(|c| c.name).collect();
-    Ok(serde_json::json!({ "columns": columns, "guessed": guessed }))
+    let guessed = |column: crate::lookup::Guessed| GuessedColumn {
+        ty: column.ty.to_string(),
+        name: column.name,
+    };
+    Ok(LookupColumns {
+        columns: columns.iter().map(|c| c.name.clone()).collect(),
+        guessed: columns.into_iter().map(guessed).collect(),
+    })
 }
 
 // -- pipelines --------------------------------------------------------------
@@ -2468,7 +2511,7 @@ fn write_one_file(
 // names is reachable here, which keeps these routes from opening any other file in the repository.
 
 /// One file that does not load, by its path in the repository.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UnreadableFile {
     path: String,
@@ -2477,7 +2520,7 @@ pub(crate) struct UnreadableFile {
     deletable: bool,
 }
 
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct Unreadable {
     files: Vec<UnreadableFile>,
     /// The commit this was read at, which a write of a listed file sends back. Absent when the read failed.
@@ -4476,8 +4519,7 @@ mod tests {
         std::fs::remove_dir_all(&data).ok();
     }
 
-    fn query(path: &str, ip: Option<&str>) -> LookupFileQuery {
-        let (path, ip) = (path.to_string(), ip.map(str::to_string));
+    fn query(path: &str) -> LookupFileQuery {
         LookupFileQuery {
             // Where `a_repo_holding` seeds its files.
             read: ConfigQuery {
@@ -4486,22 +4528,24 @@ mod tests {
                 },
                 at: None,
             },
-            path,
-            ip,
+            path: path.to_string(),
         }
     }
 
-    /// A lookup file's query and its columns' query read `branch` and `at` as any config read does, and `path`; the
-    /// file query also reads `ip`.
+    /// Each query of a lookup file reads `branch` and `at` as any config read does, and `path`; the MMDB query also reads
+    /// `ip`.
     #[test]
     fn a_lookup_files_address_names_its_branch_and_commit() {
         let uri: axum::http::Uri = "/x?branch=work&at=c0ffee&path=lookups%2Fa.csv&ip=10.0.0.1"
             .parse()
             .unwrap();
-        let axum::extract::Query(q) = axum::extract::Query::<LookupFileQuery>::try_from_uri(&uri).unwrap();
-        assert_eq!(q.read.branch.name(), "work");
-        assert_eq!(q.read.at.as_deref(), Some("c0ffee"));
-        assert_eq!((q.path.as_str(), q.ip.as_deref()), ("lookups/a.csv", Some("10.0.0.1")));
+        let axum::extract::Query(q) = axum::extract::Query::<MmdbQuery>::try_from_uri(&uri).unwrap();
+        assert_eq!(q.file.read.branch.name(), "work");
+        assert_eq!(q.file.read.at.as_deref(), Some("c0ffee"));
+        assert_eq!(
+            (q.file.path.as_str(), q.ip.as_deref()),
+            ("lookups/a.csv", Some("10.0.0.1"))
+        );
         let uri: axum::http::Uri = "/x?at=c0ffee&path=lookups%2Fa.csv&type=csv".parse().unwrap();
         let axum::extract::Query(q) = axum::extract::Query::<LookupColumnsQuery>::try_from_uri(&uri).unwrap();
         assert_eq!(q.file.read.at.as_deref(), Some("c0ffee"));
@@ -4521,7 +4565,7 @@ mod tests {
         };
         writing.commit(vec![removed], "remove", &Actor::system()).unwrap();
         let work = |at: Option<&str>| {
-            let mut q = query("lookups/a.csv", None);
+            let mut q = query("lookups/a.csv");
             q.read.at = at.map(str::to_string);
             q
         };
@@ -4529,7 +4573,7 @@ mod tests {
         assert_eq!(
             lookup_text_in(&data, config_file::SHARED_DIR, &work(Some(&held)))
                 .unwrap()
-                .0[..],
+                .map[..],
             *b"ip,host\n"
         );
         std::fs::remove_dir_all(&data).ok();
@@ -4547,26 +4591,16 @@ mod tests {
             ],
         );
         let commit = Reading::open_in(&data, "work", "shared").unwrap().commit;
-        let answer = lookup_file_in(
-            data.clone(),
-            config_file::SHARED_DIR.to_string(),
-            query("lookups/a.csv", None),
-        )
-        .await;
-        assert_eq!(answer.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+        let answer = |path| lookup_text_in(&data, config_file::SHARED_DIR, &query(path)).into_response();
+        let read = answer("lookups/a.csv");
+        assert_eq!(read.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(read.into_body(), usize::MAX).await.unwrap();
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
             serde_json::json!({"ok": true, "errors": [], "text": "ip,host\n10.0.0.1,\"a \\\"b\\\"\"\n", "commit": commit})
         );
-        let refused = lookup_file_in(
-            data.clone(),
-            config_file::SHARED_DIR.to_string(),
-            query("lookups/b.bin", None),
-        )
-        .await;
         assert_eq!(
-            refused.status(),
+            answer("lookups/b.bin").status(),
             StatusCode::UNPROCESSABLE_ENTITY,
             "refused before the answer starts"
         );
@@ -4580,13 +4614,13 @@ mod tests {
             &[("lookups/a.csv", b"ip,host\n"), ("lookups/b.bin", b"\xff")],
         );
         assert_eq!(
-            lookup_text_in(&data, config_file::SHARED_DIR, &query("lookups/a.csv", None))
+            lookup_text_in(&data, config_file::SHARED_DIR, &query("lookups/a.csv"))
                 .unwrap()
-                .0[..],
+                .map[..],
             *b"ip,host\n"
         );
         for refused in ["system.json", "lookups/../system.json", "/etc/passwd", "lookups/b.bin"] {
-            lookup_text_in(&data, config_file::SHARED_DIR, &query(refused, None)).expect_err(refused);
+            lookup_text_in(&data, config_file::SHARED_DIR, &query(refused)).expect_err(refused);
         }
         std::fs::remove_dir_all(&data).ok();
     }
@@ -4600,7 +4634,13 @@ mod tests {
                 include_bytes!("../../lookup/test-data/test-city.mmdb"),
             )],
         );
-        let info = |ip| mmdb_info_in(&data, config_file::SHARED_DIR, &query("lookups/city.mmdb", ip));
+        let info = |ip: Option<&str>| {
+            let q = MmdbQuery {
+                file: query("lookups/city.mmdb"),
+                ip: ip.map(str::to_string),
+            };
+            mmdb_info_in(&data, config_file::SHARED_DIR, &q).map(|info| serde_json::to_value(info).unwrap())
+        };
         let started = std::time::Instant::now();
         let all = info(None).unwrap();
         eprintln!("walked {} networks in {:?}", all["networks"], started.elapsed());
@@ -4635,11 +4675,12 @@ mod tests {
                 &data,
                 config_file::SHARED_DIR,
                 &LookupColumnsQuery {
-                    file: query(path, None),
+                    file: query(path),
                     kind,
                     delimiter: delimiter.map(str::to_string),
                 },
             )
+            .map(|columns| serde_json::to_value(columns).unwrap())
         };
         let csv = columns("lookups/hosts.csv", LookupFileKind::Csv, Some(";")).unwrap();
         assert_eq!(csv["columns"], serde_json::json!(["ip", "host", "port"]));
