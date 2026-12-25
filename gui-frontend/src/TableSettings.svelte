@@ -3,8 +3,8 @@
   created table is partitioned, what the destination writes of an object's
   other keys, whether it creates a missing table, whether it adds the
   record's new fields to the table as columns, whether it maintains the
-  table after each commit, and while it does, how much sorted data one merge
-  takes. Each switch is on by default, except maintain table, whose default
+  table after each commit, and while it does, the size of a sorted file cluster.
+  Each switch is on by default, except maintain table, whose default
   depends on the destination. The config names a switch only when it differs
   from its default.
   Mutates `value` in place.
@@ -121,12 +121,12 @@
   <Nested>
     <Field optional field="sortedFileClusterBytes" label="sorted file cluster size">
       {#snippet help()}
-        This has no effect on a table without a sort order. Raise this so that queries that filter
-        on a table's sort order can skip more files. A sorted file cluster is the files that Smeltr
-        writes when table maintenance merges small files, with their rows in order from one file to
-        the next. It is smaller than this setting when memory runs short. A value below the table's
-        target file size counts as the target file size. The default is the size of the worker's
-        memory for table maintenance, up to 16 GiB.
+        Raise this so that queries that filter on the first column of a table's sort order can skip
+        more files. Lower it so that each run of table maintenance rewrites less data. The default
+        is 100 GiB. A sorted file cluster is the files that Smeltr writes when it merges sorted
+        files, with their rows in order from one file to the next. Smeltr merges a cluster again as
+        data arrives, until it reaches 75% of this size. A value below the table's target file size
+        counts as the target file size. This has no effect on a table without a sort order.
       {/snippet}
       <LimitedInput
         bytes

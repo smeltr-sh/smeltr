@@ -617,6 +617,14 @@ impl Compacted {
     }
 }
 
+/// The error for the log file `name`, which was there before and is now gone.
+fn deleted(name: &str) -> String {
+    format!(
+        "_delta_log/{name} was deleted while Smeltr still needed it. Smeltr will try again. If this continues to fail, \
+         restore the file in storage, because rows may be missing without it."
+    )
+}
+
 /// Gives `each` every file action since `snapshot`'s checkpoint, in commit order, read from the log.
 pub(crate) fn each_since(
     log: &Log,
@@ -641,10 +649,7 @@ pub(crate) fn each_from(
             _ => Ok(()),
         })?;
         if !found {
-            return Err(format!(
-                "_delta_log/{name} is gone, and the checkpoint at {} needs it",
-                snapshot.version
-            ));
+            return Err(deleted(&name));
         }
         next = last + 1;
     }
@@ -696,7 +701,7 @@ pub(crate) fn reconciled(log: &Log, first: i64, last: i64) -> Result<(Vec<u8>, M
             Ok(())
         })?;
         if !found {
-            return Err(format!("_delta_log/{name} is gone"));
+            return Err(deleted(&name));
         }
     }
     Ok((lines.into_values().collect::<String>().into_bytes(), held))
@@ -1441,6 +1446,22 @@ mod tests {
         let s = load(&log);
         assert_eq!(s.txns["a"].version, 2);
         assert_eq!(s.txns["b"].version, 1);
+    }
+
+    #[test]
+    fn a_commit_deleted_while_it_is_needed_is_named_with_what_to_do() {
+        let log = thirteen_commits();
+        let snapshot = load(&log);
+        log.delete(&commit_name(5)).unwrap();
+
+        let unread = each_since(&log, &snapshot, |_| Ok(())).unwrap_err();
+        let not_compacted = reconciled(&log, 1, 10).unwrap_err();
+
+        assert!(
+            unread.contains(&commit_name(5)) && unread.contains("restore the file"),
+            "{unread}"
+        );
+        assert_eq!(not_compacted, unread);
     }
 
     #[test]
