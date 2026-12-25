@@ -57,8 +57,8 @@ pub(crate) fn routes() -> Routes<Acme> {
                     "Read the ACME settings and the last order",
                     "`ordering` is there while an order runs, and says which step it is on. \
                      `lastError` says why the last order failed. The certificate it orders is \
-                     `acme` in `GET /api/certificates`. The answer has no HMAC key and no API \
-                     token. `eabHmacSet` and `cloudflareTokenSet` say whether one is stored.",
+                     listed as `acme` in `GET /api/certificates`. The answer has no HMAC key and no \
+                     API token. `eabHmacSet` and `cloudflareTokenSet` say whether one is stored.",
                     show,
                 )
                 .put(
@@ -68,14 +68,16 @@ pub(crate) fn routes() -> Routes<Acme> {
                      certificate it ordered.\n\n\
                      `directory` is the authority's directory URL. `challenge` is how the authority \
                      checks each of the `names`. For `tls-alpn-01`, port 443 of each name must \
-                     reach the leader. For `http-01`, port 80 must. For `dns-01`, nothing has to \
-                     reach the leader, but `cloudflareToken` must be an API token that can edit the \
-                     DNS zones of the names.\n\n\
+                     reach the leader. For `http-01`, port 80 of each name must reach the leader. \
+                     For `dns-01`, nothing has to reach the leader, but `cloudflareToken` must be \
+                     an API token that can edit the DNS zones of the names.\n\n\
                      Set `authority` to the root of a private authority, as PEM. Set `eabKeyId` and \
-                     `eabHmac` if the authority gave you them. If you leave out `eabHmac`, the \
+                     `eabHmac` if the authority gave them to you. If you leave out `eabHmac`, the \
                      stored one is kept, unless you change `directory` or `eabKeyId`. If you leave \
                      out `cloudflareToken`, the stored one is kept. To remove either, send it \
-                     empty. The leader sets every other field that you leave out to its default.",
+                     empty. If you leave out `dnsProvider`, the stored one is kept. Every other \
+                     optional field that you leave out goes back to its default, so `names` becomes \
+                     empty.",
                     put_settings,
                 ),
         )

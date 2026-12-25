@@ -2138,6 +2138,12 @@
           }
         ]
       },
+      "AnswerDnsProvider": {
+        "enum": [
+          "cloudflare"
+        ],
+        "type": "string"
+      },
       "AnswerDraw": {
         "enum": [
           "perSecond",
@@ -3975,12 +3981,6 @@
           "destination",
           "lookupTable",
           "grokPattern"
-        ],
-        "type": "string"
-      },
-      "AnswerKind2": {
-        "enum": [
-          "cloudflare"
         ],
         "type": "string"
       },
@@ -13382,6 +13382,12 @@
         ],
         "type": "object"
       },
+      "DnsProvider": {
+        "enum": [
+          "cloudflare"
+        ],
+        "type": "string"
+      },
       "DotAt": {
         "oneOf": [
           {
@@ -14624,12 +14630,6 @@
         "enum": [
           "expr",
           "block"
-        ],
-        "type": "string"
-      },
-      "Kind2": {
-        "enum": [
-          "cloudflare"
         ],
         "type": "string"
       },
@@ -31330,7 +31330,7 @@
     },
     "/api/certificates": {
       "get": {
-        "description": "The answer has no private key. `chain` describes the newest version, and it is empty if the leader cannot open that version. `forServers`, `forClients`, `forKafka` and `forSigning` say what the certificate can be used for. `served` says whether the leader serves it. `kept` is there if the leader renews the certificate itself: `issued` for one it issues, or `acme` for one it orders.",
+        "description": "The answer has no private key. `chain` describes the newest version. `forServers`, `forClients`, `forKafka` and `forSigning` say what the certificate can be used for. `served` says whether the leader serves it or is rotating to it. `kept` is there if the leader renews the certificate itself: `issued` for one it issues, or `acme` for one it orders.",
         "parameters": [],
         "responses": {
           "200": {
@@ -31411,7 +31411,7 @@
         "x-smeltr-query": null
       },
       "post": {
-        "description": "To add your own, set `kind` to `supplied`. Send the certificate's chain and its unencrypted private key, both as PEM. For a private authority, end the chain with its root.\n\nTo have the leader issue one from its own authority, set `kind` to `issued`. Set `names` to the DNS names and IP addresses it is for. The leader renews it, and each version is valid for `validityDays`. If the leader does not serve TLS, it cannot issue a certificate, and the request is refused with 409.",
+        "description": "To add your own, set `kind` to `supplied`. Send the certificate's chain and its unencrypted private key, both as PEM. For a private authority, end the chain with its root.\n\nTo have the leader issue one from its own authority, set `kind` to `issued`. Set `names` to the DNS names and IP addresses it is for. The leader renews it. Each version is valid for `validityDays`, or until the leader's authority expires if that is sooner. If you leave out `validityDays`, it is 365. If the leader does not serve TLS, it cannot issue a certificate, and the request is refused with 409.",
         "parameters": [],
         "requestBody": {
           "content": {
@@ -31559,7 +31559,7 @@
     },
     "/api/certificates/{name}": {
       "put": {
-        "description": "Send the chain and its unencrypted private key, both as PEM. A worker that uses the certificate takes the new version from its next heartbeat. If the leader serves the certificate, it also serves the new version, as `PUT /api/settings/tls` does.\n\nThe request is refused with 409 if the new version cannot do something the old one can, such as serve TLS. It is also refused for a certificate that the leader renews itself.",
+        "description": "Send the chain and its unencrypted private key, both as PEM. A worker that uses the certificate takes the new version from its next heartbeat. If the leader serves the certificate, it also serves the new version. If that version is from another authority, this starts a rotation, as in `PUT /api/settings/tls`.\n\nThe request is refused with 409 if the new version cannot do something the old one can, such as serving TLS. It is also refused for a certificate that the leader renews itself.",
         "parameters": [
           {
             "in": "path",
@@ -35336,7 +35336,7 @@
         "x-smeltr-query": null
       },
       "put": {
-        "description": "What an agent reads is sent to `endpoint`, so make sure that you may send your data there. While `enabled` is true, the leader asks the endpoint for a short answer before it saves, and refuses settings that do not work.\n\nIf you leave out `apiKey`, the stored one is kept, unless you change `provider` or `endpoint`. To remove it, send an empty `apiKey`. A conversation is deleted `keepDays` after its last message. `contextTokens` is how much the model can read at once. If Anthropic reports that number, the leader stores it instead of yours.\n\nEvery person's agent follows `instructions`, up to 16 KiB. Agents can read web pages only on the `sites` you list, such as `docs.example.com`, and on their subdomains. List only sites you trust, because an agent could send them data it has read. An agent cannot set `instructions` or `sites`.",
+        "description": "What an agent reads is sent to `endpoint`, so make sure that you may send your data there. While `enabled` is true, the leader asks the endpoint for a short answer before it saves, and refuses settings that do not work.\n\nIf you leave out `apiKey`, the stored one is kept, unless you change `provider` or `endpoint`. To remove it, send an empty `apiKey`. If you leave out `keepDays`, `contextTokens`, `instructions` or `sites`, the stored value is kept. If you send `sites`, it replaces the whole list.\n\nA conversation is deleted `keepDays` after its last message. `contextTokens` is how much the model can read at once. While `enabled` is true, if Anthropic reports that number, the leader stores it instead of yours.\n\nEvery person's agent follows `instructions`. They can be up to 16 KiB. Agents can read web pages only on the `sites` you list, such as `docs.example.com`, and on their subdomains. List only sites you trust, because an agent could send them data it has read. An agent cannot set `instructions` or `sites`.",
         "parameters": [],
         "requestBody": {
           "content": {
@@ -36906,7 +36906,7 @@
         "x-smeltr-query": null
       },
       "put": {
-        "description": "Keep a local administrator who can sign in, in case the provider fails. While `enabled` is true, the leader reads the provider before it saves, and refuses settings that do not work.\n\nIf you leave out `clientSecret`, the stored one is kept, unless you change `issuer` or `clientId`. To remove it, send an empty `clientSecret`. `groupsClaim` names the claim that holds a person's groups. If you leave it out, the stored one is kept. To go back to `groups`, send it empty.",
+        "description": "Keep a local administrator who can sign in, in case the provider fails. While `enabled` is true, the leader reads the provider at `issuer` before it saves, and refuses the request if it cannot. It does not check `clientId` or `clientSecret`, so sign in once to test them.\n\nIf you leave out `clientSecret`, the stored one is kept, unless you change `issuer` or `clientId`. To remove it, send an empty `clientSecret`. `groupsClaim` names the claim that holds a person's groups. If you leave it out, the stored one is kept. To go back to `groups`, send it empty.",
         "parameters": [],
         "requestBody": {
           "content": {
@@ -37149,7 +37149,7 @@
         "x-smeltr-query": null
       },
       "put": {
-        "description": "A session ends after `idleSeconds` without activity, and after `absoluteSeconds` in any case. Set both between the `minSeconds` and `maxSeconds` of `GET /api/settings/sessions`. `idleSeconds` cannot be longer than `absoluteSeconds`. The new times also apply to sessions that are already open. An account's key is not a session, so it does not end.",
+        "description": "A session ends after `idleSeconds` without activity, and after `absoluteSeconds` in any case. Set both between the `minSeconds` and `maxSeconds` of `GET /api/settings/sessions`. `idleSeconds` cannot be longer than `absoluteSeconds`. The new times also apply to sessions that are already open. These times do not apply to an account's key.",
         "parameters": [],
         "requestBody": {
           "content": {
@@ -37290,7 +37290,7 @@
     },
     "/api/settings/tls": {
       "get": {
-        "description": "`authority` is what a worker needs to verify the leader, and `served` is the certificate that the leader serves. `source` is `own` for one the leader issued, `upload` for one you added, or `acme` for one it ordered. `unserved` says why the leader cannot serve the certificate you chose. `rotation` is there while the leader moves to another authority, and its `workers` says which workers hold that authority.\n\nIf `servingTls` is false, a proxy serves the certificate, so the leader has none to show.",
+        "description": "`authority` is what a worker needs to verify the leader, and `served` is the certificate that the leader serves. `source` is `own` for one the leader issued, `upload` for one you added, or `acme` for one it ordered. `unserved` says why the leader cannot serve the certificate you chose. `rotation` is there while the leader moves to another authority, and its `workers` says which workers hold that authority.\n\nIf `servingTls` is false, the leader serves plain HTTP and has no certificate to show.",
         "parameters": [],
         "responses": {
           "200": {
@@ -37494,7 +37494,7 @@
         "x-smeltr-query": null
       },
       "put": {
-        "description": "Send the `name` of a certificate from `GET /api/certificates`. To go back to the one the leader issues itself, send `leader`. For a private authority, the certificate's chain must end with its root. The certificate must cover at least one of the `names` in `GET /api/settings/tls`, and also `workerName` if there is one.\n\nA certificate from the same authority is served at once. One from another authority starts a rotation, and the answer shows it in `rotation`. The leader then serves the new certificate as soon as every worker holds that authority, or at `deadlineMillis`.",
+        "description": "In `certificate`, send the name of a certificate from `GET /api/certificates`. To go back to the one the leader issues itself, send `leader`. For a private authority, the certificate's chain must end with its root. The certificate must cover at least one of the `names` in `GET /api/settings/tls`, and also `workerName` if there is one. If you send the request to one of those `names`, the certificate must cover that name too.\n\nA certificate from the same authority is served at once. One from another authority starts a rotation, and the answer shows it in `rotation`. The leader then serves the new certificate as soon as every worker holds that authority, or at `rotation.deadlineMillis`. A worker that does not hold the authority by then can no longer verify the leader, and must enroll again.",
         "parameters": [],
         "requestBody": {
           "content": {
@@ -37720,7 +37720,7 @@
     },
     "/api/settings/tls/acme": {
       "get": {
-        "description": "`ordering` is there while an order runs, and says which step it is on. `lastError` says why the last order failed. The certificate it orders is `acme` in `GET /api/certificates`. The answer has no HMAC key and no API token. `eabHmacSet` and `cloudflareTokenSet` say whether one is stored.",
+        "description": "`ordering` is there while an order runs, and says which step it is on. `lastError` says why the last order failed. The certificate it orders is listed as `acme` in `GET /api/certificates`. The answer has no HMAC key and no API token. `eabHmacSet` and `cloudflareTokenSet` say whether one is stored.",
         "parameters": [],
         "responses": {
           "200": {
@@ -37748,7 +37748,7 @@
                       "type": "string"
                     },
                     "dnsProvider": {
-                      "$ref": "#/components/schemas/AnswerKind2",
+                      "$ref": "#/components/schemas/AnswerDnsProvider",
                       "default": "cloudflare"
                     },
                     "eabHmacSet": {
@@ -37887,7 +37887,7 @@
                       "type": "string"
                     },
                     "dnsProvider": {
-                      "$ref": "#/components/schemas/AnswerKind2",
+                      "$ref": "#/components/schemas/AnswerDnsProvider",
                       "default": "cloudflare"
                     },
                     "eabHmacSet": {
@@ -37998,7 +37998,7 @@
         "x-smeltr-query": null
       },
       "put": {
-        "description": "This saves the settings and orders nothing. To order now, use `POST /api/settings/tls/acme/order`. While `enabled` is true, the leader renews the certificate it ordered.\n\n`directory` is the authority's directory URL. `challenge` is how the authority checks each of the `names`. For `tls-alpn-01`, port 443 of each name must reach the leader. For `http-01`, port 80 must. For `dns-01`, nothing has to reach the leader, but `cloudflareToken` must be an API token that can edit the DNS zones of the names.\n\nSet `authority` to the root of a private authority, as PEM. Set `eabKeyId` and `eabHmac` if the authority gave you them. If you leave out `eabHmac`, the stored one is kept, unless you change `directory` or `eabKeyId`. If you leave out `cloudflareToken`, the stored one is kept. To remove either, send it empty. The leader sets every other field that you leave out to its default.",
+        "description": "This saves the settings and orders nothing. To order now, use `POST /api/settings/tls/acme/order`. While `enabled` is true, the leader renews the certificate it ordered.\n\n`directory` is the authority's directory URL. `challenge` is how the authority checks each of the `names`. For `tls-alpn-01`, port 443 of each name must reach the leader. For `http-01`, port 80 of each name must reach the leader. For `dns-01`, nothing has to reach the leader, but `cloudflareToken` must be an API token that can edit the DNS zones of the names.\n\nSet `authority` to the root of a private authority, as PEM. Set `eabKeyId` and `eabHmac` if the authority gave them to you. If you leave out `eabHmac`, the stored one is kept, unless you change `directory` or `eabKeyId`. If you leave out `cloudflareToken`, the stored one is kept. To remove either, send it empty. If you leave out `dnsProvider`, the stored one is kept. Every other optional field that you leave out goes back to its default, so `names` becomes empty.",
         "parameters": [],
         "requestBody": {
           "content": {
@@ -38030,7 +38030,7 @@
                   "dnsProvider": {
                     "anyOf": [
                       {
-                        "$ref": "#/components/schemas/Kind2"
+                        "$ref": "#/components/schemas/DnsProvider"
                       },
                       {
                         "type": "null"
@@ -38100,7 +38100,7 @@
                       "type": "string"
                     },
                     "dnsProvider": {
-                      "$ref": "#/components/schemas/AnswerKind2",
+                      "$ref": "#/components/schemas/AnswerDnsProvider",
                       "default": "cloudflare"
                     },
                     "eabHmacSet": {
@@ -38239,7 +38239,7 @@
                       "type": "string"
                     },
                     "dnsProvider": {
-                      "$ref": "#/components/schemas/AnswerKind2",
+                      "$ref": "#/components/schemas/AnswerDnsProvider",
                       "default": "cloudflare"
                     },
                     "eabHmacSet": {
@@ -38381,7 +38381,7 @@
                       "type": "string"
                     },
                     "dnsProvider": {
-                      "$ref": "#/components/schemas/AnswerKind2",
+                      "$ref": "#/components/schemas/AnswerDnsProvider",
                       "default": "cloudflare"
                     },
                     "eabHmacSet": {
@@ -38520,7 +38520,7 @@
                       "type": "string"
                     },
                     "dnsProvider": {
-                      "$ref": "#/components/schemas/AnswerKind2",
+                      "$ref": "#/components/schemas/AnswerDnsProvider",
                       "default": "cloudflare"
                     },
                     "eabHmacSet": {
@@ -38858,7 +38858,7 @@
         "x-smeltr-query": null
       },
       "post": {
-        "description": "Before you start, plan for the workers that are offline. A worker that does not hold the new authority when the rotation ends can no longer verify the leader, and must enroll again.\n\nThe leader makes a new authority and gives it to the workers. It signs with the new authority as soon as every worker holds it, or after `waitHours`, from 1 to 336. The new authority is valid for `authorityValidityDays`, from 1 to 36500. If you leave that out, `leader.tls.ca_validity` decides.\n\nThis is only for an authority that the leader made. If the leader serves a certificate from another one, the request is refused with 409.",
+        "description": "Before you start, plan for the workers that are offline. A worker that does not hold the new authority when the rotation ends can no longer verify the leader, and must enroll again. The workers in `rotation.notFollowing` never take an authority from the leader, so give them the new one yourself.\n\nThe leader makes a new authority and gives it to the workers. It signs with the new authority as soon as every worker holds it, and at the latest after `waitHours`, from 1 to 336. The new authority is valid for `authorityValidityDays`, from 1 to 36500. If you leave that out, `leader.tls.ca_validity` decides.\n\nIf the leader serves a certificate other than `leader`, or a rotation is already running, the request is refused with 409.",
         "parameters": [],
         "requestBody": {
           "content": {
@@ -39096,7 +39096,7 @@
     },
     "/api/settings/tls/rotation/cutover": {
       "post": {
-        "description": "First check `rotation.workers` in `GET /api/settings/tls`. A worker with `holdsIncoming` false can no longer verify the leader after this, and must enroll again. Enrollment codes that name the old authority stop working.\n\nSend the `fingerprint` of `rotation.incoming` as `incoming`.",
+        "description": "First check `rotation.workers` in `GET /api/settings/tls`. A worker with `holdsIncoming` false can no longer verify the leader after this, and must enroll again. The workers in `rotation.notFollowing` never take an authority from the leader, so give them the new one yourself. Enrollment codes that name the old authority stop working.\n\nSend the `fingerprint` of `rotation.incoming` as `incoming`.",
         "parameters": [],
         "requestBody": {
           "content": {
@@ -39322,7 +39322,7 @@
     },
     "/api/settings/tls/rotation/deadline": {
       "put": {
-        "description": "At `deadlineMillis`, the leader ends the rotation even if some workers do not hold the new authority. The time is in milliseconds since 1970. It must be in the future, and no later than `rotation.latestDeadlineMillis` in `GET /api/settings/tls`. Send the `fingerprint` of `rotation.incoming` as `incoming`.",
+        "description": "At `deadlineMillis`, the leader switches to the new authority, even if some workers do not hold it. Those workers can then no longer verify the leader, and must enroll again. The time is in milliseconds since 1970. It must be in the future, and no later than `rotation.latestDeadlineMillis` in `GET /api/settings/tls`. Send the `fingerprint` of `rotation.incoming` as `incoming`.",
         "parameters": [],
         "requestBody": {
           "content": {

@@ -40,14 +40,16 @@ pub(crate) fn routes() -> Routes<Auth> {
                      data there. While `enabled` is true, the leader asks the endpoint for a short \
                      answer before it saves, and refuses settings that do not work.\n\n\
                      If you leave out `apiKey`, the stored one is kept, unless you change \
-                     `provider` or `endpoint`. To remove it, send an empty `apiKey`. A conversation \
-                     is deleted `keepDays` after its last message. `contextTokens` is how much the \
-                     model can read at once. If Anthropic reports that number, the leader stores it \
-                     instead of yours.\n\n\
-                     Every person's agent follows `instructions`, up to 16 KiB. Agents can read web \
-                     pages only on the `sites` you list, such as `docs.example.com`, and on their \
-                     subdomains. List only sites you trust, because an agent could send them data \
-                     it has read. An agent cannot set `instructions` or `sites`.",
+                     `provider` or `endpoint`. To remove it, send an empty `apiKey`. If you leave \
+                     out `keepDays`, `contextTokens`, `instructions` or `sites`, the stored value \
+                     is kept. If you send `sites`, it replaces the whole list.\n\n\
+                     A conversation is deleted `keepDays` after its last message. `contextTokens` \
+                     is how much the model can read at once. While `enabled` is true, if Anthropic \
+                     reports that number, the leader stores it instead of yours.\n\n\
+                     Every person's agent follows `instructions`. They can be up to 16 KiB. Agents \
+                     can read web pages only on the `sites` you list, such as `docs.example.com`, \
+                     and on their subdomains. List only sites you trust, because an agent could \
+                     send them data it has read. An agent cannot set `instructions` or `sites`.",
                 put_settings,
             ),
     )

@@ -44,7 +44,7 @@ pub(crate) fn routes() -> Routes<Auth> {
                      `absoluteSeconds` in any case. Set both between the `minSeconds` and \
                      `maxSeconds` of `GET /api/settings/sessions`. `idleSeconds` cannot be longer \
                      than `absoluteSeconds`. The new times also apply to sessions that are already \
-                     open. An account's key is not a session, so it does not end.",
+                     open. These times do not apply to an account's key.",
                 put_session_settings,
             ),
     )

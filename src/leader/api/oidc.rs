@@ -57,8 +57,9 @@ pub(crate) fn routes() -> Routes<Auth> {
             .put(
                 "Set sign-in through an OpenID provider",
                 "Keep a local administrator who can sign in, in case the provider fails. While \
-                     `enabled` is true, the leader reads the provider before it saves, and refuses \
-                     settings that do not work.\n\n\
+                     `enabled` is true, the leader reads the provider at `issuer` before it saves, \
+                     and refuses the request if it cannot. It does not check `clientId` or \
+                     `clientSecret`, so sign in once to test them.\n\n\
                      If you leave out `clientSecret`, the stored one is kept, unless you change \
                      `issuer` or `clientId`. To remove it, send an empty `clientSecret`. \
                      `groupsClaim` names the claim that holds a person's groups. If you leave it \

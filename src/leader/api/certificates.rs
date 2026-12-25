@@ -76,21 +76,23 @@ pub(crate) fn routes() -> Routes<Certificates> {
                      says why the leader cannot serve the certificate you chose. `rotation` is \
                      there while the leader moves to another authority, and its `workers` says \
                      which workers hold that authority.\n\n\
-                     If `servingTls` is false, a proxy serves the certificate, so the leader has \
-                     none to show.",
+                     If `servingTls` is false, the leader serves plain HTTP and has no certificate \
+                     to show.",
                     show,
                 )
                 .put(
                     "Choose the certificate that the leader serves",
-                    "Send the `name` of a certificate from `GET /api/certificates`. To go back to \
-                     the one the leader issues itself, send `leader`. For a private authority, the \
-                     certificate's chain must end with its root. The certificate must cover at \
-                     least one of the `names` in `GET /api/settings/tls`, and also `workerName` if \
-                     there is one.\n\n\
+                    "In `certificate`, send the name of a certificate from `GET /api/certificates`. \
+                     To go back to the one the leader issues itself, send `leader`. For a private \
+                     authority, the certificate's chain must end with its root. The certificate \
+                     must cover at least one of the `names` in `GET /api/settings/tls`, and also \
+                     `workerName` if there is one. If you send the request to one of those `names`, \
+                     the certificate must cover that name too.\n\n\
                      A certificate from the same authority is served at once. One from another \
                      authority starts a rotation, and the answer shows it in `rotation`. The leader \
                      then serves the new certificate as soon as every worker holds that authority, \
-                     or at `deadlineMillis`.",
+                     or at `rotation.deadlineMillis`. A worker that does not hold the authority by \
+                     then can no longer verify the leader, and must enroll again.",
                     install,
                 ),
         )
@@ -101,13 +103,15 @@ pub(crate) fn routes() -> Routes<Certificates> {
                     "Start to rotate the leader's authority",
                     "Before you start, plan for the workers that are offline. A worker that does \
                      not hold the new authority when the rotation ends can no longer verify the \
-                     leader, and must enroll again.\n\n\
+                     leader, and must enroll again. The workers in `rotation.notFollowing` never \
+                     take an authority from the leader, so give them the new one yourself.\n\n\
                      The leader makes a new authority and gives it to the workers. It signs with \
-                     the new authority as soon as every worker holds it, or after `waitHours`, from \
-                     1 to 336. The new authority is valid for `authorityValidityDays`, from 1 to \
-                     36500. If you leave that out, `leader.tls.ca_validity` decides.\n\n\
-                     This is only for an authority that the leader made. If the leader serves a \
-                     certificate from another one, the request is refused with 409.",
+                     the new authority as soon as every worker holds it, and at the latest after \
+                     `waitHours`, from 1 to 336. The new authority is valid for \
+                     `authorityValidityDays`, from 1 to 36500. If you leave that out, \
+                     `leader.tls.ca_validity` decides.\n\n\
+                     If the leader serves a certificate other than `leader`, or a rotation is \
+                     already running, the request is refused with 409.",
                     begin_rotation,
                 )
                 .delete(
@@ -125,7 +129,9 @@ pub(crate) fn routes() -> Routes<Certificates> {
                 "Finish the rotation without waiting for the workers",
                 "First check `rotation.workers` in `GET /api/settings/tls`. A worker with \
                      `holdsIncoming` false can no longer verify the leader after this, and must \
-                     enroll again. Enrollment codes that name the old authority stop working.\n\n\
+                     enroll again. The workers in `rotation.notFollowing` never take an authority \
+                     from the leader, so give them the new one yourself. Enrollment codes that name \
+                     the old authority stop working.\n\n\
                      Send the `fingerprint` of `rotation.incoming` as `incoming`.",
                 cut_over,
             ),
@@ -134,8 +140,9 @@ pub(crate) fn routes() -> Routes<Certificates> {
             "/api/settings/tls/rotation/deadline",
             Methods::new().put(
                 "Change when the rotation ends",
-                "At `deadlineMillis`, the leader ends the rotation even if some workers do not \
-                     hold the new authority. The time is in milliseconds since 1970. It must be in \
+                "At `deadlineMillis`, the leader switches to the new authority, even if some \
+                     workers do not hold it. Those workers can then no longer verify the leader, \
+                     and must enroll again. The time is in milliseconds since 1970. It must be in \
                      the future, and no later than `rotation.latestDeadlineMillis` in `GET \
                      /api/settings/tls`. Send the `fingerprint` of `rotation.incoming` as \
                      `incoming`.",
@@ -147,11 +154,11 @@ pub(crate) fn routes() -> Routes<Certificates> {
             Methods::new()
                 .get(
                     "List the certificates",
-                    "The answer has no private key. `chain` describes the newest version, and it is \
-                     empty if the leader cannot open that version. `forServers`, `forClients`, \
-                     `forKafka` and `forSigning` say what the certificate can be used for. `served` \
-                     says whether the leader serves it. `kept` is there if the leader renews the \
-                     certificate itself: `issued` for one it issues, or `acme` for one it orders.",
+                    "The answer has no private key. `chain` describes the newest version. \
+                     `forServers`, `forClients`, `forKafka` and `forSigning` say what the \
+                     certificate can be used for. `served` says whether the leader serves it or is \
+                     rotating to it. `kept` is there if the leader renews the certificate itself: \
+                     `issued` for one it issues, or `acme` for one it orders.",
                     list,
                 )
                 .post(
@@ -160,9 +167,11 @@ pub(crate) fn routes() -> Routes<Certificates> {
                      its unencrypted private key, both as PEM. For a private authority, end the \
                      chain with its root.\n\n\
                      To have the leader issue one from its own authority, set `kind` to `issued`. \
-                     Set `names` to the DNS names and IP addresses it is for. The leader renews it, \
-                     and each version is valid for `validityDays`. If the leader does not serve \
-                     TLS, it cannot issue a certificate, and the request is refused with 409.",
+                     Set `names` to the DNS names and IP addresses it is for. The leader renews it. \
+                     Each version is valid for `validityDays`, or until the leader's authority \
+                     expires if that is sooner. If you leave out `validityDays`, it is 365. If the \
+                     leader does not serve TLS, it cannot issue a certificate, and the request is \
+                     refused with 409.",
                     create,
                 ),
         )
@@ -172,10 +181,11 @@ pub(crate) fn routes() -> Routes<Certificates> {
                 "Replace a certificate with a new version",
                 "Send the chain and its unencrypted private key, both as PEM. A worker that \
                      uses the certificate takes the new version from its next heartbeat. If the \
-                     leader serves the certificate, it also serves the new version, as `PUT \
-                     /api/settings/tls` does.\n\n\
+                     leader serves the certificate, it also serves the new version. If that version \
+                     is from another authority, this starts a rotation, as in `PUT \
+                     /api/settings/tls`.\n\n\
                      The request is refused with 409 if the new version cannot do something the old \
-                     one can, such as serve TLS. It is also refused for a certificate that the \
+                     one can, such as serving TLS. It is also refused for a certificate that the \
                      leader renews itself.",
                 replace,
             ),
