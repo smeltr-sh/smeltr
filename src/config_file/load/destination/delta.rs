@@ -199,6 +199,7 @@ impl DestinationSpec for DeltaDestinationDto {
             file_interval: std::time::Duration::from_secs(file_interval_secs.0),
             other_keys: to_other_keys(*other_keys, other_keys_column),
             changes: changes.to_plan(*maintain_table),
+            listed: Default::default(),
         })
     }
 
