@@ -2306,21 +2306,19 @@ fn what_the_leader_did_for_itself_names_no_person() {
     );
 }
 
-/// Who wrote a commit is the server's to say. A body naming somebody else changes nothing.
+/// Who wrote a commit is the server's to say. A body naming somebody else is refused.
 #[test]
 fn a_client_cannot_name_the_author() {
     let leader = start("attribution-forged");
     let op = operator(&leader);
-    let (status, created) = leader.post_as(
-        &op,
-        "/api/worker-groups?branch=work",
-        serde_json::json!({
-            "id": "west",
-            "name": "West",
-            "author": "Somebody Else",
-            "authorId": "u_someone_else",
-        }),
-    );
+    let create = |group| leader.post_as(&op, "/api/worker-groups?branch=work", group);
+    let (status, refused) = create(serde_json::json!({
+        "id": "west",
+        "name": "West",
+        "author": "Somebody Else",
+    }));
+    assert_eq!(status, 422, "{refused}");
+    let (status, created) = create(serde_json::json!({ "id": "west", "name": "West" }));
     assert_eq!(status, 200, "{created}");
     leader.post_as(
         &op,
@@ -2332,7 +2330,6 @@ fn a_client_cannot_name_the_author() {
     let (_, history) = leader.get_as(&op.session, "/api/main/history?limit=5");
     let newest = &history["commits"][0];
     assert_eq!(newest["author"], "Administrator", "{history}");
-    assert_ne!(newest["authorId"], "u_someone_else", "{history}");
 }
 
 // -- what the first review found --------------------------------------------
@@ -3061,6 +3058,43 @@ fn the_openapi_file_is_what_a_leader_answers() {
             assert_eq!(fits, Ok(()), "{name}: {example}");
         }
     }
+}
+
+/// Every JSON request the API reference's OpenAPI file describes is refused if it has a field the leader does not know,
+/// so a script that misspells an optional field is told.
+#[test]
+fn a_request_with_an_unknown_field_is_refused() {
+    let leader = start("unknown-field");
+    let op = operator(&leader);
+    let account = serde_json::json!({ "displayName": "runs", "roles": ["administrator"] });
+    let (key, _) = key_for(&leader, &op, &key_account(&leader, &op, account));
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("website/src/lib/openapi.json");
+    let document: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    // The undo takes one of two bodies, so its refusal says what both are.
+    let refused = |why: &serde_json::Value| {
+        let why = why.as_str().unwrap_or_default();
+        why.contains("notAField") || why.contains("no other field")
+    };
+    let mut taken_anyway = Vec::new();
+    for (route, methods) in document["paths"].as_object().unwrap() {
+        for (method, operation) in methods.as_object().unwrap() {
+            if operation["requestBody"]["content"]["application/json"].is_null() {
+                continue;
+            }
+            let method = method.to_uppercase();
+            let operation = reference_operation(&method, route);
+            let mut body = operation["body"].clone();
+            let object = if body.is_array() { &mut body[0] } else { &mut body };
+            object["notAField"] = true.into();
+            let path = route.replace("{area}", "default").replace(['{', '}'], "");
+            let path = format!("{path}?{}", operation["query"].as_str().unwrap_or_default());
+            let (status, answer) = with_key(&leader, &key, &method, &path, Some(body));
+            if status != 422 || !refused(&answer["errors"][0]["message"]) {
+                taken_anyway.push(format!("{method} {route}: {status} {}", answer["errors"]));
+            }
+        }
+    }
+    assert!(taken_anyway.is_empty(), "{taken_anyway:#?}");
 }
 
 /// A change to how a source is judged is refused for a source or a worker group the fleet does not run, so a wrong name

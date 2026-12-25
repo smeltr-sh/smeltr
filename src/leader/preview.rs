@@ -76,6 +76,7 @@ pub struct PreviewRequest {
 
 /// The fields and rows on screen: what a saved sample keeps of the output.
 #[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ShownCut {
     /// Leaf names, as the records grid names its columns. `None` keeps every field the rows hold.
     #[serde(default)]
@@ -86,6 +87,7 @@ pub struct ShownCut {
 
 /// A capture filter's text, and the destination, by its id, it would run at.
 #[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CaptureFilterRequest {
     text: String,
     destination: String,
@@ -109,6 +111,7 @@ struct RouteSkip {
 /// A `.` an author has just typed: the expression's text, the dot's byte offset in it, and where the expression sits,
 /// which decides what its names read.
 #[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AfterDotRequest {
     text: String,
     dot: usize,
