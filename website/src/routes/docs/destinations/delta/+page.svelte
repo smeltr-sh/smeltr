@@ -101,6 +101,10 @@
         <li>it maps columns by name or by id, or not at all;</li>
         <li>it sets no check constraint;</li>
         <li>
+          if it sets <code>delta.parquet.format.version</code>, the value is <code>1.0.0</code> or a
+          version 2, such as <code>2.12.0</code>;
+        </li>
+        <li>
           if it sets <code>delta.enableIcebergCompatV2</code> to <code>true</code>, it maps columns,
           does not enable deletion vectors, gives every array's element an id in
           <code>delta.columnMapping.nested.ids</code>, and records only type changes Iceberg allows;
@@ -288,6 +292,10 @@
       <strong>Deleted rows.</strong> The daily check also rewrites any file, whatever its size, with more
       than 5% of its rows deleted.
     </li>
+    <li>
+      <strong>Files that another tool clustered.</strong> Run that tool's own compaction for these files.
+      Smeltr does not rewrite them, even if they are small or have deleted rows.
+    </li>
   </ul>
   <p>
     A partition can still contain several files after compaction. Smeltr can finish the remaining
@@ -374,8 +382,15 @@
       value for that column, so sorting by it does not help a query engine skip files.
     </li>
     <li>
-      A sort order has no effect on a table that uses liquid clustering. Smeltr does not sort the
-      files it writes to that table.
+      Before you name a sort order for a table that Smeltr will create without
+      <code>partitionBy</code>, check every other tool that writes to the table. Each must support
+      Delta's <code>clustering</code> and <code>domainMetadata</code> writer features. Smeltr
+      creates a <a href="https://docs.delta.io/delta-clustering/">clustered table</a>, and the sort
+      order's columns are its clustering columns.
+    </li>
+    <li>
+      If you run Spark's <code>OPTIMIZE</code> on that table, name 9 sort columns or fewer. In Delta
+      Lake 4.0.0, <code>OPTIMIZE</code> fails on a table clustered by 10 or more columns.
     </li>
   </ul>
   <p>
@@ -403,12 +418,22 @@
       A table keeps the first sort order it gets, even if another pipeline or the destination names
       a different one.
     </li>
+    <li>
+      If a table uses liquid clustering, Smeltr sorts its files by the table's clustering columns,
+      whatever sort order a pipeline or the destination names.
+    </li>
     <li>Each column is sorted from low to high, with nulls first.</li>
   </ul>
   <p>
-    Smeltr never changes a sort order that a table already has. To change it, keep
-    <code>evolveSchema</code> on and follow these steps in order. A pipeline or destination that still
-    names the old columns can set the old order again.
+    Smeltr never changes a sort order that a table already has. If the table uses liquid clustering,
+    change its clustering columns in your query engine. In Spark, use
+    <a href="https://docs.delta.io/delta-clustering/#change-clustering-columns"
+      ><code>ALTER TABLE … CLUSTER BY</code></a
+    >.
+  </p>
+  <p>
+    For any other table, keep <code>evolveSchema</code> on and follow these steps in order. A pipeline
+    or destination that still names the old columns can set the old order again.
   </p>
   <ol>
     <li>
@@ -493,6 +518,11 @@
     <dt><strong>the table has the check constraint …</strong></dt>
     <dd>
       The destination does not check constraints. Drop the constraint, or write another table.
+    </dd>
+    <dt><strong>the table property <code>delta.parquet.format.version</code> is …</strong></dt>
+    <dd>
+      Set the property to <code>1.0.0</code> or to a version 2, such as <code>2.12.0</code>. Or
+      remove it, and Smeltr uses <code>1.0.0</code>.
     </dd>
     <dt><strong>the table's column … carries …, which this writer cannot honour</strong></dt>
     <dd>
@@ -890,11 +920,37 @@
   <pre><code>{layout}</code></pre>
   <p>
     A null or empty partition value is written as <code>__HIVE_DEFAULT_PARTITION__</code> in the
-    path. Each file also holds the partition columns, which a table that names
-    <code>materializePartitionColumns</code> requires. Where a partition value is empty, the file
-    holds null for that column. A row whose partition values would make a file's key longer than
-    1024 bytes is
+    path. A row whose partition values would make a file's key longer than 1024 bytes is
     <a href="/docs/delivery#refused">refused</a>.
+  </p>
+  <p>
+    Each data file also has the partition columns. Where a partition value is empty, the file has
+    null in that column. To leave the partition columns out of new data files, set
+    <code>delta.writePartitionColumnsToParquet</code> to <code>false</code> on the table. Before you do,
+    check that no tool reads the data files directly and needs those columns. Smeltr still writes them
+    in these tables:
+  </p>
+  <ul>
+    <li>a table that has the <code>materializePartitionColumns</code> feature;</li>
+    <li>
+      a table that sets <code>delta.enableIcebergCompatV2</code> to <code>true</code>;
+    </li>
+    <li>a table whose data files would have no other column.</li>
+  </ul>
+  <p>
+    To choose how new data files and checkpoints are compressed, set
+    <code>delta.parquet.compression.codec</code> on the table to <code>zstd</code>,
+    <code>snappy</code>, <code>gzip</code>, <code>lz4_raw</code>, <code>lz4</code>,
+    <code>none</code> or <code>uncompressed</code>. Smeltr uses that codec instead of the
+    destination's
+    <code>compression</code>. If the property names any other codec, Smeltr logs a warning and uses
+    the destination's. The destination's default is <code>zstd</code>.
+  </p>
+  <p>
+    To choose the version of the Parquet data pages in new data files and checkpoints, set
+    <code>delta.parquet.format.version</code> on the table. Before you set it to a version 2, such
+    as <code>2.12.0</code>, check that every tool that reads the table supports version 2 data
+    pages. The default is <code>1.0.0</code>.
   </p>
   <p>
     The destination commits its files as the table's next version when

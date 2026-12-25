@@ -667,6 +667,7 @@
     "iceberg": false,
     "ok": true,
     "partitionedBy": {},
+    "unsortedTable": false,
     "upstream": [
       {
         "area": "east",
@@ -775,12 +776,19 @@
     "errors": [],
     "events": [
       {
+        "anchor": {
+          "area": "east",
+          "kind": "object",
+          "objectId": "parse",
+          "section": "pipelines"
+        },
+        "at": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
         "author": "Administrator",
         "authorId": "u_3b47dd3c7c5252e5e30cb53a",
-        "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
-        "kind": "saved",
-        "parent": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
-        "text": "create worker group east",
+        "id": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
+        "kind": "comment",
+        "outdated": false,
+        "text": "Please check the sample.",
         "time": 1767225600
       }
     ],
@@ -788,36 +796,50 @@
   },
   "GET /api/captures/mine": {
     "capture": {
-      "done": true,
+      "destination": "archive",
+      "done": false,
       "ended": [],
-      "maxMatches": 1,
-      "pasted": true,
-      "records": 1,
+      "maxMatches": 100,
+      "records": 2,
       "revision": 1,
-      "secondsLeft": 0,
+      "secondsLeft": 29,
       "session": "3b47dd3c7c5252e5",
-      "stopped": true,
+      "stopped": false,
       "truncated": false,
-      "waitingOn": [],
-      "workers": []
+      "waitingOn": [
+        "worker-1"
+      ],
+      "workers": [
+        {
+          "state": "filling",
+          "worker": "worker-1"
+        }
+      ]
     },
     "errors": [],
     "ok": true
   },
   "GET /api/captures/{session}": {
     "capture": {
-      "done": true,
+      "destination": "archive",
+      "done": false,
       "ended": [],
-      "maxMatches": 1,
-      "pasted": true,
-      "records": 1,
+      "maxMatches": 100,
+      "records": 2,
       "revision": 1,
-      "secondsLeft": 0,
+      "secondsLeft": 29,
       "session": "3b47dd3c7c5252e5",
-      "stopped": true,
+      "stopped": false,
       "truncated": false,
-      "waitingOn": [],
-      "workers": []
+      "waitingOn": [
+        "worker-1"
+      ],
+      "workers": [
+        {
+          "state": "filling",
+          "worker": "worker-1"
+        }
+      ]
     },
     "errors": [],
     "ok": true
@@ -825,8 +847,8 @@
   "GET /api/captures/{session}/records": {
     "columns": [
       {
-        "name": "...",
-        "type": "variant"
+        "name": "host",
+        "type": "str"
       }
     ],
     "errors": [],
@@ -836,10 +858,9 @@
     "rows": [
       {
         "values": [
-          {
-            "_raw": "test"
-          }
-        ]
+          "web01"
+        ],
+        "worker": "worker-1"
       }
     ]
   },
@@ -1789,10 +1810,10 @@
   },
   "POST /api/auth/login": {
     "access": {
-      "administrator": false,
+      "administrator": true,
       "areas": {}
     },
-    "administrator": false,
+    "administrator": true,
     "agents": true,
     "authSource": "local",
     "authenticated": true,
@@ -1815,6 +1836,7 @@
   },
   "POST /api/branches/{name}/bring-current": {
     "errors": [],
+    "head": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "ok": true
   },
   "POST /api/branches/{name}/close": {
@@ -1918,18 +1940,25 @@
   },
   "POST /api/captures/{session}/stop": {
     "capture": {
+      "destination": "archive",
       "done": true,
       "ended": [],
-      "maxMatches": 1,
-      "pasted": true,
-      "records": 1,
+      "maxMatches": 100,
+      "records": 2,
       "revision": 1,
-      "secondsLeft": 0,
+      "secondsLeft": 29,
       "session": "3b47dd3c7c5252e5",
       "stopped": true,
       "truncated": false,
-      "waitingOn": [],
-      "workers": []
+      "waitingOn": [
+        "worker-1"
+      ],
+      "workers": [
+        {
+          "state": "filling",
+          "worker": "worker-1"
+        }
+      ]
     },
     "errors": [],
     "ok": true

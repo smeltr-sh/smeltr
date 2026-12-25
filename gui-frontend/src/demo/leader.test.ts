@@ -735,7 +735,7 @@ describe('DemoLeader', () => {
 
     await leader.answer('POST', at('/api/branches'), JSON.stringify({ name: 'mine' }));
     expect(message(await post('open', { title: 'Fix' }))).toBe(
-      '"mine" changes nothing yet -- save something on it first',
+      '"mine" has no changes yet; save some work first',
     );
     const sources = [{ id: 'fw', type: 'kafka', topics: ['other'] }];
     await leader.answer(
@@ -761,9 +761,15 @@ describe('DemoLeader', () => {
     const renamed = await leader.answer(
       'PATCH',
       at('/api/branches/mine'),
-      JSON.stringify({ title: 'Fix the feed', description: 'Why' }),
+      JSON.stringify({ title: 'Fix the feed' }),
     );
     expect(renamed.body).toMatchObject({ ok: true });
+    const detail = await leader.answer('GET', at('/api/branches/mine/timeline'), null);
+    expect((detail.body as { events: unknown[] }).events.at(-1)).toMatchObject({
+      kind: 'renamed',
+      title: 'Fix the feed',
+      description: 'Why',
+    });
     const anchor = { kind: 'object', area: 'network', section: 'sources', objectId: 'fw' };
     await post('comments', { body: 'Is this topic right?', anchor });
     const timeline = async () =>

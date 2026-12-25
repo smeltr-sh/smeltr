@@ -75,9 +75,22 @@
 >
   {#snippet help()}
     List the columns to sort each file by. Put first the column that most of your queries filter on.
-    A pipeline that sets <code>__destination.sortOrder</code> uses its own columns instead. Smeltr sets
-    this order when it creates a table. If evolve schema is on, it also sets it on a Delta table that
-    has none, or on an Iceberg table that never had one.
+    A pipeline that sets <code>__destination.sortOrder</code> uses its own columns instead. Smeltr
+    sets this order when it creates a table. If evolve schema is on, it also sets it on a Delta
+    table that has none, or on an Iceberg table that never had one.
+    {#if inS3Tables === undefined}
+      <ul>
+        <li>
+          Name only text, number and time columns. Sorting by a true/false or bytes column does not
+          help a query engine skip files.
+        </li>
+        <li>
+          If <strong>partition by</strong> is empty, check every other tool that writes to the table
+          before you name a column here. Each must support Delta's <code>clustering</code> and
+          <code>domainMetadata</code> writer features, because Smeltr creates a clustered table.
+        </li>
+      </ul>
+    {/if}
   {/snippet}
   <TokenListInput
     bind:values={

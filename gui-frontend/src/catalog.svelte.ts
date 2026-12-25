@@ -1,18 +1,15 @@
 /**
  * The lists the leader keeps that pickers on screen offer: its secrets (`SecretRefInput`) and its certificates
- * (`CertificatePicker`). Each is read when the first of its pickers mounts after none were, so a page shows the list
- * as it is when opened, and read again when a picker adds to it. The leader lists each to a viewer somewhere; to
- * anyone else it is empty.
+ * (`CertificatePicker`). Each list is read when one of its pickers mounts and no other is on screen, so a page shows
+ * the list as it is when opened. It is read again when a picker adds to it.
  */
 
-import { holdsSomewhere } from './access';
 import { listCertificates, listSecrets, type CertificateDto, type SecretDto } from './api';
 
 export interface Catalog<T> {
   /** The list, `undefined` until the first read answers, so a name it does not hold is not shown as missing early. */
   listed(): T[] | undefined;
-  /** Reads the list again. A failure keeps the one shown: a name can still be written. Someone who may not list it
-   * is shown none, whoever was signed in before them in this tab. */
+  /** Reads the list again. A failure keeps the one shown: a name can still be written. */
   read(): Promise<void>;
   /** Counts a picker as shown until the returned function is called: an `$effect`'s body and cleanup. */
   showing(): () => void;
@@ -25,10 +22,6 @@ function catalog<T>(list: () => Promise<T[]>): Catalog<T> {
   let reads = 0;
   async function read() {
     const at = ++reads;
-    if (!holdsSomewhere('viewer')) {
-      listed = [];
-      return;
-    }
     const fresh = await list().catch(() => undefined);
     if (fresh && at === reads) listed = fresh;
   }

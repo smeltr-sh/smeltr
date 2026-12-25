@@ -71,6 +71,35 @@ pub(crate) fn routes() -> Routes<AppState> {
             ),
         )
         .route(
+            "/api/areas/{area}/files/{*path}",
+            Methods::new()
+                .get(
+                    "Read a configuration file that cannot be read as configuration",
+                    "`GET /api/areas/{area}/unreadable` lists these files. Leave out `shared/`, or \
+                     `groups/` and the worker group's ID, from the start of the path. For \
+                     `groups/east/pipelines/broken.json`, `area` is `east` and `path` is \
+                     `pipelines/broken.json`. For a file under `shared/`, `area` is `shared`, even \
+                     if a worker group's list names it. Any other file is refused with 404. Leave \
+                     out `branch` to read main. To repair the file, use PUT on the same path.",
+                    get_file,
+                )
+                .put(
+                    "Repair a configuration file that cannot be read",
+                    "Name a work branch in `branch`. Main cannot be edited directly. Send the whole \
+                     corrected file in `text`. Only a file that `GET /api/areas/{area}/unreadable` \
+                     lists for the branch can be repaired this way. The file is saved even if it \
+                     still cannot be read, so read that list again afterwards.",
+                    put_file,
+                )
+                .delete(
+                    "Delete a configuration file that cannot be read",
+                    "Name a work branch in `branch`. Main cannot be edited directly. Only a file \
+                     that `GET /api/areas/{area}/unreadable` lists for the branch can be deleted \
+                     this way, and only if its `deletable` is true.",
+                    delete_file,
+                ),
+        )
+        .route(
             "/api/areas/{area}/sources-and-routes",
             Methods::new().put(
                 "Replace an area's sources, routes or exception answers on a branch",
@@ -2832,13 +2861,13 @@ async fn get_unreadable(AxPath(area): AxPath<String>, Query(q): Query<ConfigQuer
     blocking(read).await.into()
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FileBody {
     text: String,
 }
 
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct File {
     path: String,
     text: String,
@@ -2889,10 +2918,7 @@ fn read_listed_file(data_dir: &Path, branch: &str, area: &str, within: &str) -> 
     }
 }
 
-pub(crate) async fn get_file(
-    AxPath((area, within)): AxPath<(String, String)>,
-    Query(q): Query<BranchQuery>,
-) -> Envelope<File> {
+async fn get_file(AxPath((area, within)): AxPath<(String, String)>, Query(q): Query<BranchQuery>) -> Envelope<File> {
     let path = within.clone();
     let read = blocking(move || read_listed_file(&leader_data_dir(), q.name(), &area, &within)).await;
     match read {
@@ -2912,7 +2938,7 @@ pub(crate) async fn get_file(
     }
 }
 
-pub(crate) async fn put_file(
+async fn put_file(
     Extension(actor): Extension<Actor>,
     AxPath((_, within)): AxPath<(String, String)>,
     at: Addressed,
@@ -2927,7 +2953,7 @@ pub(crate) async fn put_file(
     .await
 }
 
-pub(crate) async fn delete_file(
+async fn delete_file(
     Extension(actor): Extension<Actor>,
     AxPath((_, within)): AxPath<(String, String)>,
     at: Addressed,

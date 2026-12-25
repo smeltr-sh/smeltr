@@ -1110,6 +1110,7 @@ fn a_duration_past_the_microsecond_range_is_null() {
         r#"
         too_big = duration(9223372036854776, "ms");
         too_big_float = countIn(duration(1.0e30, "s"), "s");
+        too_big_by_one = duration(9223372036854775808.0, "us");
         too_big_negative = duration(-9223372036854776, "ms");
         rendered = toString(duration(90, "s"));
         zero = toString(duration(0, "s"));
@@ -1122,7 +1123,7 @@ fn a_duration_past_the_microsecond_range_is_null() {
     seed_offset(&mut env, &mut b, &[0]);
 
     let rows = env.run_json(&plan, &mut b);
-    for field in ["too_big", "too_big_float", "too_big_negative"] {
+    for field in ["too_big", "too_big_float", "too_big_by_one", "too_big_negative"] {
         assert!(rows[0].get(field).is_none(), "{field} should be null: {}", rows[0]);
     }
     assert_eq!(rows[0]["rendered"], "90000000", "microseconds, as the writer emits");

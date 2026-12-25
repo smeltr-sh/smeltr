@@ -6,7 +6,6 @@
 
 use axum::Json;
 use axum::extract::{Extension, Path as AxPath, Query, State};
-use axum::response::{IntoResponse, Response};
 
 use crate::config_file::{self, NoUnknownKeys};
 use crate::leader::access::{Access, Level};
@@ -21,22 +20,116 @@ use crate::leader::api;
 use crate::leader::api::policy::Need;
 
 pub(crate) fn routes() -> Routes<AppState> {
-    Routes::new().route(
-        "/api/areas/{area}/samples",
-        Methods::new().post(
-            "Save a finished capture as a sample on a branch",
-            "Name a work branch in `branch`. Main cannot be edited directly. `capture` is \
-             the capture's session ID. Saving ends the capture session. Read the records \
-             from the sample afterwards. A capture that is still running, or has no \
-             records, is refused with 409. `name` is also the sample's ID unless you send \
-             `id`. A sample that already has the ID is replaced. `source` names the source \
-             that the records stand for. It is used only when the capture names none.",
-            save_capture,
-        ),
-    )
+    Routes::new()
+        .route(
+            "/api/areas/{area}/samples",
+            Methods::new().post(
+                "Save a finished capture as a sample on a branch",
+                "Name a work branch in `branch`. Main cannot be edited directly. `capture` is \
+                 the capture's session ID. Saving ends the capture session. Read the records \
+                 from the sample afterwards. A capture that is still running, or has no \
+                 records, is refused with 409. `name` is also the sample's ID unless you send \
+                 `id`. A sample that already has the ID is replaced. `source` names the source \
+                 that the records stand for. It is used only when the capture names none.",
+                save_capture,
+            ),
+        )
+        .route(
+            "/api/captures",
+            Methods::new().post(
+                "Capture live records from a source or a destination",
+                "Set `group` to the ID of a worker group, and set either `source` or \
+                 `destination`. You need Viewer in that worker group. `destination` is the ID \
+                 of a deployed destination. `source` is a whole source, in the form that \
+                 `GET /api/areas/{area}` lists in `config.sources`. It does not have to be \
+                 saved or deployed.\n\n\
+                 To capture only some records, set `filter` to an expression. For a Kafka or \
+                 Event Hubs source, `start` says where to start reading. Leave it out to \
+                 capture only new records. To capture what a receiver gets before it is split \
+                 into records, set `raw` to true and leave out `filter`.\n\n\
+                 The capture ends when it has `maxMatches` records, when `deadlineSecs` have \
+                 passed, or when every worker has stopped. A worker stops when the records it \
+                 sent reach `maxBytes`. `maxMatches` is 100 records by default and 1000 at \
+                 most. `maxBytes` is 8 MiB by default and 64 MiB at most. `deadlineSecs` is 30 \
+                 seconds by default and 300 at most. If you send a higher value, the leader \
+                 uses the maximum, and the answer says which limits apply.\n\n\
+                 Poll `GET /api/captures/{session}` until `done` is true. Your account has one \
+                 capture at a time, so a new capture replaces the last one, even if it is still \
+                 running.",
+                start_capture,
+            ),
+        )
+        .route(
+            "/api/captures/mine",
+            Methods::new().get(
+                "Read your account's capture",
+                "Use this if you no longer have the capture's session ID. If your account has \
+                 no capture, `capture` is left out.",
+                my_capture,
+            ),
+        )
+        .route(
+            "/api/captures/paste",
+            Methods::new().post(
+                "Use your own records as a capture",
+                "Send up to 1000 JSON objects in `records`. Set `group` to the ID of a worker \
+                 group, or to `shared`. You need Viewer there. If the records stand for a \
+                 source, set `source` to its ID. To preview the records, send the answer's \
+                 `capture.session` as `capture` in the preview. This replaces your account's \
+                 capture, even if it is still running.",
+                hold_paste,
+            ),
+        )
+        .route(
+            "/api/captures/{session}",
+            Methods::new()
+                .get(
+                    "Read a capture's progress",
+                    "Poll this until `done` is true. `records` is how many records the capture has. \
+                     `waitingOn` lists the workers that have not finished yet, and `ended` says why \
+                     each of the others stopped. If `truncated` is true, the combined records \
+                     exceeded 64 MiB, and the leader dropped the rest.\n\n\
+                     Then read the records with `GET /api/captures/{session}/records`, or save them \
+                     with `POST /api/areas/{area}/samples`. Do this soon, because the leader drops \
+                     a finished capture that nobody has read for 20 minutes, and every capture 12 \
+                     hours after it started. It can drop the oldest captures earlier to make room \
+                     for a new one. A dropped capture answers 404.",
+                    capture_status,
+                )
+                .delete(
+                    "Discard a capture and its records",
+                    "You cannot undo this. To keep the records, save them with \
+                     `POST /api/areas/{area}/samples` first.",
+                    discard_capture,
+                ),
+        )
+        .route(
+            "/api/captures/{session}/records",
+            Methods::new().get(
+                "Read a capture's records",
+                "The records are a table. A column that has a `value` has that value in every \
+                 row, and the rows leave it out. A row's `values` are for the other columns, in \
+                 order.\n\n\
+                 To read only the new rows of a running capture, set `after` to how many rows \
+                 you have, and set `order` to the `order` of the last answer. If the answer's \
+                 `from` is 0, replace the rows you have. Otherwise add the new rows to them. \
+                 Match the columns by `name`, because the columns, and which of them have a \
+                 `value`, can differ between answers.",
+                capture_records,
+            ),
+        )
+        .route(
+            "/api/captures/{session}/stop",
+            Methods::new().post(
+                "Stop a capture and keep its records",
+                "You can then read the records, save them as a sample or use them in a preview. \
+                 A capture that has already ended does not change.",
+                stop_capture,
+            ),
+        )
 }
 
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct StartedCapture {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -59,18 +152,18 @@ pub struct StartedCapture {
 /// The gate let in anyone who views somewhere; what is captured is the group's records, so it needs viewer there.
 /// Its security event says what the workers were asked to read ([`captured`]), so a capture of a source the group does
 /// not run is on the record.
-pub async fn start_capture(
+async fn start_capture(
     State(state): State<AppState>,
     Extension(access): Extension<Access>,
     Extension(actor): Extension<Actor>,
     Json(request): Json<CaptureRequest>,
-) -> Response {
+) -> Result<Envelope<StartedCapture>, Refusal> {
     let need = Need::Area {
         area: request.group.clone(),
         level: Level::Viewer,
     };
     if !need.met_by(&access) {
-        return Refusal::from(need).into_response();
+        return Err(need.into());
     }
     // The commit the fleet ran when the capture opened, for a sample saved from it to record and for the audit to
     // compare against. A leader that cannot read its history still takes the capture, and records none.
@@ -96,7 +189,7 @@ pub async fn start_capture(
         Some(event)
     };
     let started = accounts::audited(store, open, event).await;
-    Envelope::from(started.map(|(started, _)| started)).into_response()
+    started.map(|(started, _)| Envelope::ok(started))
 }
 
 /// `what` with the leader-stored credentials a capture lent its workers, and where its source sends them. This is
@@ -154,7 +247,7 @@ async fn open_capture(
 ) -> Result<(StartedCapture, Vec<String>), Refusal> {
     if !takes_its_start(&request) {
         return Err(Refusal::invalid(
-            "only a Kafka or Event Hubs source's capture takes a start",
+            "only a Kafka or Event Hubs source capture accepts a start position",
         ));
     }
     if let Some(why) = not_as_sent(&request) {
@@ -367,8 +460,8 @@ fn rand_session() -> u64 {
     hasher.finish()
 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PasteRequest {
     /// The area whose previews run over the records; the caller must be able to view it.
     pub group: String,
@@ -380,44 +473,36 @@ pub struct PasteRequest {
 
 /// Hold records the caller pasted as the capture they hold, in place of any other, until they save or discard it or
 /// it goes unused (`Captures::hold`). Answers it as a capture's status is answered.
-pub async fn hold_paste(
+async fn hold_paste(
     State(state): State<AppState>,
     Extension(access): Extension<Access>,
     Extension(actor): Extension<Actor>,
     Json(request): Json<PasteRequest>,
-) -> Response {
+) -> Result<Envelope<Followed>, Refusal> {
     let need = Need::Area {
         area: request.group.clone(),
         level: Level::Viewer,
     };
     if !need.met_by(&access) {
-        return Refusal::from(need).into_response();
+        return Err(need.into());
     }
     let session = format!("{:016x}", rand_session());
-    let held = state.captures.hold(
-        session.clone(),
-        actor.clone(),
-        request.group,
-        request.source,
-        request.records,
-    );
-    match held {
-        Ok(()) => {
-            record(
-                &state,
-                &actor,
-                "capture-paste",
-                state.captures.described(&session),
-                &session,
-            )
-            .await;
-            status_of(&state.captures, &access, &session).into_response()
-        }
-        Err(e) => Envelope::<Followed>::refused(Refusal::invalid(e)).into_response(),
-    }
+    state
+        .captures
+        .hold(
+            session.clone(),
+            actor.clone(),
+            request.group,
+            request.source,
+            request.records,
+        )
+        .map_err(Refusal::invalid)?;
+    let what = state.captures.described(&session);
+    record(&state, &actor, "capture-paste", what, &session).await;
+    Ok(status_of(&state.captures, &access, &session))
 }
 
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Followed {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -425,7 +510,7 @@ pub struct Followed {
 }
 
 /// The capture the caller holds (`Captures::open`), if the leader still holds it and they still view its group.
-pub async fn my_capture(
+async fn my_capture(
     State(state): State<AppState>,
     Extension(access): Extension<Access>,
     Extension(actor): Extension<Actor>,
@@ -447,8 +532,8 @@ pub fn held_for_preview(
     session: &str,
 ) -> Result<config_file::SampleDto, String> {
     let gone = || {
-        "these records are no longer kept: newer ones replaced them, or they went unused too long, or they were \
-         dropped to make room. Capture or paste them again"
+        "These records are no longer available because they were replaced, expired due to inactivity, or removed to \
+         free up space. Capture or paste them again."
             .to_string()
     };
     if captures.owner(session).as_deref() != Some(actor.id.as_str()) {
@@ -467,7 +552,7 @@ pub fn held_for_preview(
     })
 }
 
-pub async fn capture_status(
+async fn capture_status(
     State(state): State<AppState>,
     Extension(access): Extension<Access>,
     AxPath(session): AxPath<String>,
@@ -480,7 +565,8 @@ fn status_of(captures: &Captures, access: &Access, session: &str) -> Envelope<Fo
 }
 
 /// The rows a reader of a capture already has: its first `after`, in the order it was last answered.
-#[derive(serde::Deserialize, Default)]
+#[derive(serde::Deserialize, Default, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Had {
     #[serde(default)]
     after: usize,
@@ -488,7 +574,7 @@ pub struct Had {
 }
 
 /// A capture's rows after those a reader has, under every column the capture holds.
-#[derive(serde::Serialize, Default)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct HeldRows {
     #[serde(flatten)]
@@ -501,7 +587,7 @@ pub struct HeldRows {
 
 /// What `session` holds so far, running or over, after the rows the reader has. Worth reading again only once its
 /// status's `revision` moves.
-pub async fn capture_records(
+async fn capture_records(
     State(state): State<AppState>,
     Extension(access): Extension<Access>,
     AxPath(session): AxPath<String>,
@@ -705,7 +791,7 @@ async fn save_capture(
 /// End a capture still running, keeping what it holds for a save or a discard. Records that land after are dropped,
 /// and every worker still running it lets go once its next heartbeat's answer no longer lists it -- a supervisor's
 /// own capture on that beat, a runtime's on the deployer's next turn. A capture already over is answered as it ended.
-pub async fn stop_capture(
+async fn stop_capture(
     State(state): State<AppState>,
     Extension(access): Extension<Access>,
     Extension(actor): Extension<Actor>,
@@ -733,7 +819,7 @@ fn stop(captures: &Captures, access: &Access, session: &str) -> Envelope<Followe
 }
 
 /// Give up on a capture without saving it.
-pub async fn discard_capture(
+async fn discard_capture(
     State(state): State<AppState>,
     Extension(access): Extension<Access>,
     Extension(actor): Extension<Actor>,
