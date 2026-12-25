@@ -453,7 +453,7 @@ fn resolve_schemas(
                     let found = declared.get(s.as_str()).cloned();
                     if found.is_none() {
                         (errors.at("produces")).push(format!(
-                            "pipeline {:?} produces schema {s:?}, which does not exist",
+                            "pipeline {:?} produces schema {s:?}, which does not exist or has an error",
                             p.id
                         ));
                     }

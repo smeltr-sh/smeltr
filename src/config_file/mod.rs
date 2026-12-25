@@ -921,6 +921,15 @@ mod tests {
             assert_eq!(running, expected, "{at}");
         }
 
+        // The schema is there, so the reason must not say only that it does not exist.
+        let mut file = with("/pipelines/1/produces", &serde_json::json!(["s"]));
+        file["schemas"] = serde_json::json!([{ "id": "s", "title": "S", "fields": [{ "field": "", "type": "nope" }] }]);
+        let why = r#"pipeline "q" produces schema "s", which does not exist or has an error"#;
+        assert_eq!(
+            refused(&load(&file).unwrap()),
+            [format!("b: {why}"), format!("files: {why}")]
+        );
+
         for (at, value) in [
             ("/sources/1/id", "a".into()),
             ("/routes/1/id", "r1".into()),
