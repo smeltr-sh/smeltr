@@ -45,6 +45,8 @@ mod elastic_live_tests;
 mod elastic_receiver_fuzz;
 #[path = "elastic-sniff-tests.rs"]
 mod elastic_sniff_tests;
+#[path = "elastic-template-tests.rs"]
+mod elastic_template_tests;
 #[path = "elastic-tests.rs"]
 mod elastic_tests;
 #[path = "elastic-tls-tests.rs"]

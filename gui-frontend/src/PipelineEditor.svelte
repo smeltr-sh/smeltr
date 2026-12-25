@@ -137,7 +137,7 @@
     addressTest,
     type OpenTest,
   } from './nav';
-  import { ago } from './time';
+  import { ago, listed } from './time';
   import { editable, mayCapture } from './access';
 
   let {
@@ -240,6 +240,24 @@
   /** A held draft. A draft held by a build before Produces has none. */
   type Draft = { pipelineName: string; steps: Step[]; produces?: string[] };
 
+  /** Puts `draft` on screen. */
+  function show(draft: Draft) {
+    pipelineName = draft.pipelineName;
+    steps = draft.steps;
+    produces = draft.produces ?? [];
+  }
+
+  /** Marks `draft` as the saved pipeline, as read or written at `commit`. Edits are compared with it, and Discard goes
+   * back to it. "Undo changes" works from `commit`, and does nothing without one. */
+  function markSaved(draft: Draft, commit?: string) {
+    const draftProduces = draft.produces ?? [];
+    savedSignature = editSignatureOf(draft.pipelineName, draft.steps, draftProduces);
+    savedPipelineName = draft.pipelineName;
+    savedSteps = $state.snapshot(draft.steps);
+    savedProduces = [...draftProduces];
+    readAtCommit = commit ?? null;
+  }
+
   /** What to do about an edit held from an earlier visit, now that this
    * editor's own read has landed. Restore says nothing: the pipeline is what
    * the edit was made against. Anything else leaves the pipeline on screen and
@@ -250,9 +268,7 @@
     if (verdict.kind === 'none') return;
     const draft = JSON.parse(verdict.held.value) as Draft;
     if (verdict.kind === 'restore') {
-      pipelineName = draft.pipelineName;
-      steps = draft.steps;
-      produces = draft.produces ?? [];
+      show(draft);
       return;
     }
     const rows = diffSteps(steps, draft.steps, pipelineNames);
@@ -382,11 +398,7 @@
       // Literals, not a read-back of `pipelineName`/`steps`: reading them
       // here, right after this same effect just wrote them, would make the
       // effect depend on its own output and re-run itself indefinitely.
-      savedSignature = editSignatureOf('New pipeline', [], []);
-      savedPipelineName = 'New pipeline';
-      savedSteps = [];
-      savedProduces = [];
-      readAtCommit = null;
+      markSaved({ pipelineName: 'New pipeline', steps: [] });
       // Outside tracking too, for the same reason -- its own reads of
       // `steps`/`pipelineName`/`editSignature` would otherwise attach to
       // this effect as well.
@@ -404,32 +416,35 @@
     loading = true;
     loadFailed = false;
     result = lastGoodResult = null;
+    let current = true;
     getPipeline(id)
       .then((res) => {
+        if (!current) return;
         if (res.ok && res.pipeline) {
-          const loadedSteps = stepsFromDto(res.pipeline.steps);
-          loadedId = res.pipeline.id;
-          const loadedProduces = res.pipeline.produces ?? [];
-          pipelineName = res.pipeline.name;
-          steps = loadedSteps;
-          produces = loadedProduces;
-          savedSignature = editSignatureOf(res.pipeline.name, loadedSteps, loadedProduces);
-          savedPipelineName = res.pipeline.name;
-          savedSteps = $state.snapshot(loadedSteps);
-          savedProduces = [...loadedProduces];
-          readAtCommit = res.commit ?? null;
+          const read = res.pipeline;
+          const draft = {
+            pipelineName: read.name,
+            steps: stepsFromDto(read.steps),
+            produces: read.produces,
+          };
+          loadedId = read.id;
+          show(draft);
+          markSaved(draft, res.commit);
           untrack(() => adoptHeld());
         } else {
           loadFailed = true;
         }
       })
       .catch((e) => {
-        loadFailed = true;
+        if (current) loadFailed = true;
         reported(e);
       })
       .finally(() => {
-        loading = false;
+        if (current) loading = false;
       });
+    return () => {
+      current = false;
+    };
   });
 
   // -- changed on this branch -------------------------------------------
@@ -605,15 +620,13 @@
       // in the body just sent), and re-reading the live `pipelineName`/
       // `steps` on success would instead mark it saved and clear the draft
       // protecting it.
-      const submittedName = pipelineName;
-      const submittedSteps = $state.snapshot(steps);
-      const submittedProduces = [...produces];
+      const submitted = { pipelineName, steps: $state.snapshot(steps), produces: [...produces] };
       const targetId = pipelineId;
       const res = await putPipeline(targetId, {
         id: targetId,
-        name: submittedName,
-        steps: submittedSteps.map(stepToDto),
-        ...(submittedProduces.length > 0 ? { produces: submittedProduces } : {}),
+        name: submitted.pipelineName,
+        steps: submitted.steps.map(stepToDto),
+        ...(submitted.produces.length > 0 ? { produces: submitted.produces } : {}),
       });
       // What a save refused, or broke although it was saved, is placed on the steps it concerns.
       if (!res.conflict && res.errors.length > 0) {
@@ -635,17 +648,14 @@
         );
       }
       if (res.ok) {
-        const savedFrom = pipelineId;
-        loadedId = targetId;
-        saveMessage = 'Saved.';
-        savedSignature = editSignatureOf(submittedName, submittedSteps, submittedProduces);
-        savedPipelineName = submittedName;
-        savedSteps = $state.snapshot(submittedSteps);
-        savedProduces = submittedProduces;
-        readAtCommit = res.commit ?? null;
         // Clear the draft under the URL this save was submitted from,
         // including `#/build/pipelines/new` on a new pipeline's first save.
         drop(`pipelines/${savingId}`);
+        if (id !== savingId) return true;
+        const savedFrom = pipelineId;
+        loadedId = targetId;
+        saveMessage = 'Saved.';
+        markSaved(submitted, res.commit);
         // A save that changes `pipelineId` leaves the tests to the effect on `pipelineId`.
         if (pipelineId === savedFrom) void runOwnTests();
         if (back) location.hash = withPipeline(back, targetId);
@@ -675,6 +685,7 @@
     } catch (e) {
       return { ok: false, errors: errorMessage(e) };
     }
+    const savingId = id;
     const targetId = pipelineId;
     const res = await putPipeline(targetId, {
       id: targetId,
@@ -683,17 +694,12 @@
       ...(parsed.produces.length > 0 ? { produces: parsed.produces } : {}),
     });
     if (res.ok) {
+      drop(`pipelines/${savingId}`);
+      if (id !== savingId) return { ok: true, errors: '' };
       const savedFrom = pipelineId;
-      pipelineName = parsed.pipelineName;
-      steps = parsed.steps;
-      produces = parsed.produces;
+      show(parsed);
       loadedId = targetId;
-      savedSignature = editSignatureOf(parsed.pipelineName, parsed.steps, parsed.produces);
-      savedPipelineName = parsed.pipelineName;
-      savedSteps = $state.snapshot(parsed.steps);
-      savedProduces = [...parsed.produces];
-      readAtCommit = res.commit ?? null;
-      drop(`pipelines/${id}`);
+      markSaved(parsed, res.commit);
       if (pipelineId === savedFrom) void runOwnTests();
       if (back) location.hash = withPipeline(back, targetId);
       else if (id !== targetId) {
@@ -761,6 +767,18 @@
   let bloomFilters = $derived(
     !readOnly && connections?.iceberg && result?.ok ? (result.bloom_filters ?? []) : [],
   );
+  /**
+   * At most one warning, which names every text field with a value too long to search in the data
+   * streams the pipeline reaches.
+   */
+  let longText = $derived.by(() => {
+    if (readOnly || !connections?.dataStreams || !result?.ok || !result.long_text?.length)
+      return [];
+    const fields = result.long_text.map((field) => `\`${field}\``);
+    return [
+      `Choose an Elasticsearch type for ${listed(fields, 'and')} in a schema that this pipeline produces. With Smeltr's default type, \`keyword\`, a search does not find values longer than 1,024 characters, and the sample has such values. Choose \`wildcard\` or \`text\` to find them, or \`keyword\` to keep the default and remove this warning. A component template on the destination can also set the type, but Smeltr cannot see it, so this warning stays.`,
+    ];
+  });
   let running = $state(false);
   let autoRun = $state(true);
   let requestError = $state('');
@@ -1646,10 +1664,7 @@
           what="this pipeline"
           rows={moved.rows}
           onrestore={() => {
-            const draft = JSON.parse(held) as Draft;
-            pipelineName = draft.pipelineName;
-            steps = draft.steps;
-            produces = draft.produces ?? [];
+            show(JSON.parse(held) as Draft);
             moved = null;
           }}
           ondiscard={() => {
@@ -1701,7 +1716,7 @@
           </div>
 
           <PipelineFindings
-            warnings={unplacedWarnings.map((w) => w.message)}
+            warnings={[...unplacedWarnings.map((w) => w.message), ...longText]}
             recommended={[...recommendedBySchema].map(([schema, missing]) => ({
               schema,
               fields: missing.map((m) => m.path),

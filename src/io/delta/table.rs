@@ -730,7 +730,6 @@ impl DeltaCommitter {
 /// A data file to add to the table, by its add action, which has no row ids until the commit ([`add_lines`]).
 struct Added {
     action: Value,
-    bytes: u64,
     rows: u64,
 }
 
@@ -769,7 +768,6 @@ fn add_action(
     }
     Ok(Added {
         action,
-        bytes: file.size_bytes,
         rows: file.record_count,
     })
 }
@@ -783,7 +781,7 @@ fn add_lines<'a>(
 ) -> Result<Vec<String>, String> {
     let mut high_water_mark = high_water_mark(snapshot)?;
     let mut lines = Vec::new();
-    for Added { action, rows, .. } in files {
+    for Added { action, rows } in files {
         let mut add = action.clone();
         if let Some(high) = &mut high_water_mark {
             add["baseRowId"] = json!(*high + 1);

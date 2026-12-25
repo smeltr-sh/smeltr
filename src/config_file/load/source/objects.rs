@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 /// A source that reads objects as `Queue` announces them, from `Store` or from each store a message names, reached and
 /// signed as `Access` says.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ObjectSourceDto<Store, Access, Queue> {
     #[serde(flatten)]

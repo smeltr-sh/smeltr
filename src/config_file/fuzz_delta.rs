@@ -621,7 +621,7 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
 }
 
 /// Every option of a Delta destination, by its name in the file.
-const OPTIONS: [&str; 26] = [
+const OPTIONS: [&str; 27] = [
     "location",
     "unityCatalog",
     "unityCatalog.workspace",
@@ -648,6 +648,7 @@ const OPTIONS: [&str; 26] = [
     "autoCreate",
     "evolveSchema",
     "maintainTable",
+    "sortedFileClusterBytes",
 ];
 
 /// Marks each option `item` sets, and its verdict with how it names its table.
@@ -702,7 +703,12 @@ fn known_delta_configs_get_the_verdict_their_check_gives() {
         .filter(|o| {
             !matches!(
                 **o,
-                "unityCatalog" | "compression" | "autoCreate" | "evolveSchema" | "maintainTable"
+                "unityCatalog"
+                    | "compression"
+                    | "autoCreate"
+                    | "evolveSchema"
+                    | "maintainTable"
+                    | "sortedFileClusterBytes"
             )
         })
         .map(|o| format!("refused at {o}"));
