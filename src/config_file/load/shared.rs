@@ -1518,7 +1518,7 @@ pub(super) fn names_a_path(url: &str) -> bool {
 pub(super) fn check_event_hubs_namespace(namespace: &str, what: &str, errors: &mut ItemErrors<'_>) {
     if namespace.trim().is_empty() {
         errors.at("namespace").push(format!("{what} names no namespace"));
-    } else if namespace.contains("://") || namespace.contains([',', '/']) {
+    } else if namespace.contains("://") || namespace.contains([',', '/', '@']) {
         errors.at("namespace").push(format!(
             "{what} names the namespace {namespace:?}; give its name, such as \"acme\", or its host name, such as \
              \"acme.servicebus.usgovcloudapi.net\", without a scheme or a path"
