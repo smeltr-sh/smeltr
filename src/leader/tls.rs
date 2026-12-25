@@ -614,14 +614,16 @@ fn with_held<T>(dir: &Path, act: impl FnOnce(&mut Held) -> T) -> T {
         .or_default())
 }
 
-/// Why workers cannot verify what this leader presents, where a stand-in is under another root than the entry named
-/// in [`SERVED`]. For a caller holding [`CHANGING`].
+/// Whether workers cannot verify what this leader presents: a stand-in is under another root than the entry named in
+/// [`SERVED`]. For a caller holding [`CHANGING`].
 ///
 /// Workers verify by the root of the entry named. The temporary certificate in place of the leader's own entry is
 /// under that same root, so every worker already verifies it. A stand-in with no entry named, or whose root cannot
 /// be read, counts as under another root.
-fn unverifiable(dir: &Path) -> Option<String> {
-    let why = unserved(dir)?;
+fn unverifiable(dir: &Path) -> bool {
+    if unserved(dir).is_none() {
+        return false;
+    }
     let same_root = || -> Result<bool, String> {
         let Some(named) = served(dir)? else {
             return Ok(false);
@@ -630,7 +632,7 @@ fn unverifiable(dir: &Path) -> Option<String> {
         let named = describe(named.ca.as_bytes(), "the root workers verify by")?;
         Ok(named.fingerprint == signing_root(&presented.ca_pem, &presented.served)?.fingerprint)
     };
-    (!same_root().unwrap_or(false)).then_some(why)
+    !same_root().unwrap_or(false)
 }
 
 fn changing() -> crate::sync::MutexGuard<'static, ()> {
@@ -667,14 +669,19 @@ pub(crate) fn current_and_rotation(dir: &Path) -> Result<(Materials, Option<Rota
     Ok((current_held(dir)?, rotation(dir)?))
 }
 
-/// What is in force, refused with the reason while workers cannot verify what this leader presents.
+/// What is in force, refused while workers cannot verify what this leader presents.
 ///
 /// One answer, from inside the lock a replacement takes: a caller that asked and then read could be handed a
 /// different certificate's authority than the one it asked about.
 pub fn current_if_agreed(dir: &Path) -> Result<Materials, Refused> {
     let _reading = changing();
-    if let Some(why) = unverifiable(dir) {
-        return Err(Refused::Conflict(why));
+    if unverifiable(dir) {
+        // Not the reason itself: a public route answers with this, and the reason names certificates and files.
+        return Err(Refused::Conflict(
+            "Workers cannot verify the certificate this leader is serving in place of the one chosen. Admin → System → \
+             Leader certificate says why and what to do."
+                .to_string(),
+        ));
     }
     current_held(dir).map_err(Refused::Unavailable)
 }
@@ -1404,7 +1411,7 @@ pub fn cut_over_if_due(
     // could have. An operator may still cut over.
     let withheld = {
         let _reading = changing();
-        unverifiable(dir).is_some()
+        unverifiable(dir)
     };
     if withheld {
         return Ok(false);
@@ -2785,7 +2792,7 @@ pub(crate) mod tests {
             "nothing reads what is served"
         );
         assert!(
-            matches!(current_if_agreed(&dir), Err(Refused::Conflict(why)) if Some(&why) == unserved(&dir).as_ref()),
+            matches!(current_if_agreed(&dir), Err(Refused::Conflict(why)) if !why.contains("supplied")),
             "workers were handed a root that does not verify the stand-in"
         );
         let (presented, _) = to_serve(&dir).unwrap();

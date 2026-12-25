@@ -759,7 +759,7 @@ fn nothing_is_pinned_to_a_leader_on_a_stand_in_certificate() {
     smeltr::leader::tls::serve(&dir, &entry, &names, &[]).expect("served");
     let another = ["leader.elsewhere.test".to_string()];
     smeltr::leader::tls::ensure(&dir, names.clone(), Duration::from_secs(60 * 60), &another).expect("a start");
-    let why = smeltr::leader::tls::unserved(&dir).expect("a stand-in");
+    assert!(smeltr::leader::tls::unserved(&dir).is_some(), "not a stand-in");
 
     // This process's socket was made before that start, so it still presents theirs.
     let agent = smeltr::heartbeat::agent_trusting(Some(&theirs), true, smeltr::heartbeat::REQUEST_BUDGET).unwrap();
@@ -779,7 +779,10 @@ fn nothing_is_pinned_to_a_leader_on_a_stand_in_certificate() {
         .read_json()
         .unwrap();
     assert_eq!(minted["ok"], false, "{minted}");
-    assert!(minted.to_string().contains("instead of"), "{minted} does not say {why}");
+    assert!(
+        minted.to_string().contains("Admin → System → Leader certificate"),
+        "{minted} does not say where to go"
+    );
 
     smeltr::leader::tls::serve(&dir, &own, &names, &[]).expect("the leader's own again");
     smeltr::heartbeat::agent_trusting(Some(&ca_pem), true, smeltr::heartbeat::REQUEST_BUDGET)
