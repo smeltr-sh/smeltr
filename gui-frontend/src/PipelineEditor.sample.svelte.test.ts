@@ -19,9 +19,11 @@ let ran: string;
 let iceberg: boolean;
 /** Whether the pipeline reaches a destination that creates data streams, and the long fields that each preview returns. */
 let dataStreams: boolean;
-/** Whether the pipeline reaches Delta, and the steps each preview warns of for Delta. */
+/** Whether the pipeline reaches Delta. */
 let delta: boolean;
-let deltaWarned: string[];
+/** The preview's sort columns, and the destinations each column partitions. */
+let sortColumns: [string, string, string | null][];
+let partitionedBy: Record<string, string[]>;
 let long: string[];
 let suggested: string[];
 /** The steps each saved pipeline opens with. */
@@ -38,7 +40,8 @@ beforeEach(async () => {
   iceberg = true;
   dataStreams = true;
   delta = true;
-  deltaWarned = [];
+  sortColumns = [];
+  partitionedBy = {};
   long = [];
   suggested = ['source.ip', 'user.name'];
   saved = [];
@@ -90,11 +93,7 @@ beforeEach(async () => {
           parsers: [],
           bloom_filters: ran.includes('__destination.bloomFilters') ? undefined : suggested,
           long_text: long,
-          delta_warnings: deltaWarned.map((step) => ({
-            pipeline: 'a',
-            step,
-            message: 'Remove `ok`.',
-          })),
+          sort_columns: sortColumns,
         };
       } else if (path === '/api/areas/shared') {
         answer = { ok: true, config: { pipelines: [], lookupTables: [] }, errors: [] };
@@ -112,6 +111,7 @@ beforeEach(async () => {
           drawnIn: [],
           iceberg,
           delta,
+          partitionedBy,
           dataStreams,
         };
       } else {
@@ -290,7 +290,10 @@ describe('the warning for text too long to search in Elasticsearch', () => {
 describe('the warnings about what a pipeline writes to Delta', () => {
   async function open() {
     saved = [{ id: 'on', type: 'eval', assignments: [{ target: 'n', expr: '1' }] }];
-    deltaWarned = ['on'];
+    sortColumns = [
+      ['on', 'ok', 'bool'],
+      ['on', 'host', null],
+    ];
     vi.useFakeTimers();
     await openOn('a', 's1');
     await lastRan('s1');
@@ -300,13 +303,62 @@ describe('the warnings about what a pipeline writes to Delta', () => {
   it('show at their step where the pipeline reaches Delta', async () => {
     await open();
     await vi.waitFor(() =>
-      expect(target.querySelector('.builder')!.textContent).toContain('Remove ok.'),
+      expect(target.querySelector('.builder')!.textContent).toContain('Remove ok from'),
     );
+    expect(target.textContent).not.toContain('Remove host from');
   });
 
   it('are left out where it reaches none', async () => {
     delta = false;
     await open();
-    expect(target.textContent).not.toContain('Remove ok.');
+    expect(target.textContent).not.toContain('Remove ok from');
+  });
+});
+
+describe('the warning for sorting by a partition column', () => {
+  async function open(
+    columns: typeof sortColumns = [
+      ['on', 'host', null],
+      ['on', 'user', null],
+    ],
+  ) {
+    saved = [{ id: 'on', type: 'eval', assignments: [{ target: 'n', expr: '1' }] }];
+    sortColumns = columns;
+    vi.useFakeTimers();
+    await openOn('a', 's1');
+    await lastRan('s1');
+    await vi.advanceTimersByTimeAsync(RECOMPUTE_MS);
+  }
+
+  it('shows at its step and names each destination the column partitions', async () => {
+    partitionedBy = { host: ['ice', 'lake'], day: ['lake'] };
+    await open();
+    await vi.waitFor(() =>
+      expect(target.querySelector('.builder')!.textContent).toContain(
+        'for ice and lake are partitioned by host.',
+      ),
+    );
+    expect(target.textContent).not.toContain('Sort by user');
+  });
+
+  it('is left out for a column whose Delta warning says to remove it', async () => {
+    partitionedBy = { ok: ['lake'] };
+    await open([['on', 'ok', 'bool']]);
+    await vi.waitFor(() => expect(target.textContent).toContain('Remove ok from'));
+    expect(target.textContent).not.toContain('Sort by ok');
+  });
+
+  it('shows for that column where the pipeline reaches no Delta destination', async () => {
+    delta = false;
+    partitionedBy = { ok: ['ice'] };
+    await open([['on', 'ok', 'bool']]);
+    await vi.waitFor(() => expect(target.textContent).toContain('Sort by ok only if'));
+    expect(target.textContent).not.toContain('Remove ok from');
+  });
+
+  it('is left out where no sort column partitions a table', async () => {
+    partitionedBy = { day: ['lake'] };
+    await open();
+    expect(target.textContent).not.toContain('Sort by');
   });
 });
