@@ -111,6 +111,10 @@ groups that give it change. At least one enabled local account holds it: it is
 the way in when the provider is down or misconfigured. An administrator makes
 local and key accounts.
 
+Only an account with a role in at least one area has a session. A local
+account that has none is refused at sign-in and told why. An account that
+loses its last area loses its session at its next request.
+
 A local account holds a username and a password the leader verifies. An OIDC account is one identity at one
 provider, named by the issuer and the subject the provider gives it and
 never by a name or an address. It holds no password. It is created the
@@ -118,16 +122,15 @@ first time the provider vouches for the person, and records the groups the
 provider names at each sign-in and at each refresh. While a session lives the
 leader refreshes it at the provider every few minutes with the refresh token
 the sign-in gave, held in memory with the session. The session ends at the
-first refresh when the provider refuses, when the fresh ID token no longer
-names a group that gives a role, or when OIDC is turned off or is configured
-with another provider or client. Only a person holding a group that gives
-some role is let in; anyone else who can sign up at the provider would
-otherwise hold a session that gives nothing. A refused sign-in is logged
-with the groups the provider sent, since those are the names a role's groups
-must match before anybody has been let in. The sign-in is the authorization code
-flow with PKCE, bound to the browser that started it, and the ID token's
-signature is checked in the module that performs all the leader's other
-cryptography.
+first refresh when the provider refuses, when the fresh ID token's groups no
+longer give a role in any area, or when OIDC is turned off or is configured with
+another provider or client. A person whose groups give no role in any area is
+refused, so signing up at the provider is not enough to get in. A refused
+sign-in is logged with the groups the provider sent, since those are the names a
+role's groups must match before anybody has been let in. The sign-in is the
+authorization code flow with PKCE, bound to the browser that started it, and the
+ID token's signature is checked in the module that performs all the leader's
+other cryptography.
 
 ```mermaid
 sequenceDiagram
