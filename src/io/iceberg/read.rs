@@ -25,9 +25,9 @@ use crate::memory_bank::MemoryGrant;
 /// default, and the whole object is held while it is decoded.
 const MAX_METADATA_BYTES: u64 = 64 * 1024 * 1024;
 
-/// The most manifests read at once for one commit. A merge or a compaction can need many, and each read is a round trip
-/// in which another writer may commit first.
-const READS_AT_ONCE: usize = 32;
+/// The most manifests read or written at once for one commit. A merge or a compaction can need many, and each request
+/// is a round trip in which another writer may commit first.
+pub(super) const REQUESTS_AT_ONCE: usize = 32;
 
 /// The field ids the spec reserves for a row's lineage, and for a position delete file's columns.
 const ROW_ID: i32 = 2147483540;
@@ -207,7 +207,7 @@ impl Files<'_> {
         self.objects.runtime.block_on(self.read(uri, &RefCell::new(held)))
     }
 
-    /// The objects at `uris`, in their order. Up to [`READS_AT_ONCE`] are read at once. Otherwise as [`Files::get`].
+    /// The objects at `uris`, in their order. Up to [`REQUESTS_AT_ONCE`] are read at once. Otherwise as [`Files::get`].
     /// Err is the first failure.
     pub(super) fn get_each<'u>(
         &self,
@@ -216,7 +216,7 @@ impl Files<'_> {
     ) -> Result<Vec<Vec<u8>>, ReadFailure> {
         let held = RefCell::new(held);
         let reads = futures_util::stream::iter(uris.map(|uri| self.read(uri, &held)));
-        (self.objects.runtime).block_on(reads.buffered(READS_AT_ONCE).try_collect())
+        (self.objects.runtime).block_on(reads.buffered(REQUESTS_AT_ONCE).try_collect())
     }
 
     async fn read(&self, uri: &str, held: &RefCell<&mut MemoryGrant>) -> Result<Vec<u8>, ReadFailure> {

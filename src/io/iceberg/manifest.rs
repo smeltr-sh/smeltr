@@ -886,20 +886,17 @@ pub fn read_manifest(bytes: &[u8], manifest: &ManifestFile) -> Result<Vec<DataFi
         .collect()
 }
 
-/// How to merge `manifests`: groups of their indices, each to rewrite into one manifest. Every index is in one group.
-/// Only small data manifests are merged, each with others of its partition spec, once a spec has `min_count` of them.
-/// They are packed in order up to `target_bytes` or [`TARGET_SIZE_BYTES`], whichever is less. Any other manifest is
-/// alone in its group.
+/// The groups of `manifests` worth merging, each a list of indices to rewrite into one manifest: small data
+/// manifests of one partition spec, packed in order up to `target_bytes` or [`TARGET_SIZE_BYTES`], whichever is less,
+/// once a spec has `min_count` of them. A group holds two manifests or more.
 pub(crate) fn merge_plan(manifests: &[ManifestFile], target_bytes: u64, min_count: usize) -> Vec<Vec<usize>> {
     // A group is held whole while it is merged.
     let target_bytes = target_bytes.min(TARGET_SIZE_BYTES);
     let mut by_spec: Vec<(i32, Vec<usize>)> = Vec::new();
-    let mut groups = Vec::new();
     for (i, m) in manifests.iter().enumerate() {
         // A manifest listed with no sequence number was written before format version 2: its files' sequence
         // number is 0, which a rewrite would lose. It stays as it is.
         if m.content != Content::Data || m.manifest_length as u64 >= target_bytes || m.sequence_number.is_none() {
-            groups.push(vec![i]);
             continue;
         }
         match by_spec.iter_mut().find(|(spec, _)| *spec == m.partition_spec_id) {
@@ -907,13 +904,13 @@ pub(crate) fn merge_plan(manifests: &[ManifestFile], target_bytes: u64, min_coun
             None => by_spec.push((m.partition_spec_id, vec![i])),
         }
     }
-    for (_, small) in by_spec {
-        let enough = small.len() >= min_count;
+    let mut groups = Vec::new();
+    for (_, small) in by_spec.into_iter().filter(|(_, small)| small.len() >= min_count) {
         let mut bin: Vec<usize> = Vec::new();
         let mut bin_bytes = 0u64;
         for i in small {
             let length = manifests[i].manifest_length as u64;
-            if !bin.is_empty() && (!enough || bin_bytes + length > target_bytes) {
+            if !bin.is_empty() && bin_bytes + length > target_bytes {
                 groups.push(std::mem::take(&mut bin));
                 bin_bytes = 0;
             }
@@ -922,6 +919,7 @@ pub(crate) fn merge_plan(manifests: &[ManifestFile], target_bytes: u64, min_coun
         }
         groups.push(bin);
     }
+    groups.retain(|group| group.len() > 1);
     groups
 }
 
@@ -2375,7 +2373,7 @@ mod tests {
             listed(0, 40, Content::Data),
         ];
         manifests[1].sequence_number = None;
-        assert_eq!(merge_plan(&manifests, 100, 2), vec![vec![1], vec![0, 2]]);
+        assert_eq!(merge_plan(&manifests, 100, 2), vec![vec![0, 2]]);
     }
 
     #[test]
@@ -2391,14 +2389,8 @@ mod tests {
             listed(0, 40, Content::Deletes),
             listed(0, 40, Content::Data),
         ];
-        let merged = [vec![3], vec![7], vec![0, 1], vec![2, 4], vec![8], vec![5], vec![6]];
-        assert_eq!(merge_plan(&manifests, 100, 3), merged);
-        let alone = [3, 7, 0, 1, 2, 4, 8, 5, 6].map(|i| vec![i]);
-        assert_eq!(merge_plan(&manifests, 100, 6), alone);
-        assert_eq!(
-            merge_plan(&manifests, 0, 1),
-            std::array::from_fn::<_, 9, _>(|i| vec![i])
-        );
+        assert_eq!(merge_plan(&manifests, 100, 3), vec![vec![0, 1], vec![2, 4]]);
+        assert_eq!(merge_plan(&manifests, 100, 6), Vec::<Vec<usize>>::new());
     }
 
     #[test]
@@ -2409,7 +2401,7 @@ mod tests {
             listed(0, half, Content::Data),
             listed(0, half, Content::Data),
         ];
-        assert_eq!(merge_plan(&manifests, u64::MAX, 2), vec![vec![0, 1], vec![2]]);
+        assert_eq!(merge_plan(&manifests, u64::MAX, 2), vec![vec![0, 1]]);
     }
 
     #[test]

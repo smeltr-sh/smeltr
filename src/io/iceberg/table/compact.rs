@@ -233,12 +233,12 @@ impl Fit {
         let mut held = self.objects.memory.grant();
         let list = manifest::read_manifest_list(&self.get(&parent.manifest_list, &mut held)?)?;
         // The files' own spec: another writer may have changed the table's default since `read`.
-        let mut manifests = match files {
-            [] => Vec::new(),
-            _ => vec![self.put_manifest(self.spec_by_id(spec_id)?, snapshot_id, files)?],
+        let added = match files {
+            [] => None,
+            _ => Some(self.manifest(self.spec_by_id(spec_id)?, snapshot_id, files)?),
         };
+        let (mut manifests, mut written): (Vec<_>, Vec<_>) = added.into_iter().unzip();
         let (mut found, mut removed) = (0, Vec::new());
-        let (mut changed, mut changed_entries) = (Vec::new(), Vec::new());
         let contents = (self.files()).get_each(list.iter().map(|m| m.manifest_path.as_str()), &mut held)?;
         for (m, bytes) in list.into_iter().zip(contents) {
             let entries = manifest::read_manifest(&bytes, &m)?;
@@ -261,9 +261,8 @@ impl Fit {
                 manifests.push(m);
                 continue;
             }
-            // As in `Fit::merge`, the manifest's bytes stand in for the strings the entries copied from them.
-            held.take_more(size_of_val(entries.as_slice()))?;
-            let entries: Vec<DataFileEntry> = manifest::merge(entries, snapshot_id)
+            let spec = self.spec_by_id(m.partition_spec_id)?;
+            let rewritten: Vec<DataFileEntry> = manifest::merge(entries, snapshot_id)
                 .into_iter()
                 .map(|mut e| {
                     if names(&e) {
@@ -273,20 +272,15 @@ impl Fit {
                     e
                 })
                 .collect();
-            changed.push(m);
-            changed_entries.push(entries);
+            let (listed, file) = self.manifest(spec, snapshot_id, &rewritten)?;
+            held.take_more(file.1.content_length())?;
+            manifests.push(listed);
+            written.push(file);
         }
         if found != replaced.len() {
             return Ok(None);
         }
-        // Merged however few they are: each manifest written takes time in which another writer can commit first.
-        for group in manifest::merge_plan(&changed, self.manifest_target(), 1) {
-            let spec = self.spec_by_id(changed[group[0]].partition_spec_id)?;
-            let entries: Vec<_> = (group.iter())
-                .flat_map(|&i| std::mem::take(&mut changed_entries[i]))
-                .collect();
-            manifests.push(self.put_manifest(spec, snapshot_id, &entries)?);
-        }
+        self.put_each(&written)?;
         let summary = self.summary("replace", self.spec_by_id(spec_id)?, files, &removed)?;
         self.snapshot_of(snapshot_id, manifests, summary).map(Some)
     }
@@ -394,54 +388,54 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_compaction_reads_the_tables_manifests_side_by_side_to_commit() {
+    fn a_compaction_reads_and_writes_the_tables_manifests_side_by_side_to_commit() {
         let fake = Arc::new(Mutex::new(Fake::default()));
         let url = serve(fake.clone());
         let store = Arc::new(InMemory::new());
         let record = st(&[("id", DataType::I64), ("host", DataType::Str)]);
         let mut committer = committer(&url, &config(&url, &["host"]), &record, &store);
-        let replaced = commit_rows(&mut committer, &store, "a", &[0]);
-        for id in 1..20 {
-            commit_rows(&mut committer, &store, "a", &[id]);
-        }
+        // More manifests than are read or written at once, each with a file to replace.
+        let files: Vec<_> = (0..40)
+            .map(|id| commit_rows(&mut committer, &store, "a", &[id]))
+            .collect();
         let read = committer.fit.metadata.current_snapshot().unwrap().clone();
         slowed(&mut committer, &store);
         let started = Instant::now();
-        let replaced = HashSet::from([replaced.as_str()]);
+        let replaced = files.iter().map(String::as_str).collect();
         let snapshot = (committer.fit).replace(snapshot_id(), &read, committer.fit.spec.spec_id, &replaced, &[]);
-        assert!(snapshot.unwrap().is_some());
-        assert!(started.elapsed() < ROUND_TRIP * 20, "{:?}", started.elapsed());
+        assert!(started.elapsed() < ROUND_TRIP * 40, "{:?}", started.elapsed());
+
+        let mut held = committer.fit.objects.memory.grant();
+        let list = (committer.fit.files())
+            .manifests(&snapshot.unwrap().unwrap(), &mut held)
+            .unwrap();
+        assert_eq!(
+            list.len(),
+            40,
+            "manifests are not merged below the table's minimum count"
+        );
+        assert!(list.iter().all(|m| m.deleted_files_count == Some(1)));
     }
 
     #[test]
-    fn a_compaction_writes_the_manifests_it_changes_as_one_unless_the_table_merges_none() {
-        for (merges, written) in [("true", 1), ("false", 3)] {
-            let fake = Arc::new(Mutex::new(Fake::default()));
-            let url = serve(fake.clone());
-            let store = Arc::new(InMemory::new());
-            let record = st(&[("id", DataType::I64), ("host", DataType::Str)]);
-            let mut committer = committer(&url, &config(&url, &["host"]), &record, &store);
-            // Each manifest lists a file compaction merges and one it leaves alone.
-            for (id, lone) in (0..).zip(["b", "c", "d"]) {
-                let files = ["a", lone].map(|host| file_of(&committer, &store, host, &[id]));
-                committer.commit(&files).unwrap();
-            }
-            let merging = ("commit.manifest-merge.enabled".to_string(), merges.to_string());
-            (fake.lock().table.as_mut().unwrap().properties).extend([merging]);
-
-            assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(1));
-
-            let snapshot = committer.fit.metadata.current_snapshot().unwrap();
-            let mut held = committer.fit.objects.memory.grant();
-            let list = committer.fit.files().manifests(snapshot, &mut held).unwrap();
-            // The merged file's own manifest, and those of the files it replaces.
-            assert_eq!(list.len(), 1 + written, "{merges}");
-            assert_eq!(list.iter().filter_map(|m| m.deleted_files_count).sum::<i32>(), 3);
-            let live = live_files(&committer);
-            let hosts = ["a", "b", "c", "d"].map(|host| data_of(&live, host).len());
-            assert_eq!(hosts, [1; 4], "{merges}: every live file is listed once");
-            assert_eq!(live.len(), 4);
-        }
+    fn a_compaction_writes_nothing_when_a_file_it_replaces_is_gone() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let store = Arc::new(InMemory::new());
+        let record = st(&[("id", DataType::I64), ("host", DataType::Str)]);
+        let mut committer = committer(&url, &config(&url, &["host"]), &record, &store);
+        let file = commit_rows(&mut committer, &store, "a", &[1]);
+        let read = committer.fit.metadata.current_snapshot().unwrap().clone();
+        let added = live_files(&committer);
+        let objects = || {
+            let listed = futures_util::TryStreamExt::try_collect::<Vec<_>>(store.list(None));
+            objects::runtime().unwrap().block_on(listed).unwrap().len()
+        };
+        let before = objects();
+        let replaced = HashSet::from([file.as_str(), "gone"]);
+        let snapshot = (committer.fit).replace(snapshot_id(), &read, committer.fit.spec.spec_id, &replaced, &added);
+        assert_eq!(snapshot, Ok(None));
+        assert_eq!(objects(), before);
     }
 
     /// Commits `deletes`, each with its bytes put at its key, in a snapshot of their own.

@@ -2081,7 +2081,7 @@ pub(crate) fn wait<T, E: std::fmt::Display>(
 
 /// Runs `calls` side by side on `runtime`, each failing when it has not answered within `after`. The answers are in
 /// the calls' order.
-fn wait_each<T, E: std::fmt::Display, F: Future<Output = Result<T, E>>>(
+pub(crate) fn wait_each<T, E: std::fmt::Display, F: Future<Output = Result<T, E>>>(
     runtime: &tokio::runtime::Runtime,
     after: Duration,
     calls: impl IntoIterator<Item = F>,
