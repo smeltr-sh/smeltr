@@ -3,7 +3,7 @@ use super::DestinationSpec;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct OtlpDestinationDto {
     /// The endpoint. Each request goes to it with its signal's path after it, `/v1/logs`, `/v1/metrics` or

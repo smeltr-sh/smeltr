@@ -83,28 +83,8 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
         .route("/api/captures/{session}/records", get(capture::capture_records))
         .route("/api/captures/mine", get(capture::my_capture))
         .route("/api/captures/paste", post(capture::hold_paste))
-        // Here for `State<AppState>`: a preview may run over a capture the leader holds.
-        .route("/api/areas/{area}/preview/pipeline", post(preview::preview))
-        .route("/api/areas/{area}/preview/routes", post(preview::route_preview))
-        // Not on `app` below with the rest of the config routes: saving a connector asks the certificate list whether
-        // it holds the certificate named.
-        .route(
-            "/api/areas/{area}/sources-and-routes",
-            put(config::put_sources_and_routes),
-        )
-        .route("/api/areas/{area}/destinations", put(config::put_destinations))
-        // Not on `app` below with the rest of the config routes: retention after a table's saved contents and after an
-        // upload keeps what the fleet runs, which the registry knows. An edited CSV travels whole in this body, so it
-        // is as large as the file.
-        .route("/api/areas/{area}/lookups", put(config::put_lookup_tables))
-        // A lookup file is streamed to disk, so the limit is what a disk takes rather than what memory holds.
-        .route(
-            "/api/areas/{area}/lookups/upload",
-            post(lookups::upload_lookup).layer(axum::extract::DefaultBodyLimit::max(
-                crate::lookup::store::MAX_FILE_BYTES as usize,
-            )),
-        )
         .merge(listed_stateful().router)
+        .merge(area_configuration().router)
         .merge(saved_configuration().router)
         .layer(axum::extract::DefaultBodyLimit::max(PEOPLE_BODY_LIMIT))
         .route_layer(axum::middleware::from_fn_with_state(
@@ -117,9 +97,6 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
         .route("/api/preview/onboard", post(preview::onboard_propose))
         .route("/api/preview/line-breaker", post(preview::line_breaker))
         .route("/api/preview/format", post(preview::format))
-        .route("/api/areas/{area}/lookups/file", get(config::get_lookup_file))
-        .route("/api/areas/{area}/lookups/mmdb", get(config::get_lookup_mmdb))
-        .route("/api/areas/{area}/lookups/columns", get(config::get_lookup_columns))
         .route("/api/branches/{name}/open", post(branch::open_change))
         .route("/api/branches/{name}/close", post(branch::close_change))
         .route("/api/branches/{name}/comments", post(branch::comment_on_change))
@@ -135,16 +112,11 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
         .route("/api/main/diff", get(branch::commit_diff))
         .route("/api/branches/{name}/tests", get(test::list_change_tests))
         .route("/api/branches/{name}/test-runs", post(test::run_change_tests))
-        .route("/api/areas/{area}", get(config::get_config))
-        .route("/api/areas/{area}/unreadable", get(config::get_unreadable))
         .route(
             "/api/areas/{area}/files/{*path}",
             get(config::get_file).put(config::put_file).delete(config::delete_file),
         )
         .route("/api/preview/certificate", post(config::describe_certificates))
-        .route("/api/areas/{area}/grok-patterns", put(config::put_grok_patterns))
-        .route("/api/areas/{area}/schemas", put(config::put_schemas))
-        .route("/api/areas/{area}/preview/schema-import", post(preview::import_schema))
         .route("/api/preview/schema-read", post(schema::read))
         .route("/api/preview/schema-export", post(schema::export))
         .route("/api/preview/schema-standards", get(schema::standards));
@@ -415,6 +387,205 @@ fn monitoring() -> Routes<AppState> {
                  not mean that it has stopped. Watch `GET /api/workers`. If a service manager runs the \
                  worker, check whether it starts the worker again.",
                 directives::shutdown_worker,
+            ),
+        )
+}
+
+/// The listed routes that read an area whole, replace its lists, store and read its lookup files and preview its
+/// pipelines and routes.
+fn area_configuration() -> Routes<AppState> {
+    Routes::new()
+        .route(
+            "/api/areas/{area}",
+            Methods::new().get(
+                "Read an area's whole configuration",
+                "Leave out `branch` to read main. Set `at` to read a specific commit. `config` \
+                 has the area's sources, routes, pipelines, destinations, lookup tables, grok \
+                 patterns and schemas. To replace one of those lists, start from the one here \
+                 and change it. Samples and tests are not included. If a file cannot be read, \
+                 the answer is 500. `errors` then names the file, and `config` has what is in \
+                 the other files. Do not send an incomplete list back, as any missing objects \
+                 will be removed.",
+                config::get_config,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/unreadable",
+            Methods::new().get(
+                "List an area's configuration files that cannot be read",
+                "Leave out `branch` to read main. Set `at` to read a specific commit. For a \
+                 worker group, the list includes the files of `shared`. `why` says what is \
+                 wrong with a file. Its `path` starts with `shared/`, or with `groups/` and the \
+                 worker group's ID. To read or repair the file, use \
+                 `/api/areas/{area}/files/{path}`. For `groups/east/pipelines/broken.json`, \
+                 `area` is `east` and `path` is `pipelines/broken.json`. You can delete the \
+                 file only if `deletable` is true.",
+                config::get_unreadable,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/sources-and-routes",
+            Methods::new().put(
+                "Replace an area's sources, routes or exception answers on a branch",
+                "Name a work branch in `branch`. Main cannot be edited directly. Send one or \
+                 more of `sources`, `routes` and `exceptions`. They are saved in one commit. A \
+                 part you leave out stays as it is. Each list you send replaces the whole list, \
+                 so an object you leave out of it is removed. Start from the lists in `GET \
+                 /api/areas/{area}`. Set `exceptions` to null to go back to the built-in \
+                 answers. `shared` takes no `exceptions`. The save goes through even if it \
+                 breaks something, and `errors` then says what is broken.",
+                config::put_sources_and_routes,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/destinations",
+            Methods::new().put(
+                "Replace an area's destinations on a branch",
+                "Name a work branch in `branch`. Main cannot be edited directly. Send every \
+                 destination that the area should have; any omitted destinations will be \
+                 removed. Start from `config.destinations` in `GET /api/areas/{area}`. The save \
+                 goes through even if it breaks something, and `errors` then says what is \
+                 broken.",
+                config::put_destinations,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/grok-patterns",
+            Methods::new().put(
+                "Replace an area's grok patterns on a branch",
+                "Name a work branch in `branch`. Main cannot be edited directly. Send every \
+                 pattern that the area should have; any omitted patterns will be removed. Start \
+                 from `config.grokPatterns` in `GET /api/areas/{area}`. The save goes through \
+                 even if it breaks something, and `errors` then says what is broken.",
+                config::put_grok_patterns,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/schemas",
+            Methods::new().put(
+                "Replace an area's schemas on a branch",
+                "Name a work branch in `branch`. Main cannot be edited directly. Send every \
+                 schema that the area should have, including all its fields; any omitted \
+                 schemas will be removed. Start from `config.schemas` in `GET \
+                 /api/areas/{area}`.",
+                config::put_schemas,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/lookups",
+            Methods::new().put(
+                "Replace an area's lookup tables on a branch",
+                "Name a work branch in `branch`. Main cannot be edited directly. Send every \
+                 table that the area should have; any omitted tables will be removed. Start \
+                 from `config.lookupTables` in `GET /api/areas/{area}`. To replace the rows of \
+                 a `csv` table, send the entire file text in `contents`. For a new `csv` \
+                 table, also set `path` to an empty string. To use a file you uploaded, set \
+                 `path` to the path that `POST /api/areas/{area}/lookups/upload` returns.",
+                config::put_lookup_tables,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/lookups/upload",
+            Methods::new()
+                .post(
+                    "Upload a lookup file to a branch",
+                    "Name a work branch in `branch`. Main cannot be edited directly. Send the file \
+                     as `file`. It can be up to 2 GiB. A file whose name ends in `.mmdb` is a \
+                     MaxMind database. Any other file is read as CSV. Set `delimiter` if the CSV \
+                     does not use commas. Uploading does not create a table. To use the file, set a \
+                     table's `path` to the `path` in the answer, and send the tables to `PUT \
+                     /api/areas/{area}/lookups`.",
+                    lookups::upload_lookup,
+                )
+                .up_to(crate::lookup::store::MAX_FILE_BYTES as usize),
+        )
+        .route(
+            "/api/areas/{area}/lookups/file",
+            Methods::new().get(
+                "Read a CSV lookup file's text",
+                "Leave out `branch` to read main. Set `at` to read a specific commit. `path` is \
+                 the path that the lookup table has, such as `lookups/sites.csv`.",
+                config::get_lookup_file,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/lookups/columns",
+            Methods::new().get(
+                "List a lookup file's columns, with a guess at each type",
+                "Leave out `branch` to read main. Set `at` to read a specific commit. `path` is \
+                 the path that the lookup table has, such as `lookups/sites.csv`. Set \
+                 `delimiter` if the CSV does not use commas. A lookup step can read each column \
+                 that `columns` names.",
+                config::get_lookup_columns,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/lookups/mmdb",
+            Methods::new().get(
+                "Read what a MaxMind database contains, and look up an IP address in it",
+                "Leave out `branch` to read main. Set `at` to read a specific commit. `path` is \
+                 the path that the lookup table has, such as `lookups/geo.mmdb`. Set `ip` to \
+                 look up an address. `record` is then what the database has for it, or null if \
+                 it has nothing. `networks` is how many networks the database has. `buildEpoch` \
+                 is when it was built, in seconds since the Unix epoch.",
+                config::get_lookup_mmdb,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/preview/pipeline",
+            Methods::new().post(
+                "Run a pipeline over a sample, without saving",
+                "Take `config` from `GET /api/areas/{area}`, make your changes, and send it as \
+                 a JSON string. `pipeline` is the pipeline's ID. `sample` is the ID of a sample \
+                 on the branch in `branch`, or on main if you leave `branch` out. To use \
+                 records you captured instead, send the capture's session ID in `capture`. Each \
+                 entry of `rows` is one output of the pipeline. `row` says which record it came \
+                 from, counted from 0, and `json` is null if the pipeline dropped the record. \
+                 If the pipeline cannot run, the answer is 422, and `stage` says where it \
+                 stopped. A record can fail a step even when the request succeeds, so check \
+                 `exceptions`. To check a test, set `test` to the ID of one of the pipeline's \
+                 tests over this sample. `verdict.passed` then says whether it passes. To get \
+                 only some rows, set `filter` to a condition on the output, such as \
+                 `status >= 500`. To see which steps changed each field, set `attribution` to \
+                 true and read `steps` in each row. `droppedBy` then names the step that dropped \
+                 the record. To include the internal fields, whose names start with `__`, set \
+                 `show_internal` to true. To list every field the pipeline can write, with its \
+                 type, set `dictionary` to true. That answer is large. Leave out `after_dot`, \
+                 `as_sample` and `capture_filter`, which are for the pipeline editor.",
+                preview::preview,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/preview/routes",
+            Methods::new().post(
+                "Run a sample through an area's routes, without saving",
+                "Take `config` from `GET /api/areas/{area}`, make your changes, and send it as \
+                 a JSON string. `sample` is the ID of a sample on the branch in `branch`, or on \
+                 main if you leave `branch` out. To use records you captured instead, send the \
+                 capture's session ID in `capture`. If the sample does not say which source it \
+                 is from, set `source` to a source's ID. In each entry of `rows`, `matched` \
+                 lists the routes that take the record. `through` says what each route's \
+                 pipeline wrote, and which destinations it goes to. Look up a route's number in \
+                 `route_ids`, counted from 0, and a destination's in `destination_names`. \
+                 `unmatched` says what happens to a record that no route takes. To check a test, \
+                 set `test` to the ID of a test over this sample that has no `pipeline`. \
+                 `verdict.passed` then says whether it passes.",
+                preview::route_preview,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/preview/schema-import",
+            Methods::new().post(
+                "Make a schema from a file with a pipeline, without saving",
+                "Send the file's text in `text`. Take `config` from `GET /api/areas/{area}` and \
+                 send it as a JSON string. `pipeline` is the ID of the pipeline that reads the \
+                 file. It gets each line as a record. If a record can span lines, set \
+                 `lineBreaker` to a regular expression whose first group matches what separates \
+                 two records. For each field of the schema, the pipeline must write a record \
+                 with `field` and `type`, and can add `requirement` and `description`. The \
+                 answer has the schema, with the `id` and `title` you sent. To save it, add it \
+                 to the list you send to `PUT /api/areas/{area}/schemas`.",
+                preview::import_schema,
             ),
         )
 }
@@ -901,6 +1072,7 @@ pub(crate) fn listed_routes() -> Vec<route_list::Listed> {
         listed_stateful().list,
         monitoring().list,
         fleet_configuration().list,
+        area_configuration().list,
         saved_configuration().list,
         listed_public().list,
     ];

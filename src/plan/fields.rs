@@ -780,7 +780,9 @@ impl ColumnList {
 }
 
 /// Which of OpenTelemetry's signals an OTLP receiver takes. Each is records of its own fields.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub enum Signal {
     #[default]

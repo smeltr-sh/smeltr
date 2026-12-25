@@ -3,7 +3,7 @@ use super::DestinationSpec;
 use crate::io::settings::DataStreams;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ElasticsearchDestinationDto {
     /// The cluster's base address, and each zone's.

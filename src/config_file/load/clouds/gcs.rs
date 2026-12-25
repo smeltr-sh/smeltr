@@ -60,7 +60,7 @@ impl AccessDto for GcsAccessDto {
 }
 
 /// Cloud Storage's notifications on a Pub/Sub subscription.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PubSubDto {
     /// `projects/<project>/subscriptions/<subscription>`.
