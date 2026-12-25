@@ -502,6 +502,10 @@
           {
             "text": "`parseUserAgent` now uses less memory on workers. It also finds a browser or crawler named late in a long header. For some long headers, `device.name` is now `Spider`, the name for a crawler. Before, it was `Other`. Once a pipeline calls `parseUserAgent`, the leader uses 70 MB more memory.",
             "prs": [1681]
+          },
+          {
+            "text": "Saving a list, such as an area's destinations, is now refused if Smeltr cannot read the file that holds it. The error names the file. Repair or delete the file, then save again. Before, the save replaced the file, and everything in it was lost from the branch without a warning.",
+            "prs": [1918]
           }
         ]
       },
