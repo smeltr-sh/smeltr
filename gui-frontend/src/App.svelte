@@ -255,9 +255,7 @@
       branchAsk = null;
       return;
     }
-    // `listBranches` can throw outright -- unreachable, a non-2xx response, a body that is not
-    // JSON -- rather than answering `{ ok: false }`; either way leaves `asked` unresolved unless
-    // caught here.
+    // Caught, because a save waits on `asked`, so a failed read must resolve it too.
     let res: Awaited<ReturnType<typeof listBranches>> | undefined;
     try {
       res = await listBranches();
@@ -268,7 +266,7 @@
     // Unknown whether `chosen` is a branch already carrying edits this page never read -- so, the
     // same as one confirmed to be that, the write does not resume; the operator sees the error and
     // tries again once branches can be listed.
-    if (!res?.ok) {
+    if (!res) {
       asked?.resolve(null);
       branchAsk = null;
       return;
@@ -291,8 +289,7 @@
   }
 
   async function loadBranches() {
-    const res = await listBranches();
-    branches = res.ok ? res.branches : [];
+    branches = (await listBranches()).branches;
   }
 
   async function switchTo(name: string) {

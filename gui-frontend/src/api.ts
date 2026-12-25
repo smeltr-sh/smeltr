@@ -5253,8 +5253,6 @@ export type PushDto = {
 };
 
 export interface ListBranchesResult {
-  ok: boolean;
-  errors: ApiError[];
   branches: BranchDto[];
   /** The remote's URL, present only while one is set. Review and merge then happen on the host, unless
    * `approvePushes`. */
@@ -5266,7 +5264,7 @@ export interface ListBranchesResult {
 /** Every branch but `main`, which is what deploys move rather than work in
  * flight. */
 export function listBranches(): Promise<ListBranchesResult> {
-  return apiJson('/api/branches');
+  return readJson('/api/branches');
 }
 
 /** What every branch, change and deploy call answers. `head` is where the ref
