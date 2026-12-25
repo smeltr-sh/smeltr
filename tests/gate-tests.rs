@@ -5,7 +5,7 @@
 //! add. The bug this is written against is a route merged after the layer that was supposed to gate it, which is
 //! invisible to anything but the whole thing.
 
-use crate::harness::receiver::free_loopback;
+use crate::harness::port::free_loopback;
 use crate::harness::routes;
 use smeltr::sync::Mutex;
 use std::io::BufRead;
