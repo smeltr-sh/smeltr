@@ -220,10 +220,10 @@ A cluster's files are in order from one to the next, so a merge reads them as
 one file, a part at a time. It needs memory for a part of each cluster, and for
 the footer of each of its files. It takes fewer clusters when those parts and
 footers would not fit in the worker's memory for table maintenance, but at least
-two. Of those that fit, it also leaves out the last while it is larger than all
-before it together. The others go to the next merge of the same run. That merge
-may rewrite a large cluster for little new data. A cluster left over alone
-waits.
+two. If the footers of the first two clusters do not fit, the merge fails. Of
+those that fit, it also leaves out the last while it is larger than all before
+it together. The others go to the next merge of the same run. That merge may
+rewrite a large cluster for little new data. A cluster left over alone waits.
 
 The fewer clusters a merge has memory for, the more often a row is rewritten
 before its cluster is full. When a merge leaves clusters out for lack of memory
