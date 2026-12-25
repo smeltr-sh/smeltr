@@ -143,6 +143,10 @@
             "prs": [1728]
           },
           {
+            "text": "Log filters on the `write` type: the warning that an Iceberg table asks for a codec that Smeltr does not write is now logged as `codec_not_written`. Update filters and searches that match the old type. Lines logged before the upgrade keep the old type, so a filter that spans the upgrade needs both.",
+            "prs": [1981]
+          },
+          {
             "text": "Azure Event Hubs sources and destinations: before you upgrade, check that no `namespace` contains `@`.",
             "prs": [1913]
           },

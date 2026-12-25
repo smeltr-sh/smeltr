@@ -107,7 +107,7 @@ impl Metrics {
         let parsed = |key: &str, value: &str| {
             let mode = MetricsMode::parse(value);
             if mode.is_none() {
-                tracing::warn!(name: "write", target: "destinations", table, key, value,
+                tracing::warn!(name: "metrics_mode_ignored", target: "destinations", table, key, value,
                     "the table sets a metrics mode that Iceberg does not define, so it is ignored");
             }
             mode
@@ -2106,6 +2106,11 @@ mod tests {
         );
         assert_eq!(modes(&[(MAX_INFERRED, "many")]), vec![t; 7]);
         assert_eq!(modes(&[(MAX_INFERRED, "0")]), vec![None; 7]);
+        let said = crate::logs::said(|| drop(modes(&[("write.metadata.metrics.default", "sometimes")])));
+        assert!(
+            matches!(&said[..], [(_, _, name, _)] if *name == "metrics_mode_ignored"),
+            "{said:?}"
+        );
     }
 
     #[test]
