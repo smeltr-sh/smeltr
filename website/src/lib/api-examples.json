@@ -1609,6 +1609,26 @@
       }
     ]
   },
+  "POST /api/areas/{area}/preview/capture-filter": {
+    "errors": [],
+    "ok": true,
+    "reads": 1,
+    "skips": []
+  },
+  "POST /api/areas/{area}/preview/completions": {
+    "errors": [],
+    "fields": [],
+    "methods": [
+      {
+        "fits": true,
+        "name": "isNull",
+        "takes": "any"
+      }
+    ],
+    "ok": true,
+    "ty": "str",
+    "value": true
+  },
   "POST /api/areas/{area}/preview/imports": {
     "at": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
     "credentials": [],
