@@ -3016,6 +3016,24 @@ fn a_source_or_group_that_is_not_deployed_is_refused() {
     }
 }
 
+/// The counts of a worker group whose configuration has an error answer with the error, and not with zeros.
+#[test]
+fn stats_of_a_group_with_an_error_answer_with_the_error() {
+    let leader = start("stats-error");
+    let op = operator(&leader);
+    let (status, saved) = leader.put_as(
+        &op,
+        "/api/areas/default/sources-and-routes?branch=work",
+        serde_json::json!({ "sources": [{ "id": "k", "type": "kafka", "brokers": "", "topics": ["t"], "groupId": "g" }] }),
+    );
+    assert_eq!(status, 200, "{saved}");
+    let stats = "/api/areas/default/stats?kind=source&id=k&branch=work";
+    let (status, answer) = leader.get_as(&op.session, stats);
+    assert_eq!(status, 500, "{answer}");
+    let message = answer["errors"][0]["message"].as_str().unwrap();
+    assert!(message.contains(r#"source "k" has no `brokers`"#), "{message}");
+}
+
 /// A key whose last use cannot be written still works, and the failure is logged under `accounts`, with the other sign-in lines.
 #[test]
 fn a_keys_last_use_that_cannot_be_written_logs_under_accounts() {

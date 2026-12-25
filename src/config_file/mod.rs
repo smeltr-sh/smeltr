@@ -143,7 +143,8 @@ pub struct LoadedSystem {
     pub(crate) pipeline_ids: Vec<String>,
     /// The schemas each pipeline produces, by `PipelineConfig::id`.
     produces: Vec<Vec<Arc<crate::schema::Schema>>>,
-    /// What loading found wrong. Each source and destination these affect is refused (`SourceKind::Refused`).
+    /// What loading found wrong. Each source and destination these affect is refused (`SourceConfig::refused`,
+    /// `DestinationConfig::refused`).
     errors: Vec<ValidationError>,
     /// What `validate` compiled; `None` for a system loaded without validating it.
     pub compiled: Option<CompiledTopology>,
@@ -169,7 +170,7 @@ impl LoadedSystem {
     }
 
     /// This system, or every error loading it found.
-    fn without_errors(self) -> Result<Self, LoadError> {
+    pub(crate) fn without_errors(self) -> Result<Self, LoadError> {
         match self.errors.is_empty() {
             true => Ok(self),
             false => Err(LoadError::Validation(self.errors)),
@@ -849,7 +850,7 @@ mod tests {
 
         let answers = |to: &str| serde_json::json!({ "kinds": { "Refused": { "deliver": [to] } } });
         // For each error: where the test writes it, what it writes, and what it refuses.
-        let one_owner: [(&str, serde_json::Value, &[&str]); 12] = [
+        let one_owner: [(&str, serde_json::Value, &[&str]); 14] = [
             ("/sources/0/brokers", "".into(), &["a"]),
             ("/sources/2/framing", "fixed".into(), &["files"]),
             ("/destinations/1/url", "nope".into(), &["y"]),
@@ -867,6 +868,23 @@ mod tests {
             (
                 "/pipelines/2/steps",
                 serde_json::json!([{ "id": "c", "type": "call", "pipeline": "gone" }]),
+                &[],
+            ),
+            (
+                "/pipelines",
+                serde_json::json!([{ "id": "p", "name": "P", "steps": [] },
+                                   { "id": "q", "name": "Q", "steps": [{ "id": "c", "type": "call", "pipeline": "called" }] },
+                                   { "id": "called", "name": "C", "steps": [
+                                       { "id": "s", "type": "eval", "assignments": [{ "target": "", "expr": "1" }] }] }]),
+                &["b", "files"],
+            ),
+            (
+                "/pipelines",
+                serde_json::json!([{ "id": "p", "name": "P", "steps": [] },
+                                   { "id": "q", "name": "Q", "steps": [
+                                       { "id": "c", "type": "call", "pipeline": "called", "disabled": true }] },
+                                   { "id": "called", "name": "C", "steps": [
+                                       { "id": "s", "type": "eval", "assignments": [{ "target": "", "expr": "1" }] }] }]),
                 &[],
             ),
             (
@@ -908,12 +926,14 @@ mod tests {
             ("/routes/1/id", "r1".into()),
             ("/routes/0/source", "gone".into()),
             ("/exceptions", answers("gone")),
+            ("/grokPatterns", serde_json::json!([{ "id": "WORD", "pattern": "x" }])),
         ] {
             assert!(load(&with(at, &value)).is_err(), "{at} affects the whole worker group");
         }
     }
 
-    /// A refused OTLP receiver keeps its port, so its senders are told to retry, unless another kind of receiver has it.
+    /// A refused OTLP receiver keeps its port, so its senders are told to retry, unless another kind of receiver has
+    /// it.
     #[test]
     fn a_refused_otlp_receiver_keeps_only_a_port_it_may_share() {
         let listens = |first: &str| {

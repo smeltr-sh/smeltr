@@ -139,7 +139,9 @@ keeps it while any bundle it may run reads the source there: the deployed
 commit's, `main`'s head's, or one a worker still runs, and while a worker it
 hears lists the source. Once neither is true, the leader forgets the
 assignment and its progress, so its store holds what is deployed rather than
-all that ever was. A source that comes back afterwards, by a new deploy or a
+all that ever was. While one of those bundles has a source whose settings are
+refused, the leader forgets no source's progress, because it does not know where
+that source reads. A source that comes back afterwards, by a new deploy or a
 rollback, starts afresh, and one that keeps what it reads reads it all again. A
 Delta or Iceberg table deleted and created again at the same place is a new
 table, and its source starts afresh.
@@ -237,9 +239,11 @@ buys speed, not independence. After that first directive it runs indefinitely
 without a leader, subject only to its own stop-after-unreachable setting.
 Redeployment is wholesale: fetch, fetch the lookup files it names, read, stop
 the old, start the new. A commit that cannot be read is refused before anything
-stops. That covers an invalid setting, a reference to something the commit does
-not define, and a panic while reading. Nothing is checked out -- a commit is
-already an immutable snapshot, and a bundle is read out of one.
+stops. That covers a file that does not parse, an id used twice, a route whose
+source does not exist, a grok pattern named like a built-in, an error in the
+worker group's own exception answers, and a panic while reading. Nothing is
+checked out -- a commit is already an immutable snapshot, and a bundle is read
+out of one.
 
 A worker starts a commit only after the leader's answer to its heartbeat names
 that commit. The same answer brings the credentials the commit names, so a

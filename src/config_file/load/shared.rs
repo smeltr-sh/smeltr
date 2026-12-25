@@ -33,7 +33,8 @@ pub(super) use super::super::dto::*;
 
 /// One problem `validate` found, attributed to where it came from when it is known. A compile error carries the
 /// pipeline and function step whose expression failed. A check on one source or destination carries that
-/// item and, where one setting is wrong, its field. A problem between items carries no attribution.
+/// item and, where one setting is wrong, its field. A problem that names no item and no pipeline keeps the whole worker
+/// group from loading.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ValidationError {
     pub pipeline: Option<String>,
@@ -43,7 +44,7 @@ pub struct ValidationError {
     pub step: Option<String>,
     /// The eval assignment, by its position in the step's own list. See `CompileError::assignment_index`.
     pub assignment_index: Option<u32>,
-    /// The source or destination this is about.
+    /// The item this is about, such as a source, a destination or a route.
     pub item: Option<ItemRef>,
     /// The setting this is about, by its name in the file: a key of `item`, or of the assignment. A key inside a map
     /// follows the map's name after a dot, as in `properties.security.protocol`.

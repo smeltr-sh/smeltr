@@ -5124,9 +5124,9 @@ mod tests {
     }
 
     /// A commit can reach a branch some way smeltr did not write it (design doc, Config plane), so a deploy's caller
-    /// asks what does not load at what it deploys, and the deploy goes ahead once its caller has asked.
+    /// asks what will not run of what it deploys, and the deploy goes ahead once its caller has asked.
     #[test]
-    fn a_branch_that_does_not_load_is_named_and_still_deploys() {
+    fn a_branch_with_an_error_names_what_will_not_run_and_still_deploys() {
         let data = temp_dir("deploy-broken");
         let repo = repo_path(&data);
         put(&data, MAIN_BRANCH, &west("orders"), "a bundle for west");

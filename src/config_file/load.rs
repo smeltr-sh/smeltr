@@ -2,8 +2,8 @@
 //! is unique in its scope, every field that must not be blank is not, every bound holds). Expression text passes
 //! through verbatim; `LoadedSystem::compile_topology` checks it with the compiler's own errors.
 //!
-//! Every top-level item that fails to convert contributes one error and is otherwise skipped, so one bad route does not
-//! hide an unrelated bad pipeline.
+//! Every top-level item that fails to convert contributes one error, so one bad route does not hide an unrelated bad
+//! pipeline. A source or destination that an error affects loads refused. A route or pipeline with an error is left out.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -265,7 +265,11 @@ pub(crate) fn from_file_config_at(
             fresh.err().map(|e| e.to_string())
         });
         if let Some(e) = refused {
-            ItemErrors::new(&mut errors, "grokPatterns", id).at("pattern").push(e);
+            // Any pattern in the group may refer to a built-in by its name, so redefining one is an error of the whole
+            // group.
+            let is_builtin = crate::format::grok_pattern::is_builtin(id);
+            let errors = if is_builtin { &mut id_errors } else { &mut errors };
+            ItemErrors::new(errors, "grokPatterns", id).at("pattern").push(e);
         }
     }
     let produces = resolve_schemas(&file, known, &mut id_errors, &mut errors);
@@ -739,8 +743,8 @@ fn to_source(dto: &SourceDto, id: SourceId, converts: bool) -> SourceConfig {
     }
 }
 
-/// Whether source `dto` of `file` keeps its settings though a check refused them: an OTLP receiver does, so that the port
-/// it may share answers its senders, unless another kind of receiver takes the port.
+/// Whether source `dto` of `file` keeps its settings though a check refused them: an OTLP receiver does, so that the
+/// port it may share answers its senders, unless another kind of receiver takes the port.
 fn keeps_port(dto: &SourceDto, file: &FileConfig) -> bool {
     let port = |s: &SourceDto| (s.kind.receiver_port(), s.kind.receiver_transport());
     let is_otlp = |s: &SourceDto| matches!(s.kind, SourceKindDto::OtlpReceiver(_));

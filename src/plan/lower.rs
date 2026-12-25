@@ -40,8 +40,8 @@ impl From<Vec<Stmt>> for Lowered {
 }
 
 /// `kind` with each field of the step that holds a name read into its spelling (`tree::parse_name`), so a key that
-/// is not plain is the one key it spells. A blank field stays blank, for the step's own error. `Err` names the field
-/// that does not read as a name.
+/// is not plain is the one key it spells. A blank field that must name something is an error. Any other blank field stays
+/// blank, so that the step reports its own error. `Err` names the field that does not read as a name.
 pub(crate) fn names(kind: &FunctionKind) -> Result<FunctionKind, String> {
     let name = |text: &str| match text.trim() {
         "" => Ok(text.to_string()),
@@ -51,7 +51,7 @@ pub(crate) fn names(kind: &FunctionKind) -> Result<FunctionKind, String> {
     match &mut kind {
         FunctionKind::Eval { assignments } => {
             for (target, _) in assignments {
-                *target = name(target)?;
+                *target = tree::parse_name(target)?;
             }
         }
         FunctionKind::Rename { pairs } => {

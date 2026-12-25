@@ -586,7 +586,8 @@ const PRUNE_PROGRESS_EVERY: std::time::Duration = std::time::Duration::from_secs
 /// Forgets the stream shapes of every source, and the assignment and progress of every single-worker source, that no
 /// bundle the fleet runs, or may run next, reads at that place ([`read_sources`]) and no live worker lists
 /// ([`assignments::Assignments::forget_unread`]), so `leader.db` keeps what is deployed rather than all that ever was.
-/// A source that comes back afterwards starts afresh. Nothing is forgotten when a running bundle cannot be read.
+/// A source that comes back afterwards starts afresh. Nothing is forgotten when a running bundle cannot be read, or
+/// while a source's settings are refused.
 async fn prune_source_progress(state: &AppState) {
     let running = running_deployments(state).await;
     let data_dir = state.data_dir.clone();
@@ -653,8 +654,8 @@ struct ReadSources {
     all: Option<std::collections::HashSet<(String, String)>>,
 }
 
-/// What the bundles retention keeps read ([`ReadSources`]). An error when a running bundle cannot be read, since
-/// what it reads is then unknown.
+/// What the bundles retention keeps read ([`ReadSources`]). An error when a running bundle cannot be read or a
+/// source's settings are refused, since what is read is then unknown.
 ///
 /// Blocking; the caller is inside `spawn_blocking`.
 fn read_sources(
@@ -664,7 +665,7 @@ fn read_sources(
     let repo = git::repo_path(data_dir);
     let mut out = std::collections::HashSet::new();
     let mut all = std::collections::HashSet::new();
-    let mut refused = false;
+    let mut refused = None;
     if !git::repo_ready(&repo) {
         return Ok(ReadSources::default());
     }
@@ -672,7 +673,12 @@ fn read_sources(
         tree::resolve_group_at(&repo, rev, group).map(|system| {
             for source in system.topology.sources {
                 // Its settings do not say where it reads, so any progress may be its own.
-                refused |= matches!(source.kind, crate::io::settings::SourceKind::Refused);
+                if matches!(source.kind, crate::io::settings::SourceKind::Refused) {
+                    refused = Some(format!(
+                        "source {} of worker group {group} has an error in its settings at {rev}",
+                        source.name
+                    ));
+                }
                 all.insert((group.to_string(), source.name.clone()));
                 if let Some(place) = source.kind.single_worker() {
                     let key = crate::heartbeat::SourceKey {
@@ -711,8 +717,8 @@ fn read_sources(
     if unread > 0 {
         tracing::trace!(name: "sources_unread", target: "heartbeats", bundles = unread, "bundles that do not load were left out of what the fleet reads");
     }
-    if refused {
-        return Err("a source has an error in its settings, so the place it reads is not known".to_string());
+    if let Some(why) = refused {
+        return Err(why);
     }
     Ok(ReadSources {
         single: out,
@@ -1709,7 +1715,8 @@ mod single_worker_tests {
         // A source whose settings have an error does not say where it reads.
         let refused = [("g".to_string(), read_at(r#"c/","framing":"fixed"#))].into();
         assert!(
-            read_sources(&data, &refused).is_err(),
+            (read_sources(&data, &refused).err())
+                .is_some_and(|why| why.starts_with("source ") && why.contains("group g ")),
             "its progress is kept until it is fixed"
         );
         let unreadable = [("g".to_string(), "0".repeat(40))].into();
