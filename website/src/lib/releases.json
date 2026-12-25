@@ -111,10 +111,6 @@
             "prs": [1728]
           },
           {
-            "text": "Iceberg destinations: before you upgrade, find the tables that set `write.parquet.compression-codec` to `brotli`. Smeltr now writes Brotli files to them. If a tool that reads one of these tables does not support Brotli, set the property to another codec, such as `zstd`. Before, Smeltr used the destination's codec and logged a warning.",
-            "prs": [1910]
-          },
-          {
             "text": "Workers can share their memory differently after the upgrade. If destinations or sources fall behind, raise `worker.runtime.destinations_weight` or `worker.runtime.sources_weight` in the worker's startup settings, or give the worker more memory. The number of sources and destinations no longer changes how much weight each part has.",
             "prs": [1878]
           }
@@ -355,10 +351,6 @@
           {
             "text": "SFTP source and destination forms can now get the server's host key for you. Choose Get key. Before you save, check that the fingerprint it shows is one the server's administrator gave you. When a server offers a key other than the one configured, the error now gives that key's fingerprint. Before, you had to copy the key from the server yourself, and the error did not give a fingerprint.",
             "prs": [1746]
-          },
-          {
-            "text": "An Iceberg destination can now compress its data files with Brotli. To use it, set `write.parquet.compression-codec` to `brotli` on the table. To compress harder, set `write.parquet.compression-level` to a number up to 11. The default level is 1. A Delta destination can now also read a checkpoint compressed with Brotli.",
-            "prs": [1910]
           },
           {
             "text": "If a receiver must not lose records in a long outage, enable `answerAfterDelivery`. When a destination on a worker needs memory, Smeltr can now free the memory of records waiting for another destination that has stopped taking records or keeps refusing them. The destination that needs it keeps delivering. Before, it could wait until the outage ended. Smeltr reads the freed records again, or their sender sends them again, so some can arrive twice. Records that nothing can send again are lost, such as those from a syslog receiver or a receiver with `answerAfterDelivery` off. Smeltr logs an error and counts them in `smeltr_source_dropped_total`.",

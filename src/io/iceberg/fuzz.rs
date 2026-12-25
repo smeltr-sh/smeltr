@@ -2757,10 +2757,9 @@ fn written_as_asked(bytes: &[u8], properties: &BTreeMap<String, String>) -> Resu
                 Codec::SNAPPY => "snappy",
                 Codec::LZ4_RAW => "lz4",
                 Codec::ZSTD(_) => "zstd",
-                Codec::BROTLI(_) => "brotli",
                 other => return Err(format!("{other:?} is no codec this writer writes")),
             };
-            if codec.is_some_and(|c| c != written) {
+            if codec.is_some_and(|c| c != "brotli" && c != written) {
                 return Err(format!(
                     "{} is {written}, and the table asks {codec:?}",
                     column.column_path()
