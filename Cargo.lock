@@ -468,6 +468,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "arrow-json"
+version = "60.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "19629d9e810280f0878738e2a361757b8ac53eae14336bb449e6879a68f71b9a"
+dependencies = [
+ "arrow-array 60.2.0",
+ "arrow-buffer 60.2.0",
+ "arrow-cast 60.2.0",
+ "arrow-ord 60.2.0",
+ "arrow-schema 60.2.0",
+ "arrow-select 60.2.0",
+ "chrono",
+ "half",
+ "indexmap 2.14.2",
+ "itoa",
+ "lexical-core",
+ "memchr",
+ "num-traits",
+ "ryu",
+ "serde_core",
+ "serde_json",
+ "simdutf8",
+]
+
+[[package]]
 name = "arrow-ord"
 version = "58.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6973,6 +6998,7 @@ dependencies = [
  "arrow-array 60.2.0",
  "arrow-buffer 60.2.0",
  "arrow-cast 60.2.0",
+ "arrow-json",
  "arrow-row",
  "arrow-schema 60.2.0",
  "arrow-select 60.2.0",

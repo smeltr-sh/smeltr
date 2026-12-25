@@ -1099,6 +1099,16 @@
               }
             ]
           },
+          "sortedFileClusterBytes": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnswerSortedFileClusterBytes"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "stallAfterSecs": {
             "$ref": "#/components/schemas/AnswerStallAfter"
           },
@@ -2943,6 +2953,16 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "sortedFileClusterBytes": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnswerSortedFileClusterBytes"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "stallAfterSecs": {
@@ -8163,6 +8183,9 @@
         ],
         "type": "string"
       },
+      "AnswerSortedFileClusterBytes": {
+        "type": "string"
+      },
       "AnswerSourceDto": {
         "oneOf": [
           {
@@ -11213,6 +11236,16 @@
               }
             ]
           },
+          "sortedFileClusterBytes": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SortedFileClusterBytes"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "stallAfterSecs": {
             "$ref": "#/components/schemas/StallAfter"
           },
@@ -12385,6 +12418,16 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "sortedFileClusterBytes": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SortedFileClusterBytes"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "stallAfterSecs": {
@@ -16010,6 +16053,9 @@
           "metrics",
           "traces"
         ],
+        "type": "string"
+      },
+      "SortedFileClusterBytes": {
         "type": "string"
       },
       "SourceDto": {
@@ -20725,6 +20771,12 @@
                       },
                       "type": "array"
                     },
+                    "long_text": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
                     "missing": {
                       "items": {
                         "$ref": "#/components/schemas/AnswerMissing"
@@ -20871,6 +20923,12 @@
                     "fixes": {
                       "items": {
                         "$ref": "#/components/schemas/AnswerSchemaFix"
+                      },
+                      "type": "array"
+                    },
+                    "long_text": {
+                      "items": {
+                        "type": "string"
                       },
                       "type": "array"
                     },
@@ -25092,6 +25150,9 @@
               "application/json": {
                 "schema": {
                   "properties": {
+                    "dataStreams": {
+                      "type": "boolean"
+                    },
                     "downstream": {
                       "items": {
                         "$ref": "#/components/schemas/AnswerConnected"
@@ -25136,7 +25197,8 @@
                     "downstream",
                     "groups",
                     "drawnIn",
-                    "iceberg"
+                    "iceberg",
+                    "dataStreams"
                   ],
                   "type": "object"
                 }
@@ -25149,6 +25211,9 @@
               "application/json": {
                 "schema": {
                   "properties": {
+                    "dataStreams": {
+                      "type": "boolean"
+                    },
                     "downstream": {
                       "items": {
                         "$ref": "#/components/schemas/AnswerConnected"

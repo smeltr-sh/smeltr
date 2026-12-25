@@ -17,6 +17,9 @@ let ranOver: (string | null)[];
 let ran: string;
 /** Whether the pipeline reaches Iceberg, and the fields each preview suggests bloom filters for. */
 let iceberg: boolean;
+/** Whether the pipeline reaches a destination that creates data streams, and the long fields that each preview returns. */
+let dataStreams: boolean;
+let long: string[];
 let suggested: string[];
 /** The steps each saved pipeline opens with. */
 let saved: object[];
@@ -32,6 +35,8 @@ beforeEach(async () => {
   dropAll();
   ranOver = [];
   iceberg = true;
+  dataStreams = true;
+  long = [];
   suggested = ['source.ip', 'user.name'];
   saved = [];
   const kept = new Map<string, string>();
@@ -81,6 +86,7 @@ beforeEach(async () => {
           rows: [],
           parsers: [],
           bloom_filters: ran.includes('__destination.bloomFilters') ? undefined : suggested,
+          long_text: long,
         };
       } else if (path === '/api/areas/shared') {
         answer = { ok: true, config: { pipelines: [], lookupTables: [] }, errors: [] };
@@ -97,6 +103,7 @@ beforeEach(async () => {
           groups: [],
           drawnIn: [],
           iceberg,
+          dataStreams,
         };
       } else {
         answer = { ok: false, errors: [] };
@@ -269,5 +276,32 @@ describe('the bloom filters suggested for the fields people search', () => {
     suggested = [];
     await open();
     expect(suggestion()).toBeUndefined();
+  });
+});
+
+describe('the warning for text too long to search in Elasticsearch', () => {
+  const warnings = () =>
+    [...target.querySelectorAll('.warning-line')].map((e) => e.textContent!.trim());
+
+  async function open() {
+    vi.useFakeTimers();
+    Object.assign(route, { id: 'a', sample: 's1' });
+    editor = mount(PipelineEditor, { target, props: { id: 'a', sample: 's1' } });
+    await lastRan('s1');
+    await vi.advanceTimersByTimeAsync(RECOMPUTE_MS);
+  }
+
+  it('names each field, where the pipeline reaches a destination that creates data streams', async () => {
+    long = ['message', 'event.original'];
+    await open();
+    await vi.waitFor(() => expect(warnings()).toHaveLength(1));
+    expect(warnings()[0]).toContain('for message and event.original in a schema');
+  });
+
+  it('is left out where it reaches none', async () => {
+    long = ['message'];
+    dataStreams = false;
+    await open();
+    expect(warnings()).toEqual([]);
   });
 });

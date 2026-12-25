@@ -1738,7 +1738,8 @@ pub(crate) enum OtherKeysDto {
 /// What a table destination may change of its table: `autoCreate`, create it when missing, and `evolveSchema`, add a
 /// column for each field of the record that the table lacks, and for Iceberg the bloom filters and the sort order its
 /// rows name. Each is on unless the config sets it to `false`, and the config names it only then. Each destination
-/// has a `maintainTable` of its own, because their defaults differ.
+/// has a `maintainTable` of its own, because their defaults differ. `sortedFileClusterBytes` is how much sorted data one
+/// merge of table maintenance takes.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TableChangesDto {
@@ -1746,7 +1747,18 @@ pub(crate) struct TableChangesDto {
     auto_create: bool,
     #[serde(default = "on", skip_serializing_if = "is_on")]
     evolve_schema: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sorted_file_cluster_bytes: Option<SortedFileClusterBytes>,
 }
+
+/// How much sorted data one merge takes.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(transparent)]
+struct SortedFileClusterBytes(
+    #[serde(with = "super::bytes")]
+    #[schemars(with = "String")]
+    usize,
+);
 
 pub(super) fn on() -> bool {
     true
@@ -1762,6 +1774,7 @@ impl TableChangesDto {
             auto_create: self.auto_create,
             evolve_schema: self.evolve_schema,
             maintain_table,
+            sorted_file_cluster_bytes: self.sorted_file_cluster_bytes.map(|size| size.0),
         }
     }
 }
@@ -2706,6 +2719,20 @@ mod tests {
         let off = read(r#"{"evolveSchema":false}"#);
         assert!(off.to_plan(true).auto_create && !off.to_plan(true).evolve_schema);
         assert_eq!(serde_json::to_string(&off).unwrap(), r#"{"evolveSchema":false}"#);
+    }
+
+    #[test]
+    fn a_sorted_file_cluster_size_is_read_as_any_size_and_written_only_when_set() {
+        let read = |json: &str| serde_json::from_str::<TableChangesDto>(json);
+        assert_eq!(read("{}").unwrap().to_plan(true).sorted_file_cluster_bytes, None);
+        let set = read(r#"{"sortedFileClusterBytes":4294967296}"#).unwrap();
+        assert_eq!(set, read(r#"{"sortedFileClusterBytes":"4 GiB"}"#).unwrap());
+        assert_eq!(set.to_plan(true).sorted_file_cluster_bytes, Some(4 << 30));
+        assert_eq!(
+            serde_json::to_string(&set).unwrap(),
+            r#"{"sortedFileClusterBytes":"4 GiB"}"#
+        );
+        assert!(read(r#"{"sortedFileClusterBytes":"4 lots"}"#).is_err());
     }
 
     /// A postgres source as an earlier build stored it: every field it has, in the order it writes them.
