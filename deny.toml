@@ -17,6 +17,8 @@ ignore = [
     # 2026-12-05: paste is unmaintained. Only parquet 58, through iceberg in the tests, brings it; it leaves when
     # iceberg moves to parquet 60.
     { id = "RUSTSEC-2024-0436", reason = "paste unmaintained; parquet 58, through iceberg in the tests, needs it" },
+    # 2026-12-25: chrono-tz is unmaintained, as chrono is. Only delta_kernel, in the tests, brings it.
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz and chrono are unmaintained; delta_kernel, in the tests, needs chrono-tz" },
 ]
 
 [licenses]

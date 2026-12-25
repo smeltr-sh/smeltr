@@ -381,9 +381,9 @@ pub struct DomainMetadata {
 pub struct Sidecar {
     pub(crate) path: String,
     pub(crate) size_in_bytes: i64,
-    modification_time: i64,
+    pub(crate) modification_time: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    tags: Option<BTreeMap<String, String>>,
+    pub(crate) tags: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -566,22 +566,12 @@ pub(crate) struct Checkpoint {
 #[derive(Debug)]
 pub(crate) struct Since {
     /// Every action since the last checkpoint; none when `spilled`.
-    pub(crate) actions: Vec<SinceAction>,
+    pub(crate) actions: Vec<FileAction>,
     /// The bytes of `actions`, counted on the destination's account.
     held: MemoryGrant,
-    /// Whether the actions were let go, as they came to more than [`MAX_HELD_BYTES`] or to more than the destination's
-    /// memory could hold; the next checkpoint then reads them from the commits again.
+    /// Whether the actions were let go: nothing here needs them, or they came to more than [`MAX_HELD_BYTES`] or to
+    /// more than the account's memory could hold. What needs them then reads them from the commits again.
     pub(crate) spilled: bool,
-    /// For each commit since the last checkpoint, in commit order, whether this writer made it; kept when `spilled`.
-    ours: Vec<bool>,
-}
-
-/// A file action since the last checkpoint.
-#[derive(Debug)]
-pub(crate) struct SinceAction {
-    pub(crate) action: FileAction,
-    /// Whether this writer's commit made it.
-    pub(crate) ours: bool,
 }
 
 impl Since {
@@ -591,49 +581,44 @@ impl Since {
             actions: Vec::new(),
             held: log.grant(),
             spilled: false,
-            ours: Vec::new(),
         }
     }
 
-    /// Takes one commit's file actions. `ours` when this writer made the commit: then each adds a file of its own, new
-    /// to the table, and no earlier action is touched.
-    fn take(&mut self, actions: Vec<FileAction>, ours: bool) {
-        self.ours.push(ours);
+    /// Takes one commit's file actions.
+    fn take(&mut self, actions: Vec<FileAction>) {
         if self.spilled {
             return;
         }
-        let each = |a: &FileAction| a.key.len() + a.json.get().len() + size_of::<SinceAction>();
+        let each = |a: &FileAction| a.key.len() + a.json.get().len() + size_of::<FileAction>();
         let bytes = actions.iter().map(each).sum::<usize>();
-        self.actions
-            .extend(actions.into_iter().map(|action| SinceAction { action, ours }));
+        self.actions.extend(actions);
         if self.held.bytes() + bytes > MAX_HELD_BYTES || self.held.take_more(bytes).is_err() {
             self.let_go();
         }
     }
 
-    /// Lets go of the actions and their bytes and sets `spilled`, so the next checkpoint reads them from the commits
-    /// again.
-    fn let_go(&mut self) {
+    /// Lets go of the actions and their bytes and sets `spilled`, so no later commit's are held.
+    pub(crate) fn let_go(&mut self) {
         self.spilled = true;
         self.actions = Vec::new();
         drop(self.held.split(self.held.bytes()));
     }
 }
 
-/// Gives `each` every file action since `snapshot`'s checkpoint, in commit order, with whether this writer's commit
-/// made it: from `snapshot.since`, or from the commits read again when `snapshot.since` spilled.
+/// Gives `each` every file action since `snapshot`'s checkpoint, in commit order: from `snapshot.since`, or
+/// from the commits read again when `snapshot.since` spilled.
 pub(crate) fn each_since(
     log: &Log,
     snapshot: &Snapshot,
-    mut each: impl FnMut(&FileAction, bool) -> Result<(), String>,
+    mut each: impl FnMut(&FileAction) -> Result<(), String>,
 ) -> Result<(), String> {
     if !snapshot.since.spilled {
-        return snapshot.since.actions.iter().try_for_each(|a| each(&a.action, a.ours));
+        return snapshot.since.actions.iter().try_for_each(each);
     }
     let first = snapshot.checkpoint.as_ref().map_or(0, |c| c.version + 1);
-    for (version, &ours) in (first..).zip(&snapshot.since.ours) {
+    for version in first..=snapshot.version {
         let found = log.lines(&commit_name(version), |line| match Action::parse(line)? {
-            Action::File(f) => each(&f, ours),
+            Action::File(f) => each(&f),
             _ => Ok(()),
         })?;
         if !found {
@@ -677,8 +662,8 @@ impl Snapshot {
             .map_err(|e| format!("the table's domain {name} does not read: {e}"))
     }
 
-    /// The table as the log has it now, its commits read from the last checkpoint on; None when it has no commit.
-    /// Commits carrying `app_id`'s transaction are taken as this writer's.
+    /// The table as the log has it now, its commits read from the last checkpoint on, for the application `app_id`; None
+    /// when it has no commit.
     pub(crate) fn load(log: &Log, app_id: &str) -> Result<Option<Snapshot>, String> {
         Snapshot::load_at(log, app_id, i64::MAX)
     }
@@ -704,13 +689,11 @@ impl Snapshot {
                     ));
                 }
                 let mut actions = Vec::new();
-                if !log.lines(&commit_name(0), |line| {
-                    state.apply(Action::parse(line)?, &mut actions, app_id)
-                })? {
+                if !log.lines(&commit_name(0), |line| state.apply(Action::parse(line)?, &mut actions))? {
                     return Err("the log lists commit 0, which reads as missing".to_string());
                 }
                 let mut since = Since::new(log);
-                since.take(actions, state.ours);
+                since.take(actions);
                 state.into_snapshot(0, None, since, app_id)?
             }
             Some((version, files)) => {
@@ -754,8 +737,11 @@ impl Snapshot {
         // Cleanup deleted the next commit once a later checkpoint held it: writing that commit again would put a
         // second commit in the gap, and no reader reads it.
         if !checkpoints(log, Some(self.version), i64::MAX)?.is_empty() {
-            let behind = self.version;
+            let (behind, spilled) = (self.version, self.since.spilled);
             *self = Snapshot::load(log, &self.app_id)?.ok_or("the table is gone")?;
+            if spilled {
+                self.since.let_go();
+            }
             read += usize::try_from(self.version - behind).map_err(|e| e.to_string())?;
         }
         Ok(read)
@@ -784,7 +770,7 @@ impl Snapshot {
         };
         let mut actions = Vec::new();
         let read = log.lines(&commit_name(version), |line| {
-            state.apply(Action::parse(line)?, &mut actions, &self.app_id)
+            state.apply(Action::parse(line)?, &mut actions)
         });
         self.txns = std::mem::take(&mut state.txns);
         self.domains = std::mem::take(&mut state.domains);
@@ -801,7 +787,7 @@ impl Snapshot {
             self.metadata = m;
         }
         self.in_commit_timestamp = state.in_commit_timestamp;
-        self.since.take(actions, state.ours);
+        self.since.take(actions);
         self.version = version;
         Ok(true)
     }
@@ -828,7 +814,7 @@ impl Snapshot {
                 Action::Sidecar(_) | Action::CheckpointMetadata(_) | Action::Other => {}
             }
         }
-        self.since.take(files, true);
+        self.since.take(files);
         self.version += 1;
     }
 
@@ -851,40 +837,6 @@ impl Snapshot {
     /// This writer's last transaction the table holds.
     pub(crate) fn our_version(&self) -> Option<i64> {
         self.txns.get(&self.app_id).map(|t| t.version)
-    }
-
-    /// Takes `checkpoint`, written at this version, as the last.
-    pub(crate) fn checkpointed(&mut self, checkpoint: Checkpoint) {
-        self.checkpoint = Some(checkpoint);
-        self.since.let_go();
-        self.since.spilled = false;
-        self.since.ours.clear();
-    }
-
-    /// Reads the table again from the newest checkpoint in the log before this version, when another writer wrote
-    /// one after the last this snapshot holds, so the next checkpoint is written from it and not from an older one.
-    /// Gives whether this version is still to be checkpointed: false when the log has a checkpoint at it or after.
-    pub(crate) fn rebase(&mut self, log: &Log) -> Result<bool, String> {
-        let after = self.checkpoint.as_ref().map(|c| c.version);
-        let Some((version, files)) = newest(checkpoints(log, after, self.version)?) else {
-            return Ok(true);
-        };
-        if version >= self.version {
-            return Ok(false);
-        }
-        let mut state = State::default();
-        let checkpoint = read_checkpoint(log, version, files, &mut state)?;
-        let mut snapshot = state.into_snapshot(checkpoint.version, Some(checkpoint), Since::new(log), &self.app_id)?;
-        while snapshot.version < self.version {
-            if !snapshot.read_next(log)? {
-                return Err(format!(
-                    "the log has no commit {}, which it had before",
-                    snapshot.version + 1
-                ));
-            }
-        }
-        *self = snapshot;
-        Ok(true)
     }
 }
 
@@ -910,6 +862,15 @@ fn checkpoints(log: &Log, after: Option<i64>, through: i64) -> Result<Vec<(Name,
     Ok(found)
 }
 
+/// Calls `each` with every sidecar a checkpoint in the log names.
+pub(crate) fn each_sidecar(log: &Log, mut each: impl FnMut(Sidecar) -> Result<(), String>) -> Result<(), String> {
+    for (_, entry) in checkpoints(log, None, i64::MAX)? {
+        let checkpoint = read_checkpoint(log, 0, vec![entry], &mut State::default())?;
+        checkpoint.sidecars.into_iter().try_for_each(&mut each)?;
+    }
+    Ok(())
+}
+
 /// What reading a checkpoint or a commit gathers.
 #[derive(Default)]
 struct State {
@@ -920,8 +881,6 @@ struct State {
     sidecar_list: Vec<Sidecar>,
     /// A sidecar or checkpointMetadata action was read.
     sidecars: bool,
-    /// A transaction of this writer's was read.
-    ours: bool,
     in_commit_timestamp: Option<i64>,
 }
 
@@ -949,12 +908,11 @@ impl State {
         })
     }
 
-    fn apply(&mut self, action: Action, files: &mut Vec<FileAction>, app_id: &str) -> Result<(), String> {
+    fn apply(&mut self, action: Action, files: &mut Vec<FileAction>) -> Result<(), String> {
         match action {
             Action::Protocol(p) => self.protocol = Some(p),
             Action::Metadata(m) => self.metadata = Some(*m),
             Action::Txn(t) => {
-                self.ours |= t.app_id == app_id;
                 self.txns.insert(t.app_id.clone(), t);
             }
             Action::Domain(d) if d.removed => {
@@ -1119,11 +1077,11 @@ fn read_checkpoint(log: &Log, version: i64, files: Vec<Entry>, state: &mut State
             log.lines(&file.name, |line| match Action::parse(line)? {
                 // A checkpoint's file actions are read when the next is written, not here.
                 Action::File(_) => Ok(()),
-                action => state.apply(action, &mut ignored, ""),
+                action => state.apply(action, &mut ignored),
             })?;
         } else {
             for action in checkpoint::top_level(log, &file.name, file.size)? {
-                state.apply(action, &mut ignored, "")?;
+                state.apply(action, &mut ignored)?;
             }
         }
     }
@@ -1184,7 +1142,7 @@ mod tests {
             panic!()
         };
 
-        since.take(vec![action], false);
+        since.take(vec![action]);
 
         assert!(since.spilled && since.actions.is_empty());
         assert_eq!(account.held(), 0);
@@ -1531,7 +1489,7 @@ mod tests {
         assert_eq!(s.txns["other"].version, 1);
         // The checkpoint's own add is not among the commits since it.
         assert_eq!(s.since.actions.len(), 1);
-        assert_eq!(s.since.actions[0].action.key, "x");
+        assert_eq!(s.since.actions[0].key, "x");
     }
 
     #[test]
@@ -1583,7 +1541,7 @@ mod tests {
     }
 
     #[test]
-    fn since_holds_each_file_action_with_whether_this_writer_made_it() {
+    fn since_holds_each_file_action_in_commit_order() {
         let log = new_log();
         commit(&log, 0, &[protocol(3), metadata("m"), add("mine0"), txn(APP, 1)]);
         commit(&log, 1, &[add("a"), remove("b")]);
@@ -1591,22 +1549,8 @@ mod tests {
         commit(&log, 3, &[remove("a"), txn("other", 1)]);
         let s = load(&log);
         assert!(!s.since.spilled);
-        let since: Vec<_> = s
-            .since
-            .actions
-            .iter()
-            .map(|a| (a.action.key.as_str(), a.ours))
-            .collect();
-        assert_eq!(
-            since,
-            [
-                ("mine0", true),
-                ("a", false),
-                ("b", false),
-                ("mine2", true),
-                ("a", false)
-            ]
-        );
+        let since: Vec<_> = s.since.actions.iter().map(|a| a.key.as_str()).collect();
+        assert_eq!(since, ["mine0", "a", "b", "mine2", "a"]);
         assert_eq!(s.our_version(), Some(2));
     }
 
@@ -1623,7 +1567,7 @@ mod tests {
         assert_eq!(s.version, 2);
         assert_eq!(s.metadata.id, "later");
         assert!(s.domains.contains_key("d"));
-        assert_eq!(s.since.actions[0].action.key, "a");
+        assert_eq!(s.since.actions[0].key, "a");
     }
 
     #[test]
@@ -1650,6 +1594,5 @@ mod tests {
         assert_eq!(s.metadata.id, "new");
         assert!(s.domains.contains_key("d"));
         assert_eq!(s.since.actions.len(), 1);
-        assert!(s.since.actions[0].ours);
     }
 }

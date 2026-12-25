@@ -135,9 +135,9 @@
       "part": "Table maintenance",
       "kinds": ["iceberg", "delta"],
       "least": "none",
-      "most": "half of the shared memory for destinations",
+      "most": "the [shared memory for table maintenance](#share-memory)",
       "each": "worker with a destination that has maintain table on",
-      "what": "The table files that maintenance reads and rewrites. Destinations cannot use this half, even while the worker maintains no table."
+      "what": "The table files that maintenance reads and rewrites. Destinations cannot use this memory, even while the worker maintains no table."
     }
   ]
 }

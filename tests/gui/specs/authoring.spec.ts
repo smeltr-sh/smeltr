@@ -403,6 +403,32 @@ test('A1: a viewer captures a deployed source from the map and downloads it', as
   await expect(viewer.locator('.tile', { hasText: 'unrouted' })).toContainText('3');
 });
 
+// A1, an author with unsaved edits in one pipeline opens another: the edits are not offered there, and are back when
+// they return.
+test('A1: unsaved edits stay with their pipeline when another is opened', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  for (const id of ['tidy', 'sort'])
+    await api.put(`/api/areas/shared/pipelines/${id}${ON}`, { id, name: id, steps: [] });
+  await goto(admin, leader, '#/build/pipelines/tidy');
+  const name = admin.getByRole('textbox', { name: 'pipeline name' });
+  await expect(name).toHaveValue('tidy');
+  await name.fill('mine');
+  const unsaved = admin.getByRole('button', { name: /Unsaved/ });
+  await expect(unsaved).toContainText('mine');
+
+  await goto(admin, leader, '#/build/pipelines/sort');
+  await expect(name).toHaveValue('sort');
+  await settled(admin);
+  await expect(admin.getByRole('button', { name: 'Bring my edits back' })).toBeHidden();
+  await expect(unsaved).not.toContainText('mine, mine');
+
+  await admin.goBack();
+  await expect(name).toHaveValue('mine');
+});
+
 // A1, an author follows a link from a new pipeline to a saved one, and goes back before the saved one has loaded.
 test('A1: a pipeline that answers late leaves the new one gone back to as it was', async ({
   admin,
