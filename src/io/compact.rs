@@ -865,6 +865,9 @@ impl Rewrite<'_> {
                     live,
                     footer,
                 });
+                if opened.len() >= 2 && needed + input.unheld() > room() {
+                    break;
+                }
             }
             needed += input.unheld();
             live_bytes += input.live_bytes();
@@ -2591,6 +2594,47 @@ mod tests {
             [2, 3, 5],
             "four would rewrite the cluster of five for three files"
         );
+    }
+
+    #[test]
+    fn a_merge_leaves_out_a_cluster_whose_footers_do_not_fit_in_memory() {
+        let objects = Objects {
+            memory: crate::memory_bank::MemoryBank::new(16 << 20).open(0),
+            ..objects()
+        };
+        let schema = Arc::new(ArrowSchema::new(
+            (0..100).map(|c| longs(&format!("c{c}"))).collect::<Vec<_>>(),
+        ));
+        let column = Arc::new(Int64Array::from(vec![1])) as ArrayRef;
+        let row = RecordBatch::try_new(schema.clone(), vec![column; 100]).unwrap();
+        let file = put(&objects, "t/wide.parquet", &row);
+        let rewrite = Rewrite {
+            objects: &objects,
+            beside: &file.path,
+            schema: &schema,
+            by: &By::Name {
+                initial: HashMap::new(),
+            },
+            order: &crate::io::sort::tests::ascending(1, &["c0"]),
+            in_order: true,
+            target: TARGET,
+            cluster_bytes: u64::MAX,
+            subject: "lake",
+        };
+        let codec = crate::io::settings::Compression::Snappy.into();
+        let row_groups = RowGroups {
+            bytes: 1 << 20,
+            uncompressed: false,
+        };
+        let writer = FileWriter::of_table(schema.clone(), &codec, &[], None, row_groups);
+        let inputs = [1, 1, 1000].map(|files| {
+            let cluster = (0..files).map(|_| (copy(&file), (|_| Ok(None)) as Kept));
+            Ok(cluster.collect())
+        });
+        let merge = rewrite.open(inputs.into_iter(), &writer).unwrap();
+        assert_eq!(merge.opened.len(), 2);
+        let short = merge.short.expect("the merge ran short of memory");
+        assert!(short.needs > short.has, "{short:?}");
     }
 
     #[test]
