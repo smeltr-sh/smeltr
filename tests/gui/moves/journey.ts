@@ -1894,7 +1894,7 @@ const writeInto: Move = {
     // An object of its own, or the record again: never the one it writes into now, which leaves nothing to save.
     const into = (await box.inputValue()) !== '$' && rng.chance(4) ? '$' : `o${world.made++}`;
     await box.fill(into);
-    await expect(parser).toContainText(into === '$' ? /as JSON( \(|$)/ : `as JSON into ${into}`);
+    await expect(parser).toContainText(into === '$' ? /as JSON( \(|\s*$)/ : `as JSON into ${into}`);
     await save(j, () => expect(page.getByText('Saved.')).toBeVisible());
     await editingIsSaved(j);
     const truth = await j.truth();
@@ -1959,14 +1959,7 @@ const admitSenders: Move = {
     const bytes = Array.from({ length: 32 }, () => rng.below(256).toString(16).padStart(2, '0'));
     const fingerprint = `sha-256:${bytes.join(':').toUpperCase()}`;
     await goto(page, leader, '#/build/sources');
-    // After add-receiver the receiver's fields are already showing, and a click on its settings would close them.
-    if (
-      !(await page
-        .getByRole('spinbutton', { name: /^port\b/ })
-        .last()
-        .isVisible())
-    )
-      await openSettings(page, id);
+    await openSettings(page, id);
     const tls = page.getByRole('button', { name: /^TLS\b/ }).last();
     if ((await tls.getAttribute('aria-expanded')) === 'false') await tls.click();
     await page
@@ -2939,7 +2932,7 @@ const saveOutputSample: Move = {
       records.length,
     );
     const set = world.editing.steps
-      .filter((s) => s.startsWith(`${pipeline}:`))
+      .filter((s) => s.startsWith(`${pipeline}:journey_`))
       .map((s) => s.slice(pipeline.length + 1));
     records.forEach((record, i) => {
       for (const field of ownFields(record))
