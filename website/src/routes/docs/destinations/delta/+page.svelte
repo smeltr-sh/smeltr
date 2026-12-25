@@ -288,6 +288,10 @@
       <strong>Deleted rows.</strong> The daily check also rewrites any file, whatever its size, with more
       than 5% of its rows deleted.
     </li>
+    <li>
+      <strong>Files that another tool clustered.</strong> Run that tool's own compaction for these files.
+      Smeltr does not rewrite them, even if they are small or have deleted rows.
+    </li>
   </ul>
   <p>
     A partition can still contain several files after compaction. Smeltr can finish the remaining
@@ -374,8 +378,15 @@
       value for that column, so sorting by it does not help a query engine skip files.
     </li>
     <li>
-      A sort order has no effect on a table that uses liquid clustering. Smeltr does not sort the
-      files it writes to that table.
+      Before you name a sort order for a table that Smeltr will create without
+      <code>partitionBy</code>, check every other tool that writes to the table. Each must support
+      Delta's <code>clustering</code> and <code>domainMetadata</code> writer features. Smeltr
+      creates a <a href="https://docs.delta.io/delta-clustering/">clustered table</a>, and the sort
+      order's columns are its clustering columns.
+    </li>
+    <li>
+      If you run Spark's <code>OPTIMIZE</code> on that table, name 9 sort columns or fewer. In Delta
+      Lake 4.0.0, <code>OPTIMIZE</code> fails on a table clustered by 10 or more columns.
     </li>
   </ul>
   <p>
@@ -403,12 +414,22 @@
       A table keeps the first sort order it gets, even if another pipeline or the destination names
       a different one.
     </li>
+    <li>
+      If a table uses liquid clustering, Smeltr sorts its files by the table's clustering columns,
+      whatever sort order a pipeline or the destination names.
+    </li>
     <li>Each column is sorted from low to high, with nulls first.</li>
   </ul>
   <p>
-    Smeltr never changes a sort order that a table already has. To change it, keep
-    <code>evolveSchema</code> on and follow these steps in order. A pipeline or destination that still
-    names the old columns can set the old order again.
+    Smeltr never changes a sort order that a table already has. If the table uses liquid clustering,
+    change its clustering columns in your query engine. In Spark, use
+    <a href="https://docs.delta.io/delta-clustering/#change-clustering-columns"
+      ><code>ALTER TABLE … CLUSTER BY</code></a
+    >.
+  </p>
+  <p>
+    For any other table, keep <code>evolveSchema</code> on and follow these steps in order. A pipeline
+    or destination that still names the old columns can set the old order again.
   </p>
   <ol>
     <li>
