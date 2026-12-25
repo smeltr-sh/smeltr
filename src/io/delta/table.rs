@@ -30,7 +30,9 @@ use serde_json::{Map, Value, json};
 
 use super::checkpoint;
 use super::identity::{self, Identity, Sequences};
-use super::log::{Action, DomainMetadata, Format, Log, Metadata, Protocol, Snapshot, Txn, commit_name, line, uuid};
+use super::log::{
+    Action, DomainMetadata, Format, Log, Metadata, Protocol, Since, Snapshot, Txn, commit_name, line, uuid,
+};
 use super::schema::{self, Defaulted, Mapping, StructField, StructType, Type, Variants};
 use super::source::{needs, supported};
 use super::unity::{Operation, UnityCatalog};
@@ -203,7 +205,7 @@ fn target(
         options: config.compression.into(),
         file_bytes: config.max_object_bytes,
     });
-    committer.list().map_err(refused)?;
+    committer.list();
     let committer = Arc::new(Mutex::new(committer));
     let reopen: Reopen = Box::new({
         let (table, record, config) = (committer.clone(), record.clone(), config.clone());
@@ -598,11 +600,12 @@ impl DeltaCommitter {
         *self = DeltaCommitter::open(log, root, partition_by, &self.record, &self.other_keys, self.changes)
             .map_err(|e| e.to_string())?;
         self.rewrites = rewrites;
-        self.list()
+        self.list();
+        Ok(())
     }
 
     /// Lists the table for this worker to maintain.
-    fn list(&mut self) -> Result<(), String> {
+    fn list(&mut self) {
         let maintainer = DeltaMaintainer {
             log: self.log.clone(),
             root: self.root.clone(),
@@ -615,7 +618,6 @@ impl DeltaCommitter {
             place: self.root.uri(""),
         };
         self.maintained = Some(Listed::new(key, Box::new(maintainer)));
-        Ok(())
     }
 
     /// Reads the commits since, and notes whether the files this destination writes still fit the table.
@@ -835,8 +837,7 @@ impl DeltaMaintainer {
         *fit = self.read()?;
         if checkpoint::due(&fit.snapshot) {
             fit.snapshot.checkpoint = Some(checkpoint::write(&self.log, &fit.snapshot)?);
-            // They are in the checkpoint now.
-            fit.snapshot.since.let_go();
+            fit.snapshot.since = Since::new(&self.log);
         }
         Ok(())
     }
@@ -844,7 +845,11 @@ impl DeltaMaintainer {
 
 impl Maintain for DeltaMaintainer {
     fn maintain(&mut self, maintenance: Maintenance, memory: &Arc<MemoryAccount>) {
-        self.log.charge_to(memory);
+        // When no destination on this worker maintains its table, maintenance has no memory of its own. A checkpoint then
+        // takes its memory from the destination.
+        if self.maintain_table {
+            self.log.charge_to(memory);
+        }
         let subject = self.log.subject().to_string();
         let kept = self.kept.take().filter(|_| maintenance == Maintenance::EveryMinute);
         let read = match kept {
@@ -861,7 +866,7 @@ impl Maintain for DeltaMaintainer {
         if checkpoint::due(&fit.snapshot)
             && let Err(why) = self.checkpoint(&mut fit)
         {
-            tracing::warn!(name: "checkpoint_failed", target: "destinations", destination = subject, error = %why, version = fit.snapshot.version, "a Delta table could not be checkpointed, so its log is read whole until a checkpoint lands: the worker tries again at its next run");
+            tracing::warn!(name: "checkpoint_failed", target: "destinations", destination = subject, error = %why, version = fit.snapshot.version, "a Delta table could not be checkpointed, so its log is read whole until a checkpoint is written: the worker tries again at its next run");
         }
         if self.maintain_table && maintenance != Maintenance::EveryMinute {
             self.clean_and_compact(&mut fit, maintenance);
@@ -1634,7 +1639,7 @@ mod tests {
                 options: crate::io::settings::Compression::Snappy.into(),
                 file_bytes: 1 << 20,
             });
-            committer.list().map_err(IoError::rejected)?;
+            committer.list();
             Ok(committer)
         }
 
@@ -3200,9 +3205,10 @@ mod tests {
     #[test]
     fn the_assigned_worker_writes_a_due_checkpoint_within_a_minute_and_no_commit_does() {
         let (table, mut committer, checkpoints) = checkpointed_every_other();
-        let memory = crate::memory_bank::ample();
+        // The table is assigned for its checkpoints even when no destination on the worker maintains its table, and
+        // maintenance then has no memory.
+        let memory = crate::memory_bank::MemoryBank::new(0).open(0);
         let mut maintainer = maintainer(&committer);
-        // The table is assigned for its checkpoints even when the destination does not maintain it.
         maintainer.maintain_table = false;
         let commit = |committer: &mut DeltaCommitter| {
             committer.commit(&[file(committer, &[], &[], None)]).unwrap();
@@ -3251,6 +3257,22 @@ mod tests {
         refuse.store(false, std::sync::atomic::Ordering::Relaxed);
         maintainer.maintain(Maintenance::EveryMinute, &memory);
         assert_eq!(checkpoints(&table), [2]);
+    }
+
+    /// Compaction reads the commits since the checkpoint before each of its own, so a run holds them.
+    #[test]
+    fn a_run_that_writes_a_checkpoint_holds_the_file_actions_of_the_commits_after_it() {
+        let (_, mut committer, _) = checkpointed_every_other();
+        let maintainer = maintainer(&committer);
+        committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
+        let mut fit = maintainer.read().unwrap();
+        maintainer.checkpoint(&mut fit).unwrap();
+        committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
+
+        fit.advance(&maintainer.log).unwrap();
+
+        assert_eq!(fit.snapshot.checkpoint.as_ref().map(|c| c.version), Some(2));
+        assert_eq!(fit.snapshot.since.actions.len(), 1);
     }
 
     #[test]

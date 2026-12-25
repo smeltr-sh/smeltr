@@ -241,6 +241,7 @@ const COVERED: &[&str] = &[
     "open refused",
     "restart",
     "checkpoint checked",
+    "checkpoint by maintenance",
     "V2 checkpoint checked",
     "sidecar in two checkpoints",
     "named sidecar kept",
@@ -1746,12 +1747,15 @@ fn run(seed: u64) -> Result<(), String> {
 impl Run {
     /// Runs maintenance on the table once, as the assigned worker does every day, every hour and every minute.
     fn maintain(&mut self) -> Result<(), String> {
-        let before = self.latest();
+        let (before, checked) = (self.latest(), self.checked.len());
         let maintenance = *(self.rng).pick(&[Maintenance::Daily, Maintenance::Hourly, Maintenance::EveryMinute]);
         crate::io::table::maintain_now(maintenance, &crate::memory_bank::ample());
         self.harvest()?;
         if self.latest() > before {
             reach("files compacted");
+        }
+        if self.checked.len() > checked {
+            reach("checkpoint by maintenance");
         }
         Ok(())
     }
