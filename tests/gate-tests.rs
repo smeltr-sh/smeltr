@@ -5575,7 +5575,7 @@ fn fleet_examples() -> Vec<(String, serde_json::Value)> {
     assert_eq!(reporting_worker(&on.leader, &on.op, streams)(), 200);
     // While the leader reads a new deployment, it answers with the warnings of the one before.
     let warnings = || on.call("GET", "/api/warnings", None).to_string();
-    eventually("the unrouted stream's warning", || warnings().contains("streamUnrouted"));
+    eventually("the warning", || warnings().contains("streamUnrouted"));
     for name in [
         "GET /api/areas/{area}/sources/{id}/chart",
         "GET /api/areas/{area}/sources/{id}/senders/chart",
