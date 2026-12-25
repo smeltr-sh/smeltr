@@ -614,7 +614,7 @@
             "prs": [1799]
           },
           {
-            "text": "If you chose a certificate other than the leader's own, and the encryption key was lost, Admin → System → Leader certificate now shows what to do after you regenerate the key. It says which certificate the leader cannot serve, and tells you to choose another. Before, the page said that the key was missing until you restarted the leader.",
+            "text": "If you chose a certificate other than the leader's own, and the leader started without the encryption key, Admin → System → Leader certificate now shows what to do after you regenerate the key. It says which certificate the leader cannot serve, and tells you to choose another. Before, the page said that the key was missing until you restarted the leader.",
             "prs": [1971]
           },
           {

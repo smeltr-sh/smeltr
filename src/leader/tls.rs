@@ -299,8 +299,9 @@ fn temporary(dir: &Path) -> Option<Temporary> {
     with_held(dir, |held| held.stand_in.as_ref()?.temporary.clone())
 }
 
-/// What an admin is told while the list entry this leader serves is not what its socket presents, since the start
-/// that found it could not serve it: why, and what to do. Cleared by the next replacement of what is served.
+/// What an admin is told while the socket presents a stand-in for the list entry named to be served: why, and what to
+/// do. Set by a start ([`ensure`]). A renewal ([`choose_again`]) sets it again or clears it, and the next replacement
+/// of what is served clears it.
 pub fn unserved(dir: &Path) -> Option<String> {
     with_held(dir, |held| Some(held.stand_in.as_ref()?.why.clone()))
 }
