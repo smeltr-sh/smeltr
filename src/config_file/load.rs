@@ -2578,6 +2578,12 @@ mod tests {
             level("parquetGzipLevel", Gzip, Parquet),
             level("parquetZstdLevel", Zstd, Parquet),
             (
+                "templatePriority",
+                0,
+                Some(u32::MAX.into()),
+                crate::io::settings::DataStreams::DEFAULT_PRIORITY.into(),
+            ),
+            (
                 "maxBulkBytes",
                 Bulk::MIN as u64,
                 Some(Bulk::MAX as u64),

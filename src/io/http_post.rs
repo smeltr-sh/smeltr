@@ -271,6 +271,7 @@ mod tests {
                     payload,
                     placement: None,
                     doc_id: None,
+                    record_of: None,
                 };
                 assert_eq!(post.held(row), held_by_item(&post, row), "{body:?} {}", payload.len());
             }
