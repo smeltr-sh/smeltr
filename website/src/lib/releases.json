@@ -60,15 +60,15 @@
           },
           {
             "text": "If you have a Delta destination, check before you upgrade that every tool that reads its table can read checkpoints compressed with zstd. If one cannot, set `delta.parquet.compression.codec` to `snappy` on the table. New data files then use snappy too. New checkpoints now have the same codec as the table's new data files, which is zstd by default. Before, every checkpoint used snappy.",
-            "prs": []
+            "prs": [1978]
           },
           {
             "text": "If a Delta table sets `delta.parquet.format.version`, check the value before you upgrade. If it is neither `1.0.0` nor a version 2, such as `2.12.0`, correct or remove it. The destination now refuses a table with any other value. If it is a version 2, check that every tool that reads the table supports version 2 data pages, because new files now use them. Before, the destination ignored the property.",
-            "prs": []
+            "prs": [1978]
           },
           {
             "text": "If a Delta table sets `delta.parquet.compression.codec` or `delta.writePartitionColumnsToParquet`, check before you upgrade that every tool that reads the table can read files written that way. The destination now follows both properties. Before, it ignored them.",
-            "prs": []
+            "prs": [1978]
           },
           {
             "text": "Upgrade the leader and its workers together if you run S3 listing, GCS listing, Azure Blob listing, SFTP, HTTP API, Okta System Log, PostgreSQL or MySQL sources. A source of these types is not read while it is assigned to a worker whose release differs from the leader's. It is read again once that worker and the leader both run 1.5.1.",
@@ -294,7 +294,7 @@
           },
           {
             "text": "A Delta destination now follows three table properties that set how new data files are written. `delta.parquet.compression.codec` sets the codec, and wins over the destination's `compression`. `delta.parquet.format.version` sets the version of the Parquet data pages. Both also apply to checkpoints. Set `delta.writePartitionColumnsToParquet` to `false` to leave the partition columns out of data files. Before, the destination ignored all three.",
-            "prs": []
+            "prs": [1978]
           },
           {
             "text": "An Iceberg destination now follows the table's `write.parquet.row-group-size-track-uncompressed` property. To limit the size of each row group before compression, set it to `true`. The destination then ends a row group when its rows reach `write.parquet.row-group-size-bytes` before compression. Otherwise, it counts them after compression. Before, the destination ignored `write.parquet.row-group-size-track-uncompressed`.",
