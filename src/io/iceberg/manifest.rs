@@ -487,7 +487,7 @@ fn truncate_string_lower(s: &str, length: usize) -> String {
 }
 
 /// The least string of at most `length` code points that is not below `s`, or `None` when there is none.
-pub(crate) fn truncate_string_upper(s: &str, length: usize) -> Option<String> {
+fn truncate_string_upper(s: &str, length: usize) -> Option<String> {
     let mut prefix: Vec<char> = s.chars().take(length.saturating_add(1)).collect();
     if prefix.len() <= length {
         return Some(s.to_string());
