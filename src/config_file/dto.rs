@@ -1738,8 +1738,8 @@ pub(crate) enum OtherKeysDto {
 /// What a table destination may change of its table: `autoCreate`, create it when missing, and `evolveSchema`, add a
 /// column for each field of the record that the table lacks, the sort order its rows name, and for Iceberg the bloom
 /// filters they name. Each is on unless the config sets it to `false`, and the config names it only then. Each
-/// destination has a `maintainTable` of its own, because their defaults differ. `sortedFileClusterBytes` is how much
-/// sorted data one merge of table maintenance takes.
+/// destination has a `maintainTable` of its own, because their defaults differ. `sortedFileClusterBytes` is the size
+/// of a sorted file cluster.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TableChangesDto {
@@ -1751,7 +1751,7 @@ pub(crate) struct TableChangesDto {
     sorted_file_cluster_bytes: Option<SortedFileClusterBytes>,
 }
 
-/// How much sorted data one merge takes.
+/// The size of a sorted file cluster.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(transparent)]
 struct SortedFileClusterBytes(

@@ -789,8 +789,7 @@ pub struct TableChanges {
     /// Whether the destination removes what the table no longer needs: an Iceberg table's old snapshots, a Delta
     /// table's old log entries, and either table's orphan files.
     pub maintain_table: bool,
-    /// How much sorted data one merge of a compaction takes, as far as memory allows. When None, the worker sizes it to
-    /// its memory.
+    /// The size of a sorted file cluster, or None for the default (`compact::cluster_bytes`).
     pub sorted_file_cluster_bytes: Option<usize>,
 }
 

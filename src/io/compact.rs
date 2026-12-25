@@ -251,9 +251,12 @@ pub(crate) fn run<T, F, A>(
                 done.push(commit(table, std::mem::take(&mut batch)));
                 bytes = 0;
             }
-            // A cluster left over alone waits for the next run.
-            if group.len() == 1 && !group[0].iter().any(&worn) {
-                break;
+            // A cluster left over alone waits for the next run, except its worn files.
+            if group.len() == 1 {
+                group[0].retain(&worn);
+                if group[0].is_empty() {
+                    break;
+                }
             }
         }
     }
@@ -1336,6 +1339,22 @@ mod tests {
             (Ok(2), vec![vec![vec!["a1", "a2"], vec!["a3", "a4"]]]),
             "a5 waits for the next run"
         );
+        let left = vec![vec!["a1"], vec!["a2"], vec!["b1", "worn", "b2"]];
+        let mut taken: Vec<Vec<&str>> = Vec::new();
+        let rewrite = |_: &mut _, group: &[Cluster<&str>]| {
+            Ok(Rewritten {
+                files: vec![()],
+                bytes: 40,
+                inputs: group.len().min(2),
+                short: None,
+            })
+        };
+        let commit = |taken: &mut Vec<Vec<&str>>, batch: Vec<Replacement<&'static str, ()>>| {
+            taken.extend(batch.into_iter().map(|made| made.replaced));
+            Ok(0)
+        };
+        run(&mut taken, vec![left], 100, |file| *file == "worn", rewrite, commit).unwrap();
+        assert_eq!(taken, [vec!["a1", "a2"], vec!["worn"]], "the rest of its cluster waits");
         assert_eq!(
             run_of(&[&["a1", "a2", "worn"]], 2),
             (Ok(2), vec![vec![vec!["a1", "a2"], vec!["worn"]]])

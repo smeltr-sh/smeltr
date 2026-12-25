@@ -210,18 +210,19 @@ everything smaller together:
   1 GB          2, 8        the small files      2, 8
 ```
 
-So each cluster merged at least doubles, and a row is rewritten few times, not
-every hour. A partition keeps some clusters that are not full, and once data
-stops arriving they stay. One run takes clusters only until they add up to the
-sorted file cluster size, so a partition with many small clusters is rewritten
-over several runs.
+So each cluster merged at least doubles, as long as they all fit in one merge,
+and a row is rewritten few times, not every hour. A partition keeps some
+clusters that are not full, and once data stops arriving they stay. One run takes
+clusters only until they add up to the sorted file cluster size, so a partition
+with many small clusters is rewritten over several runs.
 
 A cluster's files are in order from one to the next, so a merge reads them as one
-file, a part at a time. It needs memory for a part of each cluster, whatever the
-cluster's size. It takes fewer clusters when a part of each would not fit in the
+file, a part at a time. It needs memory for a part of each cluster, and for the
+footer of each of its files. It takes fewer clusters when a part of each would not fit in the
 worker's memory for table maintenance, but at least two. Of those that fit, it
 also leaves out the last while it is larger than all before it together. The
-others go to the next merge, and a cluster left over alone waits.
+others go to the next merge of the same run. That merge may rewrite a large
+cluster for little new data. A cluster left over alone waits.
 
 The fewer clusters a merge has memory for, the more often a row is rewritten
 before its cluster is full. When a merge leaves clusters out for lack of memory

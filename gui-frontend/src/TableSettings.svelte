@@ -3,8 +3,8 @@
   created table is partitioned, what the destination writes of an object's
   other keys, whether it creates a missing table, whether it adds the
   record's new fields to the table as columns, whether it maintains the
-  table after each commit, and while it does, how much sorted data one merge
-  takes. Each switch is on by default, except maintain table, whose default
+  table after each commit, and while it does, the size of a sorted file cluster.
+  Each switch is on by default, except maintain table, whose default
   depends on the destination. The config names a switch only when it differs
   from its default.
   Mutates `value` in place.
