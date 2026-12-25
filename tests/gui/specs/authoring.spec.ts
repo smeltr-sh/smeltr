@@ -5321,6 +5321,7 @@ test('A10: a Delta destination is added from its form and saved as the leader ac
   const sortOrder = dialog.getByRole('group', { name: /^sort order/ }).getByRole('textbox');
   await sortOrder.fill('host');
   await sortOrder.press('Enter');
+  await expect(dialog.getByText('Sort by host only if this destination')).toBeVisible();
   await admin.setViewportSize({ width: 1920, height: 1080 });
   await admin.screenshot({ path: test.info().outputPath('delta-sort-order.png') });
   await expect(dialog.getByRole('switch', { name: 'auto-create' })).toBeChecked();
