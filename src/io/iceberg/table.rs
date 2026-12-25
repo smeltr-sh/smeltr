@@ -576,7 +576,7 @@ fn create(
     let fresh = table_schema(record, &config.other_keys, None, 0, config.format_version).map_err(refused)?;
     let spec = spec_of(&config.partition_by, &fresh.schema).map_err(refused)?;
     // The rows that name the order may have a column that `record` lacks. The table is then created unsorted.
-    let order = Some(&config.listed.sort_order)
+    let order = (config.listed.sort_order.as_ref())
         .filter(|columns| !columns.is_empty())
         .and_then(|columns| sort::ascending(columns, &fresh.schema).ok());
     let mut properties = filters_on(&config.listed.bloom_filters);
@@ -1229,7 +1229,7 @@ impl IcebergCommitter {
             let properties = missing_filters(&self.fit.metadata, &listed.bloom_filters);
             tracing::warn!(name: "bloom_filters_not_added", target: "destinations", destination = %self.subject, table = %self.config.table.name, properties = ?properties.keys(), error = %why, "bloom filters could not be added to an Iceberg table, so its new files are written without them; the destination tries again when it next opens the table");
         }
-        if let Err(why) = self.add_sort_order(&listed.sort_order) {
+        if let Err(why) = self.add_sort_order(listed.sort_order.as_deref().unwrap_or_default()) {
             tracing::warn!(name: "sort_order_not_set", target: "destinations", destination = %self.subject, table = %self.config.table.name, columns = ?listed.sort_order, error = %why, "an Iceberg table could not be given a sort order, so its new files are written unsorted; the destination tries again when it next opens the table");
         }
         self.take_order();
@@ -2837,7 +2837,7 @@ mod tests {
         ]);
         let columns = |names: &[&str]| ListedColumns {
             bloom_filters: names.iter().map(|n| n.to_string()).collect(),
-            sort_order: Vec::new(),
+            sort_order: None,
         };
         for evolve_schema in [true, false] {
             let fake = Arc::new(Mutex::new(Fake::default()));
@@ -2915,7 +2915,7 @@ mod tests {
     fn sorted_by(columns: &[&str]) -> ListedColumns {
         ListedColumns {
             bloom_filters: Vec::new(),
-            sort_order: columns.iter().map(|c| c.to_string()).collect(),
+            sort_order: Some(columns.iter().map(|c| c.to_string()).collect()),
         }
     }
 
@@ -2932,7 +2932,7 @@ mod tests {
         let record = st(&[("a", DataType::Str), ("b", DataType::Str)]);
         let filtered_by_a = ListedColumns {
             bloom_filters: vec!["a".into()],
-            sort_order: Vec::new(),
+            sort_order: None,
         };
         for (listed, added, denied) in [
             (filtered_by_a, "bloom_filters_added", "bloom_filters_not_added"),

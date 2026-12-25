@@ -1039,8 +1039,9 @@ fn the_columns_a_pipeline_lists_reach_the_destination_with_each_row() {
         a = _raw; b = _raw;
         if (_raw == "both") { __destination.bloomFilters = ["a", "b"]; __destination.sortOrder = ["b", "a"]; }
         else if (_raw == "one") { __destination.sortOrder = ["b"]; }
-        else if (_raw == "mixed") { __destination.bloomFilters = ["a", "b"]; __destination.sortOrder = ["b"]; }"#;
-    let texts = ["both", "none", "one", "mixed", "both"];
+        else if (_raw == "mixed") { __destination.bloomFilters = ["a", "b"]; __destination.sortOrder = ["b"]; }
+        else if (_raw == "empty") { __destination.sortOrder = []; }"#;
+    let texts = ["both", "none", "one", "mixed", "both", "empty"];
     let src = FakeSource::new((0..).zip(texts).map(|(offset, text)| record(text, offset, 0)));
     let mut w = worker(plain_route(), vec![pipeline(0, vec![code(0, body)])], &src);
     let dest = FakeDestination::new();
@@ -1053,17 +1054,21 @@ fn the_columns_a_pipeline_lists_reach_the_destination_with_each_row() {
     let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
     let both = Some(ListedColumns {
         bloom_filters: list(&["a", "b"]),
-        sort_order: list(&["b", "a"]),
+        sort_order: Some(list(&["b", "a"])),
     });
     let one = Some(ListedColumns {
         bloom_filters: Vec::new(),
-        sort_order: list(&["b"]),
+        sort_order: Some(list(&["b"])),
     });
     let mixed = Some(ListedColumns {
         bloom_filters: list(&["a", "b"]),
-        sort_order: list(&["b"]),
+        sort_order: Some(list(&["b"])),
     });
-    assert_eq!(listed, [both.clone(), None, one, mixed, both]);
+    let empty = Some(ListedColumns {
+        bloom_filters: Vec::new(),
+        sort_order: Some(Vec::new()),
+    });
+    assert_eq!(listed, [both.clone(), None, one, mixed, both, empty]);
     assert!(
         std::sync::Arc::ptr_eq(sent[0].listed.as_ref().unwrap(), sent[4].listed.as_ref().unwrap()),
         "one copy for both rows"

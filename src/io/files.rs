@@ -1033,9 +1033,9 @@ impl Destination for FileDestination {
                 continue;
             }
             let record = record.ok_or_else(|| IoError::rejected(UNKNOWN_RECORD));
-            if !tables.sort_order.is_empty() && lists.iter().all(|l| l.sort_order.is_empty()) {
+            if !tables.sort_order.is_empty() && lists.iter().all(|l| l.sort_order.is_none()) {
                 lists.push(Arc::new(ListedColumns {
-                    sort_order: tables.sort_order.clone(),
+                    sort_order: Some(tables.sort_order.clone()),
                     ..Default::default()
                 }));
             }

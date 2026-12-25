@@ -295,7 +295,7 @@ fn live_a_table_carries_the_bloom_filters_its_rows_name() {
         let mut rows = rows(&plan, &[text]);
         rows[0].listed = Some(Arc::new(ListedColumns {
             bloom_filters: filters.iter().map(|f| f.to_string()).collect(),
-            sort_order: Vec::new(),
+            sort_order: None,
         }));
         deliver(d.as_mut(), batch, rows);
         let table = polaris.table(std::slice::from_ref(&namespace), "searched");
@@ -971,7 +971,7 @@ fn live_a_table_gets_the_sort_order_its_rows_name() {
         for row in &mut rows {
             row.listed = Some(Arc::new(ListedColumns {
                 bloom_filters: Vec::new(),
-                sort_order: order.iter().map(|c| c.to_string()).collect(),
+                sort_order: Some(order.iter().map(|c| c.to_string()).collect()),
             }));
         }
         rows

@@ -377,13 +377,14 @@
   </p>
   <p>
     If a pipeline's tables need a different order, name the columns in a
-    <a href="/docs/steps/code">Code step</a> of that pipeline.
+    <a href="/docs/steps/code">Code step</a> of that pipeline. If they need no sort order, set
+    <code>__destination.sortOrder</code> to <code>[] as array&lt;str&gt;</code>.
   </p>
   <pre><code>{@html highlight('__destination.sortOrder = ["host", "time"];')}</code></pre>
   <ul>
     <li>
-      When Smeltr creates a table, it sets the sort order that its first records name. If they name
-      none, it sets the destination's.
+      When Smeltr creates a table, it sets the sort order that its first records name. If
+      <code>__destination.sortOrder</code> is null or not set in them, it sets the destination's.
     </li>
     <li>
       To set the sort order of a table that already exists, keep <code>evolveSchema</code> on. Smeltr

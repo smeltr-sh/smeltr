@@ -1961,7 +1961,7 @@ fn a_table_is_asked_once_for_each_bloom_filter_and_sort_order_its_rows_name() {
     let (mut t, opened) = many(&[], |_| Ok(Vec::new()));
     let listed = |filters: &[&str], order: &[&str]| ListedColumns {
         bloom_filters: filters.iter().map(|f| f.to_string()).collect(),
-        sort_order: order.iter().map(|c| c.to_string()).collect(),
+        sort_order: (!order.is_empty()).then(|| order.iter().map(|c| c.to_string()).collect()),
     };
     let named = |texts: &[&str], lists: &[ListedColumns]| {
         let mut rows = naming(texts);
@@ -2011,7 +2011,7 @@ fn a_table_is_asked_once_for_each_bloom_filter_and_sort_order_its_rows_name() {
 }
 
 /// A table opened for rows that name no sort order is asked for the destination's, beside the bloom filters they name. One
-/// whose rows name an order is not.
+/// whose rows name an order, or an empty one, is not.
 #[test]
 fn a_table_whose_rows_name_no_sort_order_is_asked_for_the_destinations() {
     let mut c = config(&raw_schema(), Arc::new(Unpartitioned));
@@ -2019,11 +2019,16 @@ fn a_table_whose_rows_name_no_sort_order_is_asked_for_the_destinations() {
     let (mut t, opened) = many_of(c, &[], |_| Ok(Vec::new()));
     let listed = |filters: &[&str], order: &[&str]| ListedColumns {
         bloom_filters: filters.iter().map(|f| f.to_string()).collect(),
-        sort_order: order.iter().map(|c| c.to_string()).collect(),
+        sort_order: (!order.is_empty()).then(|| order.iter().map(|c| c.to_string()).collect()),
     };
-    let mut rows = naming(&["plain:a", "filtered:b", "sorted:c"]);
+    let mut rows = naming(&["plain:a", "filtered:b", "sorted:c", "unsorted:d"]);
     rows[1].listed = Some(Arc::new(listed(&["x"], &[])));
     rows[2].listed = Some(Arc::new(listed(&[], &["time"])));
+    let no_order = ListedColumns {
+        sort_order: Some(Vec::new()),
+        ..Default::default()
+    };
+    rows[3].listed = Some(Arc::new(no_order.clone()));
     t.d.prepare(&rows).unwrap();
     let asked_of = |table: &str| -> Vec<ListedColumns> {
         (opened.listed.lock().iter())
@@ -2040,6 +2045,7 @@ fn a_table_whose_rows_name_no_sort_order_is_asked_for_the_destinations() {
     );
     let own = listed(&[], &["time"]);
     assert_eq!(asked_of("sorted"), [own.clone(), own]);
+    assert_eq!(asked_of("unsorted"), [ListedColumns::default(), no_order]);
     assert!(t.deliver(1, &rows).is_empty(), "no row waits for the default order");
 }
 

@@ -5106,6 +5106,7 @@ mod tests {
             Some(errors.into_iter().map(|e| e.message).collect::<Vec<_>>().join("; "))
         };
         assert_eq!(check(r#"["source.ip", "ok", "s"]"#), None);
+        assert_eq!(check("[] as array<str>"), None, "no sort order");
         for (value, why) in [
             (
                 "[s]",

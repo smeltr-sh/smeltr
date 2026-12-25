@@ -85,6 +85,7 @@ const COVERED: &[&str] = &[
     "second sort order named",
     "sort order named on an open table",
     "sort order of the destination",
+    "destination's sort order refused by its rows",
     "named table refused",
     "named table closed and opened again",
     "open record, other keys Column(\"rest\")",
@@ -2356,6 +2357,8 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
         true => vec![rng.pick(&filterable).to_string()],
         false => Vec::new(),
     };
+    // Whether every row asks for no sort order, so the destination's is not used.
+    let refuses_default = !default_order.is_empty() && rng.chance(2);
     let opened: Arc<Mutex<Opened>> = Arc::default();
     let asked = Arc::new(Mutex::new(Vec::new()));
     let open = {
@@ -2440,7 +2443,7 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
         }
         let mut rows = delivered(record, leaves, &rows);
         for (row, name) in rows.iter_mut().zip(named) {
-            if rng.chance(3) {
+            if refuses_default || rng.chance(3) {
                 let table = name.clone().unwrap_or_else(|| config.table.name.clone());
                 let held = filters.entry(table.clone()).or_default();
                 // A file written before a filter was added lacks it, so only the batch each table opens for adds any.
@@ -2450,8 +2453,10 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
                     held.extend(named.iter().cloned());
                 }
                 // Repeats aside: a column twice in an order sorts nothing more.
-                let mut sort_order: Vec<String> =
-                    (0..rng.below(3)).map(|_| rng.pick(&filterable).to_string()).collect();
+                let mut sort_order: Vec<String> = match refuses_default {
+                    true => Vec::new(),
+                    false => (0..rng.below(3)).map(|_| rng.pick(&filterable).to_string()).collect(),
+                };
                 sort_order.dedup();
                 if !sort_order.is_empty() {
                     if batch > 1 && !orders.contains_key(&table) {
@@ -2464,14 +2469,14 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
                 }
                 row.listed = Some(Arc::new(ListedColumns {
                     bloom_filters: named,
-                    sort_order,
+                    sort_order: (refuses_default || !sort_order.is_empty()).then_some(sort_order),
                 }));
             }
             row.placement = name;
             row.record_of = Some(RecordOf::Route(0));
         }
         // The first batch opens every table, so one whose rows named no order in it has the destination's.
-        for table in taken.keys().filter(|_| !default_order.is_empty()) {
+        for table in taken.keys().filter(|_| !default_order.is_empty() && !refuses_default) {
             orders.entry(table.clone()).or_insert_with(|| {
                 reached.push("sort order of the destination".into());
                 default_order.clone()
@@ -2533,6 +2538,10 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
                 ));
             }
             reached.push("sort order named".into());
+        } else if super::super::sort::default_id(&table_now) != 0 {
+            return Err(format!("table {table} is sorted, and nothing asked for an order"));
+        } else if refuses_default {
+            reached.push("destination's sort order refused by its rows".into());
         }
         let held: BTreeSet<String> = (table_now.properties.iter())
             .filter_map(|(key, on)| Some(key.strip_prefix(BLOOM_FILTER).filter(|_| on == "true")?.to_string()))
