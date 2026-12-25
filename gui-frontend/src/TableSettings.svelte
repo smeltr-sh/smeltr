@@ -1,6 +1,6 @@
 <!--
   The table settings that open a table destination's Advanced section: how a
-  created table is partitioned, what the destination writes of an object's
+  created table is partitioned, how a table is sorted, what the destination writes of an object's
   other keys, whether it creates a missing table, whether it adds the
   record's new fields to the table as columns, whether it maintains the
   table after each commit, and while it does, the size of a sorted file cluster.
@@ -14,12 +14,13 @@
   import type { ByteCount } from './bytes';
 
   type TableShape = TableChanges &
-    OtherKeys & { partitionBy?: string[]; maxObjectBytes?: ByteCount };
+    OtherKeys & { partitionBy?: string[]; sortOrder?: string[]; maxObjectBytes?: ByteCount };
 
   /** Returns whether a table setting differs from its default, for the Advanced header's marker. */
   export function tableModified(d: TableShape): boolean {
     return (
       (d.partitionBy?.length ?? 0) > 0 ||
+      (d.sortOrder?.length ?? 0) > 0 ||
       d.otherKeys !== undefined ||
       d.otherKeysColumn !== undefined ||
       d.autoCreate === false ||
@@ -37,6 +38,7 @@
   import Nested from './Nested.svelte';
   import OtherKeysField from './OtherKeysField.svelte';
   import Toggle from './Toggle.svelte';
+  import TokenListInput from './TokenListInput.svelte';
   import { LIMITS } from './api';
   import { byteCount } from './bytes';
 
@@ -54,9 +56,36 @@
   } = $props();
 
   let maintained = $derived(d.maintainTable ?? !inS3Tables);
+  /** The first column to sort by that also partitions, by its own value, each table the destination
+   * creates. An Iceberg term with a transform, such as `day(ts)`, matches no column name. */
+  let partitionColumn = $derived(
+    d.autoCreate !== false && d.sortOrder?.find((column) => d.partitionBy?.includes(column)),
+  );
 </script>
 
 {@render children()}
+<Field
+  optional
+  field="sortOrder"
+  label="sort order"
+  group
+  warning={partitionColumn
+    ? `Sort by \`${partitionColumn}\` only if this destination also writes to a table that is not partitioned by it. The tables that Smeltr creates for this destination are partitioned by \`${partitionColumn}\`. Every row in a partition has the same value for it, so sorting by it does not help a query engine skip files.`
+    : null}
+>
+  {#snippet help()}
+    List the columns to sort each file by. Put first the column that most of your queries filter on.
+    A pipeline that sets <code>__destination.sortOrder</code> uses its own columns instead. Smeltr sets
+    this order when it creates a table. If evolve schema is on, it also sets it on a Delta table that
+    has none, or on an Iceberg table that never had one.
+  {/snippet}
+  <TokenListInput
+    bind:values={
+      () => d.sortOrder ?? [], (columns) => (d.sortOrder = columns.length > 0 ? columns : undefined)
+    }
+    placeholder="host"
+  />
+</Field>
 <OtherKeysField value={d} />
 <Field optional field="autoCreate" label="auto-create">
   {#snippet help()}
@@ -70,11 +99,11 @@
 </Field>
 <Field optional field="evolveSchema" label="evolve schema">
   {#snippet help()}
-    Adds a column to the table for each field of the record that the table lacks. It also gives the
-    sort order that your pipelines name to a Delta table that has none, or to an Iceberg table that
-    never had one. For Iceberg, it also adds the bloom filters that your pipelines name. When off,
-    an existing table gets no new columns, bloom filters or sort order, and the destination refuses
-    to start while the record has a field the table lacks.
+    Adds a column to the table for each field of the record that the table lacks. It also sets the
+    sort order on a Delta table that has none, or on an Iceberg table that never had one. For
+    Iceberg, it also adds the bloom filters that your pipelines name. When off, an existing table
+    gets no new columns, bloom filters or sort order, and the destination refuses to start while the
+    record has a field the table lacks.
   {/snippet}
   <Toggle
     bind:checked={() => d.evolveSchema !== false, (on) => (d.evolveSchema = on ? undefined : false)}

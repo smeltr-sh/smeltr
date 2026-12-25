@@ -174,12 +174,9 @@ fn start_leader_tls() -> (
         &[],
     )
     .expect("an authority and a certificate it signed");
-    // What `main` says once it has built the socket from these files: it has what is on disk.
-    let tls_dir = data_dir.join("tls");
-    smeltr::leader::tls::socket_took(&tls_dir, smeltr::leader::tls::disk_generation(&tls_dir));
+    let socket = smeltr::leader::tls::socket(&data_dir.join("tls")).unwrap();
     let ca_pem = materials.ca_pem.clone();
     let returned_ca_pem = ca_pem.clone();
-    let (_, cert_pem, key_pem) = smeltr::leader::tls::to_serve(&tls_dir).unwrap();
 
     // The caller's way to stop this leader. `axum_server` holds its own clone, so a caller that never shuts down can
     // drop theirs; without one, a test that means to take the leader away only stops talking to it.
@@ -212,9 +209,7 @@ fn start_leader_tls() -> (
                 directives: Default::default(),
                 log_levels: Default::default(),
             };
-            let tls = axum_server::tls_rustls::RustlsConfig::from_pem(cert_pem, key_pem)
-                .await
-                .unwrap();
+            let tls = axum_server::tls_rustls::RustlsConfig::from_config(socket.server_config().unwrap());
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let addr = listener.local_addr().unwrap();

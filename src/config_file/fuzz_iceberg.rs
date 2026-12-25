@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 use super::dto::{ObjectBytes, StallAfter};
 use super::fuzz_delta::{draw, https};
 use super::fuzz_loader::{
-    self, Fuzzed, Pool, ROLES_ANYWHERE, TABLE_CHANGES, Verdict, garbage_value, parse, random_text, random_value, sets,
-    table_bundle,
+    self, Fuzzed, Pool, ROLES_ANYWHERE, SORT_ORDERS, TABLE_CHANGES, Verdict, garbage_value, parse, random_text,
+    random_value, sets, table_bundle,
 };
 use crate::fuzz::{Coverage, Rng};
 use crate::io::settings::{CatalogSignIn, DestinationKind, IcebergTable, MAX_SENDERS};
@@ -499,6 +499,7 @@ fn known(rng: &mut Rng) -> Case {
     ]
     .into_iter()
     .chain(TABLE_CHANGES)
+    .chain([("sortOrder", SORT_ORDERS)])
     .chain([("countDistinctValues", TABLE_CHANGES[0].1)])
     {
         if rng.chance(2) {
@@ -634,6 +635,7 @@ fn garbage(rng: &mut Rng) -> Case {
     ]
     .into_iter()
     .chain(TABLE_CHANGES)
+    .chain([("sortOrder", SORT_ORDERS)])
     .chain([("countDistinctValues", TABLE_CHANGES[0].1)])
     .collect();
     garbage_table(rng, density, fields, &own);
@@ -736,6 +738,9 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
         return Err(format!("built {:?}, not an Iceberg destination", dest.kind));
     };
     table_built(&case.dest, &c.table)?;
+    if Value::from(c.sort_order.clone()) != case.dest.get("sortOrder").cloned().unwrap_or(Value::Array(Vec::new())) {
+        return Err(format!("built sortOrder {:?}", c.sort_order));
+    }
     let terms: Vec<String> = (case
         .dest
         .get("partitionBy")
@@ -778,12 +783,13 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
 }
 
 /// Every option of an Iceberg destination, by its name in the file.
-const OPTIONS: [&str; 33] = [
+const OPTIONS: [&str; 34] = [
     "catalog",
     "warehouse",
     "namespace",
     "table",
     "partitionBy",
+    "sortOrder",
     "formatVersion",
     "token",
     "clientId",
@@ -882,6 +888,7 @@ fn known_iceberg_configs_get_the_verdict_their_check_gives() {
             !matches!(
                 **o,
                 "compression"
+                    | "sortOrder"
                     | "autoCreate"
                     | "evolveSchema"
                     | "maintainTable"

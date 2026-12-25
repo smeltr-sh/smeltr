@@ -74,7 +74,6 @@
       "leader.example.com"
     ],
     "ok": true,
-    "restartRequired": false,
     "rotation": null,
     "served": {
       "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
@@ -667,6 +666,7 @@
     ],
     "iceberg": false,
     "ok": true,
+    "partitionedBy": {},
     "upstream": [
       {
         "area": "east",
@@ -1290,7 +1290,6 @@
       "leader.example.com"
     ],
     "ok": true,
-    "restartRequired": false,
     "rotation": {
       "deadlineMillis": 1767312000000,
       "incoming": {
@@ -1972,7 +1971,7 @@
     "ok": true
   },
   "POST /api/preview/format": {
-    "code": "1 + 2",
+    "code": "status >= 500 && method == \"GET\"",
     "errors": [],
     "ok": true
   },
@@ -1981,11 +1980,12 @@
     "ok": true
   },
   "POST /api/preview/onboard": {
+    "condition": "__source.sourcetype == \"web\"",
     "errors": [],
     "format": "json",
-    "of": 1,
+    "of": 2,
     "ok": true,
-    "read": 1,
+    "read": 2,
     "steps": [
       {
         "declared": [],
@@ -2005,7 +2005,17 @@
   "POST /api/preview/schema-export": {
     "document": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "properties": {},
+      "properties": {
+        "message": {
+          "type": "string"
+        },
+        "status": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "message"
+      ],
       "title": "events",
       "type": "object"
     },
@@ -2019,6 +2029,7 @@
       "fields": [
         {
           "field": "message",
+          "requirement": "required",
           "type": "str"
         }
       ],
@@ -2028,13 +2039,23 @@
   "POST /api/preview/sql": {
     "errors": [],
     "first": {
-      "binds": [],
-      "sql": "SELECT * FROM (\nSELECT id, at FROM t\n) AS q\nLIMIT 100001"
+      "binds": [
+        "start"
+      ],
+      "sql": "SELECT * FROM (\nSELECT id, total FROM orders\n) AS q\nWHERE q.\"id\" >= $1\nORDER BY q.\"id\"\nLIMIT 100000"
+    },
+    "later": {
+      "binds": [
+        {
+          "last": "id"
+        }
+      ],
+      "sql": "SELECT * FROM (\nSELECT id, total FROM orders\n) AS q\nWHERE q.\"id\" > $1\nORDER BY q.\"id\"\nLIMIT 100000"
     },
     "ok": true,
     "run": {
       "binds": [],
-      "sql": "SELECT * FROM (\nSELECT id, at FROM t\n) AS q\nLIMIT 20"
+      "sql": "SELECT * FROM (\nSELECT id, total FROM orders\n) AS q\nORDER BY q.\"id\"\nLIMIT 20"
     }
   },
   "POST /api/secrets": {
@@ -2142,7 +2163,6 @@
       "leader.example.com"
     ],
     "ok": true,
-    "restartRequired": false,
     "rotation": {
       "deadlineMillis": 1767312000000,
       "incoming": {
@@ -2193,7 +2213,6 @@
       "leader.example.com"
     ],
     "ok": true,
-    "restartRequired": false,
     "rotation": null,
     "served": {
       "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
@@ -2464,7 +2483,6 @@
       "leader.example.com"
     ],
     "ok": true,
-    "restartRequired": false,
     "rotation": null,
     "served": {
       "fingerprint": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab8569f3c1a7be204d86551c0e7a2",
@@ -2523,7 +2541,6 @@
       "leader.example.com"
     ],
     "ok": true,
-    "restartRequired": false,
     "rotation": {
       "deadlineMillis": 1767398400000,
       "incoming": {
