@@ -1346,12 +1346,11 @@ fn variants(snapshot: &Snapshot) -> Variants {
 
 /// How the table lets a writer widen its columns, or None when it does not.
 fn widens(snapshot: &Snapshot) -> Option<schema::TypeWidening> {
-    let has = |features: &Option<Vec<String>>, feature: &str| features.iter().flatten().any(|f| f == feature);
-    let (readers, writers) = (&snapshot.protocol.reader_features, &snapshot.protocol.writer_features);
+    let has = |feature: &str| (snapshot.protocol.writer_features.iter().flatten()).any(|f| f == feature);
     let enabled = snapshot.metadata.flag("delta.enableTypeWidening") == Some(true);
-    (has(writers, "typeWidening") && enabled).then(|| schema::TypeWidening {
+    (has("typeWidening") && enabled).then(|| schema::TypeWidening {
         partition_columns: snapshot.metadata.partition_columns.clone(),
-        timestamp_ntz: has(readers, "timestampNtz") && has(writers, "timestampNtz"),
+        timestamp_ntz: snapshot.protocol.reads("timestampNtz") && has("timestampNtz"),
     })
 }
 
