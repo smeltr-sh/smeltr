@@ -9083,6 +9083,7 @@
       "AnswerStartPositionDto": {
         "oneOf": [
           {
+            "additionalProperties": false,
             "properties": {
               "type": {
                 "const": "earliest",
@@ -9095,6 +9096,7 @@
             "type": "object"
           },
           {
+            "additionalProperties": false,
             "properties": {
               "type": {
                 "const": "latest",
@@ -9107,6 +9109,7 @@
             "type": "object"
           },
           {
+            "additionalProperties": false,
             "properties": {
               "millis": {
                 "format": "int64",
@@ -9583,6 +9586,7 @@
       "AnswerStopPositionDto": {
         "oneOf": [
           {
+            "additionalProperties": false,
             "properties": {
               "millis": {
                 "format": "int64",
@@ -16749,6 +16753,7 @@
       "StartPositionDto": {
         "oneOf": [
           {
+            "additionalProperties": false,
             "properties": {
               "type": {
                 "const": "earliest",
@@ -16761,6 +16766,7 @@
             "type": "object"
           },
           {
+            "additionalProperties": false,
             "properties": {
               "type": {
                 "const": "latest",
@@ -16773,6 +16779,7 @@
             "type": "object"
           },
           {
+            "additionalProperties": false,
             "properties": {
               "millis": {
                 "format": "int64",
@@ -17197,6 +17204,7 @@
       "StopPositionDto": {
         "oneOf": [
           {
+            "additionalProperties": false,
             "properties": {
               "millis": {
                 "format": "int64",
