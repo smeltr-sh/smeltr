@@ -301,7 +301,7 @@
             "prs": [1749]
           },
           {
-            "text": "A query engine can now skip more files of a Delta table when it filters on a column of long text. For text longer than 32 characters, a Delta destination now records a highest value in each file's statistics. Before, it recorded only the lowest value.",
+            "text": "A query engine can now skip more files of a Delta table when it filters on a long text column. For text longer than 32 characters, a Delta destination now records the highest value in each file's statistics. Before, it recorded only the lowest value.",
             "prs": [1909]
           },
           {
