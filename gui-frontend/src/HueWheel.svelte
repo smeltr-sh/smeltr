@@ -72,7 +72,11 @@
     <span class="eye" style="background: oklch(var(--scope-l) var(--scope-c) {value});"></span>
   </div>
   <div class="degrees">
-    <Field label="degrees" help="Any hue. The three the app already uses are marked on the wheel.">
+    <Field
+      required
+      label="degrees"
+      help="Any hue. The three the app already uses are marked on the wheel."
+    >
       <LimitedInput
         required
         {value}
