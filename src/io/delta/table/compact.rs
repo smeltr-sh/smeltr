@@ -21,7 +21,7 @@ use super::{Added, DeltaMaintainer, Fit, add_action, add_lines, fits, high_water
 use crate::core::time::now_millis;
 use crate::io::compact::{self, By, Inherited, Rewrite};
 use crate::io::delta::checkpoint;
-use crate::io::delta::log::{Action, Checkpoint, Live, Metadata, Protocol, Snapshot, commit_name, each_since, line};
+use crate::io::delta::log::{Action, Live, Metadata, Protocol, Snapshot, commit_name, each_since, line};
 use crate::io::delta::schema::{StructField, file_field, mapping_mode, reads_changes};
 use crate::io::files::{CommitError, DataFile, Partition, Retry};
 use crate::io::parquet::FileWriter;
@@ -63,10 +63,8 @@ impl DeltaMaintainer {
     /// the target file size, so a table of many partitions takes few commits. Gives how many groups were rewritten.
     /// When a group fails, tries every other group, then gives the first failure as Err.
     pub(super) fn compact(&self, fit: &mut Fit, maintenance: Maintenance) -> Result<usize, String> {
-        let Some(Rewrites { options, file_bytes }) = &self.rewrites else {
-            return Ok(0);
-        };
-        let Some(checkpoint) = &fit.snapshot.checkpoint else {
+        let (Some(Rewrites { options, file_bytes }), Some(checkpoint)) = (&self.rewrites, &fit.snapshot.checkpoint)
+        else {
             return Ok(0);
         };
         let target = (fit.snapshot.metadata.property("delta.targetFileSize"))
@@ -74,7 +72,7 @@ impl DeltaMaintainer {
             .unwrap_or(*file_bytes) as u64;
         let read_at = checkpoint.version;
         reads_changes(&fit.snapshot.protocol, &fit.schema)?;
-        let LiveFiles { files, held } = self.live_files(fit, checkpoint)?;
+        let LiveFiles { files, held } = self.live_files(fit)?;
         let files = (files.into_iter()).map(|(live, add)| {
             let written = add["modificationTime"].as_i64();
             (live.partition_values.clone(), live.size, written, (live, add))
@@ -100,12 +98,12 @@ impl DeltaMaintainer {
         done.into_iter().sum()
     }
 
-    /// The live files of `checkpoint` that no commit since has changed.
-    pub(super) fn live_files(&self, fit: &Fit, checkpoint: &Checkpoint) -> Result<LiveFiles, String> {
+    /// The live files of the table's newest checkpoint that no commit since has changed.
+    pub(super) fn live_files(&self, fit: &Fit) -> Result<LiveFiles, String> {
         let changed = self.changed(fit)?;
         let mut files = Vec::new();
         let mut held = self.log.grant();
-        checkpoint::for_each_live(&self.log, checkpoint, |live, add| {
+        checkpoint::for_each_live(&self.log, &fit.snapshot, |live, add| {
             if !changed.contains(&live.path) {
                 // The add's JSON text stands in for the size of its parsed copy, which is not measured.
                 let bytes = add.to_string().len() + size_of::<Live>();
@@ -291,7 +289,7 @@ pub(crate) fn in_file(
         let field = file_field(column)?;
         // A partition column's value is in the log. Its file may hold it too.
         if let Some(value) = live.partition_values.get(column.physical_name()) {
-            let value = partition_value(value.as_deref(), field.data_type())
+            let value = partition_values(&[value.as_deref()], field.data_type(), false)
                 .map_err(|e| format!("the partition value of {}: {e}", column.name))?;
             let id = column.column_id().filter(|_| by_id).map(|id| id.to_string());
             initial.insert(id.unwrap_or_else(|| column.physical_name().to_string()), value);
@@ -310,21 +308,19 @@ pub(crate) fn in_file(
     Ok((fields, by))
 }
 
-/// The partition value `value`, as the log writes it, as one row of `to`; an empty value is null
+/// The partition values `values`, as the log writes them, as a column of type `to`; an empty value is null
 /// (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#partition-value-serialization). A zoned timestamp's value
 /// that names no zone is read as UTC, because the log does not say which zone its writer used. delta-kernel-rs reads it
 /// the same way
 /// (https://github.com/delta-io/delta-kernel-rs/blob/e3581cf0079cd1353fb68c5b2fb53f974ead40fb/kernel/src/expressions/scalars.rs#L1015).
-/// Err when `value` does not parse as the type of `to`.
-fn partition_value(value: Option<&str>, to: &Arrow) -> Result<ArrayRef, String> {
-    let value = value.filter(|v| !v.is_empty());
+/// A value that does not parse as the type of `to` is null when `lenient`, and Err otherwise.
+pub(crate) fn partition_values(values: &[Option<&str>], to: &Arrow, lenient: bool) -> Result<ArrayRef, String> {
+    let texts: StringArray = values.iter().map(|value| value.filter(|v| !v.is_empty())).collect();
     let fails = arrow_cast::CastOptions {
-        safe: false,
+        safe: lenient,
         ..Default::default()
     };
-    let parse = |to: &Arrow| {
-        arrow_cast::cast_with_options(&StringArray::from(vec![value]), to, &fails).map_err(|e| e.to_string())
-    };
+    let parse = |to: &Arrow| arrow_cast::cast_with_options(&texts, to, &fails).map_err(|e| e.to_string());
     let Arrow::Timestamp(unit, Some(_)) = to else {
         return parse(to);
     };
@@ -340,26 +336,36 @@ fn partition_value(value: Option<&str>, to: &Arrow) -> Result<ArrayRef, String> 
 mod tests {
     use super::*;
     use arrow_array::cast::AsArray;
-    use arrow_array::types::TimestampMicrosecondType;
+    use arrow_array::types::{Int32Type, TimestampMicrosecondType};
     use arrow_schema::TimeUnit::Microsecond;
 
     #[test]
     fn a_partition_value_is_read_as_its_columns_type() {
         let utc = Arrow::Timestamp(Microsecond, Some("UTC".into()));
-        let at = partition_value(Some("1970-01-01T00:00:01.5Z"), &utc).unwrap();
+        let at = partition_values(&[Some("1970-01-01T00:00:01.5Z")], &utc, false).unwrap();
         assert_eq!(at.data_type(), &utc);
         assert_eq!(at.as_primitive::<TimestampMicrosecondType>().value(0), 1_500_000);
-        let wall = partition_value(Some("1970-01-01 00:00:01"), &Arrow::Timestamp(Microsecond, None)).unwrap();
+        let wall = partition_values(
+            &[Some("1970-01-01 00:00:01")],
+            &Arrow::Timestamp(Microsecond, None),
+            false,
+        )
+        .unwrap();
         assert_eq!(wall.as_primitive::<TimestampMicrosecondType>().value(0), 1_000_000);
-        let unzoned = partition_value(Some("1970-01-01 00:00:01"), &utc).unwrap();
+        let unzoned = partition_values(&[Some("1970-01-01 00:00:01")], &utc, false).unwrap();
         assert_eq!(
             unzoned.as_primitive::<TimestampMicrosecondType>().value(0),
             1_000_000,
             "read as UTC"
         );
-        let offset = partition_value(Some("1970-01-01T01:00:01+01:00"), &utc).unwrap();
+        let offset = partition_values(&[Some("1970-01-01T01:00:01+01:00")], &utc, false).unwrap();
         assert_eq!(offset.as_primitive::<TimestampMicrosecondType>().value(0), 1_000_000);
-        assert!(partition_value(Some(""), &Arrow::Int32).unwrap().is_null(0));
-        assert!(partition_value(Some("x"), &Arrow::Int32).is_err());
+        assert!(partition_values(&[Some("")], &Arrow::Int32, false).unwrap().is_null(0));
+        assert!(partition_values(&[Some("x")], &Arrow::Int32, false).is_err());
+        let lenient = partition_values(&[Some("x"), Some("1"), None], &Arrow::Int32, true).unwrap();
+        assert_eq!(
+            lenient.as_primitive::<Int32Type>().iter().collect::<Vec<_>>(),
+            [None, Some(1), None]
+        );
     }
 }

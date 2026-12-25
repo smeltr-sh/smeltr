@@ -92,7 +92,7 @@ const WRITER_FEATURES: [&str; 19] = [
 
 /// The domain that holds a row-tracking table's highest row id.
 mod compact;
-pub(crate) use compact::in_file;
+pub(crate) use compact::{in_file, partition_values};
 
 const ROW_TRACKING: &str = "delta.rowTracking";
 
@@ -1102,18 +1102,6 @@ fn fits(snapshot: &Snapshot) -> Result<(), String> {
             "the table has the check constraint {key}, which this writer does not check"
         ));
     }
-    // This writer's checkpoints keep stats as JSON only, which is what the protocol's defaults ask for.
-    for (key, default) in [
-        ("delta.checkpoint.writeStatsAsJson", "true"),
-        ("delta.checkpoint.writeStatsAsStruct", "false"),
-    ] {
-        let value = metadata.property(key).unwrap_or(default);
-        if !value.eq_ignore_ascii_case(default) {
-            return Err(format!(
-                "the table sets {key} to {value}; checkpoints support JSON statistics only"
-            ));
-        }
-    }
     let mapping = mapping(protocol, metadata)?;
     if iceberg_compat_v2(metadata) {
         if mapping == Mapping::None {
@@ -2060,12 +2048,6 @@ mod tests {
         })
         .refused(&record, &[]);
         assert!(why.contains("column mapping mode Name is not supported"), "{why}");
-        let why =
-            table_with(&record, &[], configured("delta.checkpoint.writeStatsAsStruct", "true")).refused(&record, &[]);
-        assert!(why.contains("writeStatsAsStruct to true"), "{why}");
-        let why =
-            table_with(&record, &[], configured("delta.checkpoint.writeStatsAsJson", "false")).refused(&record, &[]);
-        assert!(why.contains("writeStatsAsJson to false"), "{why}");
         let why = table_with(&record, &[], |a| {
             if let Some(m) = a.get_mut("metaData") {
                 m["format"]["provider"] = json!("orc");
@@ -3662,9 +3644,7 @@ mod tests {
 
         let maintainer = maintainer(&committer);
         let fit = maintainer.read().unwrap();
-        let live = maintainer
-            .live_files(&fit, fit.snapshot.checkpoint.as_ref().unwrap())
-            .unwrap();
+        let live = maintainer.live_files(&fit).unwrap();
         assert_eq!(live.files.len(), 2);
         assert!(live.held.bytes() > 2 * size_of::<Value>(), "{}", live.held.bytes());
     }

@@ -596,13 +596,11 @@ fn configuration(
         );
     }
     if rng.chance(4) {
-        let value = *rng.pick(&["true", "TRUE", "false"]);
-        refused |= value == "false";
+        let value = rng.pick(&["true", "TRUE", "false"]);
         set(metadata, "delta.checkpoint.writeStatsAsJson", value);
     }
     if rng.chance(4) {
-        let value = *rng.pick(&["false", "False", "true"]);
-        refused |= value == "true";
+        let value = rng.pick(&["false", "False", "true"]);
         set(metadata, "delta.checkpoint.writeStatsAsStruct", value);
     }
     if rng.chance(2) {
@@ -1556,8 +1554,8 @@ struct Replay {
     metadata: Option<Value>,
     /// Each application's last transaction.
     txns: BTreeMap<String, i64>,
-    /// Each file's key, and whether its last action adds it.
-    files: BTreeMap<String, bool>,
+    /// Each file's key, whether its last action adds it, and the row count of the statistics it is added with.
+    files: BTreeMap<String, (bool, Option<i64>)>,
 }
 
 impl Replay {
@@ -1569,11 +1567,28 @@ impl Replay {
                 self.txns.insert(t.app_id, t.version);
             }
             Action::File(f) => {
-                self.files.insert(f.key, f.add);
+                let action: Value = serde_json::from_str(f.json.get()).unwrap();
+                self.files
+                    .insert(f.key, (f.add, records(&action["stats"]).filter(|_| f.add)));
             }
             _ => {}
         }
     }
+}
+
+/// Whether the checkpoints of a table in the state `replay` hold statistics as JSON, and typed.
+fn statistics_as(replay: &Replay) -> (bool, bool) {
+    let metadata = replay.metadata.as_ref().expect("a table has metadata");
+    let set = |key: &str| metadata["configuration"][key].as_str().map(str::to_lowercase);
+    (
+        set("delta.checkpoint.writeStatsAsJson").as_deref() != Some("false"),
+        set("delta.checkpoint.writeStatsAsStruct").as_deref() == Some("true"),
+    )
+}
+
+/// The row count in `stats`, an add's statistics as JSON's text.
+fn records(stats: &Value) -> Option<i64> {
+    serde_json::from_str::<Value>(stats.as_str()?).ok()?["numRecords"].as_i64()
 }
 
 /// What one of this writer's files must be added as.
@@ -1625,8 +1640,8 @@ struct Run {
     other_identity: BTreeMap<String, Vec<(String, Vec<i64>)>>,
     /// The table's column the record does not write that has a default.
     default: Option<Defaulting>,
-    /// Whether another writer changed that default since the writer last opened.
-    default_changed: bool,
+    /// That column's default as it was when the writer last opened.
+    opened_default: Option<ArrayRef>,
     /// Whether the leader gives this worker the table, so this worker maintains it.
     assigned: bool,
 }
@@ -1675,7 +1690,7 @@ fn run(seed: u64) -> Result<(), String> {
         clustering: Vec::new(),
         other_identity: BTreeMap::new(),
         default: None,
-        default_changed: false,
+        opened_default: None,
         // Drawn from a seed of its own, so it varies independently of the other options.
         assigned: !Rng::seeded(seed.rotate_left(29)).chance(5),
     };
@@ -2148,7 +2163,7 @@ impl Run {
                 if let Some(default) = &self.default {
                     default.written(&committer)?;
                 }
-                self.default_changed = false;
+                self.opened_default = self.default_value();
                 self.committer = Some(committer);
                 Ok(true)
             }
@@ -2191,6 +2206,11 @@ impl Run {
         }
     }
 
+    /// The value of the default of the column the record does not write.
+    fn default_value(&self) -> Option<ArrayRef> {
+        self.default.as_ref().map(|default| default.value.clone())
+    }
+
     /// Commits the files that failed, or new ones, a fault armed now and then.
     fn commit(&mut self) -> Result<(), String> {
         if self.committer.is_none() {
@@ -2213,7 +2233,7 @@ impl Run {
         *self.table.store.taken.lock() = None;
         self.harvest()?;
         // Files that leave out the default another writer gave a column no longer fit the table.
-        if committed.is_ok() && self.default_changed && self.latest() > before {
+        if committed.is_ok() && self.default_value() != self.opened_default && self.latest() > before {
             return Err("a commit landed after another writer changed a column's default".into());
         }
         reach(match &committed {
@@ -2560,10 +2580,7 @@ impl Run {
             _ if defaulted.is_some() && rng.chance(8) => {
                 reach("other default change");
                 let field = &mut schema.fields[defaulted.expect("checked above")];
-                let was = self.default.as_ref().expect("checked above");
-                let changed = Defaulting::of(rng, &was.delta);
-                // A literal of the same value, `7` for `7S`, changes no row.
-                self.default_changed |= changed.value.to_data() != was.value.to_data();
+                let changed = Defaulting::of(rng, &self.default.as_ref().expect("checked above").delta);
                 field.metadata.insert("CURRENT_DEFAULT".into(), json!(changed.sql));
                 // A column another writer leaves null where the record writes no value can no longer be not nullable.
                 field.nullable = true;
@@ -2760,8 +2777,8 @@ impl Run {
         Ok(())
     }
 
-    /// Adds to the actions of the checkpoint `name` some fields that this writer does not read, of types it does not
-    /// write: the typed copies of an add's stats and partition values, and a field the protocol does not name.
+    /// Adds to the actions of the checkpoint `name` a field the protocol does not name. Adds typed statistics and
+    /// partition values too, of types this writer does not write, where the checkpoint has none.
     fn put_unknown_fields(&self, name: &str) -> Result<(), String> {
         let (bytes, _held) = self.log.get(name)?.ok_or_else(|| format!("{name} is gone"))?;
         let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
@@ -2786,7 +2803,10 @@ impl Run {
                     "add" => &["stats_parsed", "partitionValues_parsed", "unknown"],
                     _ => &["unknown"],
                 };
-                for name in unknown {
+                for name in unknown
+                    .iter()
+                    .filter(|name| column.as_struct().column_by_name(name).is_none())
+                {
                     fields.push(Arc::new(Field::new(*name, typed.data_type().clone(), true)));
                     values.push(typed.clone());
                 }
@@ -2832,7 +2852,10 @@ impl Run {
             {
                 reach("checkpoint checked");
                 let read = self.read_checkpoint(&entry.name, entry.size)?;
-                let replayed = self.replay(version)?;
+                let mut replayed = self.replay(version)?;
+                if statistics_as(&replayed) == (false, false) {
+                    replayed.files.values_mut().for_each(|(_, records)| *records = None);
+                }
                 if read != replayed {
                     return Err(format!(
                         "checkpoint {version} holds {read:?}, and the commits to it replay to {replayed:?}"
@@ -2874,15 +2897,23 @@ impl Run {
                 let Some(actions) = batch.column_by_name(column) else {
                     continue;
                 };
-                for row in (0..batch.num_rows()).filter(|&row| actions.is_valid(row)) {
-                    let field = |name: &str| {
-                        let column = actions.as_struct().column_by_name(name).expect("an action's field");
-                        checkpoint::to_json(column, row)
+                let unknown = actions.as_struct().column_by_name("unknown").is_some();
+                let holds = |name: &str| actions.as_struct().column_by_name(name).is_some();
+                let form = (holds("stats"), holds("stats_parsed"));
+                if add && !unknown && form != statistics_as(&replay) {
+                    return Err(format!("{name} holds statistics as JSON and typed: {form:?}"));
+                }
+                for action in checkpoint::to_json(actions)?.iter().filter(|action| !action.is_null()) {
+                    let path = action["path"].as_str().ok_or("a file action has no path")?;
+                    let dv: Option<DeletionVector> = serde_json::from_value(action["deletionVector"].clone()).ok();
+                    let typed = action["stats_parsed"]["numRecords"].as_i64();
+                    let records = match (records(&action["stats"]), typed) {
+                        (Some(json), Some(typed)) if json != typed => {
+                            return Err(format!("{name} adds {path} with {json} rows and with {typed}"));
+                        }
+                        (json, typed) => json.or(typed).filter(|_| add),
                     };
-                    let path = field("path")?;
-                    let path = path.as_str().ok_or("a file action has no path")?;
-                    let dv: Option<DeletionVector> = serde_json::from_value(field("deletionVector")?).ok();
-                    replay.files.insert(file_key(path, dv.as_ref()), add);
+                    replay.files.insert(file_key(path, dv.as_ref()), (add, records));
                 }
             }
         }
@@ -3293,7 +3324,7 @@ impl Run {
         }
         self.check_compacted_rows()?;
         for key in &self.acked {
-            let live = replayed.files.get(key) == Some(&true) || compacted.contains(key);
+            let live = matches!(replayed.files.get(key), Some((true, _))) || compacted.contains(key);
             if added.get(key) != Some(&1) || !live {
                 return Err(format!("{key} was acknowledged and is not in the table once"));
             }
