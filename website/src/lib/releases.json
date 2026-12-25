@@ -301,6 +301,10 @@
             "prs": [1749, 1881]
           },
           {
+            "text": "A Delta destination can now sort each file it writes. Set `__destination.sortOrder` in the pipeline that writes the table to the columns that most of your queries filter on, the most important first. To set a default for every table that a Delta destination writes, set sort order in the destination's Advanced section. Smeltr sets the order on each table it creates. An existing table gets the order only if evolve schema is on and the table has none. Compaction merges sorted files into larger sorted files, and sorts small files that are not in the table's sort order. Smeltr does not sort a table that uses liquid clustering.",
+            "prs": [1901, 1881]
+          },
+          {
             "text": "A Delta destination with maintain table on now checks every hour for old log entries to delete. Before, it deleted them when it wrote a checkpoint.",
             "prs": [1640]
           },

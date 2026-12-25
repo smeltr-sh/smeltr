@@ -63,8 +63,8 @@
   {#snippet help()}
     List the columns to sort each file by. Put first the column that most of your queries filter on.
     A pipeline that sets <code>__destination.sortOrder</code> uses its own columns instead. Smeltr sets
-    this order when it creates a table. If evolve schema is on, it also sets it on an existing table that
-    never had one.
+    this order when it creates a table. If evolve schema is on, it also sets it on a Delta table that
+    has none, or on an Iceberg table that never had one.
   {/snippet}
   <TokenListInput
     bind:values={
@@ -86,10 +86,11 @@
 </Field>
 <Field optional field="evolveSchema" label="evolve schema">
   {#snippet help()}
-    Adds a column to the table for each field of the record that the table lacks. For Iceberg, it
-    also adds the bloom filters that your pipelines name, and gives the sort order to a table that
-    never had one. When off, an existing table gets no new columns, bloom filters or sort order, and
-    the destination refuses to start while the record has a field the table lacks.
+    Adds a column to the table for each field of the record that the table lacks. It also sets the
+    sort order on a Delta table that has none, or on an Iceberg table that never had one. For
+    Iceberg, it also adds the bloom filters that your pipelines name. When off, an existing table
+    gets no new columns, bloom filters or sort order, and the destination refuses to start while the
+    record has a field the table lacks.
   {/snippet}
   <Toggle
     bind:checked={() => d.evolveSchema !== false, (on) => (d.evolveSchema = on ? undefined : false)}

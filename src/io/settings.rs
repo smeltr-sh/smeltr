@@ -795,8 +795,8 @@ pub struct IcebergDestinationConfig {
 pub struct TableChanges {
     /// Whether the destination creates the table from the route's record when the table is missing.
     pub auto_create: bool,
-    /// Whether the destination adds a column for each field of the record that the table lacks, and for Iceberg the
-    /// bloom filters its rows name and its sort order.
+    /// Whether the destination adds what an existing table lacks: a column for each field of the record, the sort
+    /// order, and for Iceberg the bloom filters its rows name.
     pub evolve_schema: bool,
     /// Whether the destination removes what the table no longer needs: an Iceberg table's old snapshots, a Delta
     /// table's old log entries, and either table's orphan files.
@@ -836,6 +836,8 @@ pub struct DeltaDestinationConfig {
     /// What the table holds of an object's other keys.
     pub other_keys: OtherKeys,
     pub changes: TableChanges,
+    /// What the rows a table is opened for list for it. Set as a table is opened, as its name is.
+    pub listed: ListedColumns,
 }
 
 /// A table source: the rows of the table `T` says, and then of each commit to it.

@@ -8102,7 +8102,7 @@
             "type": "list of strings",
             "absent": "none",
             "examples": [["host", "time"]],
-            "what": "Leave this empty for now. Smeltr does not sort Delta tables yet, but it already checks these columns. If you deploy a column that is not a text, number, time, bytes or true/false field of the records, the destination stops until you deploy a fix. Name a nested column by its path, such as `source.ip`."
+            "what": "The columns to sort each file by. Put the column that most of your queries filter on first. A pipeline that sets `__destination.sortOrder` uses its own columns instead. Name a nested column by its path, such as `source.ip`. Each must be a text, number, time, bytes or true/false field in the records of every pipeline that sets no sort order of its own. If you deploy any other column, the destination stops until you deploy a fix. An existing table gets this [sort order](/docs/destinations/delta#sort-order) only if `evolveSchema` is on and the table has none."
           },
           {
             "name": "otherKeys",
@@ -8144,7 +8144,7 @@
             "type": "bool",
             "default": true,
             "examples": [false],
-            "what": "Whether a column is added to the table for each field of the record that the table lacks. With `false`, the destination never changes the table's columns: it refuses to start while the record has a field the table lacks, and under `otherKeys` `each` refuses a row whose key the table has no column for."
+            "what": "Whether a column is added to the table for each field of the record that the table lacks. With `false`, the destination never changes the table's columns: it refuses to start while the record has a field the table lacks, and under `otherKeys` `each` refuses a row whose key the table has no column for. When on, it also sets the [sort order](/docs/destinations/delta#sort-order) that records name if the table has none."
           },
           {
             "name": "maintainTable",
@@ -8158,7 +8158,7 @@
             "type": "size",
             "absent": "the size of the worker's memory for table maintenance, up to 16 GiB",
             "examples": ["8 GiB"],
-            "what": "This has no effect on a table without a sort order, or when `maintainTable` is off. Raise this so that queries that filter on a table's sort order can skip more files. Table maintenance aims to merge this much sorted data at a time. It merges less when memory runs short. A value below the table's target file size counts as the target file size."
+            "what": "This has no effect on a table without a [sort order](/docs/destinations/delta#sort-order), or when `maintainTable` is off. Raise this so that queries that filter on a table's sort order can skip more files. Table maintenance aims to merge this much sorted data at a time. It merges less when memory runs short. A value below the table's target file size counts as the target file size."
           },
           {
             "name": "accessKeyId",
@@ -8340,7 +8340,7 @@
             "what": "The longest time records wait before they are committed to the table, in seconds. Each commit is an entry of the table's log; records are acknowledged only once committed, so a source is held open up to this long. 5 to 3600."
           }
         ],
-        "reads": ["__destination.table"],
+        "reads": ["__destination.table", "__destination.sortOrder"],
         "form": [
           {
             "settings": [

@@ -12,6 +12,7 @@
     { id: 'example', title: 'Configure the destination' },
     { id: 'verify', title: 'Verify the first write' },
     { id: 'maintenance', title: 'Manage retention, cleanup and compaction' },
+    { id: 'sort-order', title: 'Sort order' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
     { id: 'settings', title: 'Settings' },
     { id: 'fields-it-reads', title: 'Per-record overrides' },
@@ -249,8 +250,9 @@
       size.
     </li>
     <li>
-      <strong>Daily check.</strong> A partition qualifies if it has at least two small files, even if
-      their combined size is below the target.
+      <strong>Daily check.</strong> A partition qualifies if it has at least two small files, even
+      if their combined size is below the target. One small file is enough if it is not in the
+      table's current <a href="#sort-order">sort order</a>.
     </li>
     <li>
       <strong>Deleted rows.</strong> The daily check also rewrites any file, whatever its size, with more
@@ -280,6 +282,80 @@
       >lifecycle rule that aborts incomplete multipart uploads</a
     > after a day.
   </p>
+
+  <h2 id="sort-order">Sort order</h2>
+  <p>
+    If most of your queries filter on the same column, such as <code>host</code>, give the table a
+    sort order that starts with that column. Each file then keeps rows with the same value together,
+    which can let a query engine read less of the file.
+  </p>
+  <ul>
+    <li>
+      Check that your workers have CPU to spare before you set or change the sort order. The next
+      daily compaction sorts every small file that is not in the new order.
+    </li>
+    <li>
+      Keep <code>maintainTable</code> on, or have another tool compact the files. Smeltr sorts each
+      file in memory, which makes the files smaller. <a href="#maintenance">Compaction</a> then merges
+      them into larger sorted files. When one merge writes several files, their rows are in order from
+      one file to the next, which can let a query engine skip whole files.
+    </li>
+    <li>
+      Put a text, number or time column first. Smeltr also sorts by <code>bytes</code> and
+      <code>bool</code> columns, but it records no lowest and highest value for them, so a query engine
+      cannot use those values to skip files.
+    </li>
+    <li>
+      A sort order has no effect on a table that uses liquid clustering. Smeltr does not sort the
+      files it writes to that table.
+    </li>
+  </ul>
+  <p>
+    Set <strong>sort order</strong> in the destination's Advanced section. It applies to every table
+    the destination writes. Put the column that most of your queries filter on first. Name a nested
+    column by its path, such as <code>source.ip</code>.
+  </p>
+  <p>
+    If a pipeline's tables need a different order, name the columns in a
+    <a href="/docs/steps/code">Code step</a> of that pipeline. If they need no sort order, set
+    <code>__destination.sortOrder</code> to <code>[] as array&lt;str&gt;</code>.
+  </p>
+  <pre><code>{@html highlight('__destination.sortOrder = ["host", "time"];')}</code></pre>
+  <ul>
+    <li>
+      When Smeltr creates a table, it sets the sort order that its first records name. If
+      <code>__destination.sortOrder</code> is null or not set in them, it sets the destination's.
+    </li>
+    <li>
+      To set the sort order of a table that already exists, keep <code>evolveSchema</code> on. Smeltr
+      does this only if the table has no sort order. It sets the destination's sort order when it opens
+      the table, and a pipeline's when a record first names one.
+    </li>
+    <li>
+      A table keeps the first sort order it gets, even if another pipeline or the destination names
+      a different one.
+    </li>
+    <li>Each column is sorted from low to high, with nulls first.</li>
+  </ul>
+  <p>
+    Smeltr never changes a sort order that a table already has. To change it, keep
+    <code>evolveSchema</code> on and follow these steps in order. A pipeline or destination that still
+    names the old columns can set the old order again.
+  </p>
+  <ol>
+    <li>
+      Clear <strong>sort order</strong> on the destination, and remove
+      <code>__destination.sortOrder</code> from every pipeline that writes the table. Then deploy. Until
+      step 3, a table that the destination creates gets a sort order only if a pipeline names one.
+    </li>
+    <li>
+      In your query engine, remove the table's <code>smeltr.sortOrder</code> property. In Spark, use
+      <a href="https://spark.apache.org/docs/latest/sql-ref-syntax-ddl-alter-table.html"
+        ><code>ALTER TABLE … UNSET TBLPROPERTIES ('smeltr.sortOrder')</code></a
+      >.
+    </li>
+    <li>Name the new columns in the same places, and deploy.</li>
+  </ol>
 
   <h2 id="troubleshooting">Troubleshooting</h2>
   <dl>
@@ -320,8 +396,8 @@
     <dd>Write to a table that maps columns by name or by id, or not at all.</dd>
     <dt>
       <strong
-        >the table maps columns and has no <code>delta.columnMapping.maxColumnId</code>, so the
-        record's new columns can take no id</strong
+        >the table uses column mapping but lacks <code>delta.columnMapping.maxColumnId</code>, so
+        new record columns cannot be assigned IDs</strong
       >
     </dt>
     <dd>
@@ -403,6 +479,16 @@
       Raise <code>fileIntervalSecs</code>, or make the table's other writers commit less often.
       Other writers kept committing first for <code>stallAfterSecs</code>. The destination writes
       the records again by itself.
+    </dd>
+    <dt>
+      <strong>the table's sort order cannot be applied, so its files are written unsorted</strong>
+    </dt>
+    <dd>
+      The rows are written. To have new files sorted, <a href="#sort-order">change the sort order</a
+      >
+      to columns that Smeltr can sort by: text, number, time, <code>bytes</code> or
+      <code>bool</code>
+      columns.
     </dd>
     <dt><strong>Access denied writing to storage</strong></dt>
     <dd>
@@ -496,8 +582,9 @@
     <dt><strong>Not enough memory</strong></dt>
     <dd>
       The error contains <code>bytes this worker can hold for it</code> or
-      <code>this worker has no memory free</code>. Give the worker more memory. Until it has enough,
-      Smeltr leaves the files it could not compact as they are.
+      <code>this worker has no memory free</code>. Give the worker more memory. Merging sorted files
+      needs memory for part of at least two of them at once. Until the worker has enough, Smeltr
+      leaves the files it could not compact as they are.
     </dd>
     <dt><strong>Unity Catalog refuses a request</strong></dt>
     <dd>
@@ -543,6 +630,10 @@
   <KindSettings group={DESTINATIONS} type="delta" />
 
   <h2 id="fields-it-reads">Per-record overrides</h2>
+  <p>
+    A <a href="#sort-order">sort order</a> belongs to the whole table, not only to the record that names
+    it.
+  </p>
   <FieldsTable names={kind(DESTINATIONS, 'delta').reads ?? []} />
 
   <h2 id="unity-catalog">Unity Catalog</h2>
