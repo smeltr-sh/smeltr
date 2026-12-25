@@ -1810,10 +1810,10 @@
   },
   "POST /api/auth/login": {
     "access": {
-      "administrator": false,
+      "administrator": true,
       "areas": {}
     },
-    "administrator": false,
+    "administrator": true,
     "agents": true,
     "authSource": "local",
     "authenticated": true,
