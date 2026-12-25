@@ -62,7 +62,8 @@ impl WorkerKind {
 
 /// Where a secret's value lives. Declared once, when the secret is created, and never changed: moving a value
 /// between hosts and the leader is creating a different secret.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
 pub(crate) enum Custody {
     /// The worker's own environment, read at deploy time as it always has been. The leader knows the name and
     /// nothing else, which is how an operator declines to hand it a credential.
@@ -77,14 +78,6 @@ impl Custody {
         match self {
             Custody::WorkerLocal => "worker-local",
             Custody::LeaderStored => "leader-stored",
-        }
-    }
-
-    pub(crate) fn parse(s: &str) -> Option<Custody> {
-        match s {
-            "worker-local" => Some(Custody::WorkerLocal),
-            "leader-stored" => Some(Custody::LeaderStored),
-            _ => None,
         }
     }
 }
@@ -147,7 +140,7 @@ pub struct StoredValue {
 
 /// What a stored value is shaped as, which decides the fields it can fill: a field that takes a password or a token
 /// takes text, and one that takes a key takes that key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum SecretFormat {
     /// Anything that is neither of the others: a password, a token, a client secret, an access key.

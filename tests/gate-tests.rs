@@ -3051,7 +3051,9 @@ fn the_openapi_file_is_what_a_leader_answers() {
                 continue;
             }
             let name = format!("{} {route}", method.to_uppercase());
-            let example = examples.get(&name).unwrap_or_else(|| panic!("{name} has no example"));
+            // One that a test's leader cannot answer has its example beside its request.
+            let by_hand = reference_operation(&method.to_uppercase(), route);
+            let example = examples.get(&name).unwrap_or(&by_hand["result"]);
             let fits = contract.fits(
                 &format!("{place}/responses/200/content/application~1json/schema"),
                 example,
@@ -3116,6 +3118,22 @@ fn a_request_with_an_unknown_field_is_refused() {
         }
     }
     assert!(taken_anyway.is_empty(), "{taken_anyway:#?}");
+
+    // The same inside an object that the request holds.
+    let kind = serde_json::json!({ "type": "email", "to": ["ops@example.org"], "notAField": true });
+    let channel = serde_json::json!({ "id": "", "name": "Ops", "kind": kind });
+    let level = serde_json::json!({ "class": "sources", "level": "debug", "notAField": true });
+    for (path, body) in [
+        (
+            "/api/settings/alerts/channels",
+            serde_json::json!({ "channels": [channel] }),
+        ),
+        ("/api/settings/log-levels", serde_json::json!({ "overrides": [level] })),
+    ] {
+        let (status, answer) = with_key(&leader, &key, "PUT", path, Some(body));
+        assert_eq!(status, 422, "{path}: {answer}");
+        assert!(refused(&answer["errors"][0]["message"]), "{path}: {answer}");
+    }
 }
 
 /// A change to how a source is judged is refused for a source or a worker group the fleet does not run, so a wrong name

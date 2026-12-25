@@ -133,24 +133,6 @@ const UNLISTED: &[Route] = &[
     },
     Route {
         method: "GET",
-        path: "/api/settings/updates",
-        what: "Whether this leader looks for a newer smeltr release once a day. No query.",
-        body: "",
-    },
-    Route {
-        method: "PUT",
-        path: "/api/settings/updates",
-        what: "Turn the daily look for a newer smeltr release on or off. No query.",
-        body: "{ check: boolean }",
-    },
-    Route {
-        method: "POST",
-        path: "/api/settings/updates/check",
-        what: "Check for a newer smeltr release now; returns the settings once the check is recorded. No query.",
-        body: "",
-    },
-    Route {
-        method: "GET",
         path: "/api/settings/oidc",
         what: "OIDC sign-in settings (whether a secret is set, and the redirect URI). No query.",
         body: "",
@@ -172,77 +154,6 @@ const UNLISTED: &[Route] = &[
         path: "/api/settings/agent",
         what: "Set AI agent provider settings; turning on probes the endpoint. Only a person sets the instructions agents follow and the sites they may read. No query.",
         body: "{ enabled: boolean, provider: 'anthropic'|'openai'|'openai-compatible', endpoint: string, model: string, apiKey?: string (absent keeps, '' removes) }",
-    },
-    Route {
-        method: "GET",
-        path: "/api/settings/workers",
-        what: "How long a silent ephemeral worker is kept before it is forgotten. No query.",
-        body: "",
-    },
-    Route {
-        method: "PUT",
-        path: "/api/settings/workers",
-        what: "Set how long a silent ephemeral worker is kept. No query.",
-        body: "{ ephemeralForgetAfterSeconds: number }",
-    },
-    Route {
-        method: "GET",
-        path: "/api/settings/log-levels",
-        what: "The levels the fleet keeps its log lines at, and the classes, services and levels an override may name. No query.",
-        body: "",
-    },
-    Route {
-        method: "PUT",
-        path: "/api/settings/log-levels",
-        what: "Set the levels the fleet keeps its log lines at. Replaces all current levels. No query.",
-        body: "{ default?: 'error'|'warn'|'info'|'debug'|'trace', overrides?: [{ class?: string, type?: string, service?: string, level: 'error'|'warn'|'info'|'debug'|'trace' }] }",
-    },
-    Route {
-        method: "GET",
-        path: "/api/settings/git-remote",
-        what: "Git remote settings and sync state (whether a token is set, poll bounds). No query.",
-        body: "",
-    },
-    Route {
-        method: "PUT",
-        path: "/api/settings/git-remote",
-        what: "Set or clear the git remote the leader follows and pushes to. No query.",
-        body: "{ url: string ('' disconnects), user?: string, token?: string (absent keeps, '' removes), pollSeconds: number (0 = manual), approvePushes?: boolean }",
-    },
-    Route {
-        method: "POST",
-        path: "/api/settings/git-remote/sync",
-        what: "Fetch and follow the remote now; returns the settings. No query.",
-        body: "",
-    },
-    Route {
-        method: "GET",
-        path: "/api/settings/alerts",
-        what: "The mail server and the alert channels: where each sends, which issues and groups it takes, its mute, \
-               and its last failed send. Passwords and secrets only as whether one is stored. No query.",
-        body: "",
-    },
-    Route {
-        method: "PUT",
-        path: "/api/settings/alerts/mail",
-        what: "Set the one mail server email channels send through. No query.",
-        body: "{ enabled: boolean, host: string, port: number, encryption: 'startTls'|'tls', from: string, \
-               username?: string, password?: string (absent keeps, '' removes) }",
-    },
-    Route {
-        method: "PUT",
-        path: "/api/settings/alerts/channels",
-        what: "Replace every alert channel; one left out is removed. A new channel has id ''. No query.",
-        body: "{ channels: [{ id: string, name: string, kind: { type: 'webhook', url: string, \
-               format: 'genericJson'|'slack'|'teams'|'pagerDuty', secretHeader?: string } | { type: 'email', \
-               to: string[] }, groups?: string[] (absent = all), includeMessage: boolean, conditions: string[], \
-               mutedUntil?: number (epoch ms), secret?: string (absent keeps, '' removes) }] }",
-    },
-    Route {
-        method: "POST",
-        path: "/api/settings/alerts/test",
-        what: "Send a test to one channel as given, saved or not. No query.",
-        body: "one channel, as in PUT /api/settings/alerts/channels",
     },
     Route {
         method: "GET",
@@ -297,61 +208,6 @@ const UNLISTED: &[Route] = &[
         path: "/api/settings/tls/rotation/deadline",
         what: "Move when an open rotation cuts over without waiting for the fleet. No query.",
         body: "{ incoming: string (as for cutover), deadlineMillis: number (after now, no later than the rotation can wait) }",
-    },
-    // -- secrets --
-    Route {
-        method: "GET",
-        path: "/api/secrets",
-        what: "Secret names, custody, versions and where each version is deployed, as `secrets`; never values. No query.",
-        body: "",
-    },
-    Route {
-        method: "POST",
-        path: "/api/secrets",
-        what: "Create a secret. No query.",
-        body: "{ name: string, custody: 'worker-local'|'leader-stored', description?: string, value?: string (required for leader-stored) }",
-    },
-    Route {
-        method: "POST",
-        path: "/api/secrets/{name}/versions",
-        what: "Store a new version of a secret's value; prunes versions retention no longer keeps. No query.",
-        body: "{ value: string }",
-    },
-    Route {
-        method: "DELETE",
-        path: "/api/secrets/{name}",
-        what: "Delete a secret or a certificate; refused while the deployed bundle or main's head names it, or the leader serves it. No query.",
-        body: "",
-    },
-    Route {
-        method: "DELETE",
-        path: "/api/secrets/{name}/versions/{version}",
-        what: "Forget one version of a secret; refused while it is deployed or on main. No query.",
-        body: "",
-    },
-    Route {
-        method: "POST",
-        path: "/api/secrets/{name}/verify",
-        what: "Check whether a candidate equals a stored version (5 tries per secret per minute); answers { matches }. No query.",
-        body: "{ version: number, candidate: string }",
-    },
-    Route {
-        method: "POST",
-        path: "/api/secrets/{name}/references",
-        what: "On a branch, point every reference to this secret at one version and open a change. No query.",
-        body: "{ version: number, branch: string (not main) }",
-    },
-    Route {
-        method: "GET",
-        path: "/api/settings/encryption-key",
-        what: "Whether the secrets encryption key is held, missing or mismatched, and which values it cannot open. No query.",
-        body: "",
-    },
-    Route {
-        method: "POST",
-        path: "/api/settings/encryption-key/regenerate",
-        what: "Write a new secrets encryption key in place of a missing or mismatched one; every value it lists must then be entered again. No query.",
-        body: "",
     },
     // -- certificates --
     Route {
@@ -457,26 +313,8 @@ mod tests {
         "GET /api/roles",
         "DELETE /api/roles/{name}",
         "PUT /api/roles/{name}",
-        "GET /api/secrets",
-        "POST /api/secrets",
-        "DELETE /api/secrets/{name}",
-        "POST /api/secrets/{name}/references",
-        "POST /api/secrets/{name}/verify",
-        "POST /api/secrets/{name}/versions",
-        "DELETE /api/secrets/{name}/versions/{version}",
         "GET /api/settings/agent",
         "PUT /api/settings/agent",
-        "GET /api/settings/alerts",
-        "PUT /api/settings/alerts/channels",
-        "PUT /api/settings/alerts/mail",
-        "POST /api/settings/alerts/test",
-        "GET /api/settings/encryption-key",
-        "POST /api/settings/encryption-key/regenerate",
-        "GET /api/settings/git-remote",
-        "PUT /api/settings/git-remote",
-        "POST /api/settings/git-remote/sync",
-        "GET /api/settings/log-levels",
-        "PUT /api/settings/log-levels",
         "GET /api/settings/oidc",
         "PUT /api/settings/oidc",
         "GET /api/settings/sessions",
@@ -490,11 +328,6 @@ mod tests {
         "POST /api/settings/tls/rotation",
         "POST /api/settings/tls/rotation/cutover",
         "PUT /api/settings/tls/rotation/deadline",
-        "GET /api/settings/updates",
-        "PUT /api/settings/updates",
-        "POST /api/settings/updates/check",
-        "GET /api/settings/workers",
-        "PUT /api/settings/workers",
     ];
 
     #[test]

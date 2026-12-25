@@ -1,5 +1,6 @@
 //! Whether a newer release is out, and whether the leader checks for one.
 
+use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::envelope::{Envelope, Refusal, Settings};
 use crate::leader::store::{Actor, StoredSettings};
 use crate::leader::updates::{Checking, TIMEOUT, checking};
@@ -8,14 +9,46 @@ use axum::Json;
 use axum::extract::State;
 use std::time::Duration;
 
+pub(crate) fn routes() -> Routes<AppState> {
+    Routes::new()
+        .route(
+            "/api/settings/updates",
+            Methods::new()
+                .get(
+                    "Read whether the leader checks for new releases",
+                    "If `check` is true, the leader asks smeltr.sh once a day whether a newer \
+                     release is published. `newerRelease` in `GET /api/system` names the one it \
+                     found.",
+                    get_settings,
+                )
+                .put(
+                    "Turn the daily check for new releases on or off",
+                    "When you turn it on, the leader checks at once.",
+                    put_settings,
+                ),
+        )
+        .route(
+            "/api/settings/updates/check",
+            Methods::new().post(
+                "Check for a new release now",
+                "The answer comes when the check has ended, even if it failed. Then read \
+                 `releaseCheck` in `GET /api/system`. If it has a `failure`, the check \
+                 failed. Otherwise, `newerRelease` is there if a newer release is published. \
+                 The request is refused with 409 if the daily check is off, if the leader's \
+                 build is not a release, or if the check takes too long.",
+                post_check,
+            ),
+        )
+}
+
 /// `GET /api/settings/updates`.
-pub(crate) async fn get_settings(State(state): State<AppState>) -> Envelope<Settings<Checking>> {
+async fn get_settings(State(state): State<AppState>) -> Envelope<Settings<Checking>> {
     Envelope::settings(run_store(state.store, Checking::read).await, None)
 }
 
 /// `PUT /api/settings/updates`. Recorded with who set it, in the transaction that sets it; the timer checks at once
 /// when it is turned on.
-pub(crate) async fn put_settings(
+async fn put_settings(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Json(request): Json<Checking>,
@@ -34,7 +67,7 @@ pub(crate) async fn put_settings(
 
 /// `POST /api/settings/updates/check`: wake the timer to check now, and answer once that check is recorded. If a
 /// check is already under way, it answers the request.
-pub(crate) async fn post_check(
+async fn post_check(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
 ) -> Envelope<Settings<Checking>> {
