@@ -30,15 +30,230 @@ use crate::config_file::{
     self, DestinationDto, FileConfig, FileSet, LookupSourceDto, LookupTableDto, PipelineDto, RawBundle, RouteDto,
     SourceDto,
 };
-use crate::leader::api::route_list::{Shaped, Shapes, Types};
+use crate::leader::api::route_list::{Methods, Routes, Shaped, Shapes, Types};
 use crate::leader::envelope::{ApiError, Envelope, Refusal};
 use crate::leader::store::Actor;
 use crate::leader::tree::TreeFiles;
-use crate::leader::{blocking, blocking_answer, git, streamed};
+use crate::leader::{AppState, blocking, blocking_answer, git, streamed};
 use crate::lookup::mmdb::{MmdbTable, Survey};
 use crate::plan::config::LookupFile;
 use crate::startup_config::leader_data_dir;
 use crate::topology::TopologyConfig;
+
+pub(crate) fn routes() -> Routes<AppState> {
+    Routes::new()
+        .route(
+            "/api/areas/{area}",
+            Methods::new().get(
+                "Read an area's whole configuration",
+                "Leave out `branch` to read main. Set `at` to read a specific commit. `config` \
+                 has the area's sources, routes, pipelines, destinations, lookup tables, grok \
+                 patterns and schemas. To replace one of those lists, start from the one here \
+                 and change it. Samples and tests are not included. If a file cannot be read, \
+                 the answer is 500. `errors` then names the file, and `config` has what is in \
+                 the other files. Do not send an incomplete list back, as any missing objects \
+                 will be removed.",
+                get_config,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/unreadable",
+            Methods::new().get(
+                "List an area's configuration files that cannot be read",
+                "Leave out `branch` to read main. Set `at` to read a specific commit. For a \
+                 worker group, the list includes the files of `shared`. `why` says what is \
+                 wrong with a file. Its `path` starts with `shared/`, or with `groups/` and the \
+                 worker group's ID. To read or repair the file, use \
+                 `/api/areas/{area}/files/{path}`. For `groups/east/pipelines/broken.json`, \
+                 `area` is `east` and `path` is `pipelines/broken.json`. You can delete the \
+                 file only if `deletable` is true.",
+                get_unreadable,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/sources-and-routes",
+            Methods::new().put(
+                "Replace an area's sources, routes or exception answers on a branch",
+                "Name a work branch in `branch`. Main cannot be edited directly. Send one or \
+                 more of `sources`, `routes` and `exceptions`. They are saved in one commit. A \
+                 part you leave out stays as it is. Each list you send replaces the whole list, \
+                 so an object you leave out of it is removed. Start from the lists in `GET \
+                 /api/areas/{area}`. Set `exceptions` to null to go back to the built-in \
+                 answers. `shared` takes no `exceptions`. The save goes through even if it \
+                 breaks something, and `errors` then says what is broken.",
+                put_sources_and_routes,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/destinations",
+            Methods::new().put(
+                "Replace an area's destinations on a branch",
+                "Name a work branch in `branch`. Main cannot be edited directly. Send every \
+                 destination that the area should have; any omitted destinations will be \
+                 removed. Start from `config.destinations` in `GET /api/areas/{area}`. The save \
+                 goes through even if it breaks something, and `errors` then says what is \
+                 broken.",
+                put_destinations,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/grok-patterns",
+            Methods::new().put(
+                "Replace an area's grok patterns on a branch",
+                "Name a work branch in `branch`. Main cannot be edited directly. Send every \
+                 pattern that the area should have; any omitted patterns will be removed. Start \
+                 from `config.grokPatterns` in `GET /api/areas/{area}`. The save goes through \
+                 even if it breaks something, and `errors` then says what is broken.",
+                put_grok_patterns,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/schemas",
+            Methods::new().put(
+                "Replace an area's schemas on a branch",
+                "Name a work branch in `branch`. Main cannot be edited directly. Send every \
+                 schema that the area should have, including all its fields; any omitted \
+                 schemas will be removed. Start from `config.schemas` in `GET \
+                 /api/areas/{area}`.",
+                put_schemas,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/lookups",
+            Methods::new().put(
+                "Replace an area's lookup tables on a branch",
+                "Name a work branch in `branch`. Main cannot be edited directly. Send every \
+                 table that the area should have; any omitted tables will be removed. Start \
+                 from `config.lookupTables` in `GET /api/areas/{area}`. To replace the rows of \
+                 a `csv` table, send the entire file text in `contents`. For a new `csv` \
+                 table, also set `path` to an empty string. To use a file you uploaded, set \
+                 `path` to the path that `POST /api/areas/{area}/lookups/upload` returns.",
+                put_lookup_tables,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/lookups/file",
+            Methods::new().get(
+                "Read a CSV lookup file's text",
+                "Leave out `branch` to read main. Set `at` to read a specific commit. `path` is \
+                 the path that the lookup table has, such as `lookups/sites.csv`.",
+                get_lookup_file,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/lookups/columns",
+            Methods::new().get(
+                "List a lookup file's columns, with a guess at each type",
+                "Leave out `branch` to read main. Set `at` to read a specific commit. `path` is \
+                 the path that the lookup table has, such as `lookups/sites.csv`. Set \
+                 `delimiter` if the CSV does not use commas. A lookup step can read each column \
+                 that `columns` names.",
+                get_lookup_columns,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/lookups/mmdb",
+            Methods::new().get(
+                "Read what a MaxMind database contains, and look up an IP address in it",
+                "Leave out `branch` to read main. Set `at` to read a specific commit. `path` is \
+                 the path that the lookup table has, such as `lookups/geo.mmdb`. Set `ip` to \
+                 look up an address. `record` is then what the database has for it, or null if \
+                 it has nothing. `networks` is how many networks the database has. `buildEpoch` \
+                 is when it was built, in seconds since the Unix epoch.",
+                get_lookup_mmdb,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/pipelines",
+            Methods::new().get(
+                "List an area's pipelines, with their steps",
+                "Leave out `branch` to read main. The answer lists only the area's own \
+                 pipelines. The routes of a worker group can also use the pipelines of \
+                 `shared`. To list those, use `shared` as the area. If a file cannot be read, \
+                 the answer is 500. `errors` then names the file, and the pipelines from the \
+                 other files are still listed.",
+                list_pipelines,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/pipelines/{id}",
+            Methods::new()
+                .get(
+                    "Read a pipeline by its ID, and the commit it was read at",
+                    "Leave out `branch` to read main. Set `at` to read a specific commit. A 404 with a \
+                     commit means that the commit does not have the pipeline.",
+                    get_pipeline,
+                )
+                .put(
+                    "Create or replace a pipeline on a branch",
+                    "Send the whole pipeline, with its steps in the form GET returns them. A field you leave \
+                     out is removed, so send `folder`, `steps` and `produces` when you rename a pipeline. \
+                     The ID in the path wins over the ID in the body.",
+                    put_pipeline,
+                )
+                .delete(
+                    "Delete a pipeline on a branch",
+                    "Name a work branch in `branch`. Main cannot be edited directly. To see which \
+                     routes and pipelines use it, read `GET \
+                     /api/areas/{area}/pipelines/{id}/connections` first. The pipeline is deleted \
+                     even if something still uses it, and `errors` then says what is broken.",
+                    delete_pipeline,
+                ),
+        )
+        .route(
+            "/api/areas/{area}/samples",
+            Methods::new().get(
+                "List an area's samples",
+                "Leave out `branch` to read main. `records` is how many records the sample has, \
+                 and `source` is the source they stand for. `written` is when the sample was \
+                 last saved, in seconds since the Unix epoch. `captured` is when its records \
+                 were captured or pasted. If a file cannot be read, the answer is 500. `errors` \
+                 then names the file, and the samples from the other files are still listed.",
+                list_samples,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/samples/{id}",
+            Methods::new()
+                .get(
+                    "Read a sample and its records",
+                    "Leave out `branch` to read main. Set `at` to read a specific commit. \
+                     Each of `rows` is a record, with its `values` in the order of \
+                     `columns`. A column with a `value` has that value in every row, and \
+                     the rows leave it out. A 404 with a commit means that the commit does \
+                     not have the sample.",
+                    get_sample,
+                )
+                .put(
+                    "Create or replace a sample on a branch",
+                    "Name a work branch in `branch`. Main cannot be edited directly. Send \
+                     the whole sample, with `columns` and `rows` in the form GET returns \
+                     them. A sample has from 1 to 1000 records. The ID in the path wins \
+                     over the ID in the body. A test of the sample fails when the number \
+                     of records changes.",
+                    put_sample,
+                )
+                .delete(
+                    "Delete a sample on a branch",
+                    "Name a work branch in `branch`. Main cannot be edited directly. The sample's \
+                     tests cannot run without it. Delete them as well, as they will otherwise remain.",
+                    delete_sample,
+                ),
+        )
+        .route(
+            "/api/areas/{area}/undo",
+            Methods::new().post(
+                "Undo a branch's changes to one object or file",
+                "Name a work branch in `branch`. Main cannot be edited directly. The \
+                 object goes back to how it was when the branch left main, in a new \
+                 commit. An object that the branch added is removed. For a sample, a \
+                 test, a lookup file or a file that cannot be read, send only `path`, \
+                 its path in the area, such as `samples/example.json`. If nothing \
+                 changed, the answer is 409.",
+                undo,
+            ),
+        )
+}
 
 /// What a request that names no branch acts on: `main`, so it reads what the fleet runs, and a write is refused by
 /// [`Writing::open`] the same as one aimed at `main` by name.
@@ -98,7 +313,7 @@ impl Shaped for BaseCommit {
         shapes.header = Some(BASE_COMMIT_HEADER);
         // A save that names no branch goes to `main`, and is refused.
         if let Some(query) = &mut shapes.query {
-            query.insert("required".into(), serde_json::json!(["branch"]));
+            query["required"] = serde_json::json!(["branch"]);
         }
     }
 }
@@ -1248,7 +1463,7 @@ impl ConfigQuery {
     }
 }
 
-pub(crate) async fn get_config(AxPath(area): AxPath<String>, Query(q): Query<ConfigQuery>) -> Envelope<Config> {
+async fn get_config(AxPath(area): AxPath<String>, Query(q): Query<ConfigQuery>) -> Envelope<Config> {
     blocking_answer(move || config_in(&leader_data_dir(), &area, &q)).await
 }
 
@@ -1352,7 +1567,7 @@ impl SourcesAndRoutes {
 
 /// One commit for every part given, so no commit has a route that names a source it lacks, and a refusal saves none of
 /// them.
-pub(crate) async fn put_sources_and_routes(
+async fn put_sources_and_routes(
     State(state): State<crate::leader::AppState>,
     Extension(actor): Extension<Actor>,
     at: Addressed,
@@ -1370,7 +1585,7 @@ pub(crate) async fn put_sources_and_routes(
     at.save(actor, Touches::Every, message, |file| body.apply(file)).await
 }
 
-pub(crate) async fn put_destinations(
+async fn put_destinations(
     State(state): State<crate::leader::AppState>,
     Extension(actor): Extension<Actor>,
     at: Addressed,
@@ -1449,7 +1664,7 @@ pub(crate) async fn describe_certificates(Json(req): Json<DescribeRequest>) -> E
         .into()
 }
 
-pub(crate) async fn put_grok_patterns(
+async fn put_grok_patterns(
     Extension(actor): Extension<Actor>,
     at: Addressed,
     Json(patterns): Json<Vec<config_file::GrokPatternDto>>,
@@ -1460,7 +1675,7 @@ pub(crate) async fn put_grok_patterns(
     .await
 }
 
-pub(crate) async fn put_schemas(
+async fn put_schemas(
     Extension(actor): Extension<Actor>,
     at: Addressed,
     Json(schemas): Json<Vec<config_file::SchemaDto>>,
@@ -1480,7 +1695,7 @@ pub(crate) struct LookupTableEdit {
     contents: Option<String>,
 }
 
-pub(crate) async fn put_lookup_tables(
+async fn put_lookup_tables(
     State(state): State<crate::leader::AppState>,
     Extension(actor): Extension<Actor>,
     at: Addressed,
@@ -1645,7 +1860,7 @@ pub(crate) struct LookupFileQuery {
 }
 
 /// A CSV lookup file's text, for the editor to page, search and change, and the commit it was read at.
-pub(crate) async fn get_lookup_file(
+async fn get_lookup_file(
     AxPath(area): AxPath<String>,
     Query(q): Query<LookupFileQuery>,
 ) -> Result<LookupFileText, Refusal> {
@@ -1731,7 +1946,7 @@ pub(crate) struct MmdbInfo {
 }
 
 /// The file is read-only here.
-pub(crate) async fn get_lookup_mmdb(AxPath(area): AxPath<String>, Query(q): Query<MmdbQuery>) -> Envelope<MmdbInfo> {
+async fn get_lookup_mmdb(AxPath(area): AxPath<String>, Query(q): Query<MmdbQuery>) -> Envelope<MmdbInfo> {
     blocking_answer(move || mmdb_info_in(&leader_data_dir(), &area, &q).into()).await
 }
 
@@ -1816,7 +2031,7 @@ struct GuessedColumn {
     ty: String,
 }
 
-pub(crate) async fn get_lookup_columns(
+async fn get_lookup_columns(
     AxPath(area): AxPath<String>,
     Query(q): Query<LookupColumnsQuery>,
 ) -> Envelope<LookupColumns> {
@@ -1853,10 +2068,7 @@ pub(crate) struct Pipelines {
     commit: Option<String>,
 }
 
-pub(crate) async fn list_pipelines(
-    AxPath(area): AxPath<String>,
-    Query(branch): Query<BranchQuery>,
-) -> Envelope<Pipelines> {
+async fn list_pipelines(AxPath(area): AxPath<String>, Query(branch): Query<BranchQuery>) -> Envelope<Pipelines> {
     let q = ConfigQuery { branch, at: None };
     blocking_answer(move || pipelines_in(&leader_data_dir(), &area, &q)).await
 }
@@ -1879,7 +2091,7 @@ pub(crate) struct Pipeline {
     commit: Option<String>,
 }
 
-pub(crate) async fn get_pipeline(
+async fn get_pipeline(
     AxPath((area, id)): AxPath<(String, String)>,
     Query(q): Query<ConfigQuery>,
 ) -> Envelope<Pipeline> {
@@ -1912,7 +2124,7 @@ fn pipeline_in(data_dir: &Path, area: &str, id: &str, q: &ConfigQuery) -> Envelo
 }
 
 /// Create-or-replace by the stable `{id}`. Display names may repeat or change; the path owns the identity.
-pub(crate) async fn put_pipeline(
+async fn put_pipeline(
     Extension(actor): Extension<Actor>,
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
@@ -1935,7 +2147,7 @@ fn replace_pipeline(file: &mut FileConfig, id: &str, mut pipeline: PipelineDto) 
     }
 }
 
-pub(crate) async fn delete_pipeline(
+async fn delete_pipeline(
     Extension(actor): Extension<Actor>,
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
@@ -2023,11 +2235,7 @@ pub(crate) enum UndoRequest {
 
 /// Puts one object, or one file no section owns, back the way it was where the branch left `main`, as one save on
 /// the branch.
-pub(crate) async fn undo(
-    Extension(actor): Extension<Actor>,
-    at: Addressed,
-    Json(req): Json<UndoRequest>,
-) -> Envelope<Save> {
+async fn undo(Extension(actor): Extension<Actor>, at: Addressed, Json(req): Json<UndoRequest>) -> Envelope<Save> {
     blocking_answer(move || undo_in(&leader_data_dir(), &at.branch, at.base, &at.area, req, &actor)).await
 }
 
@@ -2302,7 +2510,7 @@ fn fill_written(reading: &Reading, samples: &mut [config_file::SampleSummary]) -
     Ok(())
 }
 
-pub(crate) async fn list_samples(AxPath(area): AxPath<String>, Query(q): Query<BranchQuery>) -> Envelope<Samples> {
+async fn list_samples(AxPath(area): AxPath<String>, Query(q): Query<BranchQuery>) -> Envelope<Samples> {
     let branch = q.name().to_string();
     let read = blocking(move || {
         let reading = open_for_read(&branch, &area)?;
@@ -2328,10 +2536,7 @@ pub(crate) async fn list_samples(AxPath(area): AxPath<String>, Query(q): Query<B
 }
 
 /// A sample at the branch's tip, or at the commit `at` names.
-pub(crate) async fn get_sample(
-    AxPath((area, id)): AxPath<(String, String)>,
-    Query(q): Query<ConfigQuery>,
-) -> Envelope<Sample> {
+async fn get_sample(AxPath((area, id)): AxPath<(String, String)>, Query(q): Query<ConfigQuery>) -> Envelope<Sample> {
     let read = blocking(move || {
         let reading = q.open_in(&leader_data_dir(), &area)?;
         let sample =
@@ -2357,7 +2562,7 @@ pub(crate) async fn get_sample(
 }
 
 /// Create-or-replace by the `{id}` in the path, which is the sample's id whatever the body says.
-pub(crate) async fn put_sample(
+async fn put_sample(
     Extension(actor): Extension<Actor>,
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
@@ -2383,7 +2588,7 @@ pub(crate) async fn put_sample(
 }
 
 /// Removing it from the branch. The blob stays reachable in history, which is what makes a rollback restore it.
-pub(crate) async fn delete_sample(
+async fn delete_sample(
     Extension(actor): Extension<Actor>,
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
@@ -2583,7 +2788,7 @@ fn unreadable_of(reading: Reading) -> Result<(Vec<UnreadableFile>, String), Refu
 }
 
 /// What does not load at the branch's tip, or at the commit `at` names.
-pub(crate) async fn get_unreadable(AxPath(area): AxPath<String>, Query(q): Query<ConfigQuery>) -> Envelope<Unreadable> {
+async fn get_unreadable(AxPath(area): AxPath<String>, Query(q): Query<ConfigQuery>) -> Envelope<Unreadable> {
     let read = move || {
         let (files, commit) = unreadable_of(q.open_in(&leader_data_dir(), &area)?)?;
         Ok::<_, Refusal>(Unreadable {

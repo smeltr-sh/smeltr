@@ -4,14 +4,76 @@
 use axum::extract::Json;
 
 use crate::config_file::{self, NoUnknownKeys};
+use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::envelope::{ApiError, Envelope, Refusal};
 use crate::leader::preview::{
     FormatRequest, Formatted, LineBreakerRequest, Preview, PreviewRequest, RoutePreview, RoutePreviewRequest,
     format_code, line_breaker_verdict, route_run, run_preview, run_route_preview, single_origin_declared_at,
 };
-use crate::leader::{api, blocking_answer};
+use crate::leader::{AppState, api, blocking_answer};
 
-pub(crate) async fn route_preview(
+pub(crate) fn routes() -> Routes<AppState> {
+    Routes::new()
+        .route(
+            "/api/areas/{area}/preview/pipeline",
+            Methods::new().post(
+                "Run a pipeline over a sample, without saving",
+                "Take `config` from `GET /api/areas/{area}`, make your changes, and send it as \
+                 a JSON string. `pipeline` is the pipeline's ID. `sample` is the ID of a sample \
+                 on the branch in `branch`, or on main if you leave `branch` out. To use \
+                 records you captured instead, send the capture's session ID in `capture`. Each \
+                 entry of `rows` is one output of the pipeline. `row` says which record it came \
+                 from, counted from 0, and `json` is null if the pipeline dropped the record. \
+                 If the pipeline cannot run, the answer is 422, and `stage` says where it \
+                 stopped. A record can fail a step even when the request succeeds, so check \
+                 `exceptions`. To check a test, set `test` to the ID of one of the pipeline's \
+                 tests over this sample. `verdict.passed` then says whether it passes. To get \
+                 only some rows, set `filter` to a condition on the output, such as \
+                 `status >= 500`. To see which steps changed each field, set `attribution` to \
+                 true and read `steps` in each row. `droppedBy` then names the step that dropped \
+                 the record. To include the internal fields, whose names start with `__`, set \
+                 `show_internal` to true. To list every field the pipeline can write, with its \
+                 type, set `dictionary` to true. That answer is large. Leave out `after_dot`, \
+                 `as_sample` and `capture_filter`, which are for the pipeline editor.",
+                preview,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/preview/routes",
+            Methods::new().post(
+                "Run a sample through an area's routes, without saving",
+                "Take `config` from `GET /api/areas/{area}`, make your changes, and send it as \
+                 a JSON string. `sample` is the ID of a sample on the branch in `branch`, or on \
+                 main if you leave `branch` out. To use records you captured instead, send the \
+                 capture's session ID in `capture`. If the sample does not say which source it \
+                 is from, set `source` to a source's ID. In each entry of `rows`, `matched` \
+                 lists the routes that take the record. `through` says what each route's \
+                 pipeline wrote, and which destinations it goes to. Look up a route's number in \
+                 `route_ids`, counted from 0, and a destination's in `destination_names`. \
+                 `unmatched` says what happens to a record that no route takes. To check a test, \
+                 set `test` to the ID of a test over this sample that has no `pipeline`. \
+                 `verdict.passed` then says whether it passes.",
+                route_preview,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/preview/schema-import",
+            Methods::new().post(
+                "Make a schema from a file with a pipeline, without saving",
+                "Send the file's text in `text`. Take `config` from `GET /api/areas/{area}` and \
+                 send it as a JSON string. `pipeline` is the ID of the pipeline that reads the \
+                 file. It gets each line as a record. If a record can span lines, set \
+                 `lineBreaker` to a regular expression whose first group matches what separates \
+                 two records. For each field of the schema, the pipeline must write a record \
+                 with `field` and `type`, and can add `requirement` and `description`. The \
+                 answer has the schema, with the `id` and `title` you sent. To save it, add it \
+                 to the list you send to `PUT /api/areas/{area}/schemas`.",
+                import_schema,
+            ),
+        )
+}
+
+async fn route_preview(
     axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     axum::extract::Extension(actor): axum::extract::Extension<crate::leader::store::Actor>,
     axum::extract::Extension(access): axum::extract::Extension<crate::leader::access::Access>,
@@ -135,7 +197,7 @@ pub(crate) struct OverCapture<T> {
     unknown: NoUnknownKeys,
 }
 
-pub(crate) async fn preview(
+async fn preview(
     axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     axum::extract::Extension(actor): axum::extract::Extension<crate::leader::store::Actor>,
     axum::extract::Extension(access): axum::extract::Extension<crate::leader::access::Access>,
@@ -211,7 +273,7 @@ pub(crate) struct ImportRequest {
     line_breaker: Option<String>,
 }
 
-pub(crate) async fn import_schema(
+async fn import_schema(
     axum::extract::Path(area): axum::extract::Path<String>,
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
     Json(req): Json<ImportRequest>,

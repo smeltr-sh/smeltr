@@ -2,6 +2,7 @@
 
 use crate::core::time::now_millis;
 use crate::enrollment_code::{Authority, EnrollmentCode};
+use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::enrollment_codes::{
     DEFAULT_LIFETIME_HOURS, DEFAULT_USES, ENROLLMENT_RETRIED, NamesAuthority, Presenting, Standing, authority_of,
 };
@@ -12,6 +13,36 @@ use crate::leader::store::{Actor, EnrollmentCodeRecord, NewEnrollmentCode, Spend
 use crate::leader::{AppState, auth, run_store, tls};
 use axum::Json;
 use axum::extract::{Path, State};
+
+pub(crate) fn routes() -> Routes<AppState> {
+    Routes::new()
+        .route(
+            "/api/enrollment-codes",
+            Methods::new()
+                .get(
+                    "List enrollment codes, their limits and the workers that used them",
+                    "The answer never includes the code itself, which is shown only when it is issued.",
+                    list,
+                )
+                .post(
+                    "Issue a permanent or ephemeral worker enrollment code",
+                    "Save the code, which is `value` in the answer. It is not shown again. `kind` is \
+                     permanent when you leave it out. For a permanent code, `maxUses` is 1 and \
+                     `lifetimeHours` is 24 when you leave them out. An ephemeral code takes neither. \
+                     `groupId` must be a deployed worker group. It is only a label. The worker still names \
+                     its own group.",
+                    mint,
+                ),
+        )
+        .route(
+            "/api/enrollment-codes/{id}",
+            Methods::new().delete(
+                "Withdraw an enrollment code",
+                "Workers that already enrolled keep their own credentials.",
+                withdraw,
+            ),
+        )
+}
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -53,7 +84,7 @@ struct MintedEnrollmentCode {
 /// `actor` is what the gate attached. It is optional because the router this handler sits in is composed without a
 /// gate by tests and by anything embedding the leader; in a served process the gate always ran, and there is no
 /// route to here that skips it.
-pub(crate) async fn mint(
+async fn mint(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Json(request): Json<MintRequest>,
@@ -208,7 +239,7 @@ pub(crate) struct EnrollmentCodes {
 }
 
 /// `GET /api/enrollment-codes`: what is outstanding, and what brought a worker in.
-pub(crate) async fn list(State(state): State<AppState>) -> Envelope<EnrollmentCodes> {
+async fn list(State(state): State<AppState>) -> Envelope<EnrollmentCodes> {
     let presenting = Presenting::read(&tls::dir_of(&state.data_dir));
     let now_ms = now_millis();
     let listed = match run_store(state.store, move |s| {
@@ -262,7 +293,7 @@ fn dto(code: EnrollmentCodeRecord, minted_by: String, presenting: &Presenting) -
 }
 
 /// `DELETE /api/enrollment-codes/{id}`: stop it bringing in anybody else.
-pub(crate) async fn withdraw(
+async fn withdraw(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Path(id): Path<String>,
