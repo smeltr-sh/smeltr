@@ -532,8 +532,8 @@ pub fn held_for_preview(
     session: &str,
 ) -> Result<config_file::SampleDto, String> {
     let gone = || {
-        "these records are no longer available: newer ones replaced them, they expired from inactivity, or they \
-         were dropped to free up space. Capture or paste them again"
+        "These records are no longer available because they were replaced, expired due to inactivity, or dropped to \
+         free up space. Capture or paste them again."
             .to_string()
     };
     if captures.owner(session).as_deref() != Some(actor.id.as_str()) {
