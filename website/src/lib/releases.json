@@ -59,7 +59,7 @@
             "prs": [1714]
           },
           {
-            "text": "Scripts that save to a new worker group: before you upgrade, make them create the group first, with `POST /api/worker-groups`. The leader now refuses with 404 to save to, or read, a worker group that the branch does not have. Before, a save created the group, and a read answered with an empty configuration.",
+            "text": "Scripts that save to a new worker group: before you upgrade, make them create the group first, with `POST /api/worker-groups`. If the branch does not have the worker group, the leader now refuses the save with 404. Before, the save created the group.",
             "prs": [1928]
           },
           {

@@ -13,8 +13,6 @@ import {
   bringCurrent,
   MAIN_BRANCH,
   setBranch,
-  setScope,
-  SHARED_SCOPE,
   captureStatus,
 } from './api';
 import { errors } from './errors.svelte';
@@ -432,41 +430,5 @@ describe('what a call that succeeded answers beside it', () => {
     expect(
       errors.entries.some((e) => e.errors.some((x) => x.message === 'a warning about the bundle')),
     ).toBe(false);
-  });
-
-  describe('once its area is left', () => {
-    beforeEach(() => {
-      errors.entries = [];
-      vi.stubGlobal('location', { hash: '#/build/sources' });
-      setScope('gone');
-    });
-    const refusing = () =>
-      vi.stubGlobal('fetch', () =>
-        Promise.resolve(
-          new Response(JSON.stringify({ ok: false, errors: [{ message: 'no such group' }] })),
-        ),
-      );
-    const said = () => errors.entries.map((e) => e.errors[0].message);
-
-    it('leaves the error bar', async () => {
-      refusing();
-      await listTests();
-      expect(said()).toEqual(['no such group']);
-      setScope(SHARED_SCOPE);
-      expect(said()).toEqual([]);
-    });
-
-    it('is shown for a save answered after, and not for a read', async () => {
-      refusing();
-      const read = listTests();
-      setScope(SHARED_SCOPE);
-      await read;
-      expect(said()).toEqual([]);
-      setScope('gone');
-      const save = putSourcesAndRoutes({ sources: [] });
-      setScope(SHARED_SCOPE);
-      await save;
-      expect(said()).toEqual(['no such group']);
-    });
   });
 });

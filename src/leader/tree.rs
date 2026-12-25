@@ -140,16 +140,6 @@ pub(crate) fn has_group(repo: &Path, rev: &str, group_id: &str) -> Result<bool, 
     Ok(groups_at(repo, rev)?.iter().any(|group| group == group_id))
 }
 
-/// Refuses the area at `prefix` when it is a group that `rev` does not have.
-pub(crate) fn refuse_missing_group(repo: &Path, rev: &str, prefix: &str) -> Result<(), Refusal> {
-    match crate::leader::api::config::group_of(prefix) {
-        Some(group) if !has_group(repo, rev, group)? => {
-            Err(Refusal::not_found(format!("this branch has no worker group {group:?}")))
-        }
-        _ => Ok(()),
-    }
-}
-
 /// The pointers of the lookup files that the bundles under `prefixes` name at `rev`, each with the path it is committed
 /// at -- the last one read, where two paths hold the same file. A table whose file is not there is
 /// left out, and loading the bundle is what reports it; a bundle whose tables or files cannot be read, or a file

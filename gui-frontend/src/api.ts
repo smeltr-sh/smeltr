@@ -1319,15 +1319,13 @@ const SAFE = new Set(['GET', 'HEAD', 'OPTIONS']);
 async function apiJson<T>(url: string, init?: RequestInit, weight: Weight = 'bar'): Promise<T> {
   const method = (init?.method ?? 'GET').toUpperCase();
   const call = errors.call(method, url, weight);
-  const readIn = scope;
   let answer: T;
   try {
     answer = await send<T>(url, method, init);
   } catch (e) {
     throw failed(call, e);
   }
-  // A read answered after the scope changed is about a page no longer on screen.
-  if (scope === readIn || !SAFE.has(method)) answered(call, answer);
+  answered(call, answer);
   return answer;
 }
 
@@ -1577,8 +1575,6 @@ export function currentScope(): string {
 export function setScope(name: string, hash?: string): void {
   scope = name;
   baseCommit = null;
-  // What the page reported under the old scope is no longer on screen.
-  errors.left('');
   store(SCOPE_KEY, name);
   if (typeof window !== 'undefined') {
     // The shell draws the scope -- the chip, the rail's hue and the page

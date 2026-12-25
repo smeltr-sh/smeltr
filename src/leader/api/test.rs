@@ -407,10 +407,11 @@ fn run_in(
     // both sides for a group scope, the same way `exec_file` is: an edit landing only in `shared/` -- a source, a
     // lookup table -- still has to show up as touched.
     let deployed = if touched_only {
-        // By way of `shared`, because `main` does not have a group that the branch adds, so that group's bundle there
-        // is empty.
-        let main = api::config::Reading::open_in(data_dir, crate::leader::git::MAIN_BRANCH, config_file::SHARED_DIR)?;
-        Some(main.sibling(scope)?)
+        Some(api::config::Reading::open_in(
+            data_dir,
+            crate::leader::git::MAIN_BRANCH,
+            scope,
+        )?)
     } else {
         None
     };
