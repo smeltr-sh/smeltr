@@ -14,56 +14,6 @@ pub static CATALOG: LazyLock<Vec<Route>> =
 
 /// The routes not on the route list.
 const UNLISTED: &[Route] = &[
-    // -- config --
-    // -- accounts and roles --
-    Route {
-        method: "GET",
-        path: "/api/accounts",
-        what: "Every account, however it signs in (authSource local, oidc or key), with its roles and, for a key account, its keys not revoked, expired ones too, each with when it expires, never a key itself, as `accounts`. No query.",
-        body: "",
-    },
-    Route {
-        method: "POST",
-        path: "/api/accounts",
-        what: "Create a local account, returning a one-time temporary password, or an enabled key account holding no key yet. Each holds the roles it is given; the administrator role holds everything. No query.",
-        body: "{ authSource: 'local', username: string, displayName: string, roles?: string[] } | { authSource: 'key', displayName: string, roles?: string[] }",
-    },
-    Route {
-        method: "PATCH",
-        path: "/api/accounts/{id}",
-        what: "Change any of one account's display name, enabled state and, for a local or key account, roles; when one is refused, none changes. Disabling an account revokes every key it holds. No query.",
-        body: "{ displayName?: string, enabled?: boolean, roles?: string[] } (at least one)",
-    },
-    Route {
-        method: "DELETE",
-        path: "/api/accounts/{id}",
-        what: "Delete a disabled account for good, with its password, provider identity, roles, keys and conversations; its username and provider identity are then free for a new account. Refused for an enabled account and for admin. No query.",
-        body: "",
-    },
-    Route {
-        method: "POST",
-        path: "/api/accounts/{id}/reset-password",
-        what: "Give a local account a new temporary password (returned) and end its sessions. No query.",
-        body: "",
-    },
-    Route {
-        method: "POST",
-        path: "/api/accounts/{id}/revoke-sessions",
-        what: "End every session an account holds; answers { ended }. No query.",
-        body: "",
-    },
-    Route {
-        method: "POST",
-        path: "/api/accounts/{id}/keys",
-        what: "Give a key account a new key. The answer holds the key itself, this once. No query.",
-        body: "{ label?: string, expiresInDays?: number or null (1 or more; left out, 90; null, the key never expires) }",
-    },
-    Route {
-        method: "DELETE",
-        path: "/api/accounts/{id}/keys/{key}",
-        what: "Revoke one of a key account's keys. No query.",
-        body: "",
-    },
     Route {
         method: "GET",
         path: "/api/docs",
@@ -98,24 +48,6 @@ const UNLISTED: &[Route] = &[
         method: "GET",
         path: "/api/me/agent-permissions",
         what: "What the caller lets their own agent use. No query.",
-        body: "",
-    },
-    Route {
-        method: "GET",
-        path: "/api/roles",
-        what: "Every role by name, as `roles`, each with the provider groups that give it. The administrator role is built in. No query.",
-        body: "",
-    },
-    Route {
-        method: "PUT",
-        path: "/api/roles/{name}",
-        what: "Create a role or replace it whole. The administrator role holds everything, so only its groups can be changed. No query.",
-        body: "{ groups?: string[], areas?: { [area]: 'viewer'|'editor'|'deployer' } }",
-    },
-    Route {
-        method: "DELETE",
-        path: "/api/roles/{name}",
-        what: "Delete a role. The administrator role is built in and cannot be deleted. No query.",
         body: "",
     },
 ];
@@ -166,14 +98,6 @@ mod tests {
     /// The routes still registered outside the route list. A route that moves onto the list leaves this one, and no
     /// route is added to this one.
     const NOT_LISTED: &[&str] = &[
-        "GET /api/accounts",
-        "POST /api/accounts",
-        "DELETE /api/accounts/{id}",
-        "PATCH /api/accounts/{id}",
-        "POST /api/accounts/{id}/keys",
-        "DELETE /api/accounts/{id}/keys/{key}",
-        "POST /api/accounts/{id}/reset-password",
-        "POST /api/accounts/{id}/revoke-sessions",
         "GET /api/agent/conversations",
         "POST /api/agent/conversations",
         "DELETE /api/agent/conversations/{id}",
@@ -197,9 +121,6 @@ mod tests {
         "PUT /api/me/agent-instructions",
         "GET /api/me/agent-permissions",
         "PUT /api/me/agent-permissions",
-        "GET /api/roles",
-        "DELETE /api/roles/{name}",
-        "PUT /api/roles/{name}",
     ];
 
     #[test]

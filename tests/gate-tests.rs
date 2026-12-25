@@ -2918,8 +2918,8 @@ impl Contract {
         let content = "content/application~1json/schema";
         let takes = (body.as_ref()).map(|body| self.fits(&format!("{operation}/requestBody/{content}"), body));
         let (status, answer) = with_headers(leader, headers, method, path, body);
-        let refused = if status == 200 { "200" } else { "default" };
-        if let Err(why) = self.fits(&format!("{operation}/responses/{refused}/{content}"), &answer) {
+        let outcome = if (200..300).contains(&status) { "2XX" } else { "default" };
+        if let Err(why) = self.fits(&format!("{operation}/responses/{outcome}/{content}"), &answer) {
             panic!("{method} {path} answered {status} {answer}, which is not what the document says: {why}");
         }
         if let Some(takes) = takes {
@@ -3046,7 +3046,7 @@ fn the_openapi_file_is_what_a_leader_answers() {
     for (route, methods) in contract.document["paths"].as_object().unwrap() {
         for (method, operation) in methods.as_object().unwrap() {
             let place = format!("/paths/{}/{method}", route.replace('/', "~1"));
-            let answer = &operation["responses"]["200"]["content"];
+            let answer = &operation["responses"]["2XX"]["content"];
             if contract.called.contains(&place) || answer["application/json"].is_null() {
                 continue;
             }
@@ -3055,7 +3055,7 @@ fn the_openapi_file_is_what_a_leader_answers() {
             let by_hand = reference_operation(&method.to_uppercase(), route);
             let example = examples.get(&name).unwrap_or(&by_hand["result"]);
             let fits = contract.fits(
-                &format!("{place}/responses/200/content/application~1json/schema"),
+                &format!("{place}/responses/2XX/content/application~1json/schema"),
                 example,
             );
             assert_eq!(fits, Ok(()), "{name}: {example}");

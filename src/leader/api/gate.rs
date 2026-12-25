@@ -578,7 +578,7 @@ pub(crate) fn access_of(store: &Store, user: &UserRecord) -> Result<Access, Stor
 }
 
 /// `access`, as a session and the roster report it: `areas` is empty for an administrator, who holds everything.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct AccessDto {
     pub administrator: bool,
     pub areas: std::collections::BTreeMap<String, Level>,
