@@ -44,7 +44,7 @@ use crate::io::files::{
     Ask, CommitError, Committer, DataFile, FileConfig, FileDestination, FileFormat, Layout, Lost, ParquetFormat,
     Partition, Partitioner, Refused, Reopen, Retry, Tables, Target, Writes,
 };
-use crate::io::iceberg::manifest::truncate_string_upper;
+use crate::io::iceberg::manifest::truncate_string;
 use crate::io::objects::Location;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{
@@ -1634,11 +1634,7 @@ fn bound(kind: &Kind, bound: &crate::io::table::Bound, max: bool) -> Option<Valu
         (Kind::Timestamptz, B::Long(us)) => json!(timestamp(us.div_euclid(1000).checked_mul(1000)?, 3)),
         (Kind::String, B::Bytes(b)) => {
             let text = std::str::from_utf8(b).ok()?;
-            match text.char_indices().nth(STRING_PREFIX) {
-                None => json!(text),
-                Some(_) if max => json!(truncate_string_upper(text, STRING_PREFIX)?),
-                Some((cut, _)) => json!(&text[..cut]),
-            }
+            json!(truncate_string(text, STRING_PREFIX, max)?)
         }
         _ => return None,
     })

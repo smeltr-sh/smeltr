@@ -30,7 +30,7 @@ use crate::core::column::DataType;
 use crate::core::variant;
 use crate::format::bytes_text::BytesForm;
 use crate::heartbeat::TableKey;
-use crate::io::iceberg::manifest::{truncate_string_lower, truncate_string_upper};
+use crate::io::iceberg::manifest::truncate_string;
 use crate::io::objects::{Objects, fetched_bytes};
 use crate::io::parquet::{OTHER_KEYS, RowGroups};
 use crate::io::parquet_variant;
@@ -1040,11 +1040,7 @@ fn variant_bound(bound: Bound, kind: &Kind, length: usize, highest: bool) -> Opt
         (Bound::Double(v), _) => variant::put_f64(&mut out, v),
         (Bound::Bytes(text), _) => {
             let text = String::from_utf8(text).ok()?;
-            let cut = match highest {
-                true => truncate_string_upper(&text, length)?,
-                false => truncate_string_lower(&text, length),
-            };
-            variant::put_str(&mut out, &cut);
+            variant::put_str(&mut out, &truncate_string(&text, length, highest)?);
         }
         _ => return None,
     }
