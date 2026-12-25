@@ -1870,8 +1870,8 @@ fn run(seed: u64) -> Result<(), String> {
     }
     let mut sorts = Rng::seeded(seed.rotate_left(41));
     let sort_order = match sorts.chance(3) {
-        true => sort_order(&mut sorts, &record),
-        false => Vec::new(),
+        true => Some(sort_order(&mut sorts, &record)),
+        false => None,
     };
     let table = Table::new();
     let log = table.log();
@@ -2490,7 +2490,7 @@ impl Run {
 
     /// Asks the open table for the sort order that the rows name. `created` says whether the open made the table.
     fn ask(&mut self, created: bool) -> Result<(), String> {
-        let columns = &self.config.listed.sort_order;
+        let columns = self.config.listed.sort_order.as_deref().unwrap_or_default();
         if columns.is_empty() {
             return Ok(());
         }
@@ -2786,9 +2786,13 @@ impl Run {
                 for _ in 0..record_count {
                     match computed.iter().try_for_each(|c| c.admit(&any)) {
                         Ok(()) => admitted += 1,
-                        Err(why) if why.contains("no value left in a long's range") => reach("identity exhausted"),
-                        Err(why) if why.contains("changed the identity column") => reach("identity changed refused"),
-                        Err(why) => return Err(format!("a row was refused its identity: {why}")),
+                        Err(Refused::Row(why)) if why.contains("no value left in a long's range") => {
+                            reach("identity exhausted")
+                        }
+                        Err(Refused::Unfit(why)) if why.contains("changed the identity column") => {
+                            reach("identity changed refused")
+                        }
+                        Err(why) => return Err(format!("a row was refused its identity: {why:?}")),
                     }
                 }
                 if admitted == 0 {
@@ -2893,7 +2897,7 @@ impl Run {
         let deletable: Vec<usize> = (0..self.other_files.len())
             .filter(|&i| !self.other_identity.contains_key(&file_key(&self.other_files[i], None)))
             .collect();
-        let sorts = !self.config.listed.sort_order.is_empty();
+        let sorts = self.config.listed.sort_order.is_some();
         match rng.below(12) {
             _ if sorts && self.sorts.chance(8) => {
                 reach("other sort order");

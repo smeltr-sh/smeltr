@@ -84,10 +84,11 @@
       <code>formatVersion</code> sets the format version of the tables Smeltr creates.
     </li>
     <li>
-      <code>evolveSchema</code> adds optional columns for new fields, and the
-      <a href="#bloom-filters">bloom filters</a> and <a href="#sort-order">sort order</a> that your pipelines
-      name. Turn it off if you approve schema changes separately. With this option off, you must add any
-      missing columns before deploying the route.
+      <code>evolveSchema</code> adds an optional column for each new field. It also adds the
+      <a href="#bloom-filters">bloom filters</a> that your pipelines name, and sets the
+      <a href="#sort-order">sort order</a> of a table that never had one. Turn it off if you approve schema
+      changes separately. With this option off, you must add any missing columns before deploying the
+      route.
     </li>
     <li>
       <code>maintainTable</code> expires snapshots, compacts small files and removes orphan files. Turn
@@ -433,17 +434,25 @@
     </li>
   </ul>
   <p>
-    Name the columns in a <a href="/docs/steps/code">Code step</a> of the pipeline that writes the
-    table. Put the column that most of your queries filter on first. Name a nested column by its
-    path, such as <code>source.ip</code>.
+    Set <strong>sort order</strong> in the destination's Advanced section. It applies to every table
+    the destination writes. Put the column that most of your queries filter on first. Name a nested
+    column by its path, such as <code>source.ip</code>.
+  </p>
+  <p>
+    If a pipeline's tables need a different order, name the columns in a
+    <a href="/docs/steps/code">Code step</a> of that pipeline. If they need no sort order, set
+    <code>__destination.sortOrder</code> to <code>[] as array&lt;str&gt;</code>.
   </p>
   <pre><code>{@html highlight('__destination.sortOrder = ["host", "time"];')}</code></pre>
   <ul>
-    <li>When Smeltr creates a table, it sets the sort order that its first records name.</li>
+    <li>
+      When Smeltr creates a table, it sets the sort order that its first records name. If
+      <code>__destination.sortOrder</code> is null or not set in them, it sets the destination's.
+    </li>
     <li>
       To set the sort order of a table that already exists, keep <code>evolveSchema</code> on. Smeltr
-      then sets the order when a record first names one. It does this only if the table never had a sort
-      order.
+      does this only if the table never had a sort order. It sets the destination's sort order when it
+      opens the table, and a pipeline's when a record first names one.
     </li>
     <li>
       Smeltr never changes a sort order that a table already has. To change it, use your query
@@ -454,8 +463,8 @@
       property. Smeltr follows a new sort order without a restart.
     </li>
     <li>
-      If several pipelines name different sort orders for one table, the table keeps the first one
-      it gets.
+      A table keeps the first sort order it gets, even if another pipeline or the destination names
+      a different one.
     </li>
     <li>Each column is sorted from low to high, with nulls first.</li>
   </ul>

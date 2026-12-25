@@ -1681,113 +1681,112 @@
     "group": "preview",
     "method": "POST",
     "path": "/api/preview/certificate",
-    "summary": "Inspect certificates in a PEM chain",
-    "access": "Viewer in at least one area",
     "body": {
       "pem": "CERTIFICATE_PEM"
-    },
-    "note": "Use public certificate material only.",
-    "schema": "pem: string"
+    }
   },
   {
     "group": "preview",
     "method": "POST",
     "path": "/api/preview/format",
-    "summary": "Format a Smeltr expression or code block",
-    "access": "Viewer in at least one area",
     "body": {
-      "kind": "expr",
-      "code": "1+2"
-    },
-    "note": "kind accepts expr or block. Check for missing code on a parse failure.",
-    "schema": "kind: string, code: string"
+      "code": "status>=500 && method==\"GET\"",
+      "kind": "expr"
+    }
   },
   {
     "group": "preview",
     "method": "POST",
     "path": "/api/preview/line-breaker",
-    "summary": "Validate a record boundary pattern",
-    "access": "Viewer in at least one area",
     "body": {
-      "pattern": "([\\r\\n]+)START"
-    },
-    "note": "Put what separates two records in the pattern's first capture group. Smeltr drops the text that group matches. Review validation messages before applying the pattern to a source.",
-    "schema": "pattern: string"
+      "pattern": "([\\r\\n]+)\\d{4}-"
+    }
   },
   {
     "group": "preview",
     "method": "POST",
     "path": "/api/preview/onboard",
-    "summary": "Suggest parsing steps for example records",
-    "access": "Viewer in at least one area",
     "body": {
       "records": [
         {
-          "_raw": "{\"message\": \"test\"}"
+          "_raw": "{\"status\": 200, \"path\": \"/\"}",
+          "__source": {
+            "sourcetype": "web"
+          }
+        },
+        {
+          "_raw": "{\"status\": 404, \"path\": \"/old\"}",
+          "__source": {
+            "sourcetype": "web"
+          }
         }
       ]
-    },
-    "note": "Optional filed supplies all captured source values for route inference.",
-    "schema": "records: array, filed?: array"
+    }
   },
   {
     "group": "preview",
     "method": "POST",
     "path": "/api/preview/schema-export",
-    "summary": "Convert a schema to JSON Schema or an Elasticsearch mapping",
-    "access": "Viewer in at least one area",
     "body": {
       "schema": {
         "id": "events",
-        "fields": []
+        "fields": [
+          {
+            "field": "message",
+            "type": "str",
+            "requirement": "required"
+          },
+          {
+            "field": "status",
+            "type": "i64"
+          }
+        ]
       },
       "format": "json-schema"
-    },
-    "note": "Use elasticsearch for an index creation body.",
-    "schema": "schema: object, format: string"
+    }
   },
   {
     "group": "preview",
     "method": "POST",
     "path": "/api/preview/schema-read",
-    "summary": "Read a schema definition or a built-in standard",
-    "access": "Viewer in at least one area",
     "body": {
-      "format": "json-schema",
       "id": "events",
-      "text": "{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\"}}}"
-    },
-    "note": "Formats include json-schema, ecs, ocsf, csv and otlp. Input options include builtIn, release, requirements, class, cut, signal, columns and types.",
-    "schema": "format: string, id?: string, text?: string, builtIn?: boolean, release?: string, requirements?: string, class?: string, cut?: object, signal?: string, columns?: object, types?: object, preview?: boolean"
+      "format": "json-schema",
+      "text": "{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\"},\"status\":{\"type\":\"integer\"}},\"required\":[\"message\"]}"
+    }
   },
   {
     "group": "preview",
     "method": "GET",
-    "path": "/api/preview/schema-standards",
-    "summary": "List available ECS and OCSF releases",
-    "access": "Viewer in at least one area"
+    "path": "/api/preview/schema-standards"
   },
   {
     "group": "preview",
     "method": "POST",
     "path": "/api/preview/sql",
-    "summary": "Preview SQL statements for a database source",
-    "access": "Viewer in at least one area",
     "body": {
       "source": {
-        "id": "s",
+        "id": "orders",
         "type": "postgres",
-        "host": "db",
-        "database": "d",
-        "user": "u",
-        "query": "SELECT id, at FROM t",
+        "host": "db.example.com",
+        "database": "shop",
+        "user": "smeltr",
+        "query": "SELECT id, total FROM orders",
         "mode": {
-          "type": "everyPoll"
+          "type": "incrementing",
+          "position": ["id"]
         },
-        "fields": []
+        "fields": [
+          {
+            "name": "id",
+            "type": "i64"
+          },
+          {
+            "name": "total",
+            "type": "f64"
+          }
+        ]
       }
-    },
-    "note": "Supply a complete SQL source. Inspect first, later or run. The preview opens no database connection.",
-    "schema": "source: object"
+    }
   }
 ]

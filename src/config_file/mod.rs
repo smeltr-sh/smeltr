@@ -49,9 +49,10 @@ use crate::core::column::DataType;
 use crate::core::error::ExceptionKind;
 use crate::core::id::{DestId, FunctionId};
 use crate::io::elastic_mapping::Mapped;
-use crate::io::settings::{DestinationKind, Mappings, RecordOf, Records};
+use crate::io::settings::{DestinationConfig, DestinationKind, Mappings, RecordOf, Records};
+use crate::plan::compile::column_misfit;
 use crate::plan::config::{Answer, CompileError, PipelineConfig};
-use crate::plan::fields::Placement;
+use crate::plan::fields::{ColumnList, Placement};
 use crate::topology::{CompiledTopology, TopologyConfig};
 
 pub use bundle::{
@@ -566,7 +567,9 @@ impl LoadedSystem {
             })
             .collect::<Vec<_>>();
         for d in &parquet {
-            if let Some((field, why)) = records.get(&d.id).and_then(|r| d.kind.table_refusal(r, &sets_table)) {
+            let refusal = (records.get(&d.id)).and_then(|r| d.kind.table_refusal(r, &sets_table));
+            let refusal = refusal.or_else(|| Some((Some("sortOrder"), sort_refusal(compiled, d)?)));
+            if let Some((field, why)) = refusal {
                 errors.push(
                     CompileError::new(None, format!("destination `{}`: {why}", d.name)).on_destination(d.id, field),
                 );
@@ -656,6 +659,23 @@ impl LoadedSystem {
         }
         errors
     }
+}
+
+/// Why the `sortOrder` of the table destination `d` does not fit the record of a pipeline that writes to `d` and names
+/// no sort order. `None` when it fits every such record.
+fn sort_refusal(compiled: &CompiledTopology, d: &DestinationConfig) -> Option<String> {
+    (compiled.routes.iter())
+        .filter(|route| compiled.written_by(route).contains(&d.id))
+        .filter_map(|route| compiled.plan_for(route.source, route.pipeline))
+        .filter(|plan| plan.column_list_slots[ColumnList::SortOrder as usize].is_none())
+        .find_map(|plan| {
+            let why = (d.kind.sort_order().iter()).find_map(|name| column_misfit(plan, ColumnList::SortOrder, name))?;
+            Some(format!(
+                "`sort order` {why}; correct it, or set `{}` in pipeline `{}`",
+                ColumnList::SortOrder.field(),
+                plan.name
+            ))
+        })
 }
 
 /// Route `at` as every screen and message names it: its `source`, then its `pipeline`, and `(n)` when another route
@@ -1187,6 +1207,66 @@ mod tests {
                     "{errors:?}"
                 ),
                 (got, _) => panic!("{table} {partition_by}: {:?}", got.err()),
+            }
+        }
+    }
+
+    /// Every table a destination writes is sorted by its `sortOrder` unless the pipeline names another, so a column that
+    /// a record naming none lacks is an error of the destination.
+    #[test]
+    fn a_table_is_sorted_by_what_its_record_holds_unless_its_pipeline_names_the_order() {
+        let destinations = [
+            r#""type": "iceberg", "catalog": "https://catalog.example/api", "namespace": "logs", "table": "t""#,
+            r#""type": "delta", "location": "s3://bucket/t""#,
+        ];
+        let own = r#"__destination.table = \"audit\"; __destination.sortOrder = [\"b\"];"#;
+        let other = r#"__destination.table = \"audit\";"#;
+        let cases = [
+            (r#"["a", "o.n"]"#, own, None),
+            (r#"["o"]"#, own, Some(("which is not text", "main"))),
+            (r#"["a", "o.x"]"#, own, Some(("which is not a field", "main"))),
+            (r#"["b"]"#, own, Some(("which is not a field", "main"))),
+            (r#"["a"]"#, other, Some(("which is not a field", "audit"))),
+            // Neither pipeline's record has it, and the first route's is named.
+            (r#"["z"]"#, other, Some(("which is not a field", "main"))),
+            ("[]", other, None),
+        ];
+        for destination in destinations {
+            for (sort_order, audit, refused) in cases {
+                // Delta reads no `__destination.table`, so its one table takes one record.
+                if destination.contains("delta") && audit == other {
+                    continue;
+                }
+                let audit_to = if destination.contains("delta") {
+                    ""
+                } else {
+                    r#""table""#
+                };
+                let compiled = load_str(&format!(
+                    r#"{{
+                      "version": 1,
+                      "sources": [{{ "id": "k", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g" }}],
+                      "destinations": [{{ "id": "table", {destination}, "sortOrder": {sort_order} }}],
+                      "pipelines": [{{ "id": "main", "name": "main",
+                                       "steps": [{{ "id": "s", "type": "code", "body": "$.a = \"x\"; $.o.n = 1;" }}] }},
+                                    {{ "id": "audit", "name": "audit",
+                                       "steps": [{{ "id": "s", "type": "code", "body": "$.b = \"x\"; {audit}" }}] }}],
+                      "routes": [{{ "id": "r", "source": "k", "pipeline": "main", "deliver": [{{ "to": ["table"] }}] }},
+                                 {{ "id": "q", "source": "k", "pipeline": "audit", "deliver": [{{ "to": [{audit_to}] }}] }}]
+                    }}"#
+                ))
+                .unwrap()
+                .compile_topology();
+                match (compiled, refused) {
+                    (Ok(_), None) => {}
+                    (Err(errors), Some((why, pipeline))) => assert!(
+                        (errors.iter()).any(|e| e.message.starts_with("destination `table`: `sort order` names")
+                            && e.message.contains(why)
+                            && e.message.ends_with(&format!("in pipeline `{pipeline}`"))),
+                        "{errors:?}"
+                    ),
+                    (got, _) => panic!("{destination} {sort_order} {audit}: {:?}", got.err()),
+                }
             }
         }
     }

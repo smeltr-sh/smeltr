@@ -326,8 +326,8 @@ impl FileRow {
 pub enum Refused {
     /// The row is bad: it cannot be written, and it is refused.
     Row(String),
-    /// Another writer changed the table, so no row can be written until the table is read again: the batch is sent
-    /// again.
+    /// No row can be written until the table is read again, because another writer changed the table or it could not
+    /// be reached. The batch is sent again.
     Unfit(String),
 }
 
@@ -678,6 +678,8 @@ pub struct Tables {
     pub default: String,
     /// The record types the rows have; a table is opened for the record type of the first row for it.
     pub records: Records,
+    /// The sort order of a table opened for rows that name none. Empty leaves the table's as it is.
+    pub sort_order: Vec<String>,
     pub open: Opener,
 }
 
@@ -690,8 +692,8 @@ pub type Opener = Box<dyn Fn(&str, &DataType, &ListedColumns) -> Result<Target, 
 pub struct Target {
     /// How rows become files, replaced when the table changes under them (`reopen`).
     layout: RwLock<Arc<Layout>>,
-    /// Reads the table again after another writer changed it (`CommitError::Unfit`) and returns how rows become files
-    /// of it now; None for a destination with no Delta table to read.
+    /// Reads the table again and returns how rows become files of it now; None for a destination with no Delta table
+    /// to read.
     reopen: Option<Reopen>,
     /// None for a destination whose tables take nothing a row lists.
     ask: Option<Ask>,
@@ -788,7 +790,8 @@ struct Job {
     /// The destination's generation when the job was handed over. A failure ends a generation: egress hands every
     /// batch of it over again, so a job of that generation still in the inbox is one the writer must not write.
     generation: u64,
-    /// Why the format took none of its rows: another writer changed the table, which the writer reads again.
+    /// The table the writer must read again, and why the format takes none of the batch's rows until the writer has
+    /// read it.
     unfit: Option<(Arc<Target>, String)>,
 }
 
@@ -1019,7 +1022,7 @@ impl Destination for FileDestination {
                 lists.push(listed.clone());
             }
         }
-        for (table, (record, lists)) in named {
+        for (table, (record, mut lists)) in named {
             let name = table.map(Arc::from);
             // Read apart, so the lock is free while a catalog is asked: a commit takes it with the table's own held.
             let opened = self.targets.open.read().get(&name).cloned();
@@ -1031,6 +1034,12 @@ impl Destination for FileDestination {
                 continue;
             }
             let record = record.ok_or_else(|| IoError::rejected(UNKNOWN_RECORD));
+            if !tables.sort_order.is_empty() && lists.iter().all(|l| l.sort_order.is_none()) {
+                lists.push(Arc::new(ListedColumns {
+                    sort_order: Some(tables.sort_order.clone()),
+                    ..Default::default()
+                }));
+            }
             let listed = ListedColumns::joined(&lists);
             let opened =
                 match record.and_then(|record| (tables.open)(table.unwrap_or(&tables.default), record, &listed)) {
@@ -1222,8 +1231,8 @@ struct Writer {
     /// one is a batch egress has already taken back.
     seen: u64,
     ended: Option<u64>,
-    /// The table that must be read again, and why: another writer changed it, and no read since has succeeded. The
-    /// writer reads it when it next fails, and each batch fails until a read succeeds.
+    /// The table that must be read again, and why. The writer reads it when a batch next fails, and each batch fails
+    /// until a read succeeds.
     unread: Option<(Arc<Target>, String)>,
     /// See `FileDestination::finishing`.
     finishing: Arc<AtomicBool>,
@@ -1565,8 +1574,8 @@ impl Writer {
         }
     }
 
-    /// Reads `target` again after another writer changed it (`why`), so the rows sent again take the layout the table
-    /// now has. Returns `why`, with what kept the table from being read when it could not be.
+    /// Reads `target` again, so the rows sent again take the layout the table now has. Returns `why`, the reason it is
+    /// read again. If the table could not be read, the returned text also says what stopped the read.
     fn reopen(&mut self, target: Arc<Target>, why: String) -> String {
         match target.reopen.as_ref().map(|reopen| reopen()) {
             Some(Ok(layout)) => {

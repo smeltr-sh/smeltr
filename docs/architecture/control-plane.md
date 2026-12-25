@@ -185,18 +185,20 @@ query for a time range can skip the other files. The order decides only which
 files are merged together. A wrong write time can make a query slower, but never
 changes a row.
 
-An Iceberg or Delta table can have a sort order. A pipeline can name one: the
-destination sets it on a table it creates. With `evolve schema` on, it also sets
-it on an Iceberg table that never had one, or a Delta table that has none.
+An Iceberg or Delta table can have a sort order. A destination's `sortOrder` is
+the default for every table it writes. A pipeline can name another, or set an
+empty list for none. Smeltr sets the order on a table it creates. With `evolve
+schema` on, it also sets it on an Iceberg table that never had one, or a Delta
+table that has none.
 
 Delta defines no sort order. A Delta table that Smeltr creates with a sort order
 and no partition columns is a clustered table, and the order's columns are its
 clustering columns. Any other Delta table keeps the order in the table property
 `smeltr.sortOrder`. Smeltr never turns an existing table into a clustered one. A
 clustered table, whoever created it, is sorted by its clustering columns, and
-not by the property or by what a pipeline names. Each file Smeltr sorts names
-the order in a tag. The table and the tag name each column by its physical path,
-which stays the same when the column is renamed.
+not by the property or by what a pipeline or the destination names. Each file
+Smeltr sorts names the order in a tag. The table and the tag name each column by
+its physical path, which stays the same when the column is renamed.
 
 In a clustered table, each file that compaction merges from sorted files names
 Smeltr as its clustering provider. Any other file that Smeltr writes names no
