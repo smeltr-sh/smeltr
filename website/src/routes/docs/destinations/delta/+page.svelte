@@ -215,8 +215,8 @@
     <li>Every minute, it writes a checkpoint if one is due.</li>
     <li>
       It also writes a compacted commit for every 10 commits since the last checkpoint. This is a
-      <code>.compacted.json</code> file in <code>_delta_log/</code>. A reader that supports compacted commits
-      can then open the table from fewer files.
+      <code>.compacted.json</code> file in <code>_delta_log/</code>. A reader that supports
+      compacted commits can then open the table from fewer files.
     </li>
     <li>Every hour, it checks for old log entries to delete and small files to compact.</li>
     <li>Once a day, it also checks for orphan files and unused sidecar files to delete.</li>
