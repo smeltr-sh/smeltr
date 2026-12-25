@@ -485,6 +485,10 @@
             "prs": [1852, 1862, 1876]
           },
           {
+            "text": "A Delta destination no longer gives a new column an ID that another column in the table already has. This could happen after the destination widened a column in a table that uses column mapping but does not set `delta.columnMapping.maxColumnId`. If a table already records too low a value there, the destination now gives each new column an ID that no other column in the table has. A table that already has two columns with the same ID is not repaired.",
+            "prs": [1905]
+          },
+          {
             "text": "You can now choose Stop while Run waits for a slow query in a PostgreSQL or MySQL source's form. The worker then asks the database to cancel the query. The form keeps the columns the worker found, and you can change the query and run it again. If you do not choose Stop, Run waits up to 5 minutes for a row. Before, the form could keep waiting until you closed it.",
             "prs": [1750, 1770]
           },
