@@ -1,6 +1,6 @@
 //! The settings of every kind of source and destination, as they are loaded from the config file.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::core::column::DataType;
 use crate::core::id::{DestId, SourceId};
@@ -23,6 +23,8 @@ pub struct SourceConfig {
     /// The text encoding of this source's payloads. A kind whose payloads are always JSON, or that writes its records
     /// itself, is UTF-8; one whose bytes may be any text is what its settings name, `Auto` detecting per record.
     pub encoding: Encoding,
+    /// The errors that keep this source from opening.
+    pub refused: BTreeSet<String>,
 }
 
 impl SourceConfig {
@@ -54,6 +56,8 @@ pub enum SourceKind {
     Delta(TableSourceConfig<DeltaTable>),
     /// The rows of an Iceberg table, found as a Delta table's are.
     Iceberg(TableSourceConfig<IcebergTable>),
+    /// A source whose settings a check refused (`SourceConfig::refused`).
+    Refused,
 }
 
 impl SourceKind {
@@ -102,6 +106,7 @@ impl SourceKind {
                 Receiver::Socket(_) => SourceMeta::SOCKET_RECEIVER,
                 Receiver::Elastic => SourceMeta::ELASTIC_RECEIVER,
             },
+            SourceKind::Refused => SourceMeta::NONE,
         }
     }
 
@@ -140,7 +145,8 @@ impl SourceKind {
             | SourceKind::Metrics(_)
             | SourceKind::Logs(_)
             | SourceKind::Objects(_)
-            | SourceKind::Receiver(_) => None,
+            | SourceKind::Receiver(_)
+            | SourceKind::Refused => None,
         }
     }
 
@@ -347,6 +353,8 @@ pub struct DestinationConfig {
     /// How long one batch may take to deliver, its acknowledgement included, before it is a stall. For a destination
     /// that writes files, how long one store or catalog call may take, and one commit of its files.
     pub stall_after: std::time::Duration,
+    /// The errors that keep this destination from opening.
+    pub refused: BTreeSet<String>,
 }
 
 /// Every DLQ a refusal at `dest` can reach, given each destination's own list: its DLQs, theirs, and so on, each once,
@@ -382,6 +390,8 @@ pub enum DestinationKind {
     Iceberg(IcebergDestinationConfig),
     Delta(DeltaDestinationConfig),
     Postgres(PostgresDestinationConfig),
+    /// A destination whose settings a check refused (`DestinationConfig::refused`).
+    Refused,
 }
 
 /// Where a destination sends: one address, or each zone's own.
@@ -483,7 +493,8 @@ impl DestinationKind {
             DestinationKind::LogAnalytics(_)
             | DestinationKind::Iceberg(_)
             | DestinationKind::Delta(_)
-            | DestinationKind::Postgres(_) => Payload::Record,
+            | DestinationKind::Postgres(_)
+            | DestinationKind::Refused => Payload::Record,
         }
     }
 
@@ -499,7 +510,8 @@ impl DestinationKind {
             | DestinationKind::Prometheus(_)
             | DestinationKind::LogAnalytics(_)
             | DestinationKind::Otlp(_)
-            | DestinationKind::Postgres(_) => None,
+            | DestinationKind::Postgres(_)
+            | DestinationKind::Refused => None,
         }
     }
 
@@ -607,7 +619,8 @@ impl DestinationKind {
             | DestinationKind::Otlp(_)
             | DestinationKind::Iceberg(_)
             | DestinationKind::Delta(_)
-            | DestinationKind::Postgres(_) => None,
+            | DestinationKind::Postgres(_)
+            | DestinationKind::Refused => None,
         }
     }
 }

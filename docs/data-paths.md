@@ -126,7 +126,7 @@ flowchart TD
 
 ## Refused
 
-The destination looked and said no. Its `Refused` answer, the destination's over the group's, answers: block, the default, keeps the refused records in egress and sends them again until the destination takes them; deliver sends them on to every destination it names, its targets; drop lets them go. Every refusal is counted whatever the answer.
+The destination looked and said no. Its `Refused` answer, the destination's over the group's, answers: block, the default, keeps the refused records in egress and sends them again until the destination takes them, or [gives them up](architecture/runtime-stages.md#queues-are-the-memory-budget) when another destination needs the memory they hold; deliver sends them on to every destination it names, its targets; drop lets them go. Every refusal is counted whatever the answer.
 
 ```mermaid
 flowchart TD

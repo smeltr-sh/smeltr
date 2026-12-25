@@ -305,7 +305,7 @@ fn impact_is_empty(impact: &Impact) -> bool {
 }
 
 #[derive(serde::Deserialize, Default, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct RunRequest {
     /// Which tests to run. Empty runs every test on the branch, which is what a review asks for.
     #[serde(default)]
@@ -774,6 +774,7 @@ mod tests {
             name: id.to_string(),
             source: source.map(str::to_string),
             table: crate::heartbeat::CaptureBatch::pasted(vec![crate::io::raw_object("{}".to_string())]),
+            unknown: Default::default(),
         }
     }
 

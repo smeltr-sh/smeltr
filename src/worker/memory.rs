@@ -113,7 +113,7 @@ fn source_part(source: &SourceConfig) -> Option<Part> {
             Some(Part::source(source, "fetches", crate::io::object_source::ROOM as usize))
         }
         // What the rest hold is their memory account: its reserve here, and what it borrows of the sources' bank.
-        SourceKind::Receiver(_) | SourceKind::Api(_) | SourceKind::Sql(_) => None,
+        SourceKind::Receiver(_) | SourceKind::Api(_) | SourceKind::Sql(_) | SourceKind::Refused => None,
         // What a Kafka source holds is its queue in its client (`source_parts`).
         SourceKind::Kafka(_) | SourceKind::Metrics(_) | SourceKind::Logs(_) => None,
     }
@@ -142,7 +142,7 @@ pub(super) fn source_reserve(kind: &SourceKind) -> Option<usize> {
         // more as it is handed over to the reader.
         SourceKind::Api(_) => usize::try_from(crate::io::api::RESERVE).ok(),
         SourceKind::Sql(_) => usize::try_from(crate::io::PAYLOAD_RESERVE).ok(),
-        SourceKind::Kafka(_) | SourceKind::Metrics(_) | SourceKind::Logs(_) => None,
+        SourceKind::Kafka(_) | SourceKind::Metrics(_) | SourceKind::Logs(_) | SourceKind::Refused => None,
     };
     reserve.map(|reserve| reserve.saturating_add(ledger))
 }
@@ -185,7 +185,8 @@ fn starting_senders(kind: &DestinationKind) -> Option<usize> {
         DestinationKind::Kafka(_)
         | DestinationKind::Objects(_)
         | DestinationKind::Iceberg(_)
-        | DestinationKind::Delta(_) => return None,
+        | DestinationKind::Delta(_)
+        | DestinationKind::Refused => return None,
     })
 }
 

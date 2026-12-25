@@ -41,6 +41,9 @@ pub enum Report {
     Unit { batch: BatchId },
     /// A delivery unit of `batch` is acknowledged, and any rows of it a destination refused are answered for.
     Acked { batch: BatchId },
+    /// A destination that is down gave up a delivery unit of `batch`, of `rows` rows, for the memory it held. It will not
+    /// be acknowledged: the source reads the batch again, or loses it.
+    GivenUp { batch: BatchId, rows: u64 },
     /// Transform has finished with `batch`: it will hand over no more delivery units of it.
     Finished { batch: BatchId },
     /// Stop fetching, for `cause`, saying why. Only the reader can act on it: it owns the source.

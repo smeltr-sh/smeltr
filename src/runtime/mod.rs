@@ -215,6 +215,10 @@ pub struct Reader {
     /// Asked before each poll: whether the source should copy its records' headers. Never, until
     /// [`Reader::with_headers`] says otherwise.
     wants_headers: Box<dyn Fn() -> bool + Send>,
+    /// Whether a destination the source sends to is down. Never, until [`Reader::with_down`] says otherwise.
+    destination_down: Box<dyn Fn() -> bool + Send>,
+    /// Batches a destination gave up, with how many rows, until the source is asked to read them again.
+    given_up: Vec<(BatchId, u64)>,
     /// The lane transform threads fill this source's batches in, and the most bytes in one batch.
     lane: Option<(Arc<Lane>, usize)>,
     /// Where transform threads take room to fill this source's batches, when they fill them.
@@ -400,6 +404,15 @@ impl Lane {
             None => None,
         };
         ParkedTake::Batch(Box::new(parked.retry.pop_front().expect("front was just seen")), room)
+    }
+
+    /// Whether what the lane reads next waits on `dest`: the destination its oldest parked batch has no room at, or any
+    /// it sends to while no batch waits for room.
+    pub(crate) fn waits_on(&self, dest: DestId) -> bool {
+        match self.parked.lock().retry.front().and_then(|u| u.waiting) {
+            Some(waiting) => waiting.dest == dest,
+            None => self.destinations.contains(&dest),
+        }
     }
 
     /// Record that the reader has been told, if the oldest parked batch is still the one waiting on `dest` since

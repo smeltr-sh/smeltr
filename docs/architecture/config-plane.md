@@ -24,15 +24,19 @@ the person decides**. A save that adds an error lands and answers with the
 errors it added. Approving a change, or deploying a commit from History, asks
 the person to confirm first where a group has an error. A group that does not
 load keeps what it runs. A group that loads runs the commit without the sources
-and destinations its compile errors affect
-([control-plane.md](control-plane.md#lifecycle)). Configuration moves in one direction,
-from the wire format through validation into a resolved topology and then into
-live objects, and no runtime concern reaches back into the file format. A
-save edits the files it read and writes them back; nothing reconstructs a file
-from the compiler's structures. A bundle's problems follow from its files alone, and a
-group's from its own and `shared/`'s, so the leader judges each bundle once for
-what it holds: a save judges only the bundles it changes, against what the
-commit before it already held.
+and destinations its errors affect
+([control-plane.md](control-plane.md#lifecycle)). An error that is not tied
+to one source or destination keeps the group from loading: a repeated id, a
+route whose source does not exist, a grok pattern named like a built-in, an
+error in the group's own exception answers, or a file that cannot be read.
+Configuration moves in one direction, from the wire format through validation
+into a resolved topology and then into live objects, and no runtime concern
+reaches back into the file format. A save edits the files it read and writes
+them back; nothing reconstructs a file from the compiler's structures. A
+bundle's problems follow from its files alone, and a group's from its own and
+`shared/`'s, so the leader judges each bundle once for what it holds: a save
+judges only the bundles it changes, against what the commit before it already
+held.
 
 ## Calls, lookup tables and grok patterns
 

@@ -207,6 +207,10 @@ fn live_rows_are_committed_to_a_delta_log_it_creates() {
             .filter(|k| k.ends_with(".json") && !k.contains(".checkpoint."))
             .collect();
         assert_eq!(commits.len(), 12, "commit 0 and eleven of rows: {log:?}");
+        live::maintain_in(&root, smeltr::io::table::Maintenance::EveryMinute);
+        let compacted = "00000000000000000000.00000000000000000009.compacted.json";
+        let log = keys(s3, &format!("{root}/_delta_log/"));
+        assert!(log.iter().any(|k| k.ends_with(compacted)), "{log:?}");
 
         // The log's adds are the data files in the bucket.
         let mut named = Vec::new();
