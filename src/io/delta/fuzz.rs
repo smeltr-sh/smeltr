@@ -263,6 +263,8 @@ const COVERED: &[&str] = &[
     "open refused",
     "restart",
     "checkpoint checked",
+    "checksum file checked",
+    "checksum file with a timestamp",
     "checkpoint by maintenance",
     "V2 checkpoint checked",
     "sidecar in two checkpoints",
@@ -3297,6 +3299,12 @@ impl Run {
                 }
             }
         }
+        for name in entries.iter().map(|e| &e.name).filter(|name| name.ends_with(".crc")) {
+            if self.checked.insert(name.clone()) {
+                reach("checksum file checked");
+                self.check_checksum(name)?;
+            }
+        }
         for entry in &entries {
             if let Name::Checkpoint(version) = Name::of(&entry.name)
                 && self.checked.insert(entry.name.clone())
@@ -3330,6 +3338,46 @@ impl Run {
             }
         }
         Ok(replay)
+    }
+
+    /// The checksum file `name` has the totals, the protocol and the metadata that the commits up to it replay to.
+    fn check_checksum(&self, name: &str) -> Result<(), String> {
+        let version = name[..20].parse::<i64>().map_err(|e| format!("{name}: {e}"))?;
+        let (bytes, _held) = self.log.get(name)?.ok_or_else(|| format!("{name} is gone"))?;
+        let read: Value = serde_json::from_slice(&bytes).map_err(|e| format!("{name}: {e}"))?;
+        let (mut files, mut timestamp) = (BTreeMap::new(), None);
+        for bytes in self.history.range(..=version).map(|(_, bytes)| bytes) {
+            timestamp = None;
+            for line in std::str::from_utf8(bytes).unwrap().lines() {
+                match Action::parse(line)? {
+                    Action::File(f) if f.add => drop(files.insert(f.key.clone(), f.live()?.size)),
+                    Action::File(f) => drop(files.remove(&f.key)),
+                    Action::CommitInfo(c) => timestamp = c.in_commit_timestamp,
+                    _ => {}
+                }
+            }
+        }
+        let replayed = self.replay(version)?;
+        let mut expected = json!({
+            "tableSizeBytes": files.values().sum::<u64>(),
+            "numFiles": files.len(),
+            "numMetadata": 1,
+            "numProtocol": 1,
+            "metadata": replayed.metadata,
+            "protocol": replayed.protocol,
+        });
+        if replayed
+            .metadata
+            .as_ref()
+            .is_some_and(|m| m["configuration"]["delta.enableInCommitTimestamps"] == "true")
+        {
+            reach("checksum file with a timestamp");
+            expected["inCommitTimestampOpt"] = json!(timestamp);
+        }
+        if read != expected {
+            return Err(format!("{name} is {read}, and the commits to it replay to {expected}"));
+        }
+        Ok(())
     }
 
     /// The state a checkpoint has, in its one top-level file and its sidecars.

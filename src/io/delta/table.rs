@@ -31,6 +31,7 @@ use object_store::ObjectStore;
 use serde_json::{Map, Value, json};
 
 use super::checkpoint;
+use super::checksum::Checksum;
 use super::identity::{self, Identity, Sequences};
 use super::log::{
     Action, DomainMetadata, Format, Log, Metadata, Protocol, Snapshot, Txn, commit_name, compact_commits, line, uuid,
@@ -671,6 +672,7 @@ impl DeltaCommitter {
             root: self.root.clone(),
             config: self.config.clone(),
             kept: None,
+            checksum: None,
         };
         let key = TableKey {
             destination: self.log.subject().to_string(),
@@ -855,6 +857,8 @@ struct DeltaMaintainer {
     config: DeltaDestinationConfig,
     /// The table as the last run left it, so a run that finds no checkpoint due reads only the commits made since then.
     kept: Option<Fit>,
+    /// The last checksum file this worker wrote. None until it writes one.
+    checksum: Option<Checksum>,
 }
 
 /// The table as a run of maintenance read it, which this writer supports (`fits`). Each step that deletes or rewrites
@@ -906,6 +910,22 @@ impl DeltaMaintainer {
         }
         Ok(())
     }
+
+    /// Writes the checksum file of each version from `table`'s newest checkpoint through `table`'s version. After a
+    /// commit whose files cannot be counted, the files start again at the next checkpoint.
+    fn write_checksums(&mut self, table: &Snapshot) -> Result<(), String> {
+        let Some(checkpoint) = &table.checkpoint else {
+            return Ok(());
+        };
+        if let Some(last) = &mut self.checksum {
+            last.write_through(&self.log, table.version)?;
+        }
+        if (self.checksum.as_ref()).is_none_or(|last| last.table.version < checkpoint.version) {
+            let counted = Checksum::count(&self.log, checkpoint.version)?;
+            self.checksum.insert(counted).write_through(&self.log, table.version)?;
+        }
+        Ok(())
+    }
 }
 
 impl Maintain for DeltaMaintainer {
@@ -932,6 +952,9 @@ impl Maintain for DeltaMaintainer {
             && let Err(why) = self.checkpoint(&mut fit)
         {
             tracing::warn!(name: "checkpoint_failed", target: "destinations", destination = subject, error = %why, version = fit.snapshot.version, "failed to checkpoint Delta table; reading full log until a checkpoint is written, will retry on the next run");
+        }
+        if let Err(why) = self.write_checksums(&fit.snapshot) {
+            tracing::warn!(name: "checksums_not_written", target: "destinations", destination = subject, error = %why, "failed to write a Delta table's version checksum files; will retry on the next run");
         }
         if let Err(why) = compact_commits(&self.log, &mut fit.snapshot) {
             tracing::warn!(name: "commits_not_compacted", target: "destinations", destination = subject, error = %why, "a Delta table's commits could not be compacted, so they are read one by one until its next checkpoint: the worker tries again at its next run");
@@ -1731,6 +1754,7 @@ fn insert(object: &mut Map<String, Value>, path: &[String], value: Value) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::time::Duration;
 
     use ::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -3649,6 +3673,66 @@ mod tests {
         assert_eq!(compacted(), [first, second, after_checkpoint]);
     }
 
+    /// The checksum files in `table`'s log, by the version of each: how many files each counts, and their size.
+    fn checksums(table: &Table) -> BTreeMap<i64, (i64, i64)> {
+        let names = table.names().into_iter().filter(|name| name.ends_with(".crc"));
+        names
+            .map(|name| {
+                let (bytes, _held) = table.log().get(&name).unwrap().unwrap();
+                let checksum: Value = serde_json::from_slice(&bytes).unwrap();
+                let counted = ["numFiles", "tableSizeBytes"].map(|total| checksum[total].as_i64().unwrap());
+                (name[..20].parse().unwrap(), counted.into())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_assigned_worker_writes_a_checksum_file_for_each_version_from_its_checkpoint_on() {
+        let (table, mut committer, checkpoints) = checkpointed_every_other();
+        let memory = crate::memory_bank::ample();
+        let mut maintainer = maintainer(&committer);
+        // Done even when the destination does not maintain the table.
+        maintainer.config.changes.maintain_table = false;
+        let size = file(&committer, &[], &[], None).size_bytes as i64;
+        let mut commit = |times: usize| {
+            for _ in 0..times {
+                committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
+            }
+        };
+
+        maintainer.maintain(Maintenance::EveryMinute, &memory);
+        assert_eq!(checksums(&table), BTreeMap::new(), "the table has no checkpoint yet");
+        commit(2);
+        maintainer.maintain(Maintenance::EveryMinute, &memory);
+        assert_eq!(checkpoints(&table), [3]);
+        assert_eq!(checksums(&table), BTreeMap::from([(3, (2, 2 * size))]));
+        commit(4);
+        maintainer.maintain(Maintenance::Hourly, &memory);
+        assert_eq!(checkpoints(&table), [3, 7]);
+        let each = (3..=7).map(|version| (version, (version - 1, (version - 1) * size)));
+        assert_eq!(checksums(&table), each.collect());
+    }
+
+    #[test]
+    fn a_checksum_file_that_fails_is_written_a_minute_later() {
+        let (table, mut committer, _) = checkpointed_every_other();
+        let memory = crate::memory_bank::ample();
+        let mut maintainer = maintainer(&committer);
+        let mut commit = || committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
+        commit();
+        maintainer.maintain(Maintenance::EveryMinute, &memory);
+        commit();
+        let bytes = table.log().get(&commit_name(3)).unwrap().unwrap().0;
+        let unread = maintainer.read().unwrap().snapshot;
+        table.log().put(&commit_name(3), b"not JSON".to_vec()).unwrap();
+
+        assert!(maintainer.write_checksums(&unread).is_err());
+
+        table.log().put(&commit_name(3), bytes.to_vec()).unwrap();
+        maintainer.maintain(Maintenance::EveryMinute, &memory);
+        assert_eq!(checksums(&table).into_keys().collect::<Vec<_>>(), [2, 3]);
+    }
+
     #[test]
     fn a_checkpoint_that_fails_is_tried_again_a_minute_later() {
         let (table, mut committer, checkpoints) = checkpointed_every_other();
@@ -3854,6 +3938,7 @@ mod tests {
             root: committer.root.clone(),
             config: committer.config.clone(),
             kept: None,
+            checksum: None,
         }
     }
 
