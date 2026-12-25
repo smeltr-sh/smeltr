@@ -87,10 +87,9 @@ impl StrBuilder {
     }
 
     fn grow_to(&mut self, pool: &mut BufferPool, cap: usize) {
-        assert!(
-            cap <= u32::MAX as usize,
-            "a Str/Bytes column holds at most u32::MAX bytes; asked for {cap}"
-        );
+        if cap > u32::MAX as usize {
+            pool.refuse(cap);
+        }
         self.data.grow(pool, cap);
         self.cap = cap;
     }
@@ -373,6 +372,7 @@ impl StrBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::buffer::catch_over_budget;
 
     /// Null rows pushed at once are null and empty, however far the builder grows for them, and the rows on either
     /// side keep their text.
@@ -390,5 +390,13 @@ mod tests {
         assert!((1..=200).all(|row| !col.is_valid(row) && v.get(row).is_empty()));
         assert_eq!(col.validity().map(Validity::valid_count), Some(2));
         col.reclaim(&mut pool);
+    }
+
+    #[test]
+    fn more_text_than_an_offset_counts_is_refused_as_the_budget_refuses() {
+        let mut pool = BufferPool::new();
+        let mut b = StrBuilder::new(&mut pool, VarType::Str, 1);
+        let refused = catch_over_budget(|| b.reserve(&mut pool, u32::MAX as usize + 1));
+        assert!(refused.is_err(), "a column's offsets are u32");
     }
 }

@@ -20,7 +20,7 @@ use arrow_array::{Array, ArrayRef, RecordBatch, StringArray};
 use arrow_schema::{DataType as Arrow, Field, Schema as ArrowSchema};
 use serde_json::{Value, json};
 
-use super::{Added, DeltaMaintainer, Fit, add_action, add_lines, fits, high_water_mark, size_bytes};
+use super::{Added, DeltaMaintainer, Fit, add_action, add_lines, fits, high_water_mark, shredding, size_bytes};
 use crate::core::time::now_millis;
 use crate::io::compact::{self, By, Cluster, Inherited, Rewrite, Rewritten, RowOrder};
 use crate::io::delta::checkpoint;
@@ -191,7 +191,8 @@ impl DeltaMaintainer {
             subject: self.log.subject(),
         };
         let options = self.config.compression.into();
-        let writer = || FileWriter::of_table(schema.clone(), &options, &[], None, ROW_GROUPS);
+        let shredding = shredding(&fit.snapshot, &self.log, &options);
+        let writer = || FileWriter::of_table(schema.clone(), &options, &[], shredding, ROW_GROUPS);
         rewrite.write(inputs, writer, |written| {
             let file = DataFile {
                 path: written.key,

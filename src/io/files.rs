@@ -216,8 +216,9 @@ pub enum CommitError {
     Conflict,
     /// Anything else that may pass.
     Transient(String),
-    /// The commit may have landed: its answer was lost. Retried as `Transient`; the committer looks for it in the table
-    /// before committing again. A destination that gives up after one keeps its files, which the table may name.
+    /// The commit may have landed: its answer was lost, or the store refused it and the log could not be read to look
+    /// for it. Retried as `Transient`; the committer looks for it in the table before committing again. A destination
+    /// that gives up after one keeps its files, which the table may name.
     Unknown(String),
     /// Another writer changed the table so these files do not fit it. Never retried: the file writer sends the rows
     /// again, in the layout [`FileConfig::reopen`] returns, and deletes the files, unless an earlier try of the commit
@@ -231,52 +232,6 @@ impl std::fmt::Display for CommitError {
             CommitError::Conflict => f.write_str("other writers committed first"),
             CommitError::Transient(why) | CommitError::Unknown(why) | CommitError::Unfit(why) => f.write_str(why),
         }
-    }
-}
-
-/// Commits of one set of files whose answers were lost. Any of them may still land, so each commit of those files
-/// first looks for one in the table. `Id` is what the table records of a commit: Delta's transaction version,
-/// Iceberg's snapshot id.
-pub(crate) struct Lost<Id> {
-    /// The files' paths, in the order they were committed, and each lost commit's id.
-    held: Option<(Vec<String>, Vec<Id>)>,
-}
-
-impl<Id> Lost<Id> {
-    /// Nothing lost yet.
-    pub(crate) fn none() -> Lost<Id> {
-        Lost { held: None }
-    }
-
-    /// Forgets lost commits of files other than `paths`: those failed the destination, and their batches come again in
-    /// files of their own.
-    pub(crate) fn forget_others(&mut self, paths: &[&str]) {
-        if self.held.as_ref().is_some_and(|(held, _)| held != paths) {
-            self.held = None;
-        }
-    }
-
-    /// Holds the commit `id` of `paths`, whose answer was lost.
-    pub(crate) fn note(&mut self, paths: &[&str], id: Id) {
-        let (_, ids) = self
-            .held
-            .get_or_insert_with(|| (paths.iter().map(|p| p.to_string()).collect(), Vec::new()));
-        ids.push(id);
-    }
-
-    /// Whether a lost commit is in the table as last read, by `found`; forgets them all when one is, since their
-    /// files are then in it.
-    pub(crate) fn landed(&mut self, found: impl Fn(&Id) -> bool) -> bool {
-        let landed = self.held.as_ref().is_some_and(|(_, ids)| ids.iter().any(found));
-        if landed {
-            self.held = None;
-        }
-        landed
-    }
-
-    /// Forgets the lost commits: a commit of their files landed in plain sight.
-    pub(crate) fn clear(&mut self) {
-        self.held = None;
     }
 }
 

@@ -89,7 +89,7 @@
     type MutationResult,
     type FileConfigDto,
     type AskAt,
-    afterDot,
+    completions,
     TAG_FIELD,
   } from './api';
   import { mintRouteId } from './ids';
@@ -238,7 +238,7 @@
     savedStarts.has(s.id) && savedStarts.get(s.id) !== JSON.stringify(s.start ?? null);
   /** Asks the engine what may follow a dot in a route's expression, over the routes as they are being written. */
   const askAt: AskAt = (at) => (text, dot) =>
-    afterDot({ config: JSON.stringify({ ...loadedConfig, sources, routes }), at, text, dot });
+    completions({ config: JSON.stringify({ ...loadedConfig, sources, routes }), at, text, dot });
   const routesEditor = new SectionEditor<RouteDto[]>('routes', {
     get: () => routes,
     set: (value) => (routes = value.map(withRules)),
