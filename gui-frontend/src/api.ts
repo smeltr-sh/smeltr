@@ -2469,6 +2469,8 @@ export interface PreviewResult {
   missing?: MissingField[];
   /** The fields the rows show to be worth a bloom filter. Absent where the pipeline sets its own. */
   bloom_filters?: string[];
+  /** The fields the rows show to be worth sorting a table by. Absent where the pipeline sets its own sort order. */
+  sort_fields?: string[];
   /** The text fields with no Elasticsearch type in a schema that have a value in the rows too long to search there. */
   long_text?: string[];
   /** Answers `PreviewRequest.asSample`. */
@@ -5176,6 +5178,8 @@ export type ConnectionsResponse = {
   iceberg: boolean;
   /** Whether any destination in `downstream` is a Delta one. */
   delta: boolean;
+  /** Whether any Iceberg or Delta destination in `downstream` has no default sort order. */
+  unsortedTable: boolean;
   /** Whether any destination in `downstream` creates Elasticsearch data streams. */
   dataStreams: boolean;
 };

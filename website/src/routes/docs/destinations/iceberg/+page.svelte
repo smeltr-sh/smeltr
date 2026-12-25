@@ -444,6 +444,14 @@
     <code>__destination.sortOrder</code> to <code>[] as array&lt;str&gt;</code>.
   </p>
   <pre><code>{@html highlight('__destination.sortOrder = ["host", "time"];')}</code></pre>
+  <p>
+    The pipeline editor can help you choose. Open a pipeline that a route sends to this destination,
+    and choose a sample in which at least 20 records have the field. Below the steps, choose one or
+    two fields and select <strong>Add</strong>. The lists show fields whose values are single words
+    or whole numbers, when no value is in more than half of the records. The editor does not offer
+    this when the pipeline sets a sort order, or when each table destination it sends to has a
+    default sort order.
+  </p>
   <ul>
     <li>
       When Smeltr creates a table, it sets the sort order that its first records name. If

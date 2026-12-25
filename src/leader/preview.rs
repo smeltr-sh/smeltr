@@ -189,9 +189,12 @@ pub struct Preview {
     /// as columns.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing: Vec<crate::schema::Missing>,
-    /// The fields the rows show to be worth a bloom filter (`bloom_filter_fields`).
+    /// The fields the rows show to be worth a bloom filter (`suggested_columns`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bloom_filters: Vec<String>,
+    /// The fields the rows show to be worth sorting a table by (`suggested_columns`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sort_fields: Vec<String>,
     /// The fields with a value in the rows that is too long to search in Elasticsearch (`find_long_text`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub long_text: Vec<String>,
@@ -879,6 +882,7 @@ pub fn run_preview(
             fixes,
             missing,
             bloom_filters: vec![],
+            sort_fields: vec![],
             long_text: vec![],
         });
     }
@@ -1016,7 +1020,9 @@ pub fn run_preview(
     }
     let (found, fixes, missing) = schema_warnings(produces, &plan, &sampled, first);
     warnings.extend(found.iter().map(warn));
-    let bloom_filters = bloom_filter_fields(&plan, rows.iter().filter_map(|(r, _)| r.json.as_ref()));
+    let suggested = |list| suggested_columns(&plan, list, rows.iter().filter_map(|(r, _)| r.json.as_ref()));
+    let bloom_filters = suggested(ColumnList::BloomFilters);
+    let sort_fields = suggested(ColumnList::SortOrder);
     let compiled = Dictionary::of(&record, &mapped);
     let mut long_text = BTreeSet::new();
     for row in rows.iter().filter_map(|(r, _)| r.json.as_ref()) {
@@ -1047,6 +1053,7 @@ pub fn run_preview(
         fixes,
         missing,
         bloom_filters,
+        sort_fields,
         long_text: long_text.into_iter().collect(),
         as_sample,
         verdict,
@@ -1201,13 +1208,18 @@ fn sorted_without_bounds(plan: &Plan) -> Vec<CompileError> {
         .collect()
 }
 
-/// The fewest records that must have a field before its values show whether it is worth a bloom filter.
-const BLOOM_FILTER_SAMPLE: usize = 20;
+/// The fewest records that must have a field before `suggested_columns` judges it by its values.
+const SUGGESTION_SAMPLE: usize = 20;
 
-/// The text and whole-number fields of `plan`'s record that people are likely to search for one exact value, by the
-/// values in `rows`. Empty where the pipeline sets `__destination.bloomFilters` itself.
-fn bloom_filter_fields<'a>(plan: &Plan, rows: impl Iterator<Item = &'a serde_json::Value> + Clone) -> Vec<String> {
-    if plan.column_list_slots[ColumnList::BloomFilters as usize].is_some() {
+/// The text and whole-number fields of `plan`'s record that are worth naming in `list`, by the values in `rows`: for
+/// bloom filters, those that people are likely to search by one exact value, and for a sort order, those that a table
+/// can be sorted by to let a filter skip files. Empty where the pipeline sets the list itself.
+fn suggested_columns<'a>(
+    plan: &Plan,
+    list: ColumnList,
+    rows: impl Iterator<Item = &'a serde_json::Value> + Clone,
+) -> Vec<String> {
+    if plan.column_list_slots[list as usize].is_some() {
         return Vec::new();
     }
     let worth_one = |name: &str| {
@@ -1221,20 +1233,31 @@ fn bloom_filter_fields<'a>(plan: &Plan, rows: impl Iterator<Item = &'a serde_jso
             Some(text).filter(|text| !text.is_empty())
         };
         let values: Vec<String> = rows.clone().filter_map(value).collect();
-        // A filter lets a reader skip nothing for a value that most of a file's row groups contain, so the values must
-        // vary. An address qualifies even when the sample has few different ones.
-        let vary = values.iter().collect::<HashSet<_>>().len() * 2 >= values.len();
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for value in &values {
+            *counts.entry(value).or_default() += 1;
+        }
         // This leaves out sentences and JSON, such as a raw record.
         let one_word = values
             .iter()
             .all(|v| !v.contains(|c: char| c.is_whitespace() || c == '"'));
-        values.len() >= BLOOM_FILTER_SAMPLE
-            && (values.iter().all(|v| v.parse::<std::net::IpAddr>().is_ok()) || (vary && one_word))
+        values.len() >= SUGGESTION_SAMPLE
+            && match list {
+                // A filter lets a reader skip nothing for a value that most of a file's row groups contain, so the
+                // values must vary. An address qualifies even when the sample has few different ones.
+                ColumnList::BloomFilters => {
+                    values.iter().all(|v| v.parse::<std::net::IpAddr>().is_ok())
+                        || (counts.len() * 2 >= values.len() && one_word)
+                }
+                // Sorted rows with one value fill as many of the files as their share of the table, and a filter on
+                // that value reads all of those.
+                ColumnList::SortOrder => counts.values().all(|n| n * 2 <= values.len()) && one_word,
+            }
     };
     (plan.tree.without_internal().leaves().into_iter())
         .filter(|(_, slot)| matches!(plan.slot_layout[*slot], DataType::Str | DataType::I64))
         .map(|(name, _)| name)
-        .filter(|name| plan::compile::column_misfit(plan, ColumnList::BloomFilters, name).is_none() && worth_one(name))
+        .filter(|name| plan::compile::column_misfit(plan, list, name).is_none() && worth_one(name))
         .collect()
 }
 
@@ -1791,6 +1814,17 @@ mod tests {
 
     /// The fields `code` makes of `n` that a preview over `records` numbered records suggests bloom filters for.
     fn filters_suggested(records: usize, code: &str) -> Vec<String> {
+        previewed_numbers(records, code).bloom_filters
+    }
+
+    /// The fields, made by `code` from `n`, that a preview over `records` records numbered from 0 suggests sorting a table
+    /// by.
+    fn sort_suggested(records: usize, code: &str) -> Vec<String> {
+        previewed_numbers(records, code).sort_fields
+    }
+
+    /// A preview over `records` records numbered from 0 in `n`, which `code` runs on.
+    fn previewed_numbers(records: usize, code: &str) -> Preview {
         let config = serde_json::json!({"version": 1, "pipelines": [{"id": "p", "name": "P", "steps": [
             {"id": "read", "type": "parser", "input": "_raw", "kind": {"type": "json"},
              "declared": [{"name": "n", "type": "i64"}]},
@@ -1801,7 +1835,41 @@ mod tests {
         let preview = previewed_over(config.to_string(), &table);
         assert_eq!(preview.stage, None);
         assert_eq!(preview.rows.len(), records);
-        preview.bloom_filters
+        preview
+    }
+
+    #[test]
+    fn a_sort_order_is_suggested_of_words_and_whole_numbers_that_no_one_value_fills() {
+        let suggested = |value: &str| sort_suggested(20, &format!("x = {value};")).contains(&"x".to_string());
+        assert!(
+            suggested(r#"`host${n % 3}`"#),
+            "few values, each in about a third of the records"
+        );
+        assert!(
+            suggested(r#"n < 10 ? "a" : `b${n}`"#),
+            "one value in half of the records"
+        );
+        assert!(!suggested(r#"n < 11 ? "a" : `b${n}`"#), "one value in more than half");
+        assert!(!suggested(r#""10.0.0.1""#), "one address");
+        assert!(suggested("n % 3"), "a whole number");
+        assert!(!suggested("n + 0.5"), "a number with a fraction");
+        assert!(!suggested(r#"`user ${n}`"#), "more than one word");
+        assert!(!suggested("n % 3 == 0"), "true or false");
+    }
+
+    #[test]
+    fn a_sort_order_is_suggested_by_the_records_that_hold_a_field_once_there_are_enough() {
+        let code = r#"if (n < 20) { host = `h${n % 4}`; } if (n < 19) { rare = `r${n}`; }"#;
+        assert_eq!(sort_suggested(40, code), ["host", "n"]);
+    }
+
+    #[test]
+    fn a_pipeline_that_sets_its_own_sort_order_is_suggested_none() {
+        for own in [r#" = ["n"]"#, " = [] as array<str>"] {
+            let preview = previewed_numbers(20, &format!("__destination.sortOrder{own};"));
+            assert_eq!(preview.sort_fields, Vec::<String>::new(), "{own}");
+            assert_eq!(preview.bloom_filters, ["n"], "{own}");
+        }
     }
 
     #[test]

@@ -41,6 +41,8 @@ pub struct ObjectConnections {
     iceberg: bool,
     /// Whether any destination in `downstream` is a Delta one.
     delta: bool,
+    /// Whether any Iceberg or Delta destination in `downstream` has no default sort order.
+    unsorted_table: bool,
     /// Whether any destination in `downstream` creates Elasticsearch data streams.
     data_streams: bool,
 }
@@ -50,7 +52,7 @@ pub struct ObjectConnections {
 pub fn of(shared: &config_file::RawBundle, groups: &[GroupBundle], object: &Object) -> ObjectConnections {
     let (mut upstream, mut downstream) = (BTreeSet::new(), BTreeSet::new());
     let (mut running, mut drawn_in) = (Vec::new(), Vec::new());
-    let (mut iceberg, mut delta, mut data_streams) = (false, false, false);
+    let (mut iceberg, mut delta, mut unsorted_table, mut data_streams) = (false, false, false, false);
     for group in groups {
         let file = merged_file(shared, &group.raw, &group.id);
         let links = Links::of(&file);
@@ -68,6 +70,11 @@ pub fn of(shared: &config_file::RawBundle, groups: &[GroupBundle], object: &Obje
             if found.downstream.contains(&Object::new(Kind::Destination, &d.id)) {
                 iceberg |= matches!(d.kind, DestinationKindDto::Iceberg(_));
                 delta |= matches!(d.kind, DestinationKindDto::Delta(_));
+                unsorted_table |= match &d.kind {
+                    DestinationKindDto::Iceberg(table) => table.sort_order.is_empty(),
+                    DestinationKindDto::Delta(table) => table.sort_order.is_empty(),
+                    _ => false,
+                };
                 data_streams |= matches!(&d.kind, DestinationKindDto::Elasticsearch(e) if e.auto_create);
             }
         }
@@ -90,6 +97,7 @@ pub fn of(shared: &config_file::RawBundle, groups: &[GroupBundle], object: &Obje
         drawn_in,
         iceberg,
         delta,
+        unsorted_table,
         data_streams,
     }
 }
@@ -206,6 +214,35 @@ mod tests {
                 "routes": [{"id": "r", "source": "fw", "pipeline": "normalize", "deliver": [{"to": ["tables"]}]}]}),
             ));
             assert_eq!(reaches(&groups), reached);
+        }
+    }
+
+    #[test]
+    fn a_pipeline_reaches_an_unsorted_table_where_a_table_destination_has_no_default_sort_order() {
+        let normalize = Object::new(Kind::Pipeline, "normalize");
+        let iceberg = |id: &str, order: serde_json::Value| {
+            json!({"id": id, "type": "iceberg", "catalog": "https://catalog.example/api", "namespace": "logs",
+                "table": id, "sortOrder": order})
+        };
+        let delta = |id: &str, order: serde_json::Value| {
+            json!({"id": id, "type": "delta", "location": format!("s3://lake/{id}"), "region": "us-east-1",
+                "sortOrder": order})
+        };
+        for (destinations, unsorted) in [
+            ([iceberg("a", json!([])), iceberg("b", json!(["host"]))], true),
+            ([iceberg("a", json!(["host"])), delta("b", json!([]))], true),
+            ([iceberg("a", json!(["host"])), delta("b", json!(["host"]))], false),
+            ([kafka_dest("a"), delta("b", json!(["host"]))], false),
+        ] {
+            let (shared, mut groups) = fleet();
+            groups.push(group(
+                "lab",
+                json!({"version": 1, "destinations": destinations,
+                "sources": [{"id": "fw", "type": "kafka", "brokers": "b:9092", "topics": ["fw"], "groupId": "g"}],
+                "routes": [{"id": "r", "source": "fw", "pipeline": "normalize", "deliver": [{"to": ["a", "b"]}]}]}),
+            ));
+            let found = of(&shared, &groups, &normalize);
+            assert_eq!(found.unsorted_table, unsorted, "{destinations:?}");
         }
     }
 

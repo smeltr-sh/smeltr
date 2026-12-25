@@ -21132,6 +21132,12 @@
                       "minimum": 0,
                       "type": "integer"
                     },
+                    "sort_fields": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
                     "stage": {
                       "type": [
                         "string",
@@ -21292,6 +21298,12 @@
                       "format": "uint32",
                       "minimum": 0,
                       "type": "integer"
+                    },
+                    "sort_fields": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
                     },
                     "stage": {
                       "type": [
@@ -25514,6 +25526,9 @@
                     "ok": {
                       "const": true
                     },
+                    "unsortedTable": {
+                      "type": "boolean"
+                    },
                     "upstream": {
                       "items": {
                         "$ref": "#/components/schemas/AnswerConnected"
@@ -25530,6 +25545,7 @@
                     "drawnIn",
                     "iceberg",
                     "delta",
+                    "unsortedTable",
                     "dataStreams"
                   ],
                   "type": "object"
@@ -25578,6 +25594,9 @@
                     },
                     "ok": {
                       "const": false
+                    },
+                    "unsortedTable": {
+                      "type": "boolean"
                     },
                     "upstream": {
                       "items": {

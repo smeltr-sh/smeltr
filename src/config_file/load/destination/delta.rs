@@ -74,7 +74,7 @@ pub struct DeltaDestinationDto {
     partition_by: Vec<String>,
     /// The columns to sort a table by when its rows name no sort order, the most important first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    sort_order: Vec<String>,
+    pub(crate) sort_order: Vec<String>,
     /// With none of its fields set, it takes the host's.
     #[serde(flatten)]
     pub(crate) access: S3AccessDto,

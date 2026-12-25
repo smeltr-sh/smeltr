@@ -754,6 +754,10 @@
   let bloomFilters = $derived(
     !readOnly && connections?.iceberg && result?.ok ? (result.bloom_filters ?? []) : [],
   );
+  /** The fields to offer for a sort order, where a table the pipeline writes would have none. */
+  let sortFields = $derived(
+    !readOnly && connections?.unsortedTable && result?.ok ? (result.sort_fields ?? []) : [],
+  );
   /**
    * At most one warning, which names every text field with a value too long to search in the data
    * streams the pipeline reaches.
@@ -1396,6 +1400,11 @@
     jumpToStepId = step.id;
   }
 
+  /** Adds a step that sets `target`, a list of columns, to `fields`. */
+  function assignColumns(target: string, fields: string[]) {
+    assignField(target, `[${fields.map((f) => JSON.stringify(f)).join(', ')}]`);
+  }
+
   async function proposeFields(step: Step) {
     proposalStep = step;
     const upTo = truncateSteps(steps, step, true);
@@ -1711,11 +1720,13 @@
             }))}
             {bloomFilters}
             onbloomfilters={() => {
-              assignField(
-                '__destination.bloomFilters',
-                `[${bloomFilters.map((f) => JSON.stringify(f)).join(', ')}]`,
-              );
+              assignColumns('__destination.bloomFilters', bloomFilters);
               result!.bloom_filters = [];
+            }}
+            {sortFields}
+            onsortorder={(fields) => {
+              assignColumns('__destination.sortOrder', fields);
+              result!.sort_fields = [];
             }}
           />
 

@@ -468,6 +468,15 @@ differ. A field that few records have does not qualify. **Add** writes the list
 in an eval step, where the author edits it. A pipeline that sets the list, even
 to an empty one, gets no suggestion.
 
+Where a pipeline reaches an Iceberg or Delta destination that has no default
+sort order, and names no sort order itself, the box suggests one. The sample
+cannot show which fields people filter on, so the author picks one or two. The
+box offers the text and whole-number fields whose values are each one word or a
+whole number, where no single value is in more than half of the records that
+have the field. A filter on a more common value would still read most of the
+sorted files. A field that few records have does not qualify. **Add** writes the
+list in an eval step, where the author can name any other field.
+
 Where a pipeline reaches an Elasticsearch destination with auto-create on, the
 box warns about each text field that has a value in the sample too long to
 search with smeltr's default type. A field with an Elasticsearch type in a
