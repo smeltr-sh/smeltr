@@ -64,7 +64,7 @@ impl Changed {
         each_from(log, snapshot, self.through + 1, |action| {
             let path = action.path();
             if self.paths.insert(path.to_string()) {
-                self.held.take_more(path.len())?;
+                self.held.take_more(path.len() + size_of::<String>())?;
             }
             Ok(())
         })?;
