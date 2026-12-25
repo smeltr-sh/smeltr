@@ -4212,7 +4212,8 @@ mod tests {
         seed(&data, "west", serde_json::json!({ "sources.json": "[{ broken" }));
         let before = Reading::open_in(&data, "work", "shared").unwrap().commit;
         let response = move_to(&data, "shared", "west", Part::Source, "fleet-audit");
-        refused_and_unwritten(&data, &before, &response);
+        let after = Reading::open_in(&data, "work", "shared").unwrap().commit;
+        assert_eq!(after, before, "nothing written: {response:?}");
         let said = &response.errors[0].message;
         assert!(
             said.starts_with(
