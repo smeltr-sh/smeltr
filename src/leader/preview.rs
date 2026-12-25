@@ -170,6 +170,11 @@ pub struct Preview {
     /// What compiles but is likely a mistake (`Plan::warnings`), each placed at its step as an error is.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ApiError>,
+    /// What is likely a mistake where the pipeline reaches a Delta destination (`sorted_without_bounds`), each placed as
+    /// `warnings` are. The request's config need not have the pipeline's destinations, so the caller decides whether they
+    /// apply.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delta_warnings: Vec<ApiError>,
     /// How many of `warnings` are where the rows break the schemas the pipeline produces.
     #[serde(skip_serializing_if = "is_zero")]
     pub schema_findings: u32,
@@ -815,6 +820,7 @@ pub fn run_preview(
 
     let warn = |e: &CompileError| ApiError::from_compile(e, system.step_id_for(Some(pipeline_cfg.id), e.function));
     let mut warnings: Vec<ApiError> = plan.warnings.iter().map(warn).collect();
+    let delta_warnings: Vec<ApiError> = sorted_without_bounds(&plan).iter().map(warn).collect();
     // A field the source gave is warned of at the first step, which the record enters through.
     let first = pipeline_cfg.body.first().map(|step| match step {
         plan::config::Step::Function(f) => f.id,
@@ -862,6 +868,7 @@ pub fn run_preview(
                 sampled: None,
             }),
             warnings,
+            delta_warnings,
             schema_findings: found.len() as u32,
             fixes,
             missing,
@@ -1029,6 +1036,7 @@ pub fn run_preview(
         parsers,
         parsed_fields: parsed_fields(&plan),
         warnings,
+        delta_warnings,
         schema_findings: found.len() as u32,
         fixes,
         missing,
@@ -1165,6 +1173,25 @@ fn schema_warnings(
         })
         .collect();
     (warned, fixes, crate::schema::missing(produces, &findings))
+}
+
+/// A warning for each column that `plan` names in `__destination.sortOrder` and that a Delta table's files have no lowest
+/// or highest value for (`io::delta`), at the step that names it.
+fn sorted_without_bounds(plan: &Plan) -> Vec<CompileError> {
+    (plan.listed_columns.iter())
+        .filter(|(_, list, _)| *list == ColumnList::SortOrder)
+        .filter_map(|(step, list, name)| {
+            let ty = plan::compile::column_type(plan, name)??;
+            matches!(ty, DataType::Bool | DataType::Bytes).then(|| {
+                let (list, ty) = (list.field(), ty.spell());
+                let message = format!(
+                    "Remove `{name}` from `{list}`. Sorting by it does not help a query engine skip files, because Smeltr \
+                     records no lowest or highest value for a `{ty}` column in a Delta table."
+                );
+                CompileError::new(Some(*step), message)
+            })
+        })
+        .collect()
 }
 
 /// The fewest records that must have a field before its values show whether it is worth a bloom filter.
@@ -1796,6 +1823,35 @@ mod tests {
     fn bloom_filters_are_suggested_by_the_records_that_hold_a_field_once_there_are_enough() {
         let code = r#"source.ip = `10.0.0.${n}`; if (n < 20) { user = `u${n}`; } if (n < 19) { rare = `r${n}`; }"#;
         assert_eq!(filters_suggested(40, code), ["n", "source.ip", "user"]);
+    }
+
+    /// Each is warned of at the step that names it, whether or not there are records, and a column of any other type is
+    /// not.
+    #[test]
+    fn a_sort_order_of_true_or_false_or_of_bytes_is_warned_of_for_delta() {
+        let config = serde_json::json!({"version": 1, "pipelines": [{"id": "p", "name": "P", "steps": [
+            {"id": "write", "type": "code",
+             "body": r#"seen = { ok: true, hash: "x" as bytes }; n = 1; host = "a";"#},
+            {"id": "sort", "type": "code",
+             "body": r#"__destination.sortOrder = ["host", "seen.ok", "n", "seen.hash"];"#},
+        ]}]});
+        let record = serde_json::from_value(serde_json::json!({"_raw": "x"})).unwrap();
+        for rows in [vec![], vec![record]] {
+            let preview = previewed_over(config.to_string(), &crate::heartbeat::CaptureBatch::pasted(rows));
+            assert_eq!(preview.stage, None);
+            let warned: Vec<_> = (preview.delta_warnings.iter())
+                .map(|w| (w.step.as_deref(), w.message.split(". ").next().unwrap()))
+                .collect();
+            let remove = |name: &str| format!("Remove `{name}` from `__destination.sortOrder`");
+            assert_eq!(
+                warned,
+                [
+                    (Some("sort"), &*remove("seen.hash")),
+                    (Some("sort"), &*remove("seen.ok"))
+                ]
+            );
+            assert!(preview.warnings.is_empty(), "{:?}", preview.warnings);
+        }
     }
 
     #[test]

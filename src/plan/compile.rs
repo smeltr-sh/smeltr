@@ -364,6 +364,8 @@ pub struct Plan {
     pub(crate) aliases: Vec<(SlotId, String, usize, FunctionId)>,
     /// What compiles but looks like a mistake, each naming its step. The preview returns them with its records.
     pub warnings: Vec<CompileError>,
+    /// Each column that a step names in a `ColumnList`.
+    pub(crate) listed_columns: BTreeSet<(FunctionId, ColumnList, String)>,
     /// Instruction indices that are row barriers. Declared by the function, never discovered from the data: finding
     /// one at runtime would cost roughly a thousandfold over the vectorized path while looking identical in the config.
     pub barriers: Vec<usize>,
@@ -720,13 +722,14 @@ pub fn compile(p: &PipelineConfig, meta: &SourceMeta) -> Result<Plan, Vec<Compil
         provenance: c.syms.origins,
         aliases: c.syms.aliases,
         warnings: c.syms.warnings,
+        listed_columns: c.listed_columns,
         barriers,
         tree,
         reads_meta,
         ingest_slots: ingest.len(),
         compiled_patterns,
     };
-    let misfits: Vec<CompileError> = (c.listed_columns.iter())
+    let misfits: Vec<CompileError> = (plan.listed_columns.iter())
         .filter_map(|(step, list, name)| Some(CompileError::new(Some(*step), column_misfit(&plan, *list, name)?)))
         .collect();
     if !misfits.is_empty() {
@@ -757,14 +760,19 @@ pub fn compile(p: &PipelineConfig, meta: &SourceMeta) -> Result<Plan, Vec<Compil
     Ok(plan)
 }
 
-/// Why `list` cannot name `name`, a field of `plan`'s final record with a dot before each field inside an object. `None`
-/// when it can.
-pub(crate) fn column_misfit(plan: &Plan, list: ColumnList, name: &str) -> Option<String> {
+/// The type of `name`, a field of `plan`'s final record with a dot before each field inside an object: `None` when the
+/// record has no such field, and `Some(None)` when it is an object.
+pub(crate) fn column_type<'p>(plan: &'p Plan, name: &str) -> Option<Option<&'p DataType>> {
     let path = name.split('.').fold(String::new(), |at, key| tree::child(&at, key));
-    let found = plan.tree.without_internal().get(&path).map(|node| match node {
+    plan.tree.without_internal().get(&path).map(|node| match node {
         Node::Leaf(slot) => Some(&plan.slot_layout[*slot]),
         _ => None,
-    });
+    })
+}
+
+/// Why `list` cannot name `name`, a field written as `column_type` expects it. `None` when it can.
+pub(crate) fn column_misfit(plan: &Plan, list: ColumnList, name: &str) -> Option<String> {
+    let found = column_type(plan, name);
     use DataType::{Bool, Bytes, DateTime, Duration, F64, I64, Str};
     let why = match (list, found) {
         (_, None) => "which is not a field of the pipeline's record",

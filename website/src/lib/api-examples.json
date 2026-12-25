@@ -649,6 +649,8 @@
     "ok": true
   },
   "GET /api/areas/{area}/{section}/{id}/connections": {
+    "dataStreams": false,
+    "delta": false,
     "downstream": [
       {
         "area": "east",
@@ -664,7 +666,6 @@
       "east"
     ],
     "iceberg": false,
-    "dataStreams": false,
     "ok": true,
     "upstream": [
       {

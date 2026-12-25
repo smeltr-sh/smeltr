@@ -19,6 +19,9 @@ let ran: string;
 let iceberg: boolean;
 /** Whether the pipeline reaches a destination that creates data streams, and the long fields that each preview returns. */
 let dataStreams: boolean;
+/** Whether the pipeline reaches Delta, and the steps each preview warns of for Delta. */
+let delta: boolean;
+let deltaWarned: string[];
 let long: string[];
 let suggested: string[];
 /** The steps each saved pipeline opens with. */
@@ -36,6 +39,8 @@ beforeEach(async () => {
   ranOver = [];
   iceberg = true;
   dataStreams = true;
+  delta = true;
+  deltaWarned = [];
   long = [];
   suggested = ['source.ip', 'user.name'];
   saved = [];
@@ -87,6 +92,11 @@ beforeEach(async () => {
           parsers: [],
           bloom_filters: ran.includes('__destination.bloomFilters') ? undefined : suggested,
           long_text: long,
+          delta_warnings: deltaWarned.map((step) => ({
+            pipeline: 'a',
+            step,
+            message: 'Remove `ok`.',
+          })),
         };
       } else if (path === '/api/areas/shared') {
         answer = { ok: true, config: { pipelines: [], lookupTables: [] }, errors: [] };
@@ -103,6 +113,7 @@ beforeEach(async () => {
           groups: [],
           drawnIn: [],
           iceberg,
+          delta,
           dataStreams,
         };
       } else {
@@ -303,5 +314,30 @@ describe('the warning for text too long to search in Elasticsearch', () => {
     dataStreams = false;
     await open();
     expect(warnings()).toEqual([]);
+  });
+});
+
+describe('the warnings about what a pipeline writes to Delta', () => {
+  async function open() {
+    saved = [{ id: 'on', type: 'eval', assignments: [{ target: 'n', expr: '1' }] }];
+    deltaWarned = ['on'];
+    vi.useFakeTimers();
+    Object.assign(route, { id: 'a', sample: 's1' });
+    editor = mount(PipelineEditor, { target, props: { id: 'a', sample: 's1' } });
+    await lastRan('s1');
+    await vi.advanceTimersByTimeAsync(RECOMPUTE_MS);
+  }
+
+  it('show at their step where the pipeline reaches Delta', async () => {
+    await open();
+    await vi.waitFor(() =>
+      expect(target.querySelector('.builder')!.textContent).toContain('Remove ok.'),
+    );
+  });
+
+  it('are left out where it reaches none', async () => {
+    delta = false;
+    await open();
+    expect(target.textContent).not.toContain('Remove ok.');
   });
 });

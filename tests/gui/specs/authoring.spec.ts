@@ -6771,6 +6771,49 @@ test('a pipeline whose data stream would not find long text is told which field 
   await admin.screenshot({ path: test.info().outputPath('long-text-warning.png') });
 });
 
+// Smeltr records no lowest or highest value for these columns in a Delta table, so the step that sorts by one says so,
+// where the pipeline reaches Delta.
+test('a step that sorts a Delta table by a bool or bytes column is warned of', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await api.put(`/api/areas/shared/pipelines/access${ON}`, {
+    id: 'access',
+    name: 'access',
+    steps: [
+      { type: 'code', id: 'fields', body: 'host = "web-1"; ok = true;' },
+      {
+        type: 'code',
+        id: 'sort',
+        body: '__destination.sortOrder = ["host", "ok"];',
+      },
+    ],
+  });
+  await api.put(`/api/areas/shared/samples/access${ON}`, {
+    id: 'access',
+    name: 'access',
+    ...pasted([{ _raw: 'GET /' }]),
+  });
+  await api.put(`/api/areas/shared/destinations${ON}`, [
+    { id: 'lake', type: 'delta', location: 's3://lake/access', region: 'us-east-1' },
+  ]);
+  const warning = admin.getByText('Remove ok from __destination.sortOrder');
+  await goto(admin, leader, '#/build/pipelines/access/for/access');
+  await expect(admin.getByText('web-1').first()).toBeVisible();
+  await expect(warning, 'no route sends it to the lake').toHaveCount(0);
+
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [
+      { id: 'web', type: 'kafka', brokers: '127.0.0.1:9', topics: ['access'], groupId: 'g' },
+    ],
+    routes: [{ id: 'web', source: 'web', pipeline: 'access', deliver: [{ to: ['lake'] }] }],
+  });
+  await admin.reload();
+  await expect(warning).toBeVisible();
+  await admin.screenshot({ path: test.info().outputPath('delta-sort-warning.png') });
+});
+
 // The fields whose sampled values people search for one exact value are offered as bloom filters, where the pipeline
 // reaches a destination that writes them.
 test('a pipeline that reaches Iceberg is offered bloom filters, which Add writes', async ({
