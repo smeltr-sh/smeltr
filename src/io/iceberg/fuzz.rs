@@ -3760,7 +3760,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         // or off. The seed decides it; it is not drawn.
         if matches!(seed % 5, 1 | 2) {
             let mut fake = fake.lock();
-            // Its snapshots dated two hours back, past the hour an expiry waits for.
+            // Its snapshots are dated two hours back, past the hour the table keeps them.
             fake.backdate_ms = 2 * 60 * 60 * 1000;
             let table = fake.table.as_mut().ok_or("the earlier table was not made")?;
             let mut set = |key: &str, value: &str| table.properties.insert(key.into(), value.into());
@@ -3822,6 +3822,8 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         d.kind = crate::io::settings::DestinationKind::Iceberg(config.clone());
     }
     let writers = if rng.chance(3) { 2 } else { 1 };
+    // With two writers, snapshots are not backdated, so that maintenance does not expire the snapshot by which a writer
+    // finds a commit whose answer was lost.
     if writers == 2 {
         fake.lock().backdate_ms = 0;
     }
