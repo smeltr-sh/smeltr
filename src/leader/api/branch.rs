@@ -814,6 +814,7 @@ pub struct CommentRequest {
 /// Where a comment is anchored, as the editor sends and is sent it.
 #[derive(Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "Anchor")]
 pub enum AnchorJson {
     Object {
         area: String,

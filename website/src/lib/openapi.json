@@ -54,7 +54,7 @@
         ],
         "type": "object"
       },
-      "AnchorJson": {
+      "Anchor": {
         "oneOf": [
           {
             "additionalProperties": false,
@@ -206,7 +206,7 @@
         ],
         "type": "object"
       },
-      "AnswerAnchorJson": {
+      "AnswerAnchor": {
         "oneOf": [
           {
             "additionalProperties": false,
@@ -10959,7 +10959,7 @@
           "anchor": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/AnswerAnchorJson"
+                "$ref": "#/components/schemas/AnswerAnchor"
               },
               {
                 "type": "null"
@@ -26976,7 +26976,7 @@
                   "anchor": {
                     "anyOf": [
                       {
-                        "$ref": "#/components/schemas/AnchorJson"
+                        "$ref": "#/components/schemas/Anchor"
                       },
                       {
                         "type": "null"
@@ -27121,7 +27121,7 @@
         ],
         "summary": "Comment on a change",
         "x-smeltr-access": "Viewer in every area the change touches",
-        "x-smeltr-body": "{\n  \"anchor\"?: AnchorJson,\n  \"body\": string,\n  \"replyTo\"?: string\n}",
+        "x-smeltr-body": "{\n  \"anchor\"?: Anchor,\n  \"body\": string,\n  \"replyTo\"?: string\n}",
         "x-smeltr-query": null
       }
     },
@@ -32690,7 +32690,7 @@
   },
   "x-smeltr-types": {
     "AfterDotRequest": "{\n  \"at\": DotAt,\n  \"dot\": integer,\n  \"text\": string\n}",
-    "AnchorJson": "{\n  \"kind\": \"object\",\n  \"area\": string,\n  \"objectId\": string,\n  \"section\": string,\n  \"step\"?: string\n}\nor\n{\n  \"kind\": \"line\",\n  \"line\": integer,\n  \"path\": string\n}",
+    "Anchor": "{\n  \"kind\": \"object\",\n  \"area\": string,\n  \"objectId\": string,\n  \"section\": string,\n  \"step\"?: string\n}\nor\n{\n  \"kind\": \"line\",\n  \"line\": integer,\n  \"path\": string\n}",
     "Answers": "{\n  \"certificates\"?: { [name]: string } = {},\n  \"leftOut\"?: PartId[] = [],\n  \"secrets\"?: { [name]: string } = {},\n  \"taken\"?: TakenAnswer[]\n}",
     "Assignment": "{\n  \"expr\": string,\n  \"target\": string\n}",
     "CaptureFilterRequest": "{\n  \"destination\": string,\n  \"text\": string\n}",
