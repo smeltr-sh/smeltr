@@ -190,6 +190,7 @@ pub(crate) struct StartSpec {
     pub(crate) thread_limit: usize,
     /// `WorkerConfig::memory`.
     pub(crate) memory: usize,
+    pub(crate) memory_weights: super::MemoryWeights,
     /// How often the leader has this worker beat, which the runtime tallies its streams at.
     pub(crate) heartbeat_interval: Duration,
     pub(crate) worker_id: String,
@@ -1284,6 +1285,7 @@ mod tests {
             group_id: "g".to_string(),
             thread_limit: 1,
             memory: 4 << 30,
+            memory_weights: Default::default(),
             heartbeat_interval: Duration::from_secs(1),
             worker_id: "w1".to_string(),
             secrets: vec![],
