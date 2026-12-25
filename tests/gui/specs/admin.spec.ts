@@ -1178,6 +1178,46 @@ test('a read that a newer one overtook does not hide the turn the person just st
   }
 });
 
+test('a conversation that answers late leaves the new one started since open to a message', async ({
+  admin,
+  api,
+}) => {
+  const model = await FakeModel.start();
+  try {
+    await agentsOn(api, model);
+    model.answer([say('First.')]);
+    await admin.reload();
+    await openAgent(admin);
+    const box = admin.getByRole('textbox', { name: 'Message' });
+    const release = model.hold(1);
+    await box.fill('One?');
+    await admin.getByRole('button', { name: 'Send', exact: true }).click();
+    await expect(admin.getByRole('button', { name: 'Stop', exact: true })).toBeVisible();
+
+    let answer = () => {};
+    let read = () => {};
+    const held = new Promise<void>((done) => (read = done));
+    const started = new Promise<void>((done) => (answer = done));
+    await admin.route('**/api/agent/conversations/*?since=*', async (route) => {
+      const response = await route.fetch();
+      read();
+      await started;
+      await route.fulfill({ response });
+    });
+    await held;
+    await admin.getByRole('link', { name: 'New conversation' }).click();
+    await expect(admin).toHaveURL(/#\/me\/agent$/);
+    const late = admin.waitForEvent('requestfinished', (r) => r.url().includes('?since='));
+    answer();
+    await late;
+    await settled(admin);
+    await expect(box).toBeEnabled();
+    release();
+  } finally {
+    await model.stop();
+  }
+});
+
 test('a conversation opened from the list takes what is typed in it', async ({ admin, api }) => {
   const model = await FakeModel.start();
   try {
