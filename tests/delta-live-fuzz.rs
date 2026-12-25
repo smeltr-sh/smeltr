@@ -547,7 +547,8 @@ fn case(seed: u64, rng: &mut Rng, orders: &mut Rng, coverage: &mut Coverage) -> 
     });
     // A short interval commits nearly every batch on its own, so a partition gathers the small files compaction
     // rewrites.
-    let file_interval = if rng.chance(3) {
+    let short_interval = rng.chance(3);
+    let file_interval = if short_interval {
         coverage.reach("file interval short");
         Duration::from_millis(20)
     } else {
@@ -577,6 +578,10 @@ fn case(seed: u64, rng: &mut Rng, orders: &mut Rng, coverage: &mut Coverage) -> 
                 order.push(name.clone());
             }
         }
+    }
+    // Compaction then has the small files of a clustered table to merge.
+    if order.is_empty() && partition_by.is_empty() && short_interval && maintain_table {
+        order.push("id".to_string());
     }
     coverage.reach(format!("sort order of {}", order.len()));
     Case {
