@@ -146,7 +146,17 @@ pub fn build_source(
                 ledgers,
             ))),
         },
+        SourceKind::Refused => unreachable!("`check_refused` fails first"),
     }
+}
+
+/// Fails the opening of a source or destination whose configuration has the errors `refused`.
+pub(crate) fn check_refused(refused: &std::collections::BTreeSet<String>) -> Result<(), IoError> {
+    if refused.is_empty() {
+        return Ok(());
+    }
+    let errors: Vec<&str> = refused.iter().map(String::as_str).collect();
+    Err(IoError::transient(errors.join("; ")))
 }
 
 /// What sending a delivery unit's rows holds beside the rows themselves until they are acknowledged, measured from the
@@ -171,6 +181,7 @@ pub fn build_destination(
 ) -> Result<Box<dyn Destination>, IoError> {
     use crate::io::settings::DestinationKind;
     let d = destination;
+    check_refused(&d.refused)?;
     match &d.kind {
         DestinationKind::Kafka(_) => Ok(Box::new(kafka::KafkaDestination::new(
             d,
@@ -189,6 +200,7 @@ pub fn build_destination(
         DestinationKind::Iceberg(c) => Ok(Box::new(iceberg::table::destination(c, d, account, records, secrets)?)),
         DestinationKind::Delta(c) => Ok(Box::new(delta::table::destination(c, d, account, records, secrets)?)),
         DestinationKind::Postgres(c) => Ok(Box::new(postgres::table::destination(c, d, account, records, secrets)?)),
+        DestinationKind::Refused => unreachable!("`check_refused` fails first"),
     }
 }
 
