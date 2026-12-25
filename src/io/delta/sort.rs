@@ -1,5 +1,5 @@
 //! A Delta table's sort order, made into the keys its files are sorted by (`io::sort`). Delta has no sort order of its
-//! own, so the table keeps it in a property of Smeltr's, and each sorted file names it in a tag. Both hold the columns'
+//! own, so the table keeps it in a property of Smeltr's, and each sorted file names it in a tag. Both have the columns'
 //! physical paths, the most important first, as JSON: `[["host"],["source","ip"]]`. A physical path stays the same when
 //! the column is renamed.
 
@@ -26,7 +26,7 @@ pub(super) fn paths(columns: &[String], schema: &StructType) -> Result<Vec<Vec<S
         .collect()
 }
 
-/// `order` as the property and the tag hold it.
+/// `order` as the property and the tag store it.
 pub(super) fn text(order: &SortOrder) -> String {
     let columns: Vec<&[String]> = order.keys.iter().map(|key| key.names.as_slice()).collect();
     json!(columns).to_string()

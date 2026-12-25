@@ -693,7 +693,7 @@ fn live_generated_tables_hold_every_row_once_in_a_consistent_log() {
         );
         fuzz::run(SEEDS, |seed| {
             let mut rng = Rng::seeded(seed);
-            // Drawn apart, so the seeds reach what they reached before tables had sort orders.
+            // Drawn apart, so that this draw does not change what each seed reaches.
             let mut orders = Rng::seeded(!seed);
             let case = case(seed, &mut rng, &mut orders, &mut coverage);
             let seen = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(s3, trino, seed, &case))).map_err(

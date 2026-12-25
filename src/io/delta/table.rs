@@ -1567,7 +1567,7 @@ fn leaf(schema: &StructType, parts: &[String]) -> Option<(Vec<String>, Option<Ki
     Some((fields.iter().map(|field| field.name.clone()).collect(), kind))
 }
 
-/// A footer bound as the statistics hold it: a timestamp cut to milliseconds, a string to its prefix, which for a max is
+/// A footer bound as the statistics store it: a timestamp cut to milliseconds, a string to its prefix, which for a max is
 /// raised to stay above the file's strings. None when it cannot be held: a float JSON has no number for, or a string max
 /// that no string of the prefix's length is above.
 fn bound(kind: &Kind, bound: &crate::io::table::Bound, max: bool) -> Option<Value> {
@@ -4567,7 +4567,7 @@ mod tests {
         assert!(table.commit(1).is_none());
     }
 
-    /// The order is asked for past a conflict and an answer that is lost.
+    /// The order is asked for again after a conflict or a lost answer.
     #[test]
     fn a_sort_order_is_set_past_a_conflict_and_a_lost_answer() {
         let record = st(&[("a", DataType::Str)]);
