@@ -14,14 +14,55 @@ use crate::config_file::{
     self, Credential, FileConfig, FileSet, Keep, Listed, LookupSourceDto, Objects, Part, PartId, SecretRefDto,
     describe, read_sample, read_test,
 };
+use crate::leader::api::route_list::{Methods, Routes, Shaped, Shapes, Types};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::store::Actor;
 use crate::leader::tree::TreeFiles;
-use crate::leader::{blocking, blocking_answer};
+use crate::leader::{AppState, blocking, blocking_answer};
 
 use crate::leader::api::config::{Addressed, Naming, Touches, Writing, group_of, merged_file, store_lookup_file};
 use crate::leader::api::moves::Go;
-use crate::leader::api::route_list::{Shaped, Shapes, Types};
+
+pub(crate) fn routes() -> Routes<AppState> {
+    // An export includes its lookup files, so an import may be as large as one.
+    let largest = crate::lookup::store::MAX_FILE_BYTES as usize;
+    Routes::new()
+        .route(
+            "/api/areas/{area}/preview/imports",
+            Methods::new()
+                .post(
+                    "Compare an exported pipeline with an area",
+                    "Name a work branch in `branch`. Nothing is saved. Send the zip as \
+                     `file`. `listed` has each object in the zip. Its `standing` is `new`, \
+                     `same` for an identical object in the area, or `taken` for a \
+                     different object with the same ID. `credentials` lists each secret \
+                     and certificate to match with one of this leader's. Decide on each \
+                     `taken` object and each credential, then send \
+                     `POST /api/areas/{area}/imports`.",
+                    preview_import,
+                )
+                .up_to(largest),
+        )
+        .route(
+            "/api/areas/{area}/imports",
+            Methods::new()
+                .post(
+                    "Import an exported pipeline into an area on a branch",
+                    "Name a work branch in `branch`. Main cannot be edited directly. Preview the \
+                     zip first. Send it as `file`, and your decisions as JSON in `answers`. Send \
+                     `{}` if there is nothing to decide. In `taken`, send an entry for each object \
+                     that the preview gives the standing `taken`. Give its `part`, its `id` and \
+                     `keep`: `imported` to replace the area's object, `here` to keep it, or \
+                     `renamed` to import the object under the new ID in `as`. An object listed with \
+                     `inShared` can only be kept or renamed. `secrets` and `certificates` map each \
+                     name in the zip to a name on this leader. `leftOut` lists objects not to \
+                     import, each with a `part` and an `id`. A request that misses a decision is \
+                     refused with 409.",
+                    import,
+                )
+                .up_to(largest),
+        )
+}
 
 /// The most entries an export may hold: far more than one pipeline's objects, and few enough to unpack at once.
 const MAX_ENTRIES: usize = 10_000;
@@ -90,7 +131,7 @@ impl Shaped for Answered {
 
 /// Import the export in the `file` field into the area and branch the request names, by the importer's `answers`
 /// field: it saves, or answers 409 with what still needs an answer.
-pub async fn import(
+async fn import(
     state: State<crate::leader::AppState>,
     actor: Extension<Actor>,
     at: Addressed,
@@ -101,7 +142,7 @@ pub async fn import(
 
 /// What the export in the `file` field holds, compared with the area and branch the request names. Writes nothing: a
 /// path under `preview` changes nothing (`policy::changes_nothing`), so the gate holds it to that.
-pub async fn preview_import(
+async fn preview_import(
     state: State<crate::leader::AppState>,
     actor: Extension<Actor>,
     at: Addressed,

@@ -10,6 +10,9 @@ type Operation = {
 };
 const paths = openapi.paths as unknown as Record<string, Record<string, Operation>>;
 
+/** The types that request bodies name, each written as a JSON object. */
+export const types: Record<string, string> = openapi['x-smeltr-types'];
+
 /** What an operation does, who may call it and the fields it takes, or undefined for one not on the route list. */
 export function listed(method: string, path: string) {
   const operation = paths[path]?.[method.toLowerCase()];
