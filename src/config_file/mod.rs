@@ -49,7 +49,8 @@ use crate::core::column::DataType;
 use crate::core::error::ExceptionKind;
 use crate::core::id::{DestId, FunctionId, SourceId};
 use crate::io::elastic_mapping::Mapped;
-use crate::io::settings::{DestinationKind, Mappings, RecordOf, Records};
+use crate::io::settings::{DestinationConfig, DestinationKind, Mappings, RecordOf, Records};
+use crate::plan::compile::column_misfit;
 use crate::plan::config::{Answer, CompileError, PipelineConfig};
 use crate::plan::fields::{ColumnList, Placement};
 use crate::topology::{CompiledTopology, TopologyConfig};
@@ -511,14 +512,6 @@ impl LoadedSystem {
             })
             .map(|(r, _)| RecordOf::Route(r as u32))
             .collect();
-        // The routes whose rows name no sort order, so their table takes the destination's, each with its pipeline.
-        let default_order: HashMap<RecordOf, &str> = (compiled.routes.iter().enumerate())
-            .filter_map(|(r, route)| {
-                let plan = compiled.plan_for(route.source, route.pipeline)?;
-                let names_none = plan.column_list_slots[ColumnList::SortOrder as usize].is_none();
-                names_none.then_some((RecordOf::Route(r as u32), plan.name.as_str()))
-            })
-            .collect();
         let mut errors = parquet
             .iter()
             .flat_map(|d| {
@@ -553,7 +546,8 @@ impl LoadedSystem {
             })
             .collect::<Vec<_>>();
         for d in &parquet {
-            let refusal = (records.get(&d.id)).and_then(|r| d.kind.table_refusal(r, &sets_table, &default_order));
+            let refusal = (records.get(&d.id)).and_then(|r| d.kind.table_refusal(r, &sets_table));
+            let refusal = refusal.or_else(|| Some((Some("sortOrder"), sort_refusal(compiled, d)?)));
             if let Some((field, why)) = refusal {
                 errors.push(
                     CompileError::new(None, format!("destination `{}`: {why}", d.name)).on_destination(d.id, field),
@@ -644,6 +638,23 @@ impl LoadedSystem {
         }
         errors
     }
+}
+
+/// Why the `sortOrder` of the table destination `d` does not fit the record of a pipeline that writes to `d` and names
+/// no sort order. `None` when it fits every such record.
+fn sort_refusal(compiled: &CompiledTopology, d: &DestinationConfig) -> Option<String> {
+    (compiled.routes.iter())
+        .filter(|route| compiled.written_by(route).contains(&d.id))
+        .filter_map(|route| compiled.plan_for(route.source, route.pipeline))
+        .filter(|plan| plan.column_list_slots[ColumnList::SortOrder as usize].is_none())
+        .find_map(|plan| {
+            let why = (d.kind.sort_order().iter()).find_map(|name| column_misfit(plan, ColumnList::SortOrder, name))?;
+            Some(format!(
+                "`sort order` {why}; correct it, or set `{}` in pipeline `{}`",
+                ColumnList::SortOrder.field(),
+                plan.name
+            ))
+        })
 }
 
 /// Route `at` as every screen and message names it: its `source`, then its `pipeline`, and `(n)` when another route
@@ -1043,6 +1054,8 @@ mod tests {
             (r#"["a", "o.x"]"#, own, Some(("which is not a field", "main"))),
             (r#"["b"]"#, own, Some(("which is not a field", "main"))),
             (r#"["a"]"#, other, Some(("which is not a field", "audit"))),
+            // Neither pipeline's record has it, and the first route's is named.
+            (r#"["z"]"#, other, Some(("which is not a field", "main"))),
             ("[]", other, None),
         ];
         for destination in destinations {

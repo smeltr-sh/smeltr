@@ -537,13 +537,11 @@ impl DestinationKind {
     /// Why a table destination cannot write `records`, with the setting at fault when there is one: the records of its
     /// default table are not one record, which a table's one schema needs, or a table created of one of them cannot
     /// take its `partitionBy`. A route in `sets_table` writes the table its rows name, so its record is not judged,
-    /// when this destination reads `__destination.table`. A route not in `default_order` names its table's sort order,
-    /// so its record is not judged by `sortOrder`. `None` when it can, and for any other destination.
+    /// when this destination reads `__destination.table`. `None` when it can, and for any other destination.
     pub(crate) fn table_refusal(
         &self,
         records: &Records,
         sets_table: &HashSet<RecordOf>,
-        default_order: &HashMap<RecordOf, &str>,
     ) -> Option<(Option<&'static str>, String)> {
         let partition = |record| match self {
             DestinationKind::Iceberg(c) => crate::io::iceberg::table::partition_refusal(c, record),
@@ -563,18 +561,20 @@ impl DestinationKind {
         {
             return Some((None, crate::io::table::MIXED_RECORDS.into()));
         }
-        if let Some(why) = records.values().find_map(partition) {
-            return Some((Some("partitionBy"), why));
-        }
-        let sort_order = match self {
+        records
+            .values()
+            .find_map(partition)
+            .map(|why| (Some("partitionBy"), why))
+    }
+
+    /// The columns a table destination sorts a table by when its rows name no sort order. Empty for any other
+    /// destination.
+    pub(crate) fn sort_order(&self) -> &[String] {
+        match self {
             DestinationKind::Iceberg(c) => &c.sort_order,
             DestinationKind::Delta(c) => &c.sort_order,
-            _ => return None,
-        };
-        (records.iter())
-            .filter_map(|(of, record)| Some((default_order.get(of)?, record)))
-            .find_map(|(pipeline, record)| crate::io::table::sort_refusal(sort_order, record, pipeline))
-            .map(|why| (Some("sortOrder"), why))
+            _ => &[],
+        }
     }
 
     /// Whether this destination may hold a variant with its type, as Parquet's variant or in a JSON column, and so

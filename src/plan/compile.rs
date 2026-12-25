@@ -727,7 +727,10 @@ pub fn compile(p: &PipelineConfig, meta: &SourceMeta) -> Result<Plan, Vec<Compil
         compiled_patterns,
     };
     let misfits: Vec<CompileError> = (c.listed_columns.iter())
-        .filter_map(|(step, list, name)| Some(CompileError::new(Some(*step), column_misfit(&plan, *list, name)?)))
+        .filter_map(|(step, list, name)| {
+            let why = column_misfit(&plan, *list, name)?;
+            Some(CompileError::new(Some(*step), format!("`{}` {why}", list.field())))
+        })
         .collect();
     if !misfits.is_empty() {
         return Err(misfits);
@@ -758,15 +761,23 @@ pub fn compile(p: &PipelineConfig, meta: &SourceMeta) -> Result<Plan, Vec<Compil
 }
 
 /// Why `list` cannot name `name`, a field of `plan`'s final record with a dot before each field inside an object. `None`
-/// when it can.
+/// when it can. The text returned goes after the name of the list, which the caller puts first.
 pub(crate) fn column_misfit(plan: &Plan, list: ColumnList, name: &str) -> Option<String> {
     let path = name.split('.').fold(String::new(), |at, key| tree::child(&at, key));
     let found = plan.tree.without_internal().get(&path).map(|node| match node {
         Node::Leaf(slot) => Some(&plan.slot_layout[*slot]),
         _ => None,
     });
-    let why = list.misfit(found)?;
-    Some(format!("`{}` names `{name}`, {why}", list.field()))
+    use DataType::{Bool, Bytes, DateTime, Duration, F64, I64, Str};
+    let why = match (list, found) {
+        (_, None) => "which is not a field of the pipeline's record",
+        (_, Some(Some(Str | Bytes | I64 | F64 | DateTime | Duration))) | (ColumnList::SortOrder, Some(Some(Bool))) => {
+            return None;
+        }
+        (ColumnList::BloomFilters, _) => "which is not text, a number, a time or bytes",
+        (ColumnList::SortOrder, _) => "which is not text, a number, a time, bytes or a boolean",
+    };
+    Some(format!("names `{name}`, {why}"))
 }
 
 /// What a `while`'s condition is called where it is not a `bool`.
