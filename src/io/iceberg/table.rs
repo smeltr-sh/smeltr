@@ -1897,44 +1897,42 @@ impl Fit {
                 manifest::fill_counts(m, &entries);
             }
         }
-        let property = |key: &str| self.metadata.properties.get(key);
-        if property("commit.manifest-merge.enabled").is_some_and(|v| v.eq_ignore_ascii_case("false")) {
-            return Ok(list);
-        }
-        let target = property("commit.manifest.target-size-bytes")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(manifest::TARGET_SIZE_BYTES);
-        let min_count = property("commit.manifest.min-count-to-merge")
+        let min_count = (self.metadata.properties.get("commit.manifest.min-count-to-merge"))
             .and_then(|v| v.parse().ok())
             .unwrap_or(manifest::MIN_COUNT_TO_MERGE);
-        let mut merged_away = vec![false; list.len()];
         let mut carried = Vec::new();
-        for group in manifest::merge_plan(&list, target, min_count) {
-            if let Ok(merged) = self.merge(&list, &group, snapshot_id) {
-                carried.push(merged);
-                for i in group {
-                    merged_away[i] = true;
-                }
+        for group in manifest::merge_plan(&list, self.manifest_target(), min_count) {
+            let merged = (group.len() > 1).then(|| self.merge(&list, &group, snapshot_id));
+            match merged {
+                Some(Ok(merged)) => carried.push(merged),
+                _ => carried.extend(group.iter().map(|&i| list[i].clone())),
             }
         }
-        carried.extend(
-            list.into_iter()
-                .zip(merged_away)
-                .filter(|(_, away)| !away)
-                .map(|(manifest, _)| manifest),
-        );
         Ok(carried)
+    }
+
+    /// The most bytes the table asks a merged manifest to have. It is 0, which merges none, when the table turns merging
+    /// off.
+    fn manifest_target(&self) -> u64 {
+        let property = |key: &str| self.metadata.properties.get(key);
+        if property("commit.manifest-merge.enabled").is_some_and(|v| v.eq_ignore_ascii_case("false")) {
+            return 0;
+        }
+        property("commit.manifest.target-size-bytes")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(manifest::TARGET_SIZE_BYTES)
+    }
+
+    /// The table's partition spec `id`.
+    fn spec_by_id(&self, id: i32) -> Result<&PartitionSpec, String> {
+        (self.metadata.partition_specs.iter())
+            .find(|s| s.spec_id == id)
+            .ok_or_else(|| format!("the table has no partition spec {id}"))
     }
 
     /// The manifests `group` names in `list`, rewritten as one.
     fn merge(&self, list: &[ManifestFile], group: &[usize], snapshot_id: i64) -> Result<ManifestFile, String> {
-        let spec_id = list[group[0]].partition_spec_id;
-        let spec = self
-            .metadata
-            .partition_specs
-            .iter()
-            .find(|s| s.spec_id == spec_id)
-            .ok_or_else(|| format!("the table has no partition spec {spec_id}"))?;
+        let spec = self.spec_by_id(list[group[0]].partition_spec_id)?;
         let (mut entries, mut held) = (Vec::new(), self.objects.memory.grant());
         let read = (self.files()).get_each(group.iter().map(|&i| list[i].manifest_path.as_str()), &mut held)?;
         for (bytes, &i) in read.into_iter().zip(group) {
