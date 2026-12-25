@@ -4143,11 +4143,11 @@ mod tests {
             assert_eq!(e.status, StatusCode::NOT_FOUND);
             assert_eq!(e.message(), "this branch has no worker group \"west\"");
         };
-        let read = |at: Option<&str>| read_of("work", at).open_in(&data, "west");
-        refused(read(None).err().expect("a read of the tip"));
+        let read = |at: Option<&str>| read_of("work", at).open_in(&data, "west").map(|r| r.commit);
+        refused(read(None).expect_err("a read of the tip"));
         let write = Writing::open_in(&data, "work", None, "west").and_then(Writing::of_existing_area);
-        refused(write.err().expect("a save").refusal);
-        assert_eq!(read(Some(&before)).unwrap().commit, before);
+        refused(write.expect_err("a save").refusal);
+        assert_eq!(read(Some(&before)).unwrap(), before);
         std::fs::remove_dir_all(&data).ok();
     }
 
