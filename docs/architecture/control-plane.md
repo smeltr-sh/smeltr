@@ -139,25 +139,44 @@ keeps it while any bundle it may run reads the source there: the deployed
 commit's, `main`'s head's, or one a worker still runs, and while a worker it
 hears lists the source. Once neither is true, the leader forgets the
 assignment and its progress, so its store holds what is deployed rather than
-all that ever was. A source that comes back afterwards, by a new deploy or a
+all that ever was. While one of those bundles has a source whose settings are
+refused, the leader forgets no source's progress, because it does not know where
+that source reads. A source that comes back afterwards, by a new deploy or a
 rollback, starts afresh, and one that keeps what it reads reads it all again. A
 Delta or Iceberg table deleted and created again at the same place is a new
 table, and its source starts afresh.
 
-A table a destination maintains is assigned the same way, by the destination
-and the table's location. Every worker writing it lists it while it has the
-table open, and only the assigned worker maintains it. Maintenance has its own
-thread and its own [memory bank](runtime-stages.md#queues-are-the-memory-budget):
+Every Delta table, and every table a destination maintains, is assigned the same
+way, by the destination and the table's location. Every worker writing it lists
+it while it has the table open, and only the assigned worker maintains it.
+Maintenance has its own thread and its own
+[memory bank](runtime-stages.md#queues-are-the-memory-budget):
 
+- Every minute, it writes a Delta table's checkpoint if one is due.
+  `delta.checkpointInterval` sets the number of commits between checkpoints. It
+  does this even when the destination does not maintain the table.
+- In the same run, it writes one compacted commit for each group of commits in
+  a row after the checkpoint, so the table is read from fewer files. It does
+  this even when the destination does not maintain the table.
 - Every hour, it expires an Iceberg table's snapshots or cleans a Delta table's
   log, and rewrites a partition's small files once they add up to the table's
   target file size.
 - Once a day, it also removes the table's orphan files, and rewrites any
   partition's small files once there are two.
+- Once a day, it also removes a Delta table's sidecars that no checkpoint
+  references, unless the table sets `delta.enableExpiredLogCleanup` to `false`.
 - Once a day, it also rewrites any file, whatever its size, with more than 5% of
   its rows deleted. Until then, each query reads the deleted rows and leaves
   them out. In Iceberg, only deletes that name one data file count, because the
   count comes from the table's metadata.
+
+An Iceberg table or branch can set how old its snapshots may get. When neither
+does, a default age applies, and a default snapshot count shortens it on a
+branch with many commits. Every commit reads the table's metadata, which lists
+every snapshot. With frequent commits, five days of snapshots can make it too
+large for the catalog or for smeltr, and commits then fail. An age or a minimum
+count that the table or branch sets is always followed, so its metadata can
+still grow that large.
 
 A partition's small files are merged in the order they were written. When rows
 arrive in time order, each new file has rows from a short stretch of time, and a
@@ -227,9 +246,11 @@ buys speed, not independence. After that first directive it runs indefinitely
 without a leader, subject only to its own stop-after-unreachable setting.
 Redeployment is wholesale: fetch, fetch the lookup files it names, read, stop
 the old, start the new. A commit that cannot be read is refused before anything
-stops. That covers an invalid setting, a reference to something the commit does
-not define, and a panic while reading. Nothing is checked out -- a commit is
-already an immutable snapshot, and a bundle is read out of one.
+stops. That covers a file that does not parse, an id used twice, a route whose
+source does not exist, a grok pattern named like a built-in, an error in the
+worker group's own exception answers, and a panic while reading. Nothing is
+checked out -- a commit is already an immutable snapshot, and a bundle is read
+out of one.
 
 A worker starts a commit only after the leader's answer to its heartbeat names
 that commit. The same answer brings the credentials the commit names, so a
@@ -246,6 +267,8 @@ flowchart LR
 Opening is the only place a source or destination of a commit that was read can
 fail. A problem with one keeps only that one from opening:
 
+- One of its settings is not valid, or it names something the commit does not
+  have. A save reports the same error.
 - Something it needs is not there, such as a receiver's port that is in use or a
   Kerberos server that does not respond.
 - The worker does not have a credential or certificate it names, or cannot use

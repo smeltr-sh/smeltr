@@ -33,6 +33,7 @@
         ]
       },
       "AfterDotRequest": {
+        "additionalProperties": false,
         "properties": {
           "at": {
             "$ref": "#/components/schemas/DotAt"
@@ -9082,6 +9083,7 @@
       "AnswerStartPositionDto": {
         "oneOf": [
           {
+            "additionalProperties": false,
             "properties": {
               "type": {
                 "const": "earliest",
@@ -9094,6 +9096,7 @@
             "type": "object"
           },
           {
+            "additionalProperties": false,
             "properties": {
               "type": {
                 "const": "latest",
@@ -9106,6 +9109,7 @@
             "type": "object"
           },
           {
+            "additionalProperties": false,
             "properties": {
               "millis": {
                 "format": "int64",
@@ -9582,6 +9586,7 @@
       "AnswerStopPositionDto": {
         "oneOf": [
           {
+            "additionalProperties": false,
             "properties": {
               "millis": {
                 "format": "int64",
@@ -10948,6 +10953,7 @@
         ]
       },
       "CaptureFilterRequest": {
+        "additionalProperties": false,
         "properties": {
           "destination": {
             "type": "string"
@@ -16022,6 +16028,7 @@
         "type": "object"
       },
       "ShownCut": {
+        "additionalProperties": false,
         "properties": {
           "fields": {
             "default": null,
@@ -16746,6 +16753,7 @@
       "StartPositionDto": {
         "oneOf": [
           {
+            "additionalProperties": false,
             "properties": {
               "type": {
                 "const": "earliest",
@@ -16758,6 +16766,7 @@
             "type": "object"
           },
           {
+            "additionalProperties": false,
             "properties": {
               "type": {
                 "const": "latest",
@@ -16770,6 +16779,7 @@
             "type": "object"
           },
           {
+            "additionalProperties": false,
             "properties": {
               "millis": {
                 "format": "int64",
@@ -17194,6 +17204,7 @@
       "StopPositionDto": {
         "oneOf": [
           {
+            "additionalProperties": false,
             "properties": {
               "millis": {
                 "format": "int64",
@@ -21319,6 +21330,7 @@
           "content": {
             "application/json": {
               "schema": {
+                "additionalProperties": false,
                 "properties": {
                   "config": {
                     "type": "string"
@@ -21598,6 +21610,7 @@
           "content": {
             "application/json": {
               "schema": {
+                "additionalProperties": false,
                 "properties": {
                   "capture": {
                     "type": "string"
@@ -22696,6 +22709,7 @@
           "content": {
             "application/json": {
               "schema": {
+                "additionalProperties": false,
                 "properties": {
                   "sinceMillis": {
                     "format": "int64",
@@ -23484,6 +23498,7 @@
           "content": {
             "application/json": {
               "schema": {
+                "additionalProperties": false,
                 "properties": {
                   "added": {
                     "default": [],
@@ -23607,6 +23622,7 @@
           "content": {
             "application/json": {
               "schema": {
+                "additionalProperties": false,
                 "properties": {
                   "field": {
                     "type": "string"
@@ -24143,6 +24159,7 @@
           "content": {
             "application/json": {
               "schema": {
+                "additionalProperties": false,
                 "properties": {
                   "ids": {
                     "default": [],
@@ -24848,6 +24865,7 @@
               "schema": {
                 "anyOf": [
                   {
+                    "additionalProperties": false,
                     "properties": {
                       "id": {
                         "type": "string"
@@ -24863,6 +24881,7 @@
                     "type": "object"
                   },
                   {
+                    "additionalProperties": false,
                     "properties": {
                       "path": {
                         "type": "string"
@@ -25384,6 +25403,7 @@
           "content": {
             "application/json": {
               "schema": {
+                "additionalProperties": false,
                 "properties": {
                   "name": {
                     "type": "string"
@@ -25610,6 +25630,7 @@
           "content": {
             "application/json": {
               "schema": {
+                "additionalProperties": false,
                 "properties": {
                   "groupId": {
                     "default": "",
@@ -27510,6 +27531,7 @@
           "content": {
             "application/json": {
               "schema": {
+                "additionalProperties": false,
                 "properties": {
                   "hue": {
                     "default": null,
@@ -27800,6 +27822,7 @@
           "content": {
             "application/json": {
               "schema": {
+                "additionalProperties": false,
                 "properties": {
                   "name": {
                     "type": "string"
@@ -27930,6 +27953,7 @@
           "content": {
             "application/json": {
               "schema": {
+                "additionalProperties": false,
                 "properties": {
                   "hue": {
                     "format": "int64",

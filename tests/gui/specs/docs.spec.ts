@@ -185,6 +185,8 @@ test('the docs drag wider and narrower within limits, and keep their width', asy
   await admin.mouse.move(400, 300);
   expect(await width()).toBe(untouched);
 
+  // Selects the page's text, because the browser may drag selected text instead of the panel's edge.
+  await admin.keyboard.press('ControlOrMeta+a');
   await drag(admin, edge, 0, 300);
   expect(await width()).toBe(window * 0.6);
   await drag(admin, edge, window - 10, 300);

@@ -287,7 +287,7 @@ fn held(groups: Vec<WorkerGroupOut>, access: &Access) -> Vec<WorkerGroupOut> {
 // -- POST /api/worker-groups ------------------------------------------------
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct CreateWorkerGroupRequest {
     id: String,
     name: String,
@@ -434,6 +434,7 @@ fn create_group_in(
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct UpdateWorkerGroupRequest {
     name: String,
 }
@@ -531,6 +532,7 @@ async fn delete_worker_group(
 // -- PUT /api/worker-groups/{id}/hue -----------------------------------------
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct SetGroupHueRequest {
     #[schemars(range(min = 0, max = 359))]
     hue: i64,

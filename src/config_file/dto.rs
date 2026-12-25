@@ -304,7 +304,7 @@ pub struct SourceDto {
     pub kind: SourceKindDto,
 }
 
-/// The keys of a source or destination that none of its fields name, refused as the bundle is read.
+/// Refuses, as it is read, any key of a source, destination, sample or preview request that none of its fields name.
 /// `deny_unknown_fields` cannot refuse them on a type that flattens another into it, so this takes what the
 /// flattening leaves over. Each struct holds it as its last flattened field: serde fills flattened fields in order,
 /// and a flattened field after it would find its keys already taken. A flattened block must not flatten another:
@@ -546,26 +546,33 @@ impl SourceKindDto {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 pub enum StartPositionDto {
-    #[default]
-    Earliest,
-    Latest,
+    // `{}` makes serde refuse an unknown field. On a variant without braces, serde ignores an unknown field beside the
+    // tag.
+    Earliest {},
+    Latest {},
     /// Milliseconds since the Unix epoch.
     Timestamp {
         millis: i64,
     },
 }
 
+impl Default for StartPositionDto {
+    fn default() -> Self {
+        StartPositionDto::Earliest {}
+    }
+}
+
 impl StartPositionDto {
     pub(crate) fn is_default(&self) -> bool {
-        *self == StartPositionDto::Earliest
+        *self == StartPositionDto::default()
     }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 pub enum StopPositionDto {
     /// Milliseconds since the Unix epoch, exclusive.
     Timestamp { millis: i64 },
@@ -1286,7 +1293,8 @@ pub(crate) enum SqlModeDto {
     /// Every row each poll, sent when its key is new or its values changed.
     Comparing { key: Vec<String> },
     /// Every row each poll, sent whole.
-    EveryPoll,
+    // `{}` as on [`StartPositionDto::Earliest`].
+    EveryPoll {},
 }
 
 /// Where an SQL source's position mode begins when it has no progress.
@@ -2054,8 +2062,8 @@ impl EncodingLabel {
         self.0 == Self::DEFAULT
     }
 
-    /// The encoding this label names. Validation refuses an unknown label before a source loads, so the fallback,
-    /// detecting per record, is reached only on the way to a capture.
+    /// The encoding this label names. A source with an unknown label is refused and never opens, so only a
+    /// capture reaches the fallback, which detects the encoding of each record.
     pub(crate) fn encoding(&self) -> crate::format::encoding::Encoding {
         crate::format::encoding::Encoding::for_label(&self.0).unwrap_or_default()
     }
@@ -2876,6 +2884,23 @@ mod tests {
         ] {
             let err = serde_json::from_str::<AnswerDto>(json).unwrap_err().to_string();
             assert!(err.contains(says), "{json}: {err}");
+        }
+    }
+
+    /// A `millis` beside `earliest` would be dropped, and the source would read from its beginning.
+    #[test]
+    fn a_start_stop_or_mode_with_a_field_it_does_not_have_is_refused() {
+        let start = |json| serde_json::from_str::<StartPositionDto>(json).unwrap_err();
+        let stop = |json| serde_json::from_str::<StopPositionDto>(json).unwrap_err();
+        let mode = |json| serde_json::from_str::<SqlModeDto>(json).unwrap_err();
+        for err in [
+            start(r#"{"type":"earliest","extra":5}"#),
+            start(r#"{"type":"latest","extra":5}"#),
+            start(r#"{"type":"timestamp","millis":5,"extra":5}"#),
+            stop(r#"{"type":"timestamp","millis":5,"extra":5}"#),
+            mode(r#"{"type":"everyPoll","extra":5}"#),
+        ] {
+            assert!(err.to_string().contains("unknown field `extra`"), "{err}");
         }
     }
 

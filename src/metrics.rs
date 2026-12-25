@@ -638,6 +638,11 @@ impl Source for MetricsSource {
         state.last_drain.is_none()
     }
 
+    /// Nothing else holds them.
+    fn read_again(&mut self, given_up: &[(BatchId, u64)]) -> Result<crate::io::GivenBack, IoError> {
+        Ok(crate::io::GivenBack::Lost(given_up.iter().map(|(_, rows)| rows).sum()))
+    }
+
     fn filler(&self) -> Option<Arc<dyn crate::io::Fill>> {
         Some(self.0.clone())
     }

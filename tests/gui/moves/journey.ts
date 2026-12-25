@@ -1894,7 +1894,7 @@ const writeInto: Move = {
     // An object of its own, or the record again: never the one it writes into now, which leaves nothing to save.
     const into = (await box.inputValue()) !== '$' && rng.chance(4) ? '$' : `o${world.made++}`;
     await box.fill(into);
-    await expect(parser).toContainText(into === '$' ? /as JSON( \(|$)/ : `as JSON into ${into}`);
+    await expect(parser).toContainText(into === '$' ? /as JSON( \(|\s*$)/ : `as JSON into ${into}`);
     await save(j, () => expect(page.getByText('Saved.')).toBeVisible());
     await editingIsSaved(j);
     const truth = await j.truth();
@@ -1959,14 +1959,7 @@ const admitSenders: Move = {
     const bytes = Array.from({ length: 32 }, () => rng.below(256).toString(16).padStart(2, '0'));
     const fingerprint = `sha-256:${bytes.join(':').toUpperCase()}`;
     await goto(page, leader, '#/build/sources');
-    // After add-receiver the receiver's fields are already showing, and a click on its settings would close them.
-    if (
-      !(await page
-        .getByRole('spinbutton', { name: /^port\b/ })
-        .last()
-        .isVisible())
-    )
-      await openSettings(page, id);
+    await openSettings(page, id);
     const tls = page.getByRole('button', { name: /^TLS\b/ }).last();
     if ((await tls.getAttribute('aria-expanded')) === 'false') await tls.click();
     await page
@@ -2939,7 +2932,7 @@ const saveOutputSample: Move = {
       records.length,
     );
     const set = world.editing.steps
-      .filter((s) => s.startsWith(`${pipeline}:`))
+      .filter((s) => s.startsWith(`${pipeline}:journey_`))
       .map((s) => s.slice(pipeline.length + 1));
     records.forEach((record, i) => {
       for (const field of ownFields(record))
@@ -2981,20 +2974,28 @@ async function threads<Thread>(api: Awaited<ReturnType<Journey['truth']>>): Prom
   return workers.flatMap((worker: { threads: Thread[] }) => worker.threads);
 }
 
-/** Waits until a worker of `default` runs the deployed commit: a capture asks the workers running the route, and a
- * deploy reaches them in time. One may never take it: the workers share a host, so only one holds a receiver's port,
- * and the others keep what they ran. */
+/** Waits until a worker of `default` runs the deployed commit and is not stopping it: a capture asks the workers
+ * running the route, and a deploy reaches them in time. One may never take it: the workers share a host, so only one
+ * holds a receiver's port, and the others keep what they ran. */
 async function deployReached(j: Journey) {
   const api = await j.truth();
   await expect
     .poll(
       async () => {
         const { deployed } = await api.get('/api/main/history?limit=1');
-        return (await threads<{ workerId: string; groupId: string; commit: string }>(api)).some(
+        return (
+          await threads<{
+            workerId: string;
+            groupId: string;
+            commit: string;
+            supervising?: { phase?: string };
+          }>(api)
+        ).some(
           (t) =>
             t.groupId === 'default' &&
             heartbeating(j.world).includes(t.workerId) &&
-            t.commit === deployed,
+            t.commit === deployed &&
+            t.supervising?.phase === 'running',
         );
       },
       { timeout: 60_000 },

@@ -1078,7 +1078,7 @@ fn a_destination_delivers_its_refusals_to_other_destinations() {
         (r#"["nope"]"#, r#""drop""#, "unknown destination \"nope\""),
         (r#"[]"#, r#""drop""#, "delivers to no destination"),
         (r#"["q","q"]"#, r#""drop""#, "names destination \"q\" twice"),
-        (r#"["q"]"#, r#"{"deliver":["d"]}"#, "lead back to it (d → q → d)"),
+        (r#"["q"]"#, r#"{"deliver":["d"]}"#, "leads back to itself (d → q → d)"),
     ] {
         let err = load_str(&cfg(&dests(to, q_answer), EMPTY_PIPELINE, ROUTE)).expect_err(says);
         assert!(err.to_string().contains(says), "{says}: {err}");

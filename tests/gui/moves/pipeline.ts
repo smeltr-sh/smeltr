@@ -95,9 +95,13 @@ export type Model = {
   /** The steps whose card a compile error opened: the editor keeps it open, whatever it remembers, until the card is
    * shown anew or shut. */
   erred: Set<string>;
-  /** The steps the last save named as not compiling, whose errors the editor shows in place of the preview's until the
-   * next save. */
-  saveNamed: string[] | null;
+  /** The messages each step's card showed after the last move, by id. */
+  shown: Map<string, string[]>;
+  /** The messages each step's card showed when it was last closed by hand, by id. */
+  closedOn: Map<string, string[]>;
+  /** The errors of the steps that the last save reported as not compiling. The editor shows them in place of the
+   * preview's until the next save. */
+  saveNamed: Map<string, string[]> | null;
   /** For values nothing has used yet. */
   made: number;
   /** A sample is chosen, so the editor previews the steps on it. */
@@ -122,6 +126,8 @@ export function newModel(): Model {
     saved: [],
     open: new Map(),
     erred: new Set(),
+    shown: new Map(),
+    closedOn: new Map(),
     saveNamed: null,
     made: 0,
     sampled: false,
@@ -421,11 +427,18 @@ const within = (step: StepModel): StepModel[] =>
   step.type === 'if' ? [step, ...flat(step.then), ...flat(step.else)] : [step];
 
 /** Moves `step` to `index` of `to`, as `index` counts before it leaves its place. */
-function relocate(steps: StepModel[], step: StepModel, to: StepModel[], index: number) {
-  const from = lists(steps).find((l) => l.steps.includes(step))!.steps;
+function relocate(model: Model, step: StepModel, to: StepModel[], index: number) {
+  const from = lists(model.editing).find((l) => l.steps.includes(step))!.steps;
   const at = from.indexOf(step);
   from.splice(at, 1);
   to.splice(from === to && at < index ? index - 1 : index, 0, step);
+  if (from === to) return;
+  // A step moved to another list gets a new card. It is open if an error still on screen names the step.
+  for (const { id } of within(step)) {
+    model.closedOn.delete(id);
+    if (model.shown.has(id)) model.erred.add(id);
+    else model.erred.delete(id);
+  }
 }
 
 /** Where ↑ (-1) or ↓ (1) takes the step at `at` of `list`, as an outline: into an if it meets, through its then and
@@ -443,7 +456,9 @@ function aside(
   const hop = list.path[list.path.length - 1];
   if (!hop) return null;
   const outer = lists(steps).find(
-    (l) => l.path.length === list.path.length - 1 && l.path.every((h, k) => h === list.path[k]),
+    (l) =>
+      l.path.length === list.path.length - 1 &&
+      l.path.every((h, k) => h.at === list.path[k].at && h.branch === list.path[k].branch),
   )!;
   const owner = outer.steps[hop.at] as StepModel & { type: 'if' };
   if (by === 1 && hop.branch === 'then') return { to: owner.else, index: 0 };
@@ -461,7 +476,7 @@ function mover(name: 'move-up' | 'move-down', label: 'Move up' | 'Move down', by
       await control(j, cardOn(page, list, at), label);
       // At the pipeline's first or last place it stays where it is.
       const where = aside(model.editing, list, at, by);
-      if (where) relocate(model.editing, step, where.to, where.index);
+      if (where) relocate(model, step, where.to, where.index);
       return `${label.toLowerCase()} ${step.type} ${step.id}, ${describe(list, at)}`;
     },
   };
@@ -515,7 +530,7 @@ const drag: Move = {
       );
     }
     await page.mouse.up();
-    relocate(model.editing, step, target.steps, index);
+    relocate(model, step, target.steps, index);
     return `drag ${step.type} ${step.id}, ${describe(list, at)}, to ${describe(target, index)}`;
   },
 };
@@ -626,6 +641,7 @@ const fold: Move = {
     await expander.click({ position: { x: 8, y: 8 } });
     model.open.set(step.id, open);
     model.erred.delete(step.id);
+    model.closedOn.set(step.id, model.shown.get(step.id) ?? []);
     return `${model.open.get(step.id) ? 'open' : 'close'} ${step.type} ${step.id}`;
   },
 };
@@ -639,10 +655,12 @@ const save: Move = {
     const { page, model } = j;
     // The leader names the steps whose errors the last save did not have, telling errors apart by message alone.
     const before = new Set([...stepErrors({ ...model, editing: model.saved }).values()].flat());
-    const named = [...stepErrors(model)]
-      .filter(([, messages]) => messages.some((m) => !before.has(m)))
-      .map(([id]) => id);
-    const broken = named[0] ?? null;
+    const named = new Map<string, string[]>();
+    for (const [id, messages] of stepErrors(model)) {
+      const found = messages.filter((m) => !before.has(m));
+      if (found.length) named.set(id, found);
+    }
+    const broken = [...named.keys()][0] ?? null;
     await page.getByRole('button', { name: 'Save', exact: true }).click();
     if (broken) {
       // The save lands, and the leader names what does not compile.
@@ -652,6 +670,9 @@ const save: Move = {
     }
     await expect(page.getByText('Saved.')).toBeVisible();
     model.saved = clone(model.editing);
+    // The preview's errors show again until the save is answered.
+    model.saveNamed = null;
+    noteErrors(model);
     model.saveNamed = broken ? named : null;
     // The editor jumps to the first step the save named, opening its card as if by hand, and remembers it open.
     if (broken) model.open.set(broken, true);
@@ -667,7 +688,8 @@ const discard: Move = {
     const { page, model } = j;
     // The steps put back are new to the editor, so the pause goes with the ones discarded, and each card opens as
     // remembered, or open where an error showing as it mounts names its id, which the errors from before still do.
-    model.erred = new Set(model.saveNamed ?? brokenSteps(model));
+    model.erred = new Set(model.shown.keys());
+    model.closedOn.clear();
     await page.getByRole('button', { name: 'Discard', exact: true }).click();
     model.editing = clone(model.saved);
     model.paused = null;
@@ -685,6 +707,8 @@ const reload: Move = {
     j.model.editing = clone(j.model.saved);
     j.model.paused = null;
     j.model.erred.clear();
+    j.model.shown = new Map();
+    j.model.closedOn.clear();
     j.model.saveNamed = null;
     return 'reload';
   },
@@ -700,6 +724,8 @@ const leaveAndReturn: Move = {
     // The editor mounts anew, on the sample it last ran over, and its pause was its own.
     j.model.paused = null;
     j.model.erred.clear();
+    j.model.shown = new Map();
+    j.model.closedOn.clear();
     j.model.saveNamed = null;
     return 'leave the editor and come back';
   },
@@ -972,21 +998,17 @@ function stepErrors(model: Model): Map<string, string[]> {
   return broken;
 }
 
-/** The steps that do not compile, by id, in the editor's order. */
-const brokenSteps = (model: Model): string[] => [...stepErrors(model).keys()];
+/** The id of the first step, in the editor's order, that does not compile. */
+const brokenStep = (model: Model): string | null => [...stepErrors(model).keys()][0] ?? null;
 
-const brokenStep = (model: Model): string | null => brokenSteps(model)[0] ?? null;
-
-/** The moves that bring the steps' errors anew without changing the steps. */
-const RERUN = new Set(['save', 'discard', 'reload', 'leave-and-return', 'choose-sample']);
-
-/** Notes the cards errors open: each step the standing save named, or else each that does not compile, whose
- * error opens its card again each time the errors come anew. They come after a move that changed the steps, from
- * `before`, and after one that brings the preview's answer anew, which the errors a save named stand in for. */
-export function noteErrors(model: Model, move: string, before: string) {
-  const changed = JSON.stringify(model.editing) !== before;
-  if (!changed && !(RERUN.has(move) && (move === 'save' || !model.saveNamed))) return;
-  for (const id of model.saveNamed ?? brokenSteps(model)) model.erred.add(id);
+/** Records the cards that errors open after a move: those of the steps with a message that their cards did not show
+ * when they were last closed by hand. The errors a save reported stand in for the preview's. */
+export function noteErrors(model: Model) {
+  const shown = model.saveNamed ?? stepErrors(model);
+  for (const [id, messages] of shown) {
+    if (messages.some((m) => !model.closedOn.get(id)?.includes(m))) model.erred.add(id);
+  }
+  model.shown = shown;
 }
 
 /** The step the records are paused after: the one ◎ chose, unless a step that does not compile runs by then, and

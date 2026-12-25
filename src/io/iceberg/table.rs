@@ -1092,6 +1092,10 @@ impl Committer for IcebergCommitter {
 
 impl Maintain for IcebergMaintainer {
     fn maintain(&mut self, maintenance: Maintenance, memory: &Arc<MemoryAccount>) {
+        // An Iceberg table has nothing to do so often.
+        if maintenance == Maintenance::EveryMinute {
+            return;
+        }
         self.objects.memory = memory.clone();
         let mut fit = match self.read() {
             Ok(fit) => fit,
@@ -2490,6 +2494,7 @@ mod tests {
     /// `config` as destination `d`, with a 16 MiB buffer and a 10-second stall.
     fn destination(config: &IcebergDestinationConfig) -> DestinationConfig {
         DestinationConfig {
+            refused: Default::default(),
             id: crate::core::id::DestId::new(0),
             name: "d".into(),
             kind: crate::io::settings::DestinationKind::Iceberg(config.clone()),

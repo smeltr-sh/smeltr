@@ -846,6 +846,18 @@ impl Source for ReceiverSource {
         self.shared.full.swap(0, std::sync::atomic::Ordering::Relaxed)
     }
 
+    fn wanted(&self, down: bool) -> bool {
+        self.shared.account.wanted(down)
+    }
+
+    fn give_back(&mut self) -> Result<super::GivenBack, IoError> {
+        Ok(super::GivenBack::Lost(self.shared.give_back()))
+    }
+
+    fn read_again(&mut self, given_up: &[(BatchId, u64)]) -> Result<super::GivenBack, IoError> {
+        Ok(super::GivenBack::Lost(self.shared.give_up(given_up)))
+    }
+
     fn held_bytes(&self) -> Option<u64> {
         Some(self.shared.account.held() as u64)
     }
@@ -958,6 +970,8 @@ struct Inbox {
     next_request: u64,
     /// Each request a sender waits on, until it is answered, carrying its answer.
     answers: Pending<u64, Answer>,
+    /// How many records each batch in flight has whose sender waits for no answer: this worker's are the only copy.
+    unanswered: HashMap<BatchId, u64>,
     /// The `ackId`s a HEC receiver has given.
     acks: hec::Acks,
     blocked: bool,
@@ -969,6 +983,13 @@ struct Inbox {
 impl Inbox {
     fn open(&self) -> bool {
         !self.closed && !self.blocked && !self.stopping
+    }
+
+    /// Drops each queued request that `keeps` refuses.
+    fn retain_queued(&mut self, mut keeps: impl FnMut(&Request, &mut Pending<u64, Answer>) -> bool) {
+        let answers = &mut self.answers;
+        self.queued.retain(|request| keeps(request, answers));
+        self.queued_bytes = self.queued.iter().map(|r| r.bytes.bytes()).sum();
     }
 
     /// Queues a request. `answer` hears when it is delivered, if anyone waits for it. When whoever takes from the inbox
@@ -1166,12 +1187,13 @@ impl Shared {
 
     /// Offers a request held for its answer, whose `bytes` its connection already took, and waits while the source is
     /// blocked. What it returns fires once every batch holding the request's records is done, as [`Admitted::Later`]'s
-    /// does.
+    /// does. A sender that `waits` for no answer has none to hear.
     async fn admit_waiting(
         &self,
         records: Cutter,
         bytes: MemoryGrant,
         remote: Arc<str>,
+        waits: bool,
     ) -> Result<oneshot::Receiver<()>, Closed> {
         let (answer, delivered) = oneshot::channel();
         let Some((records, _)) = cut(records, &remote) else {
@@ -1190,7 +1212,7 @@ impl Shared {
                     return Err(Closed);
                 }
                 if inbox.open() {
-                    let wake = inbox.queue(request, Some(Answer::Held(answer)));
+                    let wake = inbox.queue(request, waits.then_some(Answer::Held(answer)));
                     drop(inbox);
                     if let Some(after) = wake {
                         self.woken(after);
@@ -1254,6 +1276,7 @@ impl Shared {
         let mut taken = Vec::new();
         let mut bytes = 0usize;
         let mut freed = false;
+        let mut unanswered = 0;
         while taken.len() < max_rows.max(1) {
             let Some(front) = inbox.queued.front_mut() else { break };
             let size = front.records.next_size();
@@ -1262,7 +1285,9 @@ impl Shared {
             }
             bytes += size;
             taken.push(front.records.take());
-            inbox.answers.hold(batch, front.key);
+            if !inbox.answers.hold(batch, front.key) {
+                unanswered += 1;
+            }
             if front.records.is_done() {
                 let done = inbox.queued.pop_front().expect("the front was there");
                 inbox.queued_bytes -= done.bytes.bytes();
@@ -1270,10 +1295,47 @@ impl Shared {
                 freed = true;
             }
         }
+        if unanswered > 0 {
+            inbox.unanswered.insert(batch, unanswered);
+        }
         if freed {
             self.room.notify_waiters();
         }
         taken
+    }
+
+    /// Drops the queued requests that hold borrowed memory. The senders that wait for an answer hear busy, so they send
+    /// them again. Returns how many records were lost: those whose senders do not wait, because this worker had the only
+    /// copy.
+    fn give_back(&self) -> u64 {
+        let mut lost = 0;
+        self.state.lock().retain_queued(|request, answers| {
+            let keeps = !request.bytes.borrows();
+            if !keeps && answers.remove(request.key).is_none() {
+                lost += request.records.left() as u64;
+            }
+            keeps
+        });
+        lost
+    }
+
+    /// The batches in `given_up` will not be delivered. Each request they have a record of is answered busy, so its
+    /// sender sends it again, and what the inbox still has of it is dropped. Returns how many records had no sender
+    /// waiting, which are lost.
+    fn give_up(&self, given_up: &[(BatchId, u64)]) -> u64 {
+        let mut inbox = self.state.lock();
+        let mut lost = 0;
+        for (batch, rows) in given_up {
+            if let Some(unanswered) = inbox.unanswered.get_mut(batch) {
+                // At most what was given up: the rest of the batch may be delivered.
+                let of_these = (*unanswered).min(*rows);
+                *unanswered -= of_these;
+                lost += of_these;
+            }
+            let refused = inbox.answers.give_up(*batch);
+            inbox.retain_queued(|request, _| !refused.contains(&request.key));
+        }
+        lost
     }
 
     /// Answers each request no batch in flight holds a record of once `done` are done.
@@ -1281,6 +1343,7 @@ impl Shared {
         let mut inbox = self.state.lock();
         for &batch in done {
             inbox.answers.done(batch);
+            inbox.unanswered.remove(&batch);
         }
         let mut held = Vec::new();
         for (_, answer) in inbox.answers.take_each() {
@@ -2726,15 +2789,17 @@ pub(super) struct Inlet {
 
 impl Inlet {
     /// Offers a request this connection read, whose `bytes` it took of what the connection held (`Held::part`),
-    /// waiting while the source is blocked. `Closed` ends the connection.
+    /// waiting while the source is blocked. `waits` says the sender waits to hear it delivered, and sends it again if it
+    /// is not. `Closed` ends the connection.
     pub(super) fn admit(
         &self,
         records: Cutter,
         bytes: MemoryGrant,
+        waits: bool,
     ) -> impl Future<Output = Result<oneshot::Receiver<()>, Closed>> + Send + 'static {
         // Holds no borrow, so a handler awaits it while its stream is split and written elsewhere.
         let (shared, remote) = (self.shared.clone(), self.remote.clone());
-        async move { shared.admit_waiting(records, bytes, remote).await }
+        async move { shared.admit_waiting(records, bytes, remote, waits).await }
     }
 
     /// What the connection holds between requests, taken of the receiver's account.
@@ -3867,6 +3932,28 @@ mod tests {
         assert!(matches!(closed, Ok(Err(Closed))), "it is closed at once");
     }
 
+    /// A receiver that a down destination blocks gives back what it borrowed once a receiver that is not blocked is
+    /// refused room, though neither ever makes a claim.
+    #[test]
+    fn a_receiver_that_is_down_gives_back_what_another_receiver_is_refused() {
+        const BANK: usize = 1 << 20;
+        let bank = MemoryBank::new(BANK);
+        let (down, healthy) = (Shared::new(bank.open(0)), Shared::new(bank.open(0)));
+        let mut charge = down.account.growing_grant();
+        assert!(charge.try_grow(BANK).unwrap());
+        let (records, _) = records(1);
+        let admitted = down.admit(records, BANK, remote(), None, false, charge);
+        assert!(matches!(admitted, Admitted::Now));
+        down.account.went_down_long_ago();
+        assert!(!down.account.wanted(true), "nobody was refused");
+        let mut reading = healthy.account.growing_grant();
+        assert!(!reading.try_grow(BANK / 2).unwrap());
+        assert!(!healthy.account.wanted(false));
+        assert!(down.account.wanted(true));
+        assert_eq!(down.give_back(), 1, "its sender was answered on receipt");
+        assert!(reading.try_grow(BANK / 2).unwrap());
+    }
+
     /// A connection that goes back to waiting on its sender holds only what it has allocated, and lets go of the
     /// reserve's turn, so the next connection grows into the reserve instead of borrowing.
     #[tokio::test]
@@ -4276,7 +4363,7 @@ mod tests {
                     if held.hold(n).await.is_err() {
                         return;
                     }
-                    let Ok(delivered) = c.inlet.admit(request, held.part(n)).await else {
+                    let Ok(delivered) = c.inlet.admit(request, held.part(n), true).await else {
                         return;
                     };
                     if delivered.await.is_err() || c.stream.write_all(b"ok").await.is_err() {
@@ -4437,7 +4524,7 @@ mod tests {
             let shared = shared.clone();
             async move {
                 let request = lines(b"b\n".to_vec());
-                shared.admit_waiting(request, taken(&shared, 2), remote()).await
+                shared.admit_waiting(request, taken(&shared, 2), remote(), true).await
             }
         });
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -4476,14 +4563,17 @@ mod tests {
             let shared = shared.clone();
             async move {
                 let request = lines(b"a\n".to_vec());
-                shared.admit_waiting(request, taken(&shared, 2), remote()).await
+                shared.admit_waiting(request, taken(&shared, 2), remote(), true).await
             }
         });
         tokio::time::sleep(Duration::from_millis(100)).await;
         shared.close();
         assert!(matches!(waiting.await.unwrap(), Err(Closed)));
         let empty = lines(Vec::new());
-        let mut now = shared.admit_waiting(empty, taken(&shared, 1), remote()).await.unwrap();
+        let mut now = shared
+            .admit_waiting(empty, taken(&shared, 1), remote(), true)
+            .await
+            .unwrap();
         assert!(answered(&mut now), "a request of no records is answered at once");
         assert_eq!(shared.account.held(), 0, "what each took is given back");
     }
@@ -4733,5 +4823,81 @@ mod tests {
             "requests do not keep the reserve they had"
         );
         assert_eq!(opened(&hec(&[])).acks.bytes(), 0);
+    }
+
+    /// Admits `records` from a sender answered on receipt.
+    fn admit_answered(shared: &Shared, (records, bytes): (Cutter, usize)) {
+        let charge = shared.account.growing_grant();
+        assert!(matches!(
+            shared.admit(records, bytes, remote(), None, false, charge),
+            Admitted::Now
+        ));
+    }
+
+    /// For batches given up, the senders that wait are answered busy, and only the records nobody waits on are lost. What
+    /// the inbox still has of a request answered busy goes too, since its sender sends it whole again.
+    #[test]
+    fn batches_given_up_lose_only_the_records_no_sender_waits_on() {
+        let shared = Shared::default();
+        let take = |batch, rows| shared.take(batch, rows, usize::MAX, Duration::from_secs(5));
+        let Admitted::Later(mut waits) = admit(&shared, records(3)) else {
+            panic!("its sender waits");
+        };
+        admit_answered(&shared, records(2));
+        assert_eq!(take(1, 2).len(), 2, "part of the first request");
+        assert_eq!(shared.give_up(&[(1, 2)]), 0, "its sender sends it again");
+        assert_eq!(waits.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+        assert_eq!(take(2, 10).len(), 2, "only the second request is left");
+        assert_eq!(shared.give_up(&[(2, 2)]), 2);
+        assert_eq!(shared.give_up(&[(2, 2)]), 0, "lost once");
+        admit_answered(&shared, records(1));
+        take(3, 10);
+        shared.answer_done(&[3]);
+        assert_eq!(shared.give_up(&[(3, 1)]), 0, "delivered");
+        assert_eq!(shared.account.held(), 0);
+    }
+
+    /// Of what a receiver gives back, only the records no sender waits on are lost.
+    #[test]
+    fn a_receiver_that_gives_back_loses_only_the_records_no_sender_waits_on() {
+        let shared = Shared::default();
+        let Admitted::Later(mut waits) = admit(&shared, records(3)) else {
+            panic!("its sender waits");
+        };
+        admit_answered(&shared, records(2));
+        assert_eq!(shared.give_back(), 2);
+        assert_eq!(waits.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+        assert_eq!(shared.account.held(), 0);
+        assert_eq!(shared.state.lock().queued_bytes, 0);
+    }
+
+    /// A receiver keeps the requests its reserve holds, whoever waits: only what it borrowed is another's to use.
+    #[test]
+    fn a_receiver_keeps_what_its_reserve_holds() {
+        let alone = Shared::default();
+        // The second's size: a thread's first chunk has no earlier one to size its room by.
+        for _ in 0..2 {
+            admit_answered(&alone, records(2));
+        }
+        let one = alone.state.lock().queued[1].bytes.bytes();
+        let shared = Shared::new(MemoryBank::new(INBOX_BYTES).open(4 * one));
+        for _ in 0..5 {
+            admit_answered(&shared, records(2));
+        }
+        assert_eq!(shared.give_back(), 2, "the one request that borrowed");
+        assert_eq!(shared.account.held(), 4 * one);
+        assert_eq!(shared.state.lock().queued.len(), 4);
+    }
+
+    /// A batch given up in part loses only that part, and a later part adds to it.
+    #[test]
+    fn a_batch_given_up_in_part_loses_no_more_than_that_part() {
+        let shared = Shared::default();
+        admit_answered(&shared, records(5));
+        assert_eq!(shared.take(1, 5, usize::MAX, Duration::from_secs(5)).len(), 5);
+        assert_eq!(shared.give_up(&[(1, 1)]), 1);
+        assert_eq!(shared.give_up(&[(1, 3), (1, 3)]), 4, "never more than it had");
+        shared.answer_done(&[1]);
+        assert!(shared.state.lock().unanswered.is_empty());
     }
 }

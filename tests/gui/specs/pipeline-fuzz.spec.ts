@@ -106,9 +106,8 @@ for (const seed of seeds(PIPELINE_SEEDS)) {
         const move = nextMove(rng, model);
         // Named before it runs, so a move that fails is the last one a replay lists.
         steps.push(move.name);
-        const before = JSON.stringify(model.editing);
         steps[steps.length - 1] = await move.run(journey);
-        noteErrors(model, move.name, before);
+        noteErrors(model);
         made.add(move.name);
         // Each type a step is added as is reached too.
         const added = /^add (\w+) /.exec(steps[steps.length - 1]);
@@ -118,9 +117,7 @@ for (const seed of seeds(PIPELINE_SEEDS)) {
         await expect
           .poll(() => pauseOnScreen(page), { timeout: 5_000 })
           .toEqual(expectedPause(model));
-        // Off the steps, so no head's hover-only controls lie over its summary, and once the preview has answered and
-        // the steps have glided to the places its answer gives them.
-        await page.mouse.move(0, 0);
+        // Waits until the preview has answered and the steps have moved to where its answer puts them.
         await settled(page);
         // Two frames on, since a glide starts on the frame after the change that moves it. The wait itself is plain:
         // waitForFunction takes a promise the function answers for a truthy answer, not for the value it settles to.
