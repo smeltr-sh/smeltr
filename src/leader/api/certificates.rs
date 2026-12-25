@@ -422,6 +422,13 @@ async fn renew_issued(state: &Certificates, serving: &Arc<Tls>) {
                 (serve_newest(state, &Actor::system(), serving, &axum::http::HeaderMap::new(), &name).await)
                     .map_err(|refusal| refusal.message())
             }
+            // Another entry is named, and the leader presents its own or a temporary certificate in place of it.
+            Ok(()) if name == tls::OWN_ENTRY && tls::unserved(&serving.dir).is_some() => tls::choose_again(
+                &serving.dir,
+                &serving.names,
+                serving.validity,
+                serving.from_inside.as_slice(),
+            ),
             outcome => outcome,
         };
         match outcome {
@@ -703,4 +710,117 @@ async fn abandon_rotation(
 pub(crate) fn root_in_force(dir: &std::path::Path) -> Result<String, String> {
     let materials = tls::current(dir)?;
     Ok(tls::signing_root(&materials.ca_pem, &materials.served)?.fingerprint)
+}
+
+#[cfg(test)]
+mod renewal_tests {
+    use super::*;
+    use crate::leader::resolver::Resolver;
+
+    const A_YEAR: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
+    fn names() -> Vec<String> {
+        vec!["localhost".to_string(), "127.0.0.1".to_string()]
+    }
+
+    /// A leader whose certificate chosen is the entry `supplied`, under another root.
+    fn serving_another(label: &str) -> Certificates {
+        let leader = crate::leader::secrets_delivery_tests::state(label);
+        let dir = tls::dir_of(&leader.data_dir);
+        tls::read_list(&dir, leader.store.clone());
+        tls::ensure(&dir, names(), A_YEAR, &[]).expect("the leader's own");
+        let theirs = tls::tests::scratch(&format!("{label}-theirs"));
+        let ca = tls::ensure(&theirs, names(), A_YEAR, &[]).expect("another root").ca_pem;
+        let (chain, key) = tls::to_serve(&theirs).unwrap();
+        tls::tests::install(&dir, &chain, &key, &ca, &names(), &[]).expect("served");
+        let origin = crate::leader::api::gate::Origin {
+            value: "https://localhost".into(),
+            aliases: Vec::new(),
+            secure: true,
+            proxied: false,
+        };
+        Certificates {
+            auth: Auth::new(leader.store.clone(), origin, Default::default()),
+            tls: None,
+            leader,
+        }
+    }
+
+    /// What the leader serves TLS with once its socket is up, and that socket.
+    fn up(state: &Certificates) -> (Arc<Tls>, Arc<Resolver>) {
+        let dir = tls::dir_of(&state.leader.data_dir);
+        let socket = tls::socket(&dir).expect("a socket");
+        let serving = Tls {
+            dir,
+            proving: Arc::new(acme::Proving::new(socket.clone(), ([127, 0, 0, 1], 0).into())),
+            names: names(),
+            from_inside: None,
+            validity: A_YEAR,
+            ordering: Default::default(),
+            leader: state.leader.clone(),
+        };
+        (Arc::new(serving), socket)
+    }
+
+    /// The fingerprint of the newest version of the leader's own entry.
+    fn own_newest(state: &Certificates) -> String {
+        let (_, chain, _) =
+            crate::leader::certificates::newest_certificate(state.leader.store.as_ref(), tls::OWN_ENTRY)
+                .unwrap()
+                .expect("the leader's own");
+        tls::describe(chain.as_bytes(), "the certificate").unwrap().fingerprint
+    }
+
+    fn presented(socket: &Resolver) -> String {
+        tls::fingerprint(&socket.presented()[0])
+    }
+
+    /// The leader's own entry is renewed while it stands in for the one chosen, and the socket presents the renewal.
+    #[tokio::test]
+    async fn a_renewal_of_the_stand_in_reaches_the_socket() {
+        let state = serving_another("stand-in-renewed");
+        let dir = tls::dir_of(&state.leader.data_dir);
+        let list = &state.leader.store;
+        list.delete_secret_version("supplied", 1, None).unwrap();
+        tls::ensure(&dir, names(), A_YEAR, &[]).expect("a start with its entry gone");
+        // Issued as from an hour ago for ten seconds from now, so it is past two thirds of its life.
+        let (chain, key) = tls::issue(&dir, names(), Duration::from_secs(10), tls::KeyType::default()).unwrap();
+        list.add_certificate_version(tls::OWN_ENTRY, &chain, &key, None)
+            .unwrap();
+        let (serving, socket) = up(&state);
+        let due = own_newest(&state);
+        assert_eq!(presented(&socket), due);
+
+        renew_issued(&state, &serving).await;
+        assert_ne!(own_newest(&state), due, "nothing was renewed");
+        assert_eq!(presented(&socket), own_newest(&state));
+        assert!(tls::unserved(&dir).is_some_and(|why| why.contains("supplied")));
+        assert!(
+            tls::current_if_agreed(&dir).is_err(),
+            "workers were handed the stand-in's root"
+        );
+    }
+
+    /// A start with the encryption key lost serves a temporary certificate. Once the key is regenerated, the leader
+    /// presents its own from the list, and the page says the one chosen has to be chosen again.
+    #[tokio::test]
+    async fn regenerating_the_key_ends_the_temporary_certificate() {
+        let state = serving_another("temporary-ends");
+        let dir = tls::dir_of(&state.leader.data_dir);
+        std::fs::remove_file(state.leader.data_dir.with_extension("key")).unwrap();
+        tls::ensure(&dir, names(), A_YEAR, &[]).expect("a start with its key lost");
+        let (serving, socket) = up(&state);
+        assert!(tls::unserved(&dir).is_some_and(|why| why.contains("temporary")));
+
+        let regenerated = crate::leader::api::secrets::regenerate_encryption_key(
+            State(state.leader.clone()),
+            axum::Extension(Actor::system()),
+        )
+        .await;
+        assert!(regenerated.succeeded(), "{:?}", regenerated.errors);
+        renew_issued(&state, &serving).await;
+        assert_eq!(presented(&socket), own_newest(&state));
+        let why = tls::unserved(&dir).expect("the entry chosen is still not served");
+        assert!(!why.contains("temporary") && why.contains("supplied"), "{why}");
+    }
 }

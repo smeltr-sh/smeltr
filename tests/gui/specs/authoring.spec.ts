@@ -5404,6 +5404,12 @@ test('A10: a Delta destination is added from its form and saved as the leader ac
   await expect(dialog.getByText('Sort by host only if this destination')).toBeVisible();
   await admin.setViewportSize({ width: 1920, height: 1080 });
   await admin.screenshot({ path: test.info().outputPath('delta-sort-order.png') });
+  const aboutSortOrder = dialog.getByRole('button', { name: 'About sort order', exact: true });
+  await aboutSortOrder.click();
+  await expect(admin.getByText(/Name only text, number and time columns/)).toBeVisible();
+  await expect(admin.getByText(/check every other tool that writes to the table/)).toBeVisible();
+  await admin.screenshot({ path: test.info().outputPath('delta-sort-order-help.png') });
+  await aboutSortOrder.click();
   await expect(dialog.getByRole('switch', { name: 'auto-create' })).toBeChecked();
   const evolve = dialog.getByRole('switch', { name: 'evolve schema' });
   await expect(evolve).toBeChecked();
@@ -5625,6 +5631,7 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
   await admin.setViewportSize({ width: 1920, height: 1080 });
   await aboutSortOrder.click();
   await expect(admin.getByText(/Put first the column that\s+most of your/)).toBeVisible();
+  await expect(admin.getByText(/Name only text, number and time columns/)).toHaveCount(0);
   await admin.screenshot({ path: test.info().outputPath('iceberg-sort-order-help.png') });
   await aboutSortOrder.click();
   // The counts are a switch of their own, on until the form turns it off.
@@ -7286,7 +7293,7 @@ test('a pipeline that reaches Iceberg is offered bloom filters, which Add writes
       table: 'access_log',
     },
   ]);
-  const suggestion = admin.getByRole('status').filter({ hasText: 'Add bloom filters' });
+  const suggestion = admin.locator('.recommended-note').filter({ hasText: 'Add bloom filters' });
   await goto(admin, leader, '#/build/pipelines/access/for/access');
   await expect(admin.getByText('10.1.2.3').first()).toBeVisible();
   await expect(suggestion, 'no route sends it to the lake').toBeHidden();
@@ -7315,3 +7322,107 @@ test('a pipeline that reaches Iceberg is offered bloom filters, which Add writes
     { target: '__destination.bloomFilters', expr: '["account", "source.ip", "user.name"]' },
   ]);
 });
+
+// The author picks what a table is sorted by, among the fields whose sampled values would let a filter skip files.
+for (const [kind, table] of [
+  [
+    'Iceberg',
+    {
+      type: 'iceberg',
+      catalog: 'https://catalog.example.com',
+      namespace: 'security',
+      table: 'logins',
+    },
+  ],
+  ['Delta', { type: 'delta', location: 's3://lake/logins', region: 'us-east-1' }],
+] as const)
+  test(`a pipeline that reaches ${kind} is offered a sort order, which Add writes`, async ({
+    admin,
+    leader,
+    api,
+  }) => {
+    await admin.setViewportSize({ width: 1920, height: 1080 });
+    const field = (name: string, type = 'str') => ({ name, type });
+    await api.put(`/api/areas/shared/pipelines/logins${ON}`, {
+      id: 'logins',
+      name: 'Windows logins',
+      steps: [
+        {
+          type: 'parser',
+          id: 'body',
+          input: '_raw',
+          kind: { type: 'json' },
+          declared: [
+            field('host'),
+            field('account'),
+            field('event_code', 'i64'),
+            field('source_ip'),
+            field('status'),
+          ],
+        },
+      ],
+    });
+    await api.put(`/api/areas/shared/samples/logins${ON}`, {
+      id: 'logins',
+      name: 'logins',
+      ...pasted(
+        Array.from({ length: 60 }, (_, i) => ({
+          _raw: JSON.stringify({
+            host: `ws-${(i * 7) % 12}`,
+            account: `user${(i * 11) % 17}`,
+            event_code: [4624, 4625, 4634, 4672][i % 4],
+            source_ip: `10.1.2.${(i * 5) % 23}`,
+            status: i % 5 ? 'success' : 'failure',
+          }),
+        })),
+      ),
+    });
+    const lake = (settings: object) =>
+      api.put(`/api/areas/shared/destinations${ON}`, [{ id: 'lake', ...table, ...settings }]);
+    await lake({ sortOrder: ['host'] });
+    await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+      sources: [
+        { id: 'events', type: 'kafka', brokers: '127.0.0.1:9', topics: ['logins'], groupId: 'g' },
+      ],
+      routes: [{ id: 'events', source: 'events', pipeline: 'logins', deliver: [{ to: ['lake'] }] }],
+    });
+    const suggestion = admin.locator('.recommended-note').filter({ hasText: 'Sort the table' });
+    await goto(admin, leader, '#/build/pipelines/logins/for/logins');
+    await expect(admin.getByText('10.1.2.5').first()).toBeVisible();
+    await expect(admin.getByText('destination lake')).toBeVisible();
+    await expect(suggestion, 'the destination has a default sort order').toBeHidden();
+
+    await lake({ partitionBy: ['event_code'] });
+    await admin.reload();
+    await expect(suggestion).toBeVisible();
+    const shot = (name: string) =>
+      admin.screenshot({ path: test.info().outputPath(`sort-order-${name}.png`) });
+    await shot('suggested');
+    await suggestion.getByRole('button', { name: 'Sort order' }).click();
+    await shot('help');
+    await admin.keyboard.press('Escape');
+
+    const add = suggestion.getByRole('button', { name: 'Add', exact: true });
+    await expect(add, 'no field is chosen').toBeDisabled();
+    const options = admin.getByRole('option');
+    await suggestion.getByLabel('sort by').click();
+    await expect(
+      options,
+      'event_code partitions the table, and most records have one status',
+    ).toHaveText(['account', 'host', 'source_ip']);
+    await options.getByText('host').click();
+    await suggestion.getByLabel('then by').click();
+    await expect(options).toHaveText(['no second field', 'account', 'source_ip']);
+    await shot('second-field');
+    await options.getByText('account').click();
+    await shot('chosen');
+    await add.click();
+    await expect(suggestion).toBeHidden();
+    await shot('added');
+    await admin.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+    const saved = await api.get(`/api/areas/shared/pipelines/logins${ON}`);
+    expect(saved.pipeline.steps.at(-1).assignments).toEqual([
+      { target: '__destination.sortOrder', expr: '["host", "account"]' },
+    ]);
+  });

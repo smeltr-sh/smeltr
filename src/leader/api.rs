@@ -66,22 +66,6 @@ const BODY_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
 /// the GUI for any path that is not an API route. `certificates` is `None` on a leader serving plain HTTP.
 pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certificates::Tls>>) -> Router {
     let stateful = admin_router()
-        .route("/api/branches/{name}/deploy", post(branch::deploy_change))
-        .route("/api/main/deploy", post(branch::deploy_commit))
-        // Here for `State<AppState>`: deleting one records who did, in the store.
-        .route(
-            "/api/branches/{name}",
-            delete(branch::delete_branch).patch(branch::retitle_change),
-        )
-        .route("/api/captures", post(capture::start_capture))
-        .route(
-            "/api/captures/{session}",
-            get(capture::capture_status).delete(capture::discard_capture),
-        )
-        .route("/api/captures/{session}/stop", post(capture::stop_capture))
-        .route("/api/captures/{session}/records", get(capture::capture_records))
-        .route("/api/captures/mine", get(capture::my_capture))
-        .route("/api/captures/paste", post(capture::hold_paste))
         .layer(axum::extract::DefaultBodyLimit::max(PEOPLE_BODY_LIMIT))
         .route_layer(axum::middleware::from_fn_with_state(
             auth.clone(),
@@ -89,71 +73,48 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
         ));
     let routes = compose(state.clone(), stateful);
 
+    // Account administration needs `State<Auth>` of its own, so it is here rather than on the route list. It must be
+    // inside the gate, so the `route_layer` below covers it.
     let people = Router::new()
-        .route("/api/branches/{name}/open", post(branch::open_change))
-        .route("/api/branches/{name}/close", post(branch::close_change))
-        .route("/api/branches/{name}/comments", post(branch::comment_on_change))
-        .route("/api/branches/{name}/threads/{id}", post(branch::resolve_thread))
-        .route("/api/branches/{name}/reviews", post(branch::review_change))
-        .route("/api/branches/{name}/timeline", get(branch::change_timeline))
-        // `/api/branches/{name}/deploy` and `/api/main/deploy` are on `stateful` instead: both wait their turn
-        // with the remote's syncs, which needs `State<AppState>`.
-        .route("/api/branches/{name}/bring-current", post(branch::bring_current))
-        .route("/api/main/history", get(branch::history))
-        .route("/api/branches/{name}/diff", get(branch::branch_diff))
-        .route("/api/branches/{name}/schema-findings", get(branch::schema_findings))
-        .route("/api/main/diff", get(branch::commit_diff))
-        .route("/api/branches/{name}/tests", get(test::list_change_tests))
-        .route("/api/branches/{name}/test-runs", post(test::run_change_tests))
         .route(
-            "/api/areas/{area}/files/{*path}",
-            get(config::get_file).put(config::put_file).delete(config::delete_file),
-        );
-
-    // Account administration needs `State<Auth>` of its own, so it is merged here rather than declared with the
-    // config routes above -- and it must be inside the gate, which is what `route_layer` below covers.
-    let people = people.merge(
-        Router::new()
-            .route(
-                "/api/accounts",
-                get(accounts::list_accounts).post(accounts::create_account),
-            )
-            .route(
-                "/api/accounts/{id}",
-                patch(accounts::patch_account).delete(accounts::delete_account),
-            )
-            .route("/api/accounts/{id}/reset-password", post(accounts::reset_password))
-            .route("/api/accounts/{id}/revoke-sessions", post(accounts::revoke_sessions))
-            .route("/api/accounts/{id}/keys", post(key_accounts::create_key))
-            .route("/api/accounts/{id}/keys/{key}", delete(key_accounts::revoke_key))
-            .route(
-                "/api/me/agent-permissions",
-                get(agents::get_permissions).put(agents::put_permissions),
-            )
-            .route(
-                "/api/me/agent-instructions",
-                get(agents::get_instructions).put(agents::put_instructions),
-            )
-            .route("/api/roles", get(roles::list_roles))
-            .route("/api/roles/{name}", put(roles::put_role).delete(roles::delete_role))
-            .route(
-                "/api/settings/sessions",
-                get(accounts::get_session_settings).put(accounts::put_session_settings),
-            )
-            .route("/api/settings/oidc", get(oidc::get_settings).put(oidc::put_settings))
-            .route(
-                "/api/settings/agent",
-                get(agents::get_settings).put(agents::put_settings),
-            )
-            .route("/api/agent/models", get(chat::models))
-            .route("/api/agent/web-page", get(agents::web_page))
-            .route("/api/agent/conversations", get(chat::list).post(chat::start))
-            .route("/api/agent/conversations/{id}", get(chat::read).delete(chat::delete))
-            .route("/api/agent/conversations/{id}/messages", post(chat::add_message))
-            .route("/api/agent/conversations/{id}/stop", post(chat::stop))
-            .route("/api/agent/conversations/{id}/context", post(chat::context))
-            .with_state(auth.clone()),
-    );
+            "/api/accounts",
+            get(accounts::list_accounts).post(accounts::create_account),
+        )
+        .route(
+            "/api/accounts/{id}",
+            patch(accounts::patch_account).delete(accounts::delete_account),
+        )
+        .route("/api/accounts/{id}/reset-password", post(accounts::reset_password))
+        .route("/api/accounts/{id}/revoke-sessions", post(accounts::revoke_sessions))
+        .route("/api/accounts/{id}/keys", post(key_accounts::create_key))
+        .route("/api/accounts/{id}/keys/{key}", delete(key_accounts::revoke_key))
+        .route(
+            "/api/me/agent-permissions",
+            get(agents::get_permissions).put(agents::put_permissions),
+        )
+        .route(
+            "/api/me/agent-instructions",
+            get(agents::get_instructions).put(agents::put_instructions),
+        )
+        .route("/api/roles", get(roles::list_roles))
+        .route("/api/roles/{name}", put(roles::put_role).delete(roles::delete_role))
+        .route(
+            "/api/settings/sessions",
+            get(accounts::get_session_settings).put(accounts::put_session_settings),
+        )
+        .route("/api/settings/oidc", get(oidc::get_settings).put(oidc::put_settings))
+        .route(
+            "/api/settings/agent",
+            get(agents::get_settings).put(agents::put_settings),
+        )
+        .route("/api/agent/models", get(chat::models))
+        .route("/api/agent/web-page", get(agents::web_page))
+        .route("/api/agent/conversations", get(chat::list).post(chat::start))
+        .route("/api/agent/conversations/{id}", get(chat::read).delete(chat::delete))
+        .route("/api/agent/conversations/{id}/messages", post(chat::add_message))
+        .route("/api/agent/conversations/{id}/stop", post(chat::stop))
+        .route("/api/agent/conversations/{id}/context", post(chat::context))
+        .with_state(auth.clone());
 
     // Merged after the limit, so a caller nobody knows cannot send a large body.
     let people = people
@@ -201,6 +162,7 @@ fn listed() -> Routes<AppState> {
         moves::routes(),
         preview::routes(),
         query::routes(),
+        remote::routes(),
         schema::routes(),
         senders::routes(),
         sql::routes(),
@@ -275,7 +237,6 @@ fn admin_router() -> Router<AppState> {
         .route("/api/settings/alerts/channels", put(alerts::put_channels))
         .route("/api/settings/alerts/test", post(alerts::post_test))
         .route("/api/settings/git-remote/sync", post(remote::post_sync))
-        .route("/api/branches/{name}/overwrite", post(remote::overwrite))
         .route("/api/secrets", get(secrets::list_secrets).post(secrets::create_secret))
         .route("/api/secrets/{name}", delete(secrets::delete_secret))
         .route("/api/secrets/{name}/versions", post(secrets::store_secret_value))

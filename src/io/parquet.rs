@@ -93,6 +93,8 @@ pub struct Schema {
     computed: Vec<Arc<dyn Computed>>,
     /// The record's columns that hold a partition's values, each by the partition field's name and its index.
     partition_columns: Vec<(String, usize)>,
+    /// Whether its files leave out `partition_columns`.
+    leaves_out_partitions: bool,
     /// The record's variants as their own bytes, and their Arrow schema, when it has any (`variant_bytes`).
     variants: Option<(Arc<Node>, Arc<ArrowSchema>)>,
     /// Whether the record's own variants are written as Parquet's variant, annotated so (`with_native_variants`).
@@ -286,6 +288,7 @@ impl Schema {
             annotations: Arc::new([]),
             computed: Vec::new(),
             partition_columns: Vec::new(),
+            leaves_out_partitions: false,
             variants,
             native_variants: false,
             shredding: None,
@@ -448,12 +451,20 @@ impl Schema {
     }
 
     /// This schema, its record's columns `columns` holding the partition's values, each named by its partition field.
-    /// A file of a partition whose value is empty, which a Hive-style table reads as null, holds that column null.
-    pub(crate) fn with_partition_columns(self, columns: Vec<(String, usize)>) -> Schema {
+    /// A file of a partition whose value is empty, which a Hive-style table reads as null, has null in that column. The
+    /// files have none of these columns when `left_out` says so, unless they would then have no column: such a Parquet
+    /// file has no rows.
+    pub(crate) fn with_partition_columns(self, columns: Vec<(String, usize)>, left_out: bool) -> Schema {
         Schema {
+            leaves_out_partitions: left_out && file_schema(&self).fields().len() > columns.len(),
             partition_columns: columns,
             ..self
         }
+    }
+
+    /// Whether its files have its column `at`.
+    fn keeps(&self, at: usize) -> bool {
+        !self.leaves_out_partitions || self.partition_columns.iter().all(|(_, partition)| *partition != at)
     }
 
     /// Admits `columns`' row to every computed column: Err is why one can give it no value.
@@ -1528,6 +1539,23 @@ impl Sink {
     }
 }
 
+/// The codec that `name`, the value of a table's property, stands for in any case: at the destination's level when it
+/// is the destination's codec, else at its default. The destination's when the property is unset, and None when this
+/// writer has no such codec.
+pub(crate) fn codec(name: Option<&str>, destination: Compression) -> Option<Compression> {
+    let Some(name) = name.map(str::to_ascii_lowercase) else {
+        return Some(destination);
+    };
+    let name = match name.as_str() {
+        "uncompressed" => "none",
+        "lz4_raw" => "lz4",
+        name => name,
+    };
+    std::iter::once(destination)
+        .chain(Compression::ALL)
+        .find(|codec| codec.as_property() == name)
+}
+
 /// The settings a file compressed with `codec` is written with, to which the caller adds what its table asks. It
 /// compresses at `level` where that is in the codec's range, else at the level `codec` holds.
 pub(crate) fn properties(codec: Compression, level: Option<i32>) -> WriterPropertiesBuilder {
@@ -1559,13 +1587,15 @@ impl From<Compression> for WriterProperties {
     }
 }
 
-/// The columns a file of `schema` is written with: the schema's own, then the computed ones.
+/// The columns a file of `schema` is written with: the schema's own that it keeps, then the computed ones.
 fn file_schema(schema: &Schema) -> Arc<ArrowSchema> {
     let own = schema.written.as_ref().unwrap_or(&schema.arrow);
-    if schema.computed.is_empty() {
+    if schema.computed.is_empty() && !schema.leaves_out_partitions {
         return own.clone();
     }
-    let fields: Vec<Arc<Field>> = (own.fields().iter().cloned())
+    let fields: Vec<Arc<Field>> = (own.fields().iter().enumerate())
+        .filter(|(at, _)| schema.keeps(*at))
+        .map(|(_, field)| field.clone())
         .chain(schema.computed.iter().map(|c| c.field()))
         .collect();
     Arc::new(ArrowSchema::new_with_metadata(fields, own.metadata().clone()))
@@ -1762,18 +1792,18 @@ impl FileWriter {
                 .map(|v| arrow_select::interleave::interleave_record_batch(&v, &at).expect("chunks of one schema"));
             batch = relabel(&batch, &schema.own, variants.as_ref(), written, &schema.defaults);
         }
-        if !self.nulled.is_empty() {
-            let mut columns = batch.columns().to_vec();
-            for &at in &self.nulled {
-                columns[at] = new_null_array(columns[at].data_type(), batch.num_rows());
-            }
-            batch = RecordBatch::try_new(batch.schema(), columns).expect("null columns of their fields' types");
-        }
-        if !computed.is_empty() {
-            let mut columns = batch.columns().to_vec();
-            columns.extend(computed);
-            batch = RecordBatch::try_new(self.opening.file.clone(), columns)
-                .expect("computed columns of their fields' types");
+        if let Some(schema) = &self.schema
+            && (!self.nulled.is_empty() || !computed.is_empty() || schema.leaves_out_partitions)
+        {
+            let columns = (batch.columns().iter().enumerate())
+                .filter(|(at, _)| schema.keeps(*at))
+                .map(|(at, column)| match self.nulled.contains(&at) {
+                    true => new_null_array(column.data_type(), batch.num_rows()),
+                    false => column.clone(),
+                })
+                .chain(computed)
+                .collect();
+            batch = RecordBatch::try_new(self.opening.file.clone(), columns).expect("columns of their fields' types");
         }
         self.write_batch(batch);
     }
@@ -1782,6 +1812,17 @@ impl FileWriter {
     /// it has a single row group.
     pub(crate) fn is_sorted(&self) -> bool {
         self.sorter.is_some()
+    }
+
+    /// Err when the file is shredded and `batch`, of the writer's own schema, has a variant that cannot be
+    /// shredded.
+    pub(crate) fn check_shreds(&self, batch: &RecordBatch) -> Result<(), String> {
+        match self.opening.shredding {
+            Some(_) => {
+                variant_columns(&self.opening.file).try_for_each(|c| parquet_variant::check_reads(batch.column(c)))
+            }
+            None => Ok(()),
+        }
     }
 
     /// Appends `batch`, of the writer's own schema, to the row group in progress.
@@ -3318,7 +3359,7 @@ pub(crate) mod tests {
     fn a_file_of_a_partition_whose_value_is_empty_holds_its_column_null() {
         use arrow_array::cast::AsArray;
         use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-        let schema = raw_schema().with_partition_columns(vec![("p".into(), 0)]);
+        let schema = raw_schema().with_partition_columns(vec![("p".into(), 0)], false);
         let own = rows(&schema, &["", ""]);
         let read = |values: &[(String, String)]| {
             let mut w = FileWriter::of_partition(&schema, &Compression::None.into(), values);

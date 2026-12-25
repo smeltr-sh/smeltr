@@ -92,9 +92,9 @@ impl Pki {
         let sender = authority.issue("sender", vec!["sender".into()]);
         let stranger = Authority::new("stranger authority").issue("sender", vec!["sender".into()]);
         let clients = [
-            Arc::new(client_config(&authority, None)),
-            Arc::new(client_config(&authority, Some(&sender))),
-            Arc::new(client_config(&authority, Some(&stranger))),
+            Arc::new(client_config(&authority.pem, None)),
+            Arc::new(client_config(&authority.pem, Some(&sender))),
+            Arc::new(client_config(&authority.pem, Some(&stranger))),
         ];
         Pki {
             authority,
@@ -144,19 +144,19 @@ impl Pki {
             Presents::Trusted => Some(&self.sender),
             Presents::Stranger => Some(&self.stranger),
         };
-        let mut config = client_config(&self.authority, issued);
+        let mut config = client_config(&self.authority.pem, issued);
         config.alpn_protocols = vec![alpn.to_vec()];
         config
     }
 }
 
-/// A client trusting `authority`, presenting `issued` where there is one.
-fn client_config(authority: &Authority, issued: Option<&Issued>) -> rustls::ClientConfig {
+/// A client trusting the authority whose PEM is `authority`, presenting `issued` where there is one.
+pub fn client_config(authority: &str, issued: Option<&Issued>) -> rustls::ClientConfig {
     use rustls::pki_types::PrivateKeyDer;
     use rustls::pki_types::pem::PemObject;
 
     let mut roots = rustls::RootCertStore::empty();
-    roots.add(certs::certificates(&authority.pem).remove(0)).unwrap();
+    roots.add(certs::certificates(authority).remove(0)).unwrap();
     let builder = rustls::ClientConfig::builder_with_provider(smeltr::crypto::in_use())
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -596,6 +596,38 @@ pub fn exchange(at: SocketAddr, tls: Tls, pki: &Pki, request: &Request) -> Answe
     let connection = rustls::ClientConnection::new(config, "localhost".try_into().unwrap()).unwrap();
     http(rustls::StreamOwned::new(connection, tcp), request)
 }
+
+/// Long enough for a reset on loopback to have reached the sender.
+const RESET_ARRIVED: Duration = Duration::from_millis(200);
+
+/// A request of `head`, whose two-byte body is sent once the server has refused it, over a new connection to `at`,
+/// under TLS where there is some. Returns the refusal. The connection must then end cleanly: a server that closes with
+/// the body unread resets it, and a reset discards the refusal on Windows.
+pub fn refused_before_its_body(at: SocketAddr, tls: Option<Arc<rustls::ClientConfig>>, head: &str) -> String {
+    let mut tcp = TcpStream::connect(at).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    tcp.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut over: Box<dyn ReadWrite> = match tls {
+        None => Box::new(tcp.try_clone().unwrap()),
+        Some(config) => {
+            let connection = rustls::ClientConnection::new(config, "localhost".try_into().unwrap()).unwrap();
+            Box::new(rustls::StreamOwned::new(connection, tcp.try_clone().unwrap()))
+        }
+    };
+    write!(over, "{head}Content-Length: 2\r\nConnection: close\r\n\r\n").unwrap();
+    let mut refusal = String::new();
+    over.read_to_string(&mut refusal).unwrap();
+
+    over.write_all(b"{}").unwrap();
+    std::thread::sleep(RESET_ARRIVED);
+    tcp.shutdown(std::net::Shutdown::Write)
+        .expect("the connection is not reset");
+    assert_eq!(tcp.read(&mut [0; 16]).map_err(|e| e.kind()), Ok(0));
+    refusal
+}
+
+trait ReadWrite: Read + Write {}
+impl<T: Read + Write> ReadWrite for T {}
 
 /// `request` over `stream`, and what came back.
 pub fn http(mut stream: impl Read + Write, request: &Request) -> Answer {

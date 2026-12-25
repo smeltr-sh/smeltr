@@ -1,9 +1,8 @@
 // The pipeline journey fuzzer. Each seed is one author on a fresh leader of their own, with a theme and a window size
 // the seed draws, editing one pipeline's steps through the GUI for many moves in a row: adding each kind of step at
 // any place and depth, deleting, moving, disabling, editing, opening and closing them, previewing them on a sample,
-// adding the bloom filters the editor suggests, pausing the records after one, saving, discarding, reloading and
-// leaving the editor. The moves are in
-// `moves/pipeline.ts`. After every move the steps on screen must be the ones the model holds, with no card left over
+// adding the bloom filters and the sort order the editor suggests, pausing the records after one, saving, discarding,
+// reloading and leaving the editor. The moves are in `moves/pipeline.ts`. After every move the steps on screen must be the ones the model holds, with no card left over
 // and the pause where the model put it, and what is on screen must work (`onscreen.ts`); after a save, the leader's
 // copy must be the model's too.
 //
@@ -78,7 +77,7 @@ for (const seed of seeds(PIPELINE_SEEDS)) {
       name: PIPELINE,
       steps: [],
     });
-    // The pipeline reaches Iceberg, so the editor suggests bloom filters.
+    // The pipeline reaches Iceberg, so the editor suggests bloom filters and a sort order.
     await api.put(`/api/areas/shared/destinations${ON}`, [
       {
         id: 'lake',

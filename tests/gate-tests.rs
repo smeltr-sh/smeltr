@@ -6,6 +6,7 @@
 //! invisible to anything but the whole thing.
 
 use crate::harness::port::free_loopback;
+use crate::harness::receiver::{client_config, refused_before_its_body};
 use crate::harness::routes;
 use smeltr::sync::Mutex;
 use std::io::BufRead;
@@ -282,7 +283,7 @@ fn status_of(result: Result<ureq::http::Response<ureq::Body>, ureq::Error>, what
     }
 }
 
-/// Operator routes as a caller would name them, for a signed-in person who holds no role. Read routes, so a refusal
+/// Operator routes as a caller would name them, for an account that holds no role. Read routes, so a refusal
 /// is the role check's doing rather than a missing body's.
 const OPERATOR_ROUTES: &[&str] = &[
     "/api/workers",
@@ -3060,6 +3061,26 @@ fn the_openapi_file_is_what_a_leader_answers() {
     }
 }
 
+/// A client reads the answer to a request refused before its body is read, though it sends the body after, over HTTP
+/// and HTTPS alike.
+#[test]
+fn a_request_refused_unread_ends_without_a_reset() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    for (scheme, extra) in [("http", &[][..]), ("https", &[TLS_ON])] {
+        let leader = start_with("refused-unread", extra);
+        // A leader listens before it makes its certificate, and answers after.
+        assert_eq!(with_headers(&leader, &[], "GET", "/api/health", None).0, 200);
+        let at = leader.base.split_once("://").unwrap().1.parse().unwrap();
+        let tls = (scheme == "https").then(|| {
+            let authority = std::fs::read_to_string(leader.data_dir.join("tls/ca.pem")).unwrap();
+            Arc::new(client_config(&authority, None))
+        });
+        let head = "POST /api/branches HTTP/1.1\r\nHost: leader\r\n";
+        let refusal = refused_before_its_body(at, tls, head);
+        assert!(refusal.starts_with("HTTP/1.1 401"), "{scheme}: {refusal}");
+    }
+}
+
 /// Every JSON request the API reference's OpenAPI file describes is refused if it has a field the leader does not know,
 /// so a script that misspells an optional field is told.
 #[test]
@@ -3526,6 +3547,9 @@ fn an_account_is_given_roles_that_exist_and_may_share_a_name() {
 // One test per thing the account model (`docs/architecture/security.md`, Identity and access) says must hold, named
 // for it.
 
+/// The password [`local_signed_in`] chooses.
+const CHOSEN_PASSWORD: &str = "another perfectly ordinary passphrase";
+
 /// A local account made by `op` from `given` (its roles), signed in with a password of its own.
 fn local_signed_in(leader: &Leader, op: &Operator, username: &str, given: serde_json::Value) -> (String, Operator) {
     let mut body = given;
@@ -3536,16 +3560,15 @@ fn local_signed_in(leader: &Leader, op: &Operator, username: &str, given: serde_
     assert_eq!(status, 201, "{created}");
     let id = created["userId"].as_str().unwrap().to_string();
     let first = leader.sign_in(username, created["temporaryPassword"].as_str().unwrap());
-    let chosen = "another perfectly ordinary passphrase";
     leader.put_as(
         &Operator { session: first },
         "/api/auth/password",
-        serde_json::json!({ "username": username, "newPassword": chosen }),
+        serde_json::json!({ "username": username, "newPassword": CHOSEN_PASSWORD }),
     );
     (
         id,
         Operator {
-            session: leader.sign_in(username, chosen),
+            session: leader.sign_in(username, CHOSEN_PASSWORD),
         },
     )
 }
@@ -3589,6 +3612,47 @@ fn a_local_account_holds_only_what_it_is_given() {
         200,
         "made one, still not one"
     );
+}
+
+/// Point 3: a local account that holds no area is refused at sign-in and told why, and losing its last role ends the
+/// session it has.
+#[test]
+fn a_local_account_that_holds_no_area_has_no_session() {
+    let leader = start("model-no-area");
+    let op = operator(&leader);
+    let (id, dana) = local_signed_in(&leader, &op, "dana", serde_json::json!({ "roles": ["administrator"] }));
+    let given = |roles: serde_json::Value| {
+        let (status, body) = leader.patch_as(
+            &op,
+            &format!("/api/accounts/{id}"),
+            serde_json::json!({ "roles": roles }),
+        );
+        assert_eq!(status, 200, "{body}");
+    };
+    let sign_in = |password: &str| {
+        let body = serde_json::json!({ "username": "dana", "password": password });
+        with_headers(
+            &leader,
+            &[("origin", &leader.origin)],
+            "POST",
+            "/api/auth/login",
+            Some(body),
+        )
+    };
+
+    given(serde_json::json!([]));
+    assert_eq!(leader.get_as(&dana.session, "/api/areas/shared").0, 401);
+    assert!(!signed_in(&leader, &dana.session));
+    let (status, body) = sign_in(CHOSEN_PASSWORD);
+    assert_eq!(status, 403, "{body}");
+    let why = body["errors"][0]["message"].as_str().unwrap();
+    assert!(why.contains("ask an administrator"), "{why}");
+    // The reason is for whoever knows the password.
+    let (status, body) = sign_in("not the password at all");
+    assert_eq!(status, 401, "{body}");
+
+    given(serde_json::json!(["administrator"]));
+    assert_eq!(sign_in(CHOSEN_PASSWORD).0, 200);
 }
 
 /// Point 3: at least one enabled local administrator remains, so the last one's administrator role is not taken.
@@ -3680,7 +3744,7 @@ fn a_key_account_sets_its_own_agent_permissions() {
 fn every_account_is_renamed_and_disabled_alike() {
     let leader = start("model-same-writes");
     let op = operator(&leader);
-    let (local, _) = local_signed_in(&leader, &op, "dana", serde_json::json!({}));
+    let (local, _) = local_signed_in(&leader, &op, "dana", serde_json::json!({ "roles": ["administrator"] }));
     let key = key_account(&leader, &op, serde_json::json!({ "displayName": "exporter" }));
     for id in [&local, &key] {
         for change in [
@@ -4356,8 +4420,8 @@ fn a_provider_that_cannot_be_read_is_refused_when_saved() {
 
 // -- what an area-restricted account may do -----------------------------------
 
-/// The group every provider account here holds. Its role gives nothing, so it only lets a person in: what they may
-/// do comes from the other groups they hold.
+/// The group every provider account here holds. Its role only views `shared`, so it lets a person in and gives them
+/// nothing in `west`: what they may do there comes from the other groups they hold.
 const SIGN_IN_GROUP: &str = "smeltr-users";
 
 /// A leader whose provider signs people in through [`SIGN_IN_GROUP`], with a `west` group deployed and two roles
@@ -4373,10 +4437,13 @@ fn with_west_roles_and(label: &str, extra: &[(&str, &str)]) -> (Leader, Operator
     deploy_something(&leader, &op);
     let provider = Provider::start(ada());
     configure_oidc(&leader, &op, &provider, SIGN_IN_GROUP);
-    // `configure_oidc` makes its group give the administrator role; here it gives a role that gives nothing.
+    // `configure_oidc` makes its group give the administrator role; here it gives a role that only views shared.
     let roles = [
         ("administrator", serde_json::json!({ "groups": [] })),
-        (SIGN_IN_GROUP, serde_json::json!({ "groups": [SIGN_IN_GROUP] })),
+        (
+            SIGN_IN_GROUP,
+            serde_json::json!({ "groups": [SIGN_IN_GROUP], "areas": { "shared": "viewer" } }),
+        ),
         (
             "smeltr-west-view",
             serde_json::json!({ "groups": ["smeltr-west-view"], "areas": { "west": "viewer" } }),
@@ -4703,20 +4770,29 @@ fn losing_every_group_a_role_names_ends_the_session() {
     eventually("the session ending", || !signed_in(&leader, &dana_now.session));
 }
 
-/// A role that gives nothing lets a person in and nothing more: they are refused every operator route.
+/// A person whose groups give only a role with no areas would hold nothing, so they are not let in.
 #[test]
-fn an_account_holding_no_role_reaches_no_operator_route() {
-    let (leader, _op, provider) = with_west_roles("oidc-no-role");
-    let nobody = provider_account(&leader, &provider, &["everyone"]);
-    let (_, me) = leader.get_as(&nobody.session, "/api/auth/session");
-    assert_eq!(me["access"]["areas"], serde_json::json!({}), "{me}");
+fn a_role_that_gives_no_area_lets_nobody_in_from_the_provider() {
+    let (leader, op, provider) = with_west_roles("oidc-no-area");
+    let role = serde_json::json!({ "groups": ["everyone"] });
+    assert_eq!(leader.put_as(&op, "/api/roles/everyone", role).0, 200);
+    let mut outside = dana(&[]);
+    outside.groups = vec!["everyone".to_string()];
+    provider.becomes(outside);
+    assert_eq!(oidc_sign_in(&leader), ("/?oidc=refused".to_string(), None));
+}
 
+/// A key account may hold no role, and is then refused every operator route.
+#[test]
+fn a_key_account_holding_no_role_reaches_no_operator_route() {
+    let leader = start("key-no-role");
+    let op = operator(&leader);
+    let id = key_account(&leader, &op, serde_json::json!({ "displayName": "exporter" }));
+    let (key, _) = key_for(&leader, &op, &id);
     for route in OPERATOR_ROUTES {
-        let (status, body) = leader.get_as(&nobody.session, route);
-        assert_eq!(status, 403, "{route} answered someone holding nothing: {body}");
+        let (status, body) = with_key(&leader, &key, "GET", route, None);
+        assert_eq!(status, 403, "{route} answered an account holding nothing: {body}");
     }
-    let (status, body) = leader.put_as(&nobody, "/api/areas/west/sources-and-routes?branch=dana", a_source());
-    assert_eq!(status, 403, "{body}");
 }
 
 // -- OIDC sign-in against a real Keycloak --------------------------------------
@@ -5071,6 +5147,42 @@ fn a_pagerduty_channel_is_saved_only_with_its_routing_key() {
     assert_eq!(status, 422, "a new URL forgets the stored key: {body}");
 }
 
+/// Two channels sent with one id would share one secret, so one channel's secret would go to the other's URL. Neither
+/// is saved.
+#[test]
+fn two_alert_channels_with_one_id_are_not_saved() {
+    let leader = start("alerts-one-id");
+    let op = operator(&leader);
+    let channel = |id: &str, name: &str| {
+        serde_json::json!({
+            "id": id,
+            "name": name,
+            "kind": { "type": "webhook", "url": format!("https://{name}.example.com/hook"), "format": "genericJson" },
+            "conditions": ["sourceUnreachable"],
+        })
+    };
+    let put = |channels: [serde_json::Value; 2]| {
+        leader.put_as(
+            &op,
+            "/api/settings/alerts/channels",
+            serde_json::json!({ "channels": channels }),
+        )
+    };
+    let (status, body) = put([channel("c1", "first"), channel("c1", "second")]);
+    assert_eq!(status, 422, "{body}");
+    assert!(
+        body.to_string()
+            .contains("second: another channel already uses this ID"),
+        "{body}"
+    );
+    let (_, read) = leader.get_as(&op.session, "/api/settings/alerts");
+    assert_eq!(read["settings"]["channels"], serde_json::json!([]), "{read}");
+
+    // Two new channels are each sent with an empty id, and each is given its own.
+    let (status, body) = put([channel("", "first"), channel("", "second")]);
+    assert_eq!(status, 200, "{body}");
+}
+
 /// What a channel is, and the mail server's, is the administrator's: a viewer reads none of it.
 #[test]
 fn only_an_administrator_reads_the_alert_settings() {
@@ -5219,9 +5331,18 @@ fn as_an_example(
                     "value" if fields.contains_key("saidNormal") => value.clone(),
                     "csrf" | "key" | "temporaryPassword" | "value" if value.is_string() => "REDACTED".into(),
                     "lastSeenMillisAgo" => 1000.into(),
+                    "secondsLeft" if *value != 0 => 29.into(),
                     // The lookup file's own date, the same on every run.
                     "buildEpoch" => value.clone(),
                     "id" if value.is_number() => 1.into(),
+                    // The example shows only the first comment of a change's timeline, because a script reads the timeline
+                    // to get a comment's ID.
+                    "events" => {
+                        let events = value.as_array().unwrap();
+                        let comment = events.iter().find(|event| event["kind"] == "comment");
+                        let shown: Value = comment.or(events.first()).cloned().into_iter().collect();
+                        as_an_example(leader, stand_ins, clock, &shown)
+                    }
                     _ => as_an_example(leader, stand_ins, clock, value),
                 };
                 (name.clone(), shown)
@@ -5287,9 +5408,8 @@ fn taken(
     answer
 }
 
-/// Enrolls `worker-1`. Returns a function that sends its heartbeat, which reports one warning and `streams`, and
-/// returns the status the leader answered.
-fn reporting_worker(leader: &Leader, op: &Operator, streams: serde_json::Value) -> impl Fn() -> u16 {
+/// Enrolls `worker-1`, whose heartbeat reports one warning and `streams`.
+fn reporting_worker(leader: &Leader, op: &Operator, streams: serde_json::Value) -> ReportingWorker {
     use serde_json::json;
     let made = |path: &str, body| taken(leader, op, "POST", path, Some(body));
     let code = made(
@@ -5308,9 +5428,24 @@ fn reporting_worker(leader: &Leader, op: &Operator, streams: serde_json::Value) 
           "thread": "t0", "message": "source error",
           "fields": [["error", { "kind": "str", "value": "Connection refused" }]] },
     ] });
-    move || {
-        let bearer = [("authorization", bearer.as_str())];
-        with_headers(leader, &bearer, "POST", "/api/worker/heartbeat", Some(beat.clone())).0
+    ReportingWorker { bearer, beat }
+}
+
+/// A worker of the group `east`, enrolled as `worker-1`.
+struct ReportingWorker {
+    bearer: String,
+    beat: serde_json::Value,
+}
+
+impl ReportingWorker {
+    /// Sends its heartbeat, and returns the status the leader answered.
+    fn heartbeat(&self, leader: &Leader) -> u16 {
+        self.sends(leader, "/api/worker/heartbeat", self.beat.clone())
+    }
+
+    fn sends(&self, leader: &Leader, to: &str, body: serde_json::Value) -> u16 {
+        let bearer = [("authorization", self.bearer.as_str())];
+        with_headers(leader, &bearer, "POST", to, Some(body)).0
     }
 }
 
@@ -5411,7 +5546,10 @@ fn tls_examples() -> Vec<(String, serde_json::Value)> {
     ];
     let mut on = Exemplar::new(start_with("reference-tls", &[TLS_ON]), stand_ins);
     // A rotation waits for this worker to have the new authority. With no worker it would end at once.
-    assert_eq!(reporting_worker(&on.leader, &on.op, json!(null))(), 200);
+    assert_eq!(
+        reporting_worker(&on.leader, &on.op, json!(null)).heartbeat(&on.leader),
+        200
+    );
     on.example("POST /api/certificates", &[]);
     on.example("PUT /api/settings/tls", &[]);
     on.example("POST /api/settings/tls/rotation", &[]);
@@ -5572,7 +5710,10 @@ fn fleet_examples() -> Vec<(String, serde_json::Value)> {
         }],
         "unmatched": [{ "source": "events", "rows": 7, "keys": [{ "key": "audit", "rows": 7 }] }],
     });
-    assert_eq!(reporting_worker(&on.leader, &on.op, streams)(), 200);
+    assert_eq!(reporting_worker(&on.leader, &on.op, streams).heartbeat(&on.leader), 200);
+    // While the leader reads a new deployment, it answers with the warnings of the one before.
+    let warnings = || on.call("GET", "/api/warnings", None).to_string();
+    eventually("the warning", || warnings().contains("streamUnrouted"));
     for name in [
         "GET /api/areas/{area}/sources/{id}/chart",
         "GET /api/areas/{area}/sources/{id}/senders/chart",
@@ -5750,7 +5891,7 @@ fn the_references_examples_are_what_a_leader_answers() {
     let account = key_account(&leader, &op, json!({ "displayName": "exporter" }));
     let alex = made(
         "/api/accounts",
-        json!({ "authSource": "local", "displayName": "Alex", "username": "alex", "roles": [] }),
+        json!({ "authSource": "local", "displayName": "Alex", "username": "alex", "roles": ["administrator"] }),
     );
     let changing = Operator {
         session: leader.sign_in("alex", &text(&alex, "temporaryPassword")),
@@ -5782,9 +5923,12 @@ fn the_references_examples_are_what_a_leader_answers() {
         .unwrap();
     let commit = text(&call("GET", "/api/worker-groups", None), "commit");
     let (_, key) = key_for(&leader, &op, &account);
-    let heartbeat = reporting_worker(&leader, &op, json!(null));
-    assert_eq!(heartbeat(), 200);
+    let worker = reporting_worker(&leader, &op, json!(null));
+    assert_eq!(worker.heartbeat(&leader), 200);
     let code = call("GET", "/api/enrollment-codes", None)["codes"][0].clone();
+
+    // A branch with nothing that main could conflict with, for main to be merged into.
+    made("/api/branches", json!({ "name": "behind" }));
 
     // Files on a branch of their own: some that do not load, and a MaxMind database.
     let broken = "unfinished";
@@ -5827,6 +5971,8 @@ fn the_references_examples_are_what_a_leader_answers() {
         "/moves",
         "/undo",
         "/{name}/deploy",
+        // Main has moved by here, so there is something to merge.
+        "/bring-current",
         "/main/diff",
         "/main/deploy",
         "/close",
@@ -5903,6 +6049,19 @@ fn the_references_examples_are_what_a_leader_answers() {
         let records = json!({ "group": "east", "records": [{ "_raw": "test" }] });
         text(&made("/api/captures/paste", records)["capture"], "session")
     };
+    // A capture that still runs, with the first records the worker caught.
+    let running = || {
+        let asked = json!({ "group": "east", "destination": "archive" });
+        let session = text(&made("/api/captures", asked), "session");
+        worker.heartbeat(&leader);
+        let caught = json!({
+            "columns": [{ "name": "host", "type": "str" }, { "name": "message", "type": "str" }],
+            "rows": [{ "values": ["web01", "Connection refused"] }, { "values": ["web02", "Connection refused"] }],
+        });
+        let report = json!({ "session": session, "workerId": "worker-1", "seq": 1, "batches": [caught] });
+        assert_eq!(worker.sends(&leader, "/api/worker/capture-report", report), 204);
+        session
+    };
     let export = ureq::get(format!(
         "{}/api/areas/east/pipelines/parse/export?branch=work",
         leader.base
@@ -5949,6 +6108,7 @@ fn the_references_examples_are_what_a_leader_answers() {
         };
         let named = match path {
             "/api/branches/{name}/deploy" | "/api/branches/{name}/threads/{id}" => "work",
+            "/api/branches/{name}/bring-current" => "behind",
             _ if path.starts_with("/api/branches/") => "rename-logs",
             _ if path.starts_with("/api/roles/") => "readers",
             "/api/certificates/{name}" => "collector",
@@ -5966,7 +6126,9 @@ fn the_references_examples_are_what_a_leader_answers() {
             .replace("{key}", &key)
             .replace("{path}", &format!("pipelines/broken-{}.json", method.to_lowercase()));
         if at.contains("{session}") {
-            at = at.replace("{session}", &captured());
+            // The worker is revoked by the time a capture is discarded.
+            let session = if method == "DELETE" { captured() } else { running() };
+            at = at.replace("{session}", &session);
         }
         let query = operation["query"].as_str().unwrap_or("branch=rename-logs");
         let mut body = (!operation["body"].is_null()).then(|| filled(path, &operation["body"]));
@@ -5997,7 +6159,7 @@ fn the_references_examples_are_what_a_leader_answers() {
         let answers_part = "--cut\r\nContent-Disposition: form-data; name=\"answers\"\r\n\r\n{}\r\n";
         let decided = if operation["answers"] == true { answers_part } else { "" };
         // However long the run takes, no answer calls the worker silent.
-        heartbeat();
+        worker.heartbeat(&leader);
         if path.ends_with("/encryption-key/regenerate") {
             std::fs::remove_file(leader.data_dir.with_file_name("keys").join("sealing.key")).unwrap();
         }

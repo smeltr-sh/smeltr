@@ -809,34 +809,24 @@
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/{area}/files/{path}",
-    "summary": "Read the text of a file that failed to load",
-    "access": "Viewer in this area",
-    "note": "Only paths listed as unreadable can be read here. Keep directory separators. Optional branch selects a work branch."
+    "path": "/api/areas/{area}/files/{path}"
   },
   {
     "group": "configuration",
     "method": "PUT",
     "path": "/api/areas/{area}/files/{path}",
-    "summary": "Repair an unreadable file on a branch",
-    "access": "Editor in this area",
     "save": true,
     "query": "branch=rename-logs",
     "body": {
       "text": "FILE_CONTENTS"
-    },
-    "note": "Send the complete corrected file as a string.",
-    "schema": "text: string"
+    }
   },
   {
     "group": "configuration",
     "method": "DELETE",
     "path": "/api/areas/{area}/files/{path}",
-    "summary": "Remove an unreadable file from a branch",
-    "access": "Editor in this area",
     "save": true,
-    "query": "branch=rename-logs",
-    "note": "The group manifest is protected from deletion."
+    "query": "branch=rename-logs"
   },
   {
     "group": "configuration",
@@ -1445,250 +1435,174 @@
   {
     "group": "deployment",
     "method": "DELETE",
-    "path": "/api/branches/{name}",
-    "summary": "Delete a work branch and discard its changes",
-    "access": "Editor in affected areas",
-    "note": "Close the review instead if you need to preserve the commits. main is protected."
+    "path": "/api/branches/{name}"
   },
   {
     "group": "deployment",
     "method": "PATCH",
     "path": "/api/branches/{name}",
-    "summary": "Edit the title and description of a change",
-    "access": "Editor in affected areas",
     "body": {
       "title": "Rename logs",
       "description": "Clarify the label"
-    },
-    "note": "Include the existing description to keep it.",
-    "schema": "title: string, description?: string"
+    }
   },
   {
     "group": "deployment",
     "method": "POST",
     "path": "/api/branches/{name}/bring-current",
-    "summary": "Merge current main into the work branch",
-    "access": "Editor in affected areas",
-    "body": {},
-    "note": "Inspect conflicts before retrying with choices. No commit is written when a decision is required.",
-    "schema": "choices?: object"
+    "body": {}
   },
   {
     "group": "deployment",
     "method": "POST",
     "path": "/api/branches/{name}/close",
-    "summary": "Close a review without deleting its branch",
-    "access": "Editor in affected areas",
     "body": {
       "reason": "Superseded"
-    },
-    "note": "reason is optional. Send an empty object to omit it.",
-    "schema": "reason?: string"
+    }
   },
   {
     "group": "deployment",
     "method": "POST",
     "path": "/api/branches/{name}/comments",
-    "summary": "Comment on a change or reply in a thread",
-    "access": "Viewer in affected areas",
     "body": {
-      "body": "Please check the sample."
-    },
-    "note": "Optional replyTo is the thread’s opening comment ID. Use anchor for a location.",
-    "schema": "body: string, replyTo?: string, anchor?: object"
+      "body": "Please check the sample.",
+      "anchor": {
+        "kind": "object",
+        "area": "east",
+        "section": "pipelines",
+        "objectId": "parse"
+      }
+    }
   },
   {
     "group": "deployment",
     "method": "POST",
     "path": "/api/branches/{name}/deploy",
-    "summary": "Deploy the branch to the fleet",
-    "access": "Deployer in affected areas",
-    "body": {},
-    "note": "Changes production. Leave confirm false until you understand reported deployment problems. Verify main history and worker health.",
-    "schema": "confirm?: boolean"
+    "body": {}
   },
   {
     "group": "deployment",
     "method": "GET",
     "path": "/api/branches/{name}/diff",
-    "summary": "Compare a branch with its base",
-    "access": "Viewer in affected areas",
-    "query": "path=groups%2Feast%2Fpipelines%2Fparse.json",
-    "note": "Omit path to return the entire change."
+    "query": "path=groups%2Feast%2Fpipelines%2Fparse.json"
   },
   {
     "group": "deployment",
     "method": "POST",
     "path": "/api/branches/{name}/open",
-    "summary": "Open a branch for review",
-    "access": "Editor in affected areas",
     "body": {
       "title": "Rename logs"
-    },
-    "note": "Optional description adds context. Opening a review leaves the fleet unchanged.",
-    "schema": "title: string, description?: string"
+    }
   },
   {
     "group": "deployment",
     "method": "POST",
     "path": "/api/branches/{name}/overwrite",
-    "summary": "Overwrite a remote branch at a reviewed revision",
-    "access": "Administrator",
     "body": {
       "tip": "LOCAL_REV",
       "hostTip": "REMOTE_REV"
-    },
-    "note": "Replaces remote work. Omit hostTip only when the remote branch was absent. Read both tips if either changed.",
-    "schema": "tip: string, hostTip?: string"
+    }
   },
   {
     "group": "deployment",
     "method": "POST",
     "path": "/api/branches/{name}/reviews",
-    "summary": "Approve a change or request revisions",
-    "access": "Deployer in affected areas",
     "body": {
       "verdict": "request-changes",
       "body": "Add a test"
-    },
-    "note": "verdict accepts approve or request-changes. body is optional. A review does not deploy the branch.",
-    "schema": "verdict: string, body?: string"
+    }
   },
   {
     "group": "deployment",
     "method": "GET",
-    "path": "/api/branches/{name}/schema-findings",
-    "summary": "Read schema findings for a change",
-    "access": "Viewer in affected areas"
+    "path": "/api/branches/{name}/schema-findings"
   },
   {
     "group": "deployment",
     "method": "POST",
     "path": "/api/branches/{name}/test-runs",
-    "summary": "Run tests across the change’s affected areas",
-    "access": "Editor in affected areas",
     "body": {
       "touched": true
-    },
-    "note": "Optional ids narrows the test list. An empty object runs all tests in scope. Inspect results for failures.",
-    "schema": "touched?: boolean, ids?: string[]"
+    }
   },
   {
     "group": "deployment",
     "method": "GET",
-    "path": "/api/branches/{name}/tests",
-    "summary": "List the tests in scope for a change",
-    "access": "Viewer in affected areas"
+    "path": "/api/branches/{name}/tests"
   },
   {
     "group": "deployment",
     "method": "POST",
     "path": "/api/branches/{name}/threads/{id}",
-    "summary": "Resolve or reopen a comment thread",
-    "access": "Viewer in affected areas",
     "body": {
       "resolved": true
-    },
-    "note": "Use the opening comment ID. Send false to reopen.",
-    "schema": "resolved: boolean"
+    }
   },
   {
     "group": "deployment",
     "method": "GET",
-    "path": "/api/branches/{name}/timeline",
-    "summary": "Read review events and discussion history",
-    "access": "Viewer in affected areas"
+    "path": "/api/branches/{name}/timeline"
   },
   {
     "group": "deployment",
     "method": "POST",
     "path": "/api/main/deploy",
-    "summary": "Deploy a historical main commit or release a rollback hold",
-    "access": "Deployer in affected areas",
     "body": {
       "commit": "REV"
-    },
-    "note": "Changes production. Use a commit from main history. Deploy the current tip to release a hold. Optional confirm overrides specific deployment warnings.",
-    "schema": "commit: string, confirm?: boolean"
+    }
   },
   {
     "group": "deployment",
     "method": "GET",
     "path": "/api/main/diff",
-    "summary": "Compare two commits on main",
-    "access": "Viewer in affected areas",
-    "query": "from=OLD_REV&to=NEW_REV",
-    "note": "Both revisions are required. Optional path restricts the diff to one repository file."
+    "query": "from=OLD_REV&to=NEW_REV"
   },
   {
     "group": "deployment",
     "method": "GET",
     "path": "/api/main/history",
-    "summary": "Read main history and the current deployment target",
-    "access": "Viewer in at least one area",
-    "query": "limit=5",
-    "note": "Newest first. Optional limit defaults to 50 and is clamped to 1–500. Check deployed and held when investigating a rollback."
+    "query": "limit=5"
   },
   {
     "group": "preview",
     "method": "POST",
     "path": "/api/captures",
-    "summary": "Start a live capture from a source or destination",
-    "access": "Viewer in the capture group",
     "body": {
       "group": "east",
       "destination": "archive",
       "maxMatches": 10
-    },
-    "note": "Reads production records. Supply a source configuration instead of destination for input. Optional filter, start, raw, maxMatches, maxBytes and deadlineSecs constrain collection.",
-    "schema": "group: string, destination?: string, maxMatches?: integer, source?: object, filter?: string, start?: object, raw?: boolean, maxBytes?: integer, deadlineSecs?: integer"
+    }
   },
   {
     "group": "preview",
     "method": "GET",
-    "path": "/api/captures/{session}",
-    "summary": "Check the progress of a capture",
-    "access": "Viewer in the capture group",
-    "note": "Read capture.records to track how many rows are available."
+    "path": "/api/captures/{session}"
   },
   {
     "group": "preview",
     "method": "DELETE",
-    "path": "/api/captures/{session}",
-    "summary": "Discard a capture and its held records",
-    "access": "Viewer in the capture group",
-    "note": "Save a sample first if the rows are needed later."
+    "path": "/api/captures/{session}"
   },
   {
     "group": "preview",
     "method": "GET",
     "path": "/api/captures/{session}/records",
-    "summary": "Read captured rows in column order",
-    "access": "Viewer in the capture group",
-    "query": "after=0",
-    "note": "For subsequent reads send after with the number held and order with the previous token. Replace local data if from resets to zero."
+    "query": "after=0"
   },
   {
     "group": "preview",
     "method": "POST",
-    "path": "/api/captures/{session}/stop",
-    "summary": "End a live capture but retain collected rows",
-    "access": "Viewer in the capture group"
+    "path": "/api/captures/{session}/stop"
   },
   {
     "group": "preview",
     "method": "GET",
-    "path": "/api/captures/mine",
-    "summary": "Find the capture currently held for your account",
-    "access": "Viewer in the capture group",
-    "note": "The capture field can be absent when there is no active session."
+    "path": "/api/captures/mine"
   },
   {
     "group": "preview",
     "method": "POST",
     "path": "/api/captures/paste",
-    "summary": "Hold synthetic records for a preview",
-    "access": "Viewer in the capture group",
     "body": {
       "group": "east",
       "records": [
@@ -1696,9 +1610,7 @@
           "_raw": "test"
         }
       ]
-    },
-    "note": "Optional source names the input. Use capture.session for the preview.",
-    "schema": "group: string, records: array, source?: string"
+    }
   },
   {
     "group": "preview",
