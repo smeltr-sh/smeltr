@@ -246,6 +246,15 @@
       table’s current <a href="#sort-order">sort order</a>.
     </li>
     <li>
+      <strong>Sorted file clusters.</strong> To let queries that filter on the table’s
+      <a href="#sort-order">sort order</a> skip more files, raise
+      <strong>sorted file cluster size</strong> (<code>sortedFileClusterBytes</code>). A sorted file
+      cluster is the files that one merge writes, with their rows in order from one file to the next.
+      The hourly and daily checks merge a cluster again once the partition’s smaller files and
+      clusters hold at least as much data. They stop once the cluster reaches 75% of the sorted file
+      cluster size. Each merge rewrites the whole cluster.
+    </li>
+    <li>
       <strong>Deleted rows.</strong> The daily check also rewrites any file, whatever its size, with more
       than 5% of its rows deleted. Rows deleted by an equality delete file don’t count toward the 5%.
       Neither do rows deleted by a position delete file that covers several data files.

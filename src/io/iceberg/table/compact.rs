@@ -19,7 +19,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::{Field, Schema as ArrowSchema};
 
 use super::{Fit, IcebergMaintainer, WriteSettings, snapshot_id};
-use crate::io::compact::{self, By, Rewrite, Rewritten, RowOrder};
+use crate::io::compact::{self, By, Cluster, Rewrite, Rewritten, RowOrder};
 use crate::io::files::{CommitError, Retry};
 use crate::io::iceberg::catalog::CommitFailure;
 use crate::io::iceberg::manifest::{self, DataFileEntry, FileContent, Status};
@@ -53,6 +53,8 @@ impl IcebergMaintainer {
             listed.into_iter().partition(|l| l.entry.content == FileContent::Data);
         let deletes = Deletes::new(deletes, &fit.metadata);
         let target = WriteSettings::of(&fit.metadata.properties, &self.config).file_bytes as u64;
+        let set = self.config.changes.sorted_file_cluster_bytes;
+        let cluster_bytes = compact::cluster_bytes(set, &fit.objects.memory, target);
         let files = (data.into_iter()).filter(|l| l.spec_id == fit.spec.spec_id).map(|l| {
             let (bytes, written) = (l.entry.file_size_in_bytes as u64, l.entry.file_sequence_number);
             ((l.partition(), fit.sorted(&l)), bytes, written, l)
@@ -65,16 +67,18 @@ impl IcebergMaintainer {
         let groups = compact::rewrites(
             files,
             target,
+            cluster_bytes,
             maintenance,
             |(_, sorted)| RowOrder::of(&fit.order, *sorted),
             worn,
+            |file| &file.entry.file_path,
         );
         let rewritten = compact::run(
             &mut (self, fit),
             groups,
             target,
             worn,
-            |(maintainer, fit), group| maintainer.rewrite(fit, &read, group, &deletes, target),
+            |(maintainer, fit), group| maintainer.rewrite(fit, &read, group, &deletes, target, cluster_bytes),
             |(maintainer, fit), batch| maintainer.commit(fit, &read, &batch),
         );
         // The listed files are given back only once every group is rewritten or skipped.
@@ -82,15 +86,16 @@ impl IcebergMaintainer {
         rewritten
     }
 
-    /// Rewrites the first files of `group`, read in `read`, as many as one rewrite takes ([`Rewritten::inputs`]), without
+    /// Rewrites the first clusters of `group`, read in `read`, as many as one rewrite takes ([`Rewritten::inputs`]), without
     /// the rows that `deletes` delete.
     fn rewrite(
         &self,
         fit: &Fit,
         read: &Snapshot,
-        group: &[Listed],
+        group: &[Cluster<Listed>],
         deletes: &Deletes,
         target: u64,
+        cluster_bytes: u64,
     ) -> Result<Rewritten<DataFileEntry>, String> {
         let lineage = fit.metadata.next_row_id().is_some();
         let (written, _) = with_field_ids(&ArrowSchema::empty(), &fit.schema)?;
@@ -104,10 +109,11 @@ impl IcebergMaintainer {
         let schema = Arc::new(ArrowSchema::new(fields));
         // Holds the deletes read for the group until the group is rewritten.
         let mut held = fit.objects.memory.grant();
-        let inputs = group.iter().map(|file| {
+        let mut input = |file: &Listed| {
             let (input, equality) = (fit.files()).input(&file.entry, &deletes.of(file)?, &schema, &by, &mut held)?;
             Ok((input, move |batch: &RecordBatch| equality.kept(batch)))
-        });
+        };
+        let inputs = group.iter().map(|cluster| cluster.iter().map(&mut input).collect());
         let settings = WriteSettings::of(&fit.metadata.properties, &self.config);
         let writer = || {
             FileWriter::of_table(
@@ -120,14 +126,14 @@ impl IcebergMaintainer {
         };
         let rewrite = Rewrite {
             objects: &fit.objects,
-            beside: &fit.location.key_of(&group[0].entry.file_path)?,
+            beside: &fit.location.key_of(&group[0][0].entry.file_path)?,
             schema: &schema,
             by: &by,
             order: &fit.order,
             // Another writer may have changed the table's sort order since the files were grouped.
-            in_order: group.iter().all(|file| fit.sorted(file)),
+            in_order: group.iter().flatten().all(|file| fit.sorted(file)),
             target,
-            sorted_file_cluster_bytes: self.config.changes.sorted_file_cluster_bytes,
+            cluster_bytes,
             subject: &self.subject,
         };
         rewrite.write(inputs, writer, |file| {
@@ -135,7 +141,7 @@ impl IcebergMaintainer {
                 // `commit_together` puts the new snapshot's id here.
                 read.snapshot_id,
                 fit.location.at(&file.key),
-                group[0].entry.partition.clone(),
+                group[0][0].entry.partition.clone(),
                 file.rows as i64,
                 file.size as i64,
                 manifest::stats(&file.metadata, &fit.schema, &fit.metrics),
@@ -281,7 +287,7 @@ impl Fit {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use std::collections::{BTreeMap, HashMap};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
 
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int64Type;
@@ -1099,6 +1105,56 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_sorted_file_cluster_is_merged_again_once_as_much_new_data_arrives() {
+        use super::super::super::sort::tests::{declare, field};
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let record = st(&[("id", DataType::I64), ("host", DataType::Str)]);
+        let store = Arc::new(InMemory::new());
+        let mut committer = committer(&url, &config(&url, &["host"]), &record, &store);
+        let ids = |from: i64| (0..4000).map(|i| from + 8 * i).collect::<Vec<_>>();
+        let first = commit_rows(&mut committer, &store, "a", &ids(0));
+        {
+            let mut fake = fake.lock();
+            let table = fake.table.as_mut().unwrap();
+            let column = table.schemas[0].fields.iter().find(|f| f.name == "id").unwrap().id;
+            declare(table, 1, vec![field(column, "identity")]);
+            // Every file is full-size.
+            let live = live_files(&committer);
+            let size = data_of(&live, "a")[0].file_size_in_bytes;
+            (table.properties).insert("write.target-file-size-bytes".to_string(), size.to_string());
+        }
+        committer.reopen().unwrap();
+        // Each hour a file arrives. A cluster of two waits until two more have.
+        let mut clusters = Vec::new();
+        for hour in 1..6 {
+            commit_rows(&mut committer, &store, "a", &ids(hour));
+            compaction(&mut committer, Maintenance::Hourly).unwrap();
+            let live = live_files(&committer);
+            let sorted = data_of(&live, "a").into_iter().filter(|e| e.file_path != first);
+            // One merge's files have names that are the same up to a dash.
+            let named = sorted.map(|e| {
+                e.file_path
+                    .split_once('-')
+                    .map_or(e.file_path.as_str(), |(cluster, _)| cluster)
+            });
+            clusters.push(named.collect::<BTreeSet<_>>().len());
+            for file in data_of(&live, "a").iter().filter(|e| e.sort_order_id.is_some()) {
+                assert!(rows(&committer, &store, &file.file_path)["id"].is_sorted());
+            }
+        }
+        assert_eq!(clusters, [1, 1, 2, 1, 2]);
+        let live = live_files(&committer);
+        let mut found: Vec<_> = (data_of(&live, "a").iter())
+            .flat_map(|file| rows(&committer, &store, &file.file_path)["id"].clone())
+            .collect();
+        found.sort();
+        let mut expected: Vec<_> = (0..6).flat_map(ids).map(Some).collect();
+        expected.sort();
+        assert_eq!(found, expected);
+    }
+
+    #[test]
     fn sorted_files_a_worker_cannot_hold_together_stay_as_they_are_and_the_others_are_rewritten() {
         use super::super::super::sort::tests::{declare, field};
         let fake = Arc::new(Mutex::new(Fake::default()));
@@ -1216,7 +1272,9 @@ pub(super) mod tests {
             let url = serve(fake.clone());
             let record = st(&[("id", DataType::I64), ("host", DataType::Str)]);
             let store = Arc::new(InMemory::new());
-            let config = config(&url, &["host"]);
+            let mut config = config(&url, &["host"]);
+            // Every sorted file is a full cluster.
+            config.changes.sorted_file_cluster_bytes = Some(1);
             drop(committer(&url, &config, &record, &store));
             {
                 let mut fake = fake.lock();
