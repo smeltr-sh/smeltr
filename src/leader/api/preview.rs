@@ -1377,8 +1377,8 @@ mod tests {
             unknown: Default::default(),
         };
         seed_west_over_shared(&data, &group, &sample);
-        let check = |text: &str| {
-            let mut config = serde_json::to_string(&group).unwrap();
+        let check = |group: &crate::config_file::FileConfig, text: &str| {
+            let mut config = serde_json::to_string(group).unwrap();
             let (_, declared_at) = super::as_it_runs_on(&data, "work", "west", &mut config).unwrap();
             let asked = CaptureFilterRequest {
                 config,
@@ -1388,12 +1388,17 @@ mod tests {
             let answer = check_capture_filter(&asked, &declared_at).unwrap_or_else(|e| panic!("{}", e.message()));
             serde_json::json!(answer)
         };
-        assert_eq!(check("enriched")["reads"], 1);
-        let skipped = check("enriched + 1 > 1");
+        assert_eq!(check(&group, "enriched")["reads"], 1);
+        let skipped = check(&group, "enriched + 1 > 1");
         assert_eq!(
             (&skipped["reads"], skipped["skips"].as_array().unwrap().len()),
             (&0.into(), 1)
         );
+
+        // A group with no pipeline of its own can still route to one of shared's.
+        group.pipelines.clear();
+        group.routes[0].pipeline = "enrich".to_string();
+        assert_eq!(check(&group, "enriched")["reads"], 1);
         std::fs::remove_dir_all(&data).ok();
     }
 
