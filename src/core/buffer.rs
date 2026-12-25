@@ -182,6 +182,8 @@ thread_local! {
 #[inline]
 fn count(bytes: isize) {
     LIVE.set(LIVE.get().wrapping_add(bytes));
+    #[cfg(test)]
+    PEAK.set(PEAK.get().max(LIVE.get()));
     ALLOCATED[SHARD.with(|s| *s)].0.fetch_add(bytes, Ordering::Relaxed);
 }
 
@@ -224,6 +226,21 @@ pub(crate) fn allocated_bytes() -> usize {
 #[cfg(test)]
 pub(crate) fn thread_allocated_bytes() -> isize {
     LIVE.get()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The highest `LIVE` has been since [`thread_peak_bytes`] last set it.
+    static PEAK: Cell<isize> = const { Cell::new(0) };
+}
+
+/// The most this thread held at once while `f` ran, past what it held before.
+#[cfg(test)]
+pub(crate) fn thread_peak_bytes(f: impl FnOnce()) -> usize {
+    let before = LIVE.get();
+    PEAK.set(before);
+    f();
+    usize::try_from(PEAK.get() - before).expect("a peak is never under where it began")
 }
 
 #[cfg(windows)]
