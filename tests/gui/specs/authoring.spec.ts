@@ -7083,11 +7083,11 @@ test('a step that sorts by a column that partitions a table it reaches is warned
     id: 'access',
     name: 'access',
     steps: [
-      { type: 'code', id: 'fields', body: 'host = "web-1"; user = "ana"; bytes_sent = 5;' },
+      { type: 'code', id: 'fields', body: 'host = "web-1"; user = "ana"; ok = true;' },
       {
         type: 'code',
         id: 'sort',
-        body: '__destination.sortOrder = ["host", "user", "bytes_sent"];',
+        body: '__destination.sortOrder = ["host", "user", "ok"];',
       },
     ],
   });
@@ -7102,7 +7102,7 @@ test('a step that sorts by a column that partitions a table it reaches is warned
       type: 'delta',
       location: 's3://lake/access',
       region: 'us-east-1',
-      partitionBy: ['host'],
+      partitionBy: ['host', 'ok'],
     },
     {
       id: 'tables',
@@ -7130,6 +7130,8 @@ test('a step that sorts by a column that partitions a table it reaches is warned
   await expect(warning).toBeVisible();
   await expect(warning).toContainText('for lake and tables are partitioned by host');
   await expect(admin.getByText('Sort by user only if')).toHaveCount(0);
+  await expect(admin.getByText('Remove ok from __destination.sortOrder')).toBeVisible();
+  await expect(admin.getByText('Sort by ok only if'), 'one warning is enough').toHaveCount(0);
   await warning.scrollIntoViewIfNeeded();
   await admin.screenshot({ path: test.info().outputPath('partition-sort-warning.png') });
 });
