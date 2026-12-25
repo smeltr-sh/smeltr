@@ -660,9 +660,9 @@ pub(super) fn reached(item: &Value, verdict: Verdict, coverage: &mut Coverage) {
             coverage.reach(format!("unityCatalog.{option}"));
         }
     }
-    let mode = match (item.get("location"), item.get("unityCatalog")) {
-        (Some(_), None) => "location",
-        (None, Some(_)) => "unityCatalog",
+    let mode = match (sets(item, "location"), sets(item, "unityCatalog")) {
+        (true, false) => "location",
+        (false, true) => "unityCatalog",
         _ => "location and unityCatalog both or neither",
     };
     coverage.reach(match verdict {

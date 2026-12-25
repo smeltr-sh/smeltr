@@ -747,8 +747,8 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
     if c.partition_by != terms {
         return Err(format!("built partitionBy {:?}", c.partition_by));
     }
-    let version = case.dest.get("formatVersion").map_or(Some(2), Value::as_u64);
-    if Some(u64::from(c.format_version)) != version {
+    let version = case.dest.get("formatVersion").and_then(Value::as_u64).unwrap_or(2);
+    if u64::from(c.format_version) != version {
         return Err(format!("built format version {}", c.format_version));
     }
     let counts = case.dest.get("countDistinctValues").and_then(Value::as_bool);
@@ -815,7 +815,7 @@ const OPTIONS: [&str; 32] = [
 
 /// How the accepted or refused `item` signs in to its catalog, by the fields it names.
 fn sign_in(item: &Value) -> &'static str {
-    let has = |k: &str| item.get(k).is_some();
+    let has = |k: &str| sets(item, k);
     match (has("signingName"), has("token"), has("clientId") || has("clientSecret")) {
         (true, false, false) => "aws",
         (false, true, false) => "bearer",
