@@ -681,6 +681,7 @@
     } catch (e) {
       return { ok: false, errors: errorMessage(e) };
     }
+    const savingId = id;
     const targetId = pipelineId;
     const res = await putPipeline(targetId, {
       id: targetId,
@@ -689,6 +690,8 @@
       ...(parsed.produces.length > 0 ? { produces: parsed.produces } : {}),
     });
     if (res.ok) {
+      drop(`pipelines/${savingId}`);
+      if (id !== savingId) return { ok: true, errors: '' };
       const savedFrom = pipelineId;
       pipelineName = parsed.pipelineName;
       steps = parsed.steps;
@@ -699,7 +702,6 @@
       savedSteps = $state.snapshot(parsed.steps);
       savedProduces = [...parsed.produces];
       readAtCommit = res.commit ?? null;
-      drop(`pipelines/${id}`);
       if (pipelineId === savedFrom) void runOwnTests();
       if (back) location.hash = withPipeline(back, targetId);
       else if (id !== targetId) {
