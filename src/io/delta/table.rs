@@ -43,6 +43,7 @@ use crate::io::files::{
     Ask, CommitError, Committer, DataFile, FileConfig, FileDestination, FileFormat, Layout, Lost, ParquetFormat,
     Partition, Partitioner, Refused, Reopen, Retry, Tables, Target, Writes,
 };
+use crate::io::iceberg::manifest::truncate_string_upper;
 use crate::io::objects::Location;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{
@@ -1557,8 +1558,9 @@ fn leaf(schema: &StructType, parts: &[String]) -> Option<(Vec<String>, Option<Ki
     Some((fields.iter().map(|field| field.name.clone()).collect(), kind))
 }
 
-/// A footer bound as the statistics hold it: a timestamp cut to milliseconds, a string to its prefix. None when it
-/// cannot be held: a float JSON has no number for, or a string max longer than the prefix.
+/// A footer bound as the statistics store it: a timestamp cut to milliseconds, a string to its prefix, which for a max is
+/// raised to stay above the file's strings. None when it cannot be held: a float JSON has no number for, or a string max
+/// that no string of the prefix's length is above.
 fn bound(kind: &Kind, bound: &crate::io::table::Bound, max: bool) -> Option<Value> {
     use crate::io::table::Bound as B;
     Some(match (kind, bound) {
@@ -1573,7 +1575,7 @@ fn bound(kind: &Kind, bound: &crate::io::table::Bound, max: bool) -> Option<Valu
             let text = std::str::from_utf8(b).ok()?;
             match text.char_indices().nth(STRING_PREFIX) {
                 None => json!(text),
-                Some(_) if max => return None,
+                Some(_) if max => json!(truncate_string_upper(text, STRING_PREFIX)?),
                 Some((cut, _)) => json!(&text[..cut]),
             }
         }
@@ -5294,6 +5296,7 @@ mod tests {
                 "maxValues": {
                     p("ts"): "2017-11-16T22:31:08.123Z",
                     p("host"): "b",
+                    p("msg"): format!("{}{{", "z".repeat(31)),
                     p("n"): 5,
                     p("http"): {status.clone(): 404},
                 },
@@ -5307,6 +5310,19 @@ mod tests {
                 },
             })
         );
+    }
+
+    #[test]
+    fn a_long_strings_maximum_is_shortened_to_a_string_that_is_not_below_it() {
+        let shortened = |text: &str, max| bound(&Kind::String, &crate::io::table::Bound::Bytes(text.into()), max);
+        let long = "z".repeat(40);
+        assert_eq!(shortened(&long, false), Some(json!("z".repeat(32))));
+        assert_eq!(shortened(&long, true), Some(json!(format!("{}{{", "z".repeat(31)))));
+        assert_eq!(shortened(&"z".repeat(32), true), Some(json!("z".repeat(32))));
+        // The last character has none after it, so the one before it is raised.
+        let last = format!("a{}", char::MAX.to_string().repeat(40));
+        assert_eq!(shortened(&last, true), Some(json!("b")));
+        assert_eq!(shortened(&char::MAX.to_string().repeat(40), true), None);
     }
 
     #[test]
