@@ -74,7 +74,7 @@
     "name": "smeltr_source_dropped_total",
     "kind": "counter",
     "labels": ["source"],
-    "what": "Records the source let go because it had no room for them. A syslog receiver over UDP counts each datagram that arrives while it is full or blocked."
+    "what": "Records the source lost. A syslog receiver over UDP counts each datagram that arrives while it is full or blocked. A receiver that answers before delivery counts the records it drops when they can't be delivered and other sources or destinations need the memory."
   },
   {
     "group": "Sources",

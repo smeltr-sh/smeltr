@@ -48,6 +48,19 @@
     limit and does not replace this storage.
   </p>
   <p>
+    Turn on <code>answerAfterDelivery</code> on each receiver whose records must survive a long
+    outage. Smeltr can free the memory that waiting records hold once their destination has been
+    unreachable, or has kept refusing them under <strong>block</strong>, for its
+    <code>stallAfterSecs</code>. It does this only when another source or destination on the worker
+    needs that memory. Smeltr reads the records again, or their sender sends them again. Some
+    records can then arrive twice.
+  </p>
+  <p>
+    A receiver with <code>answerAfterDelivery</code> off, and a syslog receiver, has nothing that
+    can send the records again, so Smeltr drops them. It logs an error and counts them in
+    <a href="/docs/logs-metrics#metrics"><code>smeltr_source_dropped_total</code></a>.
+  </p>
+  <p>
     An unreachable destination does not automatically switch to a standby destination. Dead-letter
     delivery handles records that a destination refuses, using its
     <a href="#refused">configured refusal action</a>.

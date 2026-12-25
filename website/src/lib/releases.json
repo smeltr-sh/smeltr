@@ -319,6 +319,10 @@
           {
             "text": "SFTP source and destination forms can now get the server's host key for you. Choose Get key. Before you save, check that the fingerprint it shows is one the server's administrator gave you. When a server offers a key other than the one configured, the error now gives that key's fingerprint. Before, you had to copy the key from the server yourself, and the error did not give a fingerprint.",
             "prs": [1746]
+          },
+          {
+            "text": "If a receiver must not lose records in a long outage, turn on its `answerAfterDelivery`. Once a destination has been unreachable, or has kept refusing records under `block`, for its `stallAfterSecs`, it now frees memory that another destination on the worker needs. The other destination then keeps delivering. Before, the other destination could wait until the outage ended. Smeltr reads the freed records again, or their sender sends them again, so some can arrive twice. With `answerAfterDelivery` off, or from a syslog sender, those records are lost. Smeltr logs an error and counts them in `smeltr_source_dropped_total`.",
+            "prs": [1898]
           }
         ]
       },
