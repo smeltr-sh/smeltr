@@ -93,6 +93,7 @@ fn produce_with(brokers: &str, topic: &str, n: usize, row: impl Fn(usize) -> Vec
         avro: None,
     };
     let destination = DestinationConfig {
+        refused: Default::default(),
         id: DestId::new(0),
         name: "d".into(),
         kind: DestinationKind::Kafka(config),

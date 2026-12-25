@@ -2306,21 +2306,19 @@ fn what_the_leader_did_for_itself_names_no_person() {
     );
 }
 
-/// Who wrote a commit is the server's to say. A body naming somebody else changes nothing.
+/// Who wrote a commit is the server's to say. A body naming somebody else is refused.
 #[test]
 fn a_client_cannot_name_the_author() {
     let leader = start("attribution-forged");
     let op = operator(&leader);
-    let (status, created) = leader.post_as(
-        &op,
-        "/api/worker-groups?branch=work",
-        serde_json::json!({
-            "id": "west",
-            "name": "West",
-            "author": "Somebody Else",
-            "authorId": "u_someone_else",
-        }),
-    );
+    let create = |group| leader.post_as(&op, "/api/worker-groups?branch=work", group);
+    let (status, refused) = create(serde_json::json!({
+        "id": "west",
+        "name": "West",
+        "author": "Somebody Else",
+    }));
+    assert_eq!(status, 422, "{refused}");
+    let (status, created) = create(serde_json::json!({ "id": "west", "name": "West" }));
     assert_eq!(status, 200, "{created}");
     leader.post_as(
         &op,
@@ -2332,7 +2330,6 @@ fn a_client_cannot_name_the_author() {
     let (_, history) = leader.get_as(&op.session, "/api/main/history?limit=5");
     let newest = &history["commits"][0];
     assert_eq!(newest["author"], "Administrator", "{history}");
-    assert_ne!(newest["authorId"], "u_someone_else", "{history}");
 }
 
 // -- what the first review found --------------------------------------------
@@ -2680,6 +2677,89 @@ fn session_timeouts_are_configured_rather_than_compiled_in() {
     assert_eq!(reread["absoluteSeconds"], 28800, "{reread}");
 }
 
+/// A service that takes a connection and never answers it.
+struct SilentService {
+    listener: std::net::TcpListener,
+    base: String,
+}
+
+impl SilentService {
+    fn start() -> SilentService {
+        let listener = std::net::TcpListener::bind((ORIGIN_HOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        SilentService { listener, base }
+    }
+
+    /// Waits until the leader asks this service, and returns the connection it asks over.
+    fn asked(&self) -> std::net::TcpStream {
+        crate::harness::wait_for("the leader to ask the service", ASKED_WITHIN, || {
+            self.listener.accept().ok()
+        })
+        .unwrap()
+        .0
+    }
+}
+
+/// How long a test waits for the leader to ask a [`SilentService`]: less than the leader waits for its answer, so a
+/// save that waits for another save fails the test.
+const ASKED_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long a save is watched to show that it waits for the one before it.
+const STILL_WAITS: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// A save that waits for an outside service holds up only the settings it saves.
+#[test]
+fn a_service_that_never_answers_holds_up_only_its_own_settings() {
+    let leader = start("settings-silent-service");
+    let op = operator(&leader);
+    let (model, provider) = (SilentService::start(), SilentService::start());
+    let agent = |enabled: bool| {
+        serde_json::json!({
+            "enabled": enabled, "provider": "openai-compatible", "endpoint": model.base, "model": "m", "apiKey": "k",
+        })
+    };
+    let oidc = |enabled: bool| {
+        serde_json::json!({
+            "enabled": enabled, "issuer": provider.base, "clientId": CLIENT_ID, "clientSecret": CLIENT_SECRET,
+        })
+    };
+    let (leader, op) = (&leader, &op);
+    std::thread::scope(|scope| {
+        let save = |path: &'static str, body| scope.spawn(move || leader.put_as(op, path, body).1);
+        let agent_on = save("/api/settings/agent", agent(true));
+        let model_asked = model.asked();
+        let oidc_on = save("/api/settings/oidc", oidc(true));
+        let provider_asked = provider.asked();
+
+        let (status, saved) = leader.put_as(
+            op,
+            "/api/settings/sessions",
+            serde_json::json!({ "idleSeconds": 900, "absoluteSeconds": 28800 }),
+        );
+        assert_eq!(status, 200, "{saved}");
+        assert!(
+            !agent_on.is_finished(),
+            "the session save waited for the agent settings"
+        );
+        assert!(!oidc_on.is_finished(), "the session save waited for the OIDC settings");
+
+        // Another save of the same settings waits its turn.
+        let agent_off = save("/api/settings/agent", agent(false));
+        let oidc_off = save("/api/settings/oidc", oidc(false));
+        std::thread::sleep(STILL_WAITS);
+        assert!(!agent_off.is_finished(), "two saves of the agent settings ran at once");
+        assert!(!oidc_off.is_finished(), "two saves of the OIDC settings ran at once");
+
+        drop((model_asked, provider_asked));
+        for (on, off) in [(agent_on, agent_off), (oidc_on, oidc_off)] {
+            let (on, off) = (on.join().unwrap(), off.join().unwrap());
+            assert_eq!(on["ok"], false, "{on}");
+            assert_eq!(off["ok"], true, "{off}");
+        }
+    });
+}
+
 /// A pair that constrains itself is refused where it is written, and nothing is stored.
 #[test]
 fn an_idle_timeout_past_the_absolute_one_is_refused() {
@@ -2980,6 +3060,43 @@ fn the_openapi_file_is_what_a_leader_answers() {
     }
 }
 
+/// Every JSON request the API reference's OpenAPI file describes is refused if it has a field the leader does not know,
+/// so a script that misspells an optional field is told.
+#[test]
+fn a_request_with_an_unknown_field_is_refused() {
+    let leader = start("unknown-field");
+    let op = operator(&leader);
+    let account = serde_json::json!({ "displayName": "runs", "roles": ["administrator"] });
+    let (key, _) = key_for(&leader, &op, &key_account(&leader, &op, account));
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("website/src/lib/openapi.json");
+    let document: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    // The undo takes one of two bodies, so its refusal says what both are.
+    let refused = |why: &serde_json::Value| {
+        let why = why.as_str().unwrap_or_default();
+        why.contains("notAField") || why.contains("no other field")
+    };
+    let mut taken_anyway = Vec::new();
+    for (route, methods) in document["paths"].as_object().unwrap() {
+        for (method, operation) in methods.as_object().unwrap() {
+            if operation["requestBody"]["content"]["application/json"].is_null() {
+                continue;
+            }
+            let method = method.to_uppercase();
+            let operation = reference_operation(&method, route);
+            let mut body = operation["body"].clone();
+            let object = if body.is_array() { &mut body[0] } else { &mut body };
+            object["notAField"] = true.into();
+            let path = route.replace("{area}", "default").replace(['{', '}'], "");
+            let path = format!("{path}?{}", operation["query"].as_str().unwrap_or_default());
+            let (status, answer) = with_key(&leader, &key, &method, &path, Some(body));
+            if status != 422 || !refused(&answer["errors"][0]["message"]) {
+                taken_anyway.push(format!("{method} {route}: {status} {}", answer["errors"]));
+            }
+        }
+    }
+    assert!(taken_anyway.is_empty(), "{taken_anyway:#?}");
+}
+
 /// A change to how a source is judged is refused for a source or a worker group the fleet does not run, so a wrong name
 /// is not taken for a change that worked.
 #[test]
@@ -3014,6 +3131,24 @@ fn a_source_or_group_that_is_not_deployed_is_refused() {
         let (_, past) = leader.get_as(&op.session, &format!("{source}/past"));
         assert_eq!(past["preset"], "balanced", "nothing was kept for {area}");
     }
+}
+
+/// The counts of a worker group whose configuration has an error answer with the error, and not with zeros.
+#[test]
+fn stats_of_a_group_with_an_error_answer_with_the_error() {
+    let leader = start("stats-error");
+    let op = operator(&leader);
+    let (status, saved) = leader.put_as(
+        &op,
+        "/api/areas/default/sources-and-routes?branch=work",
+        serde_json::json!({ "sources": [{ "id": "k", "type": "kafka", "brokers": "", "topics": ["t"], "groupId": "g" }] }),
+    );
+    assert_eq!(status, 200, "{saved}");
+    let stats = "/api/areas/default/stats?kind=source&id=k&branch=work";
+    let (status, answer) = leader.get_as(&op.session, stats);
+    assert_eq!(status, 500, "{answer}");
+    let message = answer["errors"][0]["message"].as_str().unwrap();
+    assert!(message.contains(r#"source "k" has no `brokers`"#), "{message}");
 }
 
 /// A key whose last use cannot be written still works, and the failure is logged under `accounts`, with the other sign-in lines.
