@@ -3929,6 +3929,40 @@ mod tests {
         }
     }
 
+    /// A table for `record`, whose second column is a variant, that asks for its variants shredded when `asks`.
+    fn variant_table(record: &DataType, asks: bool) -> Table {
+        let features = json!(["variantType", "variantShredding"]);
+        table_with(record, &[], |action| {
+            if let Some(protocol) = action.get_mut("protocol") {
+                *protocol = json!({"minReaderVersion": 3, "minWriterVersion": 7,
+                                   "readerFeatures": features, "writerFeatures": features});
+            }
+            if let Some(metadata) = action.get_mut("metaData") {
+                let mut schema = StructType::parse(metadata["schemaString"].as_str().unwrap()).unwrap();
+                schema.fields[1].data_type = Type::Primitive(schema::VARIANT.to_string());
+                metadata["schemaString"] = json!(schema.to_json());
+                metadata["configuration"] = json!({"delta.enableVariantShredding": asks.to_string()});
+            }
+        })
+    }
+
+    #[test]
+    fn a_run_stops_only_when_another_writer_turns_off_the_tables_shredding() {
+        let record = st(&[("id", DataType::I64), ("doc", DataType::Variant)]);
+        for asked in [true, false] {
+            let table = variant_table(&record, asked);
+            let maintainer = maintainer(&table.open(&record, &[]).unwrap());
+            let mut fit = maintainer.read().unwrap();
+            let mut metadata = serde_json::to_value(&fit.snapshot.metadata).unwrap();
+            metadata["configuration"]["delta.enableVariantShredding"] = json!((!asked).to_string());
+            table.put(fit.snapshot.version + 1, &[json!({"metaData": metadata})]);
+
+            let advanced = fit.advance(&maintainer.log);
+
+            assert_eq!(advanced.is_err(), asked, "{advanced:?}");
+        }
+    }
+
     /// Another writer turns the table's shredding on and off between this writer's files. A file is shredded only while
     /// the table asks for it, and one written before a change is refused until the table is reopened. Compaction
     /// shreds as the table then asks, and every row holds the variant it was given.
@@ -3955,20 +3989,8 @@ mod tests {
         };
         crate::fuzz::run(1..101, |seed| {
             let mut rng = crate::fuzz::Rng::seeded(seed);
-            let features = json!(["variantType", "variantShredding"]);
             let mut asks = rng.chance(2);
-            let table = table_with(&record, &[], |action| {
-                if let Some(protocol) = action.get_mut("protocol") {
-                    *protocol = json!({"minReaderVersion": 3, "minWriterVersion": 7,
-                                       "readerFeatures": features, "writerFeatures": features});
-                }
-                if let Some(metadata) = action.get_mut("metaData") {
-                    let mut schema = StructType::parse(metadata["schemaString"].as_str().unwrap()).unwrap();
-                    schema.fields[1].data_type = Type::Primitive(schema::VARIANT.to_string());
-                    metadata["schemaString"] = json!(schema.to_json());
-                    metadata["configuration"] = json!({"delta.enableVariantShredding": asks.to_string()});
-                }
-            });
+            let table = variant_table(&record, asks);
             let mut committer = table.open(&record, &[]).unwrap();
             let mut given = BTreeMap::new();
             let mut write = |committer: &DeltaCommitter, rng: &mut crate::fuzz::Rng| {
