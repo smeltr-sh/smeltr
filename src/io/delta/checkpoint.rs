@@ -214,8 +214,8 @@ pub(crate) fn for_each_live(
 
 /// Calls `each` with every `RecordBatch` of the file actions, the columns `FILES`, of the newest checkpoint of
 /// `snapshot`: from each of its parts, Parquet or JSON, and, for a V2 checkpoint, from its sidecars, which list the
-/// actions its parts point to. An `add` that has its statistics only typed has them as JSON too. Err when a part or
-/// sidecar cannot be read, or `each` fails.
+/// actions its parts point to. An `add` that has its statistics only typed has them as JSON too. Returns an
+/// error if a part or sidecar cannot be read, or if `each` fails.
 pub(crate) fn for_each_file_batch(
     log: &Log,
     snapshot: &Snapshot,
