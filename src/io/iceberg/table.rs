@@ -454,6 +454,7 @@ const MOST_SHREDDED_COLUMNS: usize = 600;
 
 const FORMAT: &str = "write.format.default";
 const CODEC: &str = "write.parquet.compression-codec";
+const LEVEL: &str = "write.parquet.compression-level";
 const BLOOM_FILTER: &str = "write.parquet.bloom-filter-enabled.column.";
 const DICTIONARY: &str = "write.parquet.dict-encoding-enabled.column.";
 const STATISTICS: &str = "write.parquet.stats-enabled.column.";
@@ -464,7 +465,7 @@ impl WriteSettings {
         let property = |key: &str| properties.get(key).map(String::as_str);
         let positive = |key: &str| property(key).and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0);
         let path = |column: &str| ColumnPath::new(column.split('.').map(str::to_string).collect());
-        let level = property("write.parquet.compression-level").and_then(|v| v.parse().ok());
+        let level = property(LEVEL).and_then(|v| v.parse().ok());
         let codec = (property(CODEC).and_then(|name| codec(name, config.compression, level)))
             .unwrap_or_else(|| parquet::codec_of(config.compression, level));
         let max_bytes = positive("write.parquet.bloom-filter-max-bytes").unwrap_or(BLOOM_FILTER_MAX_BYTES);
@@ -594,6 +595,10 @@ fn create(
         // So that the catalog deletes the metadata files a commit leaves behind beyond the ones the table keeps.
         (DELETE_AFTER_COMMIT.to_string(), "true".to_string()),
     ]);
+    // lz4 takes no level, but its codec carries 0. Writing that 0 would turn compression off if the table's codec later
+    // became gzip.
+    let level = config.compression.level().filter(|&level| level > 0);
+    properties.extend(level.map(|level| (LEVEL.to_string(), level.to_string())));
     let created = catalog.create_table(
         &config.table.namespace,
         &config.table.name,
@@ -2743,6 +2748,36 @@ mod tests {
             ),
             "wh/t/data/host=a/ts_day=2026-10-11/f.parquet"
         );
+    }
+
+    #[test]
+    fn a_created_table_asks_for_the_destination_s_codec_and_level() {
+        use crate::io::settings::GzipLevel;
+        for (compression, codec, level) in [
+            (Compression::Zstd(1), "zstd", Some("1")),
+            (Compression::Zstd(19), "zstd", Some("19")),
+            (Compression::Gzip(GzipLevel::Zlib(6)), "gzip", Some("6")),
+            (Compression::Lz4(0), "lz4", None),
+            (Compression::Snappy, "snappy", None),
+            (Compression::None, "uncompressed", None),
+        ] {
+            let fake = Arc::new(Mutex::new(Fake::default()));
+            let url = serve(fake.clone());
+            let config = IcebergDestinationConfig {
+                compression,
+                ..config(&url, &[])
+            };
+            committer(
+                &url,
+                &config,
+                &st(&[("host", DataType::Str)]),
+                &Arc::new(InMemory::new()),
+            );
+
+            let properties = fake.lock().table.clone().unwrap().properties;
+            assert_eq!(properties.get(CODEC).map(String::as_str), Some(codec));
+            assert_eq!(properties.get(LEVEL).map(String::as_str), level, "{codec}");
+        }
     }
 
     #[test]
