@@ -47,7 +47,7 @@
             "prs": [1737, 1762, 1922]
           },
           {
-            "text": "If a Delta table uses liquid clustering, check before you upgrade that your workers have CPU to spare. Smeltr now sorts each file it writes to these tables in memory, by the table's clustering columns. This uses more CPU and produces smaller files. Keep maintain table on, or check that another tool compacts them. Before, the files were unsorted.",
+            "text": "If a Delta table uses liquid clustering, check before you upgrade that your workers have CPU to spare. Check that you have storage to spare too, because compaction can rewrite these tables' rows more than once. The replaced files stay in storage until orphan removal or a `VACUUM` deletes them. Smeltr now sorts each file it writes to these tables in memory, by the table's clustering columns. This uses more CPU and produces smaller files. Keep maintain table on, or check that another tool compacts them. Before, the files were unsorted.",
             "prs": [1916]
           },
           {
