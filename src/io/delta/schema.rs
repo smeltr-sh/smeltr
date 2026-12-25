@@ -459,8 +459,7 @@ pub(crate) fn typed_fields(snapshot: &Snapshot) -> Result<Vec<Field>, String> {
     let schema = StructType::of(&snapshot.protocol, &snapshot.metadata)?;
     let typed = |ty: &Type| match ty {
         Type::Primitive(p) => primitive_arrow(p).map(|arrow| match arrow {
-            // Arrow parses and writes a zone given by its name only with `chrono-tz`. The tests have that feature,
-            // through `delta_kernel`, and smeltr does not, so the tests would still pass if this were removed.
+            // Arrow parses and writes a zone given by its name only with `chrono-tz`.
             Arrow::Timestamp(unit, Some(_)) => Arrow::Timestamp(unit, Some("+00:00".into())),
             other => other,
         }),

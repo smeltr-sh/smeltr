@@ -2063,6 +2063,9 @@ pub(crate) mod tests {
         });
         let right = add_with("right", Some(&stats));
         create_typed(&log, &config, &[right, undated, cut_short, half_a_character]);
+        // Arrow reads a zone by its name in the tests, but not in smeltr.
+        let typed = format!("{:?}", schema::typed_fields(&load(&log)).unwrap());
+        assert!(typed.contains("+00:00") && !typed.contains("UTC"), "{typed}");
 
         let checkpoint = write(&log, &load(&log)).unwrap();
 
