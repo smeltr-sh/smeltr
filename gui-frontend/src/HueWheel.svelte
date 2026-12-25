@@ -74,7 +74,7 @@
   <div class="degrees">
     <Field
       required
-      label="degrees"
+      label="Degrees"
       help="Any hue. The three the app already uses are marked on the wheel."
     >
       <LimitedInput
