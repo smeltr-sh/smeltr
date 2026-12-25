@@ -315,8 +315,8 @@
       one file to the next, which can let a query engine skip whole files.
     </li>
     <li>
-      Put a text, number or time column first. Smeltr also sorts by <code>bytes</code> and
-      <code>bool</code> columns, but it records no lowest and highest value for them, so a query engine
+      Name only text, number and time columns. Smeltr also sorts by <code>bytes</code> and
+      <code>bool</code> columns, but it records no lowest or highest value for them, so a query engine
       cannot use those values to skip files.
     </li>
     <li>
