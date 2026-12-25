@@ -4801,7 +4801,7 @@ fn a_down_destination_does_not_keep_a_healthy_one_from_delivering() {
     while Instant::now() < filled {
         turn_of(&mut to_down, 1);
     }
-    wait_until("the healthy destination to deliver", Duration::from_secs(10), || {
+    wait_until("the healthy destination to deliver", Duration::from_secs(30), || {
         turn_of(&mut to_down, 1);
         turn_of(&mut to_up, 3);
         flowing.committed() == 3

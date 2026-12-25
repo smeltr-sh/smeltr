@@ -2017,6 +2017,10 @@ fn a_delivery_unit_answered_before_its_send_returns_is_answered_once() {
     assert!(completions_within(&mut h, SETTLED).is_empty(), "each answered once");
 }
 
+/// Long enough for a destination that is down to give back what it borrowed: the bank has it wait `WANTED_FOR`
+/// first.
+const GIVES_BACK: Duration = Duration::from_secs(30);
+
 /// A destination that is down gives back what it borrowed once another destination is refused room, and keeps what its
 /// reserve holds. Until then it keeps all of it.
 #[test]
@@ -2058,7 +2062,7 @@ fn a_down_destination_gives_back_what_another_waits_for() {
     );
 
     let mut given_up = Vec::new();
-    wait_until("the healthy destination to have room", timeout(), || {
+    wait_until("the healthy destination to have room", GIVES_BACK, || {
         let room = to_up.egress.try_take(&wants).unwrap();
         given_up.extend(to_down.acks.drain().into_iter().filter_map(|r| match r {
             Report::GivenUp { batch, rows } => Some((batch, rows)),
@@ -2103,13 +2107,13 @@ fn a_destination_that_throttles_everything_gives_back_what_another_waits_for() {
     for batch in 0..5 {
         hand(&mut to_throttled, batch, &[OutgoingRecord::new(&[0; ROW])]);
     }
-    for batch in throttling.outstanding() {
-        throttling.throttle_rows(batch, vec![0], timeout());
-    }
     let wants: Vec<OwnedRecord> = (0..3)
         .map(|_| OwnedRecord::from(&OutgoingRecord::new(&[1; ROW])))
         .collect();
-    wait_until("the other destination to have room", timeout(), || {
+    wait_until("the other destination to have room", GIVES_BACK, || {
+        for batch in throttling.outstanding() {
+            throttling.throttle_rows(batch, vec![0], timeout());
+        }
         to_up.egress.try_take(&wants).unwrap().is_some()
     });
     let given_up = to_throttled.acks.drain().into_iter();

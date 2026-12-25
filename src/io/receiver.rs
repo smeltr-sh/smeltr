@@ -3944,6 +3944,7 @@ mod tests {
         let (records, _) = records(1);
         let admitted = down.admit(records, BANK, remote(), None, false, charge);
         assert!(matches!(admitted, Admitted::Now));
+        down.account.went_down_long_ago();
         assert!(!down.account.wanted(true), "nobody was refused");
         let mut reading = healthy.account.growing_grant();
         assert!(!reading.try_grow(BANK / 2).unwrap());

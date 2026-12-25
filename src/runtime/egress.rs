@@ -1741,6 +1741,7 @@ mod tests {
         let (keeping, waiting) = (queue(100, &bank, 4), queue(100, &bank, 0));
         let mut unit = delivery_unit(&keeping, 24);
         assert!(waiting.try_take(&rows(4)).unwrap().is_none());
+        keeping.account.went_down_long_ago();
         assert!(keeping.account.wanted(true));
         keeping.release(&mut unit, &rows(4));
         assert_eq!(unit.grant.bytes(), 4);

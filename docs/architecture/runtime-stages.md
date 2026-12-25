@@ -232,13 +232,15 @@ meets the `Unprocessable` answer.
 
 A source or destination that is down gives back what it borrowed once another
 that is not down is refused room in the same bank or has a claim waiting there,
-and it keeps its reserve. So an outage never stops another source or destination
-for good. The exception is what a receiver's open connections have read and not
-yet queued: they keep it. A source is down while it is blocked by a destination
-that is down, or by records that a route holds or a destination refused. A
-source that waits for a slow destination keeps what it has, because that wait
-ends. A destination is down once it has failed or throttled, and taken no
-records, for its stall threshold. Its queue then stays within its reserve. An
+and it keeps its reserve. It gives back nothing until it has been down for
+`WANTED_FOR`. By then the others that the same outage stops are down too, and it
+gives back nothing for them. So an outage never stops another source or
+destination for good. The exception is what a receiver's open connections have
+read and not yet queued: they keep it. A source is down while it is blocked by a
+destination that is down, or by records that a route holds or a destination
+refused. A source that waits for a slow destination keeps what it has, because
+that wait ends. A destination is down once it has failed or throttled, and taken
+no records, for its stall threshold. Its queue then stays within its reserve. An
 empty queue still takes one delivery unit, whatever its size, to try the
 destination. Records that a destination has refused and kept for its stall
 threshold are given up too.

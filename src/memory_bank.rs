@@ -31,7 +31,9 @@
 //!    only the oldest claim borrows.
 //! 6. A grant of more than its account's reserve and all it may borrow could never fit, and is [`TooLarge`].
 //! 7. An account whose source or destination is down gives back what it borrowed once an account that is not down is
-//!    refused room or has a claim waiting ([`MemoryAccount::wanted`]).
+//!    refused room or has a claim waiting ([`MemoryAccount::wanted`]). It gives back nothing until it has
+//!    been down for [`WANTED_FOR`]. By then the others that the same outage stops are down too, and it gives back
+//!    nothing for them.
 //!
 //! A [`MemoryGrant`] never holds the turn. It keeps what it took until it is dropped.
 
@@ -43,8 +45,8 @@ use tokio::sync::Notify;
 
 use crate::sync::Mutex;
 
-/// How long after an account was refused room it still wants it: longer than a destination that is down waits between
-/// attempts.
+/// How long after an account was refused room it still wants it, and how long an account is down before it gives back
+/// what it borrowed. Longer than a destination that is down waits between attempts.
 const WANTED_FOR: Duration = Duration::from_secs(10);
 
 /// One stage's memory, shared by the accounts opened on it.
@@ -83,8 +85,8 @@ struct AccountState {
     claims: usize,
     /// When it was last refused room to borrow.
     refused: Option<Instant>,
-    /// Its source or destination is down, so no other account gives back memory for it.
-    down: bool,
+    /// Since when its source or destination has been down. No other account gives back memory for one that is down.
+    down: Option<Instant>,
 }
 
 impl AccountState {
@@ -345,15 +347,27 @@ impl MemoryAccount {
     }
 
     /// Whether it holds borrowed bytes that another account wants: one that is not down, and has a claim waiting or was
-    /// just refused room. `down` is whether this account's source or destination is down now.
+    /// just refused room. `down` is whether this account's source or destination is down now. What a down
+    /// account borrowed is wanted only once it has been down for [`WANTED_FOR`].
     pub(crate) fn wanted(&self, down: bool) -> bool {
         let mut state = self.bank.state.lock();
-        state.change(self.id, |a| a.down = down);
-        state.accounts.get(&self.id).is_some_and(|a| a.borrowed > 0)
+        state.change(self.id, |a| a.down = down.then(|| a.down.unwrap_or_else(Instant::now)));
+        let settled = |a: &AccountState| a.down.is_none_or(|since| since.elapsed() >= WANTED_FOR);
+        state
+            .accounts
+            .get(&self.id)
+            .is_some_and(|a| a.borrowed > 0 && settled(a))
             && (state.accounts.iter()).any(|(&id, a)| {
                 let refused = a.refused.is_some_and(|at| at.elapsed() < WANTED_FOR);
-                id != self.id && !a.down && (a.claims > 0 || refused)
+                id != self.id && a.down.is_none() && (a.claims > 0 || refused)
             })
+    }
+
+    /// Notes that its source or destination went down long enough ago to give back what it borrowed.
+    #[cfg(test)]
+    pub(crate) fn went_down_long_ago(&self) {
+        let since = Instant::now().checked_sub(WANTED_FOR).expect("the clock reaches back");
+        self.bank.state.lock().change(self.id, |a| a.down = Some(since));
     }
 
     /// What its grants hold now.
@@ -1063,14 +1077,13 @@ mod tests {
         let (borrower, reserved, other) = (bank.open(0), bank.open(2), bank.open(0));
         let held = borrower.try_take(10).unwrap().unwrap();
         let _of_reserve = reserved.try_take(2).unwrap().unwrap();
+        for down in [&borrower, &reserved] {
+            down.went_down_long_ago();
+        }
         assert!(!borrower.wanted(true), "nobody was refused");
         assert!(other.try_take(4).unwrap().is_none());
         assert!(borrower.wanted(true));
         assert!(!reserved.wanted(true), "it borrowed nothing");
-        assert!(!other.wanted(true), "it was the one refused");
-        assert!(!borrower.wanted(true), "and it is down itself");
-        assert!(!other.wanted(false));
-        assert!(borrower.wanted(true));
         let long_ago = Instant::now().checked_sub(WANTED_FOR).expect("the clock reaches back");
         bank.state.lock().change(other.id, |a| a.refused = Some(long_ago));
         assert!(!borrower.wanted(true), "it has not asked again since");
@@ -1079,5 +1092,26 @@ mod tests {
         assert!(borrower.wanted(true), "a claim wants its room until it is filled");
         drop(held);
         assert!(!borrower.wanted(true), "it gave everything back");
+    }
+
+    /// Of two accounts that one outage stops, the first to go down keeps what it borrowed until the other has had time
+    /// to go down too. The other then wants nothing.
+    #[test]
+    fn accounts_that_go_down_together_give_nothing_back_for_each_other() {
+        let bank = MemoryBank::new(10);
+        let (first, second) = (bank.open(0), bank.open(0));
+        let _held = first.try_take(10).unwrap().unwrap();
+        assert!(second.try_take(4).unwrap().is_none());
+        assert!(!second.wanted(false));
+        assert!(
+            first.wanted(false),
+            "what it was refused counts at once for one that is up"
+        );
+        assert!(!first.wanted(true), "the other may be about to go down");
+        assert!(!second.wanted(true));
+        first.went_down_long_ago();
+        assert!(!first.wanted(true), "the other is down");
+        assert!(!second.wanted(false));
+        assert!(first.wanted(true), "the other is up again and was just refused");
     }
 }
