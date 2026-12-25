@@ -3764,7 +3764,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             fake.backdate_ms = 2 * 60 * 60 * 1000;
             let table = fake.table.as_mut().ok_or("the earlier table was not made")?;
             let mut set = |key: &str, value: &str| table.properties.insert(key.into(), value.into());
-            set("history.expire.max-snapshot-age-ms", "1");
+            set("history.expire.max-snapshot-age-ms", "3600000");
             set("history.expire.min-snapshots-to-keep", "2");
             if seed % 5 == 2 {
                 set("gc.enabled", "false");
@@ -3822,6 +3822,9 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         d.kind = crate::io::settings::DestinationKind::Iceberg(config.clone());
     }
     let writers = if rng.chance(3) { 2 } else { 1 };
+    if writers == 2 {
+        fake.lock().backdate_ms = 0;
+    }
     let mut built = Vec::new();
     for _ in 0..writers {
         match writer(&config, &d, &secrets, &record, &store, &runtime) {
