@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 use serde_json::{Value, json};
 
 use super::dto::StallAfter;
-use super::fuzz_loader::{self, Fuzzed, Pool, Verdict, garbage_value, parse, random_text, random_value};
+use super::fuzz_loader::{self, Fuzzed, Pool, Verdict, garbage_value, parse, random_text, random_value, sets};
 use super::test_fixtures::example_json;
 use crate::fuzz::Rng;
 use crate::io::settings::{Compression, DestinationKind, KafkaService, SecretRef};
@@ -418,9 +418,9 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
         return Err(format!("brokers {:?} built protocol {protocol:?}", k.brokers));
     }
     // The credential the destination names is the one it signs in with; naming none is the host's identity.
-    let (mechanism, secret) = if case.dest.get("connectionString").is_some() {
+    let (mechanism, secret) = if sets(&case.dest, "connectionString") {
         ("PLAIN", Some("sasl.password"))
-    } else if case.dest.get("clientSecret").is_some() {
+    } else if sets(&case.dest, "clientSecret") {
         ("OAUTHBEARER", Some("sasl.oauthbearer.client.secret"))
     } else {
         ("OAUTHBEARER", None)
