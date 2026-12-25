@@ -30,7 +30,10 @@ use serde_json::{Map, Value, json};
 
 use super::checkpoint;
 use super::identity::{self, Identity, Sequences};
-use super::log::{Action, DomainMetadata, Format, Log, Metadata, Protocol, Snapshot, Txn, commit_name, line, uuid};
+use super::log::{
+    Action, DomainMetadata, Format, Log, Metadata, Protocol, Since, Snapshot, Txn, commit_name, compact_commits, line,
+    uuid,
+};
 use super::schema::{self, Defaulted, Mapping, StructField, StructType, Type, Variants};
 use super::source::{needs, supported};
 use super::unity::{Operation, UnityCatalog};
@@ -835,8 +838,7 @@ impl DeltaMaintainer {
         *fit = self.read()?;
         if checkpoint::due(&fit.snapshot) {
             fit.snapshot.checkpoint = Some(checkpoint::write(&self.log, &fit.snapshot)?);
-            // They are in the checkpoint now.
-            fit.snapshot.since.let_go();
+            fit.snapshot.since = Since::new(&self.log);
         }
         Ok(())
     }
@@ -862,6 +864,9 @@ impl Maintain for DeltaMaintainer {
             && let Err(why) = self.checkpoint(&mut fit)
         {
             tracing::warn!(name: "checkpoint_failed", target: "destinations", destination = subject, error = %why, version = fit.snapshot.version, "a Delta table could not be checkpointed, so its log is read whole until a checkpoint lands: the worker tries again at its next run");
+        }
+        if let Err(why) = compact_commits(&self.log, &mut fit.snapshot) {
+            tracing::warn!(name: "commits_not_compacted", target: "destinations", destination = subject, error = %why, "a Delta table's commits could not be compacted, so they are read one by one until its next checkpoint: the worker tries again at its next run");
         }
         if self.maintain_table && maintenance != Maintenance::EveryMinute {
             self.clean_and_compact(&mut fit, maintenance);
@@ -3234,6 +3239,51 @@ mod tests {
         commit(&mut committer);
         maintainer.maintain(Maintenance::EveryMinute, &memory);
         assert_eq!(checkpoints(&table), [3, 4, 6], "another writer wrote the one due");
+    }
+
+    #[test]
+    fn the_assigned_worker_compacts_each_ten_commits_after_the_checkpoint() {
+        let table = Table::new();
+        let mut committer = table.open(&st(&[("a", DataType::Str)]), &[]).unwrap();
+        let memory = crate::memory_bank::ample();
+        let mut kept = maintainer(&committer);
+        // Done even when the destination does not maintain the table.
+        kept.maintain_table = false;
+        let mut commit_through = |version: i64| {
+            while committer.snapshot.version < version {
+                committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
+            }
+        };
+        let compacted = || -> Vec<String> {
+            let names = table.names().into_iter();
+            names.filter(|name| name.contains("compacted")).collect()
+        };
+        let (first, second, after_checkpoint) = (
+            "00000000000000000000.00000000000000000009.compacted.json",
+            "00000000000000000010.00000000000000000019.compacted.json",
+            "00000000000000000101.00000000000000000110.compacted.json",
+        );
+
+        commit_through(8);
+        kept.maintain(Maintenance::EveryMinute, &memory);
+        assert_eq!(compacted(), [""; 0]);
+        commit_through(9);
+        kept.maintain(Maintenance::EveryMinute, &memory);
+        assert_eq!(compacted(), [first]);
+
+        // One that starts maintaining the table later goes on from there.
+        commit_through(23);
+        let mut later = maintainer(&table.open(&st(&[("a", DataType::Str)]), &[]).unwrap());
+        later.maintain(Maintenance::EveryMinute, &memory);
+        kept.maintain(Maintenance::EveryMinute, &memory);
+        assert_eq!(compacted(), [first, second]);
+
+        commit_through(100);
+        kept.maintain(Maintenance::EveryMinute, &memory);
+        assert_eq!(compacted(), [first, second], "the checkpoint holds the rest");
+        commit_through(111);
+        kept.maintain(Maintenance::EveryMinute, &memory);
+        assert_eq!(compacted(), [first, second, after_checkpoint]);
     }
 
     #[test]
