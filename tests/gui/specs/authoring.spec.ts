@@ -6641,6 +6641,54 @@ test("a pipeline's columns drag, and keep their width", async ({ admin, api, lea
   expect(end!.width).toBeGreaterThanOrEqual(200);
 });
 
+// The editor warns about text too long for Elasticsearch to index once a route sends the pipeline to a destination that
+// creates data streams.
+test('a pipeline whose data stream would not find long text is told which field to map', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  const pipeline = {
+    id: 'app',
+    name: 'app',
+    steps: [
+      {
+        type: 'eval',
+        id: 'e',
+        assignments: [{ target: '["@timestamp"]', expr: 'now()' }],
+      },
+    ],
+  };
+  await api.put(`/api/areas/shared/pipelines/app${ON}`, pipeline);
+  await api.put(`/api/areas/shared/samples/app${ON}`, {
+    id: 'app',
+    name: 'app',
+    ...pasted([{ _raw: 'stack trace '.repeat(100) }]),
+  });
+  const warning = admin.getByText('Choose an Elasticsearch type');
+  await goto(admin, leader, '#/build/pipelines/app/for/app');
+  await expect(admin.getByText('stack trace').first()).toBeVisible();
+  await expect(warning, 'no route sends it to Elasticsearch').toHaveCount(0);
+
+  await api.put(`/api/areas/shared/destinations${ON}`, [
+    {
+      id: 'es',
+      type: 'elasticsearch',
+      url: 'https://es.internal:9200',
+      defaultIndex: 'logs-app-prod',
+      autoCreate: true,
+    },
+  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [{ id: 'k', type: 'kafka', brokers: '127.0.0.1:9', topics: ['a'], groupId: 'g' }],
+    routes: [{ id: 'k', source: 'k', pipeline: 'app', deliver: [{ to: ['es'] }] }],
+  });
+  await admin.reload();
+  await expect(warning).toContainText('_raw');
+  await warning.scrollIntoViewIfNeeded();
+  await admin.screenshot({ path: test.info().outputPath('long-text-warning.png') });
+});
+
 // The fields whose sampled values people search for one exact value are offered as bloom filters, where the pipeline
 // reaches a destination that writes them.
 test('a pipeline that reaches Iceberg is offered bloom filters, which Add writes', async ({

@@ -468,6 +468,11 @@ differ. A field that few records have does not qualify. **Add** writes the list
 in an eval step, where the author edits it. A pipeline that sets the list, even
 to an empty one, gets no suggestion.
 
+Where a pipeline reaches an Elasticsearch destination with auto-create on, the
+box warns about each text field that has a value in the sample too long to
+search with smeltr's default type. A field with an Elasticsearch type in a
+schema that the pipeline produces gets no warning.
+
 ## Lists
 
 A page of configured objects is one list of them, built for hundreds: a

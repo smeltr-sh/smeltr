@@ -2463,6 +2463,8 @@ export interface PreviewResult {
   missing?: MissingField[];
   /** The fields the rows show to be worth a bloom filter. Absent where the pipeline sets its own. */
   bloom_filters?: string[];
+  /** The text fields with no Elasticsearch type in a schema that have a value in the rows too long to search there. */
+  long_text?: string[];
   /** Answers `PreviewRequest.asSample`. */
   as_sample?: CaptureBatchDto;
 }
@@ -5166,6 +5168,8 @@ export type ConnectionsResponse = {
   drawnIn: string[];
   /** Whether any destination in `downstream` is an Iceberg one. */
   iceberg: boolean;
+  /** Whether any destination in `downstream` creates Elasticsearch data streams. */
+  dataStreams: boolean;
 };
 
 /** The section of an area's path that holds each kind of object. */
