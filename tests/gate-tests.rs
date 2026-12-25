@@ -2447,6 +2447,25 @@ fn a_refused_sign_in_records_a_bounded_subject() {
     assert!(refused.iter().all(|line| line["address"] == "127.0.0.1"), "{refused:?}");
 }
 
+/// A script that misspells a field of a preset request hears of it, and nothing it sent is kept.
+#[test]
+fn a_misspelled_preset_field_is_refused() {
+    let leader = start("misspelled-preset");
+    let op = operator(&leader);
+    let path = "/api/areas/default/sources/events/preset";
+    for (body, wrong) in [
+        (serde_json::json!({ "row": "fast" }), "row"),
+        (serde_json::json!({ "rows": "fast", "sender": "quiet" }), "sender"),
+    ] {
+        let (status, answer) = leader.put_as(&op, path, body);
+        assert_eq!(status, 422, "{answer}");
+        let message = answer["errors"][0]["message"].as_str().unwrap();
+        assert!(message.contains(&format!("unknown field `{wrong}`")), "{message}");
+    }
+    let kept = leader.get_as(&op.session, "/api/areas/default/sources/events/past").1;
+    assert_eq!(kept["preset"], "balanced", "{kept}");
+}
+
 /// An origin carrying a path or a query can never equal what a browser sends, so accepting it would leave every
 /// login refused with nothing saying why.
 #[test]
