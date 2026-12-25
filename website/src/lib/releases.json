@@ -353,6 +353,10 @@
             "prs": [1707]
           },
           {
+            "text": "An Iceberg destination now commits faster, so commits to a table that many workers write to collide less often. The biggest gain is in a commit that merges the table's small manifests. By default, that happens once there are 100. The destination now reads those manifests at the same time, not one at a time.",
+            "prs": [1955]
+          },
+          {
             "text": "You can now upgrade an Iceberg table to format version 3 while a destination is writing to it. Before, its commits could keep failing until the worker restarted.",
             "prs": [1705, 1707]
           },
