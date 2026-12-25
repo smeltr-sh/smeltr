@@ -1311,17 +1311,27 @@ impl Gen {
             .collect();
         let n = 1 + self.rng.below(3);
         let mut out = Vec::new();
+        // Each new field, with the type it has once the write is done. Until then a read of one, its own value's
+        // included, is of a key the record may hold: a variant.
+        let mut new = Vec::new();
         for _ in 0..n {
-            let id = match of.is_empty() || (top && self.rng.chance(3)) {
+            let (id, ty) = match of.is_empty() || (top && self.rng.chance(3)) {
                 true if top => {
                     let ty = self.ty();
-                    self.field(format!("f{}", self.bindings.len()), ty)
+                    let id = self.field(format!("f{}", self.bindings.len()), DataType::Variant);
+                    new.push((id, ty.clone()));
+                    (id, ty)
                 }
                 true => break,
-                false => of.remove(self.rng.below(of.len())),
+                false => {
+                    let id = of.remove(self.rng.below(of.len()));
+                    (id, self.bindings[id].ty.clone())
+                }
             };
-            let ty = self.bindings[id].ty.clone();
             out.push((Some(self.bindings[id].name.clone()), self.expr(&ty, 1)));
+        }
+        for (id, ty) in new {
+            self.bindings[id].ty = ty;
         }
         out
     }
@@ -2499,6 +2509,7 @@ const CONSTRUCTS: &[&str] = &[
     "assign object",
     "assign record",
     "replace record",
+    "field from itself",
     "convert key",
     "typed write",
     "convert",
@@ -2527,6 +2538,8 @@ fn covers(p: &Program) -> BTreeSet<String> {
     for form in &p.forms {
         form_covers(form, &mut out);
     }
+    // The names written so far that may hold a variant.
+    let mut written: BTreeSet<&str> = BTreeSet::new();
     for step in &p.steps {
         each(step, &mut |n| {
             if let Node::S(S::Parse(p)) = n {
@@ -2539,6 +2552,21 @@ fn covers(p: &Program) -> BTreeSet<String> {
                 if p.skip && p.rebuild {
                     out.insert("parse rebuild".into());
                 }
+            }
+            match n {
+                Node::S(S::Assign(id, _) | S::Move(_, id)) => {
+                    written.insert(&p.bindings[*id].name);
+                }
+                Node::S(S::Merge(None, E::Obj(entries)) | S::Replace(E::Obj(entries))) => {
+                    for (k, v) in entries.iter().filter_map(|(k, v)| Some((k.as_ref()?, v))) {
+                        let itself = matches!(v, E::Var(id)
+                            if p.bindings[*id].name == *k && p.bindings[*id].ty == DataType::Variant);
+                        if written.insert(k) && itself {
+                            out.insert("field from itself".into());
+                        }
+                    }
+                }
+                _ => {}
             }
             let name: String = match n {
                 Node::S(S::Assign(_, E::Lit(l))) if l == "null" => "null write".into(),
