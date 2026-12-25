@@ -994,11 +994,12 @@ mod tests {
         }
     }
 
-    /// A step can list a field that a later step makes, which only the whole pipeline's record can be checked for.
+    /// A step can list a field that a later step makes, or one whose type a later step changes. Such a field can be
+    /// checked only against the whole pipeline's record.
     #[test]
     fn a_preview_that_stops_early_takes_a_listed_field_that_is_not_made_yet() {
         let config = r#"{"version":1,"sources":[],"destinations":[],"routes":[],"pipelines":[{"id":"p","name":"p",
-            "steps":[{"id":"c","type":"code","body":"__destination.bloomFilters = [\"later\"];"}]}]}"#;
+            "steps":[{"id":"c","type":"code","body":"list = [1]; __destination.bloomFilters = [\"later\"]; __destination.sortOrder = [\"list\"];"}]}]}"#;
         for (stops_early, stage) in [(false, Some("compile")), (true, None)] {
             let previewed = super::run_preview(
                 super::PreviewRequest {
@@ -1018,6 +1019,7 @@ mod tests {
                 &Default::default(),
             );
             assert_eq!(previewed.stage, stage, "{:?}", previewed.errors);
+            assert!(previewed.delta_warnings.is_empty());
         }
     }
 
