@@ -605,6 +605,8 @@ const RESET_ARRIVED: Duration = Duration::from_millis(200);
 /// the body unread resets it, and a reset discards the refusal on Windows.
 pub fn refused_before_its_body(at: SocketAddr, tls: Option<Arc<rustls::ClientConfig>>, head: &str) -> String {
     let mut tcp = TcpStream::connect(at).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    tcp.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
     let mut over: Box<dyn ReadWrite> = match tls {
         None => Box::new(tcp.try_clone().unwrap()),
         Some(config) => {
