@@ -34,9 +34,9 @@ use arrow_array::{
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType as Arrow, Fields};
-use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{ObjectStore, PutMode, PutPayload};
+use tokio_util::bytes::Bytes;
 
 use super::tests::{Table, str_col};
 use super::*;
@@ -60,8 +60,10 @@ const SEEDS: std::ops::Range<u64> = 1..1201;
 const COVERED: &[&str] = &[
     "read back by delta_kernel",
     "rows read back by delta_kernel",
+    "deletion vector read back by delta_kernel",
     "another writer's table refused by delta_kernel",
     "far partition year refused by delta_kernel",
+    "names that differ in case refused by delta_kernel",
     "type null",
     "type bool",
     "type i64",
@@ -2737,7 +2739,7 @@ impl Run {
                 let mut bytes = vec![1];
                 bytes.extend((vector.len() as u32).to_be_bytes());
                 bytes.extend(&vector);
-                bytes.extend([0; 4]);
+                bytes.extend(crc32fast::hash(&vector).to_be_bytes());
                 let name = format!("dv-{}.bin", crate::io::objects::object_id());
                 let key = Path::from(format!("tbl/{name}"));
                 let put = (self.table.store.inner).put_opts(&key, PutPayload::from(bytes), PutMode::Create.into());
@@ -3586,15 +3588,15 @@ impl Run {
     /// Delta's own reader reads the table as the commits leave it, through its newest checkpoint and from the commits
     /// alone. It may refuse the table only at or after a commit that another writer made.
     fn read_back(&self, snapshot: &Snapshot, replayed: &Replay) -> Result<(), String> {
-        let from_commits = self.without_checkpoints()?;
-        let through_checkpoint = self.table.store.inner.clone();
+        let through_checkpoint = self.table.store.objects();
+        let from_commits = self.without_checkpoints(&through_checkpoint);
         for (how, store) in [
-            ("through its checkpoint", through_checkpoint),
-            ("from its commits", from_commits.clone()),
+            ("through its checkpoint", &through_checkpoint),
+            ("from its commits", &from_commits),
         ] {
             let read = match delta_read_back::read(store, "s3://b/tbl/", snapshot.version) {
                 Ok(read) => read,
-                Err(why) => return self.refused_by_delta(from_commits, snapshot.version, &why),
+                Err(why) => return self.refused_by_delta(&from_commits, snapshot.version, &why),
             };
             let err = |why: String| format!("delta_kernel reads the table {how}, and {why}");
             let schema: Value = serde_json::from_str(&snapshot.metadata.schema_string).unwrap();
@@ -3634,51 +3636,49 @@ impl Run {
             if !rows.is_empty() {
                 reach("rows read back by delta_kernel");
             }
+            if replayed.files.iter().any(|(key, (add, _))| *add && key.contains('\0')) {
+                reach("deletion vector read back by delta_kernel");
+            }
         }
         Ok(())
     }
 
-    /// The bucket with every commit the log ever had, and no checkpoint.
-    fn without_checkpoints(&self) -> Result<Arc<InMemory>, String> {
-        use futures_util::TryStreamExt;
-        use object_store::ObjectStoreExt;
-        let (from, to) = (&self.table.store.inner, Arc::new(InMemory::new()));
-        let copied = self.table.runtime.block_on(async {
-            let held: Vec<_> = from.list(None).try_collect().await?;
-            for file in held.iter().filter(|f| !f.location.as_ref().contains("_delta_log/")) {
-                let bytes = from.get(&file.location).await?.bytes().await?;
-                to.put(&file.location, bytes.into()).await?;
-            }
-            for (version, bytes) in &self.history {
-                let commit = Path::from(format!("tbl/_delta_log/{}", commit_name(*version)));
-                to.put(&commit, bytes.clone().into()).await?;
-            }
-            Ok::<_, object_store::Error>(())
+    /// The table's files in `objects`, with every commit the log ever had and no checkpoint.
+    fn without_checkpoints(&self, objects: &BTreeMap<String, Bytes>) -> BTreeMap<String, Bytes> {
+        let files = (objects.iter())
+            .filter(|(key, _)| !key.contains("_delta_log/"))
+            .map(|(key, bytes)| (key.clone(), bytes.clone()));
+        let commits = (self.history.iter()).map(|(version, bytes)| {
+            (
+                format!("tbl/_delta_log/{}", commit_name(*version)),
+                Bytes::from(bytes.clone()),
+            )
         });
-        copied.map_err(|e| e.to_string())?;
-        Ok(to)
+        files.chain(commits).collect()
     }
 
-    /// Err when the first version `delta_kernel` refuses is one this writer committed.
-    fn refused_by_delta(&self, commits: Arc<InMemory>, latest: i64, why: &str) -> Result<(), String> {
-        for version in 0..=latest {
-            let Err(first) = delta_read_back::read(commits.clone(), "s3://b/tbl/", version) else {
-                continue;
-            };
-            let commit = String::from_utf8_lossy(&self.history[&version]);
-            if version == 0 || commit.contains(&format!(r#""engineInfo":"{OTHER}""#)) {
-                reach("another writer's table refused by delta_kernel");
-                return Ok(());
-            }
-            if delta_read_back::far_year(&first) {
-                reach("far partition year refused by delta_kernel");
-                return Ok(());
-            }
-            return Err(format!("delta_kernel refuses this writer's commit {version}: {first}"));
-        }
-        Err(format!(
-            "delta_kernel reads the commits, and not the newest checkpoint: {why}"
-        ))
+    /// Err unless `delta_kernel` refuses the table for a reason known here: a gap in `delta_kernel`, or something
+    /// another writer did that the Delta protocol does not allow.
+    fn refused_by_delta(&self, commits: &BTreeMap<String, Bytes>, latest: i64, why: &str) -> Result<(), String> {
+        // The versions after the last one that `delta_kernel` reads. The oldest is the commit it refuses.
+        let blamed = (0..=latest).rev().map_while(|version| {
+            let refusal = delta_read_back::read(commits, "s3://b/tbl/", version).err()?;
+            Some((version, refusal))
+        });
+        let Some((version, first)) = blamed.last() else {
+            return Err(format!(
+                "delta_kernel reads the commits, and not the newest checkpoint: {why}"
+            ));
+        };
+        let commit = String::from_utf8_lossy(&self.history[&version]);
+        let ours = version != 0 && !commit.contains(&format!(r#""engineInfo":"{OTHER}""#));
+        reach(match () {
+            _ if delta_read_back::far_year(&first) => "far partition year refused by delta_kernel",
+            _ if delta_read_back::names_differ_in_case(&first) => "names that differ in case refused by delta_kernel",
+            _ if !ours && delta_read_back::not_allowed(&first) => "another writer's table refused by delta_kernel",
+            _ => return Err(format!("delta_kernel refuses commit {version}: {first}")),
+        });
+        Ok(())
     }
 
     /// Every row of the table's live files, each as its columns' JSON, in order.
@@ -3708,31 +3708,20 @@ impl Run {
                     .await
             });
             let bytes = bytes.map_err(|e| format!("{path}: {e}"))?;
-            let batches = ParquetRecordBatchReaderBuilder::try_new(bytes)
-                .and_then(|b| b.build())
-                .map_err(|e| format!("{path}: {e}"))?;
             let mut kept = Vec::new();
-            for batch in batches {
-                let batch = batch.map_err(|e| format!("{path}: {e}"))?;
-                let mut held = vec![Map::new(); batch.num_rows()];
+            for held in delta_read_back::file_rows(bytes).map_err(|e| format!("{path}: {e}"))? {
+                let mut row = Map::new();
                 for field in &schema.fields {
+                    let name = field.physical_name();
                     if snapshot.metadata.partition_columns.contains(&field.name) {
-                        let text = add["partitionValues"][field.physical_name()]
-                            .as_str()
-                            .unwrap_or_default();
-                        let value = partition_json(&field.data_type, text);
-                        held.iter_mut()
-                            .for_each(|row| drop(row.insert(field.name.clone(), value.clone())));
-                    } else if let Some(column) = batch.column_by_name(field.physical_name()) {
-                        for (row, value) in held.iter_mut().zip(checkpoint::to_json(column)?) {
-                            row.insert(
-                                field.name.clone(),
-                                as_read(&value, &field.data_type, StructField::physical_name),
-                            );
-                        }
+                        let text = add["partitionValues"][name].as_str().unwrap_or_default();
+                        row.insert(field.name.clone(), partition_json(&field.data_type, text));
+                    } else if let Some(value) = held.get(name) {
+                        let value = as_read(value, &field.data_type, StructField::physical_name);
+                        row.insert(field.name.clone(), value);
                     }
                 }
-                kept.extend(held);
+                kept.push(row);
             }
             // The file with a deletion vector is another writer's, whose rows are all alike.
             kept.truncate(kept.len() - add["deletionVector"]["cardinality"].as_u64().unwrap_or(0) as usize);
@@ -3744,19 +3733,15 @@ impl Run {
 }
 
 /// The rows `delta_kernel` read from the table with `schema`, as [`Run::rows`] gives them.
-fn kernel_rows(batches: &[RecordBatch], schema: &StructType) -> Result<Vec<String>, String> {
+fn kernel_rows(read: &[Map<String, Value>], schema: &StructType) -> Result<Vec<String>, String> {
     let mut rows = Vec::new();
-    for batch in batches {
-        let mut held = vec![Map::new(); batch.num_rows()];
+    for row in read {
+        let mut held = Map::new();
         for field in &schema.fields {
-            let column = batch
-                .column_by_name(&field.name)
-                .ok_or_else(|| format!("delta_kernel reads no {}", field.name))?;
-            for (row, value) in held.iter_mut().zip(checkpoint::to_json(column)?) {
-                row.insert(field.name.clone(), as_read(&value, &field.data_type, |f| &f.name));
-            }
+            let value = (row.get(&field.name)).ok_or_else(|| format!("delta_kernel reads no {}", field.name))?;
+            held.insert(field.name.clone(), as_read(value, &field.data_type, |f| &f.name));
         }
-        rows.extend(held.into_iter().map(row_text));
+        rows.push(row_text(held));
     }
     rows.sort();
     Ok(rows)
@@ -3794,8 +3779,16 @@ fn as_read(value: &Value, t: &schema::Type, name: fn(&StructField) -> &str) -> V
 /// `value` of the type `p`, one JSON for each value.
 fn primitive_as_read(p: &str, value: &Value) -> Value {
     match (p, value) {
-        // A 32-bit float's JSON differs from that of the same value as a 64-bit float.
-        ("float" | "double", Value::Number(n)) => json!(n.as_f64().unwrap_or_default() as f32),
+        // A 32-bit float's JSON is the shortest text that reads as it, and differs from that of the same value as a
+        // 64-bit float: a number with such a text is taken as the 32-bit float a file had before its column widened.
+        ("float" | "double", Value::Number(n)) => {
+            let (wide, narrow) = (n.as_f64().unwrap_or_default(), n.as_f64().unwrap_or_default() as f32);
+            json!(if narrow.to_string() == wide.to_string() {
+                f64::from(narrow)
+            } else {
+                wide
+            })
+        }
         ("timestamp" | "timestamp_ntz", Value::String(text)) => {
             let time = text.trim_end_matches('Z').replace(' ', "T");
             match time.split_once('.') {
