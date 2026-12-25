@@ -769,7 +769,7 @@ pub(crate) fn name_mapping(
     let mut mapping: Vec<MappedField> = serde_json::from_str(properties.get(NAME_MAPPING)?)
         .inspect_err(|why| {
             tracing::warn!(name: "name_mapping_not_read", target: "destinations", table, %why,
-                "the table's name mapping does not parse, so the columns added are left out of it");
+                "the table's name mapping does not parse, so added columns are excluded");
         })
         .ok()?;
     map_added(&mut mapping, evolution.schema.held(), last);
