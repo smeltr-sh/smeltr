@@ -109,6 +109,10 @@
           {
             "text": "Log filters on the `source_poll_failed` or `source_poll_recovered` type: a source's failed read is now logged as `source_error`, and its end as `source_error_cleared`. Update filters and searches that match the old types. Lines logged before the upgrade keep the old types, so a filter that spans the upgrade needs both.",
             "prs": [1728]
+          },
+          {
+            "text": "Azure Event Hubs sources and destinations: before you upgrade, check that no `namespace` contains `@`.",
+            "prs": [1913]
           }
         ]
       },
