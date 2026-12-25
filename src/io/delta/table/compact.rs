@@ -3,6 +3,10 @@
 //! group becomes one file, or several when one file would pass twice the target file size. A row keeps its row id and
 //! commit version when the table tracks rows: the new file has them in the table's materialized columns.
 //!
+//! In a table with a sort order (`sort`), files tagged with that order are merged, and any others are sorted, in groups
+//! of their own. A new file is tagged only when its rows came out in order, so a file whose tag is false costs its new
+//! file the tag, and no row.
+//!
 //! Groups are committed together, their new files in place of the files they replace, as data the table already had
 //! (`dataChange` false). Before each commit the log is read since the checkpoint, and a group another writer removed or
 //! gave a deletion vector meanwhile is left as it is; the file written for it is an orphan file, which orphan-file

@@ -59,7 +59,7 @@ pub(crate) fn log_asked(destination: &str, table: &str, columns: &[String], aske
         }
         Ok(Asked::Had) => {}
         Ok(Asked::Kept) => {
-            tracing::warn!(name: "sort_order_kept", target: "destinations", destination, table, columns = ?columns, "a table was not given this sort order, because it already has one or evolve schema is off")
+            tracing::warn!(name: "sort_order_kept", target: "destinations", destination, table, columns = ?columns, "a table was not given this sort order, because it already has one, it is clustered, or evolve schema is off")
         }
         Err(why) => {
             tracing::warn!(name: "sort_order_not_set", target: "destinations", destination, table, columns = ?columns, error = %why, "a table could not be given a sort order, so its new files are written unsorted; the destination tries again when it next opens the table")

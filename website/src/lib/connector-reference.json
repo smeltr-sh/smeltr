@@ -8105,7 +8105,7 @@
             "type": "bool",
             "default": true,
             "examples": [false],
-            "what": "Whether a column is added to the table for each field of the record that the table lacks. With `false`, the destination never changes the table's columns: it refuses to start while the record has a field the table lacks, and under `otherKeys` `each` refuses a row whose key the table has no column for."
+            "what": "Whether a column is added to the table for each field of the record that the table lacks. With `false`, the destination never changes the table's columns: it refuses to start while the record has a field the table lacks, and under `otherKeys` `each` refuses a row whose key the table has no column for. When on, it also sets the [sort order](/docs/destinations/delta#sort-order) that records name if the table has none."
           },
           {
             "name": "maintainTable",
@@ -8119,7 +8119,7 @@
             "type": "size",
             "absent": "the size of the worker's memory for table maintenance, up to 16 GiB",
             "examples": ["8 GiB"],
-            "what": "This has no effect on a table without a sort order, or when `maintainTable` is off. Raise this so that queries that filter on a table's sort order can skip more files. Table maintenance aims to merge this much sorted data at a time. It merges less when memory runs short. A value below the table's target file size counts as the target file size."
+            "what": "This has no effect on a table without a [sort order](/docs/destinations/delta#sort-order), or when `maintainTable` is off. Raise this so that queries that filter on a table's sort order can skip more files. Table maintenance aims to merge this much sorted data at a time. It merges less when memory runs short. A value below the table's target file size counts as the target file size."
           },
           {
             "name": "accessKeyId",
@@ -8301,7 +8301,7 @@
             "what": "The longest time records wait before they are committed to the table, in seconds. Each commit is an entry of the table's log; records are acknowledged only once committed, so a source is held open up to this long. 5 to 3600."
           }
         ],
-        "reads": ["__destination.table"],
+        "reads": ["__destination.table", "__destination.sortOrder"],
         "form": [
           {
             "settings": [

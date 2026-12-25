@@ -619,6 +619,8 @@ impl DeltaCommitter {
         if columns.is_empty() {
             return Ok(Asked::Had);
         }
+        // Another writer may have given the table an order, or removed it, since the last commit.
+        self.advance()?;
         let paths = sort::paths(columns, &self.schema)?;
         let evolves = self.config.changes.evolve_schema;
         let changed = change(&self.log, &mut self.snapshot, "the sort order", |table| {
@@ -4537,6 +4539,20 @@ mod tests {
         assert_eq!(asked(&mut committer, &["a"]), ["sort_order_kept"]);
         assert!(table.commit(1).is_none());
         assert!(committer.order.applied().is_none());
+    }
+
+    /// The way to change a table's order: another writer removes the property, and the rows then name another order.
+    #[test]
+    fn a_table_whose_sort_order_was_removed_takes_the_next_its_rows_name() {
+        let table = Table::new();
+        let record = st(&[("a", DataType::Str), ("b", DataType::Str)]);
+        let mut committer = table.open_as(&record, &sorted_config(&[], &["a"])).unwrap();
+        let mut metadata = committer.snapshot.metadata.clone();
+        metadata.configuration.remove("smeltr.sortOrder");
+        table.put(1, &[json!({"metaData": metadata})]);
+        assert_eq!(asked(&mut committer, &["b"]), ["sort_order_set"]);
+        assert_eq!(configuration(&committer), json!({"smeltr.sortOrder": r#"[["b"]]"#}));
+        assert_eq!(committer.order.keys[0].names, ["b"]);
     }
 
     /// The order may come from rows of another record type than the one the table is created for.

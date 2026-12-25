@@ -37,6 +37,8 @@ use std::time::Duration;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, Int64Type};
 use arrow_array::{Array, RecordBatch};
+use arrow_row::{RowConverter, SortField};
+use arrow_schema::SortOptions;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{Map, Value, json};
 use smeltr::io::parquet::Columns;
@@ -46,7 +48,7 @@ use smeltr::io::settings::{
     TableChanges, UnityCatalogTable,
 };
 use smeltr::io::table::Maintenance;
-use smeltr::io::{Destination, OwnedRecord};
+use smeltr::io::{Destination, ListedColumns, OwnedRecord};
 use tokio_util::bytes::Bytes;
 
 const BUCKET: &str = "delta-live";
@@ -318,6 +320,8 @@ struct Case {
     maintain_table: bool,
     /// Whether another writer, once the writers are done, sets the table to keep no removed file and no log entry.
     keep_nothing: bool,
+    /// The columns the rows name to sort the table by; none when it is empty.
+    order: Vec<String>,
     writers: Vec<Vec<Batch>>,
     /// Each row's partition values by its id, in `partition_by`'s order.
     rows: BTreeMap<i64, Vec<Option<String>>>,
@@ -341,7 +345,7 @@ impl Case {
         format!(
             "fields [{}], partitionBy {:?}, unity {}, {:?}, maxObjectBytes {}, fileInterval {:?}, \
              checkpointInterval {:?}, identity {:?}, inCommitTimestamps {}, not nullable {:?}, maintain {}, keep nothing {}, \
-             batches {writers:?}",
+             sort order {:?}, batches {writers:?}",
             fields.join("; "),
             self.partition_by,
             self.unity,
@@ -353,13 +357,14 @@ impl Case {
             self.in_commit_timestamps,
             self.not_nullable,
             self.maintain_table,
-            self.keep_nothing
+            self.keep_nothing,
+            self.order
         )
     }
 }
 
 /// The case of `seed`. Every eighth is big, since each costs a dozen megabytes.
-fn case(seed: u64, rng: &mut Rng, coverage: &mut Coverage) -> Case {
+fn case(seed: u64, rng: &mut Rng, orders: &mut Rng, coverage: &mut Coverage) -> Case {
     // A big case writes files past a multipart part; a wide one rolls files at their size.
     let size = if seed.is_multiple_of(8) {
         "big"
@@ -565,7 +570,17 @@ fn case(seed: u64, rng: &mut Rng, coverage: &mut Coverage) -> Case {
             }
         }
     }
+    let mut order = Vec::new();
+    if orders.chance(2) {
+        for (name, t) in &fields {
+            if (t.partitionable() || matches!(t, Ty::Double)) && order.len() < 2 && orders.chance(2) {
+                order.push(name.clone());
+            }
+        }
+    }
+    coverage.reach(format!("sort order of {}", order.len()));
     Case {
+        order,
         fields,
         partition_by,
         unity,
@@ -591,6 +606,8 @@ struct Seen {
     multipart: bool,
     rolled: bool,
     compacted: bool,
+    /// A file of several rows is in the table's sort order.
+    sorted: bool,
     cleaned: bool,
     orphans_removed: bool,
     /// The log's last version.
@@ -665,6 +682,10 @@ fn live_generated_tables_hold_every_row_once_in_a_consistent_log() {
                 "keep the defaults",
                 "file interval short",
                 "files compacted",
+                "sort order of 0",
+                "sort order of 1",
+                "sort order of 2",
+                "file in the sort order",
                 "log cleaned",
                 "orphans removed",
             ]
@@ -672,7 +693,9 @@ fn live_generated_tables_hold_every_row_once_in_a_consistent_log() {
         );
         fuzz::run(SEEDS, |seed| {
             let mut rng = Rng::seeded(seed);
-            let case = case(seed, &mut rng, &mut coverage);
+            // Drawn apart, so the seeds reach what they reached before tables had sort orders.
+            let mut orders = Rng::seeded(!seed);
+            let case = case(seed, &mut rng, &mut orders, &mut coverage);
             let seen = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(s3, trino, seed, &case))).map_err(
                 |panic| {
                     let why = (panic.downcast_ref::<String>().cloned())
@@ -692,6 +715,9 @@ fn live_generated_tables_hold_every_row_once_in_a_consistent_log() {
             }
             if seen.compacted {
                 coverage.reach("files compacted");
+            }
+            if seen.sorted {
+                coverage.reach("file in the sort order");
             }
             if seen.cleaned {
                 coverage.reach("log cleaned");
@@ -805,6 +831,12 @@ fn run(s3: &str, trino: Option<&str>, seed: u64, case: &Case) -> Seen {
         )
         .expect("built")
     };
+    let listed = (!case.order.is_empty()).then(|| {
+        std::sync::Arc::new(ListedColumns {
+            sort_order: case.order.clone(),
+            ..Default::default()
+        })
+    });
     // What the source must send: each row the table takes, by its id.
     let delivered: BTreeMap<i64, Map<String, Value>> = (case.writers.iter().flatten())
         .flat_map(|batch| {
@@ -836,6 +868,7 @@ fn run(s3: &str, trino: Option<&str>, seed: u64, case: &Case) -> Seen {
                             // rows naming none.
                             placement: (case.unity && row % 2 == 0).then(|| "catalog.web.access".to_string()),
                             record_of: Some(smeltr::io::RecordOf::Route(0)),
+                            listed: listed.clone(),
                             ..OwnedRecord::default()
                         })
                         .collect();
@@ -1339,7 +1372,18 @@ fn verify(s3: &str, root: &str, case: &Case) -> Seen {
         }
         let values = &add["partitionValues"];
         let mut count = 0;
-        for batch in batches(bytes) {
+        let read = batches(bytes);
+        if !case.order.is_empty() {
+            let paths: Vec<[&String; 1]> = case.order.iter().map(|column| [column]).collect();
+            assert_eq!(
+                add["tags"],
+                json!({"smeltr.sortOrder": json!(paths).to_string()}),
+                "{path}'s tags"
+            );
+            assert!(in_order(&read, &case.order), "{path} is not in its sort order");
+            seen.sorted |= read.iter().map(RecordBatch::num_rows).sum::<usize>() > 1;
+        }
+        for batch in read {
             let ids = (batch.column_by_name("id"))
                 .unwrap_or_else(|| panic!("{path} has no id column"))
                 .as_primitive::<Int64Type>();
@@ -1486,6 +1530,28 @@ fn batches(bytes: Vec<u8>) -> Vec<RecordBatch> {
         .unwrap()
         .map(|b| b.expect("a readable row group"))
         .collect()
+}
+
+/// Whether the rows of `batches`, one after another, are sorted by `columns`, each from its nulls and least values up.
+fn in_order(batches: &[RecordBatch], columns: &[String]) -> bool {
+    let held = |name: &String| {
+        batches[0]
+            .column_by_name(name)
+            .expect("a column of the sort order")
+            .data_type()
+    };
+    let fields = (columns.iter())
+        .map(|name| SortField::new_with_options(held(name).clone(), SortOptions::new(false, true)))
+        .collect();
+    let converter = RowConverter::new(fields).unwrap();
+    let mut rows = converter.empty_rows(0, 0);
+    for batch in batches {
+        let keys: Vec<_> = (columns.iter())
+            .map(|name| batch.column_by_name(name).expect("a column of the sort order").clone())
+            .collect();
+        converter.append(&mut rows, &keys).unwrap();
+    }
+    rows.iter().is_sorted()
 }
 
 /// `key`'s URL. Every byte past the unreserved is escaped: LocalStack reads a `+` in a path as a space.
