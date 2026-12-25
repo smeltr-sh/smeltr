@@ -325,6 +325,10 @@
             "prs": [1896]
           },
           {
+            "text": "The worker assigned to a Delta table now also writes a compacted commit for every 10 commits since the last checkpoint. These are `.compacted.json` files in `_delta_log/`. A reader that supports them can open the table from fewer files.",
+            "prs": [1904]
+          },
+          {
             "text": "Delta destinations now write V2 checkpoints to a table that has the `v2Checkpoint` feature and sets `delta.checkpointPolicy` to `v2`. Before, they wrote classic checkpoints to every table. With maintain table on, they also delete the sidecar files that no checkpoint uses, once a day.",
             "prs": [1867]
           },
