@@ -51,11 +51,11 @@ pub(crate) fn routes() -> Routes<AppState> {
             "/api/secrets/{name}/versions",
             Methods::new().post(
                 "Store a new value for a secret",
-                "Only a secret with the custody `leader-stored` takes a value here. The new \
-                 value is a new version. Sources and destinations keep the version they name \
-                 until you move them with `POST /api/secrets/{name}/references`. The leader \
-                 keeps the 5 newest versions, or as many as `SMELTR_LEADER_SECRET_VERSIONS` \
-                 says, and each version that is still in use.",
+                "Only leader-stored secrets take a value here. The new value is a new version. \
+                 Sources and destinations keep the version they name until you move them with \
+                 `POST /api/secrets/{name}/references`. The leader keeps the 5 newest versions, \
+                 or as many as `SMELTR_LEADER_SECRET_VERSIONS` says, and each version that is \
+                 still in use.",
                 store_secret_value,
             ),
         )
@@ -108,9 +108,9 @@ pub(crate) fn routes() -> Routes<AppState> {
             "/api/settings/encryption-key/regenerate",
             Methods::new().post(
                 "Replace a lost encryption key",
-                "Try to restore the key file from a backup first. After this, enter every \
-                 value in `unopenable` again, because the new key cannot decrypt them. For a \
-                 secret, that stores a new version, so then move its uses to it with `POST \
+                "Try to restore the key file from a backup first. After this, enter every value \
+                 in `unopenable` again, because the new key cannot decrypt them. For secrets, \
+                 this stores a new version; update their references using `POST \
                  /api/secrets/{name}/references` and deploy. The request is refused with 409 \
                  unless `state` in `GET /api/settings/encryption-key` is `missing` or \
                  `mismatched`.",
