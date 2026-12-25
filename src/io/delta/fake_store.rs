@@ -25,6 +25,8 @@ use crate::sync::Mutex;
 pub(super) enum Fault {
     /// It is written, and its answer is an error.
     Lost,
+    /// It is written, and its answer is that the object exists: the store's client sent it again after a server error.
+    Resent,
     /// It is not written, and its answer is an error.
     Dropped,
     /// Its answer is an error, and it is written only when the test lands it.
@@ -105,6 +107,10 @@ impl ObjectStore for FakeStore {
             Some(Fault::Lost) => {
                 now.put_opts(to, payload, opts).await?;
                 Err(lost_answer())
+            }
+            Some(Fault::Resent) => {
+                now.put_opts(to, payload.clone(), opts.clone()).await?;
+                now.put_opts(to, payload, opts).await
             }
             Some(Fault::Dropped) => Err(lost_answer()),
             Some(Fault::Late) => {

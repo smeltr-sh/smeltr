@@ -78,6 +78,30 @@ test('a visitor captures a sample, saves it on a branch and previews a pipeline 
   ).toBeVisible();
 });
 
+test('a capture filter at a destination is completed and checked by the service', async ({
+  page,
+}) => {
+  await open(page, '#/build');
+  await page.getByRole('button', { name: 'Add sample' }).click();
+  const dialog = page.locator('dialog[open]');
+  await dialog.locator('button.tile', { hasText: 'Capture' }).click();
+  await dialog.getByRole('combobox', { name: 'Worker group', exact: true }).selectOption('network');
+  const target = dialog.getByRole('combobox', { name: 'Capture target', exact: true });
+  const destination = await target
+    .locator('option[value^="destination:"]')
+    .first()
+    .getAttribute('value');
+  await target.selectOption(destination!);
+  const filter = dialog.getByRole('textbox', { name: 'Keep records where', exact: true });
+  await filter.click();
+  await filter.pressSequentially('_raw.');
+  await expect(page.getByRole('option').filter({ hasText: 'toLowerCase()' })).toBeVisible();
+  await page.screenshot({ path: 'results/demo-capture-filter-completions.png' });
+  await filter.fill('_raw.nope() > 0');
+  await expect(dialog.getByText('No route can use this filter')).toBeVisible();
+  await page.screenshot({ path: 'results/demo-capture-filter-warning.png' });
+});
+
 test('the map draws the fleet from the service', async ({ page }) => {
   await open(page, '#/map');
   // The map draws from what the in-browser service has computed, which a loaded machine takes seconds over.

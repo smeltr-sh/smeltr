@@ -1001,6 +1001,29 @@
   {
     "group": "configuration",
     "method": "POST",
+    "path": "/api/areas/{area}/preview/capture-filter",
+    "body": {
+      "config": "{\"version\":6,\"sources\":[{\"id\":\"events\",\"type\":\"kafka\",\"brokers\":\"kafka.example.org:9092\",\"groupId\":\"smeltr\",\"topics\":[\"events\"]}],\"destinations\":[{\"id\":\"archive\",\"type\":\"kafka\",\"brokers\":\"kafka.example.org:9092\",\"defaultTopic\":\"archive\"}],\"pipelines\":[{\"id\":\"parse\",\"name\":\"Parse\",\"steps\":[]}],\"routes\":[{\"id\":\"all\",\"source\":\"events\",\"pipeline\":\"parse\",\"deliver\":[{\"to\":[\"archive\"]}]}]}",
+      "text": "_raw.includes(\"error\")",
+      "destination": "archive"
+    }
+  },
+  {
+    "group": "configuration",
+    "method": "POST",
+    "path": "/api/areas/{area}/preview/completions",
+    "body": {
+      "config": "{\"version\":6,\"sources\":[{\"id\":\"events\",\"type\":\"kafka\",\"brokers\":\"kafka.example.org:9092\",\"groupId\":\"smeltr\",\"topics\":[\"events\"]}],\"destinations\":[{\"id\":\"archive\",\"type\":\"kafka\",\"brokers\":\"kafka.example.org:9092\",\"defaultTopic\":\"archive\"}],\"pipelines\":[{\"id\":\"parse\",\"name\":\"Parse\",\"steps\":[]}],\"routes\":[{\"id\":\"all\",\"source\":\"events\",\"pipeline\":\"parse\",\"deliver\":[{\"to\":[\"archive\"]}]}]}",
+      "text": "_raw.",
+      "dot": 4,
+      "at": {
+        "source": "events"
+      }
+    }
+  },
+  {
+    "group": "configuration",
+    "method": "POST",
     "path": "/api/areas/{area}/preview/routes",
     "body": {
       "config": "{\"version\":6,\"sources\":[{\"id\":\"events\",\"type\":\"kafka\",\"brokers\":\"kafka.example.org:9092\",\"groupId\":\"smeltr\",\"topics\":[\"events\"]}],\"destinations\":[{\"id\":\"archive\",\"type\":\"kafka\",\"brokers\":\"kafka.example.org:9092\",\"defaultTopic\":\"archive\"}],\"pipelines\":[{\"id\":\"parse\",\"name\":\"Parse\",\"steps\":[]}],\"routes\":[{\"id\":\"all\",\"source\":\"events\",\"pipeline\":\"parse\",\"deliver\":[{\"to\":[\"archive\"]}]}]}",
