@@ -317,6 +317,10 @@
       <a href="https://docs.delta.io/delta-clustering/">liquid clustering</a>, and the sort order's
       columns are its clustering columns.
     </li>
+    <li>
+      If you run Spark's <code>OPTIMIZE</code> on that table, name 9 sort columns or fewer. In Delta
+      Lake 4.0.0, <code>OPTIMIZE</code> fails on a table clustered by 10 or more columns.
+    </li>
   </ul>
   <p>
     Name the columns in a <a href="/docs/steps/code">Code step</a> of the pipeline that writes the
