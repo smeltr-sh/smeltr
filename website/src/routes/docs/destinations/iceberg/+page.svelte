@@ -246,7 +246,8 @@
       table’s current <a href="#sort-order">sort order</a>.
     </li>
     <li>
-      <strong>Sorted file clusters.</strong> To let queries that filter on the table’s
+      <strong>Sorted file clusters.</strong> To let queries that filter on the first column of the
+      table’s
       <a href="#sort-order">sort order</a> skip more files, raise
       <strong>sorted file cluster size</strong> (<code>sortedFileClusterBytes</code>). The default
       is 100 GiB. A sorted file cluster is the files that one merge writes, with their rows in order
@@ -571,17 +572,16 @@
     <dt>
       <strong
         >Give this worker more memory for table maintenance. Merging 10 of this table's sorted file
-        clusters at once can take 1795 MiB, and table maintenance on this worker has 818 MiB. Until
-        then, compaction rewrites the table's rows more often.</strong
+        clusters at once can take … MiB, and table maintenance on this worker has … MiB. Until then,
+        compaction rewrites the table's rows more often.</strong
       >
     </dt>
     <dd>
       Raise the memory limit of every worker in the worker group, or raise
       <code>worker.runtime.maintenance_weight</code> to give table maintenance
-      <a href="/docs/enroll-worker/sizing#share-memory">a larger share</a>. The sizes in your
-      warning differ. A table with more columns needs more memory. For example, with 128 MiB row
-      groups, Smeltr calculates about 1.8 GiB for a table with 25 columns and 2.5 GiB for one with
-      100.
+      <a href="/docs/enroll-worker/sizing#share-memory">a larger share</a>. A table with more
+      columns needs more memory. For example, with 128 MiB row groups, Smeltr calculates about 1.8
+      GiB for a table with 25 columns and 2.5 GiB for one with 100.
     </dd>
     <dt>
       <strong
