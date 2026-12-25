@@ -1,11 +1,11 @@
 // The data engineer's view of a running fleet, and the groups it is split into. Rows flow from each worker's own
 // `metrics` source into a fake Elasticsearch the test stands up (`sinks.ts`), which accepts, refuses or is down.
 import type { Locator, Page } from '@playwright/test';
-import dgram from 'node:dgram';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { test as base, expect, freePort, goto, type Api } from '../fleet';
+import { test as base, expect, goto, type Api } from '../fleet';
+import { freePort } from '../ports';
 import { FakeElasticsearch, type SinkMode } from '../sinks';
 import { described, workerDetail } from '../moves/admin';
 
@@ -352,7 +352,7 @@ test("a worker's detail names where each receiver it runs listens", async ({
   sink,
 }) => {
   const es = await sink();
-  const port = await freeUdpPort();
+  const port = await freePort();
   const bundle = metricsTo(es.url);
   bundle.sources!.push({
     id: 'firewalls',
@@ -441,15 +441,6 @@ test("the Issues page filters by severity, and tells a stalled destination's log
   await expect(admin.getByText('east-1')).toHaveCount(0);
 });
 
-/** A port on this host that nothing listens on: a connection to it is refused. */
-async function closedPort(): Promise<number> {
-  const server = net.createServer();
-  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
-  const { port } = server.address() as net.AddressInfo;
-  await new Promise((done) => server.close(done));
-  return port;
-}
-
 test('a source that cannot reach its database is a source error that quotes its reason', async ({
   admin,
   api,
@@ -467,7 +458,7 @@ test('a source that cannot reach its database is a source error that quotes its 
           id: 'orders',
           type: 'postgres',
           host: '127.0.0.1',
-          port: await closedPort(),
+          port: await freePort(),
           database: 'shop',
           user: 'reader',
           tls: 'disable',
@@ -1431,12 +1422,3 @@ test("a worker's memory by part reads what an API source holds", async ({
   const reserve = parts.getByRole('row').filter({ hasText: /^\s*reserve\s*source poll/ });
   await expect(reserve.getByRole('cell').nth(1)).toHaveText(/\d/, { timeout: 30_000 });
 });
-
-/** A UDP port nothing on this host holds now. */
-async function freeUdpPort(): Promise<number> {
-  const socket = dgram.createSocket('udp4');
-  await new Promise<void>((resolve) => socket.bind(0, '127.0.0.1', resolve));
-  const { port } = socket.address();
-  await new Promise<void>((resolve) => socket.close(() => resolve()));
-  return port;
-}

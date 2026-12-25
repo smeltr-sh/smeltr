@@ -13,11 +13,15 @@ use crate::fuzz::{Coverage, Rng};
 /// Each pool pairs a value, as JSON text, with whether the loader must refuse it at its own field.
 pub(crate) type Pool = &'static [(&'static str, bool)];
 
-/// A table destination's switches (`TableChangesDto`), each of which takes either value.
-pub(crate) const TABLE_CHANGES: [(&str, Pool); 3] = [
+/// What a table destination may change of its table (`TableChangesDto`), each option with values it takes.
+pub(crate) const TABLE_CHANGES: [(&str, Pool); 4] = [
     ("autoCreate", &[("true", false), ("false", false)]),
     ("evolveSchema", &[("true", false), ("false", false)]),
     ("maintainTable", &[("true", false), ("false", false)]),
+    (
+        "sortedFileClusterBytes",
+        &[("1", false), (r#""64 MiB""#, false), (r#""1 TiB""#, false)],
+    ),
 ];
 
 pub(crate) fn parse(json: &str) -> Value {

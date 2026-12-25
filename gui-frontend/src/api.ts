@@ -836,6 +836,8 @@ export interface TableChanges {
   autoCreate?: boolean;
   evolveSchema?: boolean;
   maintainTable?: boolean;
+  /** How much sorted data one merge takes. If absent, the worker sizes it based on available memory. */
+  sortedFileClusterBytes?: ByteCount;
 }
 
 /** What a destination that writes the route's record type writes of an object's other keys, the keys an open
@@ -2461,6 +2463,8 @@ export interface PreviewResult {
   missing?: MissingField[];
   /** The fields the rows show to be worth a bloom filter. Absent where the pipeline sets its own. */
   bloom_filters?: string[];
+  /** The text fields with no Elasticsearch type in a schema that have a value in the rows too long to search there. */
+  long_text?: string[];
   /** Answers `PreviewRequest.asSample`. */
   as_sample?: CaptureBatchDto;
 }
@@ -5164,6 +5168,8 @@ export type ConnectionsResponse = {
   drawnIn: string[];
   /** Whether any destination in `downstream` is an Iceberg one. */
   iceberg: boolean;
+  /** Whether any destination in `downstream` creates Elasticsearch data streams. */
+  dataStreams: boolean;
 };
 
 /** The section of an area's path that holds each kind of object. */

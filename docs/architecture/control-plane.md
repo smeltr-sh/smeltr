@@ -177,7 +177,16 @@ An Iceberg table can have a sort order. A pipeline can name one: the destination
 sets it on a table it creates, and, with `evolve schema` on, on a table that
 never had one. Smeltr sorts each file as it writes it, so rows are only sorted
 once. When Smeltr cannot sort by the order, it writes the files unsorted.
-Compacting sorted files merges them, preserving the order without re-sorting.
+Compacting sorted files merges them without re-sorting. A merge can write
+several files, each near the target file size. Rows are in order within each
+file and from one file to the next, so a query that filters on the order's first
+column can skip whole files.
+
+A merge takes small sorted files, oldest first, until they add up to the sorted
+file cluster size. That size is never less than the target file size. A merge
+takes at least two files. It has a part of each file in memory at once, so it
+takes fewer files when a part of each would not fit in the worker's memory for
+table maintenance. The partition's other small files go to the next merge.
 
 Small files not in the table's sort order (such as files written before the
 order was set, or left unsorted by another writer) are sorted during compaction.

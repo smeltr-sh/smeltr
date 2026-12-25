@@ -60,7 +60,7 @@ pub(crate) async fn get_connections(
 // drawn. Answered from `Call` steps alone (`config_file::Links`), so a pipeline mid-edit that does not compile still
 // answers it.
 
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PipelineCallers {
     /// Pipeline id -> the pipelines that call it, directly.

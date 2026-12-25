@@ -9,8 +9,9 @@ use std::time::Duration;
 use crate::live;
 
 use crate::harness::fake;
+use crate::harness::port::{HELD_PORTS, free_loopback, port_lock};
 use crate::harness::receiver::{self, commit};
-use crate::harness::receiver::{HELD_PORTS, decoded, free_loopback, poll_decoded, poll_until, port_lock, undecoded};
+use crate::harness::receiver::{decoded, poll_decoded, poll_until, undecoded};
 use crate::harness::remote_write;
 use crate::harness::{wait_for, wait_until};
 use smeltr::heartbeat::pasted_from;
