@@ -546,7 +546,7 @@
             "prs": [1755]
           },
           {
-            "text": "An invalid setting now stops only the source or destination it belongs to, and sources that send to a stopped destination wait. The rest of the worker group runs the new configuration. The Issues page gives the reason. Before, the whole group kept its old configuration.",
+            "text": "An invalid setting now stops only the source or destination it belongs to. Sources that send to a stopped destination wait. The rest of the worker group runs the new configuration. An issue on the Issues page gives the reason. Before, the whole group kept its old configuration.",
             "prs": []
           },
           {
