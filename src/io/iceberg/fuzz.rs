@@ -3411,6 +3411,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         listed: Default::default(),
     };
     let mut d = DestinationConfig {
+        refused: Default::default(),
         id: crate::core::id::DestId::new(0),
         name: "d".into(),
         kind: crate::io::settings::DestinationKind::Iceberg(config.clone()),

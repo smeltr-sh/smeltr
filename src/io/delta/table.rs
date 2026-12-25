@@ -5148,6 +5148,39 @@ mod tests {
     }
 
     #[test]
+    fn a_sorted_file_cluster_is_merged_again_once_as_much_new_data_arrives() {
+        let table = Table::new();
+        let record = st(&[("a", DataType::Str)]);
+        let committer = table.open_as(&record, &sorted_config(&[], &["a"])).unwrap();
+        let committer = Arc::new(Mutex::new(committer));
+        let mut rng = crate::fuzz::Rng::seeded(1);
+        let mut new_file = || {
+            let values: Vec<String> = (0..1000).map(|_| rng.next_u64().to_string()).collect();
+            let rows: Vec<[&str; 1]> = values.iter().map(|v| [v.as_str()]).collect();
+            destination_file(&table, &committer, None, &rows)
+        };
+        let batches: [Vec<DataFile>; 3] = std::array::from_fn(|_| (0..4).map(|_| new_file()).collect());
+        let mut held = committer.lock();
+        held.config.max_object_bytes = batches[0][0].size_bytes as usize * 3 / 2;
+        // Each batch makes a cluster of about three files. The second is as large as the first, and is merged with it.
+        let mut taken = Vec::new();
+        for batch in &batches {
+            held.commit(batch).unwrap();
+            held.config.changes.sorted_file_cluster_bytes = Some(batch[0].size_bytes as usize * 40);
+            let (replaced, added) = compacted(&table, &mut held);
+            assert_eq!(replaced, 1);
+            let rows: usize = added.iter().map(|add| texts_of(&table, add, "a").len()).sum();
+            let texts: Vec<_> = added.iter().flat_map(|add| texts_of(&table, add, "a")).collect();
+            assert!(
+                added.len() > 1 && texts.is_sorted(),
+                "in order from one file to the next"
+            );
+            taken.push(rows);
+        }
+        assert_eq!(taken, [4000, 8000, 4000]);
+    }
+
+    #[test]
     fn each_commit_to_a_table_that_keeps_in_commit_timestamps_comes_after_the_last() {
         let table = Table::new();
         let record = st(&[("a", DataType::Str)]);
