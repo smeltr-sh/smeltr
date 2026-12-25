@@ -95,7 +95,7 @@ pub(crate) struct Health {
 
 /// `GET /api/health`: whether this leader is up and reads its store, for a load balancer or a Kubernetes probe. Anyone
 /// may ask.
-pub(crate) async fn health(State(auth): State<gate::Auth>) -> Result<Envelope<Health>, Response> {
+async fn health(State(auth): State<gate::Auth>) -> Result<Envelope<Health>, Response> {
     match run_store(auth.store, |s| s.any_user_exists()).await {
         Ok(_) => Ok(Envelope::ok(Health {
             version: crate::version::RELEASE.unwrap_or(crate::version::VERSION),
@@ -128,7 +128,7 @@ pub(crate) struct SystemInfo {
     kafka_tls_props: &'static [&'static str],
 }
 
-pub(crate) async fn system_info(State(state): State<AppState>) -> Envelope<SystemInfo> {
+async fn system_info(State(state): State<AppState>) -> Envelope<SystemInfo> {
     Envelope::ok(SystemInfo {
         smeltr_version: crate::version::VERSION,
         release: crate::version::RELEASE,
@@ -149,7 +149,7 @@ pub(crate) struct WarningsQuery {
 
 /// The catalog narrowed to what the caller may see ([`warnings::Warning::visible_to`]): the gate let in anyone
 /// viewing somewhere, and the catalog is the whole fleet's.
-pub(crate) async fn list_warnings(
+async fn list_warnings(
     State(state): State<AppState>,
     axum::Extension(access): axum::Extension<access::Access>,
     Query(query): Query<WarningsQuery>,
@@ -166,7 +166,7 @@ pub(crate) async fn list_warnings(
 
 /// `GET /api/metrics`: the warnings `access` may see, as Prometheus scrapes them (`warnings::as_metrics`), so an
 /// alert manager pages on what the Issues page shows. A scraper comes in as a key account, with its key.
-pub(crate) async fn warning_metrics(
+async fn warning_metrics(
     State(state): State<AppState>,
     Extension(access): Extension<access::Access>,
 ) -> Result<Exposition, Refusal> {
@@ -242,7 +242,7 @@ impl FlowResponse {
 }
 
 /// The gate let in anyone viewing somewhere, so the fleet's normals are narrowed to the caller's groups here.
-pub(crate) async fn get_flow(
+async fn get_flow(
     State(state): State<AppState>,
     axum::Extension(access): axum::Extension<access::Access>,
 ) -> Envelope<FlowResponse> {
@@ -285,7 +285,7 @@ fn max_window_minutes() -> i64 {
     MAX_WINDOW_MINUTES
 }
 
-pub(crate) async fn get_streams(
+async fn get_streams(
     State(state): State<AppState>,
     axum::Extension(access): axum::Extension<access::Access>,
     Query(query): Query<StreamsQuery>,
@@ -396,7 +396,7 @@ async fn worker_list(state: &AppState, access: &access::Access) -> Result<Worker
     })
 }
 
-pub(crate) async fn list_workers(
+async fn list_workers(
     State(state): State<AppState>,
     Extension(access): Extension<access::Access>,
 ) -> Result<Envelope<WorkerList>, Refusal> {

@@ -254,8 +254,8 @@ async fn unknown_api(uri: axum::http::Uri) -> axum::response::Response {
     )
 }
 
-/// Operator routes: groups, enrollment codes, revocation and the roster. Unauthenticated on its own;
-/// [`compose`] takes this back with whatever gate the caller wrapped around it.
+/// Operator routes: the listed ones, and those for settings, secrets and the git remote that are not on the list yet.
+/// Unauthenticated on its own; [`compose`] takes this back with whatever gate the caller wrapped around it.
 fn admin_router() -> Router<AppState> {
     Router::new()
         .merge(listed().router)

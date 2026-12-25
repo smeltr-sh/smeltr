@@ -25,10 +25,7 @@ pub(crate) fn routes() -> Routes<AppState> {
 }
 
 /// `GET /api/areas/{area}/sources/{id}/senders`: the source's sender fields and their senders.
-pub(crate) async fn get(
-    State(state): State<AppState>,
-    Path((group, source)): Path<(String, String)>,
-) -> Envelope<SourceSenders> {
+async fn get(State(state): State<AppState>, Path((group, source)): Path<(String, String)>) -> Envelope<SourceSenders> {
     let now_ms = now_millis();
     let interval = crate::startup_config::leader_heartbeat_interval();
     let readings = throughput::readings(&state, now_ms, interval, false).await;

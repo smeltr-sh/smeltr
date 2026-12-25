@@ -77,7 +77,7 @@ impl ExportQuery {
 
 /// Pipeline `id`'s export from `area`, as a zip to download. The zip is written as it is sent, so a large lookup file
 /// is never held in memory.
-pub async fn export_pipeline(
+async fn export_pipeline(
     AxPath((area, id)): AxPath<(String, String)>,
     Query(q): Query<ExportQuery>,
 ) -> Result<Zip, Refusal> {
@@ -161,7 +161,7 @@ struct TableContents {
     bytes: Option<usize>,
 }
 
-pub async fn export_contents(
+async fn export_contents(
     AxPath((area, id)): AxPath<(String, String)>,
     Query(q): Query<ExportQuery>,
 ) -> Envelope<Contents> {

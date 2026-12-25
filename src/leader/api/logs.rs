@@ -115,7 +115,7 @@ pub(crate) struct LogsResponse {
 /// One page of the log, of the rows the caller may read: an administrator every row, anyone else the rows filed under
 /// a group they view (`RegistryStore::record_logs`). A row filed under no group is the leader's own, about
 /// the whole fleet: its accounts, secrets and sign-ins among them.
-pub(crate) async fn get_logs(
+async fn get_logs(
     State(state): State<AppState>,
     axum::Extension(access): axum::Extension<access::Access>,
     Query(query): Query<LogsQuery>,

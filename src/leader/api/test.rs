@@ -134,7 +134,7 @@ pub(crate) struct Tests {
 }
 
 /// One area's tests.
-pub(crate) async fn list_tests(
+async fn list_tests(
     Extension(access): Extension<Access>,
     AxPath(area): AxPath<String>,
     Query(q): Query<BranchQuery>,
@@ -189,10 +189,7 @@ pub(crate) struct Test {
 }
 
 /// A test at the branch's tip, or at the commit `at` names.
-pub(crate) async fn get_test(
-    AxPath((area, id)): AxPath<(String, String)>,
-    Query(q): Query<ConfigQuery>,
-) -> Envelope<Test> {
+async fn get_test(AxPath((area, id)): AxPath<(String, String)>, Query(q): Query<ConfigQuery>) -> Envelope<Test> {
     let read = blocking(move || {
         let reading = q.open_in(&leader_data_dir(), &area)?;
         config_file::read_test(&mut reading.files(), &id).map_err(|e| Refusal::internal(e.to_string()))
@@ -211,7 +208,7 @@ pub(crate) async fn get_test(
 /// the editor saved before it locks, over the sample's instant, as the preview ran. What it expects is
 /// committed, which is what makes "change the config or change the test" a decision a reviewer sees rather than a
 /// silent edit.
-pub(crate) async fn put_test(
+async fn put_test(
     Extension(actor): Extension<Actor>,
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
@@ -263,7 +260,7 @@ fn check_lockable(files: &mut dyn config_file::FileSet, sample: &str) -> Result<
     }
 }
 
-pub(crate) async fn delete_test(
+async fn delete_test(
     Extension(actor): Extension<Actor>,
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
@@ -325,7 +322,7 @@ pub(crate) struct RunRequest {
 /// Nothing is written. A result is this answer and nothing else: the next caller runs them again, because the
 /// config, the sample and the test can each have moved, and because an output is not a function of the commit
 /// alone.
-pub(crate) async fn run_tests(
+async fn run_tests(
     Extension(access): Extension<Access>,
     AxPath(area): AxPath<String>,
     Query(q): Query<BranchQuery>,

@@ -248,7 +248,7 @@ fn list_branch_groups_at(
         .collect())
 }
 
-pub(crate) async fn list_worker_groups(
+async fn list_worker_groups(
     axum::extract::State(state): axum::extract::State<AppState>,
     Extension(access): Extension<Access>,
     Query(q): Query<WorkerGroupQuery>,
@@ -515,7 +515,7 @@ fn delete_group_in(data_dir: &Path, branch: &str, base: Option<&str>, id: &str, 
     }
 }
 
-pub(crate) async fn delete_worker_group(
+async fn delete_worker_group(
     Extension(actor): Extension<Actor>,
     axum::extract::Path(id): axum::extract::Path<String>,
     Query(q): Query<BranchQuery>,
@@ -535,7 +535,7 @@ pub(crate) struct SetGroupHueRequest {
 /// Sets `id`'s color directly in the store: immediate, unbranched, and never gated on `id` naming a real group --
 /// `shared`'s hue is set the same way, and a color set for an id that never becomes a group, or one later
 /// abandoned on an unmerged branch, is an orphan row that costs nothing.
-pub(crate) async fn set_group_hue(
+async fn set_group_hue(
     axum::extract::State(state): axum::extract::State<AppState>,
     Extension(actor): Extension<Actor>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -547,7 +547,7 @@ pub(crate) async fn set_group_hue(
     set.map(|()| Empty).into()
 }
 
-pub(crate) async fn update_worker_group(
+async fn update_worker_group(
     Extension(actor): Extension<Actor>,
     axum::extract::Path(id): axum::extract::Path<String>,
     Query(q): Query<BranchQuery>,
@@ -558,7 +558,7 @@ pub(crate) async fn update_worker_group(
     blocking_answer(move || update_group_in(&leader_data_dir(), &branch, base.as_deref(), &id, req, &actor)).await
 }
 
-pub(crate) async fn create_worker_group(
+async fn create_worker_group(
     axum::extract::State(state): axum::extract::State<AppState>,
     Extension(actor): Extension<Actor>,
     Query(q): Query<BranchQuery>,

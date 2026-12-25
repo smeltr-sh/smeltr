@@ -67,7 +67,7 @@ pub(crate) struct MetricList {
 }
 
 /// `GET /api/series`. The gate lets in anyone viewing somewhere; the answer holds only the caller's groups.
-pub(crate) async fn get_series(
+async fn get_series(
     State(state): State<AppState>,
     axum::Extension(access): axum::Extension<access::Access>,
     Query(query): Query<SeriesQuery>,
@@ -84,7 +84,7 @@ pub(crate) async fn get_series(
 }
 
 /// `GET /api/series/metrics`.
-pub(crate) async fn get_metrics(
+async fn get_metrics(
     State(state): State<AppState>,
     axum::Extension(access): axum::Extension<access::Access>,
 ) -> Result<Envelope<MetricList>, Refusal> {

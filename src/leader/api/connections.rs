@@ -56,7 +56,7 @@ fn kind_of_section(section: &str) -> Option<config_file::Kind> {
     })
 }
 
-pub(crate) async fn get_connections(
+async fn get_connections(
     axum::Extension(access): axum::Extension<crate::leader::access::Access>,
     axum::extract::Path((area, section, id)): axum::extract::Path<(String, String, String)>,
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
@@ -96,7 +96,7 @@ pub(crate) struct PipelineCallers {
     callers: HashMap<String, Vec<String>>,
 }
 
-pub(crate) async fn pipeline_callers(
+async fn pipeline_callers(
     axum::extract::Path(area): axum::extract::Path<String>,
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
 ) -> Envelope<PipelineCallers> {

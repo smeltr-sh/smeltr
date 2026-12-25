@@ -1463,7 +1463,7 @@ impl ConfigQuery {
     }
 }
 
-pub(crate) async fn get_config(AxPath(area): AxPath<String>, Query(q): Query<ConfigQuery>) -> Envelope<Config> {
+async fn get_config(AxPath(area): AxPath<String>, Query(q): Query<ConfigQuery>) -> Envelope<Config> {
     blocking_answer(move || config_in(&leader_data_dir(), &area, &q)).await
 }
 
@@ -1567,7 +1567,7 @@ impl SourcesAndRoutes {
 
 /// One commit for every part given, so no commit has a route that names a source it lacks, and a refusal saves none of
 /// them.
-pub(crate) async fn put_sources_and_routes(
+async fn put_sources_and_routes(
     State(state): State<crate::leader::AppState>,
     Extension(actor): Extension<Actor>,
     at: Addressed,
@@ -1585,7 +1585,7 @@ pub(crate) async fn put_sources_and_routes(
     at.save(actor, Touches::Every, message, |file| body.apply(file)).await
 }
 
-pub(crate) async fn put_destinations(
+async fn put_destinations(
     State(state): State<crate::leader::AppState>,
     Extension(actor): Extension<Actor>,
     at: Addressed,
@@ -1664,7 +1664,7 @@ pub(crate) async fn describe_certificates(Json(req): Json<DescribeRequest>) -> E
         .into()
 }
 
-pub(crate) async fn put_grok_patterns(
+async fn put_grok_patterns(
     Extension(actor): Extension<Actor>,
     at: Addressed,
     Json(patterns): Json<Vec<config_file::GrokPatternDto>>,
@@ -1675,7 +1675,7 @@ pub(crate) async fn put_grok_patterns(
     .await
 }
 
-pub(crate) async fn put_schemas(
+async fn put_schemas(
     Extension(actor): Extension<Actor>,
     at: Addressed,
     Json(schemas): Json<Vec<config_file::SchemaDto>>,
@@ -1695,7 +1695,7 @@ pub(crate) struct LookupTableEdit {
     contents: Option<String>,
 }
 
-pub(crate) async fn put_lookup_tables(
+async fn put_lookup_tables(
     State(state): State<crate::leader::AppState>,
     Extension(actor): Extension<Actor>,
     at: Addressed,
@@ -1860,7 +1860,7 @@ pub(crate) struct LookupFileQuery {
 }
 
 /// A CSV lookup file's text, for the editor to page, search and change, and the commit it was read at.
-pub(crate) async fn get_lookup_file(
+async fn get_lookup_file(
     AxPath(area): AxPath<String>,
     Query(q): Query<LookupFileQuery>,
 ) -> Result<LookupFileText, Refusal> {
@@ -1946,7 +1946,7 @@ pub(crate) struct MmdbInfo {
 }
 
 /// The file is read-only here.
-pub(crate) async fn get_lookup_mmdb(AxPath(area): AxPath<String>, Query(q): Query<MmdbQuery>) -> Envelope<MmdbInfo> {
+async fn get_lookup_mmdb(AxPath(area): AxPath<String>, Query(q): Query<MmdbQuery>) -> Envelope<MmdbInfo> {
     blocking_answer(move || mmdb_info_in(&leader_data_dir(), &area, &q).into()).await
 }
 
@@ -2031,7 +2031,7 @@ struct GuessedColumn {
     ty: String,
 }
 
-pub(crate) async fn get_lookup_columns(
+async fn get_lookup_columns(
     AxPath(area): AxPath<String>,
     Query(q): Query<LookupColumnsQuery>,
 ) -> Envelope<LookupColumns> {
@@ -2068,10 +2068,7 @@ pub(crate) struct Pipelines {
     commit: Option<String>,
 }
 
-pub(crate) async fn list_pipelines(
-    AxPath(area): AxPath<String>,
-    Query(branch): Query<BranchQuery>,
-) -> Envelope<Pipelines> {
+async fn list_pipelines(AxPath(area): AxPath<String>, Query(branch): Query<BranchQuery>) -> Envelope<Pipelines> {
     let q = ConfigQuery { branch, at: None };
     blocking_answer(move || pipelines_in(&leader_data_dir(), &area, &q)).await
 }
@@ -2094,7 +2091,7 @@ pub(crate) struct Pipeline {
     commit: Option<String>,
 }
 
-pub(crate) async fn get_pipeline(
+async fn get_pipeline(
     AxPath((area, id)): AxPath<(String, String)>,
     Query(q): Query<ConfigQuery>,
 ) -> Envelope<Pipeline> {
@@ -2127,7 +2124,7 @@ fn pipeline_in(data_dir: &Path, area: &str, id: &str, q: &ConfigQuery) -> Envelo
 }
 
 /// Create-or-replace by the stable `{id}`. Display names may repeat or change; the path owns the identity.
-pub(crate) async fn put_pipeline(
+async fn put_pipeline(
     Extension(actor): Extension<Actor>,
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
@@ -2150,7 +2147,7 @@ fn replace_pipeline(file: &mut FileConfig, id: &str, mut pipeline: PipelineDto) 
     }
 }
 
-pub(crate) async fn delete_pipeline(
+async fn delete_pipeline(
     Extension(actor): Extension<Actor>,
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
@@ -2234,11 +2231,7 @@ pub(crate) enum UndoRequest {
 
 /// Puts one object, or one file no section owns, back the way it was where the branch left `main`, as one save on
 /// the branch.
-pub(crate) async fn undo(
-    Extension(actor): Extension<Actor>,
-    at: Addressed,
-    Json(req): Json<UndoRequest>,
-) -> Envelope<Save> {
+async fn undo(Extension(actor): Extension<Actor>, at: Addressed, Json(req): Json<UndoRequest>) -> Envelope<Save> {
     blocking_answer(move || undo_in(&leader_data_dir(), &at.branch, at.base, &at.area, req, &actor)).await
 }
 
@@ -2513,7 +2506,7 @@ fn fill_written(reading: &Reading, samples: &mut [config_file::SampleSummary]) -
     Ok(())
 }
 
-pub(crate) async fn list_samples(AxPath(area): AxPath<String>, Query(q): Query<BranchQuery>) -> Envelope<Samples> {
+async fn list_samples(AxPath(area): AxPath<String>, Query(q): Query<BranchQuery>) -> Envelope<Samples> {
     let branch = q.name().to_string();
     let read = blocking(move || {
         let reading = open_for_read(&branch, &area)?;
@@ -2539,10 +2532,7 @@ pub(crate) async fn list_samples(AxPath(area): AxPath<String>, Query(q): Query<B
 }
 
 /// A sample at the branch's tip, or at the commit `at` names.
-pub(crate) async fn get_sample(
-    AxPath((area, id)): AxPath<(String, String)>,
-    Query(q): Query<ConfigQuery>,
-) -> Envelope<Sample> {
+async fn get_sample(AxPath((area, id)): AxPath<(String, String)>, Query(q): Query<ConfigQuery>) -> Envelope<Sample> {
     let read = blocking(move || {
         let reading = q.open_in(&leader_data_dir(), &area)?;
         let sample =
@@ -2568,7 +2558,7 @@ pub(crate) async fn get_sample(
 }
 
 /// Create-or-replace by the `{id}` in the path, which is the sample's id whatever the body says.
-pub(crate) async fn put_sample(
+async fn put_sample(
     Extension(actor): Extension<Actor>,
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
@@ -2594,7 +2584,7 @@ pub(crate) async fn put_sample(
 }
 
 /// Removing it from the branch. The blob stays reachable in history, which is what makes a rollback restore it.
-pub(crate) async fn delete_sample(
+async fn delete_sample(
     Extension(actor): Extension<Actor>,
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
@@ -2794,7 +2784,7 @@ fn unreadable_of(reading: Reading) -> Result<(Vec<UnreadableFile>, String), Refu
 }
 
 /// What does not load at the branch's tip, or at the commit `at` names.
-pub(crate) async fn get_unreadable(AxPath(area): AxPath<String>, Query(q): Query<ConfigQuery>) -> Envelope<Unreadable> {
+async fn get_unreadable(AxPath(area): AxPath<String>, Query(q): Query<ConfigQuery>) -> Envelope<Unreadable> {
     let read = move || {
         let (files, commit) = unreadable_of(q.open_in(&leader_data_dir(), &area)?)?;
         Ok::<_, Refusal>(Unreadable {

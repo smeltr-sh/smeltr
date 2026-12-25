@@ -73,7 +73,7 @@ pub(crate) fn routes() -> Routes<AppState> {
         )
 }
 
-pub(crate) async fn route_preview(
+async fn route_preview(
     axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     axum::extract::Extension(actor): axum::extract::Extension<crate::leader::store::Actor>,
     axum::extract::Extension(access): axum::extract::Extension<crate::leader::access::Access>,
@@ -191,7 +191,7 @@ pub(crate) struct OverCapture<T> {
     capture: Option<String>,
 }
 
-pub(crate) async fn preview(
+async fn preview(
     axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     axum::extract::Extension(actor): axum::extract::Extension<crate::leader::store::Actor>,
     axum::extract::Extension(access): axum::extract::Extension<crate::leader::access::Access>,
@@ -263,7 +263,7 @@ pub(crate) struct ImportRequest {
     line_breaker: Option<String>,
 }
 
-pub(crate) async fn import_schema(
+async fn import_schema(
     axum::extract::Path(area): axum::extract::Path<String>,
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
     Json(req): Json<ImportRequest>,

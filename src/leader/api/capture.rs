@@ -650,7 +650,7 @@ fn held_rows(captures: &Captures, session: &str, status: &CaptureStatus, had: &H
 ///
 /// This is the seam the whole design turns on: a capture ends at a sample file, exactly as a paste does, and nothing
 /// downstream can tell which way the records arrived. Saving is a commit on a branch like any other save.
-pub async fn save_capture(
+async fn save_capture(
     State(state): State<AppState>,
     Extension(actor): Extension<Actor>,
     Extension(access): Extension<Access>,

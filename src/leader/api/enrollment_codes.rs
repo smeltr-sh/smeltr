@@ -84,7 +84,7 @@ struct MintedEnrollmentCode {
 /// `actor` is what the gate attached. It is optional because the router this handler sits in is composed without a
 /// gate by tests and by anything embedding the leader; in a served process the gate always ran, and there is no
 /// route to here that skips it.
-pub(crate) async fn mint(
+async fn mint(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Json(request): Json<MintRequest>,
@@ -239,7 +239,7 @@ pub(crate) struct EnrollmentCodes {
 }
 
 /// `GET /api/enrollment-codes`: what is outstanding, and what brought a worker in.
-pub(crate) async fn list(State(state): State<AppState>) -> Envelope<EnrollmentCodes> {
+async fn list(State(state): State<AppState>) -> Envelope<EnrollmentCodes> {
     let presenting = Presenting::read(&tls::dir_of(&state.data_dir));
     let now_ms = now_millis();
     let listed = match run_store(state.store, move |s| {
@@ -293,7 +293,7 @@ fn dto(code: EnrollmentCodeRecord, minted_by: String, presenting: &Presenting) -
 }
 
 /// `DELETE /api/enrollment-codes/{id}`: stop it bringing in anybody else.
-pub(crate) async fn withdraw(
+async fn withdraw(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Path(id): Path<String>,

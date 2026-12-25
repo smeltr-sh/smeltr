@@ -49,7 +49,7 @@ pub(crate) fn routes() -> Routes<AppState> {
 // that view rather than a mode that hides the rest"). The gate let in anyone viewing somewhere, so the groups are
 // the ones the caller holds (`map::visible_groups`).
 
-pub(crate) async fn get_map(
+async fn get_map(
     axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     axum::Extension(access): axum::Extension<crate::leader::access::Access>,
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
@@ -102,7 +102,7 @@ pub(crate) async fn get_map(
 // (`leader::measurements`). The branch is read only for its commit: that is how the page learns
 // the topology it drew is out of date.
 
-pub(crate) async fn get_map_measurements(
+async fn get_map_measurements(
     axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     axum::Extension(access): axum::Extension<crate::leader::access::Access>,
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
@@ -185,7 +185,7 @@ fn default_stats_window_minutes() -> i64 {
     10
 }
 
-pub(crate) async fn get_stats(
+async fn get_stats(
     axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     axum::extract::Path(group): axum::extract::Path<String>,
     axum::extract::Query(q): axum::extract::Query<StatsQuery>,

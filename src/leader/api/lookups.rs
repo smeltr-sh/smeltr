@@ -46,7 +46,7 @@ pub(crate) struct UploadQuery {
     delimiter: Option<String>,
 }
 
-pub(crate) async fn upload_lookup(
+async fn upload_lookup(
     axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     axum::extract::Extension(actor): axum::extract::Extension<crate::leader::store::Actor>,
     at: api::config::Addressed,

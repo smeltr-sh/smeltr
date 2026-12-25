@@ -263,7 +263,7 @@ pub struct Branches {
 
 /// Every branch but `main`. `main` is what deploys move rather than work in flight, and it is measured by the
 /// history and the cluster view instead.
-pub async fn list_branches(
+async fn list_branches(
     axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     Extension(access): Extension<Access>,
 ) -> Envelope<Branches> {
@@ -496,7 +496,7 @@ impl BranchMutation {
 /// up another.
 ///
 /// A branch is a ref, not a commit, so nothing signs it: its security event says who started it.
-pub async fn create_branch(
+async fn create_branch(
     axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     Extension(actor): Extension<Actor>,
     Json(req): Json<CreateBranchRequest>,

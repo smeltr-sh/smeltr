@@ -133,7 +133,7 @@ pub(crate) fn routes() -> Routes<AppState> {
 /// `PUT /api/areas/{area}/sources/{id}/senders/fields`: the source's sender fields an editor unchecked, added and,
 /// once new fields are not watched, kept watched, whole. Its workers count them from their next heartbeat. Refused
 /// for an added field that is not a field name.
-pub(crate) async fn put_sender_fields(
+async fn put_sender_fields(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Path((group, source)): Path<(String, String)>,
@@ -207,7 +207,7 @@ pub(crate) async fn put_sender_fields(
 
 /// `POST /api/areas/{area}/sources/{id}/reset-history`: resets the source's history, so its normal is learned again
 /// from now.
-pub(crate) async fn reset_history(
+async fn reset_history(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Path((group, source)): Path<(String, String)>,
@@ -282,7 +282,7 @@ pub(crate) struct SenderMarked {
 
 /// `POST /api/areas/{area}/sources/{id}/mark`: answers what one of the source's below-normal warnings of the past year
 /// was, in place of any answer before. Refused when none began then.
-pub(crate) async fn mark(
+async fn mark(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Path((group, source)): Path<(String, String)>,
@@ -298,7 +298,7 @@ pub(crate) async fn mark(
 }
 
 /// `POST /api/areas/{area}/sources/{id}/senders/mark`: [`mark`] for one sender of the source.
-pub(crate) async fn mark_sender(
+async fn mark_sender(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Path((group, source)): Path<(String, String)>,
@@ -315,7 +315,7 @@ pub(crate) async fn mark_sender(
 
 /// `GET /api/areas/{area}/sources/{id}/past`: the source's warnings and quiet spells of the past year, for an editor to
 /// mark ([`throughput::past`]).
-pub(crate) async fn past(
+async fn past(
     State(state): State<AppState>,
     Path((group, source)): Path<(String, String)>,
 ) -> Envelope<throughput::Past> {
@@ -323,7 +323,7 @@ pub(crate) async fn past(
 }
 
 /// `GET /api/areas/{area}/sources/{id}/senders/past?field=&value=`: [`past`] for one sender of the source.
-pub(crate) async fn past_sender(
+async fn past_sender(
     State(state): State<AppState>,
     Path((group, source)): Path<(String, String)>,
     Query(sender): Query<Sender>,
@@ -343,7 +343,7 @@ pub(crate) struct ChartQuery {
 
 /// `GET /api/areas/{area}/sources/{id}/chart?fromMillis=&toMillis=&windowMillis=`: the source's rows against its range
 /// over a span, as History draws it around a warning ([`throughput::chart`]).
-pub(crate) async fn chart(
+async fn chart(
     State(state): State<AppState>,
     Path((group, source)): Path<(String, String)>,
     Query(asked): Query<ChartQuery>,
@@ -353,7 +353,7 @@ pub(crate) async fn chart(
 
 /// `GET /api/areas/{area}/sources/{id}/senders/chart?field=&value=&fromMillis=&toMillis=`: [`chart`] for one sender of
 /// the source.
-pub(crate) async fn chart_sender(
+async fn chart_sender(
     State(state): State<AppState>,
     Path((group, source)): Path<(String, String)>,
     Query(sender): Query<Sender>,

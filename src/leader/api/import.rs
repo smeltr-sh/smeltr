@@ -131,7 +131,7 @@ impl Shaped for Answered {
 
 /// Import the export in the `file` field into the area and branch the request names, by the importer's `answers`
 /// field: it saves, or answers 409 with what still needs an answer.
-pub async fn import(
+async fn import(
     state: State<crate::leader::AppState>,
     actor: Extension<Actor>,
     at: Addressed,
@@ -142,7 +142,7 @@ pub async fn import(
 
 /// What the export in the `file` field holds, compared with the area and branch the request names. Writes nothing: a
 /// path under `preview` changes nothing (`policy::changes_nothing`), so the gate holds it to that.
-pub async fn preview_import(
+async fn preview_import(
     state: State<crate::leader::AppState>,
     actor: Extension<Actor>,
     at: Addressed,

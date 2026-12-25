@@ -83,7 +83,7 @@ pub struct MoveAnswer {
 }
 
 /// Moves what `ask` names into the other area, in one commit.
-pub async fn move_objects(
+async fn move_objects(
     actor: Extension<Actor>,
     access: Extension<crate::leader::access::Access>,
     at: Addressed,
@@ -94,7 +94,7 @@ pub async fn move_objects(
 
 /// What moving `ask` would take, and why any tick cannot move. Writes nothing: a path under `preview` changes
 /// nothing (`policy::changes_nothing`), so the gate holds it to that.
-pub async fn preview_move(
+async fn preview_move(
     actor: Extension<Actor>,
     access: Extension<crate::leader::access::Access>,
     at: Addressed,
