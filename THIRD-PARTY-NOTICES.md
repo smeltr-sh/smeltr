@@ -1600,7 +1600,7 @@ requirements of the license of GCC.
 
 ## Rust crates
 
-- Apache License 2.0 (419)
+- Apache License 2.0 (420)
 - MIT License (106)
 - Unicode License v3 (21)
 - BSD 3-Clause "New" or "Revised" License (16)
@@ -2987,6 +2987,7 @@ Used by:
 - [arrow-cmp 60.2.0](https://github.com/apache/arrow-rs)
 - [arrow-data 60.2.0](https://github.com/apache/arrow-rs)
 - [arrow-ipc 60.2.0](https://github.com/apache/arrow-rs)
+- [arrow-json 60.2.0](https://github.com/apache/arrow-rs)
 - [arrow-ord 60.2.0](https://github.com/apache/arrow-rs)
 - [arrow-row 60.2.0](https://github.com/apache/arrow-rs)
 - [arrow-schema 60.2.0](https://github.com/apache/arrow-rs)

@@ -664,6 +664,7 @@
       "east"
     ],
     "iceberg": false,
+    "dataStreams": false,
     "ok": true,
     "upstream": [
       {
@@ -711,7 +712,7 @@
           "title": "Rename logs",
           "updated": 1767225600
         },
-        "commits": 11,
+        "commits": 12,
         "head": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
         "lastSave": 1767225600,
         "name": "rename-logs",
@@ -1688,7 +1689,7 @@
                 "destinations": [
                   0
                 ],
-                "document": "{\"_raw\":\"test\",\"field\":\"test\",\"type\":\"str\"}"
+                "document": "{\"_raw\":\"test\"}"
               }
             ],
             "exceptions": [],
@@ -1705,7 +1706,7 @@
     "schema": {
       "fields": [
         {
-          "field": "test",
+          "field": "host",
           "type": "str"
         }
       ],
@@ -1748,7 +1749,19 @@
   },
   "POST /api/areas/{area}/undo": {
     "commit": "3b47dd3c7c5252e5e30cb53a9706c60b3c4ab856",
-    "errors": [],
+    "errors": [
+      {
+        "assignmentIndex": null,
+        "field": null,
+        "function": null,
+        "item": null,
+        "message": "worker group \"east\": route events → parse references unknown pipeline \"parse\"",
+        "pipeline": null,
+        "rule": null,
+        "span": null,
+        "step": null
+      }
+    ],
     "ok": true
   },
   "POST /api/auth/login": {
@@ -1837,7 +1850,16 @@
             ]
           }
         ],
-        "routes": []
+        "routes": [
+          {
+            "id": "all",
+            "reasons": [
+              {
+                "type": "edited"
+              }
+            ]
+          }
+        ]
       }
     ]
   },

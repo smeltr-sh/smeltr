@@ -3,7 +3,7 @@ use super::DestinationSpec;
 use crate::io::settings::DataStreams;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ElasticsearchDestinationDto {
     /// The cluster's base address, and each zone's.
@@ -44,7 +44,7 @@ pub struct ElasticsearchDestinationDto {
     zone_attribute: Option<String>,
     /// Whether a worker creates each data stream it writes to, from an index template it writes for that name.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    auto_create: bool,
+    pub(crate) auto_create: bool,
     /// The component templates each created index template lists after smeltr's own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     component_templates: Vec<String>,

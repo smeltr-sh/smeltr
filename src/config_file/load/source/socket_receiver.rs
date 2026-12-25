@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 /// Its framing sits beside its own settings rather than among them, as no flattened block may flatten another.
 pub type SocketReceiverSourceDto = ReceiverSourceDto<SocketReceiverDto, FramingSettingsDto>;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SocketReceiverDto {
     /// The networks a sender may connect from, as CIDR blocks such as `10.0.0.0/8`. Nothing it receives carries a
