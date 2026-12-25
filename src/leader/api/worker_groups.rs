@@ -239,6 +239,7 @@ pub(crate) struct CreateWorkerGroupRequest {
     /// The hue to draw the group in, in degrees. When it is absent, the group takes the first default that no group
     /// uses.
     #[serde(default)]
+    #[schemars(range(min = 0, max = 359))]
     hue: Option<i64>,
 }
 
@@ -476,6 +477,7 @@ pub(crate) async fn delete_worker_group(
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 pub(crate) struct SetGroupHueRequest {
+    #[schemars(range(min = 0, max = 359))]
     hue: i64,
 }
 
