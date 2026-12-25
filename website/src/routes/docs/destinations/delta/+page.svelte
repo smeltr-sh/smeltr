@@ -227,8 +227,8 @@
       after it. This is a <code>.crc</code> file in <code>_delta_log/</code>. It holds the number of
       data files in that version and their total size. A reader that supports version checksum files
       can use it to check that it read the log correctly. If another tool's commit leaves the
-      assigned worker unable to count the table's files, the assigned worker writes no more version
-      checksum files until the next checkpoint.
+      assigned worker unable to count the table's files, it writes no more version checksum files
+      until the next checkpoint.
     </li>
     <li>Every hour, it checks for old log entries to delete and small files to compact.</li>
     <li>Once a day, it also checks for orphan files and unused sidecar files to delete.</li>
