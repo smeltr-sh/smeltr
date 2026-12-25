@@ -1342,6 +1342,8 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
     let unfit = rng.chance(5);
     let sent = batches_for(&mut rng, reached, c, &format!("s{seed}"), poison, unfit, false);
     let stall = rng.chance(12).then(|| *rng.pick(&[301, 401, 403, 404, 501]));
+    // With every row refused before it goes, no request is made to be answered.
+    let stall = stall.filter(|_| sent.iter().flatten().any(|s| s.refused.is_none()));
     let script = Script {
         c: c.clone(),
         items: (sent.iter().enumerate())
