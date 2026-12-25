@@ -3,7 +3,7 @@ use super::DestinationSpec;
 use serde::{Deserialize, Serialize};
 
 /// A PostgreSQL table that already exists, which the route's record is written into.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PostgresDestinationDto {
     #[serde(flatten)]
