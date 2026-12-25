@@ -316,12 +316,14 @@ describe('the warnings about what a pipeline writes to Delta', () => {
 });
 
 describe('the warning for sorting by a partition column', () => {
-  async function open() {
-    saved = [{ id: 'on', type: 'eval', assignments: [{ target: 'n', expr: '1' }] }];
-    sortColumns = [
+  async function open(
+    columns: typeof sortColumns = [
       ['on', 'host', null],
       ['on', 'user', null],
-    ];
+    ],
+  ) {
+    saved = [{ id: 'on', type: 'eval', assignments: [{ target: 'n', expr: '1' }] }];
+    sortColumns = columns;
     vi.useFakeTimers();
     await openOn('a', 's1');
     await lastRan('s1');
@@ -337,6 +339,21 @@ describe('the warning for sorting by a partition column', () => {
       ),
     );
     expect(target.textContent).not.toContain('Sort by user');
+  });
+
+  it('is left out for a column whose Delta warning says to remove it', async () => {
+    partitionedBy = { ok: ['lake'] };
+    await open([['on', 'ok', 'bool']]);
+    await vi.waitFor(() => expect(target.textContent).toContain('Remove ok from'));
+    expect(target.textContent).not.toContain('Sort by ok');
+  });
+
+  it('shows for that column where the pipeline reaches no Delta destination', async () => {
+    delta = false;
+    partitionedBy = { ok: ['ice'] };
+    await open([['on', 'ok', 'bool']]);
+    await vi.waitFor(() => expect(target.textContent).toContain('Sort by ok only if'));
+    expect(target.textContent).not.toContain('Remove ok from');
   });
 
   it('is left out where no sort column partitions a table', async () => {

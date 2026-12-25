@@ -483,7 +483,8 @@ value, the tables an Iceberg or Delta destination creates. Every row in a
 partition has the same value for that column. The warning names the
 destinations, because the pipeline may also write to other tables, where sorting
 by the column helps. It reads `partitionBy` alone: the leader does not see how a
-table that already exists is partitioned.
+table that already exists is partitioned. A `bool` or `bytes` column that gets
+the Delta warning does not get this one too.
 
 ## Lists
 
