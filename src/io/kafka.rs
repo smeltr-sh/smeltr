@@ -933,6 +933,12 @@ impl Source for KafkaSource {
         Ok(())
     }
 
+    /// Reads on from what it committed, in place: closing it would take its topics out of the group.
+    fn read_again(&mut self, _given_up: &[(BatchId, u64)]) -> Result<super::GivenBack, IoError> {
+        self.slot.read_again(&self.consumer())?;
+        Ok(super::GivenBack::Lost(0))
+    }
+
     /// Pauses every partition this source owns, and each one the group assigns while blocked. The client keeps
     /// polling, so a block is not an eviction and a rebalance.
     fn block(&mut self) -> Result<(), IoError> {
@@ -2120,6 +2126,7 @@ mod tests {
     /// `config` as destination 7, with no TLS and a 30-second stall.
     fn destination(config: KafkaDestinationConfig) -> DestinationConfig {
         DestinationConfig {
+            refused: Default::default(),
             id: DestId::new(7),
             name: "d".into(),
             kind: DestinationKind::Kafka(config),

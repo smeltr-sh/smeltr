@@ -14,7 +14,7 @@
   import Button, { BUSY, INCOMPLETE, SAVE_FIRST } from './Button.svelte';
   import StateMark from './StateMark.svelte';
   import InlineError from './InlineError.svelte';
-  import { tick, untrack } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
   import PipelineFindings from './PipelineFindings.svelte';
   import Ticked from './Ticked.svelte';
   import { loadExpanded, opening, saveExpanded } from './StepEditor.svelte';
@@ -128,7 +128,7 @@
   import SampleMenu from './SampleMenu.svelte';
   import { SampleChoices, recordsOf } from './sampleChoices.svelte';
   import PencilIcon from './PencilIcon.svelte';
-  import { freeName, mintPipelineId } from './ids';
+  import { freeName } from './ids';
   import {
     announcePipelineNames,
     newPipelineHash,
@@ -147,8 +147,11 @@
     for: making,
     back,
     test,
+    pipelineId,
   }: {
     id: string;
+    /** The id this pipeline is saved under. A new one has it before its first save, while `id` is `new`. */
+    pipelineId: string;
     showJson?: boolean;
     sample?: string;
     /** What a route being made takes: a new pipeline starts on a sample of it, with the steps proposed from it. */
@@ -161,11 +164,13 @@
 
   const readOnly = !editable();
 
-  // The id this pipeline is saved under: empty until a new one's first
-  // save, and distinct from the route param `id`, which may be `new`.
+  // Set once this editor is off the screen. A slow answer can still arrive then,
+  // and must leave the address and the next editor alone.
+  let gone = false;
+  onDestroy(() => (gone = true));
+
+  // `pipelineId` once the pipeline is read or saved, and empty before that.
   let loadedId = $state('');
-  let newId = $state('');
-  let pipelineId = $derived(loadedId || newId);
   let pipelineName = $state('New pipeline');
   let steps: Step[] = $state([]);
   /** The schemas its rows are held to, by id (`PipelineDto.produces`). */
@@ -202,12 +207,8 @@
   let savedPipelineName = $state('');
   let savedSteps: Step[] = $state([]);
   let savedProduces: string[] = $state([]);
-  // `loading` guards the window between a route change and the fetch it
-  // starts landing: `steps` still holds whatever the previous route left
-  // there (or the "New pipeline" default) while `savedSignature` has not
-  // yet been set for the id now in the URL, which would otherwise read as
-  // dirty -- backward, and specifically for a pipeline nothing has
-  // touched yet.
+  // Until the pipeline is read, the editor holds the "New pipeline" default and
+  // `savedSignature` is empty, so the default would look like unsaved changes.
   let loaded = $derived(!loading && !loadFailed);
   let isDirty = $derived(loaded && editSignature !== savedSignature);
   // A brand new pipeline that nothing has touched yet is not dirty (its
@@ -217,8 +218,8 @@
   let neverSaved = $derived(!loading && id === 'new' && loadedId === '');
 
   /** The file this editor holds unsaved work for (`edits.ts`). Derived, because
-   * this component is reused across a route change rather than remounted, so
-   * the pipeline it is holding for moves under it. */
+   * a new pipeline's first save moves `id` from `new` to the id it was saved
+   * under. */
   let FILE = $derived(`pipelines/${id}`);
   /** The commit that the saved pipeline was read or written at. Null for a
    * pipeline that does not exist yet. */
@@ -368,9 +369,6 @@
 
   $effect(() => {
     if (id === 'new') {
-      loadedId = '';
-      newId = mintPipelineId();
-      connections = null;
       result = lastGoodResult = null;
       show({ pipelineName: newPipelineName(), steps: [] });
       loading = false;
@@ -388,18 +386,12 @@
     // The URL just caught up with a save. The state in hand is newer
     // than a refetch, and a Loading flash would remount JsonEditPage
     // before its "Saved." shows.
-    if (id === loadedId) {
-      loading = false;
-      loadFailed = false;
-      return;
-    }
+    if (id === loadedId) return;
     loading = true;
     loadFailed = false;
     result = lastGoodResult = null;
-    let current = true;
     getPipeline(id)
       .then((res) => {
-        if (!current) return;
         if (res.ok && res.pipeline) {
           const read = res.pipeline;
           const draft = {
@@ -416,15 +408,12 @@
         }
       })
       .catch((e) => {
-        if (current) loadFailed = true;
+        loadFailed = true;
         reported(e);
       })
       .finally(() => {
-        if (current) loading = false;
+        loading = false;
       });
-    return () => {
-      current = false;
-    };
   });
 
   // The edit, held for the tab's life rather than this component's. This is the
@@ -433,9 +422,6 @@
   // A new pipeline's first save is the one exception: the key moves from `new`
   // to the id that save wrote, so that save drops the record it saved under by
   // hand. The label is the name box, since the key holds an id.
-  // Keep this below the load above, which first marks the next pipeline as
-  // loading. If this ran before the load, it would keep the last pipeline's
-  // edits as the next one's.
   $effect(() => {
     // A pipeline that did not load holds only the defaults, nothing of the person's.
     if (!loaded || moved) return;
@@ -519,7 +505,7 @@
         undoError =
           errorText(res.errors) ||
           (res.conflict ? 'The branch moved since this pipeline was read.' : 'Not undone.');
-      } else if (!existedAtBase) {
+      } else if (!existedAtBase && !gone) {
         location.hash = '#/build/pipelines';
       } else {
         // Clearing what was loaded is what makes the loader read it again.
@@ -542,11 +528,6 @@
    * naming a step can be shown on it. */
   let saveErrors = $state<ApiError[]>([]);
 
-  /** The ids an error might name this pipeline by: the one a save writes, and
-   * the route's while that is a real id. Never the name, which another
-   * pipeline -- an inlined callee among them -- may share. */
-  let myIds = $derived([pipelineId, id === 'new' ? '' : id].filter((v) => v !== ''));
-
   /** A save error belongs to a step only when it names this pipeline and a
    * step this pipeline actually has. An error from an inlined callee names
    * one it does not, and stays in the message above the editor rather than
@@ -555,7 +536,7 @@
     return (
       e.step !== null &&
       e.pipeline !== null &&
-      myIds.includes(e.pipeline) &&
+      e.pipeline === pipelineId &&
       errorsByStep(steps, [e]).size > 0
     );
   }
@@ -595,12 +576,10 @@
 
   /** Save under the pipeline's stable ID, preserving callers through a rename. */
   async function save(): Promise<boolean> {
-    // A slow save can outlive the page it was for: this component is reused
-    // across a route change rather than remounted, so `steps` may belong to
-    // a different pipeline by the time the response lands. Jumping then
-    // would send the reader wherever a step happens to share that id in
-    // whatever is now on screen -- captured here to tell the two apart.
+    // A slow save can outlive this editor. `id` and `pipelineId` follow the
+    // address even then, so the save keeps both as they were when it started.
     const savingId = id;
+    const targetId = pipelineId;
     if (pipelineName.trim() === '') {
       unnamed = true;
       return false;
@@ -621,7 +600,6 @@
       // `steps` on success would instead mark it saved and clear the draft
       // protecting it.
       const submitted = { pipelineName, steps: $state.snapshot(steps), produces: [...produces] };
-      const targetId = pipelineId;
       const res = await putPipeline(targetId, {
         id: targetId,
         name: submitted.pipelineName,
@@ -631,7 +609,7 @@
       // What a save refused, or broke although it was saved, is placed on the steps it concerns.
       if (!res.conflict && res.errors.length > 0) {
         saveErrors = res.errors;
-        const broken = id === savingId ? orderedStepErrors(steps, saveErrorsByStep) : [];
+        const broken = orderedStepErrors(steps, saveErrorsByStep);
         if (broken.length > 0) jumpToStepId = broken[0].step.id;
         // The bar lists what no step takes, and links to each step that holds the rest.
         errors.claim(
@@ -648,16 +626,23 @@
         );
       }
       if (res.ok) {
+        // An editor was opened since at the same address. The edits held under
+        // that address are now its own, so this save must not drop them.
+        if (gone && id === savingId) return true;
         // Clear the draft under the URL this save was submitted from,
         // including `#/build/pipelines/new` on a new pipeline's first save.
+        const held = heldFor(`pipelines/${savingId}`);
         drop(`pipelines/${savingId}`);
-        if (id !== savingId) return true;
-        const savedFrom = pipelineId;
+        markSaved(submitted, res.commit);
+        // What was typed since stays unsaved, on top of what was saved. While
+        // `moved` is still asking about an older edit, `held` is that edit. The
+        // save has dropped it, so it must not be held again.
+        if (held && !moved)
+          hold(`pipelines/${targetId}`, { ...held, baseline: savedSignature, readAtCommit });
+        if (gone) return true;
         loadedId = targetId;
         saveMessage = 'Saved.';
-        markSaved(submitted, res.commit);
-        // A save that changes `pipelineId` leaves the tests to the effect on `pipelineId`.
-        if (pipelineId === savedFrom) void runOwnTests();
+        void runOwnTests();
         if (back) location.hash = withPipeline(back, targetId);
         else if (id !== targetId) {
           location.hash = `#/build/pipelines/${encodeURIComponent(targetId)}${showJson ? '/json' : ''}`;
@@ -665,9 +650,11 @@
         return true;
       }
       if (res.conflict) {
-        // Its own panel, which offers the retry this dialog could not.
+        // A conflict has its own panel, which offers a retry that the error bar
+        // cannot. When this editor is no longer on screen, the error bar reports
+        // the refusal.
         conflict = res.conflict;
-        errors.shown(res.errors);
+        if (!gone) errors.shown(res.errors);
       }
       return false;
     } catch {
@@ -694,13 +681,13 @@
       ...(parsed.produces.length > 0 ? { produces: parsed.produces } : {}),
     });
     if (res.ok) {
+      if (gone && id === savingId) return { ok: true, errors: '' };
       drop(`pipelines/${savingId}`);
-      if (id !== savingId) return { ok: true, errors: '' };
-      const savedFrom = pipelineId;
+      if (gone) return { ok: true, errors: '' };
       show(parsed);
       loadedId = targetId;
       markSaved(parsed, res.commit);
-      if (pipelineId === savedFrom) void runOwnTests();
+      void runOwnTests();
       if (back) location.hash = withPipeline(back, targetId);
       else if (id !== targetId) {
         location.hash = `#/build/pipelines/${encodeURIComponent(targetId)}/json`;
@@ -785,14 +772,12 @@
   /** The sample the rows on screen came from. */
   let lastSample = $state('');
 
-  // The pipeline, and the sample in the URL, that the opening choice was last
-  // made for. This component is reused across a route change, so each pipeline
-  // opened chooses afresh and does not keep the previous pipeline's choice.
-  let openedFor = '';
+  // The sample in the URL that the opening choice was last made for. A link can
+  // change it while this pipeline is open.
+  let openedFor: string | undefined;
   $effect(() => {
-    const opened = JSON.stringify([pipelineId, sample]);
-    if (!choices.loaded || loading || !pipelineId || opened === openedFor) return;
-    openedFor = opened;
+    if (!choices.loaded || loading || sample === openedFor) return;
+    openedFor = sample;
     // `sample` came in from the URL (a sample row's "Run in a pipeline"
     // link, or a pipeline opened from the list while it held one). With
     // no sample named, or one that is not on this branch, the editor opens
@@ -821,7 +806,7 @@
   const runOwnTests = () =>
     standings.run(tests.filter((t) => t.pipeline === pipelineId).map((t) => t.id));
   $effect(() => {
-    void [tests, pipelineId];
+    void tests;
     untrack(() => void runOwnTests());
   });
 

@@ -104,6 +104,7 @@ impl From<&crate::io::settings::SourceKind> for System {
             },
             SourceKind::Delta(_) => System::Delta,
             SourceKind::Iceberg(_) => System::Iceberg,
+            SourceKind::Refused => unreachable!("the map draws only a group without errors"),
         }
     }
 }
@@ -131,6 +132,7 @@ impl From<&crate::io::settings::DestinationKind> for System {
             DestinationKind::Iceberg(_) => System::Iceberg,
             DestinationKind::Delta(_) => System::Delta,
             DestinationKind::Postgres(_) => System::Postgres,
+            DestinationKind::Refused => unreachable!("the map draws only a group without errors"),
         }
     }
 }

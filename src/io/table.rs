@@ -138,7 +138,8 @@ pub enum Maintenance {
     /// Expires what the table's retention lets go. It rewrites a partition's small files once they add up to the
     /// table's target file size.
     Hourly,
-    /// Writes a Delta table's checkpoint once one is due. The other two do too.
+    /// Writes a Delta table's checkpoint once one is due, and writes its compacted commits, as the other two variants
+    /// also do.
     EveryMinute,
 }
 
@@ -266,6 +267,8 @@ fn maintain_each(memory: &Arc<MemoryAccount>, mut due: impl FnMut(&mut Maintaine
         // A panic fails this table's run only. The keeper reads the table again at the start of each run, so it is
         // kept for the next.
         let started = Instant::now();
+        // Each line the run logs names the table.
+        let _about = tracing::trace_span!(target: "destinations", "a table's maintenance", destination = %key.destination, place = %key.place).entered();
         let run = std::panic::AssertUnwindSafe(|| keeper.maintain(maintenance, memory));
         if let Err(panic) = std::panic::catch_unwind(run) {
             let panic = crate::logs::panic_text(&*panic);
@@ -1137,6 +1140,24 @@ mod tests {
         assert_eq!(runs.lock().len(), 4, "a table no committer has open");
     }
 
+    #[test]
+    fn a_line_that_a_run_logs_names_its_table() {
+        struct Warns;
+        impl Maintain for Warns {
+            fn maintain(&mut self, _: Maintenance, _: &Arc<MemoryAccount>) {
+                tracing::warn!(name: "noted", target: "destinations", "a line");
+            }
+        }
+        let _listed = Listed::new(table("s3://b/warns"), Box::new(Warns));
+        assign(vec![table("s3://b/warns")]);
+        let events = crate::logs::handed(|| maintain_now(Maintenance::Hourly, &crate::memory_bank::ample()));
+        let line = events.iter().find(|event| event.r#type == "noted").expect("the line");
+        let has = |name: &str, value: &str| {
+            (line.fields.iter()).any(|(n, v)| n == name && *v == crate::logs::Value::Str(value.into()))
+        };
+        assert!(has("destination", "lake") && has("place", "s3://b/warns"));
+    }
+
     /// Maintenance of a table that panics, counting its runs.
     struct Panics(Arc<crate::sync::Mutex<usize>>);
 
@@ -1287,6 +1308,49 @@ mod tests {
             column_stats(&metadata, 0, Some(&Kind::Fixed(2))).bounds,
             Some((Bound::Bytes(vec![1, 255]), Bound::Bytes(vec![9, 0])))
         );
+    }
+
+    #[test]
+    fn a_file_compressed_with_any_codec_another_writer_has_is_read() {
+        use parquet::basic::Compression as Codec;
+        let batch = RecordBatch::try_from_iter([("v", Arc::new(Int64Array::from(vec![7, 8])) as ArrayRef)]).unwrap();
+        let objects = Objects {
+            store: Arc::new(object_store::memory::InMemory::new()),
+            runtime: crate::io::objects::runtime().unwrap(),
+            stall_after: Duration::from_secs(10),
+            memory: crate::memory_bank::ample(),
+        };
+        let path = Path::from("t/a.parquet");
+        for codec in [
+            Codec::UNCOMPRESSED,
+            Codec::SNAPPY,
+            Codec::GZIP(Default::default()),
+            Codec::BROTLI(Default::default()),
+            Codec::LZ4,
+            Codec::LZ4_RAW,
+            Codec::ZSTD(Default::default()),
+        ] {
+            let properties = WriterProperties::builder().set_compression(codec).build();
+            let mut file = Vec::new();
+            let mut writer = ArrowWriter::try_new(&mut file, batch.schema(), Some(properties)).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            let size = file.len() as u64;
+            objects.runtime.block_on(objects.store.put(&path, file.into())).unwrap();
+            let mut read = Vec::new();
+            for_each_batch(
+                &objects,
+                &path,
+                size,
+                |_| true,
+                |batch| {
+                    read.push(batch);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(read, std::slice::from_ref(&batch), "{codec:?}");
+        }
     }
 
     #[test]

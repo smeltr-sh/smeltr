@@ -1203,6 +1203,7 @@ mod tests {
     fn a_destinations_builder_takes_what_the_destination_says() {
         use crate::io::settings::{Address, DestinationKind, HttpDestinationConfig, Newlines, RequestBody};
         let d = DestinationConfig {
+            refused: Default::default(),
             id: DestId::new(7),
             name: "intake".into(),
             kind: DestinationKind::Http(HttpDestinationConfig {

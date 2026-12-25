@@ -146,7 +146,17 @@ pub fn build_source(
                 ledgers,
             ))),
         },
+        SourceKind::Refused => unreachable!("`check_refused` fails first"),
     }
+}
+
+/// Fails the opening of a source or destination whose configuration has the errors `refused`.
+pub(crate) fn check_refused(refused: &std::collections::BTreeSet<String>) -> Result<(), IoError> {
+    if refused.is_empty() {
+        return Ok(());
+    }
+    let errors: Vec<&str> = refused.iter().map(String::as_str).collect();
+    Err(IoError::transient(errors.join("; ")))
 }
 
 /// What sending a delivery unit's rows holds beside the rows themselves until they are acknowledged, measured from the
@@ -171,6 +181,7 @@ pub fn build_destination(
 ) -> Result<Box<dyn Destination>, IoError> {
     use crate::io::settings::DestinationKind;
     let d = destination;
+    check_refused(&d.refused)?;
     match &d.kind {
         DestinationKind::Kafka(_) => Ok(Box::new(kafka::KafkaDestination::new(
             d,
@@ -189,6 +200,7 @@ pub fn build_destination(
         DestinationKind::Iceberg(c) => Ok(Box::new(iceberg::table::destination(c, d, account, records, secrets)?)),
         DestinationKind::Delta(c) => Ok(Box::new(delta::table::destination(c, d, account, records, secrets)?)),
         DestinationKind::Postgres(c) => Ok(Box::new(postgres::table::destination(c, d, account, records, secrets)?)),
+        DestinationKind::Refused => unreachable!("`check_refused` fails first"),
     }
 }
 
@@ -496,6 +508,25 @@ pub trait Source: Send {
         false
     }
 
+    /// Whether it holds memory borrowed from the sources' bank that another source wants, asked on every turn. `down` is
+    /// whether this source is down now. The default is no: a source that borrows none keeps nobody waiting.
+    fn wanted(&self, _down: bool) -> bool {
+        false
+    }
+
+    /// Gives back the memory of what it holds and has not handed over, asked while it is down and
+    /// [`wanted`](Self::wanted). What only this worker holds is lost. By default the source is opened again.
+    fn give_back(&mut self) -> Result<GivenBack, IoError> {
+        Ok(GivenBack::Reopen)
+    }
+
+    /// The batches in `given_up`, each with how many rows of it, will not be delivered as read: a destination that is
+    /// down gave them up. The source reads them again, has their sender send them again, or loses them. None of them
+    /// is ever in a [`commit`](Self::commit) before this. By default the source is opened again.
+    fn read_again(&mut self, _given_up: &[(BatchId, u64)]) -> Result<GivenBack, IoError> {
+        Ok(GivenBack::Reopen)
+    }
+
     /// Records the source let go before they were read, since the last call: ones a sender could not be made to wait
     /// for, which arrived while the source had no room. The default is none: a source that can wait never lets go.
     fn take_dropped(&mut self) -> u64 {
@@ -602,6 +633,15 @@ pub trait Source: Send {
     fn serve(&mut self) -> Result<(), IoError> {
         Ok(())
     }
+}
+
+/// What became of records a source gave back, or that a destination gave up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GivenBack {
+    /// They come again once the source is closed and opened from what it committed.
+    Reopen,
+    /// The source goes on as it is. It lost this many records, which nothing can send again.
+    Lost(u64),
 }
 
 /// Fills a source's batches on transform threads (`design doc, Runtime stages`). Each batch is its id's: the source

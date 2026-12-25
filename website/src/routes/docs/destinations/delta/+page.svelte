@@ -201,7 +201,7 @@
   <p>
     Smeltr writes a checkpoint every 100 commits by default. Set
     <code>delta.checkpointInterval</code> on the table to change this interval. Smeltr writes
-    checkpoints even when <code>maintainTable</code> is off.
+    checkpoints and compacted commits even when <code>maintainTable</code> is off.
   </p>
   <p>
     To have Smeltr write V2 checkpoints, set <code>delta.checkpointPolicy</code> to <code>v2</code>
@@ -214,6 +214,11 @@
   </p>
   <ul>
     <li>Every minute, it writes a checkpoint if one is due.</li>
+    <li>
+      It also writes a compacted commit for every 10 commits since the last checkpoint. This is a
+      <code>.compacted.json</code> file in <code>_delta_log/</code>. A reader that supports
+      compacted commits can then open the table from fewer files.
+    </li>
     <li>Every hour, it checks for old log entries to delete and small files to compact.</li>
     <li>Once a day, it also checks for orphan files and unused sidecar files to delete.</li>
   </ul>
@@ -267,6 +272,17 @@
       <strong>Daily check.</strong> A partition qualifies if it has at least two small files, even
       if their combined size is below the target. One small file is enough if it is not in the
       table's current <a href="#sort-order">sort order</a>.
+    </li>
+    <li>
+      <strong>Sorted file clusters.</strong> To let queries that filter on the first column of the
+      table's
+      <a href="#sort-order">sort order</a> skip more files, raise
+      <strong>sorted file cluster size</strong> (<code>sortedFileClusterBytes</code>). The default
+      is 100 GiB. A sorted file cluster is the files that one merge writes, with their rows in order
+      from one file to the next. The hourly and daily checks merge a cluster again once the
+      partition's smaller files and clusters have at least as much data. The checks stop merging a
+      cluster once it reaches 75% of the sorted file cluster size. Each merge rewrites the whole
+      cluster.
     </li>
     <li>
       <strong>Deleted rows.</strong> The daily check also rewrites any file, whatever its size, with more
@@ -537,6 +553,20 @@
       The warning ends with an error. Find that error under <a href="#compaction-errors"
         >Compaction errors</a
       >.
+    </dd>
+    <dt>
+      <strong
+        >Give this worker more memory for table maintenance. Merging 10 of this table's sorted file
+        clusters at once can take … MiB, and table maintenance on this worker has … MiB. Until then,
+        compaction rewrites the table's rows more often.</strong
+      >
+    </dt>
+    <dd>
+      Raise the memory limit of every worker in the worker group, or raise
+      <code>worker.runtime.maintenance_weight</code> to give table maintenance
+      <a href="/docs/enroll-worker/sizing#share-memory">a larger share</a>. A table with more
+      columns needs more memory. For example, with 128 MiB row groups, Smeltr calculates about 1.8
+      GiB for a table with 25 columns and 2.5 GiB for one with 100.
     </dd>
     <dt>
       <strong

@@ -2186,7 +2186,7 @@ fn files_as_asked(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Resu
         properties.extend([
             ("write.parquet.bloom-filter-enabled.column.msg", "true".to_string()),
             (CODEC, codec.to_string()),
-            ("write.parquet.compression-level", level.to_string()),
+            (LEVEL, level.to_string()),
         ]);
         let asked = Asked::written(w, &columns, &[], location, &properties, &rows)?;
         let mut files = asked.objects(w)?;
@@ -3411,6 +3411,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         listed: Default::default(),
     };
     let mut d = DestinationConfig {
+        refused: Default::default(),
         id: crate::core::id::DestId::new(0),
         name: "d".into(),
         kind: crate::io::settings::DestinationKind::Iceberg(config.clone()),

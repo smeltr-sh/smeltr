@@ -96,7 +96,8 @@ pub(crate) struct Supervisor {
     resources: Mutex<crate::resources::Sampler>,
     /// What the leader lists, and the invitations waiting for the deployer. With a runtime running, the runtime
     /// decides -- it is what knows which sources it reads, and a second consumer opened here against one would be
-    /// two on one source -- except for a session this process still holds, which stays here.
+    /// two on one source -- except for a session this process still holds, which stays here. While the runtime stops, a
+    /// new capture that reads its source itself is served here.
     invitations: Mutex<Invitations>,
     /// Capture reports waiting for the leader.
     outbox: Mutex<super::outbox::Outbox>,
@@ -999,16 +1000,22 @@ impl Supervisor {
         outbox.keep_listed(&listed);
 
         let inv = &mut *held;
-        if inv.listed != listed {
-            inv.listed = listed;
-            inv.changed = true;
-        }
+        let listed_before = std::mem::replace(&mut inv.listed, listed);
+        inv.changed |= listed_before != inv.listed;
+        let stopping = self.supervising.lock().phase.as_deref() == Some("stopping");
         inv.answered.retain(|s| inv.listed.contains(s));
         let queued = std::mem::take(&mut inv.queued);
         inv.queued = queued.into_iter().filter(|i| inv.wants(&i.session)).collect();
         let mut unreadable = Vec::new();
         for invitation in invited {
             match invitation {
+                // Served here while the deployer waits for the runtime to stop. A capture that an earlier answer from the
+                // leader listed is left alone, because that runtime may be filling it.
+                crate::heartbeat::Invited::Readable(invitation)
+                    if stopping && invitation.reads_source_itself() && !listed_before.contains(&invitation.session) =>
+                {
+                    self.serve_here(*invitation);
+                }
                 crate::heartbeat::Invited::Readable(invitation) => {
                     if inv.wants(&invitation.session) && !inv.queued.iter().any(|q| q.session == invitation.session) {
                         inv.queued.push(*invitation);
@@ -1449,6 +1456,7 @@ impl Supervisor {
             Slot::Vacant(_) => return slot,
             Slot::Running { handle, inbox, .. } | Slot::Blocked { handle, inbox } => (handle, inbox),
         };
+        self.phase("stopping");
         match self.end(handle, &inbox) {
             Ok(vacant) => {
                 self.retired(&inbox);
@@ -1604,7 +1612,6 @@ impl Supervisor {
         }
         if let Slot::Running { handle, .. } = &slot {
             tracing::info!(name: "restarting", target: "processes", subject = %handle.commit, "restarting the deployment");
-            self.phase("stopping");
             slot = self.stop(slot);
         }
         s.acted = None;
@@ -1654,9 +1661,6 @@ impl Supervisor {
 
         // Nothing may start while something might still be consuming, so the old runtime is confirmed dead
         // before the new one is asked to exist.
-        if matches!(slot, Slot::Running { .. }) {
-            self.phase("stopping");
-        }
         match self.stop(slot) {
             // A process asked to end while the old runtime stopped starts nothing it would only stop again.
             Slot::Vacant(vacant) if self.exiting() => Slot::Vacant(vacant),
@@ -1995,10 +1999,7 @@ impl Supervisor {
     /// that is ending anyway.
     fn end_for_exit(&self, slot: Slot) -> ! {
         let _held = match slot {
-            running @ Slot::Running { .. } => {
-                self.phase("stopping");
-                self.stop(running)
-            }
+            running @ Slot::Running { .. } => self.stop(running),
             slot => slot,
         };
         self.phase("stopped");
@@ -2060,6 +2061,12 @@ impl Supervisor {
                 true
             }
         }
+    }
+
+    /// Serves a capture in this process. The caller holds the invitations lock.
+    fn serve_here(&self, invitation: crate::heartbeat::CaptureInvitation) {
+        let secrets = self.secrets.lock().clone();
+        serve_capture(&self.captures, invitation, &self.registry, &secrets);
     }
 
     /// Hand each waiting invitation to the runtime, or serve it here when none is running. A worker with nothing
@@ -2137,10 +2144,7 @@ impl Supervisor {
                         wedged = true;
                     }
                 }
-                None => {
-                    let secrets = self.secrets.lock().clone();
-                    serve_capture(&self.captures, invitation, &self.registry, &secrets);
-                }
+                None => self.serve_here(invitation),
             }
         }
         if !requeue.is_empty() {
@@ -2497,7 +2501,7 @@ fn committer_time(repo_dir: &Path, commit: &str) -> Result<i64, String> {
 /// anything is consumed, and the supervisor tries the latest target again.
 pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime) -> Result<Deployment, String> {
     let mut system = load_target(&spec.repo_dir, &spec.commit, &spec.group_id)?;
-    let (topology, broken) = system.compile_runnable();
+    let topology = system.compile_runnable();
     // What differs between the workers of a group, which the bundle they all run cannot say.
     let zone = crate::startup_config::worker_zone();
     for source in &mut system.topology.sources {
@@ -2527,7 +2531,6 @@ pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime
     deploy(
         &system,
         Arc::new(topology),
-        &broken,
         spec.thread_limit,
         spec.heartbeat_interval,
         fitted,
@@ -2536,8 +2539,9 @@ pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime
     .map_err(|e| e.to_string())
 }
 
-/// The captures the supervisor serves itself, while no runtime runs. They are charged to the memory a runtime would
-/// otherwise be sized to, which is idle while none runs.
+/// The captures the supervisor serves itself, while no runtime runs or while the runtime stops. They are charged to the
+/// memory a runtime would otherwise be sized to. A stopping runtime still uses its own, so the two together can use
+/// more than that.
 fn own_captures(memory: usize) -> Arc<capture::session::Captures> {
     let captures = capture::session::Captures::default();
     captures.charge_to(
@@ -3220,6 +3224,31 @@ mod tests {
         let held = supervisor.invitations.lock();
         let sessions: Vec<&str> = held.queued.iter().map(|i| i.session.as_str()).collect();
         assert_eq!(sessions, vec!["s1", "s2"], "a repeated invitation was queued again");
+    }
+
+    /// While a runtime stops, the deployer takes nothing from the queue. A new capture that reads its source itself is
+    /// still served at once. One that taps the deployment waits for the next runtime. So does one listed before the
+    /// stop, which the stopping runtime may be filling.
+    #[test]
+    fn a_capture_that_reads_its_source_itself_is_served_while_the_runtime_stops() {
+        let supervisor = supervisor_for(temp_dir("invitation-stopping"));
+        let reads_itself = |session: &str| {
+            crate::heartbeat::Invited::Readable(Box::new(crate::heartbeat::CaptureInvitation {
+                start: Some(crate::config_file::StartPositionDto::Earliest {}),
+                ..capture_invitation(session)
+            }))
+        };
+        supervisor.follow_captures(vec![reads_itself("before")]);
+
+        supervisor.phase("stopping");
+        for _ in 0..2 {
+            supervisor.follow_captures(vec![reads_itself("before"), invited("taps"), reads_itself("new")]);
+        }
+
+        assert!(supervisor.captures.holds("new"), "a new capture waited for the stop");
+        for waiting in ["before", "taps"] {
+            assert!(!supervisor.captures.holds(waiting), "{waiting} was served here");
+        }
     }
 
     /// The leader lists every capture it still wants on every answer, and wants nothing more of a session it leaves
@@ -4754,16 +4783,17 @@ mod tests {
         );
     }
 
-    /// Whatever is wrong with one source or destination is why it does not open, and the deployment starts: a pipeline's
-    /// error for the source feeding it, a certificate this worker lacks for the source serving it, and a credential it
-    /// lacks for the destination signing in with it.
+    /// Anything wrong with one source or destination keeps only it from opening, and the deployment still starts: a
+    /// setting a save would refuse, a pipeline's error for the source feeding it, a certificate this worker lacks for
+    /// the source serving it, and a credential it lacks for the destination signing in with it.
     #[test]
     fn what_is_wrong_with_a_source_or_a_destination_keeps_only_it_from_opening() {
         let dir = repo("one-part-broken");
         write(
             &dir,
             "groups/west/sources.json",
-            r#"[{"id":"broken","type":"metrics","bucketSeconds":1},
+            r#"[{"id":"unset","type":"kafka","brokers":"","topics":["t"],"groupId":"g"},
+                {"id":"broken","type":"metrics","bucketSeconds":1},
                 {"id":"receiver","type":"socketReceiver","framing":"syslog","port":1514,"allowFrom":["10.0.0.0/8"],"certificate":"rx"},
                 {"id":"works","type":"metrics","bucketSeconds":1}]"#,
         );
@@ -4826,15 +4856,19 @@ mod tests {
                     && matches!(s.value, crate::metrics::MetricValue::Gauge(v) if v == 0.0)
             })
         };
-        while (errors().iter().flatten().count() < 2 || !destination_down()) && Instant::now() < deadline {
+        while (errors().iter().flatten().count() < 3 || !destination_down()) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
         let (errors, destination_down) = (errors(), destination_down());
         stop_deployment(deployment);
         assert!(destination_down, "the destination lacks its credential");
-        let [Some(broken), Some(receiver), None] = &errors[..] else {
-            panic!("only the two that cannot open report an error: {errors:?}")
+        let [Some(unset), Some(broken), Some(receiver), None] = &errors[..] else {
+            panic!("only the three that cannot open report an error: {errors:?}")
         };
+        assert!(
+            unset.contains("source \"unset\"") && unset.contains("brokers"),
+            "{unset}"
+        );
         assert!(
             broken.contains("pipeline Bad, step s") && broken.contains("nope"),
             "{broken}"

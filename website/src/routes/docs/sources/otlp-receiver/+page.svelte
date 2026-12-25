@@ -305,7 +305,8 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20$OTEL_TOKEN"`;
   <h2 id="answers">Responses and errors</h2>
   <p>
     The receiver answers success as soon as an export is received, so the exporter never waits on a
-    destination. If the worker crashes before its records are delivered, they are lost. With
+    destination. The records are lost if the worker crashes, or frees their memory in a long outage,
+    before it delivers them. With
     <code>answerAfterDelivery</code> on, it answers success only once every destination has the
     export's records, so an exporter that retries an unanswered export loses nothing. Each refusal
     below carries an OTLP <code>Status</code>
