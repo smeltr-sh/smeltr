@@ -1784,6 +1784,17 @@ impl FileWriter {
         self.sorter.is_some()
     }
 
+    /// Err when the file is shredded and `batch`, of the writer's own schema, has a variant that cannot be
+    /// shredded.
+    pub(crate) fn check_shreds(&self, batch: &RecordBatch) -> Result<(), String> {
+        match self.opening.shredding {
+            Some(_) => {
+                variant_columns(&self.opening.file).try_for_each(|c| parquet_variant::check_reads(batch.column(c)))
+            }
+            None => Ok(()),
+        }
+    }
+
     /// Appends `batch`, of the writer's own schema, to the row group in progress.
     pub(crate) fn write_batch(&mut self, batch: RecordBatch) {
         self.sketching.update(&batch);

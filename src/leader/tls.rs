@@ -194,7 +194,29 @@ pub fn ensure(dir: &Path, sans: Vec<String>, validity: Duration, required: &[Str
     recover_rotation(dir)?;
     let _replacing = changing();
     with_held(dir, |held| held.stand_in = None);
-    let (own, authority_created) = match own_entry(dir, &sans, validity) {
+    choose(dir, &sans, validity, required)
+}
+
+/// Makes again the choice that [`ensure`] made at the start, and puts it on the socket. For a renewal while a stand-in
+/// is in force, when the certificate standing in has a newer version or the encryption key opens again. On an error
+/// the stand-in stays.
+pub(crate) fn choose_again(dir: &Path, sans: &[String], validity: Duration, required: &[String]) -> Result<(), String> {
+    let _replacing = changing();
+    let before = with_held(dir, |held| held.stand_in.take());
+    let chosen = choose(dir, sans, validity, required)
+        .and_then(|_| to_serve_held(dir))
+        .and_then(|(chain, key)| resolver::read(&chain, &key))
+        .inspect_err(|_| with_held(dir, |held| held.stand_in = before))?;
+    if let Some(socket) = with_held(dir, |held| held.socket.clone()) {
+        socket.present(chosen);
+    }
+    Ok(())
+}
+
+/// Chooses what to serve: the entry named in [`SERVED`], or a stand-in where that one cannot be served. For a caller
+/// that holds [`CHANGING`] and has first cleared the stand-in.
+fn choose(dir: &Path, sans: &[String], validity: Duration, required: &[String]) -> Result<Materials, String> {
+    let (own, authority_created) = match own_entry(dir, sans, validity) {
         Ok(own) => {
             // Where an earlier build kept its own certificate, its key unsealed. The list holds it now.
             let _ = (
@@ -203,10 +225,10 @@ pub fn ensure(dir: &Path, sans: Vec<String>, validity: Duration, required: &[Str
             );
             own
         }
-        Err(e) => return serve_temporary(dir, &sans, validity, e),
+        Err(e) => return serve_temporary(dir, sans, validity, e),
     };
     let why = match served(dir)? {
-        Some(entry) if entry.name != OWN_ENTRY => match entry_serves(dir, &entry, &sans, required) {
+        Some(entry) if entry.name != OWN_ENTRY => match entry_serves(dir, &entry, sans, required) {
             Ok(()) => return current_held(dir),
             Err(e) => format!(
                 "This leader is serving a \"Leader issued\" certificate instead of {:?}, which cannot be served \
@@ -277,8 +299,9 @@ fn temporary(dir: &Path) -> Option<Temporary> {
     with_held(dir, |held| held.stand_in.as_ref()?.temporary.clone())
 }
 
-/// What an admin is told while the list entry this leader serves is not what its socket presents, since the start
-/// that found it could not serve it: why, and what to do. Cleared by the next replacement of what is served.
+/// What an admin is told while the socket presents a stand-in for the list entry named to be served: why, and what to
+/// do. Set by a start ([`ensure`]). A renewal ([`choose_again`]) sets it again or clears it, and the next replacement
+/// of what is served clears it.
 pub fn unserved(dir: &Path) -> Option<String> {
     with_held(dir, |held| Some(held.stand_in.as_ref()?.why.clone()))
 }
@@ -3868,6 +3891,31 @@ pub(crate) mod tests {
         serve(&dir, &next, &names(), &[]).expect("served");
         assert!(unserved(&dir).is_none());
         assert!(socket_presents_what_is_in_force(&dir));
+    }
+
+    /// A choice made again that fails leaves the stand-in on the socket, and still said to be one: forgotten, workers
+    /// would be handed the root of the entry named while the socket presents another.
+    #[test]
+    fn a_choice_that_fails_leaves_the_stand_in_in_force() {
+        let dir = scratch("choice-fails");
+        ensure(&dir, names(), A_YEAR, &[]).expect("the leader's own");
+        let (chain, key, ca) = elsewhere("choice-fails-theirs", names());
+        let gone = listed(&dir, &chain, &key, &ca);
+        serve(&dir, &gone, &names(), &[]).expect("served");
+        list_in(&dir)
+            .delete_secret_version(&gone.name, gone.version, None)
+            .unwrap();
+        ensure(&dir, names(), A_YEAR, &[]).expect("a start with its entry gone");
+        let presented = socket(&dir).expect("a socket");
+        let (before, why) = (presented.presented(), unserved(&dir));
+
+        let named = std::fs::read(dir.join(SERVED)).unwrap();
+        std::fs::write(dir.join(SERVED), "{").unwrap();
+        choose_again(&dir, &names(), A_YEAR, &[]).expect_err("nothing says what is named");
+        std::fs::write(dir.join(SERVED), named).unwrap();
+        assert_eq!(presented.presented(), before);
+        assert_eq!(unserved(&dir), why);
+        assert!(matches!(current_if_agreed(&dir), Err(Refused::Conflict(_))));
     }
 
     /// A write can replace the file and then fail to make that durable. The entry is named by then, so the socket
