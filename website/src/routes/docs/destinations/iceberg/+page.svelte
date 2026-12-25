@@ -429,6 +429,14 @@
       one file to the next, which can let a query engine skip whole files.
     </li>
     <li>
+      Do not sort a table by a column that partitions it without a transform. For example, do not
+      sort by <code>region</code> if the table is partitioned by <code>region</code>. Every row in a
+      partition has the same value for that column, so sorting by it does not help a query engine
+      skip files. You can sort by a column that partitions the table with a transform, such as
+      <code>time</code>
+      in <code>day(time)</code>, because its values can differ within a partition.
+    </li>
+    <li>
       To sort full-size files that are not in the current order, rewrite them with your query
       engine. Compaction leaves them as they are until more than 5% of their rows are deleted.
     </li>
@@ -444,14 +452,6 @@
     <code>__destination.sortOrder</code> to <code>[] as array&lt;str&gt;</code>.
   </p>
   <pre><code>{@html highlight('__destination.sortOrder = ["host", "time"];')}</code></pre>
-  <p>
-    The pipeline editor can help you choose. Open a pipeline that a route sends to this destination,
-    and choose a sample in which at least 20 records have the field. Below the steps, choose one or
-    two fields and select <strong>Add</strong>. The lists show fields whose values are single words
-    or whole numbers, when no value is in more than half of the records. The editor does not offer
-    this when the pipeline sets a sort order, or when each table destination it sends to has a
-    default sort order.
-  </p>
   <ul>
     <li>
       When Smeltr creates a table, it sets the sort order that its first records name. If

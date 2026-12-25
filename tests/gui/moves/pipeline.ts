@@ -600,8 +600,9 @@ const addFilters: Move = {
 
 const addSortOrder: Move = {
   name: 'add-sort-order',
-  // One `_raw` alone gives every record the same `CLIENT`, which sorts nothing.
-  weight: (m) => (suggests(m, SORT_ORDER, 2) ? 2 : 0),
+  // One `_raw` alone gives every record the same `CLIENT`, which sorts nothing. The weight is high because few
+  // pipelines offer this move.
+  weight: (m) => (suggests(m, SORT_ORDER, 2) ? 10 : 0),
   run: async (j) => {
     const suggestion = offer(j.page, 'Sort the table');
     await suggestion.getByLabel('sort by').click();

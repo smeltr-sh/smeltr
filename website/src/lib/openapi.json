@@ -21057,12 +21057,6 @@
                         }
                       ]
                     },
-                    "delta_warnings": {
-                      "items": {
-                        "$ref": "#/components/schemas/AnswerApiError"
-                      },
-                      "type": "array"
-                    },
                     "dictionary": {
                       "anyOf": [
                         {
@@ -21131,6 +21125,28 @@
                       "format": "uint32",
                       "minimum": 0,
                       "type": "integer"
+                    },
+                    "sort_columns": {
+                      "items": {
+                        "maxItems": 3,
+                        "minItems": 3,
+                        "prefixItems": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          }
+                        ],
+                        "type": "array"
+                      },
+                      "type": "array"
                     },
                     "sort_fields": {
                       "items": {
@@ -21224,12 +21240,6 @@
                         }
                       ]
                     },
-                    "delta_warnings": {
-                      "items": {
-                        "$ref": "#/components/schemas/AnswerApiError"
-                      },
-                      "type": "array"
-                    },
                     "dictionary": {
                       "anyOf": [
                         {
@@ -21298,6 +21308,28 @@
                       "format": "uint32",
                       "minimum": 0,
                       "type": "integer"
+                    },
+                    "sort_columns": {
+                      "items": {
+                        "maxItems": 3,
+                        "minItems": 3,
+                        "prefixItems": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          }
+                        ],
+                        "type": "array"
+                      },
+                      "type": "array"
                     },
                     "sort_fields": {
                       "items": {
@@ -25526,6 +25558,16 @@
                     "ok": {
                       "const": true
                     },
+                    "partitionedBy": {
+                      "additionalProperties": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array",
+                        "uniqueItems": true
+                      },
+                      "type": "object"
+                    },
                     "unsortedTable": {
                       "type": "boolean"
                     },
@@ -25546,6 +25588,7 @@
                     "iceberg",
                     "delta",
                     "unsortedTable",
+                    "partitionedBy",
                     "dataStreams"
                   ],
                   "type": "object"
@@ -25594,6 +25637,16 @@
                     },
                     "ok": {
                       "const": false
+                    },
+                    "partitionedBy": {
+                      "additionalProperties": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array",
+                        "uniqueItems": true
+                      },
+                      "type": "object"
                     },
                     "unsortedTable": {
                       "type": "boolean"

@@ -19,6 +19,7 @@ function answer(over: Partial<ConnectionsResponse>): ConnectionsResponse {
     iceberg: false,
     delta: false,
     unsortedTable: false,
+    partitionedBy: {},
     dataStreams: false,
     ...over,
   };
