@@ -3169,11 +3169,10 @@ impl Run {
                 let by = json!(self.clustering).to_string();
                 for add in actions.iter().filter_map(|a| a.get("add")) {
                     // Another writer's copy of a file keeps what the file's add action said.
-                    let merged = ours && add["dataChange"] == false && add["tags"][sort::SORT_ORDER] == by;
-                    if ours && (add["clusteringProvider"] == sort::CLUSTERING_PROVIDER) != merged {
-                        return Err(format!("commit {version} names the wrong clustering provider: {add}"));
-                    }
-                    if merged {
+                    if ours && add["clusteringProvider"] == sort::CLUSTERING_PROVIDER {
+                        if add["dataChange"] != false || add["tags"][sort::SORT_ORDER] != by {
+                            return Err(format!("commit {version} names itself the clustering provider: {add}"));
+                        }
                         reach("file clustered by compaction");
                     }
                     match add["tags"].get(sort::SORT_ORDER) {

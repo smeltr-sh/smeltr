@@ -23,7 +23,9 @@ use arrow_array::{Array, ArrayRef, RecordBatch, StringArray};
 use arrow_schema::{DataType as Arrow, Field, Schema as ArrowSchema};
 use serde_json::{Value, json};
 
-use super::{Added, DeltaMaintainer, Fit, add_action, add_lines, fits, high_water_mark, size_bytes};
+use super::{
+    Added, DeltaMaintainer, Fit, add_action, add_lines, clustering_columns, fits, high_water_mark, size_bytes,
+};
 use crate::core::time::now_millis;
 use crate::io::compact::{self, By, Inherited, Rewrite, Rewritten, RowOrder};
 use crate::io::delta::checkpoint;
@@ -153,13 +155,18 @@ impl DeltaMaintainer {
             (input.inherited).extend(inherited(version_at, live.default_row_commit_version, false));
             Ok((input, |_: &RecordBatch| Ok(None)))
         });
+        let in_order = group.iter().all(|(_, add)| sort::is_sorted(add, order));
+        // Files merged from sorted files are in order from one to the next, so they are clustered. Any other file names no
+        // provider, so that another engine can still cluster it.
+        let clustering = json!(clustering_columns(&fit.snapshot)?).to_string();
+        let clusters = in_order && group.len() > 1 && sort::text(order) == clustering;
         let rewrite = Rewrite {
             objects: &objects,
             beside: &checkpoint::object(&self.root, &group[0].0.path)?,
             schema: &schema,
             by: &by,
             order,
-            in_order: group.iter().all(|(_, add)| sort::is_sorted(add, order)),
+            in_order,
             target,
             sorted_file_cluster_bytes: self.config.changes.sorted_file_cluster_bytes,
             subject: self.log.subject(),
@@ -183,7 +190,11 @@ impl DeltaMaintainer {
                 sketches: Vec::new(),
                 sort_order: written.sorted.then(|| order.clone()),
             };
-            add_action(&self.root, &fit.snapshot, &fit.schema, &file, now_millis(), false)
+            let mut added = add_action(&self.root, &fit.snapshot, &fit.schema, &file, now_millis(), false)?;
+            if written.sorted && clusters {
+                added.action["clusteringProvider"] = json!(sort::CLUSTERING_PROVIDER);
+            }
+            Ok(added)
         })
     }
 

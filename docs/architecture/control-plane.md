@@ -178,8 +178,8 @@ not by the property or by what a pipeline names. Each file Smeltr sorts names
 the order in a tag. The table and the tag name each column by its physical path,
 which stays the same when the column is renamed.
 
-In a clustered table, each file that compaction sorts or merges names Smeltr as
-its clustering provider. A file that Smeltr only sorted as it wrote it names no
+In a clustered table, each file that compaction merges from sorted files names
+Smeltr as its clustering provider. Any other file that Smeltr writes names no
 provider, so another engine can still cluster it. Compaction leaves alone every
 file that names another provider, whatever its size and however many of its rows
 are deleted.

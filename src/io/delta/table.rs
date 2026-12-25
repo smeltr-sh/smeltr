@@ -796,17 +796,12 @@ fn add_action(
         "modificationTime": now,
         "dataChange": data_change,
     });
-    let clustering = clustering_columns(snapshot)?;
     if let Some(order) = &file.sort_order {
         action["tags"] = json!({ sort::SORT_ORDER: sort::text(order) });
-        // A file sorted as it was written names no provider, so another engine can still cluster it.
-        if !data_change && order.keys.iter().map(|key| &key.names).eq(&clustering) {
-            action["clusteringProvider"] = json!(sort::CLUSTERING_PROVIDER);
-        }
     }
     if let Some(metadata) = file.metadata.as_deref() {
-        let mut ordered = clustering;
-        ordered.extend(sort::columns(snapshot).unwrap_or_default());
+        // A sort order that cannot be read asks for no statistics. Clustering columns that cannot be read are an error.
+        let ordered = sort::columns(snapshot).or_else(|_| clustering_columns(snapshot))?;
         let stats = stats(metadata, schema, &snapshot.metadata, &ordered, file.record_count);
         action["stats"] = json!(stats.to_string());
     }
@@ -1107,7 +1102,8 @@ fn files(arrow: &ArrowSchema, schema: &StructType, defaulted: &[Defaulted]) -> A
 }
 
 /// Commit 0 of a table of `record`, its other keys, partition columns and sort order as `config` says, which every Delta
-/// reader opens. With a sort order and no partition columns, it is a table clustered by the order's columns. Its files name their columns as the record does.
+/// reader opens. With a sort order and no partition columns, it is a table clustered by the order's columns. Its files
+/// name their columns as the record does.
 fn create(record: &DataType, config: &DeltaDestinationConfig) -> Result<String, String> {
     let (other_keys, partition_by) = (&config.other_keys, &config.partition_by);
     let evolution = schema::table_schema(record, other_keys, None, Mapping::None, None, Variants::Json)?;
@@ -3448,6 +3444,25 @@ mod tests {
         assert_eq!(memory.held(), 0, "a run gives back all it held");
     }
 
+    /// The deletion vector that deletes the rows at `deleted`, in a file of its own: a version, then the vector's size, its
+    /// magic number and bitmap, and a checksum.
+    fn deletion_vector(table: &Table, deleted: &[u64]) -> Value {
+        let mut vector = 1681511377u32.to_le_bytes().to_vec();
+        (deleted.iter().copied().collect::<roaring::RoaringTreemap>())
+            .serialize_into(&mut vector)
+            .unwrap();
+        let mut file = vec![1];
+        file.extend((vector.len() as u32).to_be_bytes());
+        file.extend(&vector);
+        file.extend([0; 4]);
+        let path = Path::from("tbl/dv.bin");
+        (table.runtime)
+            .block_on(table.store.inner.put(&path, file.into()))
+            .unwrap();
+        json!({"storageType": "p", "pathOrInlineDv": "s3://b/tbl/dv.bin", "offset": 1,
+               "sizeInBytes": vector.len(), "cardinality": deleted.len()})
+    }
+
     /// The maintainer `committer` lists.
     fn maintainer(committer: &DeltaCommitter) -> DeltaMaintainer {
         DeltaMaintainer {
@@ -3513,30 +3528,13 @@ mod tests {
         for file in [&first, &second, &third] {
             committer.commit(std::slice::from_ref(file)).unwrap();
         }
-        // Another writer deletes rows 3, 4, 7, 11, 18 and 29 of the second file, in a deletion vector file: a version,
-        // then the vector's size, its magic number and bitmap, and a checksum.
+        // Another writer deletes rows 3, 4, 7, 11, 18 and 29 of the second file.
         let deleted = [3, 4, 7, 11, 18, 29];
-        let mut vector = 1681511377u32.to_le_bytes().to_vec();
-        deleted
-            .iter()
-            .map(|&i| i as u64)
-            .collect::<roaring::RoaringTreemap>()
-            .serialize_into(&mut vector)
-            .unwrap();
-        let mut dv_file = vec![1];
-        dv_file.extend((vector.len() as u32).to_be_bytes());
-        dv_file.extend(&vector);
-        dv_file.extend([0; 4]);
-        let dv_path = Path::from("tbl/dv.bin");
-        table
-            .runtime
-            .block_on(table.store.inner.put(&dv_path, dv_file.into()))
-            .unwrap();
         let version = committer.snapshot.version;
         let mut add = add(&committer, &second, 0).unwrap();
         let mut remove = json!({"path": add["path"], "dataChange": true, "deletionTimestamp": 1});
         remove["size"] = add["size"].clone();
-        add["deletionVector"] = json!({"storageType": "p", "pathOrInlineDv": "s3://b/tbl/dv.bin", "offset": 1, "sizeInBytes": vector.len(), "cardinality": 6});
+        add["deletionVector"] = deletion_vector(&table, &deleted);
         table.put(version + 1, &[json!({"remove": remove}), json!({"add": add})]);
         committer.advance().unwrap();
         committer
@@ -4757,6 +4755,28 @@ mod tests {
         }
     }
 
+    /// One sorted file is rewritten because another writer deleted one of its rows.
+    #[test]
+    fn a_file_compaction_rewrites_alone_names_no_clustering_provider() {
+        let (table, record) = clustered_table(&json!({}), r#"[["a"]]"#);
+        let shared = Arc::new(Mutex::new(table.open(&record, &[]).unwrap()));
+        let file = destination_file(&table, &shared, None, &[["1", "x"], ["2", "x"], ["3", "x"]]);
+        let mut committer = shared.lock();
+        committer.commit(&[file]).unwrap();
+        let mut add = adds(&table.commit(2).unwrap())[0].clone();
+        let remove = json!({"path": add["path"], "dataChange": true, "deletionTimestamp": 1});
+        add["deletionVector"] = deletion_vector(&table, &[1]);
+        table.put(3, &[json!({"remove": remove}), json!({"add": add})]);
+        committer.advance().unwrap();
+
+        let (replaced, added) = compacted(&table, &mut committer);
+
+        assert_eq!((replaced, added.len()), (1, 1));
+        assert_eq!(texts_of(&table, &added[0], "a"), ["1", "3"]);
+        assert_eq!(added[0]["tags"], json!({"smeltr.sortOrder": r#"[["a"]]"#}));
+        assert_eq!(added[0]["clusteringProvider"], Value::Null);
+    }
+
     /// Two of the four small files name another engine as their clustering provider, one of them with a row deleted.
     #[test]
     fn compaction_leaves_the_files_another_engine_clustered() {
@@ -4816,6 +4836,11 @@ mod tests {
             "the two files by a are sorted into one, and the file by b stays"
         );
         assert_eq!(sorted[0]["tags"], json!({"smeltr.sortOrder": r#"[["b"]]"#}));
+        assert_eq!(
+            sorted[0]["clusteringProvider"],
+            Value::Null,
+            "sorted by itself, not merged"
+        );
         assert_eq!(texts_of(&table, &sorted[0], "b"), ["x", "x", "y", "y"]);
 
         change("[]");

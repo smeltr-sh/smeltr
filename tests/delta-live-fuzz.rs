@@ -608,6 +608,12 @@ struct Seen {
     compacted: bool,
     /// A file of several rows is in the table's sort order.
     sorted: bool,
+    /// The table was created clustered.
+    clustered: bool,
+    /// A file of a clustered table names Smeltr as its clustering provider.
+    provider: bool,
+    /// A file of a clustered table names no clustering provider.
+    no_provider: bool,
     cleaned: bool,
     orphans_removed: bool,
     /// The log's last version.
@@ -686,6 +692,9 @@ fn live_generated_tables_hold_every_row_once_in_a_consistent_log() {
                 "sort order of 1",
                 "sort order of 2",
                 "file in the sort order",
+                "created clustered",
+                "file naming a clustering provider",
+                "file naming no clustering provider",
                 "log cleaned",
                 "orphans removed",
             ]
@@ -718,6 +727,15 @@ fn live_generated_tables_hold_every_row_once_in_a_consistent_log() {
             }
             if seen.sorted {
                 coverage.reach("file in the sort order");
+            }
+            if seen.clustered {
+                coverage.reach("created clustered");
+            }
+            if seen.provider {
+                coverage.reach("file naming a clustering provider");
+            }
+            if seen.no_provider {
+                coverage.reach("file naming no clustering provider");
             }
             if seen.cleaned {
                 coverage.reach("log cleaned");
@@ -1154,7 +1172,9 @@ fn amend(
     if let Some(interval) = interval {
         metadata["configuration"]["delta.checkpointInterval"] = json!(interval.to_string());
     }
-    let mut features = Vec::new();
+    let made: Vec<String> = (created.iter().find_map(|a| a["protocol"].get("writerFeatures")))
+        .map_or_else(Vec::new, |features| serde_json::from_value(features.clone()).unwrap());
+    let mut features: Vec<&str> = made.iter().map(String::as_str).collect();
     if timestamps {
         let now = now_millis();
         actions[0]["commitInfo"]["inCommitTimestamp"] = json!(now);
@@ -1176,7 +1196,7 @@ fn amend(
         features.push("identityColumns");
     }
     metadata["schemaString"] = json!(schema.to_string());
-    if !features.is_empty() {
+    if features.len() > made.len() {
         actions.push(json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 7, "writerFeatures": features}}));
     }
     actions.push(json!({"metaData": metadata}));
@@ -1272,6 +1292,28 @@ fn verify(s3: &str, root: &str, case: &Case) -> Seen {
         (0..versions.len() as i64).collect::<Vec<_>>(),
         "the log's versions are not consecutive from 0"
     );
+
+    // A sort order and no partition columns make a table clustered by the order's columns.
+    let created = commit(s3, root, 0).expect("commit 0");
+    let features = created.iter().find_map(|a| a["protocol"].get("writerFeatures"));
+    let domain = created.iter().find_map(|a| a.get("domainMetadata"));
+    seen.clustered = !case.order.is_empty() && case.partition_by.is_empty();
+    if seen.clustered {
+        let features = features.and_then(Value::as_array).expect("writer features");
+        assert!(
+            ["clustering", "domainMetadata"]
+                .iter()
+                .all(|f| features.contains(&json!(f))),
+            "{features:?}"
+        );
+        let domain = domain.expect("the clustering domain");
+        assert_eq!(domain["domain"], "delta.clustering");
+        let configuration: Value = serde_json::from_str(domain["configuration"].as_str().unwrap()).unwrap();
+        let columns: Vec<[&String; 1]> = case.order.iter().map(|column| [column]).collect();
+        assert_eq!(configuration, json!({"clusteringColumns": columns}));
+    } else {
+        assert_eq!((features, domain), (None, None), "created clustered");
+    }
 
     // Replay, keeping the state at each checkpoint's version.
     let mut state = State::default();
@@ -1383,6 +1425,15 @@ fn verify(s3: &str, root: &str, case: &Case) -> Seen {
             assert!(in_order(&read, &case.order), "{path} is not in its sort order");
             seen.sorted |= read.iter().map(RecordBatch::num_rows).sum::<usize>() > 1;
         }
+        // Every file is written in the table's order and no reader deletes a row, so compaction only merges.
+        let provider = (seen.clustered && add["dataChange"] == false).then_some("smeltr");
+        assert_eq!(
+            add["clusteringProvider"].as_str(),
+            provider,
+            "{path}'s clustering provider"
+        );
+        seen.provider |= provider.is_some();
+        seen.no_provider |= seen.clustered && provider.is_none();
         for batch in read {
             let ids = (batch.column_by_name("id"))
                 .unwrap_or_else(|| panic!("{path} has no id column"))

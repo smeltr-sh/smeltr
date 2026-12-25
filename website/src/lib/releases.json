@@ -47,6 +47,10 @@
             "prs": [1737, 1762]
           },
           {
+            "text": "If a Delta table uses liquid clustering, check before you upgrade that your workers have CPU to spare. Smeltr now sorts each file it writes to these tables in memory, by the table's clustering columns. This uses more CPU and produces smaller files. Keep maintain table on, or check that another tool compacts them. Before, the files were unsorted.",
+            "prs": [1916]
+          },
+          {
             "text": "If an Iceberg table sets `write.parquet.shred-variants` to `true`, check before upgrading that every tool that reads the table supports shredded variants. If one does not, set the property to `false`. After the upgrade, the destination shreds variant columns in new data files. A tool that does not support shredded variants may fail to read those columns.",
             "prs": [1706]
           },
@@ -281,8 +285,8 @@
             "prs": [1633]
           },
           {
-            "text": "Iceberg and Delta destinations with maintain table on now compact small files. Compaction combines small files in the same partition into fewer, larger files. A file is small when it is under three quarters of the table's target file size. Every hour, the destination checks for partitions whose small files total at least the target. Once a day, it also checks for partitions with at least two small files. The daily check also rewrites any file with more than 5% of its rows deleted, whatever its size. In Iceberg, rows deleted by equality delete files, or by position delete files that cover several data files, don't count. The new files leave out deleted rows. When Iceberg row lineage or Delta row tracking is enabled, each row keeps its row ID. The destination logs a warning when a table's maintenance takes more than an hour. Before, small files stayed until another engine compacted them.",
-            "prs": [1640, 1693, 1798]
+            "text": "Iceberg and Delta destinations with maintain table on now compact small files. Compaction combines small files in the same partition into fewer, larger files. A file is small when it is under three quarters of the table's target file size. Every hour, the destination checks for partitions whose small files total at least the target. Once a day, it also checks for partitions with at least two small files. The daily check also rewrites any file with more than 5% of its rows deleted, whatever its size. In Iceberg, rows deleted by equality delete files, or by position delete files that cover several data files, don't count. In Delta, compaction leaves files that another tool clustered. Run that tool's own compaction for them. The new files leave out deleted rows. When Iceberg row lineage or Delta row tracking is enabled, each row keeps its row ID. The destination logs a warning when a table's maintenance takes more than an hour. Before, small files stayed until another engine compacted them.",
+            "prs": [1640, 1693, 1798, 1916]
           },
           {
             "text": "If your destinations fall behind after the upgrade, give more memory to each worker that has an Iceberg or Delta destination with maintain table on. These workers now allocate half of the shared memory to table maintenance, such as compacting small files. On every other worker, destinations still share all of the memory.",
@@ -301,20 +305,8 @@
             "prs": [1749]
           },
           {
-            "text": "A Delta destination can now sort each file it writes. Set `__destination.sortOrder` in the pipeline that writes the table to the columns that most of your queries filter on, the most important first. Smeltr sets the order on each table it creates. An existing table gets the order only if evolve schema is on and the table has none. Compaction merges sorted files into larger sorted files, and sorts small files that are not in the table's sort order.",
-            "prs": [1901]
-          },
-          {
-            "text": "Before you name a sort order for a Delta table that Smeltr will create without partition columns, check that every other tool that writes to the table supports Delta's `clustering` and `domainMetadata` writer features. Smeltr creates this table with liquid clustering. The sort order's columns are its clustering columns.",
-            "prs": [1916]
-          },
-          {
-            "text": "A Delta destination now sorts each file it writes to a table that uses liquid clustering, by the table's clustering columns. This takes more CPU and writes smaller files than before, which compaction later merges. Before, the files were unsorted.",
-            "prs": [1916]
-          },
-          {
-            "text": "Compaction no longer rewrites the files of a Delta table that another tool clustered. Run that tool's own compaction for them. Before, Smeltr merged the small ones into files without that tool's clustering.",
-            "prs": [1916]
+            "text": "A Delta destination can now sort each file it writes. Set `__destination.sortOrder` in the pipeline that writes the table to the columns that most of your queries filter on, the most important first. Smeltr sets the order on each table it creates. An existing table gets the order only if evolve schema is on and the table has none. Compaction merges sorted files into larger sorted files, and sorts small files that are not in the table's sort order. Before you name a sort order for a Delta table that Smeltr will create without partition columns, check that every other tool that writes to the table supports Delta's `clustering` and `domainMetadata` writer features. Smeltr creates this table with liquid clustering. The sort order's columns are its clustering columns.",
+            "prs": [1901, 1916]
           },
           {
             "text": "A Delta destination with maintain table on now checks every hour for old log entries to delete. Before, it deleted them when it wrote a checkpoint.",
