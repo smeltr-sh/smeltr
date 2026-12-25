@@ -177,6 +177,8 @@ impl IcebergMaintainer {
         let mut files: Vec<DataFileEntry> = batch.iter().flat_map(|r| r.files.iter().cloned()).collect();
         let mut retry = Retry::new(Instant::now(), fit.objects.stall_after);
         loop {
+            // Read before the first try too: other writers may have committed while the groups were rewritten.
+            *fit = self.read()?;
             let snapshot_id = snapshot_id();
             files.iter_mut().for_each(|file| file.snapshot_id = Some(snapshot_id));
             let Some(snapshot) = fit.replace(snapshot_id, read, spec_id, &replaced, &files)? else {
@@ -192,7 +194,6 @@ impl IcebergMaintainer {
                 return Ok(Committed::Behind);
             };
             std::thread::sleep(wait);
-            *fit = self.read()?;
         }
     }
 }
@@ -242,8 +243,9 @@ impl Fit {
             _ => vec![self.put_manifest(spec_of(spec_id)?, snapshot_id, files)?],
         };
         let (mut found, mut removed) = (0, Vec::new());
-        for m in list {
-            let entries = manifest::read_manifest(&self.get(&m.manifest_path, &mut held)?, &m)?;
+        let contents = (self.files()).get_each(list.iter().map(|m| m.manifest_path.as_str()), &mut held)?;
+        for (m, bytes) in list.into_iter().zip(contents) {
+            let entries = manifest::read_manifest(&bytes, &m)?;
             let names = |e: &DataFileEntry| match e.content {
                 FileContent::Data => replaced.contains(e.file_path.as_str()),
                 // Deletes that name only a rewritten file are deleted with it.
@@ -293,11 +295,13 @@ pub(super) mod tests {
     use arrow_array::{Array, ArrayRef, Int64Array, StringArray};
     use arrow_schema::DataType as Arrow;
     use object_store::memory::InMemory;
-    use object_store::{ObjectStoreExt, PutPayload};
+    use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
     use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
     use roaring::RoaringTreemap;
 
-    use super::super::tests::{Fake, committer, compaction, config, counted, live_files, serve, sketched, st};
+    use super::super::tests::{
+        Fake, ROUND_TRIP, committer, compaction, config, counted, live_files, serve, sketched, slowed, st,
+    };
     use super::*;
     use crate::core::column::DataType;
     use crate::io::files::Committer;
@@ -358,6 +362,49 @@ pub(super) mod tests {
         };
         put(store, &path, bytes);
         file
+    }
+
+    #[test]
+    fn a_compaction_lands_on_its_first_try_after_another_writer_committed_during_the_rewrite() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let store = Arc::new(InMemory::new());
+        let record = st(&[("id", DataType::I64), ("host", DataType::Str)]);
+        let mut committer = committer(&url, &config(&url, &["host"]), &record, &store);
+        commit_rows(&mut committer, &store, "a", &[1]);
+        commit_rows(&mut committer, &store, "a", &[2]);
+        let mut maintainer = committer.maintainer();
+        let mut fit = maintainer.read().unwrap();
+        commit_rows(&mut committer, &store, "b", &[3]);
+
+        assert_eq!(maintainer.compact(&mut fit, Maintenance::Daily), Ok(1));
+        // Each try writes a manifest list, and only the list of a try that lands belongs to a snapshot.
+        let listed = futures_util::TryStreamExt::try_collect::<Vec<_>>(store.list(None));
+        let written = objects::runtime().unwrap().block_on(listed).unwrap();
+        let lists = written
+            .iter()
+            .filter(|o| o.location.filename().is_some_and(|n| n.starts_with("snap-")));
+        assert_eq!(lists.count(), fit.metadata.snapshots.len());
+    }
+
+    #[test]
+    fn a_compaction_reads_the_tables_manifests_side_by_side_to_commit() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let store = Arc::new(InMemory::new());
+        let record = st(&[("id", DataType::I64), ("host", DataType::Str)]);
+        let mut committer = committer(&url, &config(&url, &["host"]), &record, &store);
+        let replaced = commit_rows(&mut committer, &store, "a", &[0]);
+        for id in 1..20 {
+            commit_rows(&mut committer, &store, "a", &[id]);
+        }
+        let read = committer.fit.metadata.current_snapshot().unwrap().clone();
+        slowed(&mut committer, &store);
+        let started = Instant::now();
+        let replaced = HashSet::from([replaced.as_str()]);
+        let snapshot = (committer.fit).replace(snapshot_id(), &read, committer.fit.spec.spec_id, &replaced, &[]);
+        assert!(snapshot.unwrap().is_some());
+        assert!(started.elapsed() < ROUND_TRIP * 20, "{:?}", started.elapsed());
     }
 
     /// Commits `deletes`, each with its bytes put at its key, in a snapshot of their own.
