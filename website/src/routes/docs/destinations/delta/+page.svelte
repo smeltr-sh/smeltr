@@ -258,6 +258,10 @@
       <strong>Deleted rows.</strong> The daily check also rewrites any file, whatever its size, with more
       than 5% of its rows deleted.
     </li>
+    <li>
+      <strong>Files that another tool clustered.</strong> Run that tool's own compaction for these files.
+      Smeltr does not rewrite them, even if they are small or have deleted rows.
+    </li>
   </ul>
   <p>
     A partition can still contain several files after compaction. Smeltr can finish the remaining
@@ -306,8 +310,12 @@
       cannot use those values to skip files.
     </li>
     <li>
-      Do not name a sort order for a table that uses liquid clustering. Smeltr does not sort the
-      files it writes to that table.
+      Before you name a sort order for a table that Smeltr will create without
+      <code>partitionBy</code>, check every other tool that writes to the table. Each must support
+      Delta's <code>clustering</code> and <code>domainMetadata</code> writer features. Smeltr
+      creates this table with
+      <a href="https://docs.delta.io/delta-clustering/">liquid clustering</a>, and the sort order's
+      columns are its clustering columns.
     </li>
   </ul>
   <p>
@@ -326,12 +334,22 @@
       If several pipelines name different sort orders for one table, the table keeps the first one
       it gets.
     </li>
+    <li>
+      If a table uses liquid clustering, Smeltr sorts its files by the table's clustering columns,
+      whatever sort order a pipeline names.
+    </li>
     <li>Each column is sorted from low to high, with nulls first.</li>
   </ul>
   <p>
-    Smeltr never changes a sort order that a table already has. To change it, keep
-    <code>evolveSchema</code> on and follow these steps in order. A pipeline that still names the old
-    columns can set the old order again.
+    Smeltr never changes a sort order that a table already has. If the table uses liquid clustering,
+    change its clustering columns in your query engine. In Spark, use
+    <a href="https://docs.delta.io/delta-clustering/#change-clustering-columns"
+      ><code>ALTER TABLE … CLUSTER BY</code></a
+    >.
+  </p>
+  <p>
+    For any other table, keep <code>evolveSchema</code> on and follow these steps in order. A pipeline
+    that still names the old columns can set the old order again.
   </p>
   <ol>
     <li>

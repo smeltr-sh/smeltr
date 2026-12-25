@@ -17,8 +17,8 @@
 //!   and no other row's, this writer's or another's, and a row past a long's range is refused;
 //! - a column the record does not write whose default is a literal of its type is written as that value, a partition
 //!   column's in its partition value too, and any other default refuses the table;
-//! - a table is given a sort order only where it has none, is not clustered, and may change, and each file tagged with
-//!   one holds its rows in it.
+//! - a table is given a sort order only where it has none, is not clustered, and may change, a file of a clustered
+//!   table is tagged only with its clustering columns, and each file tagged with an order holds its rows in it.
 //!
 //! It draws from `crate::fuzz`: a failure names its seed, `SMELTR_FUZZ_SEED=n` replays seed `n`, and the run fails
 //! when its seeds leave a data type, protocol feature, table property or fault in `COVERED` unreached.
@@ -261,6 +261,9 @@ const COVERED: &[&str] = &[
     "sort order set",
     "sort order kept",
     "sort order on a clustered table",
+    "created clustered",
+    "file sorted by the clustering columns",
+    "file clustered by compaction",
     "other sort order",
     "other sort order unreadable",
     "other sort order removed",
@@ -757,8 +760,8 @@ fn narrow(rng: &mut Rng, apart: &mut Rng, metadata: &mut Value, record: &DataTyp
 }
 
 /// The domain an engine that clusters the table writes, over one or two of `metadata`'s top-level primitive columns
-/// that do not partition it, and those columns' physical names. None when it has no such column.
-fn clustering(rng: &mut Rng, metadata: &Value) -> Option<(Value, Vec<String>)> {
+/// that do not partition it, and those columns' physical paths. None when it has no such column.
+fn clustering(rng: &mut Rng, metadata: &Value) -> Option<(Value, Vec<Vec<String>>)> {
     let schema: Value = serde_json::from_str(metadata["schemaString"].as_str()?).ok()?;
     let partitions = metadata["partitionColumns"].as_array()?;
     let mut columns: Vec<String> = (schema["fields"].as_array()?.iter())
@@ -773,9 +776,9 @@ fn clustering(rng: &mut Rng, metadata: &Value) -> Option<(Value, Vec<String>)> {
     }
     let mut chosen = Vec::new();
     for _ in 0..1 + rng.below(2).min(columns.len() - 1) {
-        chosen.push(columns.remove(rng.below(columns.len())));
+        chosen.push(vec![columns.remove(rng.below(columns.len()))]);
     }
-    let configuration = json!({"clusteringColumns": chosen.iter().map(|c| vec![c]).collect::<Vec<_>>()});
+    let configuration = json!({"clusteringColumns": chosen});
     let domain = json!({"domainMetadata": {"domain": "delta.clustering", "configuration": configuration.to_string(),
                                            "removed": false}});
     Some((domain, chosen))
@@ -1651,8 +1654,8 @@ struct Expected {
     /// The add's path, its escapes undone.
     relative: String,
     partition_values: Value,
-    /// The physical names of the clustering columns its stats must count.
-    clustering: Vec<String>,
+    /// The physical paths of the clustering columns its stats must count.
+    clustering: Vec<Vec<String>>,
     records: u64,
     /// The values of each identity column it generates, by the column's physical name.
     identity: Vec<(String, Vec<i64>)>,
@@ -1689,8 +1692,8 @@ struct Run {
     other_txn: i64,
     /// A column another writer dropped, to add again.
     dropped: Option<schema::StructField>,
-    /// The physical names of the table's clustering columns.
-    clustering: Vec<String>,
+    /// The physical paths of the table's clustering columns.
+    clustering: Vec<Vec<String>>,
     /// The identity values of another writer's files, by file key and column name.
     other_identity: BTreeMap<String, Vec<(String, Vec<i64>)>>,
     /// The table's column the record does not write that has a default.
@@ -2272,8 +2275,12 @@ impl Run {
         }
         let before = self.latest();
         let committer = self.committer.as_mut().expect("the table is open");
-        if created && committer.declared.is_some() {
+        if created && committer.order.applied().is_some() {
             reach("created with a sort order");
+            self.clustering = clustering_columns(&committer.snapshot).unwrap();
+            if !self.clustering.is_empty() {
+                reach("created clustered");
+            }
         }
         let said = crate::logs::said(|| committer.ask(columns));
         if said.iter().any(|(_, _, name, _)| name == "sort_order_set") {
@@ -2611,7 +2618,7 @@ impl Run {
                     relative: file.path.trim_start_matches("tbl/").to_string(),
                     partition_values: Value::Object(partition_values),
                     clustering: (self.clustering.iter())
-                        .filter(|c| committer.written.field_with_name(c).is_ok())
+                        .filter(|c| committer.written.field_with_name(&c[0]).is_ok())
                         .cloned()
                         .collect(),
                     records: record_count,
@@ -3158,6 +3165,24 @@ impl Run {
             if held.is_some() && !self.clustering.is_empty() {
                 reach("sort order on a clustered table");
             }
+            if !self.clustering.is_empty() {
+                let by = json!(self.clustering).to_string();
+                for add in actions.iter().filter_map(|a| a.get("add")) {
+                    // Another writer's copy of a file keeps what the file's add action said.
+                    let merged = ours && add["dataChange"] == false && add["tags"][sort::SORT_ORDER] == by;
+                    if ours && (add["clusteringProvider"] == sort::CLUSTERING_PROVIDER) != merged {
+                        return Err(format!("commit {version} names the wrong clustering provider: {add}"));
+                    }
+                    if merged {
+                        reach("file clustered by compaction");
+                    }
+                    match add["tags"].get(sort::SORT_ORDER) {
+                        Some(tag) if *tag == by => reach("file sorted by the clustering columns"),
+                        Some(tag) => return Err(format!("commit {version} sorts a table clustered by {by} by {tag}")),
+                        None => {}
+                    }
+                }
+            }
             for add in actions.iter().filter_map(|a| a.get("add")) {
                 let Some(tag) = add["tags"].get(sort::SORT_ORDER) else {
                     continue;
@@ -3476,10 +3501,11 @@ impl Run {
                             }
                             if let Some(stats) = add["stats"].as_str() {
                                 let stats: Value = serde_json::from_str(stats).unwrap();
-                                if let Some(c) = (expected.clustering.iter()).find(|c| stats["nullCount"][c].is_null())
+                                if let Some(c) = (expected.clustering.iter())
+                                    .find(|c| c.iter().fold(&stats["nullCount"], |at, name| &at[name]).is_null())
                                 {
                                     return Err(format!(
-                                        "commit {version} adds {key} with no stats for its clustering column {c}"
+                                        "commit {version} adds {key} with no stats for its clustering column {c:?}"
                                     ));
                                 }
                                 if !expected.clustering.is_empty() {

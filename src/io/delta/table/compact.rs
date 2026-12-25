@@ -7,6 +7,9 @@
 //! of their own. A new file is tagged only when its rows came out in order, so a wrong tag on an input costs the new
 //! file its tag, and loses no row.
 //!
+//! A file that names another clustering provider is left as it is, whatever its size and however many of its rows are
+//! deleted: its own engine clusters it again.
+//!
 //! Groups are committed together, their new files in place of the files they replace, as data the table already had
 //! (`dataChange` false). Before each commit the log is read since the checkpoint, and a group another writer removed or
 //! gave a deletion vector meanwhile is left as it is; the file written for it is an orphan file, which orphan-file
@@ -88,13 +91,13 @@ impl DeltaMaintainer {
         rewritten
     }
 
-    /// The live files of the table's newest checkpoint that no commit since has changed.
+    /// The live files of the table's newest checkpoint that no commit since has changed and no other engine has clustered.
     pub(super) fn live_files(&self, fit: &Fit) -> Result<LiveFiles, String> {
         let changed = self.changed(fit)?;
         let mut files = Vec::new();
         let mut held = self.log.grant();
         checkpoint::for_each_live(&self.log, &fit.snapshot, |live, add| {
-            if !changed.contains(&live.path) {
+            if !changed.contains(&live.path) && !sort::is_anothers(&add) {
                 // The add's JSON text stands in for the size of its parsed copy, which is not measured.
                 let bytes = add.to_string().len() + size_of::<Live>();
                 held.take_more(bytes)?;

@@ -167,16 +167,29 @@ changes a row.
 
 An Iceberg or Delta table can have a sort order. A pipeline can name one: the
 destination sets it on a table it creates. With `evolve schema` on, it also sets
-it on an Iceberg table that never had one, or a Delta table that has none. Delta
-defines no sort order, so Smeltr keeps the order in the table property
-`smeltr.sortOrder`, and names it in a tag of each file it sorts. The property
-and the tag name each column by its physical path, which stays the same when the
-column is renamed. A clustered Delta table takes no sort order. Smeltr sorts
-each file as it writes it, so rows are only sorted once. When Smeltr cannot sort
-by the order, it writes the files unsorted. Compacting sorted files merges them
-without re-sorting. A merge can write several files, each near the target file
-size. Rows are in order within each file and from one file to the next, so a
-query that filters on the order's first column can skip whole files.
+it on an Iceberg table that never had one, or a Delta table that has none.
+
+Delta defines no sort order. A Delta table that Smeltr creates with a sort order
+and no partition columns is a clustered table, and the order's columns are its
+clustering columns. Any other Delta table keeps the order in the table property
+`smeltr.sortOrder`. Smeltr never turns an existing table into a clustered one. A
+clustered table, whoever created it, is sorted by its clustering columns, and
+not by the property or by what a pipeline names. Each file Smeltr sorts names
+the order in a tag. The table and the tag name each column by its physical path,
+which stays the same when the column is renamed.
+
+In a clustered table, each file that compaction sorts or merges names Smeltr as
+its clustering provider. A file that Smeltr only sorted as it wrote it names no
+provider, so another engine can still cluster it. Compaction leaves alone every
+file that names another provider, whatever its size and however many of its rows
+are deleted.
+
+Smeltr sorts each file as it writes it, so rows are only sorted once. When
+Smeltr cannot sort by the order, it writes the files unsorted. Compacting sorted
+files merges them without re-sorting. A merge can write several files, each near
+the target file size. Rows are in order within each file and from one file to
+the next, so a query that filters on the order's first column can skip whole
+files.
 
 A merge takes small sorted files, oldest first, until they add up to the sorted
 file cluster size. That size is never less than the target file size. A merge
