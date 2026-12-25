@@ -286,10 +286,10 @@ fn an_integer_or_a_string_mapped_as_a_date_reads_as_its_mapping_says() {
         date(Some("yyyy-MM-dd HH:mm:ss")),
     );
     let mapped: Mapped = [
-        (vec!["millis".to_string()], &millis),
-        (vec!["seconds".to_string()], &seconds),
-        (vec!["seconds_as_millis".to_string()], &millis),
-        (vec!["text".to_string()], &text),
+        ("millis", &millis),
+        ("seconds", &seconds),
+        ("seconds_as_millis", &millis),
+        ("text", &text),
     ]
     .into_iter()
     .collect();
