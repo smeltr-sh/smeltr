@@ -363,6 +363,14 @@ fn a_loop_reads_the_keys_its_earlier_trips_wrote() {
             json!(["z", "ax", "ay", "bx"]),
         ),
         (
+            "for (let i of [\"a\", \"b\"]) { r = keys(o); for (let j of [\"x\", \"y\"]) { o[i + j] = 1; } }",
+            json!(["z", "ax", "ay"]),
+        ),
+        (
+            "for (let i of [\"a\", \"b\"]) { let p = o; r = keys(p); for (let j of [\"x\", \"y\"]) { o[i + j] = 1; } }",
+            json!(["z", "ax", "ay"]),
+        ),
+        (
             "let c = 0; while (c < 2) { r = keys(o); c = c + 1; o[c as str] = 1; }",
             json!(["z", "1"]),
         ),

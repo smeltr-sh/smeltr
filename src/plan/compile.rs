@@ -4452,9 +4452,10 @@ impl Compiler<'_> {
         std::mem::replace(&mut self.instrs, saved)
     }
 
-    /// Compile a loop's body, `f`. A trip reads what earlier trips wrote, so an object may have keys during a trip that
-    /// it did not have before the loop. If the body writes such a key, it is compiled again, this time assuming that
-    /// the object may have keys besides its fields.
+    /// Compile a loop's body, `f`. A trip reads what earlier trips wrote, so during a trip an object may have keys that
+    /// it did not have before the loop, and a name that was null may hold a value. If the body writes such a key or
+    /// value, it is compiled again, this time assuming that the object may have keys besides its fields, or that the
+    /// name may hold a value.
     fn loop_body(&mut self, mut f: impl FnMut(&mut Self)) -> Vec<Instr> {
         loop {
             let saved = self.snapshot();
@@ -4462,7 +4463,7 @@ impl Compiler<'_> {
             let body = self.compile_isolated(&mut f);
             let after = self.syms.bindings();
             written.retain(|place, slot| {
-                self.syms.is_null(*slot) && after.get(place).is_some_and(|now| !self.syms.is_null(*now))
+                saved.0.syms.is_null(*slot) && after.get(place).is_some_and(|now| !self.syms.is_null(*now))
             });
             if written.is_empty() {
                 return body;
