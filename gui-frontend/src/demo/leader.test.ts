@@ -334,6 +334,40 @@ describe('DemoLeader', () => {
     expect(asked.map((a) => a.body.dictionary)).toEqual([true, false]);
   });
 
+  it('asks the service to check a capture filter and for completions, over the one record it reads', async () => {
+    const asked: { url: string; body: Record<string, unknown> }[] = [];
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      asked.push({ url, body: JSON.parse(init.body as string) });
+      return new Response(JSON.stringify({ ok: true, errors: [] }));
+    });
+    const leader = demoLeader(recording(), () => RECORDED);
+    const post = (path: string, body: object) =>
+      leader.answer('POST', at(`/api/areas/network/${path}?branch=mine`), JSON.stringify(body));
+    const columns = [{ name: '_raw', type: 'str' }];
+    const rows = ['one', 'two'].map((value) => ({ values: [value] }));
+    await leader.answer(
+      'PUT',
+      at('/api/areas/network/samples/s?branch=mine'),
+      JSON.stringify({ id: 's', name: 's', columns, rows }),
+    );
+    const config = '{"version":1}';
+    asked.length = 0;
+
+    await post('preview/capture-filter', { config, text: 'n > 1', destination: 'out' });
+    expect(asked[0].url).toBe('http://service/preview/capture-filter');
+    expect(asked[0].body).toMatchObject({ groupId: 'network', text: 'n > 1', destination: 'out' });
+
+    const expression = { config, pipeline: 'p', text: '_raw.', dot: 4, at: { step: 'l' } };
+    await post('preview/completions', { ...expression, sample: 's' });
+    expect(asked[1].url).toBe('http://service/preview/completions');
+    expect(asked[1].body).toMatchObject({ pipeline: 'p', dot: 4, at: { step: 'l' } });
+    expect((asked[1].body.sample as { rows: unknown[] }).rows).toHaveLength(1);
+
+    const missing = await post('preview/completions', { ...expression, sample: 'gone' });
+    expect(missing.status).toBe(404);
+    expect(asked).toHaveLength(2);
+  });
+
   it("previews with the branch's schemas the config names and does not declare, as the leader adds them", async () => {
     const asked: { group: { schemas: unknown[] } }[] = [];
     vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {

@@ -32,28 +32,6 @@
           }
         ]
       },
-      "AfterDotRequest": {
-        "additionalProperties": false,
-        "properties": {
-          "at": {
-            "$ref": "#/components/schemas/DotAt"
-          },
-          "dot": {
-            "format": "uint",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "text": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "text",
-          "dot",
-          "at"
-        ],
-        "type": "object"
-      },
       "Anchor": {
         "oneOf": [
           {
@@ -168,43 +146,6 @@
             "type": "string"
           }
         ]
-      },
-      "AnswerAfterDot": {
-        "properties": {
-          "fields": {
-            "items": {
-              "maxItems": 2,
-              "minItems": 2,
-              "prefixItems": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "string"
-                }
-              ],
-              "type": "array"
-            },
-            "type": "array"
-          },
-          "methods": {
-            "items": {
-              "$ref": "#/components/schemas/AnswerMethod"
-            },
-            "type": "array"
-          },
-          "ty": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "fields",
-          "methods"
-        ],
-        "type": "object"
       },
       "AnswerAnchor": {
         "oneOf": [
@@ -616,26 +557,6 @@
         "required": [
           "columns",
           "rows"
-        ],
-        "type": "object"
-      },
-      "AnswerCaptureFilterCheck": {
-        "properties": {
-          "reads": {
-            "format": "uint",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "skips": {
-            "items": {
-              "$ref": "#/components/schemas/AnswerRouteSkip"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "reads",
-          "skips"
         ],
         "type": "object"
       },
@@ -11478,22 +11399,6 @@
           }
         ]
       },
-      "CaptureFilterRequest": {
-        "additionalProperties": false,
-        "properties": {
-          "destination": {
-            "type": "string"
-          },
-          "text": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "text",
-          "destination"
-        ],
-        "type": "object"
-      },
       "Choices": {
         "additionalProperties": false,
         "properties": {
@@ -20983,6 +20888,357 @@
         "x-smeltr-query": "at?: string, branch?: string, leftOut?: string, routes?: boolean = false"
       }
     },
+    "/api/areas/{area}/preview/capture-filter": {
+      "post": {
+        "description": "Take `config` from `GET /api/areas/{area}`, make your changes, and send it as a JSON string. `text` is the filter, and `destination` is the destination's ID. `reads` is how many of the routes to that destination the filter works on, and `skips` says why it fails on the others.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "area",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "branch",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "config": {
+                    "type": "string"
+                  },
+                  "destination": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "config",
+                  "text",
+                  "destination"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "reads": {
+                      "format": "uint",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "skips": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerRouteSkip"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "reads",
+                    "skips"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "reads": {
+                      "format": "uint",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "skips": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerRouteSkip"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Check a capture filter at a destination",
+        "x-smeltr-access": "Viewer in this area",
+        "x-smeltr-body": "{\n  \"config\": string,\n  \"destination\": string,\n  \"text\": string\n}",
+        "x-smeltr-query": "branch?: string"
+      }
+    },
+    "/api/areas/{area}/preview/completions": {
+      "post": {
+        "description": "Take `config` from `GET /api/areas/{area}`, make your changes, and send it as a JSON string. `text` is the expression, and `dot` is the position of the `.`, in bytes counted from 0. `at` says where the expression is: `{\"step\": ID}`, `{\"source\": ID}` for a route's condition or a capture filter at a source, `{\"when\": route ID}` for a delivery condition, or `{\"destination\": ID}` for a capture filter at a destination. For a step, send the pipeline's ID in `pipeline`. To include the fields of a sample in a step, send the sample's ID in `sample`, or send a capture's session ID in `capture`. `ty` is the type of the value before the `.`, and is left out if it is not known. `fields` lists the value's fields, each with its type. `methods` lists functions, and `fits` says whether each one takes that type. `methods` is empty if the type is a variant, null or not known, because which functions fit is then unknown. `value` is false if the `.` does not follow a value, such as a `.` in a string.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "area",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "branch",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "at": {
+                    "$ref": "#/components/schemas/DotAt"
+                  },
+                  "capture": {
+                    "default": null,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "config": {
+                    "type": "string"
+                  },
+                  "dot": {
+                    "format": "uint",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "pipeline": {
+                    "default": null,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "sample": {
+                    "default": null,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "config",
+                  "text",
+                  "dot",
+                  "at"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "fields": {
+                      "items": {
+                        "maxItems": 2,
+                        "minItems": 2,
+                        "prefixItems": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "string"
+                          }
+                        ],
+                        "type": "array"
+                      },
+                      "type": "array"
+                    },
+                    "methods": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerMethod"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "ty": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "value": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "value",
+                    "fields",
+                    "methods"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "fields": {
+                      "items": {
+                        "maxItems": 2,
+                        "minItems": 2,
+                        "prefixItems": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "string"
+                          }
+                        ],
+                        "type": "array"
+                      },
+                      "type": "array"
+                    },
+                    "methods": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerMethod"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "ty": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "value": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "List what can follow a dot in an expression",
+        "x-smeltr-access": "Viewer in this area",
+        "x-smeltr-body": "{\n  \"at\": DotAt,\n  \"capture\"?: string,\n  \"config\": string,\n  \"dot\": integer,\n  \"pipeline\"?: string,\n  \"sample\"?: string,\n  \"text\": string\n}",
+        "x-smeltr-query": "branch?: string"
+      }
+    },
     "/api/areas/{area}/preview/imports": {
       "post": {
         "description": "Name a work branch in `branch`. Nothing is saved. Send the zip as `file`. `listed` has each object in the zip. Its `standing` is `new`, `same` for an identical object in the area, or `taken` for a different object with the same ID. `credentials` lists each secret and certificate to match with one of this leader's. Decide on each `taken` object and each credential, then send `POST /api/areas/{area}/imports`.",
@@ -21338,7 +21594,7 @@
     },
     "/api/areas/{area}/preview/pipeline": {
       "post": {
-        "description": "Take `config` from `GET /api/areas/{area}`, make your changes, and send it as a JSON string. `pipeline` is the pipeline's ID. `sample` is the ID of a sample on the branch in `branch`, or on main if you leave `branch` out. To use records you captured instead, send the capture's session ID in `capture`. Each entry of `rows` is one output of the pipeline. `row` says which record it came from, counted from 0, and `json` is null if the pipeline dropped the record. If the pipeline cannot run, the answer is 422, and `stage` says where it stopped. A record can fail a step even when the request succeeds, so check `exceptions`. To check a test, set `test` to the ID of one of the pipeline's tests over this sample. `verdict.passed` then says whether it passes. To get only some rows, set `filter` to a condition on the output, such as `status >= 500`. To see which steps changed each field, set `attribution` to true and read `steps` in each row. `droppedBy` then names the step that dropped the record. To include the internal fields, whose names start with `__`, set `show_internal` to true. To list every field the pipeline can write, with its type, set `dictionary` to true. That answer is large. Leave out `after_dot`, `as_sample` and `capture_filter`, which are for the pipeline editor.",
+        "description": "Take `config` from `GET /api/areas/{area}`, make your changes, and send it as a JSON string. `pipeline` is the pipeline's ID. `sample` is the ID of a sample on the branch in `branch`, or on main if you leave `branch` out. To use records you captured instead, send the capture's session ID in `capture`. Each entry of `rows` is one output of the pipeline. `row` says which record it came from, counted from 0, and `json` is null if the pipeline dropped the record. If the pipeline cannot run, the answer is 422, and `stage` says where it stopped. A record can fail a step even when the request succeeds, so check `exceptions`. To check a test, set `test` to the ID of one of the pipeline's tests over this sample. `verdict.passed` then says whether it passes. To get only some rows, set `filter` to a condition on the output, such as `status >= 500`. To see which steps changed each field, set `attribution` to true and read `steps` in each row. `droppedBy` then names the step that dropped the record. To include the internal fields, whose names start with `__`, set `show_internal` to true. To list every field the pipeline can write, with its type, set `dictionary` to true. That answer is large. If `config` has only the pipeline's first steps, set `stops_early` to true. `__destination.bloomFilters` and `__destination.sortOrder` can then name fields that a later step makes. To get rows of the output as a sample, send `as_sample`. Its `rows` has the `row` number of each record to keep, and its `fields` has the names of the fields to keep. Leave out `fields` to keep every field. To save the sample, add an `id` and a `name` to the answer's `as_sample` and send it to `PUT /api/areas/{area}/samples/{id}`.",
         "parameters": [
           {
             "in": "path",
@@ -21365,16 +21621,6 @@
             "application/json": {
               "schema": {
                 "properties": {
-                  "after_dot": {
-                    "anyOf": [
-                      {
-                        "$ref": "#/components/schemas/AfterDotRequest"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ]
-                  },
                   "as_sample": {
                     "anyOf": [
                       {
@@ -21394,16 +21640,6 @@
                     "type": [
                       "string",
                       "null"
-                    ]
-                  },
-                  "capture_filter": {
-                    "anyOf": [
-                      {
-                        "$ref": "#/components/schemas/CaptureFilterRequest"
-                      },
-                      {
-                        "type": "null"
-                      }
                     ]
                   },
                   "config": {
@@ -21437,6 +21673,10 @@
                     "default": false,
                     "type": "boolean"
                   },
+                  "stops_early": {
+                    "default": false,
+                    "type": "boolean"
+                  },
                   "test": {
                     "default": null,
                     "type": [
@@ -21460,16 +21700,6 @@
               "application/json": {
                 "schema": {
                   "properties": {
-                    "after_dot": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerAfterDot"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
-                    },
                     "as_sample": {
                       "anyOf": [
                         {
@@ -21485,16 +21715,6 @@
                         "type": "string"
                       },
                       "type": "array"
-                    },
-                    "capture_filter": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerCaptureFilterCheck"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
                     },
                     "dictionary": {
                       "anyOf": [
@@ -21637,16 +21857,6 @@
               "application/json": {
                 "schema": {
                   "properties": {
-                    "after_dot": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerAfterDot"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
-                    },
                     "as_sample": {
                       "anyOf": [
                         {
@@ -21662,16 +21872,6 @@
                         "type": "string"
                       },
                       "type": "array"
-                    },
-                    "capture_filter": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerCaptureFilterCheck"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
                     },
                     "dictionary": {
                       "anyOf": [
@@ -21817,7 +22017,7 @@
         ],
         "summary": "Run a pipeline over a sample, without saving",
         "x-smeltr-access": "Viewer in this area",
-        "x-smeltr-body": "{\n  \"after_dot\"?: AfterDotRequest,\n  \"as_sample\"?: ShownCut,\n  \"attribution\"?: boolean = false,\n  \"capture\"?: string,\n  \"capture_filter\"?: CaptureFilterRequest,\n  \"config\": string,\n  \"dictionary\"?: boolean = false,\n  \"filter\"?: string,\n  \"pipeline\"?: string,\n  \"sample\"?: string,\n  \"show_internal\"?: boolean = false,\n  \"test\"?: string\n}",
+        "x-smeltr-body": "{\n  \"as_sample\"?: ShownCut,\n  \"attribution\"?: boolean = false,\n  \"capture\"?: string,\n  \"config\": string,\n  \"dictionary\"?: boolean = false,\n  \"filter\"?: string,\n  \"pipeline\"?: string,\n  \"sample\"?: string,\n  \"show_internal\"?: boolean = false,\n  \"stops_early\"?: boolean = false,\n  \"test\"?: string\n}",
         "x-smeltr-query": "branch?: string"
       }
     },
@@ -32691,11 +32891,9 @@
     }
   },
   "x-smeltr-types": {
-    "AfterDotRequest": "{\n  \"at\": DotAt,\n  \"dot\": integer,\n  \"text\": string\n}",
     "Anchor": "{\n  \"kind\": \"object\",\n  \"area\": string,\n  \"objectId\": string,\n  \"section\": string,\n  \"step\"?: string\n}\nor\n{\n  \"kind\": \"line\",\n  \"line\": integer,\n  \"path\": string\n}",
     "Answers": "{\n  \"certificates\"?: { [name]: string } = {},\n  \"leftOut\"?: PartId[] = [],\n  \"secrets\"?: { [name]: string } = {},\n  \"taken\"?: TakenAnswer[]\n}",
     "Assignment": "{\n  \"expr\": string,\n  \"target\": string\n}",
-    "CaptureFilterRequest": "{\n  \"destination\": string,\n  \"text\": string\n}",
     "Choices": "{\n  \"main\": string,\n  \"picks\": Pick[],\n  \"work\": string\n}",
     "Column": "{\n  \"name\": string,\n  \"type\": string,\n  \"value\"?: any\n}",
     "Columns": "{\n  \"description\"?: integer,\n  \"elasticsearch\"?: integer,\n  \"example\"?: integer,\n  \"field\"?: integer,\n  \"requirement\"?: integer,\n  \"type\"?: integer\n}",

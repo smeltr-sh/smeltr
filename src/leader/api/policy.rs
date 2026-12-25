@@ -209,7 +209,13 @@ fn in_area(method: &Method, within: &[&str]) -> Option<Level> {
 
         // Samples, and what a preview of them shows.
         (Method::GET | Method::HEAD, ["samples"])
-        | (Method::POST, ["preview", "pipeline" | "routes" | "schema-import" | "test-lock"]) => Level::Viewer,
+        | (
+            Method::POST,
+            [
+                "preview",
+                "pipeline" | "capture-filter" | "completions" | "routes" | "schema-import" | "test-lock",
+            ],
+        ) => Level::Viewer,
         (Method::GET | Method::HEAD | Method::PUT | Method::DELETE, ["samples", _]) => read,
         (Method::POST, ["samples"]) => Level::Editor,
         _ => return None,
@@ -385,6 +391,8 @@ mod tests {
             (Method::GET, "/api/areas/payments/samples"),
             (Method::GET, "/api/areas/payments/samples/s1"),
             (Method::POST, "/api/areas/payments/preview/pipeline"),
+            (Method::POST, "/api/areas/payments/preview/capture-filter"),
+            (Method::POST, "/api/areas/payments/preview/completions"),
             (Method::POST, "/api/areas/payments/preview/routes"),
             (Method::POST, "/api/areas/payments/preview/schema-import"),
             (Method::POST, "/api/areas/payments/preview/test-lock"),

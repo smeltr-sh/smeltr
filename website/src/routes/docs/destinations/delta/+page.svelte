@@ -94,7 +94,7 @@
           <code>timestampNtz</code>, <code>clustering</code>, <code>rowTracking</code>,
           <code>typeWidening</code>, <code>identityColumns</code>,
           <code>inCommitTimestamp</code>, <code>materializePartitionColumns</code>,
-          <code>icebergCompatV2</code>, <code>variantType</code> and
+          <code>icebergCompatV2</code>, <code>variantType</code>, <code>variantShredding</code> and
           <code>allowColumnDefaults</code>;
         </li>
         <li>its files are Parquet;</li>
@@ -812,8 +812,9 @@
         <tr><th scope="row"><code>str</code></th><td><code>string</code></td></tr>
         <tr
           ><th scope="row"><code>variant</code></th><td
-            >JSON <code>string</code>, or native <code>variant</code> in a table with the
-            <code>variantType</code> feature</td
+            >JSON <code>string</code>. A new column is native <code>variant</code> if the table has
+            the <code>variantType</code> feature and <code>delta.enableIcebergCompatV2</code> is not
+            <code>true</code>.</td
           ></tr
         >
         <tr><th scope="row"><code>datetime</code></th><td><code>timestamp</code>, in UTC</td></tr>
