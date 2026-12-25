@@ -111,6 +111,10 @@
             "prs": [1728]
           },
           {
+            "text": "Azure Event Hubs sources and destinations: before you upgrade, check that no `namespace` contains `@`.",
+            "prs": [1913]
+          },
+          {
             "text": "Workers can share their memory differently after the upgrade. If destinations or sources fall behind, raise `worker.runtime.destinations_weight` or `worker.runtime.sources_weight` in the worker's startup settings, or give the worker more memory. The number of sources and destinations no longer changes how much weight each part has.",
             "prs": [1878]
           }
