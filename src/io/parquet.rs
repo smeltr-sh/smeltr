@@ -1539,8 +1539,9 @@ impl Sink {
     }
 }
 
-/// The codec that `name`, the value of a table's property, stands for in any case: at the destination's level when it is
-/// the destination's codec, else at its default. The destination's when the property is unset, and None when this writer has no such codec.
+/// The codec that `name`, the value of a table's property, stands for in any case: at the destination's level when it
+/// is the destination's codec, else at its default. The destination's when the property is unset, and None when this
+/// writer has no such codec.
 pub(crate) fn codec(name: Option<&str>, destination: Compression) -> Option<Compression> {
     let Some(name) = name.map(str::to_ascii_lowercase) else {
         return Some(destination);

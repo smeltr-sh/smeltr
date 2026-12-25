@@ -940,8 +940,9 @@
   <p>
     To choose how new data files and checkpoints are compressed, set
     <code>delta.parquet.compression.codec</code> on the table to <code>zstd</code>,
-    <code>snappy</code>, <code>gzip</code>, <code>lz4_raw</code>, <code>lz4</code> or
-    <code>none</code>. Smeltr uses that codec instead of the destination's
+    <code>snappy</code>, <code>gzip</code>, <code>lz4_raw</code>, <code>lz4</code>,
+    <code>none</code> or <code>uncompressed</code>. Smeltr uses that codec instead of the
+    destination's
     <code>compression</code>. If the property names any other codec, Smeltr logs a warning and uses
     the destination's. The destination's default is <code>zstd</code>.
   </p>

@@ -92,6 +92,17 @@ const TIMES: [&str; 3] = [
     "1999-12-31T23:59:59.999999Z",
     "2030-06-15T12:30:45.123456Z",
 ];
+
+/// The table properties that say how its files are written, and the values each is drawn from.
+const FILE_PROPERTIES: [(&str, &[&str]); 3] = [
+    (
+        "delta.parquet.compression.codec",
+        &["none", "uncompressed", "snappy", "GZIP", "lz4", "lz4_raw", "zstd"],
+    ),
+    ("delta.parquet.format.version", &["1.0.0", "2.12.0"]),
+    ("delta.writePartitionColumnsToParquet", &["true", "false"]),
+];
+
 const COMPRESSIONS: [(Compression, &str); 5] = [
     (Compression::None, "none"),
     (Compression::Snappy, "snappy"),
@@ -306,8 +317,8 @@ struct Case {
     compression: Compression,
     max_object_bytes: usize,
     file_interval: Duration,
-    /// The `delta.checkpointInterval` another writer sets right after the table is made, or the default's.
-    checkpoint_interval: Option<u32>,
+    /// The table properties another writer sets right after the table is made.
+    properties: Vec<(&'static str, String)>,
     /// The start and step of the identity column `seq` another writer adds before any row is written.
     identity: Option<(i64, i64)>,
     /// Whether another writer enables in-commit timestamps before any row is written.
@@ -330,6 +341,12 @@ struct Case {
 }
 
 impl Case {
+    /// Whether the table asks for files without its partition columns.
+    fn leaves_out_partitions(&self) -> bool {
+        let asked = ("delta.writePartitionColumnsToParquet", "false".to_string());
+        self.properties.contains(&asked)
+    }
+
     /// The case without its rows, for a failure's message.
     fn summary(&self) -> String {
         let fields: Vec<String> = self
@@ -346,7 +363,7 @@ impl Case {
             .collect();
         format!(
             "fields [{}], partitionBy {:?}, unity {}, {:?}, maxObjectBytes {}, fileInterval {:?}, \
-             checkpointInterval {:?}, identity {:?}, inCommitTimestamps {}, not nullable {:?}, maintain {}, keep nothing {}, \
+             properties {:?}, identity {:?}, inCommitTimestamps {}, not nullable {:?}, maintain {}, keep nothing {}, \
              sort order {:?}, the destination's {}, batches {writers:?}",
             fields.join("; "),
             self.partition_by,
@@ -354,7 +371,7 @@ impl Case {
             self.compression,
             self.max_object_bytes,
             self.file_interval,
-            self.checkpoint_interval,
+            self.properties,
             self.identity,
             self.in_commit_timestamps,
             self.not_nullable,
@@ -435,7 +452,9 @@ fn case(seed: u64, rng: &mut Rng, orders: &mut Rng, coverage: &mut Coverage) -> 
         *rng.pick(&[64 << 10, 80 << 10, 128 << 10, 1 << 20])
     };
     let file_interval = Duration::from_secs(5 + rng.below(3) as u64);
-    let checkpoint_interval = (!rng.chance(2)).then(|| 2 + rng.below(3) as u32);
+    let mut properties = Vec::new();
+    let checkpoint_interval = (!rng.chance(2)).then(|| 2 + rng.below(3));
+    properties.extend(checkpoint_interval.map(|commits| ("delta.checkpointInterval", commits.to_string())));
     coverage.reach(match checkpoint_interval {
         Some(_) => "checkpoint interval set",
         None => "checkpoint interval default",
@@ -591,6 +610,13 @@ fn case(seed: u64, rng: &mut Rng, orders: &mut Rng, coverage: &mut Coverage) -> 
     if order_by_default {
         coverage.reach("sort order of the destination");
     }
+    for (property, values) in FILE_PROPERTIES {
+        if orders.chance(2) {
+            let value = *orders.pick(values);
+            coverage.reach(format!("{property} {value}"));
+            properties.push((property, value.to_string()));
+        }
+    }
     Case {
         order,
         order_by_default,
@@ -600,7 +626,7 @@ fn case(seed: u64, rng: &mut Rng, orders: &mut Rng, coverage: &mut Coverage) -> 
         compression,
         max_object_bytes,
         file_interval,
-        checkpoint_interval,
+        properties,
         identity,
         in_commit_timestamps,
         not_nullable,
@@ -712,7 +738,9 @@ fn live_generated_tables_hold_every_row_once_in_a_consistent_log() {
                 "log cleaned",
                 "orphans removed",
             ]
-            .map(String::from),
+            .map(String::from)
+            .into_iter()
+            .chain((FILE_PROPERTIES.iter()).flat_map(|(p, values)| values.iter().map(move |v| format!("{p} {v}")))),
         );
         fuzz::run(SEEDS, |seed| {
             let mut rng = Rng::seeded(seed);
@@ -931,29 +959,33 @@ fn run(s3: &str, trino: Option<&str>, seed: u64, case: &Case) -> Seen {
         d.prepare(rows).expect("made");
         d
     };
-    // Setting the interval needs the table: the first writer makes it, and finds the change on its first commit.
-    // An identity column, in-commit timestamps and columns not nullable are there before any writer opens the table,
-    // as they are for a table another engine made. Otherwise the writers race to make it.
-    let before = case.identity.is_some() || case.in_commit_timestamps || !case.not_nullable.is_empty();
-    let mut first = match (before, case.checkpoint_interval) {
-        (true, interval) => {
+    // Setting the properties needs the table: the first writer makes it, and finds the change on its first commit.
+    // An identity column, in-commit timestamps, columns not nullable and files without partition columns are there
+    // before any writer opens the table, as they are for a table another engine made. Otherwise the writers race to
+    // make it.
+    let before = case.identity.is_some()
+        || case.in_commit_timestamps
+        || !case.not_nullable.is_empty()
+        || case.leaves_out_partitions();
+    let mut first = match (before, case.properties.is_empty()) {
+        (true, _) => {
             drop(made());
             amend(
                 s3,
                 &root,
-                interval,
+                &case.properties,
                 case.identity,
                 case.in_commit_timestamps,
                 &case.not_nullable,
             );
             None
         }
-        (false, Some(interval)) => {
+        (false, false) => {
             let d = made();
-            amend(s3, &root, Some(interval), None, false, &[]);
+            amend(s3, &root, &case.properties, None, false, &[]);
             Some(d)
         }
-        (false, None) => None,
+        (false, true) => None,
     };
     // Each writer is built here and opens the table when it first prepares rows, so the writers still race to make it.
     let mut destinations: Vec<_> = writers.iter().map(|_| first.take().unwrap_or_else(build)).collect();
@@ -977,11 +1009,14 @@ fn run(s3: &str, trino: Option<&str>, seed: u64, case: &Case) -> Seen {
             }
         });
         let reading = scope.spawn(|| read_by_source(s3, &config, &case.fields, &delivered));
-        for d in driving {
-            d.join().expect("the writer delivered");
-        }
-        reading.join().expect("the source read the table");
+        let driven: Vec<_> = driving.into_iter().map(|d| d.join()).collect();
+        let read = reading.join();
+        // Before a failure is raised: the scope waits for the maintenance to end.
         written.store(true, std::sync::atomic::Ordering::Release);
+        for d in driven {
+            d.expect("the writer delivered");
+        }
+        read.expect("the source read the table");
         maintaining.join().expect("maintained");
     });
     // With the writers still open, so the table is listed: every file is days younger than the table's retention, so
@@ -1183,13 +1218,13 @@ fn read_by_trino(trino: &str, root: &str, case: &Case) {
     assert_eq!(ids, want, "the rows Trino reads");
 }
 
-/// Sets the table's `delta.checkpointInterval` in commit 1, adds the identity column `seq` of `identity`'s start and
+/// Sets the table's `properties` in commit 1, adds the identity column `seq` of `identity`'s start and
 /// step, enables in-commit timestamps where `timestamps` says, and makes the columns `not_nullable` not nullable, as
 /// another writer would.
 fn amend(
     s3: &str,
     root: &str,
-    interval: Option<u32>,
+    properties: &[(&str, String)],
     identity: Option<(i64, i64)>,
     timestamps: bool,
     not_nullable: &[String],
@@ -1202,8 +1237,8 @@ fn amend(
         .clone();
     let mut actions = vec![json!({"commitInfo": {"timestamp": 0, "operation": "SET TBLPROPERTIES",
                                                   "engineInfo": "fuzz"}})];
-    if let Some(interval) = interval {
-        metadata["configuration"]["delta.checkpointInterval"] = json!(interval.to_string());
+    for (property, value) in properties {
+        metadata["configuration"][property] = json!(value);
     }
     let made: Vec<String> = (created.iter().find_map(|a| a["protocol"].get("writerFeatures")))
         .map_or_else(Vec::new, |features| serde_json::from_value(features.clone()).unwrap());
@@ -1448,6 +1483,10 @@ fn verify(s3: &str, root: &str, case: &Case) -> Seen {
         let values = &add["partitionValues"];
         let mut count = 0;
         let read = batches(bytes);
+        for column in &case.partition_by {
+            let held = read[0].column_by_name(column).is_some();
+            assert_eq!(held, !case.leaves_out_partitions(), "{path} has the column {column}");
+        }
         if !case.order.is_empty() {
             let paths: Vec<[&String; 1]> = case.order.iter().map(|column| [column]).collect();
             assert_eq!(
@@ -1455,7 +1494,10 @@ fn verify(s3: &str, root: &str, case: &Case) -> Seen {
                 json!({"smeltr.sortOrder": json!(paths).to_string()}),
                 "{path}'s tags"
             );
-            assert!(in_order(&read, &case.order), "{path} is not in its sort order");
+            // A partition column left out has one value in the whole file.
+            let left_out = |column: &String| case.leaves_out_partitions() && case.partition_by.contains(column);
+            let held: Vec<String> = (case.order.iter().filter(|c| !left_out(c)).cloned()).collect();
+            assert!(in_order(&read, &held), "{path} is not in its sort order");
             seen.sorted |= read.iter().map(RecordBatch::num_rows).sum::<usize>() > 1;
         }
         // Every file is written in the table's order and no reader deletes a row, so compaction only merges.

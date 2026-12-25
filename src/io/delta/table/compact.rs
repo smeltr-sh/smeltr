@@ -160,7 +160,7 @@ impl DeltaMaintainer {
     ) -> Result<Rewritten<Added>, String> {
         let objects = self.log.objects().clone();
         let [row_id, row_version] = materialized(&fit.snapshot);
-        // The table's columns, in its order, partition columns too, as the destination's own files hold them.
+        // The table's columns, in its order. The partition columns are taken out below where its files leave them out.
         let values = &group[0][0].0.partition_values;
         let Snapshot { protocol, metadata, .. } = &fit.snapshot;
         let (mut fields, by) = in_file(protocol, metadata, &fit.schema.fields, &group[0][0].0)?;

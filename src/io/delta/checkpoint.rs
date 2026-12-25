@@ -76,8 +76,8 @@ const TOP_LEVEL: [&str; 6] = [
 /// group does.
 const ROW_GROUP_BYTES: usize = 32 * 1024 * 1024;
 
-/// The level a checkpoint is compressed at, whatever the destination's: a zstd codec holds megabytes at a high one, and a
-/// checkpoint has a codec for each of its columns.
+/// The level a checkpoint is compressed at, whatever the destination's: a zstd codec holds megabytes at a high one, and
+/// a checkpoint has a codec for each of its columns.
 const CHECKPOINT_LEVEL: i32 = 1;
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
@@ -95,8 +95,8 @@ pub(crate) fn due(snapshot: &Snapshot) -> bool {
 }
 
 /// Writes the checkpoint of `snapshot`'s version, and returns it. It is a V2 checkpoint with sidecars where the table
-/// has the feature `v2Checkpoint` and sets `delta.checkpointPolicy` to `v2`. Its codec is `compression`'s when the table
-/// names none.
+/// has the feature `v2Checkpoint` and sets `delta.checkpointPolicy` to `v2`. Its codec is `compression`'s when the
+/// table names none.
 pub(crate) fn write(log: &Log, snapshot: &Snapshot, compression: Compression) -> Result<Checkpoint, String> {
     write_split(log, snapshot, compression, ROW_GROUP_BYTES)
 }

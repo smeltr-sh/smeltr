@@ -87,7 +87,7 @@ const WRITER_FEATURES: [&str; 20] = [
     "identityColumns",
     // Each commit's timestamp follows the one before it, which the snapshot keeps.
     "inCommitTimestamp",
-    // Our files hold every column the record writes, partition columns too, each its file's partition value.
+    // A table that has it gets its partition columns in every file, each with its file's partition value.
     "materializePartitionColumns",
     // Its tables map their columns and give arrays' elements ids of their own, which our files carry; the rest of what
     // it asks, our files already are.
@@ -1495,8 +1495,8 @@ fn leaves_out_partitions(snapshot: &Snapshot) -> bool {
         && !iceberg_compat_v2(&snapshot.metadata)
 }
 
-/// The version of the Parquet pages the table asks for, 1 when it asks for none. Err for a version the protocol does not
-/// have.
+/// The version of the Parquet pages the table asks for, 1 when it asks for none. Err for a version the protocol does
+/// not have.
 fn page_version(metadata: &Metadata) -> Result<WriterVersion, String> {
     let version = metadata.property(PAGE_VERSION).unwrap_or("1.0.0");
     let is_number = |part: &str| part.parse::<u32>().is_ok();
@@ -1509,9 +1509,9 @@ fn page_version(metadata: &Metadata) -> Result<WriterVersion, String> {
     }
 }
 
-/// The settings the table's data files and checkpoints are written with: its own codec, or `destination`'s when it names
-/// none this writer has, at `level` where the codec has it (`parquet::properties`). `fits` refuses a table whose page
-/// version is not valid.
+/// The settings the table's data files and checkpoints are written with: its own codec, or `destination`'s when it
+/// names none this writer has, at `level` where the codec has it (`parquet::properties`). `fits` refuses a table whose
+/// page version is not valid.
 pub(super) fn options(metadata: &Metadata, destination: Compression, level: Option<i32>) -> WriterPropertiesBuilder {
     let name = metadata.property(CODEC);
     let codec = parquet::codec(name, destination).unwrap_or(destination);
