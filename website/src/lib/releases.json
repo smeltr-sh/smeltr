@@ -476,6 +476,10 @@
             "prs": [1888, 1892]
           },
           {
+            "text": "Edits you make while a pipeline is saving are now kept if you open another pipeline before the save finishes. Before, they were lost.",
+            "prs": [1906]
+          },
+          {
             "text": "A `while` loop that calls `parseUserAgent` no longer stops early with `LoopBudgetExceeded` on the first records after a worker starts.",
             "prs": [1681]
           },
