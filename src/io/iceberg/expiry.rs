@@ -9,9 +9,9 @@ use super::metadata::{MAIN, Snapshot, TableMetadata};
 /// (https://iceberg.apache.org/docs/latest/configuration/#table-behavior-properties): five days.
 const MAX_SNAPSHOT_AGE_MS: i64 = 5 * 24 * 60 * 60 * 1000;
 
-/// The most snapshots a branch keeps by default. On a branch with more, the default age is that of its 10,000th newest
-/// snapshot when that is under [`MAX_SNAPSHOT_AGE_MS`]. Every commit reads the table's metadata, which lists each
-/// snapshot in 690 bytes, as a test measured, and a catalog may limit its size, as AWS Glue does at 50 MB
+/// The most snapshots a branch keeps by default. The default age is that of the oldest of a branch's 10,000 newest
+/// snapshots, up to [`MAX_SNAPSHOT_AGE_MS`]. Every commit reads the table's metadata, which lists every snapshot, and
+/// a catalog may limit its size, as AWS Glue does at 50 MB
 /// (https://docs.aws.amazon.com/glue/latest/dg/limitation-glue-iceberg-rest-api.html).
 const DEFAULT_SNAPSHOTS: usize = 10_000;
 
@@ -58,8 +58,8 @@ impl Expiry {
                 continue;
             }
             let age = positive(r.max_snapshot_age_ms).or(max_age).unwrap_or_else(|| {
-                let last = ancestors(&by_id, r.snapshot_id).nth(DEFAULT_SNAPSHOTS - 1);
-                last.map_or(MAX_SNAPSHOT_AGE_MS, |s| age_of(s).min(MAX_SNAPSHOT_AGE_MS))
+                let newest = ancestors(&by_id, r.snapshot_id).take(DEFAULT_SNAPSHOTS);
+                newest.map(age_of).fold(0, i64::max).min(MAX_SNAPSHOT_AGE_MS)
             });
             let least = positive(r.min_snapshots_to_keep.map(i64::from)).unwrap_or(min_kept);
             // `least` is positive, so it fits.
@@ -196,6 +196,10 @@ mod tests {
         let main = |commits: usize| json!({"snapshot-id": commits, "type": "branch"});
         let more = DEFAULT_SNAPSHOTS + 50;
         let mut busy = line(more, BUSY_MS, main(more), &[]);
+        assert_eq!(oldest_expired(&busy), 50);
+        // A worker whose clock was a day ahead when it made the 10,000th newest snapshot does not cause other snapshots
+        // to expire.
+        busy.snapshots[50].timestamp_ms += DAY;
         assert_eq!(oldest_expired(&busy), 50);
         let most = line(DEFAULT_SNAPSHOTS, BUSY_MS, main(DEFAULT_SNAPSHOTS), &[]);
         assert_eq!(oldest_expired(&most), 0);
