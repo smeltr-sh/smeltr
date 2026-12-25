@@ -3,6 +3,10 @@
 //! group becomes one file, or several when one file would pass twice the target file size. A row keeps its row id and
 //! commit version when the table tracks rows: the new file has them in the table's materialized columns.
 //!
+//! In a table with a sort order (`sort`), files tagged with that order are merged, and any others are sorted, in groups
+//! of their own. A new file is tagged only when its rows came out in order, so a wrong tag on an input costs the new
+//! file its tag, and loses no row.
+//!
 //! Groups are committed together, their new files in place of the files they replace, as data the table already had
 //! (`dataChange` false). Before each commit the log is read since the checkpoint, and a group another writer removed or
 //! gave a deletion vector meanwhile is left as it is; the file written for it is an orphan file, which orphan-file
@@ -14,7 +18,6 @@ use std::time::Instant;
 
 use arrow_array::{Array, ArrayRef, RecordBatch, StringArray};
 use arrow_schema::{DataType as Arrow, Field, Schema as ArrowSchema};
-use parquet::file::properties::WriterProperties;
 use serde_json::{Value, json};
 
 use super::{Added, DeltaMaintainer, Fit, add_action, add_lines, fits, high_water_mark, size_bytes};
@@ -23,8 +26,10 @@ use crate::io::compact::{self, By, Inherited, Rewrite, Rewritten, RowOrder};
 use crate::io::delta::checkpoint;
 use crate::io::delta::log::{Action, Live, Metadata, Protocol, Snapshot, commit_name, each_since, line};
 use crate::io::delta::schema::{StructField, file_field, mapping_mode, reads_changes};
+use crate::io::delta::sort;
 use crate::io::files::{CommitError, DataFile, Partition, Retry};
 use crate::io::parquet::FileWriter;
+use crate::io::sort::SortOrder;
 use crate::io::table::{Maintenance, ROW_GROUPS};
 use crate::memory_bank::MemoryGrant;
 
@@ -33,14 +38,6 @@ const MATERIALIZED: [&str; 2] = [
     "delta.rowTracking.materializedRowIdColumnName",
     "delta.rowTracking.materializedRowCommitVersionColumnName",
 ];
-
-/// The options the destination writes the table's files with, which its rewrites use too.
-#[derive(Clone)]
-pub(super) struct Rewrites {
-    pub(super) options: WriterProperties,
-    /// The files' size when the table sets no `delta.targetFileSize`.
-    pub(super) file_bytes: usize,
-}
 
 /// Files rewritten and not yet committed, each with its add action.
 type Replacement = compact::Replacement<(Live, Value), Added>;
@@ -56,26 +53,33 @@ impl DeltaMaintainer {
     /// Rewrites the files that are due for `maintenance` in the table `fit` shows, from the live files of its newest
     /// checkpoint that no commit since has changed (`compact::run`). Gives how many groups were rewritten.
     pub(super) fn compact(&self, fit: &mut Fit, maintenance: Maintenance) -> Result<usize, String> {
-        let (Some(Rewrites { options, file_bytes }), Some(checkpoint)) = (&self.rewrites, &fit.snapshot.checkpoint)
-        else {
+        let Some(checkpoint) = &fit.snapshot.checkpoint else {
             return Ok(0);
         };
         let target = (fit.snapshot.metadata.property("delta.targetFileSize"))
             .and_then(size_bytes)
-            .unwrap_or(*file_bytes) as u64;
+            .unwrap_or(self.config.max_object_bytes) as u64;
         let read_at = checkpoint.version;
         reads_changes(&fit.snapshot.protocol, &fit.schema)?;
         let LiveFiles { files, held } = self.live_files(fit)?;
+        let order = sort::order(&fit.snapshot, &fit.schema, self.config.table.name());
         let files = (files.into_iter()).map(|(live, add)| {
             let written = add["modificationTime"].as_i64();
-            (live.partition_values.clone(), live.size, written, (live, add))
+            let partition = (live.partition_values.clone(), sort::is_sorted(&add, &order));
+            (partition, live.size, written, (live, add))
         });
         let worn = |(_, add): &(Live, Value)| worn(maintenance, add);
-        let groups = compact::rewrites(files, target, maintenance, |_| RowOrder::AsWritten, worn);
+        let groups = compact::rewrites(
+            files,
+            target,
+            maintenance,
+            |(_, sorted)| RowOrder::of(&order, *sorted),
+            worn,
+        );
         let rewrite = |fit: &mut Fit, group: &[(Live, Value)]| {
             // Another writer may have changed the table since the last commit.
             unmoved(fit, read_at)?;
-            self.rewrite(fit, group, options, target)
+            self.rewrite(fit, group, &order, target)
         };
         let commit = |fit: &mut Fit, batch| self.commit(fit, batch, read_at);
         let rewritten = compact::run(fit, groups, target, worn, rewrite, commit);
@@ -104,7 +108,7 @@ impl DeltaMaintainer {
     /// The path of each file that a commit since the table's newest checkpoint added or removed.
     fn changed(&self, fit: &Fit) -> Result<HashSet<String>, String> {
         let mut changed = HashSet::new();
-        each_since(&self.log, &fit.snapshot, |action, _| {
+        each_since(&self.log, &fit.snapshot, |action| {
             changed.insert(action.path().to_string());
             Ok(())
         })?;
@@ -116,7 +120,7 @@ impl DeltaMaintainer {
         &self,
         fit: &Fit,
         group: &[(Live, Value)],
-        options: &WriterProperties,
+        order: &SortOrder,
         target: u64,
     ) -> Result<Rewritten<Added>, String> {
         let objects = self.log.objects().clone();
@@ -151,12 +155,14 @@ impl DeltaMaintainer {
             beside: &checkpoint::object(&self.root, &group[0].0.path)?,
             schema: &schema,
             by: &by,
-            sorter: None,
+            order,
+            in_order: group.iter().all(|(_, add)| sort::is_sorted(add, order)),
             target,
-            sorted_file_cluster_bytes: None,
+            sorted_file_cluster_bytes: self.config.changes.sorted_file_cluster_bytes,
             subject: self.log.subject(),
         };
-        let writer = || FileWriter::of_table(schema.clone(), options, &[], None, ROW_GROUPS);
+        let options = self.config.compression.into();
+        let writer = || FileWriter::of_table(schema.clone(), &options, &[], None, ROW_GROUPS);
         rewrite.write(inputs, writer, |written| {
             let file = DataFile {
                 path: written.key,
@@ -172,7 +178,7 @@ impl DeltaMaintainer {
                 record_count: written.rows,
                 metadata: Some(Arc::new(written.metadata)),
                 sketches: Vec::new(),
-                sort_order: None,
+                sort_order: written.sorted.then(|| order.clone()),
             };
             add_action(&self.root, &fit.snapshot, &fit.schema, &file, now_millis(), false)
         })
@@ -314,6 +320,8 @@ pub(crate) fn partition_values(values: &[Option<&str>], to: &Arrow, lenient: boo
         return parse(to);
     };
     // Arrow reads a time zone it is given by name only with `chrono-tz`: the UTC time is read, then named.
+    // The tests have that feature, through `delta_kernel`, and smeltr does not, so the tests would still pass if this
+    // were removed.
     let utc = parse(&Arrow::Timestamp(*unit, None))?
         .into_data()
         .into_builder()

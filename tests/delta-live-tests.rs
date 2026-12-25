@@ -66,6 +66,7 @@ fn s3_table(s3: &str, root: &str, partition_by: &[&str], plan: &Plan) -> Box<dyn
         in_flight: 2,
         max_object_bytes: 1024 * 1024,
         file_interval: Duration::from_secs(60),
+        listed: Default::default(),
     };
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([
@@ -148,7 +149,7 @@ fn commit(s3: &str, root: &str, version: u64) -> Vec<serde_json::Value> {
 
 /// The destination creates a plain table from the route's record, and each commit is the log's next entry, its adds
 /// naming the files in the bucket under the record's own column names. A second destination on the table takes its
-/// turn in the same log, and the commit that reaches the checkpoint interval is checkpointed before the next.
+/// turn in the same log.
 #[test]
 fn live_rows_are_committed_to_a_delta_log_it_creates() {
     live::each_s3("live_rows_are_committed_to_a_delta_log_it_creates", |s3| {
@@ -205,19 +206,10 @@ fn live_rows_are_committed_to_a_delta_log_it_creates() {
             .filter(|k| k.ends_with(".json") && !k.contains(".checkpoint."))
             .collect();
         assert_eq!(commits.len(), 12, "commit 0 and eleven of rows: {log:?}");
-        // Version 10 reached the checkpoint interval: its writer checkpoints it before its next commit.
-        deliver(d.as_mut(), 12, rows(&[r#"{"host":"c","n":12}"#]));
-        deliver(other.as_mut(), 13, rows(&[r#"{"host":"d","n":13}"#]));
-        let log = keys(s3, &format!("{root}/_delta_log/"));
-        let checkpoint = format!("{root}/_delta_log/00000000000000000010.checkpoint.parquet");
-        assert!(log.contains(&checkpoint), "{log:?}");
-        let last: serde_json::Value =
-            serde_json::from_str(&read(s3, &format!("{root}/_delta_log/_last_checkpoint"))).unwrap();
-        assert_eq!(last["version"], 10, "{last}");
 
         // The log's adds are the data files in the bucket.
         let mut named = Vec::new();
-        for version in 1..=13 {
+        for version in 1..=11 {
             for action in commit(s3, &root, version) {
                 if let Some(path) = action["add"]["path"].as_str() {
                     named.push(format!("{root}/{path}"));
@@ -338,6 +330,7 @@ fn write_through_unity(location: String, endpoint: &str, vended: serde_json::Val
         in_flight: 2,
         max_object_bytes: 1024 * 1024,
         file_interval: Duration::from_secs(60),
+        listed: Default::default(),
     };
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([("client-secret".to_string(), 1, "s3cr3t".to_string())]);
@@ -478,6 +471,7 @@ fn live_rows_naming_unity_catalog_tables_are_each_written_to_their_own() {
         in_flight: 2,
         max_object_bytes: 1024 * 1024,
         file_interval: Duration::from_secs(60),
+        listed: Default::default(),
     };
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([("client-secret".to_string(), 1, "s3cr3t".to_string())]);

@@ -12,6 +12,7 @@
     { id: 'example', title: 'Configure the destination' },
     { id: 'verify', title: 'Verify the first write' },
     { id: 'maintenance', title: 'Manage retention, cleanup and compaction' },
+    { id: 'sort-order', title: 'Sort order' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
     { id: 'settings', title: 'Settings' },
     { id: 'fields-it-reads', title: 'Per-record overrides' },
@@ -42,7 +43,7 @@
     00000000000000000000.json                 the table, created
     00000000000000000001.json                 a commit: a version of the table
     …
-    00000000000000000010.checkpoint.parquet   the table's whole state at version 10
+    00000000000000000100.checkpoint.parquet   the table's whole state at version 100
     _last_checkpoint
   host=web-1/
     5f0c…e1.parquet
@@ -198,17 +199,23 @@
     old log entries and orphan files, and stops compacting small files.
   </p>
   <p>
-    Smeltr writes a checkpoint every 10 commits by default. Set
+    Smeltr writes a checkpoint every 100 commits by default. Set
     <code>delta.checkpointInterval</code> on the table to change this interval. Smeltr writes
     checkpoints even when <code>maintainTable</code> is off.
+  </p>
+  <p>
+    To have Smeltr write V2 checkpoints, set <code>delta.checkpointPolicy</code> to <code>v2</code>
+    on the table. The table must also have the <code>v2Checkpoint</code> feature. Smeltr writes classic
+    checkpoints for every other table.
   </p>
   <p>
     Smeltr assigns one worker in the group to maintain each table. The assigned worker runs
     maintenance in the background while it has the table open:
   </p>
   <ul>
+    <li>Every minute, it writes a checkpoint if one is due.</li>
     <li>Every hour, it checks for old log entries to delete and small files to compact.</li>
-    <li>Once a day, it also checks for orphan files to delete.</li>
+    <li>Once a day, it also checks for orphan files and unused sidecar files to delete.</li>
   </ul>
   <h3>Old log entries</h3>
   <p>
@@ -216,6 +223,14 @@
     default retention period is 30 days. The assigned worker keeps the checkpoint needed to read the
     retained history. Set <code>delta.enableExpiredLogCleanup</code> to <code>false</code> to keep every
     log entry.
+  </p>
+  <h3>Unused sidecar files</h3>
+  <p>
+    V2 checkpoints keep their lists of data files in sidecar files, in <code
+      >_delta_log/_sidecars/</code
+    >. Once a day, the assigned worker deletes sidecar files that no checkpoint uses. It keeps every
+    sidecar file for at least a day. Set <code>delta.enableExpiredLogCleanup</code> to
+    <code>false</code> to keep them all, along with old log entries.
   </p>
   <h3>Orphan files</h3>
   <p>
@@ -230,9 +245,9 @@
     </li>
   </ul>
   <p>
-    Orphan files include files removed from the table and files left behind by failed writes. The
-    assigned worker never deletes a file whose name, or the name of a folder it is in, starts with
-    <code>_</code> or <code>.</code>, such as the files in <code>_delta_log/</code>.
+    Orphan files include files removed from the table and files left behind by failed writes. A file
+    is not an orphan file if its name, or the name of a folder it is in, starts with <code>_</code>
+    or <code>.</code>, such as the files in <code>_delta_log/</code>.
   </p>
   <h3>Compaction</h3>
   <p>
@@ -249,8 +264,9 @@
       size.
     </li>
     <li>
-      <strong>Daily check.</strong> A partition qualifies if it has at least two small files, even if
-      their combined size is below the target.
+      <strong>Daily check.</strong> A partition qualifies if it has at least two small files, even
+      if their combined size is below the target. One small file is enough if it is not in the
+      table's current <a href="#sort-order">sort order</a>.
     </li>
     <li>
       <strong>Deleted rows.</strong> The daily check also rewrites any file, whatever its size, with more
@@ -280,6 +296,72 @@
       >lifecycle rule that aborts incomplete multipart uploads</a
     > after a day.
   </p>
+
+  <h2 id="sort-order">Sort order</h2>
+  <p>
+    If most of your queries filter on the same column, such as <code>host</code>, give the table a
+    sort order that starts with that column. Each file then keeps rows with the same value together,
+    which can let a query engine read less of the file.
+  </p>
+  <ul>
+    <li>
+      Check that your workers have CPU to spare before you set or change the sort order. The next
+      daily compaction sorts every small file that is not in the new order.
+    </li>
+    <li>
+      Keep <code>maintainTable</code> on, or have another tool compact the files. Smeltr sorts each
+      file in memory, which makes the files smaller. <a href="#maintenance">Compaction</a> then merges
+      them into larger sorted files. When one merge writes several files, their rows are in order from
+      one file to the next, which can let a query engine skip whole files.
+    </li>
+    <li>
+      Put a text, number or time column first. Smeltr also sorts by <code>bytes</code> and
+      <code>bool</code> columns, but it records no lowest and highest value for them, so a query engine
+      cannot use those values to skip files.
+    </li>
+    <li>
+      Do not name a sort order for a table that uses liquid clustering. Smeltr does not sort the
+      files it writes to that table.
+    </li>
+  </ul>
+  <p>
+    Name the columns in a <a href="/docs/steps/code">Code step</a> of the pipeline that writes the
+    table. Put the column that most of your queries filter on first. Name a nested column by its
+    path, such as <code>source.ip</code>.
+  </p>
+  <pre><code>{@html highlight('__destination.sortOrder = ["host", "time"];')}</code></pre>
+  <ul>
+    <li>When Smeltr creates a table, it sets the sort order that its first records name.</li>
+    <li>
+      To set the sort order of a table that already exists, keep <code>evolveSchema</code> on. Smeltr
+      then sets the order when a record first names one. It does this only if the table has no sort order.
+    </li>
+    <li>
+      If several pipelines name different sort orders for one table, the table keeps the first one
+      it gets.
+    </li>
+    <li>Each column is sorted from low to high, with nulls first.</li>
+  </ul>
+  <p>
+    Smeltr never changes a sort order that a table already has. To change it, keep
+    <code>evolveSchema</code> on and follow these steps in order. A pipeline that still names the old
+    columns can set the old order again.
+  </p>
+  <ol>
+    <li>
+      Remove <code>__destination.sortOrder</code> from every pipeline that writes the table, and deploy
+      them.
+    </li>
+    <li>
+      In your query engine, remove the table's <code>smeltr.sortOrder</code> property. In Spark, use
+      <a href="https://spark.apache.org/docs/latest/sql-ref-syntax-ddl-alter-table.html"
+        ><code>ALTER TABLE … UNSET TBLPROPERTIES ('smeltr.sortOrder')</code></a
+      >.
+    </li>
+    <li>
+      Set <code>__destination.sortOrder</code> to the new columns in those pipelines, and deploy them.
+    </li>
+  </ol>
 
   <h2 id="troubleshooting">Troubleshooting</h2>
   <dl>
@@ -320,8 +402,8 @@
     <dd>Write to a table that maps columns by name or by id, or not at all.</dd>
     <dt>
       <strong
-        >the table maps columns and has no <code>delta.columnMapping.maxColumnId</code>, so the
-        record's new columns can take no id</strong
+        >the table uses column mapping but lacks <code>delta.columnMapping.maxColumnId</code>, so
+        new record columns cannot be assigned IDs</strong
       >
     </dt>
     <dd>
@@ -403,6 +485,16 @@
       Raise <code>fileIntervalSecs</code>, or make the table's other writers commit less often.
       Other writers kept committing first for <code>stallAfterSecs</code>. The destination writes
       the records again by itself.
+    </dd>
+    <dt>
+      <strong>the table's sort order cannot be applied, so its files are written unsorted</strong>
+    </dt>
+    <dd>
+      The rows are written. To have new files sorted, <a href="#sort-order">change the sort order</a
+      >
+      to columns that Smeltr can sort by: text, number, time, <code>bytes</code> or
+      <code>bool</code>
+      columns.
     </dd>
     <dt><strong>Access denied writing to storage</strong></dt>
     <dd>
@@ -496,8 +588,9 @@
     <dt><strong>Not enough memory</strong></dt>
     <dd>
       The error contains <code>bytes this worker can hold for it</code> or
-      <code>this worker has no memory free</code>. Give the worker more memory. Until it has enough,
-      Smeltr leaves the files it could not compact as they are.
+      <code>this worker has no memory free</code>. Give the worker more memory. Merging sorted files
+      needs memory for part of at least two of them at once. Until the worker has enough, Smeltr
+      leaves the files it could not compact as they are.
     </dd>
     <dt><strong>Unity Catalog refuses a request</strong></dt>
     <dd>
@@ -543,6 +636,10 @@
   <KindSettings group={DESTINATIONS} type="delta" />
 
   <h2 id="fields-it-reads">Per-record overrides</h2>
+  <p>
+    A <a href="#sort-order">sort order</a> belongs to the whole table, not only to the record that names
+    it.
+  </p>
   <FieldsTable names={kind(DESTINATIONS, 'delta').reads ?? []} />
 
   <h2 id="unity-catalog">Unity Catalog</h2>

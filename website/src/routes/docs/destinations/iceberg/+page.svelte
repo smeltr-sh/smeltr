@@ -266,9 +266,22 @@
   <ul>
     <li>
       <strong>Snapshot expiry.</strong> Every hour, the assigned worker checks the table’s
-      <a href="https://iceberg.apache.org/spec/#snapshot-retention-policy">retention policy</a>. The
-      default retention period is five days. The assigned worker expires all eligible snapshots
-      together.
+      <a href="https://iceberg.apache.org/spec/#snapshot-retention-policy">retention policy</a>. It
+      expires all eligible snapshots together.
+      <p>
+        To choose how long snapshots are kept, whatever their number, set
+        <code>history.expire.max-snapshot-age-ms</code> on the table. If neither the table nor the branch
+        sets an age, a snapshot becomes eligible when either condition is met:
+      </p>
+      <ul>
+        <li>It is more than five days old.</li>
+        <li>Its branch has at least 10,000 newer snapshots.</li>
+      </ul>
+      <p>
+        The assigned worker always keeps the newest snapshots of each branch, as many as <code
+          >history.expire.min-snapshots-to-keep</code
+        > says. If it is not set, the assigned worker keeps the newest one.
+      </p>
     </li>
     <li>
       <strong>Orphan removal.</strong> Give each table its own data and metadata paths. Store no
