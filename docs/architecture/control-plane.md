@@ -151,7 +151,7 @@ Maintenance has its own thread and its own
 [memory bank](runtime-stages.md#queues-are-the-memory-budget):
 
 - Every minute, it writes a Delta table's checkpoint if one is due.
-  `delta.checkpointInterval` sets how many commits apart checkpoints are due. It
+  `delta.checkpointInterval` sets the number of commits between checkpoints. It
   does this even when the destination does not maintain the table.
 - Every hour, it expires an Iceberg table's snapshots or cleans a Delta table's
   log, and rewrites a partition's small files once they add up to the table's
