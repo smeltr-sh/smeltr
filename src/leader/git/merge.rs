@@ -91,7 +91,7 @@ pub fn bring_current(
         && (choices.main != main || choices.work != work)
     {
         return Err(GitError::conflict(format!(
-            "{MAIN_BRANCH} or this branch has moved since conflicts were calculated; bring the branch current again"
+            "{MAIN_BRANCH} or this branch has moved since conflicts were checked; bring the branch current again"
         )));
     }
     if ahead_behind_in(&repo, branch)?.1 == 0 {
