@@ -409,8 +409,16 @@ pub(crate) fn stats(metadata: &ParquetMetaData, schema: &Schema, metrics: &Metri
         let ty = types.get(&id);
         let kind = ty.and_then(Primitive::kind);
         let leaf = table::column_stats(metadata, column, kind.as_ref());
-        // A variant is given no column size, as Iceberg's own writer gives it none.
-        if variant.is_none() {
+        if variant.is_some() {
+            let bounds = mode
+                .bound_length()
+                .and_then(|length| table::variant_bounds(metadata, column, length));
+            if let Some((lower, upper)) = bounds {
+                stats.lower_bounds.insert(id, lower);
+                stats.upper_bounds.insert(id, upper);
+            }
+        } else {
+            // A variant is given no column size, as Iceberg's own writer gives it none.
             stats.column_sizes.insert(id, leaf.size);
         }
         stats.value_counts.insert(id, leaf.values);
@@ -470,29 +478,24 @@ fn serialize_bound(bound: Bound, ty: &Primitive, upper: bool, length: usize) -> 
         }
         Bound::Bytes(bytes) if *ty == Primitive::String => {
             let s = std::str::from_utf8(&bytes).ok()?;
-            let truncated = if upper {
-                truncate_string_upper(s, length)
-            } else {
-                Some(truncate_string_lower(s, length))
-            };
-            truncated.map(String::into_bytes)
+            truncate_string(s, length, upper).map(String::into_bytes)
         }
         Bound::Bytes(bytes) if upper => truncate_binary_upper(&bytes, length),
         Bound::Bytes(bytes) => Some(bytes[..bytes.len().min(length)].to_vec()),
     }
 }
 
-fn truncate_string_lower(s: &str, length: usize) -> String {
-    s.chars().take(length).collect()
-}
-
-/// The least string of at most `length` code points that is not below `s`, or `None` when there is none.
-pub(crate) fn truncate_string_upper(s: &str, length: usize) -> Option<String> {
+/// Returns `s` cut to at most `length` code points. The result is not above `s`. When `upper`, the result is instead
+/// the least string of at most `length` code points that is not below `s`. `None` when there is no such string.
+pub(crate) fn truncate_string(s: &str, length: usize, upper: bool) -> Option<String> {
     let mut prefix: Vec<char> = s.chars().take(length.saturating_add(1)).collect();
     if prefix.len() <= length {
         return Some(s.to_string());
     }
     prefix.truncate(length);
+    if !upper {
+        return Some(prefix.into_iter().collect());
+    }
     while let Some(last) = prefix.pop() {
         // Surrogates are no code points a string can hold, so the one after U+D7FF is U+E000.
         let next = match last as u32 + 1 {
@@ -1899,6 +1902,36 @@ mod tests {
     }
 
     #[test]
+    fn a_variants_bounds_are_those_of_its_shredded_keys_as_its_mode_allows() {
+        use crate::io::table::tests::{encoded, read_bounds, variant_file};
+
+        let field = with_id(Field::new("doc", crate::io::parquet::variant_group(), true), 1);
+        let variant = LogicalType::variant(None);
+        let rows = encoded(&[r#"{"n": 5, "s": "bcd"}"#, r#"{"n": 1, "s": "abc"}"#]);
+        let file = variant_file(field, &[(1, variant)], &rows, 100);
+        let schema: Schema = serde_json::from_value(json!({"type": "struct", "schema-id": 0, "fields": [
+            {"id": 1, "name": "doc", "required": false, "type": "variant"}
+        ]}))
+        .unwrap();
+        let of = |mode: &str| {
+            let modes = BTreeMap::from([("write.metadata.metrics.default".to_string(), mode.to_string())]);
+            stats(&file, &schema, &Metrics::of(&modes, &schema, "t"))
+        };
+        let expected = |n: &str, s: &str| [("$['n']", n), ("$['s']", s)].map(|(k, v)| (k.to_string(), v.to_string()));
+
+        let cut = of("truncate(2)");
+        assert_eq!((cut.value_counts[&1], cut.null_value_counts[&1]), (2, 0));
+        assert_eq!(cut.column_sizes.len(), 0);
+        assert_eq!(read_bounds(&cut.lower_bounds[&1]), expected("1", "\"ab\"").into());
+        assert_eq!(read_bounds(&cut.upper_bounds[&1]), expected("5", "\"bd\"").into());
+        assert_eq!(
+            read_bounds(&of("full").upper_bounds[&1]),
+            expected("5", "\"bcd\"").into()
+        );
+        assert_eq!(of("counts").lower_bounds.len(), 0);
+    }
+
+    #[test]
     fn stats_come_from_the_footer_by_field_id() {
         let element = Arc::new(with_id(Field::new("element", DataType::Utf8, true), 7));
         let fields = vec![
@@ -2168,24 +2201,24 @@ mod tests {
     #[test]
     fn a_string_bound_is_truncated_to_sixteen_code_points() {
         let long = "abcdefghijklmnopqrstu";
-        assert_eq!(truncate_string_lower(long, 16), "abcdefghijklmnop");
-        assert_eq!(truncate_string_upper(long, 16).unwrap(), "abcdefghijklmnoq");
-        assert_eq!(truncate_string_upper("short", 16).unwrap(), "short");
+        assert_eq!(truncate_string(long, 16, false).unwrap(), "abcdefghijklmnop");
+        assert_eq!(truncate_string(long, 16, true).unwrap(), "abcdefghijklmnoq");
+        assert_eq!(truncate_string("short", 16, true).unwrap(), "short");
 
         let wide = "ééééééééééééééééé";
-        assert_eq!(truncate_string_lower(wide, 16).chars().count(), 16);
-        assert_eq!(truncate_string_upper(wide, 16).unwrap(), format!("{}ê", "é".repeat(15)));
+        assert_eq!(truncate_string(wide, 16, false).unwrap().chars().count(), 16);
+        assert_eq!(truncate_string(wide, 16, true).unwrap(), format!("{}ê", "é".repeat(15)));
 
         let last_is_max = format!("{}\u{10FFFF}zz", "a".repeat(15));
         assert_eq!(
-            truncate_string_upper(&last_is_max, 16).unwrap(),
+            truncate_string(&last_is_max, 16, true).unwrap(),
             format!("{}b", "a".repeat(14))
         );
         assert_eq!(
-            truncate_string_upper(&format!("{}\u{D7FF}z", "a".repeat(15)), 16).unwrap(),
+            truncate_string(&format!("{}\u{D7FF}z", "a".repeat(15)), 16, true).unwrap(),
             format!("{}\u{E000}", "a".repeat(15))
         );
-        assert_eq!(truncate_string_upper(&"\u{10FFFF}".repeat(17), 16), None);
+        assert_eq!(truncate_string(&"\u{10FFFF}".repeat(17), 16, true), None);
 
         assert_eq!(truncate_binary_upper(&[0xFF; 17], 16), None);
         let mut bytes = vec![1u8; 15];

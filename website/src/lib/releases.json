@@ -55,8 +55,8 @@
             "prs": [1916]
           },
           {
-            "text": "If an Iceberg table sets `write.parquet.shred-variants` to `true`, check before upgrading that every tool that reads the table supports shredded variants. If one does not, set the property to `false`. After the upgrade, the destination shreds variant columns in new data files. A tool that does not support shredded variants may fail to read those columns.",
-            "prs": [1706]
+            "text": "If an Iceberg table sets `write.parquet.shred-variants` to `true`, check before upgrading that every tool that reads the table supports shredded variants. If one does not, set the property to `false`. Also check whether any tool reads the table with iceberg-rust 0.11, which cannot open a table with the values that the destination now records for shredded keys (apache/iceberg-rust issue 3705). If one does, set the property to `false`, or set `write.metadata.metrics.column.<name>` to `counts` for each variant column. After the upgrade, the destination shreds variant columns in new data files. A tool that does not support shredded variants may fail to read those columns.",
+            "prs": [1706, 1968]
           },
           {
             "text": "Upgrade the leader and its workers together if you run S3 listing, GCS listing, Azure Blob listing, SFTP, HTTP API, Okta System Log, PostgreSQL or MySQL sources. A source of these types is not read while it is assigned to a worker whose release differs from the leader's. It is read again once that worker and the leader both run 1.5.1.",
@@ -275,6 +275,10 @@
           {
             "text": "A Delta destination can now write to a table that has the `variantShredding` feature. Before you set `delta.enableVariantShredding` to `true` on the table, check that every tool that reads the table supports shredded variants. A tool that does not support them may fail to read the column. When the property is `true`, each new data file has typed columns for common keys of a variant column. A tool that supports shredded variants can read one key without reading the whole variant. The destination chooses the keys from the first 100 rows of each file. Compaction follows the same property. Unless it is `true`, compaction writes every variant whole, including those another engine shredded. Before, the destination refused the table.",
             "prs": [1961]
+          },
+          {
+            "text": "Before you turn on shredding for an Iceberg table, check whether any tool reads the table with iceberg-rust 0.11. That version cannot open a table that has the bounds for shredded keys described below (apache/iceberg-rust issue 3705). If a tool does, set `write.metadata.metrics.column.<name>` to `counts` for each shredded column, which leaves the values out. Iceberg and Delta destinations now record the lowest and the highest value of each shredded key of a variant column. A key gets them in a file only if its values there are all integers, all floats, all times or all strings. A query engine that supports these values can skip files when a query filters on one key.",
+            "prs": [1968]
           },
           {
             "text": "An Iceberg destination now follows the table's `write.parquet.row-group-size-track-uncompressed` property. To limit the size of each row group before compression, set it to `true`. The destination then ends a row group when its rows reach `write.parquet.row-group-size-bytes` before compression. Otherwise, it counts them after compression. Before, the destination ignored `write.parquet.row-group-size-track-uncompressed`.",
@@ -571,6 +575,10 @@
           {
             "text": "A Delta destination now adds a new variant column as a JSON `string` if the table has `delta.enableIcebergCompatV2` set to `true`. IcebergCompatV2 does not allow `variant` columns. Before, the destination added a `variant` column if the table also had the `variantType` feature.",
             "prs": [1961]
+          },
+          {
+            "text": "A query on a `float` or `double` column of a Delta table no longer misses rows because of a NaN. If the column has a NaN in a data file, the destination now records no lowest or highest value for it in that file. Before, it recorded values that left the NaN out. A query engine that orders NaN above every number could then skip a file that has rows the query should return. Data files written before the upgrade keep the values they have.",
+            "prs": [1968]
           },
           {
             "text": "A Delta destination no longer gives a new column an ID that another column in the table already has. This could happen after the destination widened a column in a table that uses column mapping but does not set `delta.columnMapping.maxColumnId`. If a table already records too low a value there, the destination now gives each new column an ID that no other column in the table has. A table that already has two columns with the same ID is not repaired.",
