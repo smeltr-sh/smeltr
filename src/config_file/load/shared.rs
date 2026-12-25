@@ -163,8 +163,8 @@ pub(super) fn to_tls(dto: &TlsDto, of: &str, side: Side) -> Option<Tls> {
 
 pub(super) fn to_start(start: StartPositionDto) -> StartPosition {
     match start {
-        StartPositionDto::Earliest => StartPosition::Earliest,
-        StartPositionDto::Latest => StartPosition::Latest,
+        StartPositionDto::Earliest {} => StartPosition::Earliest,
+        StartPositionDto::Latest {} => StartPosition::Latest,
         StartPositionDto::Timestamp { millis } => StartPosition::Timestamp(millis),
     }
 }
@@ -2647,9 +2647,9 @@ impl SqlRead<'_> {
                         .push(format!("{whose} key names `{column}`, which is not one of its fields"));
                 }
             }
-            SqlModeDto::EveryPoll => {}
+            SqlModeDto::EveryPoll {} => {}
         }
-        if let (Some(query), SqlModeDto::Comparing { .. } | SqlModeDto::EveryPoll) = (&query, self.mode)
+        if let (Some(query), SqlModeDto::Comparing { .. } | SqlModeDto::EveryPoll {}) = (&query, self.mode)
             && let Some(column) = query.last_columns().first()
         {
             errors.at("query").push(format!(
@@ -2730,7 +2730,7 @@ impl SqlRead<'_> {
                 Mode::Comparing { key: key.clone() },
                 format!("comparing:{}", key.join(",")),
             ),
-            SqlModeDto::EveryPoll => (Mode::EveryPoll, "everyPoll".to_string()),
+            SqlModeDto::EveryPoll {} => (Mode::EveryPoll, "everyPoll".to_string()),
         };
         // The query and the columns its mode remembers by decide what the stored progress means, so either changing
         // starts afresh. A digest keeps the place short whatever the query's length.

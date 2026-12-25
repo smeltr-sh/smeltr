@@ -2052,6 +2052,7 @@ impl Run {
             return Ok(());
         };
         let before = self.latest();
+        let no_max = self.ids_without_max().is_some();
         let Some(committer) = self
             .committer
             .as_mut()
@@ -2075,6 +2076,7 @@ impl Run {
                 reach("new key refused");
             }
             Ok(_) => return Err("a new key added its column with evolve schema off".into()),
+            Err(why) if no_max && why.contains("lacks `delta.columnMapping.maxColumnId`") => {}
             // Another writer's change refuses any row first.
             Err(why) if why.starts_with("another ") => {}
             Err(why) => return Err(format!("a new key was refused: {why}")),
@@ -2328,6 +2330,18 @@ impl Run {
         self.history.keys().next_back().copied().unwrap_or(-1)
     }
 
+    /// The table's column ids, when it maps columns and has no `maxColumnId`.
+    fn ids_without_max(&self) -> Option<Vec<i64>> {
+        let snapshot = self.load().ok()?;
+        let mapped = matches!(
+            schema::mapping_mode(&snapshot.protocol, &snapshot.metadata),
+            "name" | "id"
+        );
+        let counted = (snapshot.metadata.property("delta.columnMapping.maxColumnId")).is_some();
+        let schema = StructType::parse(&snapshot.metadata.schema_string).ok()?;
+        (mapped && !counted).then(|| ids(&schema))
+    }
+
     /// Opens the writer, as a destination start does, or reads the table again for the writer `from`, as the file
     /// writer does after a commit is refused as unfit. It arms a fault now and then, and returns whether it opened; a
     /// refusal must leave the log as it was.
@@ -2338,10 +2352,7 @@ impl Run {
         // A restart writes the batches again in files of their own.
         self.pending = None;
         let before = self.latest();
-        let no_max = self.load().is_ok_and(|s| {
-            matches!(schema::mapping_mode(&s.protocol, &s.metadata), "name" | "id")
-                && s.metadata.property("delta.columnMapping.maxColumnId").is_none()
-        });
+        let no_max = self.ids_without_max();
         let missing = self.load().is_err();
         let opened = match from {
             Some(mut committer) => committer.reopen().map(|()| committer),
@@ -2383,11 +2394,11 @@ impl Run {
                 self.committer = None;
                 Ok(false)
             }
-            Ok(_) if no_max && self.latest() != before => {
+            Ok(_) if no_max.is_some() && self.ids_without_max() != no_max => {
                 Err("the writer gave a new column an id in a table without maxColumnId".to_string())
             }
             Ok(committer) => {
-                if no_max {
+                if no_max.is_some() {
                     reach("mapping without maxColumnId written");
                 }
                 written_as_held(&committer)?;
@@ -2517,7 +2528,11 @@ impl Run {
         *self.table.store.taken.lock() = None;
         self.harvest()?;
         // Files that leave out the default another writer gave a column no longer fit the table.
-        if committed.is_ok() && self.default_value() != self.opened_default && self.latest() > before {
+        if committed.is_ok()
+            && !files.is_empty()
+            && self.default_value() != self.opened_default
+            && self.latest() > before
+        {
             return Err("a commit landed after another writer changed a column's default".into());
         }
         reach(match &committed {

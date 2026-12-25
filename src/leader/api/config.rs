@@ -2217,7 +2217,11 @@ impl Section {
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
-#[serde(untagged)]
+#[serde(
+    untagged,
+    deny_unknown_fields,
+    expecting = "send a known `section` and its `id`, or a `path`, and no other field"
+)]
 pub(crate) enum UndoRequest {
     Object {
         section: Section,
@@ -4390,6 +4394,7 @@ mod tests {
             table: crate::heartbeat::CaptureBatch::pasted(vec![crate::io::raw_object(
                 r#"{"order_id":"A-88120"}"#.to_string(),
             )]),
+            unknown: Default::default(),
         };
 
         let writing = Writing::open_in(&data, "work", None, "shared").unwrap();
@@ -4458,6 +4463,7 @@ mod tests {
             name: id.to_string(),
             source: None,
             table: crate::heartbeat::CaptureBatch::pasted(vec![]),
+            unknown: Default::default(),
         }
     }
 

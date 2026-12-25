@@ -993,8 +993,11 @@ fn evolved(
         }
         let mut metadata = table.metadata.clone();
         metadata.schema_string = evolution.schema.to_json();
-        if let Mapping::Name { max_column_id, .. } = evolution.mapping {
-            (metadata.configuration).insert("delta.columnMapping.maxColumnId".into(), max_column_id.to_string());
+        // A table that records no highest id stays without one: a column another writer dropped may have had a higher id
+        // than its schema shows.
+        let max = metadata.configuration.get_mut("delta.columnMapping.maxColumnId");
+        if let (Mapping::Name { max_column_id, .. }, Some(max)) = (evolution.mapping, max) {
+            *max = max_column_id.to_string();
         }
         // Named as Delta names its own: a commit that both widens and adds is named for the widening.
         let operation = if evolution.widened {
@@ -1224,11 +1227,9 @@ fn mapping(protocol: &Protocol, metadata: &Metadata) -> Result<Mapping, String> 
                 .and_then(|v| v.parse::<i64>().ok())
                 .unwrap_or(0);
             let iceberg = iceberg_compat_v2(metadata);
-            // Another writer may count the ids of arrays' elements apart from its columns'.
-            let max_column_id = match iceberg {
-                true => max_column_id.max(schema::max_nested_id(&StructType::parse(&metadata.schema_string)?)),
-                false => max_column_id,
-            };
+            // The highest id a table records may be below one its schema gives: another writer may leave the ids of
+            // arrays' elements out of its count, and Smeltr 1.5.0 and earlier could record 0.
+            let max_column_id = max_column_id.max(schema::max_id(&StructType::parse(&metadata.schema_string)?));
             Ok(Mapping::Name { max_column_id, iceberg })
         }
         other => Err(format!("column mapping mode {other} is not supported")),
@@ -3003,6 +3004,48 @@ mod tests {
         let grown = st(&[("host", DataType::Str), ("n", DataType::I64), ("msg", DataType::Str)]);
         let why = table.refused(&grown, &["host"]);
         assert!(why.contains("lacks `delta.columnMapping.maxColumnId`"), "{why}");
+    }
+
+    #[test]
+    fn widening_a_column_of_a_mapped_table_without_its_highest_id_gives_it_none() {
+        let column = |name: &str, ty: &str, id: i64| {
+            json!({"name": name, "type": ty, "nullable": true, "metadata": {
+                "delta.columnMapping.id": id, "delta.columnMapping.physicalName": format!("col-{name}")}})
+        };
+        let held = json!({"type": "struct", "fields": [column("host", "string", 1), column("n", "integer", 2)]});
+        let record = st(&[("host", DataType::Str), ("n", DataType::I64)]);
+        let grown = st(&[("host", DataType::Str), ("n", DataType::I64), ("msg", DataType::Str)]);
+        let mapped = |configuration: Value| {
+            table_with(&record, &[], |a| {
+                if let Some(p) = a.get_mut("protocol") {
+                    let features = json!(["columnMapping", "typeWidening"]);
+                    *p = json!({"minReaderVersion": 3, "minWriterVersion": 7,
+                                "readerFeatures": features, "writerFeatures": features});
+                }
+                if let Some(m) = a.get_mut("metaData") {
+                    m["schemaString"] = json!(held.to_string());
+                    m["configuration"] = configuration.clone();
+                }
+            })
+        };
+
+        let table = mapped(json!({"delta.columnMapping.mode": "name", "delta.enableTypeWidening": "true"}));
+        table.open(&record, &[]).unwrap();
+        let widened = action(&table.commit(1).unwrap(), "metaData").clone();
+        assert!(widened["schemaString"].as_str().unwrap().contains("typeChanges"));
+        assert_eq!(widened["configuration"].get("delta.columnMapping.maxColumnId"), None);
+        let why = table.refused(&grown, &[]);
+        assert!(why.contains("lacks `delta.columnMapping.maxColumnId`"), "{why}");
+
+        // A table that records an id below its columns' gives a new column one above them.
+        let table = mapped(
+            json!({"delta.columnMapping.mode": "name", "delta.columnMapping.maxColumnId": "0",
+                                  "delta.enableTypeWidening": "true"}),
+        );
+        let committer = table.open(&grown, &[]).unwrap();
+        assert_eq!(committer.schema.fields[2].column_id(), Some(3));
+        let metadata = action(&table.commit(1).unwrap(), "metaData").clone();
+        assert_eq!(metadata["configuration"]["delta.columnMapping.maxColumnId"], "3");
     }
 
     #[test]
