@@ -1,6 +1,7 @@
 //! Removing or revoking a worker, and how long the leader keeps a worker that went quiet.
 
 use crate::core::time::now_millis;
+use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::envelope::{Envelope, Refusal, Settings};
 use crate::leader::forget::{
     DEFAULT_FORGET_AFTER, Forgetting, MAX_FORGET_AFTER, MIN_FORGET_AFTER, checked, forget_after, free_assignments,
@@ -10,6 +11,28 @@ use crate::leader::{AppState, accounts, asked_by, heartbeat_window, run_store, s
 use axum::Json;
 use axum::extract::{Path, State};
 use std::time::Duration;
+
+pub(crate) fn routes() -> Routes<AppState> {
+    Routes::new()
+        .route(
+            "/api/workers/{worker_id}",
+            Methods::new().delete(
+                "Remove a worker for good",
+                "You cannot undo this, and the worker's ID cannot enroll again. If the worker is online, \
+                 shut it down or revoke it first.",
+                remove_worker,
+            ),
+        )
+        .route(
+            "/api/workers/{worker_id}/revoke",
+            Methods::new().post(
+                "Revoke a worker's credential",
+                "Plan how to enroll a replacement first. The worker loses its access to the leader, and \
+                 its single-worker sources move to another worker.",
+                revoke_worker,
+            ),
+        )
+}
 
 /// `GET` and `PUT /api/settings/workers`: how long an ephemeral worker may be silent before it is forgotten, the
 /// bounds the form may offer, and the default it marks a change from. Seconds on the wire.

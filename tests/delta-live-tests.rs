@@ -66,6 +66,7 @@ fn s3_table(s3: &str, root: &str, partition_by: &[&str], plan: &Plan) -> Box<dyn
         in_flight: 2,
         max_object_bytes: 1024 * 1024,
         file_interval: Duration::from_secs(60),
+        listed: Default::default(),
     };
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([
@@ -333,6 +334,7 @@ fn write_through_unity(location: String, endpoint: &str, vended: serde_json::Val
         in_flight: 2,
         max_object_bytes: 1024 * 1024,
         file_interval: Duration::from_secs(60),
+        listed: Default::default(),
     };
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([("client-secret".to_string(), 1, "s3cr3t".to_string())]);
@@ -473,6 +475,7 @@ fn live_rows_naming_unity_catalog_tables_are_each_written_to_their_own() {
         in_flight: 2,
         max_object_bytes: 1024 * 1024,
         file_interval: Duration::from_secs(60),
+        listed: Default::default(),
     };
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([("client-secret".to_string(), 1, "s3cr3t".to_string())]);

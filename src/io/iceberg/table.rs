@@ -67,7 +67,7 @@ use crate::io::settings::{
     AwsSignIn, CatalogSignIn, Compression, DestinationConfig, IcebergDestinationConfig, IcebergTable, Records,
     S3Access, Tls,
 };
-use crate::io::sort::SortOrder;
+use crate::io::sort::{Asked, SortOrder, log_asked};
 use crate::io::table::{Listed, Maintain, Maintenance, NOT_CREATED, ROW_GROUPS, not_evolved, sweep};
 use crate::io::vended::{self, Credential};
 use crate::io::{IoError, ListedColumns};
@@ -1232,9 +1232,8 @@ impl IcebergCommitter {
             let properties = missing_filters(&self.fit.metadata, &listed.bloom_filters);
             tracing::warn!(name: "bloom_filters_not_added", target: "destinations", destination = %self.subject, table = %self.config.table.name, properties = ?properties.keys(), error = %why, "bloom filters could not be added to an Iceberg table, so its new files are written without them; the destination tries again when it next opens the table");
         }
-        if let Err(why) = self.add_sort_order(&listed.sort_order) {
-            tracing::warn!(name: "sort_order_not_set", target: "destinations", destination = %self.subject, table = %self.config.table.name, columns = ?listed.sort_order, error = %why, "an Iceberg table could not be given a sort order, so its new files are written unsorted; the destination tries again when it next opens the table");
-        }
+        let asked = self.add_sort_order(&listed.sort_order);
+        log_asked(&self.subject, &self.config.table.name, &listed.sort_order, asked);
         self.take_order();
     }
 
@@ -1265,10 +1264,10 @@ impl IcebergCommitter {
     }
 
     /// Sorts the table by `columns`, when `evolve schema` lets the destination change the table and it never had a sort
-    /// order. Any other table stays as it is, and a warning says so when it is not sorted by `columns`.
-    fn add_sort_order(&mut self, columns: &[String]) -> Result<(), String> {
+    /// order. Any other table stays as it is.
+    fn add_sort_order(&mut self, columns: &[String]) -> Result<Asked, String> {
         if columns.is_empty() {
-            return Ok(());
+            return Ok(Asked::Had);
         }
         let evolves = self.config.changes.evolve_schema;
         let order = sort::ascending(columns, &self.fit.schema)?;
@@ -1280,12 +1279,11 @@ impl IcebergCommitter {
                 (first, updates)
             })
         })?;
-        if set {
-            tracing::info!(name: "sort_order_set", target: "destinations", destination = %self.subject, table = %self.config.table.name, columns = ?columns, "an Iceberg table's new files are sorted by the columns its rows name");
-        } else if !sort::is_default(&self.fit.metadata, &order) {
-            tracing::warn!(name: "sort_order_kept", target: "destinations", destination = %self.subject, table = %self.config.table.name, columns = ?columns, "an Iceberg table was not given the sort order its rows name, because it already had one or evolve schema is off");
-        }
-        Ok(())
+        Ok(match set {
+            true => Asked::Set,
+            false if sort::is_default(&self.fit.metadata, &order) => Asked::Had,
+            false => Asked::Kept,
+        })
     }
 
     /// Commits the updates that `needed` returns for the table as it is now, with what they require of it. Returns
@@ -1828,7 +1826,7 @@ impl Fit {
             file.size_bytes as i64,
             stats,
         );
-        entry.sort_order_id = file.sort_order;
+        entry.sort_order_id = file.sort_order.as_ref().map(|order| order.id);
         Ok(entry)
     }
 
@@ -2567,7 +2565,7 @@ mod tests {
             record_count: rows,
             metadata: None,
             sketches: Vec::new(),
-            sort_order: committer.fit.order.applied(),
+            sort_order: Some(committer.fit.order.clone()).filter(|order| order.applied().is_some()),
         }
     }
 
