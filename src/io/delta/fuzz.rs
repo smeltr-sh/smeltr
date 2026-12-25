@@ -2482,7 +2482,7 @@ impl Run {
                     .iter()
                     .any(|(name, t)| *name == column.name && *t == DataType::DateTime)
         });
-        let widens = (snapshot.protocol.writer_features.iter().flatten()).any(|f| f == "typeWidening")
+        let widens = snapshot.protocol.writes("typeWidening")
             && snapshot.metadata.flag("delta.enableTypeWidening") == Some(true);
         let iceberg = snapshot.metadata.flag("delta.enableIcebergCompatV2") == Some(true);
         if kept && widens && !iceberg && self.config.changes.evolve_schema && !snapshot.protocol.reads("timestampNtz") {
@@ -2873,7 +2873,7 @@ impl Run {
         let rng = &mut self.rng;
         let mut lines = vec![other_info(&snapshot)];
         // A column another writer may widen: one not partitioning a table that knows type widening.
-        let knows = (snapshot.protocol.writer_features.iter().flatten()).any(|f| f == "typeWidening");
+        let knows = snapshot.protocol.writes("typeWidening");
         let widenable = schema.fields.iter().position(|f| {
             let schema::Type::Primitive(p) = &f.data_type else {
                 return false;
@@ -2890,7 +2890,7 @@ impl Run {
                 .iter()
                 .position(|f| f.name == d.name && f.data_type == d.data_type())
         });
-        let vectors = (snapshot.protocol.writer_features.iter().flatten()).any(|f| f == "deletionVectors");
+        let vectors = snapshot.protocol.writes("deletionVectors");
         // A file whose rows took identity values is left out, since adding it again would give those values a second
         // time.
         let deletable: Vec<usize> = (0..self.other_files.len())
