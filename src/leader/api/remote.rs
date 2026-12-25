@@ -21,10 +21,9 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "Replace a branch on the Git remote with the leader's",
                 "This discards the commits that only the remote's branch has. Use it if \
                  `push.state` of the branch in `GET /api/branches` is `refused`. Send the \
-                 branch's `head` as `tip` and its `push.hostTip` as `hostTip`. If \
-                 `push.hostTip` is left out, leave out `hostTip` too. If either branch has \
-                 moved since, the request is refused with 409. Read `GET /api/branches` again \
-                 before you retry.",
+                 branch's `head` as `tip` and its `push.hostTip` as `hostTip`. Omit `hostTip` \
+                 if `push.hostTip` is omitted. If either branch has moved since, the request is \
+                 refused with 409. Read `GET /api/branches` again before you retry.",
                 overwrite,
             ),
         )
