@@ -146,11 +146,15 @@ rollback, starts afresh, and one that keeps what it reads reads it all again. A
 Delta or Iceberg table deleted and created again at the same place is a new
 table, and its source starts afresh.
 
-A table a destination maintains is assigned the same way, by the destination
-and the table's location. Every worker writing it lists it while it has the
-table open, and only the assigned worker maintains it. Maintenance has its own
-thread and its own [memory bank](runtime-stages.md#queues-are-the-memory-budget):
+Every Delta table, and every table a destination maintains, is assigned the same
+way, by the destination and the table's location. Every worker writing it lists
+it while it has the table open, and only the assigned worker maintains it.
+Maintenance has its own thread and its own
+[memory bank](runtime-stages.md#queues-are-the-memory-budget):
 
+- Every minute, it writes a Delta table's checkpoint if one is due.
+  `delta.checkpointInterval` sets the number of commits between checkpoints. It
+  does this even when the destination does not maintain the table.
 - Every hour, it expires an Iceberg table's snapshots or cleans a Delta table's
   log, and rewrites a partition's small files once they add up to the table's
   target file size.
