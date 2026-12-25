@@ -327,6 +327,11 @@ impl Protocol {
     pub(crate) fn reads(&self, feature: &str) -> bool {
         self.reader_features.iter().flatten().any(|f| f == feature)
     }
+
+    /// Whether the table's writers must support `feature`.
+    pub(crate) fn writes(&self, feature: &str) -> bool {
+        self.writer_features.iter().flatten().any(|f| f == feature)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

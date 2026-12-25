@@ -445,13 +445,6 @@ const SKETCHED_COLUMNS: usize = 100;
 /// (https://iceberg.apache.org/docs/latest/configuration/#write-properties).
 const DICT_SIZE_BYTES: usize = 2 << 20;
 
-/// Iceberg's default for `write.parquet.variant-inference-buffer-size`, used when a table sets none.
-const SHRED_BY_ROWS: usize = 100;
-
-/// The most columns shredding adds to a file: two for each of 300 keys, a typed column and one for the values that do
-/// not fit it. Iceberg's own writer shreds at most 300 keys of one object.
-const MOST_SHREDDED_COLUMNS: usize = 600;
-
 const FORMAT: &str = "write.format.default";
 const CODEC: &str = "write.parquet.compression-codec";
 const LEVEL: &str = "write.parquet.compression-level";
@@ -511,7 +504,7 @@ impl WriteSettings {
             options: options.build(),
             shred_by: property("write.parquet.shred-variants")
                 .filter(|v| v.eq_ignore_ascii_case("true"))
-                .map(|_| positive("write.parquet.variant-inference-buffer-size").unwrap_or(SHRED_BY_ROWS)),
+                .map(|_| positive("write.parquet.variant-inference-buffer-size").unwrap_or(parquet::SHRED_BY_ROWS)),
             row_groups: parquet::RowGroups {
                 bytes: row_group_bytes,
                 uncompressed: property("write.parquet.row-group-size-track-uncompressed")
@@ -1464,14 +1457,14 @@ impl Fit {
         self.data.key(&format!("{a}/{b}/{c}/{d}{end}{name}"))
     }
 
-    /// How files written as `settings` say hold their variants shredded. Each column that shredding adds holds a
-    /// codec. A file gains only as many columns as an eighth of the destination's memory holds codecs for.
+    /// How files written as `settings` say hold their variants shredded.
     fn shredding(&self, settings: &WriteSettings) -> Option<parquet::Shredding> {
-        let codec = parquet::columns_codec_bytes(1, &settings.options).max(1);
-        settings.shred_by.map(|rows| parquet::Shredding {
+        let rows = settings.shred_by?;
+        Some(parquet::Shredding::within(
             rows,
-            columns: (self.objects.memory.most() / 8 / codec).min(MOST_SHREDDED_COLUMNS),
-        })
+            &settings.options,
+            &self.objects.memory,
+        ))
     }
 
     /// Deletes the files under the table's data and metadata locations that were last written before `before` and that
