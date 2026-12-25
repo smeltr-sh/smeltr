@@ -49,8 +49,8 @@ const DEFAULT_MAX_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_DEADLINE_SECS: u64 = 30;
 
 /// What a caller asked for, before clamping. Exactly one of `source` and `destination` is set.
-#[derive(Debug, Clone, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CaptureRequest {
     /// The worker group to ask (`docs/user-stories.md` G1): a source in one may not exist in another, and a capture
     /// goes only to the workers of the group it was opened against.
@@ -82,7 +82,7 @@ pub struct CaptureRequest {
 }
 
 /// A capture as a caller watching it sees it.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureStatus {
     session: String,
@@ -133,7 +133,7 @@ pub struct CaptureStatus {
 }
 
 /// One worker in a capture, and where it stands.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct CaptureWorker {
     worker: String,
@@ -142,7 +142,7 @@ struct CaptureWorker {
 
 /// `Waiting` has sent no report the capture folded in. `Filling` has, and has not yet said why it stopped; the
 /// capture may hold none of its records. `Answered` has said why.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum WorkerState {
     Waiting,
