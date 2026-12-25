@@ -91,17 +91,17 @@ from there. A stopping object source finishes objects it has already started and
 fetches no new ones. An object it cannot finish before the stop's time runs out
 is read again from its start.
 
-A receiver answers a request once it is in the inbox, so a sender never waits
-on a destination; a stop delivers what the inbox holds, and a crash loses
-it. It is also lost when a destination that is down
-[gives back its memory](#queues-are-the-memory-budget). Set to answer after delivery, it answers once every batch holding the
-request's records is done, and a protocol whose answer is its acknowledgement
-always does. An S2S receiver is the exception for one case. A Splunk forwarder
-sends no more of a line while its window, the bytes it has sent and not had
-acknowledged, is full, so the receiver acknowledges a line longer than the
-window before the line ends, and a stop, a crash or a destination giving back
-its memory before then loses it. A
-receiver counts everything it holds against one ceiling.
+A receiver answers a request once it is in the inbox, so a sender never waits on
+a destination; a stop delivers what the inbox holds, and a crash loses it. It is
+also lost when a destination that is down [gives back its
+memory](#queues-are-the-memory-budget). Set to answer after delivery, it answers
+once every batch holding the request's records is done, and a protocol whose
+answer is its acknowledgement always does. An S2S receiver is the exception for
+one case. A Splunk forwarder sends no more of a line while its window, the bytes
+it has sent and not had acknowledged, is full, so the receiver acknowledges a
+line longer than the window before the line ends, and a stop, a crash or a
+destination giving back its memory before then loses it. A receiver counts
+everything it holds against one ceiling.
 
 ## Reader
 
@@ -233,17 +233,17 @@ meets the `Unprocessable` answer.
 A source or destination that is down gives back what it borrowed once another
 that is not down is refused room in the same bank or has a claim waiting there,
 and it keeps its reserve. It gives back nothing until it has been down for
-`WANTED_FOR`. By then the others that the same outage stops are down too, and it
-gives back nothing for them. So an outage never stops another source or
-destination for good. The exception is what a receiver's open connections have
-read and not yet queued: they keep it. A source is down while it is blocked by a
-destination that is down, or by records that a route holds or a destination
-refused. A source that waits for a slow destination keeps what it has, because
-that wait ends. A destination is down once it has failed or throttled, and taken
-no records, for its stall threshold. Its queue then stays within its reserve. An
-empty queue still takes one delivery unit, whatever its size, to try the
-destination. Records that a destination has refused and kept for its stall
-threshold are given up too.
+`WANTED_FOR`. Others that the same outage stops within that time are down by
+then, and it gives back nothing for them. So an outage never stops another
+source or destination for good. The exception is what a receiver's open
+connections have read and not yet queued: they keep it. A source is down while
+it is blocked by a destination that is down, or by records that a route holds or
+a destination refused. A source that waits for a slow destination keeps what it
+has, because that wait ends. A destination is down once it has failed or
+throttled, and taken no records, for its stall threshold. Its queue then stays
+within its reserve. An empty queue still takes one delivery unit, whatever its
+size, to try the destination. Records that a destination has refused and kept
+for its stall threshold are given up too.
 
 What happens to records given up depends on who else has them:
 
