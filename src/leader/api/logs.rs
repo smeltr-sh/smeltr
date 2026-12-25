@@ -1,10 +1,29 @@
 //! The lines the leader and its workers logged, a page at a time.
 
+use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::series::{Filed, LogFilter};
 use crate::leader::store::StoreError;
 use crate::leader::{AppState, access, blocking};
 use axum::extract::{Query, State};
+
+pub(crate) fn routes() -> Routes<AppState> {
+    Routes::new().route(
+        "/api/logs",
+        Methods::new().get(
+            "Search log messages and page through matching rows",
+            "Every filter is optional. `level` takes one or more of error, warn, info, debug and \
+             trace, separated by commas. The answer's `classes` and `services` list what `class` and \
+             `service` can be. `type` matches any part of a type. Set `typeExact=true` to match the \
+             whole type. `q` matches any part of the message. `source`, `destination` and \
+             `pipelineId` take IDs, and `pipeline` takes a name. `limit` is 200 when you leave it \
+             out, and at most 1000. For older rows, send `nextBefore` as `before`. For newer rows, \
+             send `nextAfter` as `after`. Stop when that field has no value. An administrator reads \
+             every row. Anyone else reads only the rows of the worker groups they can view.",
+            get_logs,
+        ),
+    )
+}
 
 /// `GET /api/logs`'s query. Every filter is optional and absent means "any", so the bare path asks for the newest
 /// of everything.
@@ -96,7 +115,7 @@ pub(crate) struct LogsResponse {
 /// One page of the log, of the rows the caller may read: an administrator every row, anyone else the rows filed under
 /// a group they view (`RegistryStore::record_logs`). A row filed under no group is the leader's own, about
 /// the whole fleet: its accounts, secrets and sign-ins among them.
-pub(crate) async fn get_logs(
+async fn get_logs(
     State(state): State<AppState>,
     axum::Extension(access): axum::Extension<access::Access>,
     Query(query): Query<LogsQuery>,
