@@ -1036,11 +1036,12 @@
                     class="part-owner">{p.owner.kind} {p.owner.id}</span
                   >{/if}</td
               >
-              <td class="num" class:over={isOver(p)}>{partNow(p)}</td>
-              <td class="num">{bytes(p.maxBytes)}</td>
+              <td class="num" data-label="Now" class:over={isOver(p)}>{partNow(p)}</td>
+              <td class="num" data-label="Max">{bytes(p.maxBytes)}</td>
             </tr>
           {/snippet}
           {#if selectedMemory}
+            {@const whole = selectedMemory.runtime.whole}
             <details class="detail-section fold memory-parts">
               <summary>
                 <h3>
@@ -1074,10 +1075,9 @@
                         ><ChevronIcon open={runtimeOpen} /></button
                       >runtime
                     </td>
-                    <td class="num" class:over={isOver(selectedMemory.runtime.whole)}>
-                      {partNow(selectedMemory.runtime.whole)}
-                    </td>
-                    <td class="num">{bytes(selectedMemory.runtime.whole.maxBytes)}</td>
+                    <td class="num" data-label="Now" class:over={isOver(whole)}>{partNow(whole)}</td
+                    >
+                    <td class="num" data-label="Max">{bytes(whole.maxBytes)}</td>
                   </tr>
                   {#if runtimeOpen}
                     {#each selectedMemory.runtime.parts as p (`${p.owner?.kind}/${p.owner?.id}/${p.part}`)}
@@ -2002,7 +2002,7 @@
   :global(.rail-content:has(> .fleet-header)) {
     container: status / inline-size;
   }
-  @container status (max-width: 48rem) {
+  @container status (max-width: 54rem) {
     .fleet-header {
       align-items: flex-start;
       flex-direction: column;
