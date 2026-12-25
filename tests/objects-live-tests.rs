@@ -1097,6 +1097,7 @@ fn live_a_listed_gcs_object_is_read_and_deleted_once_committed() {
     );
     read_and_commit(source.as_mut(), &format!("{bucket}/in/2024-01.log"), &[b"one", b"two"]);
     assert_eq!(source.take_progress(), None, "a deleting listing keeps no ledger");
+    drop(source);
 
     let reader = object_store::gcp::GoogleCloudStorageBuilder::new()
         .with_service_account_key(GCS_KEY)
@@ -1146,6 +1147,7 @@ fn live_a_listed_blob_is_read_and_moved_once_committed() {
         &[b"one", b"two"],
     );
     assert_eq!(source.take_progress(), None, "a moving listing keeps no ledger");
+    drop(source);
 
     let reader = object_store::azure::MicrosoftAzureBuilder::new()
         .with_use_emulator(true)
@@ -1323,6 +1325,7 @@ fn live_a_listed_sftp_file_is_read_and_moved_once_committed() {
         &[b"one", b"two"],
     );
     assert_eq!(source.take_progress(), None, "a moving listing keeps no ledger");
+    drop(source);
     assert_eq!(
         keys(&writer),
         ["done/2024-01.log", "other.log"],
