@@ -146,7 +146,8 @@ table, and its source starts afresh.
 
 A table a destination maintains is assigned the same way, by the destination
 and the table's location. Every worker writing it lists it while it has the
-table open, and only the assigned worker maintains it, on a thread of its own:
+table open, and only the assigned worker maintains it. Maintenance has its own
+thread and its own [memory bank](runtime-stages.md#queues-are-the-memory-budget):
 
 - Every hour, it expires an Iceberg table's snapshots or cleans a Delta table's
   log, and rewrites a partition's small files once they add up to the table's

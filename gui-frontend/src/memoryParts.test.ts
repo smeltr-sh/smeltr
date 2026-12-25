@@ -165,8 +165,10 @@ describe('workerMemory', () => {
         part('columnar', 500),
         part('destination shared memory', 300),
         part('source shared memory', 200),
+        part('table maintenance', 100),
         gauge('smeltr_destination_shared_memory_bytes', [], 30),
         gauge('smeltr_source_shared_memory_bytes', [], 0),
+        gauge('smeltr_table_maintenance_memory_bytes', [], 60),
       ]),
       thread('transform', [gauge('smeltr_memory_peak_bytes', [], 40)], 't1'),
       thread('transform', [gauge('smeltr_memory_peak_bytes', [], 90)], 't2'),
@@ -174,6 +176,7 @@ describe('workerMemory', () => {
     expect(find(memory, 'destination shared memory')?.currentBytes).toBe(30);
     // A measured zero is a reading, unlike a part nothing measures.
     expect(find(memory, 'source shared memory')?.currentBytes).toBe(0);
+    expect(find(memory, 'table maintenance')?.currentBytes).toBe(60);
     expect(find(memory, 'columnar')).toMatchObject({ currentBytes: 90, peak: true });
   });
 

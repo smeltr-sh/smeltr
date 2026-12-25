@@ -610,7 +610,6 @@ pub fn run_runtime_child() -> ! {
         })
         .expect("start the thread that reads the supervisor's commands");
     }
-    crate::io::table::start_maintaining().expect("start the thread that maintains the tables assigned to this worker");
 
     let out = std::io::stdout();
     let deployment = match super::supervisor::start_deployment(&spec, &runtime) {
@@ -620,6 +619,8 @@ pub fn run_runtime_child() -> ! {
             std::process::exit(1);
         }
     };
+    crate::io::table::start_maintaining(deployment.maintenance.clone())
+        .expect("start the thread that maintains the tables assigned to this worker");
     // Before Ready: the supervisor hands this runtime captures once it reads Ready, and a capture of a source this
     // deployment reads must find it deployed and be tapped, not opened cold beside it.
     let facts = deployment.facts();

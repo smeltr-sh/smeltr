@@ -108,8 +108,7 @@ pub(super) fn write_split(log: &Log, snapshot: &Snapshot, group_bytes: usize) ->
     let (mut touched, mut held, mut at) = (HashMap::new(), log.grant(), 0);
     each_since(log, snapshot, |f, ours| {
         if !ours && touched.insert(f.key.clone(), at).is_none() {
-            log.objects()
-                .take_more(&mut held, f.key.len() + size_of::<(String, usize)>())?;
+            held.take_more(f.key.len() + size_of::<(String, usize)>())?;
         }
         at += 1;
         Ok(())
@@ -215,7 +214,8 @@ pub(crate) fn for_each_live(
 
 /// Calls `each` with every `RecordBatch` of the file actions, the columns `FILES`, of the newest checkpoint of
 /// `snapshot`: from each of its parts, Parquet or JSON, and, for a V2 checkpoint, from its sidecars, which list the
-/// actions its parts point to. An `add` that has its statistics only typed has them as JSON too. Err when a part or sidecar cannot be read, or `each` fails.
+/// actions its parts point to. An `add` that has its statistics only typed has them as JSON too. Err when a part or
+/// sidecar cannot be read, or `each` fails.
 pub(crate) fn for_each_file_batch(
     log: &Log,
     snapshot: &Snapshot,
@@ -291,7 +291,7 @@ pub(crate) fn sweep(log: &Log, root: &Location, fit: &Fit) -> Result<usize, Stri
         for key in [Some(object(root, &names.path)?), dv].into_iter().flatten() {
             let len = key.as_ref().len();
             if reachable.insert(key) {
-                log.objects().take_more(&mut held, len)?;
+                held.take_more(len)?;
             }
         }
         Ok(())
@@ -365,7 +365,7 @@ pub(crate) fn input(log: &Log, root: &Location, live: &Live, held: &mut MemoryGr
         Some(dv) => deleted_rows(log, root, dv)?,
         None => RoaringTreemap::new(),
     };
-    log.objects().take_more(held, deleted.serialized_size())?;
+    held.take_more(deleted.serialized_size())?;
     Ok(Input {
         path: object(root, &live.path)?,
         size: live.size,
@@ -1041,7 +1041,7 @@ pub(crate) fn sweep_sidecars(log: &Log, fit: &Fit) -> Result<usize, String> {
         let key = log.path(&sidecar_name(&sidecar.path))?;
         let len = key.as_ref().len();
         if named.insert(key) {
-            log.objects().take_more(&mut held, len)?;
+            held.take_more(len)?;
         }
         Ok(())
     })?;
@@ -1145,7 +1145,6 @@ pub(crate) mod tests {
                 runtime,
                 stall_after: Duration::from_secs(5),
                 memory,
-                room: None,
             },
             "t",
         )
@@ -2239,6 +2238,21 @@ pub(crate) mod tests {
 
         assert_eq!(behind.advance(&log), Ok(2));
         assert_eq!((behind.version, behind.our_version()), (2, Some(2)));
+    }
+
+    #[test]
+    fn a_snapshot_behind_a_cleaned_up_commit_reads_the_later_checkpoint_though_commits_after_it_remain() {
+        let (_, log) = table();
+        create(&log, &[], &["a0"]);
+        let mut behind = load(&log);
+        ours(&log, 1, &["a1"]);
+        ours(&log, 2, &["a2"]);
+        ours(&log, 3, &["a3"]);
+        write(&log, &load(&log)).unwrap();
+        log.delete(&commit_name(1)).unwrap();
+
+        assert_eq!(behind.advance(&log), Ok(3));
+        assert_eq!((behind.version, behind.our_version()), (3, Some(3)));
     }
 
     #[test]

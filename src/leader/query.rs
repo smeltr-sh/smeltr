@@ -18,7 +18,7 @@ const HOUR_MS: i64 = 60 * MINUTE_MS;
 const DAY_MS: i64 = 24 * HOUR_MS;
 
 /// How a counter's points are drawn: as a rate, or as what each bar added up to.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Draw {
     #[default]
@@ -27,7 +27,7 @@ pub(crate) enum Draw {
 }
 
 /// What `GET /api/series` answers.
-#[derive(Debug, PartialEq, serde::Serialize)]
+#[derive(Debug, PartialEq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SeriesAnswer {
     metric: String,
@@ -40,7 +40,7 @@ pub(crate) struct SeriesAnswer {
 }
 
 /// One series of the answer: the subjects whose split labels hold `values`, added together.
-#[derive(Debug, PartialEq, serde::Serialize)]
+#[derive(Debug, PartialEq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct Split {
     /// The split labels' values, joined by ", "; empty when nothing splits the answer.
@@ -182,7 +182,7 @@ fn add(into: &mut BTreeMap<i64, f64>, points: &SubjectPoints) {
 }
 
 /// One metric that can be asked of: whether it counts, and each label with the values its series hold.
-#[derive(Debug, PartialEq, serde::Serialize)]
+#[derive(Debug, PartialEq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StoredMetric {
     name: String,

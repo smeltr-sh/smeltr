@@ -30,7 +30,7 @@ pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_LIST: usize = 8 * 1024 * 1024;
 
 /// A published release newer than this leader's.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct Newer {
     pub(crate) release: String,
     /// Its page on smeltr.sh, which says what it changed.
@@ -41,7 +41,7 @@ pub(crate) struct Newer {
 }
 
 /// What the last check found.
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Checked {
     /// Unix millis.

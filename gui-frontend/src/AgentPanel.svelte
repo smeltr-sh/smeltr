@@ -7,6 +7,7 @@
   import Conversation from './Conversation.svelte';
   import CrossButton from './CrossButton.svelte';
   import Divider from './Divider.svelte';
+  import { Polled } from './poll.svelte';
   import { store, stored } from './stored';
   import { firstLineText } from './markdown';
   import { listConversations, refused, type ConversationSummaryDto } from './api';
@@ -26,15 +27,14 @@
   let conversations = $state<ConversationSummaryDto[]>([]);
   let body = $state<HTMLElement>();
 
-  async function refresh() {
-    const listed = await listConversations();
-    if (refused(listed)) return;
-    conversations = listed.conversations;
-    if (open && !conversations.some((c) => c.id === open)) open = '';
-  }
-
-  $effect(() => {
-    void refresh();
+  const listed = new Polled(listConversations, {
+    every: 0,
+    repeat: () => false,
+    apply: (got) => {
+      if (refused(got)) return;
+      conversations = got.conversations;
+      if (open && !conversations.some((c) => c.id === open)) open = '';
+    },
   });
 
   $effect(() => {
@@ -83,9 +83,9 @@
       compact
       onstarted={(id) => {
         open = id;
-        void refresh();
+        listed.now();
       }}
-      onchanged={refresh}
+      onchanged={() => listed.now()}
     />
   </div>
 </aside>

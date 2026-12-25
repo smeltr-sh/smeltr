@@ -1930,21 +1930,26 @@ impl Store {
         Ok(assignment)
     }
 
-    /// Gives `key` in `group` to `worker`. A source's progress stays, which is what the next assigned worker resumes
-    /// from.
-    pub(crate) fn assign(&self, group: &str, key: &AssignmentKey, worker: &str) -> Result<(), StoreError> {
-        let conn = self.conn();
-        conn.execute(
+    /// Gives `key` in `group` to `worker`, and returns the cursor the source resumes from. The source's progress is
+    /// kept.
+    pub(crate) fn assign(&self, group: &str, key: &AssignmentKey, worker: &str) -> Result<Option<String>, StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let cursor = tx.query_row(
             "INSERT INTO assignments (grp, kind, name, place, worker) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(grp, kind, name, place) DO UPDATE SET worker = excluded.worker",
+             ON CONFLICT(grp, kind, name, place) DO UPDATE SET worker = excluded.worker
+             RETURNING cursor",
             (group, key.kind.as_str(), &key.name, &key.place, worker),
+            |row| row.get(0),
         )?;
-        Ok(())
+        tx.commit()?;
+        Ok(cursor)
     }
 
-    /// Records what `worker` has delivered of `key`: an added entry replaces its item's, a removed item leaves the
-    /// ledger, and a cursor replaces the one kept, but only while `worker` still holds `key`. A key nobody holds keeps
-    /// no cursor.
+    /// Records what the assigned worker has delivered of `key`: an added entry replaces its item's, a removed item leaves
+    /// the ledger, and a cursor replaces the one kept. The caller has checked that the progress is the assigned
+    /// worker's, and keeps the assignment where it is until this returns. A key with no assigned worker keeps no
+    /// cursor.
     ///
     /// The ledger is written first ([`Ledgers::write`]) and the cursor after it, so an error leaves the cursor where it
     /// was: the assigned worker sends the same progress again, and writing it again has the result of writing it once.
@@ -1952,16 +1957,13 @@ impl Store {
         &self,
         group: &str,
         key: &SourceKey,
-        worker: &str,
         progress: &Progress,
     ) -> Result<(), StoreError> {
         self.ledgers.write(group, key, &progress.removed, &progress.added)?;
         if let Some(cursor) = &progress.cursor {
-            // An assignment that moved since the caller checked keeps its new worker's cursor.
             self.conn().execute(
-                "UPDATE assignments SET cursor = ?4 WHERE grp = ?1 AND kind = 'source' AND name = ?2 AND place = ?3
-                   AND worker = ?5",
-                (group, &key.source, &key.place, cursor, worker),
+                "UPDATE assignments SET cursor = ?4 WHERE grp = ?1 AND kind = 'source' AND name = ?2 AND place = ?3",
+                (group, &key.source, &key.place, cursor),
             )?;
         }
         Ok(())
@@ -6728,7 +6730,6 @@ mod tests {
             .apply_source_progress(
                 "g",
                 &source,
-                "w1",
                 &Progress {
                     cursor: Some("c1".to_string()),
                     added: vec![entry("a", "v1"), entry("b", "v1"), entry("c", "v1")],
@@ -6740,7 +6741,6 @@ mod tests {
             .apply_source_progress(
                 "g",
                 &source,
-                "w1",
                 &Progress {
                     cursor: None,
                     added: vec![entry("a", "v2")],
@@ -6748,15 +6748,9 @@ mod tests {
                 },
             )
             .unwrap();
-        // A new assigned worker keeps what the old one delivered, and a late beat from the old one leaves the new
-        // one's cursor.
-        first.assign("g", &AssignmentKey::from(&source), "w2").unwrap();
-        let late = Progress {
-            cursor: Some("late".to_string()),
-            added: Vec::new(),
-            removed: Vec::new(),
-        };
-        first.apply_source_progress("g", &source, "w1", &late).unwrap();
+        // A new assigned worker keeps what the old one delivered.
+        let resumes_from = first.assign("g", &AssignmentKey::from(&source), "w2").unwrap();
+        assert_eq!(resumes_from.as_deref(), Some("c1"));
         drop(first);
 
         let again = Store::open(&db, &key).unwrap();
@@ -6782,6 +6776,26 @@ mod tests {
         assert!(again.ledger_page("g", &moved, None, 1).unwrap().is_empty());
     }
 
+    /// An assignment whose commit fails is an error, and the worker it had keeps it.
+    #[test]
+    fn an_assignment_that_is_not_committed_is_an_error() {
+        let store = store();
+        let key = AssignmentKey::from(&SourceKey {
+            source: "logs".to_string(),
+            place: "bucket/prefix".to_string(),
+        });
+        store.assign("g", &key, "w1").unwrap();
+        // SQLite checks a deferred foreign key at the commit, not at the statement, so this row fails the commit.
+        let refuse = "PRAGMA foreign_keys = ON;
+             CREATE TEMP TABLE parent (id INTEGER PRIMARY KEY);
+             CREATE TEMP TABLE child (id INTEGER REFERENCES parent (id) DEFERRABLE INITIALLY DEFERRED);
+             CREATE TEMP TRIGGER refuse AFTER UPDATE ON assignments BEGIN INSERT INTO child VALUES (1); END;";
+        store.conn().execute_batch(refuse).unwrap();
+
+        store.assign("g", &key, "w2").unwrap_err();
+        assert_eq!(store.assignment("g", &key).unwrap().unwrap().worker, "w1");
+    }
+
     /// Forgetting a source drops its assignment and its ledger, and nothing of the same source in another group or at
     /// another place. Taken again, it starts afresh.
     #[test]
@@ -6805,7 +6819,7 @@ mod tests {
         };
         for (group, key) in [("g", &here), ("g", &there), ("h", &here)] {
             store.assign(group, &AssignmentKey::from(key), "w1").unwrap();
-            store.apply_source_progress(group, key, "w1", &progress).unwrap();
+            store.apply_source_progress(group, key, &progress).unwrap();
         }
 
         store.forget("g", &AssignmentKey::from(&here)).unwrap();
@@ -6859,16 +6873,14 @@ mod tests {
         };
         let (logs, moved, cursor) = (key("logs", "s3://b/new"), key("logs", "s3://b/old"), key("tables", "t"));
         store.assign("g", &AssignmentKey::from(&logs), "w1").unwrap();
-        store
-            .apply_source_progress("g", &logs, "w1", &items(&["a", "b"]))
-            .unwrap();
+        store.apply_source_progress("g", &logs, &items(&["a", "b"])).unwrap();
         store.assign("g", &AssignmentKey::from(&moved), "w0").unwrap();
         store
-            .apply_source_progress("g", &moved, "w0", &items(&["a", "b", "c"]))
+            .apply_source_progress("g", &moved, &items(&["a", "b", "c"]))
             .unwrap();
         store.assign("g", &AssignmentKey::from(&cursor), "w2").unwrap();
         store.assign("h", &AssignmentKey::from(&logs), "w3").unwrap();
-        store.apply_source_progress("h", &logs, "w3", &items(&["z"])).unwrap();
+        store.apply_source_progress("h", &logs, &items(&["z"])).unwrap();
 
         let assigned = |group: &str, key: &SourceKey, worker: &str, ledger_entries: u64| AssignedSource {
             group: group.to_string(),
@@ -6887,13 +6899,13 @@ mod tests {
         );
 
         // An item read again keeps one entry; an item gone leaves the count.
-        store.apply_source_progress("g", &logs, "w1", &items(&["a"])).unwrap();
+        store.apply_source_progress("g", &logs, &items(&["a"])).unwrap();
         let gone = Progress {
             cursor: None,
             added: Vec::new(),
             removed: vec!["b".to_string(), "never-held".to_string()],
         };
-        store.apply_source_progress("g", &logs, "w1", &gone).unwrap();
+        store.apply_source_progress("g", &logs, &gone).unwrap();
         assert_eq!(store.assigned_sources().unwrap()[0], assigned("g", &logs, "w1", 1));
     }
 
@@ -6918,7 +6930,7 @@ mod tests {
             added: (0..rows).map(|i| entry(format!("old-{i}"))).collect(),
             removed: Vec::new(),
         };
-        store.apply_source_progress("g", &key, "w1", &first).unwrap();
+        store.apply_source_progress("g", &key, &first).unwrap();
 
         // Every old item goes, and old-0 comes back last, a transaction after the one that removed it.
         let progress = Progress {
@@ -6933,7 +6945,7 @@ mod tests {
             "CREATE TEMP TRIGGER refuse BEFORE INSERT ON ledger WHEN NEW.item = 'old-0'
              BEGIN SELECT RAISE(ABORT, 'refused'); END;",
         );
-        store.apply_source_progress("g", &key, "w1", &progress).unwrap_err();
+        store.apply_source_progress("g", &key, &progress).unwrap_err();
         let cursor = || {
             store
                 .assignment("g", &AssignmentKey::from(&key))
@@ -6948,7 +6960,7 @@ mod tests {
         );
 
         store.ledgers.run("DROP TRIGGER refuse");
-        store.apply_source_progress("g", &key, "w1", &progress).unwrap();
+        store.apply_source_progress("g", &key, &progress).unwrap();
         assert_eq!(cursor().as_deref(), Some("c1"));
         let mut items: Vec<String> = store
             .ledger_page("g", &key, None, 2 * rows)
@@ -7015,7 +7027,7 @@ mod tests {
             added: Vec::new(),
             removed: vec!["b".to_string()],
         };
-        store.apply_source_progress("g", &assigned, "w1", &gone).unwrap();
+        store.apply_source_progress("g", &assigned, &gone).unwrap();
         drop(store);
         let store = Store::open(&db, &key).unwrap();
         assert_eq!(
