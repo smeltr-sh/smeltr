@@ -294,9 +294,8 @@ describe('the warning for text too long to search in Elasticsearch', () => {
   it('names each field, where the pipeline reaches a destination that creates data streams', async () => {
     long = ['message', 'event.original'];
     await open();
-    await vi.waitFor(() => expect(warnings()).toHaveLength(2));
-    expect(warnings()[0]).toContain('for message in a schema');
-    expect(warnings()[1]).toContain('for event.original in a schema');
+    await vi.waitFor(() => expect(warnings()).toHaveLength(1));
+    expect(warnings()[0]).toContain('for message and event.original in a schema');
   });
 
   it('is left out where it reaches none', async () => {
