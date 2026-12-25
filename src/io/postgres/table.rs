@@ -458,12 +458,9 @@ async fn write(tx: &Transaction<'_>, shape: &Shape, rows: &[(usize, Columns)]) -
     let mut left = vec![rows];
     while let Some(part) = left.pop() {
         tx.batch_execute("SAVEPOINT unit").await.map_err(failed)?;
-        let e = match copy(tx, shape, part, &mut refused).await {
-            Ok(()) => {
-                tx.batch_execute("RELEASE SAVEPOINT unit").await.map_err(failed)?;
-                continue;
-            }
-            Err(e) => e,
+        let Err(e) = copy(tx, shape, part, &mut refused).await else {
+            tx.batch_execute("RELEASE SAVEPOINT unit").await.map_err(failed)?;
+            continue;
         };
         match class(&e) {
             Some("42") => return Ok(Answer::Changed(message(&e))),
