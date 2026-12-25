@@ -194,11 +194,11 @@ pub(super) fn write_split(
     // Another writer's later checkpoint keeps its place in `_last_checkpoint`.
     if last_checkpoint(log).is_none_or(|v| v <= snapshot.version) {
         let bytes = size as i64 + sidecars.iter().map(|s| s.size_in_bytes).sum::<i64>();
-        let (version, size) = (snapshot.version, actions + in_sidecars);
+        let (version, actions) = (snapshot.version, actions + in_sidecars);
         // The fields as the protocol's JSON canonicalization writes them.
-        let canonical = format!(r#""size"={size},"sizeInBytes"={bytes},"version"={version}"#);
+        let canonical = format!(r#""size"={actions},"sizeInBytes"={bytes},"version"={version}"#);
         let checksum = BytesForm::Hex.text(&Md5::digest(canonical));
-        let last = json!({"version": version, "size": size, "sizeInBytes": bytes, "checksum": checksum});
+        let last = json!({"version": version, "size": actions, "sizeInBytes": bytes, "checksum": checksum});
         log.put("_last_checkpoint", last.to_string().into_bytes())?;
     }
     let checkpoint = Checkpoint {
