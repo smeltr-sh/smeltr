@@ -326,8 +326,8 @@ impl FileRow {
 pub enum Refused {
     /// The row is bad: it cannot be written, and it is refused.
     Row(String),
-    /// Another writer changed the table, so no row can be written until the table is read again: the batch is sent
-    /// again.
+    /// No row can be written until the table is read again, because another writer changed the table or it could not
+    /// be reached. The batch is sent again.
     Unfit(String),
 }
 

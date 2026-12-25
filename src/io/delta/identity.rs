@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 
 use super::log::{Log, Metadata, Snapshot, commit_name, line};
 use super::schema::{self, StructField, StructType};
-use crate::io::files::{CommitError, Retry};
+use crate::io::files::{CommitError, Refused, Retry};
 use crate::io::parquet::{Columns, Computed};
 
 /// How many values a commit reserves for a column.
@@ -230,21 +230,21 @@ impl Sequences {
         }
     }
 
-    /// Sets a value of column `i` aside for a row, reserving a block first when none is left. Err when the column has
-    /// no value left in a long's range, another writer changed the table's identity columns, or a block could not be
-    /// reserved before the destination stalls.
-    fn claim(&self, i: usize) -> Result<(), String> {
+    /// Sets a value of column `i` aside for a row, reserving a block first when none is left. Err is `Refused::Row` when
+    /// the column has no value left in a long's range. It is `Refused::Unfit` when another writer changed the table's
+    /// identity columns, or a block could not be reserved within `stallAfterSecs`.
+    fn claim(&self, i: usize) -> Result<(), Refused> {
         if self.take_free(i) {
             return Ok(());
         }
-        self.reserve()?;
+        self.reserve().map_err(Refused::Unfit)?;
         if self.take_free(i) {
             return Ok(());
         }
-        Err(format!(
+        Err(Refused::Row(format!(
             "the identity column {} has no value left in a long's range",
             self.columns[i].name
-        ))
+        )))
     }
 
     fn take_free(&self, i: usize) -> bool {
@@ -332,7 +332,7 @@ impl Computed for Generated {
         self.field.clone()
     }
 
-    fn admit(&self, _columns: &Columns) -> Result<(), String> {
+    fn admit(&self, _columns: &Columns) -> Result<(), Refused> {
         self.sequences.claim(self.column)
     }
 
