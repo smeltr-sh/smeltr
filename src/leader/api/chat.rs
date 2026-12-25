@@ -433,7 +433,7 @@ async fn client(host: &Turned, turns: &[Turn]) -> Result<(Box<dyn model::Model>,
     let (store, account) = (host.auth.store.clone(), host.account.clone());
     let read = blocking(move || Ok::<_, StoreError>((Settings::read(&store)?, store.agent_instructions_of(&account)?)));
     let (settings, person) = read.await.map_err(|e| e.to_string())?;
-    let mut endpoint = settings.endpoint().ok_or("AI agents are not turned on")?;
+    let mut endpoint = settings.endpoint().ok_or(AGENTS_ARE_OFF)?;
     let instructions = Instructions {
         administrator: settings.instructions,
         person,
