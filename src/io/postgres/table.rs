@@ -473,7 +473,9 @@ async fn write(tx: &Transaction<'_>, shape: &Shape, rows: &[(usize, Columns)]) -
             Some("22" | "23") => {}
             _ => return Err(failed(e)),
         }
-        tx.batch_execute("ROLLBACK TO SAVEPOINT unit").await.map_err(failed)?;
+        tx.batch_execute("ROLLBACK TO SAVEPOINT unit; RELEASE SAVEPOINT unit")
+            .await
+            .map_err(failed)?;
         match part {
             [(doc, _)] => {
                 refused.insert(*doc, message(&e));
