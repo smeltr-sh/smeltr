@@ -525,6 +525,10 @@
             "prs": [1737]
           },
           {
+            "text": "A Delta destination can now open a table whose checkpoint is compressed with Brotli. Before, the destination failed with an error that ended in `Disabled feature at compile time: brotli`.",
+            "prs": [1910]
+          },
+          {
             "text": "Delta and Iceberg destinations now leave a table unchanged when they cannot write a partition column's type. An Iceberg destination also leaves a table unchanged when it cannot use the table's data or metadata location. Before, these destinations could add columns for new record fields before refusing the table.",
             "prs": [1852, 1862, 1876]
           },
