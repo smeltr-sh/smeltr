@@ -1575,6 +1575,10 @@ fn shredded_compacted(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> 
         let table = fake.table.as_mut().ok_or("no table was made")?;
         table.format_version = 3;
         table.next_row_id = Some(0);
+        // iceberg-rust cannot read a table that has bounds for a variant column
+        // (https://github.com/apache/iceberg-rust/issues/3705).
+        let counts = ("write.metadata.metrics.default".to_string(), "counts".to_string());
+        table.properties.extend([counts]);
         let doc = table.schemas[0].fields.iter_mut().find(|f| f.name == "doc");
         doc.ok_or("the table has no doc")?.field_type = Type::Primitive(Primitive::Other("variant".into()));
     }
@@ -2700,9 +2704,9 @@ fn metrics_as_asked(
                     file.null_value_counts().get(&field.id),
                 );
                 // Iceberg's own writer gives a variant no size.
-                if sized || mode == "counts" && bounded || got != want {
+                if sized || bounded || got != want {
                     return Err(format!(
-                        "{leaf} counts {got:?} values and nulls, not {want:?}, or has a size, or bounds in mode {mode}"
+                        "{leaf} counts {got:?} values and nulls, not {want:?}, or has a size or bounds"
                     ));
                 }
                 continue;
