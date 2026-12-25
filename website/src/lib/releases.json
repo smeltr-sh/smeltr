@@ -331,6 +331,10 @@
           {
             "text": "An Iceberg destination can now compress its data files with Brotli. To use it, set `write.parquet.compression-codec` to `brotli` on the table. To compress harder, set `write.parquet.compression-level` to a number up to 11. The default level is 1. A Delta destination can now also read a checkpoint compressed with Brotli.",
             "prs": [1910]
+          },
+          {
+            "text": "An Iceberg destination now sets `write.parquet.compression-level` on each table it creates, if the codec takes a level. Other tools can then write the table at the same level. To change the level later, set the property on the table, because it wins over the destination's `compressionLevel`. Existing tables do not change. Before, the destination set only the codec.",
+            "prs": [1914]
           }
         ]
       },
