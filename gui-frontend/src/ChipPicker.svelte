@@ -19,7 +19,6 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import { float } from './float';
-  import { reported } from './errors.svelte';
 
   let {
     open = $bindable(false),
@@ -55,7 +54,7 @@
 
   function toggle() {
     open = !open;
-    if (open) void Promise.resolve(onopen?.()).catch(reported);
+    if (open) void onopen?.();
   }
 
   $effect(() => {

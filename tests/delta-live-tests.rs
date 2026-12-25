@@ -578,7 +578,7 @@ fn live_a_source_sends_what_trino_changes_in_a_table() {
         query(&format!(
             "CREATE TABLE delta.source.{table} (id bigint, host varchar, n integer, at timestamp(3) with time zone) WITH (\
              location = 's3://{BUCKET}/{table}', partitioned_by = ARRAY['host'], \
-             deletion_vectors_enabled = {vectors}, column_mapping_mode = '{mapping}')"
+             deletion_vectors_enabled = {vectors}, column_mapping_mode = '{mapping}', checkpoint_interval = 1)"
         ));
         query(&format!(
             "INSERT INTO delta.source.{table} VALUES (1, 'a', 10, {AT}), (2, 'a', 20, {AT}), (3, 'a', 30, {AT}), \

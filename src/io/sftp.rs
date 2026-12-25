@@ -500,24 +500,17 @@ impl ObjectStore for Sftp {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
+        if opts.mode != PutMode::Overwrite {
+            return Err(object_store::Error::NotImplemented {
+                operation: "put with a condition".to_string(),
+                implementer: STORE.to_string(),
+            });
+        }
         let inner = &self.inner;
         let path = inner.remote(location);
-        let create = match opts.mode {
-            PutMode::Overwrite => false,
-            PutMode::Create => true,
-            PutMode::Update(_) => {
-                return Err(object_store::Error::NotImplemented {
-                    operation: "put with an update condition".to_string(),
-                    implementer: STORE.to_string(),
-                });
-            }
-        };
         let temporary = temporary(&path);
-        let written = inner
+        let attrs = inner
             .run_writing(&temporary, &path, async |c| {
-                if create && c.sftp.try_exists(path.clone()).await? {
-                    return Ok(None);
-                }
                 inner.create_parents(c, location).await?;
                 let mut file = c.sftp.create(temporary.clone()).await?;
                 for chunk in payload.iter() {
@@ -525,15 +518,9 @@ impl ObjectStore for Sftp {
                 }
                 file.shutdown().await.map_err(from_io)?;
                 replace(&c.sftp, &temporary, &path).await?;
-                c.sftp.metadata(path.clone()).await.map(Some)
+                c.sftp.metadata(path.clone()).await
             })
             .await?;
-        let Some(attrs) = written else {
-            return Err(object_store::Error::AlreadyExists {
-                path: path.clone(),
-                source: format!("{path} exists").into(),
-            });
-        };
         Ok(PutResult {
             e_tag: Some(e_tag(attrs.size.unwrap_or(0), attrs.mtime.unwrap_or(0))),
             version: None,
@@ -684,31 +671,21 @@ impl ObjectStore for Sftp {
 
     /// Renames on the server, creating the target's directories first.
     async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> object_store::Result<()> {
-        let inner = &self.inner;
-        let (source, target) = (inner.remote(from), inner.remote(to));
-        let create = matches!(options.target_mode, RenameTargetMode::Create);
-        let renamed = inner
-            .run(async |c| {
-                if create && c.sftp.try_exists(target.clone()).await? {
-                    return Ok(false);
-                }
-                inner.create_parents(c, to).await?;
-                if create {
-                    c.sftp.rename(source.clone(), target.clone()).await?;
-                } else {
-                    replace(&c.sftp, &source, &target).await?;
-                }
-                Ok(true)
-            })
-            .await?
-            .map_err(|e| failure(&source, e))?;
-        if !renamed {
-            return Err(object_store::Error::AlreadyExists {
-                path: target.clone(),
-                source: format!("{target} exists").into(),
+        if options.target_mode != RenameTargetMode::Overwrite {
+            return Err(object_store::Error::NotImplemented {
+                operation: "rename with a condition".to_string(),
+                implementer: STORE.to_string(),
             });
         }
-        Ok(())
+        let inner = &self.inner;
+        let (source, target) = (inner.remote(from), inner.remote(to));
+        inner
+            .run(async |c| {
+                inner.create_parents(c, to).await?;
+                replace(&c.sftp, &source, &target).await
+            })
+            .await?
+            .map_err(|e| failure(&source, e))
     }
 }
 
@@ -887,8 +864,7 @@ pub(crate) mod tests {
         (runtime, port, tried)
     }
 
-    /// Lists a store on `port` that pins `host_key`, and answers why it could not.
-    fn refusal(port: u16, host_key: &str) -> String {
+    fn store_on(port: u16, host_key: &str) -> Sftp {
         let store = SftpStore {
             directory: String::new(),
             access: crate::io::settings::SftpAccess {
@@ -900,10 +876,14 @@ pub(crate) mod tests {
             },
         };
         let secrets = crate::io::secrets::tests::held(&[("password", 1, "wrong")]);
-        let store = Sftp::new(&store, "", false, &secrets).unwrap();
+        Sftp::new(&store, "", false, &secrets).unwrap()
+    }
+
+    /// Lists a store on `port` that pins `host_key`, and answers why it could not.
+    fn refusal(port: u16, host_key: &str) -> String {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime
-            .block_on(store.list_with_delimiter(None))
+            .block_on(store_on(port, host_key).list_with_delimiter(None))
             .unwrap_err()
             .to_string()
     }
@@ -932,6 +912,22 @@ pub(crate) mod tests {
             error.contains("is not the one configured") && error.contains(&offered),
             "{error}"
         );
+        assert!(tried.lock().is_empty());
+    }
+
+    #[test]
+    fn a_write_or_rename_on_a_condition_is_refused_before_signing_in() {
+        let (runtime, port, tried) = ssh_server();
+        let store = store_on(port, SERVER_KEY);
+        let (from, to) = (Path::from("a.log"), Path::from("b.log"));
+        let written = runtime.block_on(store.put_opts(&to, "x".into(), PutMode::Create.into()));
+        let renamed = runtime.block_on(store.rename_if_not_exists(&from, &to));
+        for refused in [written.map(drop), renamed] {
+            assert!(
+                matches!(refused, Err(object_store::Error::NotImplemented { .. })),
+                "{refused:?}"
+            );
+        }
         assert!(tried.lock().is_empty());
     }
 

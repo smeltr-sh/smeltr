@@ -430,7 +430,7 @@ fn xml_scan_never_panics_on_arbitrary_bytes() {
             .map(drop)
             .map_err(|_| format!("panicked on input {:?} ({:02x?})", String::from_utf8_lossy(&doc), doc))
     });
-    if !fuzz::replaying() {
+    if fuzz::expects_coverage() {
         assert!(accepted > 2_000, "only {accepted}/19999 generated documents parsed");
         assert!(leaves > 10_000, "only {leaves} values reached the sink");
     }

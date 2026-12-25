@@ -19,14 +19,20 @@ use serde_json::{Value, json};
 
 use super::{Added, DeltaMaintainer, Fit, add_action, add_lines, fits, high_water_mark, size_bytes};
 use crate::core::time::now_millis;
-use crate::io::compact::{self, By, Inherited, Input, Rewrite};
+use crate::io::compact::{self, By, Inherited, Rewrite};
 use crate::io::delta::checkpoint;
-use crate::io::delta::log::{Action, Checkpoint, Live, Snapshot, commit_name, each_since, line};
-use crate::io::delta::schema::file_field;
+use crate::io::delta::log::{Action, Checkpoint, Live, Metadata, Snapshot, commit_name, each_since, line};
+use crate::io::delta::schema::{StructField, file_field};
 use crate::io::files::{CommitError, DataFile, Partition, Retry};
 use crate::io::parquet::FileWriter;
 use crate::io::table::{Maintenance, ROW_GROUPS};
 use crate::memory_bank::MemoryGrant;
+
+/// The table properties that name the materialized columns: each row's id, then its commit version.
+const MATERIALIZED: [&str; 2] = [
+    "delta.rowTracking.materializedRowIdColumnName",
+    "delta.rowTracking.materializedRowCommitVersionColumnName",
+];
 
 /// The options the destination writes the table's files with, which its rewrites use too.
 #[derive(Clone)]
@@ -101,7 +107,7 @@ impl DeltaMaintainer {
             if !changed.contains(&live.path) {
                 // The add's JSON text stands in for the size of its parsed copy, which is not measured.
                 let bytes = add.to_string().len() + size_of::<Live>();
-                self.log.objects().grow(&mut held, bytes)?;
+                self.log.objects().take_more(&mut held, bytes)?;
                 files.push((live, add));
             }
             Ok(())
@@ -122,62 +128,38 @@ impl DeltaMaintainer {
     /// Rewrites `group`, whose files each come with their add action, into one file.
     fn rewrite(&self, fit: &Fit, group: Vec<(Live, Value)>, options: &WriterProperties) -> Result<Replacement, String> {
         let objects = self.log.objects().clone();
-        let (row_id, row_version) = materialized(&fit.snapshot);
-        let mut inputs = Vec::new();
-        // Holds the group's deletion vectors until the group is rewritten.
-        let mut vectors_held = objects.memory.grant();
-        for (live, _) in &group {
-            let input = checkpoint::input(&self.log, &self.root, live, &mut vectors_held)?;
-            inputs.push((input, live));
-        }
-        // The table's columns, in its order, partition columns too, as the destination's own files hold them. A file
-        // another writer wrote may lack a partition column, so that column's value is taken from the log.
-        let partitions = &fit.snapshot.metadata.partition_columns;
+        let [row_id, row_version] = materialized(&fit.snapshot);
+        // The table's columns, in its order, partition columns too, as the destination's own files hold them.
         let values = &group[0].0.partition_values;
-        let mut initial = HashMap::new();
-        let mut fields = Vec::new();
-        for column in fit.schema.fields.iter() {
-            let field = file_field(column)?;
-            if partitions.contains(&column.name) {
-                let value = values.get(column.physical_name()).cloned().flatten();
-                let parsed = partition_value(value.as_deref(), field.data_type())
-                    .map_err(|e| format!("the partition value of {}: {e}", column.name))?;
-                initial.insert(column.physical_name().to_string(), parsed);
-            }
-            fields.push(field);
-        }
+        let (mut fields, by) = in_file(&fit.snapshot.metadata, &fit.schema.fields, &group[0].0)?;
         for name in [&row_id, &row_version].into_iter().flatten() {
             fields.push(Field::new(name, Arrow::Int64, true));
         }
         let schema = Arc::new(ArrowSchema::new(fields));
         let at = |name: &Option<String>| name.as_ref().and_then(|n| schema.index_of(n).ok());
         let (id_at, version_at) = (at(&row_id), at(&row_version));
-        let inputs: Vec<Input> = inputs
-            .into_iter()
-            .map(|(mut input, live)| {
-                if let Some((column, base)) = id_at.zip(live.base_row_id) {
-                    input.inherited.push(Inherited {
-                        column,
-                        base,
-                        by_position: true,
-                    });
-                }
-                if let Some((column, base)) = version_at.zip(live.default_row_commit_version) {
-                    input.inherited.push(Inherited {
-                        column,
-                        base,
-                        by_position: false,
-                    });
-                }
-                input
+        let inherited = |column: Option<usize>, base: Option<i64>, by_position| {
+            (column.zip(base)).map(|(column, base)| Inherited {
+                column,
+                base,
+                by_position,
             })
-            .collect();
+        };
+        let mut inputs = Vec::new();
+        // Holds the group's deletion vectors until the group is rewritten.
+        let mut vectors_held = objects.memory.grant();
+        for (live, _) in &group {
+            let mut input = checkpoint::input(&self.log, &self.root, live, &mut vectors_held)?;
+            (input.inherited).extend(inherited(id_at, live.base_row_id, true));
+            (input.inherited).extend(inherited(version_at, live.default_row_commit_version, false));
+            inputs.push(input);
+        }
         let writer = FileWriter::of_table(schema.clone(), options, &[], None, ROW_GROUPS);
         let rewrite = Rewrite {
             objects: &objects,
             inputs: &inputs,
             schema: &schema,
-            by: &By::Name { initial },
+            by: &by,
             kept: |_, _: &RecordBatch| Ok(None),
             sorter: None,
             subject: self.log.subject(),
@@ -261,28 +243,52 @@ impl DeltaMaintainer {
 }
 
 /// Whether the `maintenance` run rewrites the file that the add action `add` adds, for the rows the file has lost
-/// (`compact::worn`). The statistics that give its number of rows are JSON text or, in a checkpoint, a struct. That
-/// number includes deleted rows
+/// (`compact::worn`). The file's statistics give its number of rows, including the deleted rows
 /// (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#per-file-statistics).
 pub(super) fn worn(maintenance: Maintenance, add: &Value) -> bool {
     let Some(deleted) = add["deletionVector"]["cardinality"].as_i64() else {
         return false;
     };
-    let text: Option<Value> = (add["stats"].as_str()).and_then(|stats| serde_json::from_str(stats).ok());
-    let rows = &text.as_ref().unwrap_or(&add["stats_parsed"])["numRecords"];
-    rows.as_i64()
-        .is_some_and(|rows| compact::worn(maintenance, deleted, rows))
+    let stats: Option<Value> = (add["stats"].as_str()).and_then(|stats| serde_json::from_str(stats).ok());
+    (stats.and_then(|stats| stats["numRecords"].as_i64())).is_some_and(|rows| compact::worn(maintenance, deleted, rows))
 }
 
 /// Returns the materialized row id and row commit version columns of the table `snapshot` shows, by physical name, when
 /// it tracks rows.
-fn materialized(snapshot: &Snapshot) -> (Option<String>, Option<String>) {
+fn materialized(snapshot: &Snapshot) -> [Option<String>; 2] {
     let tracked = high_water_mark(snapshot).is_ok_and(|h| h.is_some());
-    let named = |key: &str| snapshot.metadata.property(key).filter(|_| tracked).map(str::to_string);
-    (
-        named("delta.rowTracking.materializedRowIdColumnName"),
-        named("delta.rowTracking.materializedRowCommitVersionColumnName"),
-    )
+    MATERIALIZED.map(|key| snapshot.metadata.property(key).filter(|_| tracked).map(str::to_string))
+}
+
+/// Returns `columns` as the data file `live` of the table `metadata` describes has them, and how the file's columns
+/// are matched to them. A partition column the file lacks takes its partition value from the log. In a table that maps
+/// columns by id, a file's column is found by its field id
+/// (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#reader-requirements-for-column-mapping).
+pub(crate) fn in_file(metadata: &Metadata, columns: &[StructField], live: &Live) -> Result<(Vec<Field>, By), String> {
+    let by_id = metadata.property("delta.columnMapping.mode") == Some("id");
+    let mut initial = HashMap::new();
+    let mut fields = Vec::new();
+    for column in columns {
+        let field = file_field(column)?;
+        // A partition column's value is in the log. Its file may hold it too.
+        if let Some(value) = live.partition_values.get(column.physical_name()) {
+            let value = partition_value(value.as_deref(), field.data_type())
+                .map_err(|e| format!("the partition value of {}: {e}", column.name))?;
+            let id = column.column_id().filter(|_| by_id).map(|id| id.to_string());
+            initial.insert(id.unwrap_or_else(|| column.physical_name().to_string()), value);
+        }
+        fields.push(field);
+    }
+    let by = match by_id {
+        true => By::ColumnId {
+            initial,
+            unmapped: (MATERIALIZED.iter().filter_map(|key| metadata.property(key)))
+                .map(str::to_string)
+                .collect(),
+        },
+        false => By::Name { initial },
+    };
+    Ok((fields, by))
 }
 
 /// The partition value `value`, as the log writes it, as one row of `to`; an empty value is null
@@ -291,7 +297,7 @@ fn materialized(snapshot: &Snapshot) -> (Option<String>, Option<String>) {
 /// the same way
 /// (https://github.com/delta-io/delta-kernel-rs/blob/e3581cf0079cd1353fb68c5b2fb53f974ead40fb/kernel/src/expressions/scalars.rs#L1015).
 /// Err when `value` does not parse as the type of `to`.
-pub(crate) fn partition_value(value: Option<&str>, to: &Arrow) -> Result<ArrayRef, String> {
+fn partition_value(value: Option<&str>, to: &Arrow) -> Result<ArrayRef, String> {
     let value = value.filter(|v| !v.is_empty());
     let fails = arrow_cast::CastOptions {
         safe: false,
