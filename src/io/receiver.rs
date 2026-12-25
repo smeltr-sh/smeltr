@@ -850,8 +850,8 @@ impl Source for ReceiverSource {
         self.shared.account.wanted()
     }
 
-    fn give_back(&mut self, undeliverable: bool) -> Result<super::GivenBack, IoError> {
-        Ok(super::GivenBack::Lost(self.shared.give_back(undeliverable)))
+    fn give_back(&mut self) -> Result<super::GivenBack, IoError> {
+        Ok(super::GivenBack::Lost(self.shared.give_back()))
     }
 
     fn read_again(&mut self, given_up: &[(BatchId, u64)]) -> Result<super::GivenBack, IoError> {
@@ -1304,22 +1304,17 @@ impl Shared {
         taken
     }
 
-    /// Of the queued requests that hold borrowed memory, drops those whose senders wait for an answer, which they hear is
-    /// busy, so they send them again.
-    /// Drops the others too when `lose`: this worker's are the only copy. Returns how many records that lost.
-    fn give_back(&self, lose: bool) -> u64 {
+    /// Drops the queued requests that hold borrowed memory. The senders that wait for an answer hear busy, so they send
+    /// them again. Returns how many records were lost: those whose senders do not wait, because this worker had the only
+    /// copy.
+    fn give_back(&self) -> u64 {
         let mut lost = 0;
         self.state.lock().retain_queued(|request, answers| {
-            if !request.bytes.borrows() {
-                return true;
-            }
-            if answers.remove(request.key).is_some() {
-                return false;
-            }
-            if lose {
+            let keeps = !request.bytes.borrows();
+            if !keeps && answers.remove(request.key).is_none() {
                 lost += request.records.left() as u64;
             }
-            !lose
+            keeps
         });
         lost
     }
@@ -4840,23 +4835,18 @@ mod tests {
         assert_eq!(shared.account.held(), 0);
     }
 
-    /// A blocked receiver gives back the requests whose senders wait, and the others only when they cannot be
-    /// delivered.
+    /// Of what a receiver gives back, only the records no sender waits on are lost.
     #[test]
-    fn a_receiver_gives_back_answered_requests_only_when_they_are_undeliverable() {
+    fn a_receiver_that_gives_back_loses_only_the_records_no_sender_waits_on() {
         let shared = Shared::default();
         let Admitted::Later(mut waits) = admit(&shared, records(3)) else {
             panic!("its sender waits");
         };
-        let before = shared.account.held();
         admit_answered(&shared, records(2));
-        let answered = shared.account.held() - before;
-        assert_eq!(shared.give_back(false), 0);
+        assert_eq!(shared.give_back(), 2);
         assert_eq!(waits.try_recv(), Err(oneshot::error::TryRecvError::Closed));
-        assert_eq!(shared.account.held(), answered, "the only copy is kept");
-        assert_eq!(shared.state.lock().queued_bytes, answered);
-        assert_eq!(shared.give_back(true), 2);
         assert_eq!(shared.account.held(), 0);
+        assert_eq!(shared.state.lock().queued_bytes, 0);
     }
 
     /// A receiver keeps the requests its reserve holds, whoever waits: only what it borrowed is another's to use.
@@ -4872,7 +4862,7 @@ mod tests {
         for _ in 0..5 {
             admit_answered(&shared, records(2));
         }
-        assert_eq!(shared.give_back(true), 2, "the one request that borrowed");
+        assert_eq!(shared.give_back(), 2, "the one request that borrowed");
         assert_eq!(shared.account.held(), 4 * one);
         assert_eq!(shared.state.lock().queued.len(), 4);
     }

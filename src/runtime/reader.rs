@@ -255,11 +255,12 @@ impl Reader {
         // outstanding until something retires them.
         self.apply(acks.drain());
         self.retire_and_commit()?;
-        if self.blocked && self.source.wanted() {
-            // Blocked on records a route holds or a destination refused, it reads nothing more until a restart or the
-            // destination takes them. Waiting for room, it may be waiting on a destination that is up.
-            let undeliverable = self.block_cause > Some(BlockCause::Waiting) || (self.destination_down)();
-            let answer = self.source.give_back(undeliverable)?;
+        // Blocked on records a route holds or a destination refused, it reads nothing more until a restart or the
+        // destination takes them. A destination that is up makes room in time, so a source that waits for it keeps what
+        // it has.
+        let down = self.blocked && (self.block_cause > Some(BlockCause::Waiting) || (self.destination_down)());
+        if down && self.source.wanted() {
+            let answer = self.source.give_back()?;
             self.note_lost(answer);
         }
         // Before the wait below, so a reader parked at its depth reports the depth it is parked at.
@@ -1130,7 +1131,7 @@ mod tests {
     #[derive(Debug, PartialEq)]
     enum Asked {
         Commit(Vec<BatchId>),
-        GiveBack(bool),
+        GiveBack,
         ReadAgain(Vec<(BatchId, u64)>),
     }
 
@@ -1148,8 +1149,8 @@ mod tests {
         fn wanted(&self) -> bool {
             true
         }
-        fn give_back(&mut self, undeliverable: bool) -> Result<GivenBack, IoError> {
-            self.0.lock().push(Asked::GiveBack(undeliverable));
+        fn give_back(&mut self) -> Result<GivenBack, IoError> {
+            self.0.lock().push(Asked::GiveBack);
             Ok(GivenBack::Lost(1))
         }
         fn read_again(&mut self, given_up: &[(BatchId, u64)]) -> Result<GivenBack, IoError> {
@@ -1214,10 +1215,10 @@ mod tests {
         ));
     }
 
-    /// Only a blocked source gives back what another waits for. What only it holds is undeliverable while a
-    /// destination it sends to is down, or it is blocked on more than room.
+    /// Only a source that is down gives back what another waits for: one blocked by a destination that is down, or by
+    /// records a route holds or a destination refused.
     #[test]
-    fn a_blocked_source_gives_back_what_another_waits_for() {
+    fn a_source_that_is_down_gives_back_what_another_waits_for() {
         let asked_when = |down: bool, cause: Option<BlockCause>| {
             let (reader, asked, _) = giving_reader(0);
             let mut reader = reader.with_down(move || down);
@@ -1232,9 +1233,9 @@ mod tests {
             std::mem::take(&mut *asked.lock())
         };
         assert_eq!(asked_when(true, None), []);
-        assert_eq!(asked_when(false, Some(BlockCause::Waiting)), [Asked::GiveBack(false)]);
-        assert_eq!(asked_when(true, Some(BlockCause::Waiting)), [Asked::GiveBack(true)]);
-        assert_eq!(asked_when(false, Some(BlockCause::Refused)), [Asked::GiveBack(true)]);
-        assert_eq!(asked_when(false, Some(BlockCause::Held)), [Asked::GiveBack(true)]);
+        assert_eq!(asked_when(false, Some(BlockCause::Waiting)), []);
+        assert_eq!(asked_when(true, Some(BlockCause::Waiting)), [Asked::GiveBack]);
+        assert_eq!(asked_when(false, Some(BlockCause::Refused)), [Asked::GiveBack]);
+        assert_eq!(asked_when(false, Some(BlockCause::Held)), [Asked::GiveBack]);
     }
 }

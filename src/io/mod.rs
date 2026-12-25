@@ -502,10 +502,9 @@ pub trait Source: Send {
         false
     }
 
-    /// Gives back the memory of what it holds and has not handed over, asked while it is blocked and
-    /// [`wanted`](Self::wanted). `undeliverable` says a destination it sends to is down, so what only this worker holds
-    /// is lost rather than kept. By default the source is opened again.
-    fn give_back(&mut self, _undeliverable: bool) -> Result<GivenBack, IoError> {
+    /// Gives back the memory of what it holds and has not handed over, asked while it is down and
+    /// [`wanted`](Self::wanted). What only this worker holds is lost. By default the source is opened again.
+    fn give_back(&mut self) -> Result<GivenBack, IoError> {
         Ok(GivenBack::Reopen)
     }
 

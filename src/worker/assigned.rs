@@ -592,8 +592,8 @@ impl Source for DeployedSource {
         self.inner.as_ref().is_some_and(|s| s.wanted())
     }
 
-    fn give_back(&mut self, undeliverable: bool) -> Result<GivenBack, IoError> {
-        let answer = self.inner.as_mut().map(|s| s.give_back(undeliverable)).transpose()?;
+    fn give_back(&mut self) -> Result<GivenBack, IoError> {
+        let answer = self.inner.as_mut().map(|s| s.give_back()).transpose()?;
         Ok(self.given_back(answer.unwrap_or(GivenBack::Lost(0))))
     }
 
@@ -1300,7 +1300,7 @@ mod tests {
         source.commit(&[BATCH]).unwrap();
         assert!(fake.records.committed().is_empty(), "what was given up never commits");
         assert_eq!(
-            source.give_back(true).unwrap(),
+            source.give_back().unwrap(),
             GivenBack::Lost(0),
             "closed, it holds nothing"
         );
@@ -1324,7 +1324,7 @@ mod tests {
             })
         });
         assert_eq!(poll(&mut source), vec![1]);
-        assert_eq!(source.give_back(false).unwrap(), GivenBack::Lost(0));
+        assert_eq!(source.give_back().unwrap(), GivenBack::Lost(0));
         fake.requeue([record(1)]);
         assert_eq!(poll(&mut source), vec![1]);
         assert_eq!(*opened.lock(), 2);
