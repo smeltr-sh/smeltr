@@ -68,7 +68,7 @@
     spanRuns,
     type ByteSpan,
   } from './errorMarks';
-  import { formatCode, type DotAnswer } from './api';
+  import { formatCode, type Completions } from './api';
   import { beginReconcile, endReconcile } from './owedAnswers';
   import { producedSchemas } from './producedSchemas.svelte';
   import RequirementMark from './RequirementMark.svelte';
@@ -135,9 +135,9 @@
     paint?: (text: string) => string;
     /** Left, the text is drawn broken before its operators, to the room it has: see the comment at the top. */
     wrap?: boolean;
-    /** Asks the engine what may follow the `.` at `dot` in `text`, where this expression sits (`afterDot`). Absent,
+    /** Asks the engine what may follow the `.` at `dot` in `text`, where this expression sits (`completions`). Absent,
      * every function written on a value may. */
-    ask?: (text: string, dot: number) => Promise<DotAnswer | null>;
+    ask?: (text: string, dot: number) => Promise<Completions | null>;
     /** As `PasswordField`'s. */
     required?: boolean;
     /** Suggests the produced schemas' fields: for a box that names the field a step writes. */
@@ -313,7 +313,7 @@
   });
 
   /** The engine's answers, by the text up to the dot they are about, kept while the field is being written in. */
-  const answers = new Map<string, DotAnswer | null>();
+  const answers = new Map<string, Completions | null>();
   const asking = new Set<string>();
   /** Bumped as an answer arrives, so what reads `answers` reads it again. */
   let answered = $state(0);

@@ -2365,11 +2365,6 @@ export interface PreviewRequest {
   /** Also return these fields and rows of the output as a sample holds them (`PreviewResult.as_sample`), to save as
    * one. */
   asSample?: { rows: number[]; fields?: string[] };
-  /** Asks what may follow a `.` instead of running the sample. */
-  afterDot?: { text: string; dot: number; at: DotAt };
-  /** A capture filter at a destination to check against each route delivering there. Asked, the preview answers it
-   * instead of running a sample. */
-  captureFilter?: { text: string; destination: string };
   /** A test of this pipeline over this sample, by id: the rows are compared with it (`PreviewResult.verdict`). */
   test?: string;
 }
@@ -2385,14 +2380,16 @@ export type DotAt =
 /** What may follow a `.`: the type of what it follows, as the engine spells
  * it (absent where it does not resolve), an object's fields, and each
  * function a call there may name, with what its first parameter takes. */
-export interface DotAnswer {
+export interface Completions {
+  /** False where the dot follows no value. */
+  value: boolean;
   ty?: string;
   fields: [string, string][];
   methods: { name: string; takes: string; fits: boolean }[];
 }
 
-/** Asks what may follow the `.` at `dot` in `text`, an expression at `at`: `afterDot` over the bundle being edited. */
-export type AskAt = (at: DotAt) => (text: string, dot: number) => Promise<DotAnswer | null>;
+/** Asks what may follow the `.` at `dot` in `text`, an expression at `at`: `completions` over the bundle being edited. */
+export type AskAt = (at: DotAt) => (text: string, dot: number) => Promise<Completions | null>;
 
 export interface PreviewException {
   /** The answer the exception's kind takes. */
@@ -2452,10 +2449,6 @@ export interface PreviewResult {
   fixes?: { message: string; path: string; type: unknown }[];
   /** The record the pipeline writes. Absent when it did not compile. */
   dictionary?: DictionaryOut;
-  /** The answer to `PreviewRequest.afterDot`. Absent where the dot follows no value. */
-  after_dot?: DotAnswer;
-  /** The answer to `PreviewRequest.captureFilter`. */
-  capture_filter?: CaptureFilterCheck;
   /** What these rows make of `PreviewRequest.test`. Absent over another sample than the test's. */
   verdict?: Verdict;
   /** What compiles but is likely a mistake, each placed at its step as an error is. */
@@ -2511,23 +2504,25 @@ export function heldSession(choice: string): string | undefined {
   return choice.startsWith(HELD) ? choice.slice(HELD.length) : undefined;
 }
 
+/** How a request names `choice`: a saved sample, or a capture the caller holds. */
+function sampleOrCapture(choice?: string) {
+  const capture = choice && heldSession(choice);
+  return { sample: (!capture && choice) || null, capture: capture || null };
+}
+
 export function previewPipeline(req: PreviewRequest): Promise<PreviewResult> {
-  const capture = req.sample && heldSession(req.sample);
   return post(
     branched(inArea('/preview/pipeline')),
     {
       config: req.config,
       pipeline: req.pipeline ?? null,
-      sample: (!capture && req.sample) || null,
-      capture: capture || null,
+      ...sampleOrCapture(req.sample),
       show_internal: req.showInternal ?? false,
       filter: req.filter ?? null,
       attribution: req.attribution ?? false,
       stops_early: req.stopsEarly ?? false,
       as_sample: req.asSample ?? null,
       dictionary: true,
-      after_dot: req.afterDot ?? null,
-      capture_filter: req.captureFilter ?? null,
       test: req.test ?? null,
     },
     'quiet',
@@ -2536,16 +2531,20 @@ export function previewPipeline(req: PreviewRequest): Promise<PreviewResult> {
 
 /** What may follow the `.` at `dot` in `text`, an expression at `at` in `config`. Null where the dot follows no
  * value, or the engine could not say. */
-export async function afterDot(
-  req: Pick<PreviewRequest, 'config' | 'pipeline' | 'sample'> & {
-    text: string;
-    dot: number;
-    at: DotAt;
-  },
-): Promise<DotAnswer | null> {
-  const { text, dot, at, ...rest } = req;
-  const res = await previewPipeline({ ...rest, afterDot: { text, dot, at } });
-  return (res.ok && res.after_dot) || null;
+export async function completions({
+  sample,
+  ...asked
+}: Pick<PreviewRequest, 'config' | 'pipeline' | 'sample'> & {
+  text: string;
+  dot: number;
+  at: DotAt;
+}): Promise<Completions | null> {
+  const res = await post<{ ok: boolean } & Completions>(
+    branched(inArea('/preview/completions')),
+    { ...asked, ...sampleOrCapture(sample) },
+    'quiet',
+  );
+  return res.ok && res.value ? res : null;
 }
 
 /** How many routes delivering to a destination a capture filter there runs on, and each it passes over with why: it
@@ -2561,8 +2560,12 @@ export async function checkCaptureFilter(
   text: string,
   destination: string,
 ): Promise<CaptureFilterCheck | null> {
-  const res = await previewPipeline({ config, captureFilter: { text, destination } });
-  return (res.ok && res.capture_filter) || null;
+  const res = await post<{ ok: boolean } & CaptureFilterCheck>(
+    branched(inArea('/preview/capture-filter')),
+    { config, text, destination },
+    'quiet',
+  );
+  return res.ok ? res : null;
 }
 
 /** Whether a save would take a line breaker, asked as one is typed. Not `ok` when it would refuse it, with why, in
@@ -4636,7 +4639,7 @@ export function putSenderFields(
 ): Promise<{ ok: boolean; errors: ApiError[] }> {
   return apiJson(
     inArea(`/sources/${encodeURIComponent(source)}/senders/fields`, group),
-    json('PUT', { source, ...edits }),
+    json('PUT', edits),
   );
 }
 

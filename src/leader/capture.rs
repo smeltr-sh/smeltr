@@ -644,7 +644,7 @@ impl Captures {
             // The latest is where a capture reads from without one, so it is no start of its own.
             start: request
                 .start
-                .filter(|s| *s != crate::config_file::StartPositionDto::Latest),
+                .filter(|s| *s != crate::config_file::StartPositionDto::Latest {}),
             raw: request.raw,
             // A capture ends as a sample, so it asks for no more than one holds.
             max_matches: request
@@ -2076,10 +2076,10 @@ mod tests {
                 &[],
             )
         };
-        assert_eq!(open("s1", Some(StartPositionDto::Latest)).start, None);
+        assert_eq!(open("s1", Some(StartPositionDto::Latest {})).start, None);
         assert_eq!(
-            open("s2", Some(StartPositionDto::Earliest)).start,
-            Some(StartPositionDto::Earliest)
+            open("s2", Some(StartPositionDto::Earliest {})).start,
+            Some(StartPositionDto::Earliest {})
         );
     }
 

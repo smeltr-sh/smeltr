@@ -453,6 +453,7 @@ fn findings_at(
 // -- POST /api/branches, DELETE /api/branches/{name} -----------------------
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CreateBranchRequest {
     name: String,
 }

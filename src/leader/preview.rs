@@ -60,14 +60,6 @@ pub struct PreviewRequest {
     /// mapping.
     #[serde(default)]
     pub dictionary: bool,
-    /// What may follow a `.` in an expression of the config. Asked, the preview answers it instead of running the
-    /// sample, and `Preview::after_dot` holds the answer.
-    #[serde(default)]
-    pub after_dot: Option<AfterDotRequest>,
-    /// A capture filter at a destination, checked against each route delivering there. Asked, the preview answers it
-    /// instead of running the sample, and `Preview::capture_filter` holds the answer.
-    #[serde(default)]
-    pub capture_filter: Option<CaptureFilterRequest>,
     /// A test of this pipeline over this sample, by id: the preview compares its rows against what the test locked
     /// (`Preview::verdict`).
     #[serde(default)]
@@ -80,6 +72,7 @@ pub struct PreviewRequest {
 
 /// The fields and rows on screen: what a saved sample keeps of the output.
 #[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ShownCut {
     /// Leaf names, as the records grid names its columns. `None` keeps every field the rows hold.
     #[serde(default)]
@@ -88,17 +81,19 @@ pub struct ShownCut {
     rows: Vec<u32>,
 }
 
-/// A capture filter's text, and the destination, by its id, it would run at.
+/// A capture filter's text, and the id of the destination in `config` where it would run.
 #[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CaptureFilterRequest {
-    text: String,
-    destination: String,
+    pub config: String,
+    pub text: String,
+    pub destination: String,
 }
 
 /// The routes delivering to a destination a capture filter there passes over, each with why: it does not compile
 /// against that route's output (`runtime`). `reads` is how many it runs on.
 #[derive(Default, serde::Serialize, schemars::JsonSchema)]
-struct CaptureFilterCheck {
+pub struct CaptureFilterCheck {
     reads: usize,
     skips: Vec<RouteSkip>,
 }
@@ -113,16 +108,24 @@ struct RouteSkip {
 /// A `.` an author has just typed: the expression's text, the dot's byte offset in it, and where the expression sits,
 /// which decides what its names read.
 #[derive(serde::Deserialize, schemars::JsonSchema)]
-pub struct AfterDotRequest {
-    text: String,
-    dot: usize,
-    at: DotAt,
+#[serde(deny_unknown_fields)]
+pub struct CompletionsRequest {
+    pub config: String,
+    /// The id of the pipeline that has the step `at` names.
+    #[serde(default)]
+    pub pipeline: Option<String>,
+    /// The id of the saved sample that pipeline runs over. The names in a step read its columns.
+    #[serde(default)]
+    pub sample: Option<String>,
+    pub text: String,
+    pub dot: usize,
+    pub at: DotAt,
 }
 
 /// Where an expression sits: its names read the record as it is there.
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
-enum DotAt {
+pub enum DotAt {
     /// At the start of a step of the request's pipeline, by the step's id.
     Step(String),
     /// A source's record as it arrives, by the source's id: a route's condition, or a capture filter at the source.
@@ -135,8 +138,10 @@ enum DotAt {
 
 /// What may follow a `.`: the type of what it follows where it sits, as the engine spells it, an object's fields, and
 /// each function a call there may name. `ty` is absent where it does not resolve.
-#[derive(serde::Serialize, schemars::JsonSchema)]
-struct AfterDot {
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+pub struct Completions {
+    /// False where the dot follows no value: it is in a string, a comment or a number.
+    value: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     ty: Option<String>,
     fields: Vec<(String, String)>,
@@ -190,13 +195,6 @@ pub struct Preview {
     /// The fields with a value in the rows that is too long to search in Elasticsearch (`find_long_text`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub long_text: Vec<String>,
-    /// The answer to `PreviewRequest::after_dot`. Absent where the dot follows no value: it is in a string, a comment
-    /// or a number.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    after_dot: Option<AfterDot>,
-    /// The answer to `PreviewRequest::capture_filter`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    capture_filter: Option<CaptureFilterCheck>,
     /// Answers `PreviewRequest::as_sample`.
     #[serde(skip_serializing_if = "Option::is_none")]
     as_sample: Option<crate::heartbeat::CaptureBatch>,
@@ -637,11 +635,12 @@ fn route_plan(
 }
 
 /// What a capture filter at a destination makes of each route delivering there, as a worker compiles it.
-fn capture_filter(
+pub fn check_capture_filter(
     asked: &CaptureFilterRequest,
-    system: &config_file::LoadedSystem,
-) -> Result<CaptureFilterCheck, String> {
-    let (compiled, dest) = at_destination(system, &asked.destination)?;
+    declared_at: &config_file::DeclaredAt,
+) -> Result<CaptureFilterCheck, Refusal> {
+    let system = load(&asked.config, declared_at)?;
+    let (compiled, dest) = at_destination(&system, &asked.destination).map_err(Refusal::invalid)?;
     let mut check = CaptureFilterCheck::default();
     let names = system.route_names();
     for (idx, filter) in compiled.capture_filters(dest, &asked.text) {
@@ -656,19 +655,27 @@ fn capture_filter(
     Ok(check)
 }
 
+/// The answer to `asked`. `columns` are those of its sample.
+pub fn completions(
+    asked: &CompletionsRequest,
+    declared_at: &config_file::DeclaredAt,
+    columns: &[crate::heartbeat::CaptureColumn],
+) -> Result<Completions, Refusal> {
+    completions_in(asked, &load(&asked.config, declared_at)?, columns).map_err(Refusal::invalid)
+}
+
 /// The answer to `asked` against `system`. A step's names read the record its pipeline's sample was captured under, as
 /// a preview of that pipeline does; a source's, the record the source gives; a `when`'s, the route's pipeline's output
 /// for that source. `Err` names an id `system` does not hold.
-fn after_dot(
-    asked: &AfterDotRequest,
+fn completions_in(
+    asked: &CompletionsRequest,
     system: &config_file::LoadedSystem,
-    pipeline: Option<&str>,
     columns: &[crate::heartbeat::CaptureColumn],
-) -> Result<Option<AfterDot>, String> {
+) -> Result<Completions, String> {
     use plan::dot::{Before, before_dot, fields_of, methods_for, type_in};
     use plan::resolve::SymbolTable;
     let expr = match before_dot(&asked.text, asked.dot) {
-        Before::Nothing => return Ok(None),
+        Before::Nothing => return Ok(Completions::default()),
         Before::Unread => None,
         Before::Value(e) => Some(e),
     };
@@ -683,7 +690,7 @@ fn after_dot(
     };
     let ty = match &asked.at {
         DotAt::Step(step) => {
-            let p = pipeline
+            let p = (asked.pipeline.as_deref())
                 .and_then(|id| system.pipeline(id))
                 .ok_or("this config has no such pipeline")?;
             let step = p
@@ -715,18 +722,27 @@ fn after_dot(
                 .reduce(|a, b| plan::dictionary::meet(a, &b))
         }
     };
-    Ok(Some(match ty {
-        None => AfterDot {
-            ty: None,
-            fields: Vec::new(),
-            methods: Vec::new(),
-        },
-        Some(ty) => AfterDot {
-            fields: fields_of(&ty).iter().map(|(k, t)| (k.clone(), t.spell())).collect(),
-            methods: methods_for(&ty),
-            ty: Some(ty.spell()),
-        },
-    }))
+    Ok(Completions {
+        value: true,
+        fields: (ty.iter().flat_map(fields_of))
+            .map(|(k, t)| (k.clone(), t.spell()))
+            .collect(),
+        methods: ty.as_ref().map(methods_for).unwrap_or_default(),
+        ty: ty.map(|ty| ty.spell()),
+    })
+}
+
+/// `config` loaded, or every problem that stops it.
+fn load(config: &str, declared_at: &config_file::DeclaredAt) -> Result<config_file::LoadedSystem, Refusal> {
+    config_file::load_str_at(config, declared_at).map_err(|e| match e {
+        // One error per problem found, some of them attributed to a step; folding them into one joined string here
+        // would lose both the attribution and the count.
+        config_file::LoadError::Validation(errs) => Refusal::all(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            errs.iter().map(ApiError::from_validation).collect(),
+        ),
+        e => Refusal::invalid(e.to_string()),
+    })
 }
 
 pub fn run_preview(
@@ -734,42 +750,12 @@ pub fn run_preview(
     declared_at: config_file::DeclaredAt,
     table: &crate::heartbeat::CaptureBatch,
 ) -> Envelope<Preview> {
-    let system = match config_file::load_str_at(&req.config, &declared_at) {
+    let system = match load(&req.config, &declared_at) {
         Ok(system) => system,
-        // `Validation` is one error per problem found, some of them attributed to a step; folding them into one
-        // joined string here would lose both the attribution and the count.
-        Err(config_file::LoadError::Validation(errs)) => {
-            let errors = errs.iter().map(ApiError::from_validation).collect();
-            return Preview::failed("load", errors, vec![]);
-        }
-        Err(e) => {
-            return Preview::failed("load", vec![ApiError::new(e.to_string())], vec![]);
-        }
+        Err(refusal) => return Preview::failed("load", refusal.errors, vec![]),
     };
 
     let pipeline_names: Vec<String> = system.pipelines.iter().map(|p| p.name.clone()).collect();
-
-    if let Some(asked) = &req.capture_filter {
-        return match capture_filter(asked, &system) {
-            Ok(check) => Envelope::ok(Preview {
-                pipeline_names,
-                capture_filter: Some(check),
-                ..Preview::default()
-            }),
-            Err(e) => Preview::failed("config", vec![ApiError::new(e)], pipeline_names),
-        };
-    }
-
-    if let Some(asked) = &req.after_dot {
-        return match after_dot(asked, &system, req.pipeline.as_deref(), &table.columns) {
-            Ok(after_dot) => Envelope::ok(Preview {
-                pipeline_names,
-                after_dot,
-                ..Preview::default()
-            }),
-            Err(e) => Preview::failed("config", vec![ApiError::new(e)], pipeline_names),
-        };
-    }
 
     let pipeline_cfg = match &req.pipeline {
         Some(id) => system.pipeline(id),
@@ -853,8 +839,6 @@ pub fn run_preview(
         return Envelope::ok(Preview {
             stage: None,
             pipeline_names,
-            after_dot: None,
-            capture_filter: None,
             as_sample: None,
             verdict: None,
             rows: vec![],
@@ -1022,8 +1006,6 @@ pub fn run_preview(
     Envelope::ok(Preview {
         stage: None,
         pipeline_names,
-        after_dot: None,
-        capture_filter: None,
         dictionary: req.dictionary.then(|| DictionaryOut {
             compiled,
             sampled: Some(Dictionary::of(&sampled, &mapped)),
@@ -1580,8 +1562,6 @@ pub fn run_pipeline_actual(
             stops_early: false,
             as_sample: None,
             dictionary: true,
-            after_dot: None,
-            capture_filter: None,
             test: None,
             locked: None,
         },
@@ -1750,8 +1730,6 @@ mod tests {
                 stops_early: false,
                 as_sample: None,
                 dictionary: true,
-                after_dot: None,
-                capture_filter: None,
                 test: None,
                 locked: None,
             },
@@ -2001,8 +1979,6 @@ mod tests {
                 stops_early: false,
                 as_sample: shown(&["x", "u.path", "__source.bytes"], &[0]),
                 dictionary: false,
-                after_dot: None,
-                capture_filter: None,
                 test: None,
                 locked: None,
             },
@@ -2061,8 +2037,6 @@ mod tests {
                 stops_early: false,
                 as_sample: None,
                 dictionary: false,
-                after_dot: None,
-                capture_filter: None,
                 test: None,
                 locked: None,
             },
@@ -2147,8 +2121,6 @@ mod tests {
                 stops_early: false,
                 as_sample: shown(&["x", "__source.headers.trace"], &[0]),
                 dictionary: false,
-                after_dot: None,
-                capture_filter: None,
                 test: None,
                 locked: None,
             },
@@ -2197,8 +2169,6 @@ mod tests {
                     stops_early: false,
                     as_sample: shown(&["time", "user.name", "other"], &[0, 1]),
                     dictionary: false,
-                    after_dot: None,
-                    capture_filter: None,
                     test: None,
                     locked: None,
                 },
@@ -2258,8 +2228,6 @@ mod tests {
                 stops_early: false,
                 as_sample: shown(&["x"], &[0]),
                 dictionary: false,
-                after_dot: None,
-                capture_filter: None,
                 test: None,
                 locked: None,
             },
@@ -2304,8 +2272,6 @@ mod tests {
             stops_early: false,
             as_sample,
             dictionary: false,
-            after_dot: None,
-            capture_filter: None,
             test: None,
             locked: None,
         };
@@ -2359,50 +2325,30 @@ mod tests {
         assert_eq!(row["event"], serde_json::json!({"category": "network"}));
     }
 
-    fn after(text: &str, at: DotAt) -> Option<AfterDot> {
+    fn after(text: &str, at: DotAt) -> Completions {
         let config = match at {
             DotAt::Destination(_) => compiling(),
             _ => BUNDLE.into(),
         };
-        let previewed = run_preview(
-            PreviewRequest {
-                config,
-                pipeline: Some("p".into()),
-                sample: None,
-                show_internal: false,
-                filter: None,
-                attribution: false,
-                stops_early: false,
-                as_sample: None,
-                dictionary: false,
-                after_dot: Some(AfterDotRequest {
-                    dot: text.len() - 1,
-                    text: text.into(),
-                    at,
-                }),
-                capture_filter: None,
-                test: None,
-                locked: None,
-            },
-            Default::default(),
-            &Default::default(),
-        );
-        assert!(
-            previewed.succeeded(),
-            "{:?}",
-            previewed.errors.iter().map(|e| &e.message).collect::<Vec<_>>()
-        );
-        previewed.body.after_dot
+        let asked = CompletionsRequest {
+            config,
+            pipeline: Some("p".into()),
+            sample: None,
+            dot: text.len() - 1,
+            text: text.into(),
+            at,
+        };
+        completions(&asked, &Default::default(), &[]).unwrap_or_else(|e| panic!("{:?}", e.errors))
     }
 
-    fn method<'a>(answer: &'a AfterDot, name: &str) -> &'a plan::dot::Method {
+    fn method<'a>(answer: &'a Completions, name: &str) -> &'a plan::dot::Method {
         answer.methods.iter().find(|m| m.name == name).unwrap()
     }
 
     /// A step reads what the steps before it wrote, though the step itself does not compile yet.
     #[test]
     fn a_step_reads_the_record_the_steps_before_it_wrote() {
-        let answer = after("x = u.", DotAt::Step("s".into())).unwrap();
+        let answer = after("x = u.", DotAt::Step("s".into()));
         assert!(
             answer.ty.as_deref().is_some_and(|t| t.starts_with('{')),
             "{:?}",
@@ -2420,72 +2366,52 @@ mod tests {
     /// A code step reads the names its own statements before the dot bind, `let`s among them.
     #[test]
     fn a_step_reads_what_its_own_statements_before_the_dot_bind() {
-        let local = after("let v = parseUrl(_raw); w = v.path.", DotAt::Step("s".into())).unwrap();
+        let local = after("let v = parseUrl(_raw); w = v.path.", DotAt::Step("s".into()));
         assert_eq!(local.ty.as_deref(), Some("str"));
-        let inner = after("if (n == 1) { let v = [1]; x = v.", DotAt::Step("s".into())).unwrap();
+        let inner = after("if (n == 1) { let v = [1]; x = v.", DotAt::Step("s".into()));
         assert_eq!(inner.ty.as_deref(), Some("array<i64>"));
     }
 
     /// A source's record is what it gives as it arrives; a `when`, and a destination's filter, the pipeline's output.
     #[test]
     fn a_source_and_a_when_read_their_own_record() {
-        let raw = after("_raw.", DotAt::Source("in".into())).unwrap();
+        let raw = after("_raw.", DotAt::Source("in".into()));
         assert_eq!(raw.ty.as_deref(), Some("str"));
         assert!(method(&raw, "toLowerCase").fits);
         assert_eq!(method(&raw, "sign").takes, "i64/f64");
         assert!(!method(&raw, "sign").fits);
 
-        let n = after("n.", DotAt::When("r".into())).unwrap();
+        let n = after("n.", DotAt::When("r".into()));
         assert_eq!(n.ty.as_deref(), Some("i64"));
         // A capture filter at a destination reads what the routes delivering there give it.
-        assert_eq!(
-            after("n.", DotAt::Destination("out".into())).unwrap().ty.as_deref(),
-            Some("i64")
-        );
-        assert!(after("n.", DotAt::Source("in".into())).unwrap().ty.is_none());
+        assert_eq!(after("n.", DotAt::Destination("out".into())).ty.as_deref(), Some("i64"));
+        let unread = after("n.", DotAt::Source("in".into()));
+        assert!(unread.value && unread.ty.is_none());
     }
 
     /// A destination fed by routes of different types reads what any of them gives.
     #[test]
     fn a_destination_reads_what_any_route_delivering_there_gives() {
         let at = || DotAt::Destination("both".into());
-        assert_eq!(after("n.", at()).unwrap().ty.as_deref(), Some("f64"));
-        let u = after("u.", at()).unwrap();
+        assert_eq!(after("n.", at()).ty.as_deref(), Some("f64"));
+        let u = after("u.", at());
         assert!(u.fields.contains(&("path".into(), "str".into())), "{:?}", u.fields);
         assert!(u.fields.contains(&("domain".into(), "str".into())), "{:?}", u.fields);
         assert!(u.fields.contains(&("seen".into(), "bool".into())), "{:?}", u.fields);
-        assert_eq!(after("x.", at()).unwrap().ty.as_deref(), Some("i64"));
-        assert_eq!(after("nope.", at()).unwrap().ty, None);
+        assert_eq!(after("x.", at()).ty.as_deref(), Some("i64"));
+        assert_eq!(after("nope.", at()).ty, None);
     }
 
     /// A capture filter at a destination runs on the routes it compiles on and names each it passes over.
     #[test]
     fn a_capture_filter_at_a_destination_names_the_routes_it_skips() {
         let check = |text: &str| {
-            let previewed = run_preview(
-                PreviewRequest {
-                    config: compiling(),
-                    pipeline: None,
-                    sample: None,
-                    show_internal: false,
-                    filter: None,
-                    attribution: false,
-                    stops_early: false,
-                    as_sample: None,
-                    dictionary: false,
-                    after_dot: None,
-                    capture_filter: Some(CaptureFilterRequest {
-                        text: text.into(),
-                        destination: "both".into(),
-                    }),
-                    test: None,
-                    locked: None,
-                },
-                Default::default(),
-                &Default::default(),
-            );
-            assert!(previewed.succeeded());
-            previewed.body.capture_filter.unwrap()
+            let asked = CaptureFilterRequest {
+                config: compiling(),
+                text: text.into(),
+                destination: "both".into(),
+            };
+            check_capture_filter(&asked, &Default::default()).unwrap_or_else(|e| panic!("{:?}", e.errors))
         };
         let both = check("n > 1");
         assert_eq!((both.reads, both.skips.len()), (2, 0));
@@ -2502,31 +2428,16 @@ mod tests {
     /// A dot in a string follows no value; an id the bundle does not hold fails.
     #[test]
     fn a_dot_that_follows_no_value_has_no_answer() {
-        assert!(after(r#"x == "a."#, DotAt::Source("in".into())).is_none());
-        let previewed = run_preview(
-            PreviewRequest {
-                config: BUNDLE.into(),
-                pipeline: None,
-                sample: None,
-                show_internal: false,
-                filter: None,
-                attribution: false,
-                stops_early: false,
-                as_sample: None,
-                dictionary: false,
-                after_dot: Some(AfterDotRequest {
-                    text: "_raw.".into(),
-                    dot: 4,
-                    at: DotAt::Source("nope".into()),
-                }),
-                capture_filter: None,
-                test: None,
-                locked: None,
-            },
-            Default::default(),
-            &Default::default(),
-        );
-        assert!(!previewed.succeeded());
+        assert!(!after(r#"x == "a."#, DotAt::Source("in".into())).value);
+        let asked = CompletionsRequest {
+            config: BUNDLE.into(),
+            pipeline: None,
+            sample: None,
+            text: "_raw.".into(),
+            dot: 4,
+            at: DotAt::Source("nope".into()),
+        };
+        assert!(completions(&asked, &Default::default(), &[]).is_err());
     }
 
     /// An unroll copies none of a record's payload into the rows it makes: a large record, its bulk deleted, unrolls
@@ -2556,8 +2467,6 @@ mod tests {
                 stops_early: false,
                 as_sample: None,
                 dictionary: false,
-                after_dot: None,
-                capture_filter: None,
                 test: None,
                 locked: None,
             },

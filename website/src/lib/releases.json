@@ -23,6 +23,10 @@
             "prs": [1580]
           },
           {
+            "text": "Scripts that send `after_dot` or `capture_filter` to `POST /api/areas/{area}/preview/pipeline`: after the upgrade, the leader refuses those requests. Send `POST /api/areas/{area}/preview/completions` instead of `after_dot`, and `POST /api/areas/{area}/preview/capture-filter` instead of `capture_filter`. Send what was inside `after_dot` or `capture_filter` next to `config` in the request body. The answer's fields are also at the top level now.",
+            "prs": [1949]
+          },
+          {
             "text": "Iceberg tables with more than 100 columns and no metrics settings: columns past the 100th no longer get statistics. Readers then have no statistics on those columns to skip files by. To keep statistics on every column, set `write.metadata.metrics.default` to `truncate(16)`. To keep them on one column, set that column's own mode.",
             "prs": [1586]
           },
