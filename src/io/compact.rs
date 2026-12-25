@@ -3,9 +3,8 @@
 //! conforms their columns to the table's, and writes the rows through the destination's own Parquet writer. It reads
 //! sorted files side by side, a row group of each at a time, and merges them into a sorted file cluster: files that are
 //! sorted, and in order from one to the next (`io::sort`). A cluster is itself read as one file, and merged again until
-//! it is full. It reads any others one after another. Each format finds the files, reads their
-//! deletes and commits the files that replace them. A table source reads its data files the same way ([`Reading`]) and
-//! rewrites none.
+//! it is full. It reads any others one after another. Each format finds the files, reads their deletes and commits the
+//! files that replace them. A table source reads its data files the same way ([`Reading`]) and rewrites none.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
@@ -52,8 +51,8 @@ impl RowOrder {
         }
     }
 
-    /// The order a rewrite gives the rows of files of a table whose sort order is `order`, when the files are, or are
-    /// not, `in_order`.
+    /// The order a rewrite gives the rows of files of a table whose sort order is `order`, when the files are, or are not,
+    /// `in_order`.
     pub(crate) fn of(order: &SortOrder, in_order: bool) -> RowOrder {
         match order.applied() {
             None => RowOrder::AsWritten,
@@ -271,7 +270,6 @@ pub(crate) fn run<T, F, A>(
 
 /// Whether the `maintenance` run rewrites a file that has lost `deleted` of its `rows`. Only the daily run does, once
 /// more than 5% are deleted, as in Delta's own compaction
-///
 /// (https://github.com/delta-io/delta/blob/master/spark/src/main/scala/org/apache/spark/sql/delta/sources/DeltaSQLConf.scala).
 pub(crate) fn worn(maintenance: Maintenance, deleted: i64, rows: i64) -> bool {
     maintenance == Maintenance::Daily && deleted > rows / 20
@@ -323,8 +321,8 @@ impl By {
         conform(array, to, self, &|a, to| self.widen(a, to))
     }
 
-    /// Returns `array`, a column of a file written before the table widened its type, as the table's type `to`. Err
-    /// when the table's format does not allow that widening (`widens`), or a value does not fit `to`.
+    /// Returns `array`, a column of a file written before the table widened its type, as the table's type `to`. Err when
+    /// the table's format does not allow that widening (`widens`), or a value does not fit `to`.
     fn widen(&self, array: &ArrayRef, to: &Arrow) -> Result<ArrayRef, String> {
         let from = array.data_type();
         if !widens(from, to, !matches!(self, By::FieldId { .. })) {
@@ -369,8 +367,8 @@ pub(crate) fn cast(array: &ArrayRef, to: &Arrow) -> Result<ArrayRef, String> {
 }
 
 /// Returns `array` as a column of type `to`. Fields are matched `by`. A struct field `array` lacks takes what `by`
-/// gives it, and one `to` lacks is dropped. Any other difference of type is `differ`'s to settle, and Err is
-/// `differ`'s. Err too when a struct field of `array` has no key to be matched by.
+/// gives it, and one `to` lacks is dropped. Any other difference of type is `differ`'s to settle, and Err is `differ`'s.
+/// Err too when a struct field of `array` has no key to be matched by.
 pub(crate) fn conform(
     array: &ArrayRef,
     to: &Arrow,
@@ -837,8 +835,7 @@ impl Rewrite<'_> {
     ) -> Result<Merge<'_, K>, String> {
         let memory = &self.objects.memory;
         let (given, held) = (inputs.len(), memory.held());
-        // The row group in progress and its codecs, and in the upload the one before it and a part that is not full
-        // yet.
+        // The row group in progress and its codecs, and in the upload the one before it and a part that is not full yet.
         let row_group = writer.row_group_room().min(most_of_row_group(memory));
         let file_holds = 2 * row_group + writer.most_codec_bytes() + PART_BYTES;
         let room = || memory.largest().saturating_sub(memory.held());
@@ -952,8 +949,8 @@ struct NewFile<'a> {
 }
 
 impl NewFile<'_> {
-    /// Writes `batch`. Returns whether it filled the row group in progress. That row group then ends here, except when
-    /// the writer sorts its rows: then the caller must end the whole file. `held` grows to what the file holds.
+    /// Writes `batch`. Returns whether it filled the row group in progress. That row group then ends here, except when the
+    /// writer sorts its rows: then the caller must end the whole file. `held` grows to what the file holds.
     fn write(&mut self, batch: RecordBatch, held: &mut MemoryGrant) -> Result<bool, String> {
         let most = most_of_row_group(&self.objects.memory);
         self.writer.write_batch(batch);
