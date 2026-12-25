@@ -7972,7 +7972,7 @@
             "type": "integer",
             "absent": "the codec's default: 1 for zstd, 6 for gzip",
             "examples": [9],
-            "what": "How hard the codec works: a higher level is slower and compresses more. zstd takes 1 to 22 and gzip 1 to 9. snappy, lz4 and none take no level. A table's own `write.parquet.compression-level` wins over it."
+            "what": "How hard the codec works: a higher level is slower and compresses more. zstd takes 1 to 22 and gzip 1 to 9. snappy, lz4 and none take no level. When Smeltr creates a table with a codec that takes a level, it saves the level on the table as `write.parquet.compression-level`. A table's own level wins over this setting, so changing this setting later does not change that table. Change the property on the table instead."
           },
           {
             "name": "inFlight",

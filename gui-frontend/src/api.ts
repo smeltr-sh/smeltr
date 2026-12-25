@@ -2461,6 +2461,8 @@ export interface PreviewResult {
   verdict?: Verdict;
   /** What compiles but is likely a mistake, each placed at its step as an error is. */
   warnings?: ApiError[];
+  /** What is likely a mistake where the pipeline reaches a Delta destination, placed as `warnings` are. */
+  delta_warnings?: ApiError[];
   /** How many of `warnings` are where the rows break the schemas the pipeline produces. */
   schema_findings?: number;
   /** The fields the schemas the pipeline produces require or recommend and its rows lack. */
@@ -5172,6 +5174,8 @@ export type ConnectionsResponse = {
   drawnIn: string[];
   /** Whether any destination in `downstream` is an Iceberg one. */
   iceberg: boolean;
+  /** Whether any destination in `downstream` is a Delta one. */
+  delta: boolean;
   /** Whether any destination in `downstream` creates Elasticsearch data streams. */
   dataStreams: boolean;
 };
