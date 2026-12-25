@@ -1040,8 +1040,9 @@ fn planted(root: &str) -> [String; 6] {
 
 /// Sets the table to keep no removed file and no log entry, as another writer would, plants files no add or remove
 /// names, and maintains the table. A maintained table then loses the planted files under its root, except those of a
-/// path part starting with `_` or `.`, and the log entries before its newest checkpoint. It keeps every file of its
-/// last version. A table not maintained loses nothing.
+/// path part starting with `_` or `.`, and the log entries before its newest checkpoint. It keeps every file of the
+/// version it had, and each commit maintenance adds is a compaction. A table not maintained loses nothing and gains no
+/// commit.
 fn keep_nothing(s3: &str, root: &str, seen: &mut Seen, case: &Case) {
     let mut metadata = (0..=seen.latest)
         .rev()
@@ -1088,11 +1089,25 @@ fn keep_nothing(s3: &str, root: &str, seen: &mut Seen, case: &Case) {
             "the log starts at {first}, where it has no checkpoint"
         );
     }
+    let last = seen.latest.max(*versions.last().expect("a version"));
     assert_eq!(
         versions,
-        (versions[0]..=seen.latest).collect::<Vec<_>>(),
+        (versions[0]..=last).collect::<Vec<_>>(),
         "the log's versions are not consecutive to its last"
     );
+    // Maintenance writes the checkpoint that is due, then may compact files that no earlier checkpoint held.
+    assert!(
+        case.maintain_table || last == seen.latest,
+        "maintenance committed to a table not maintained"
+    );
+    for version in seen.latest + 1..=last {
+        let actions = commit(s3, root, version).unwrap_or_else(|e| panic!("version {version}: {e}"));
+        let mut files = actions.iter().filter_map(|a| a.get("add").or(a.get("remove")));
+        assert!(
+            files.all(|f| f["dataChange"] == json!(false)),
+            "maintenance changed the table's rows in version {version}: {actions:?}"
+        );
+    }
     for key in planted.iter().filter(|k| after.contains(*k)) {
         delete(s3, key);
     }

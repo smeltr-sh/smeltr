@@ -145,7 +145,7 @@ export function hold(
       records.delete(key);
       return;
     }
-    records.set(key, { file, branch, scope, ...edit });
+    records.set(key, { ...edit, file, branch, scope });
   });
 }
 

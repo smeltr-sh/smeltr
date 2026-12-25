@@ -541,7 +541,12 @@ impl ChunkRows {
     }
 
     pub(crate) fn is_done(&self) -> bool {
-        self.at == self.chunk.len()
+        self.left() == 0
+    }
+
+    /// How many rows are not yet taken.
+    pub(crate) fn left(&self) -> usize {
+        self.chunk.len() - self.at
     }
 
     /// Whether `record` is a row of the same chunk.

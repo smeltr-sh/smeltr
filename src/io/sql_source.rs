@@ -1297,6 +1297,10 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
         self.reads.waiting()
     }
 
+    fn wanted(&self, down: bool) -> bool {
+        self.account.wanted(down)
+    }
+
     fn held_bytes(&self) -> Option<u64> {
         // The rows a running poll reads are not counted here until it hands them over.
         Some(self.held.bytes() as u64)

@@ -145,12 +145,16 @@ struct Cache {
 /// The flows under way and the provider they go to. Lost on restart, like sessions: a sign-in in progress then
 /// starts again.
 ///
-/// No lock is held while the provider is read, so a provider that is slow or down holds up only the sign-ins that
-/// need it, never a settings change that would fix it.
+/// No sign-in holds a lock while the provider is read, so a provider that is slow or down holds up only the sign-ins
+/// that need it, never a settings change that would fix it.
 #[derive(Default)]
 pub(crate) struct Oidc {
     flows: Mutex<HashMap<String, Flow>>,
     cache: Mutex<Cache>,
+    /// Held from reading the stored settings to writing new ones, so a client secret is only ever kept with the
+    /// provider it was saved for. A save holds it while it reads the provider, so these settings have a lock of their
+    /// own, and a slow provider delays no change to other settings.
+    settings_writes: tokio::sync::Mutex<()>,
 }
 
 impl Oidc {
@@ -930,18 +934,14 @@ pub(crate) async fn put_settings(
     State(auth): State<Auth>,
     axum::Extension(actor): axum::Extension<Actor>,
     Json(request): Json<PutSettings>,
-) -> Response {
-    write_settings(&auth, actor, request).await.into_response()
-}
-
-async fn write_settings(auth: &Auth, actor: Actor, request: PutSettings) -> Envelope<OidcSettings> {
-    let refused = write(auth, actor, request).await.err();
-    answer(auth, refused).await
+) -> Envelope<OidcSettings> {
+    let refused = write(&auth, actor, request).await.err();
+    answer(&auth, refused).await
 }
 
 async fn write(auth: &Auth, actor: Actor, request: PutSettings) -> Result<(), Refusal> {
     let invalid = |why: &str| Err(Refusal::invalid(why));
-    let _one_at_a_time = auth.settings_writes.lock().await;
+    let _one_at_a_time = auth.oidc.settings_writes.lock().await;
     let store = auth.store.clone();
     let was = blocking(move || Settings::read(store.as_ref())).await?;
     let settings = Settings {

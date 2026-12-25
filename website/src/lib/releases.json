@@ -355,6 +355,10 @@
           {
             "text": "An Iceberg destination can now compress its data files with Brotli. To use it, set `write.parquet.compression-codec` to `brotli` on the table. To compress harder, set `write.parquet.compression-level` to a number up to 11. The default level is 1. A Delta destination can now also read a checkpoint compressed with Brotli.",
             "prs": [1910]
+          },
+          {
+            "text": "If a receiver must not lose records in a long outage, enable `answerAfterDelivery`. When a destination on a worker needs memory, Smeltr can now free the memory of records waiting for another destination that has stopped taking records or keeps refusing them. The destination that needs it keeps delivering. Before, it could wait until the outage ended. Smeltr reads the freed records again, or their sender sends them again, so some can arrive twice. Records that nothing can send again are lost, such as those from a syslog receiver or a receiver with `answerAfterDelivery` off. Smeltr logs an error and counts them in `smeltr_source_dropped_total`.",
+            "prs": [1898]
           }
         ]
       },
@@ -476,6 +480,14 @@
             "prs": [1676]
           },
           {
+            "text": "Saving no longer overwrites the wrong pipeline when switching quickly between pipelines. Previously, a save could overwrite data if you had unsaved edits or pending operations.",
+            "prs": [1888, 1892]
+          },
+          {
+            "text": "Edits you make while a pipeline is saving are now kept if you open another pipeline before the save finishes. Before, they were lost.",
+            "prs": [1906]
+          },
+          {
             "text": "A `while` loop that calls `parseUserAgent` no longer stops early with `LoopBudgetExceeded` on the first records after a worker starts.",
             "prs": [1681]
           },
@@ -515,6 +527,10 @@
           {
             "text": "Delta and Iceberg destinations now leave a table unchanged when they cannot write a partition column's type. An Iceberg destination also leaves a table unchanged when it cannot use the table's data or metadata location. Before, these destinations could add columns for new record fields before refusing the table.",
             "prs": [1852, 1862, 1876]
+          },
+          {
+            "text": "A Delta destination no longer gives a new column an ID that another column in the table already has. This could happen after the destination widened a column in a table that uses column mapping but does not set `delta.columnMapping.maxColumnId`. If a table already records too low a value there, the destination now gives each new column an ID that no other column in the table has. A table that already has two columns with the same ID is not repaired.",
+            "prs": [1905]
           },
           {
             "text": "You can now choose Stop while Run waits for a slow query in a PostgreSQL or MySQL source's form. The worker then asks the database to cancel the query. The form keeps the columns the worker found, and you can change the query and run it again. If you do not choose Stop, Run waits up to 5 minutes for a row. Before, the form could keep waiting until you closed it.",
