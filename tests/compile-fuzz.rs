@@ -3114,7 +3114,15 @@ fn check(seed: u64) -> Result<Option<BTreeSet<String>>, String> {
             },
         ),
     ];
-    for (what, style) in rewrites {
+    // An exception's message names the local it is about, so a program that reads one keeps its locals' names.
+    let mut reads_message = false;
+    for step in &program.steps {
+        each(step, &mut |n| {
+            reads_message |= matches!(n, Node::E(E::Member(_, k)) if k == "message")
+        });
+    }
+    for (what, mut style) in rewrites {
+        style.rename_locals &= !reads_message;
         let rewritten = write(style);
         let plan = compile(&with_table(rewritten.clone()), &SourceMeta::KAFKA).map_err(|e| {
             let e: Vec<String> = e.iter().map(|x| x.to_string()).collect();
