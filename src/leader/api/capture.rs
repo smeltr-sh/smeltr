@@ -87,8 +87,8 @@ pub(crate) fn routes() -> Routes<AppState> {
                     "Read a capture's progress",
                     "Poll this until `done` is true. `records` is how many records the capture has. \
                      `waitingOn` lists the workers that have not finished yet, and `ended` says why \
-                     each of the others stopped. If `truncated` is true, the records of all workers \
-                     together passed 64 MiB, and the leader dropped the rest.\n\n\
+                     each of the others stopped. If `truncated` is true, the combined records \
+                     exceeded 64 MiB, and the leader dropped the rest.\n\n\
                      Then read the records with `GET /api/captures/{session}/records`, or save them \
                      with `POST /api/areas/{area}/samples`. Do this soon, because the leader drops \
                      a finished capture that nobody has read for 20 minutes, and every capture 12 \
@@ -247,7 +247,7 @@ async fn open_capture(
 ) -> Result<(StartedCapture, Vec<String>), Refusal> {
     if !takes_its_start(&request) {
         return Err(Refusal::invalid(
-            "only a Kafka or Event Hubs source's capture takes a start",
+            "only a Kafka or Event Hubs source capture accepts a start position",
         ));
     }
     if let Some(why) = not_as_sent(&request) {
@@ -532,8 +532,8 @@ pub fn held_for_preview(
     session: &str,
 ) -> Result<config_file::SampleDto, String> {
     let gone = || {
-        "these records are no longer kept: newer ones replaced them, or they went unused too long, or they were \
-         dropped to make room. Capture or paste them again"
+        "these records are no longer available: newer ones replaced them, they expired from inactivity, or they \
+         were dropped to free up space. Capture or paste them again"
             .to_string()
     };
     if captures.owner(session).as_deref() != Some(actor.id.as_str()) {

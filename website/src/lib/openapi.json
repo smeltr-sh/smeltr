@@ -29611,7 +29611,7 @@
         "x-smeltr-query": null
       },
       "get": {
-        "description": "Poll this until `done` is true. `records` is how many records the capture has. `waitingOn` lists the workers that have not finished yet, and `ended` says why each of the others stopped. If `truncated` is true, the records of all workers together passed 64 MiB, and the leader dropped the rest.\n\nThen read the records with `GET /api/captures/{session}/records`, or save them with `POST /api/areas/{area}/samples`. Do this soon, because the leader drops a finished capture that nobody has read for 20 minutes, and every capture 12 hours after it started. It can drop the oldest captures earlier to make room for a new one. A dropped capture answers 404.",
+        "description": "Poll this until `done` is true. `records` is how many records the capture has. `waitingOn` lists the workers that have not finished yet, and `ended` says why each of the others stopped. If `truncated` is true, the combined records exceeded 64 MiB, and the leader dropped the rest.\n\nThen read the records with `GET /api/captures/{session}/records`, or save them with `POST /api/areas/{area}/samples`. Do this soon, because the leader drops a finished capture that nobody has read for 20 minutes, and every capture 12 hours after it started. It can drop the oldest captures earlier to make room for a new one. A dropped capture answers 404.",
         "parameters": [
           {
             "in": "path",
