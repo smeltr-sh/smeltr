@@ -42,7 +42,8 @@ const MATERIALIZED: [&str; 2] = [
 /// Files rewritten and not yet committed, each with its add action.
 type Replacement = compact::Replacement<(Live, Value), Added>;
 
-/// The live files compaction may rewrite, and the grant that holds them.
+/// The live files compaction may rewrite, the grant that holds them, and the files left out because a commit changed
+/// them.
 pub(super) struct LiveFiles {
     /// Each file's add action, as the checkpoint has it.
     pub(super) files: Vec<(Live, Value)>,
