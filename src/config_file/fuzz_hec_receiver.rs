@@ -530,7 +530,7 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
         return Err(format!("built sourcetypes {built:?}, not {sourcetypes:?}"));
     }
 
-    let named = field("certificate").and_then(Value::as_str);
+    let named = field("certificate").and_then(Value::as_str).map(str::trim);
     if source.tls.as_ref().and_then(|t| t.certificate.as_deref()) != named {
         return Err(format!("named the certificate {named:?}, built {:?}", source.tls));
     }
