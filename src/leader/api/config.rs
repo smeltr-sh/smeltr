@@ -51,8 +51,8 @@ pub(crate) fn routes() -> Routes<AppState> {
                  patterns and schemas. To replace one of those lists, start from the one here \
                  and change it. Samples and tests are not included. If a file cannot be read, \
                  the answer is 500. `errors` then names the file, and `config` has what is in \
-                 the other files. Do not send an incomplete list back, as any missing objects \
-                 will be removed.",
+                 the other files. The leader refuses to save a list whose file cannot be read. \
+                 Repair or delete the file first.",
                 get_config,
             ),
         )
@@ -1274,6 +1274,21 @@ impl<'a> Judge<'a> {
 }
 
 impl Writing {
+    /// The edits that turn `old` into `file`, as [`edits_for`] gives them. `Err` when one would replace a file that cannot
+    /// be read: `old` lacks what that file contains, so writing it would lose it. `system.json` is the exception: saving
+    /// it is how the GUI repairs an unknown key in it.
+    fn edits(&self, file: &FileConfig, old: &RawBundle, touches: Touches) -> Result<Vec<git::FileEdit>, Refusal> {
+        let edits = edits_for(file, old, touches)?;
+        let replaced = |path: &str| path != "system.json" && edits.iter().any(|edit| edit.path == path);
+        match old.unreadable.iter().find(|(path, _)| replaced(path)) {
+            Some((path, why)) => Err(Refusal::invalid(format!(
+                "Repair or delete {}/{path} first; saving would overwrite the unreadable file: {why}.",
+                self.prefix
+            ))),
+            None => Ok(edits),
+        }
+    }
+
     /// One save: read the branch's commit, apply `mutate`, validate, and swap the branch onto the result with the
     /// files staged. The swap is a compare-and-swap on the commit that was read, so a writer who lost a race is
     /// refused rather than overwriting the winner, and no lock is held. It reads and writes git's files, which is why every
@@ -1290,7 +1305,7 @@ impl Writing {
         let mut file = old.file.clone();
         mutate(&mut file);
 
-        let mut edits = match edits_for(&file, &old, touches) {
+        let mut edits = match self.edits(&file, &old, touches) {
             Ok(edits) => edits,
             Err(e) => return Envelope::refused(e),
         };
@@ -1356,8 +1371,8 @@ impl Writing {
             }
         }
 
-        let mut from_edits = edits_for(&from, &old_from, Touches::Every).map_err(refused)?;
-        let mut to_edits = edits_for(&into, &old_to, Touches::Every).map_err(refused)?;
+        let mut from_edits = self.edits(&from, &old_from, Touches::Every).map_err(refused)?;
+        let mut to_edits = to.edits(&into, &old_to, Touches::Every).map_err(refused)?;
         to_edits.extend(lookups);
 
         let path =
@@ -3637,6 +3652,52 @@ mod tests {
         std::fs::remove_dir_all(&data).ok();
     }
 
+    /// A save of a list whose file cannot be read is refused, and the file stays as it was. What it has in it is not in
+    /// the list that was read, so a save would lose it.
+    #[test]
+    fn a_save_over_a_file_that_does_not_read_is_refused() {
+        let data = a_repo("save-over-unreadable");
+        let broken = b"[{ broken".to_vec();
+        for (touches, path) in [
+            (Touches::Sources, "sources.json"),
+            (Touches::Destinations, "destinations.json"),
+            (Touches::Routes, "routes.json"),
+            (Touches::LookupTables, "lookup-tables.json"),
+            (Touches::GrokPatterns, config_file::GROK_PATTERNS_FILE),
+            (Touches::OnlyPipelines, "pipelines/new.json"),
+            (Touches::Schemas, "schemas/new.json"),
+        ] {
+            let write = |content| {
+                let edit = git::FileEdit {
+                    path: path.to_string(),
+                    content,
+                };
+                let writing = Writing::open_in(&data, "work", None, "west").unwrap();
+                writing.commit(vec![edit], "seed", &Actor::system()).expect("seeded");
+            };
+            write(Some(broken.clone()));
+            let writing = Writing::open_in(&data, "work", None, "west").unwrap();
+            let refused = writing.save(touches, "a save", &Actor::system(), |file| {
+                let new = serde_json::json!([{ "id": "new", "name": "new", "steps": [] }]);
+                file.pipelines = serde_json::from_value(new).unwrap();
+                file.schemas = serde_json::from_value(serde_json::json!([{ "id": "new" }])).unwrap();
+            });
+            assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY, "{path}: {refused:?}");
+            let said = &refused.errors[0].message;
+            assert!(
+                said.starts_with(&format!(
+                    "Repair or delete groups/west/{path} first; saving would overwrite the unreadable file: "
+                )),
+                "{said}"
+            );
+            let reading = Reading::open_in(&data, "work", "west").unwrap();
+            let kept = config_file::FileSet::read(&mut reading.files(), path).unwrap();
+            assert_eq!(kept.as_ref(), Some(&broken), "{path}");
+            write(None);
+        }
+        std::fs::remove_dir_all(&data).ok();
+    }
+
     /// A save writes its own section and nothing else: another section keeps its bytes, however they are laid out,
     /// and a section the bundle never had stays absent. Two branches that edit different sections then merge cleanly.
     #[test]
@@ -4157,6 +4218,24 @@ mod tests {
         let response = move_to(&data, "shared", "north", Part::Source, "fleet-audit");
         refused_and_unwritten(&data, &before, &response);
         assert_eq!(response.errors[0].message, "this branch has no worker group \"north\"");
+        std::fs::remove_dir_all(&data).ok();
+    }
+
+    /// A move into an area whose list cannot be read is refused, because it would replace that list with what moves.
+    #[test]
+    fn a_move_into_a_list_that_does_not_read_is_refused() {
+        let data = a_shared_repo("move-into-unreadable");
+        seed(&data, "west", serde_json::json!({ "sources.json": "[{ broken" }));
+        let before = Reading::open_in(&data, "work", "shared").unwrap().commit;
+        let response = move_to(&data, "shared", "west", Part::Source, "fleet-audit");
+        refused_and_unwritten(&data, &before, &response);
+        let said = &response.errors[0].message;
+        assert!(
+            said.starts_with(
+                "Repair or delete groups/west/sources.json first; saving would overwrite the unreadable file: "
+            ),
+            "{said}"
+        );
         std::fs::remove_dir_all(&data).ok();
     }
 

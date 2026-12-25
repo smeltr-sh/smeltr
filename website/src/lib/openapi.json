@@ -17945,7 +17945,7 @@
   "paths": {
     "/api/areas/{area}": {
       "get": {
-        "description": "Leave out `branch` to read main. Set `at` to read a specific commit. `config` has the area's sources, routes, pipelines, destinations, lookup tables, grok patterns and schemas. To replace one of those lists, start from the one here and change it. Samples and tests are not included. If a file cannot be read, the answer is 500. `errors` then names the file, and `config` has what is in the other files. Do not send an incomplete list back, as any missing objects will be removed.",
+        "description": "Leave out `branch` to read main. Set `at` to read a specific commit. `config` has the area's sources, routes, pipelines, destinations, lookup tables, grok patterns and schemas. To replace one of those lists, start from the one here and change it. Samples and tests are not included. If a file cannot be read, the answer is 500. `errors` then names the file, and `config` has what is in the other files. The leader refuses to save a list whose file cannot be read. Repair or delete the file first.",
         "parameters": [
           {
             "in": "path",
@@ -21033,6 +21033,12 @@
                         }
                       ]
                     },
+                    "delta_warnings": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
                     "dictionary": {
                       "anyOf": [
                         {
@@ -21187,6 +21193,12 @@
                           "type": "null"
                         }
                       ]
+                    },
+                    "delta_warnings": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
                     },
                     "dictionary": {
                       "anyOf": [
@@ -25445,6 +25457,9 @@
                     "dataStreams": {
                       "type": "boolean"
                     },
+                    "delta": {
+                      "type": "boolean"
+                    },
                     "downstream": {
                       "items": {
                         "$ref": "#/components/schemas/AnswerConnected"
@@ -25490,6 +25505,7 @@
                     "groups",
                     "drawnIn",
                     "iceberg",
+                    "delta",
                     "dataStreams"
                   ],
                   "type": "object"
@@ -25504,6 +25520,9 @@
                 "schema": {
                   "properties": {
                     "dataStreams": {
+                      "type": "boolean"
+                    },
+                    "delta": {
                       "type": "boolean"
                     },
                     "downstream": {

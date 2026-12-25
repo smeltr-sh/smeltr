@@ -650,6 +650,7 @@
   },
   "GET /api/areas/{area}/{section}/{id}/connections": {
     "dataStreams": false,
+    "delta": false,
     "downstream": [
       {
         "area": "east",
