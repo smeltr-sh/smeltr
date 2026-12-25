@@ -378,11 +378,12 @@
       one file to the next, which can let a query engine skip whole files.
     </li>
     <li>
-      Do not sort a table by a column that partitions it without a transform, such as
-      <code>host</code>. Every row in a partition has the same value for that column, so sorting by
-      it does not help a query engine skip files. You can sort by a column that partitions the table
-      with a transform, such as <code>day(time)</code>, because its values can differ within a
-      partition.
+      Do not sort a table by a column that partitions it without a transform. For example, do not
+      sort by <code>region</code> if the table is partitioned by <code>region</code>. Every row in a
+      partition has the same value for that column, so sorting by it does not help a query engine
+      skip files. You can sort by a column that partitions the table with a transform, such as
+      <code>time</code>
+      in <code>day(time)</code>, because its values can differ within a partition.
     </li>
     <li>
       To sort full-size files that are not in the current order, rewrite them with your query
