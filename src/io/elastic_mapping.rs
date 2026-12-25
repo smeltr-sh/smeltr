@@ -12,8 +12,9 @@ use crate::core::column::DataType;
 /// keyword, and anything up to 8191 keeps Elasticsearch from refusing a document past 32766 bytes.
 pub(crate) const IGNORE_ABOVE: u64 = 1024;
 
-/// What a field says of its own mapping, by its keys from the record's root.
-pub type Mapped<'a> = HashMap<Vec<String>, &'a Map<String, Value>>;
+/// The mapping that a schema gives each field, by the field's path: its keys from the record's root, joined with
+/// dots. Elasticsearch takes `{"a.b": 1}` and `{"a": {"b": 1}}` as the same field, and both have the path `a.b`.
+pub type Mapped<'a> = HashMap<&'a str, &'a Map<String, Value>>;
 
 /// `{"mappings": {"properties": ...}}` for a record of type `record`. Each field takes its mapping from `mapped`,
 /// unless its type has a mapping of its own and cannot be indexed as that mapping, and then takes the type's own. A
@@ -93,7 +94,8 @@ fn field(ty: &DataType, keys: &mut Vec<String>, mapped: &Mapped) -> Option<Value
     let own = typed(ty, keys, mapped);
     // A mapping the field's type cannot be indexed as gives way to the type's own. A type with no mapping of its own
     // takes the mapping `mapped` gives.
-    let Some(said) = (mapped.get(keys.as_slice())).filter(|said| own.is_none() || refusal(ty, said).is_none()) else {
+    let Some(said) = (mapped.get(keys.join(".").as_str())).filter(|said| own.is_none() || refusal(ty, said).is_none())
+    else {
         return own;
     };
     let says = said.get("type").and_then(Value::as_str);
@@ -141,6 +143,135 @@ fn typed(ty: &DataType, keys: &mut Vec<String>, mapped: &Mapped) -> Option<Value
         DataType::Null | DataType::Variant => return None,
     };
     Some(json!({ "type": name }))
+}
+
+/// What each field maps to, by its key: an Elasticsearch mapping's `properties`.
+pub type Properties = Map<String, Value>;
+
+/// The `properties` of a data stream whose documents are records of type `record`, each field an object of its own
+/// where its key has dots, as Elasticsearch keeps it. `Err` says why no data stream could take the record: it needs a
+/// time in `@timestamp`.
+pub fn data_stream(record: &DataType, mapped: &Mapped) -> Result<Properties, String> {
+    let DataType::Struct(fields, open) = record else {
+        return Ok(Properties::new());
+    };
+    let timestamp = fields.iter().find(|(key, _)| key == TIMESTAMP).map(|(_, ty)| ty);
+    let holds_time = |ty: &DataType| types_for(ty).contains(&"date");
+    if !timestamp.map_or(*open, holds_time) {
+        return Err(format!("a data stream needs a time in `{TIMESTAMP}`"));
+    }
+    let mut properties = nested(&properties_of(&mapping(record, mapped)));
+    let is_time = |m: &Value| matches!(type_of(m), "date" | "date_nanos");
+    if !properties.get(TIMESTAMP).is_some_and(is_time) {
+        properties.insert(TIMESTAMP.into(), json!({ "type": "date" }));
+    }
+    Ok(properties)
+}
+
+/// The field that every document of a data stream carries its time in.
+const TIMESTAMP: &str = "@timestamp";
+
+/// The `properties` of `body`, which has a mapping under `mappings`.
+pub(crate) fn properties_of(body: &Value) -> Properties {
+    (body["mappings"]["properties"].as_object())
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// The type `mapping` gives its field. An object's mapping may name none.
+fn type_of(mapping: &Value) -> &str {
+    mapping["type"].as_str().unwrap_or("object")
+}
+
+/// `properties` with each key that has dots as the objects it names. A key with an empty part names no field
+/// Elasticsearch takes, and is left out.
+fn nested(properties: &Properties) -> Properties {
+    let mut out = Properties::new();
+    for (key, mapping) in properties {
+        if key.split('.').any(|part| part.trim().is_empty()) {
+            continue;
+        }
+        let mut mapping = mapping.clone();
+        if let Some(Value::Object(under)) = mapping.get_mut("properties") {
+            *under = nested(under);
+        }
+        let mut parts = key.rsplit('.');
+        let last = parts.next().unwrap_or(key);
+        let field = parts.fold(Properties::from_iter([(last.to_string(), mapping)]), |under, part| {
+            Properties::from_iter([(part.to_string(), json!({ "properties": under }))])
+        });
+        add_missing(&mut out, &field);
+    }
+    out
+}
+
+/// Adds to `held` each field of `wanted` it lacks, and returns those added, each under the objects that contain it. A
+/// field `held` has keeps its mapping.
+pub(crate) fn add_missing(held: &mut Properties, wanted: &Properties) -> Properties {
+    let mut added = Properties::new();
+    for (key, mapping) in wanted {
+        let Some(has) = held.get_mut(key) else {
+            held.insert(key.clone(), mapping.clone());
+            added.insert(key.clone(), mapping.clone());
+            continue;
+        };
+        if type_of(has) == type_of(mapping)
+            && let (Some(Value::Object(has)), Some(wanted)) =
+                (has.get_mut("properties"), mapping["properties"].as_object())
+        {
+            let under = add_missing(has, wanted);
+            if !under.is_empty() {
+                let mut object = mapping.clone();
+                object["properties"] = Value::Object(under);
+                added.insert(key.clone(), object);
+            }
+        }
+    }
+    added
+}
+
+/// The fields of `held` that `wanted` names too.
+pub(crate) fn shared(held: &Properties, wanted: &Properties) -> Properties {
+    let both = held.iter().filter_map(|(key, has)| {
+        let mut has = has.clone();
+        if let (Some(Value::Object(under)), Some(wanted)) =
+            (has.get_mut("properties"), wanted.get(key)?["properties"].as_object())
+        {
+            *under = shared(under, wanted);
+        }
+        Some((key.clone(), has))
+    });
+    both.collect()
+}
+
+/// A field that one mapping types otherwise than another.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Differs {
+    /// Its keys from the root, joined by dots.
+    pub field: String,
+    pub held: String,
+    pub wanted: String,
+}
+
+/// Each field that `held` maps to another type than `wanted` does.
+pub(crate) fn differing(held: &Properties, wanted: &Properties) -> Vec<Differs> {
+    let mut out = Vec::new();
+    for (key, mapping) in wanted {
+        let Some(has) = held.get(key) else { continue };
+        if type_of(has) != type_of(mapping) {
+            out.push(Differs {
+                field: key.clone(),
+                held: type_of(has).to_string(),
+                wanted: type_of(mapping).to_string(),
+            });
+        } else if let (Some(has), Some(wanted)) = (has["properties"].as_object(), mapping["properties"].as_object()) {
+            out.extend(differing(has, wanted).into_iter().map(|under| Differs {
+                field: format!("{key}.{}", under.field),
+                ..under
+            }));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -207,14 +338,13 @@ mod tests {
             said(json!({ "type": "flattened" })),
             said(json!({ "type": "scaled_float", "scaling_factor": 100 })),
         );
-        let keys = |path: &str| path.split('.').map(str::to_string).collect::<Vec<_>>();
         let mapped: Mapped = [
-            (keys("url.full"), &wildcard),
-            (keys("url.path"), &longer),
-            (keys("hits"), &nested),
-            (keys("labels"), &flattened),
-            (keys("attrs"), &any),
-            (keys("price"), &scaled),
+            ("url.full", &wildcard),
+            ("url.path", &longer),
+            ("hits", &nested),
+            ("labels", &flattened),
+            ("attrs", &any),
+            ("price", &scaled),
         ]
         .into_iter()
         .collect();
@@ -237,10 +367,9 @@ mod tests {
     fn a_mapping_the_type_cannot_hold_gives_way_to_the_types_own() {
         let record = st(&[("status", DataType::I64), ("message", DataType::Variant)], true);
         let (ip, text) = (json!({ "type": "ip" }), json!({ "type": "match_only_text" }));
-        let keys = |key: &str| vec![key.to_string()];
         let mapped: Mapped = [
-            (keys("status"), ip.as_object().unwrap()),
-            (keys("message"), text.as_object().unwrap()),
+            ("status", ip.as_object().unwrap()),
+            ("message", text.as_object().unwrap()),
         ]
         .into_iter()
         .collect();
@@ -312,6 +441,100 @@ mod tests {
         assert_eq!(
             refusal(&DataType::Bool, &said(json!({ "index": false }))).unwrap(),
             "an Elasticsearch mapping names its `type`"
+        );
+    }
+
+    fn properties(v: Value) -> Properties {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn a_data_stream_maps_a_dotted_key_as_objects_and_its_time_as_a_date() {
+        let record = st(
+            &[
+                ("@timestamp", DataType::Str),
+                ("source.ip", DataType::Str),
+                ("source", st(&[("port", DataType::I64)], false)),
+                ("bad..key", DataType::Str),
+            ],
+            false,
+        );
+        let ip = properties(json!({ "type": "ip" }));
+        let mapped = Mapped::from([("source.ip", &ip)]);
+        assert_eq!(
+            Value::Object(data_stream(&record, &mapped).unwrap()),
+            json!({
+                "@timestamp": { "type": "date" },
+                "source": { "properties": { "ip": { "type": "ip" }, "port": { "type": "long" } } },
+            })
+        );
+    }
+
+    #[test]
+    fn a_data_stream_needs_a_time() {
+        let of = |fields: &[(&str, DataType)], open| data_stream(&st(fields, open), &Mapped::new());
+        assert!(of(&[("a", DataType::Str)], false).unwrap_err().contains("`@timestamp`"));
+        assert!(of(&[("@timestamp", DataType::Bool)], true).is_err(), "no time");
+        assert!(
+            of(&[("a", DataType::Str)], true).is_ok(),
+            "an open record may carry one"
+        );
+        assert!(of(&[("@timestamp", DataType::DateTime)], false).is_ok());
+    }
+
+    #[test]
+    fn a_field_is_added_under_its_objects_and_one_that_has_a_type_keeps_it() {
+        let mut held = properties(json!({
+            "status": { "type": "long" },
+            "user": { "properties": { "id": { "type": "keyword" } } },
+        }));
+        let wanted = properties(json!({
+            "status": { "type": "keyword" },
+            "user": { "properties": { "id": { "type": "long" }, "name": { "type": "text" } } },
+            "host": { "type": "keyword" },
+        }));
+        assert_eq!(
+            Value::Object(add_missing(&mut held, &wanted)),
+            json!({ "user": { "properties": { "name": { "type": "text" } } }, "host": { "type": "keyword" } })
+        );
+        assert_eq!(
+            Value::Object(held.clone()),
+            json!({
+                "status": { "type": "long" },
+                "user": { "properties": { "id": { "type": "keyword" }, "name": { "type": "text" } } },
+                "host": { "type": "keyword" },
+            })
+        );
+        assert!(add_missing(&mut held, &wanted).is_empty(), "nothing is added twice");
+
+        let differs = |field: &str, held: &str, wanted: &str| Differs {
+            field: field.into(),
+            held: held.into(),
+            wanted: wanted.into(),
+        };
+        assert_eq!(
+            differing(&held, &wanted),
+            [
+                differs("status", "long", "keyword"),
+                differs("user.id", "keyword", "long")
+            ]
+        );
+    }
+
+    #[test]
+    fn the_fields_two_mappings_share_keep_the_types_of_the_first() {
+        let held = properties(json!({
+            "status": { "type": "long" },
+            "user": { "properties": { "id": { "type": "keyword" }, "other": { "type": "keyword" } } },
+            "other": { "type": "keyword" },
+        }));
+        let wanted = properties(json!({
+            "status": { "type": "keyword" },
+            "user": { "properties": { "id": { "type": "long" } } },
+        }));
+        assert_eq!(
+            Value::Object(shared(&held, &wanted)),
+            json!({ "status": { "type": "long" }, "user": { "properties": { "id": { "type": "keyword" } } } })
         );
     }
 }

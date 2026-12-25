@@ -39,7 +39,8 @@ use crate::harness::destination::{self, Taken, send_and_wait};
 use crate::harness::docker::{Container, Scratch, container_logs, share};
 use crate::harness::fake;
 use crate::harness::fuzz::{self, Coverage, Rng};
-use crate::harness::receiver::{commit, free_loopback};
+use crate::harness::port::free_loopback;
+use crate::harness::receiver::commit;
 use crate::otlp_destination_tests::{carried, documents, post, receiver};
 use crate::otlp_receiver_fuzz::{Gen, pb_export, random_export};
 
