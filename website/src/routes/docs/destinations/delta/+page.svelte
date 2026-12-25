@@ -42,7 +42,7 @@
     00000000000000000000.json                 the table, created
     00000000000000000001.json                 a commit: a version of the table
     …
-    00000000000000000010.checkpoint.parquet   the table's whole state at version 10
+    00000000000000000100.checkpoint.parquet   the table's whole state at version 100
     _last_checkpoint
   host=web-1/
     5f0c…e1.parquet
@@ -198,7 +198,7 @@
     old log entries and orphan files, and stops compacting small files.
   </p>
   <p>
-    Smeltr writes a checkpoint every 10 commits by default. Set
+    Smeltr writes a checkpoint every 100 commits by default. Set
     <code>delta.checkpointInterval</code> on the table to change this interval. Smeltr writes
     checkpoints even when <code>maintainTable</code> is off.
   </p>
@@ -212,6 +212,7 @@
     maintenance in the background while it has the table open:
   </p>
   <ul>
+    <li>Every minute, it writes a checkpoint if one is due.</li>
     <li>Every hour, it checks for old log entries to delete and small files to compact.</li>
     <li>Once a day, it also checks for orphan files and unused sidecar files to delete.</li>
   </ul>
