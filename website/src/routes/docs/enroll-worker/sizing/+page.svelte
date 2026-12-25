@@ -2,6 +2,7 @@
   import GuideLayout from '#lib/components/GuideLayout.svelte';
   import Prose from '#lib/components/Prose.svelte';
   import data from '#lib/worker-sizing.json';
+  import weights from '#lib/worker-weights.json';
 
   const sections = [
     { id: 'memory', title: 'Memory' },
@@ -75,7 +76,7 @@
           <tr>
             <td>{p.part}</td>
             <td><Prose text={p.least} /></td>
-            <td>{p.most ?? ''}</td>
+            <td><Prose text={p.most ?? ''} /></td>
             <td><Prose text={p.each} /></td>
             <td><Prose text={p.what} /></td>
           </tr>
@@ -114,6 +115,49 @@
     <code>smeltr_memory_peak_bytes</code> shows how much of the columnar budget batches have needed. A
     peak well under the budget means the budget can come down.
   </p>
+
+  <h3 id="share-memory">Change how memory is shared</h3>
+  <p>
+    Change a weight when one part of a worker runs short of memory while another has room. To see
+    how much each part uses, select the worker on Status and open <strong>Memory by part</strong>.
+  </p>
+  <ul>
+    <li><code>worker.runtime.sources_weight</code> for sources</li>
+    <li><code>worker.runtime.destinations_weight</code> for destinations</li>
+    <li><code>worker.runtime.maintenance_weight</code> for table maintenance</li>
+  </ul>
+  <p>
+    Raise a weight to give that part more memory. The other parts then get less. By default, sources
+    have a weight of 1, destinations 2 and table maintenance 3. These weights apply however many
+    sources and destinations the worker runs. A part that the worker does not run gets no memory.
+  </p>
+  <p>
+    Kafka sources never use more than the limit in the table above. The worker's other sources share
+    the rest of the sources' memory. If the worker has no other sources, destinations and table
+    maintenance share the rest.
+  </p>
+  <p>
+    This table shows the memory each part can use beyond its minimum. The example worker may use 16
+    GiB and 16 cores, and runs one HTTP receiver and one Delta destination with maintain table on.
+  </p>
+  <div class="table-scroll">
+    <table>
+      <thead
+        ><tr><th>Weights</th><th>Sources</th><th>Destinations</th><th>Table maintenance</th></tr
+        ></thead
+      >
+      <tbody>
+        {#each weights as w (w.weights)}
+          <tr
+            ><td><Prose text={w.weights} /></td><td>{w.sources}</td><td>{w.destinations}</td><td
+              >{w.maintenance}</td
+            ></tr
+          >
+        {/each}
+      </tbody>
+    </table>
+  </div>
+  <p>Give every worker in a worker group the same weights. Restart a worker to apply a change.</p>
 
   <h2 id="cpu">CPU</h2>
   <p>
