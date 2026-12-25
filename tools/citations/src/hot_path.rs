@@ -26,6 +26,10 @@ const ALLOWED: &[(&str, &str)] = &[
     ("src/heartbeat.rs", "one message per heartbeat"),
     ("src/releases.rs", "the release fixtures, a test-only module"),
     (
+        "src/delta_read_back.rs",
+        "the Delta fuzzer's reader, a test-only module",
+    ),
+    (
         "src/iceberg_read_back.rs",
         "the Iceberg fuzzers' reader, a test-only module",
     ),

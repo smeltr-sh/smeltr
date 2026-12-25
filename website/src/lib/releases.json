@@ -31,8 +31,8 @@
             "prs": [1592, 1799]
           },
           {
-            "text": "If you query Iceberg snapshots older than five days, review your retention settings before upgrading. Smeltr now checks every hour for old snapshots to expire. Once a snapshot expires, you can no longer query the table as it was at that snapshot. Smeltr can also delete data files that only expired snapshots used. To keep more than five days, set `history.expire.max-snapshot-age-ms` on the table to a longer time, in milliseconds. To keep every snapshot, set `gc.enabled` to `false` on the table.",
-            "prs": [1618]
+            "text": "If you query older Iceberg snapshots, review your retention settings before upgrading. Smeltr now checks every hour for old snapshots to expire. By default, each branch keeps five days of snapshots, up to its newest 10,000. Once a snapshot expires, you can no longer query the table as it was at that snapshot. Smeltr can also delete data files that only expired snapshots used. To choose how long to keep them, whatever their number, set `history.expire.max-snapshot-age-ms` on the table, in milliseconds. To keep every snapshot, set `gc.enabled` to `false` on the table.",
+            "prs": [1618, 1894]
           },
           {
             "text": "Iceberg and Delta tables that keep other files under their locations: after the upgrade, the destination deletes any file there that the table does not use. An Iceberg table's file must be older than 3 days first. A Delta table's must be older than `delta.deletedFileRetentionDuration`, 7 days by default. Before you upgrade, move such files elsewhere, or turn maintain table off.",
@@ -269,8 +269,8 @@
             "prs": [1724]
           },
           {
-            "text": "Smeltr now checks every hour for old Iceberg snapshots to expire. It follows the table's `history.expire.*` settings. By default, it keeps five days of snapshot history, and always the newest snapshot. Before, snapshots stayed until another engine expired them.",
-            "prs": [1618]
+            "text": "Smeltr now checks every hour for old Iceberg snapshots to expire. It follows the table's `history.expire.*` settings. By default, each branch keeps five days of snapshots, up to its newest 10,000, and always its newest one. Before, snapshots stayed until another engine expired them.",
+            "prs": [1618, 1894]
           },
           {
             "text": "Iceberg and Delta destinations now have a maintain table switch under Advanced. It's on by default, except for Amazon S3 Tables, which manages its own maintenance. Smeltr assigns one worker in the group to maintain each table. Turn it off if another tool maintains the table. Smeltr then stops expiring Iceberg snapshots and deleting old Delta log entries. It also stops compacting small files and removing orphan files in either kind of table.",
@@ -323,6 +323,14 @@
           {
             "text": "A Delta destination with maintain table on now checks every hour for old log entries to delete. Before, it deleted them when it wrote a checkpoint.",
             "prs": [1640]
+          },
+          {
+            "text": "The worker assigned to a Delta table now writes the table's checkpoints, one every 100 commits by default. To keep the old default, set `delta.checkpointInterval` to `10` on the table. Before, any worker that wrote to the table could write a checkpoint, every 10 commits by default. That worker's deliveries waited until the checkpoint was written.",
+            "prs": [1896]
+          },
+          {
+            "text": "Delta destinations now write V2 checkpoints to a table that has the `v2Checkpoint` feature and sets `delta.checkpointPolicy` to `v2`. Before, they wrote classic checkpoints to every table. With maintain table on, they also delete the sidecar files that no checkpoint uses, once a day.",
+            "prs": [1867]
           },
           {
             "text": "Smeltr can now write to required Iceberg columns and non-nullable Delta columns. Previously, these columns could prevent the destination from starting. If an individual record supplies a null value for one of these columns, Smeltr refuses that record. Other valid records can still be written. Delta also treats empty partition values as null, so Smeltr refuses empty values in non-nullable Delta partition columns.",

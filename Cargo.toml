@@ -264,6 +264,10 @@ apache-avro = { version = "0.22", default-features = false, features = ["snappy"
 # The fuzzers read the Iceberg tables smeltr writes back through Apache Iceberg's Rust implementation, a reader smeltr
 # did not write.
 iceberg = "0.11"
+# The same for the Delta tables smeltr writes, through Delta's own Rust implementation. It turns on Arrow
+# features in the tests that smeltr does not ship with. With two of them the tests can do what smeltr cannot:
+# `chrono-tz` reads a time zone by its name, and Parquet's `brotli` reads and writes Brotli.
+delta_kernel = { version = "0.32", default-features = false, features = ["arrow-60", "default-engine-base", "test-utils"] }
 # Holds what the leader answers to the schemas the API reference gives.
 jsonschema = { version = "0.67", default-features = false }
 # The tests compress and inflate with zlib-rs, an implementation independent of `io::gzip`. Already in the graph

@@ -138,6 +138,8 @@ pub enum Maintenance {
     /// Expires what the table's retention lets go. It rewrites a partition's small files once they add up to the
     /// table's target file size.
     Hourly,
+    /// Writes a Delta table's checkpoint once one is due. The other two do too.
+    EveryMinute,
 }
 
 impl Maintenance {
@@ -146,6 +148,7 @@ impl Maintenance {
         match self {
             Maintenance::Daily => Duration::from_secs(24 * 60 * 60),
             Maintenance::Hourly => Duration::from_secs(60 * 60),
+            Maintenance::EveryMinute => MAINTENANCE_PAUSE,
         }
     }
 }
@@ -174,22 +177,15 @@ struct MaintainedTable {
 }
 
 impl MaintainedTable {
-    /// The kind of maintenance due now, counted as done now: Daily counts as Hourly too.
+    /// Returns the kind of maintenance due now, and counts it as done. A kind includes each more frequent kind, so those
+    /// count as done too.
     fn due(&mut self) -> Option<Maintenance> {
-        let due = |maintenance: Maintenance| {
-            self.done
-                .get(&maintenance)
-                .is_none_or(|at| at.elapsed() >= maintenance.every())
-        };
-        let maintenance = [Maintenance::Daily, Maintenance::Hourly]
-            .into_iter()
-            .find(|&m| due(m))?;
+        let kinds = [Maintenance::Daily, Maintenance::Hourly, Maintenance::EveryMinute];
+        let due = |kind: &Maintenance| self.done.get(kind).is_none_or(|at| at.elapsed() >= kind.every());
+        let first = kinds.iter().position(due)?;
         let now = Instant::now();
-        self.done.insert(Maintenance::Hourly, now);
-        if maintenance == Maintenance::Daily {
-            self.done.insert(Maintenance::Daily, now);
-        }
-        Some(maintenance)
+        self.done.extend(kinds[first..].iter().map(|&kind| (kind, now)));
+        Some(kinds[first])
     }
 }
 
@@ -1098,7 +1094,7 @@ mod tests {
     }
 
     #[test]
-    fn the_assigned_worker_maintains_a_table_daily_then_hourly_while_a_committer_has_it_open() {
+    fn the_assigned_worker_maintains_a_table_daily_hourly_and_every_minute_while_a_committer_has_it_open() {
         let (keeper, runs) = noted();
         let listed = Listed::new(table("s3://b/maintained"), keeper);
         let (other, others) = noted();
@@ -1111,7 +1107,7 @@ mod tests {
         assert_eq!(
             *runs.lock(),
             [Maintenance::Daily],
-            "a daily run counts as an hourly run"
+            "a daily run counts as the more frequent ones"
         );
         let ago = |maintenance: Maintenance| Instant::now().checked_sub(maintenance.every()).unwrap();
         let backdate = |maintenance: Maintenance| {
@@ -1131,11 +1127,14 @@ mod tests {
             *runs.lock(),
             [Maintenance::Daily, Maintenance::Hourly, Maintenance::Daily]
         );
+        backdate(Maintenance::EveryMinute);
+        maintain_assigned(&crate::memory_bank::ample());
+        assert_eq!(runs.lock().last(), Some(&Maintenance::EveryMinute));
         assert!(others.lock().is_empty(), "a table assigned to another worker");
         drop(listed);
         backdate(Maintenance::Hourly);
         maintain_assigned(&crate::memory_bank::ample());
-        assert_eq!(runs.lock().len(), 3, "a table no committer has open");
+        assert_eq!(runs.lock().len(), 4, "a table no committer has open");
     }
 
     /// Maintenance of a table that panics, counting its runs.
