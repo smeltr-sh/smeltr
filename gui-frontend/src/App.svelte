@@ -53,6 +53,7 @@
   import AgentPanel from './AgentPanel.svelte';
   import DocsPanel from './DocsPanel.svelte';
   import { docs, docsFor, provideDocs } from './docs.svelte';
+  import { mintPipelineId } from './ids';
   import ChatIcon from './ChatIcon.svelte';
   import PersonIcon from './PersonIcon.svelte';
   import {
@@ -89,6 +90,9 @@
   }
 
   let route: Route = $state(readRoute());
+  let pipelineRoute = $derived(route.page === 'pipeline' ? route.id : '');
+  // A new pipeline has its id before its first save, so that save does not start the editor over.
+  let pipelineId = $derived(pipelineRoute === 'new' ? mintPipelineId() : pipelineRoute);
   if (typeof window !== 'undefined') {
     window.addEventListener('hashchange', () => {
       route = readRoute();
@@ -687,14 +691,17 @@
     {:else if route.page === 'pipeline'}
       {#if pages.pipeline}
         {@const PipelineEditor = pages.pipeline}
-        <PipelineEditor
-          id={route.id}
-          showJson={route.json}
-          sample={route.sample}
-          for={route.for}
-          back={route.back}
-          test={route.test}
-        />
+        {#key pipelineId}
+          <PipelineEditor
+            {pipelineId}
+            id={route.id}
+            showJson={route.json}
+            sample={route.sample}
+            for={route.for}
+            back={route.back}
+            test={route.test}
+          />
+        {/key}
       {/if}
     {:else if route.page === 'file'}
       {#if pages.file}

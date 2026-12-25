@@ -429,6 +429,34 @@ test('A1: unsaved edits stay with their pipeline when another is opened', async 
   await expect(name).toHaveValue('mine');
 });
 
+/** Holds back each answer to a request that `match` picks. `asked` resolves once the leader has answered one.
+ * `answer` lets that answer reach the page and waits for the page to take it. */
+async function holdAnswers(page: Page, match: (r: Request) => boolean) {
+  let release = () => {};
+  let reached = () => {};
+  const asked = new Promise<void>((done) => (reached = done));
+  const released = new Promise<void>((done) => (release = done));
+  await page.route('**/api/**', async (route) => {
+    if (!match(route.request())) return route.fallback();
+    const response = await route.fetch();
+    reached();
+    await released;
+    await route.fulfill({ response });
+  });
+  const answer = async () => {
+    const late = page.waitForEvent('requestfinished', match);
+    release();
+    await late;
+    await settled(page);
+  };
+  return { asked, answer };
+}
+
+const savesPipeline = (r: Request) =>
+  r.method() === 'PUT' && new URL(r.url()).pathname.includes('/pipelines/');
+const readsPipeline = (id: string) => (r: Request) =>
+  r.method() === 'GET' && new URL(r.url()).pathname.endsWith(`/pipelines/${id}`);
+
 // A1, an author follows a link from a new pipeline to a saved one, and goes back before the saved one has loaded.
 test('A1: a pipeline that answers late leaves the new one gone back to as it was', async ({
   admin,
@@ -440,25 +468,12 @@ test('A1: a pipeline that answers late leaves the new one gone back to as it was
   const name = admin.getByRole('textbox', { name: 'pipeline name' });
   await name.fill('mine');
 
-  let answer = () => {};
-  let read = () => {};
-  const held = new Promise<void>((done) => (read = done));
-  const back = new Promise<void>((done) => (answer = done));
-  const tidy = /\/pipelines\/tidy(\?|$)/;
-  await admin.route(tidy, async (route) => {
-    const response = await route.fetch();
-    read();
-    await back;
-    await route.fulfill({ response });
-  });
+  const { asked, answer } = await holdAnswers(admin, readsPipeline('tidy'));
   await goto(admin, leader, '#/build/pipelines/tidy');
-  await held;
+  await asked;
   await admin.goBack();
   await expect(name).toHaveValue('mine');
-  const late = admin.waitForEvent('requestfinished', (r) => tidy.test(r.url()));
-  answer();
-  await late;
-  await settled(admin);
+  await answer();
   await expect(name).toHaveValue('mine');
 
   // Saving "mine" adds a pipeline and does not overwrite "tidy".
@@ -485,31 +500,113 @@ for (const json of [false, true])
     await name.fill('mine');
     if (json) await admin.getByRole('button', { name: 'Raw JSON' }).click();
 
-    let answer = () => {};
-    let saved = () => {};
-    const held = new Promise<void>((done) => (saved = done));
-    const opened = new Promise<void>((done) => (answer = done));
-    const save = (r: Request) =>
-      r.method() === 'PUT' && new URL(r.url()).pathname.includes('/pipelines/');
-    await admin.route('**/pipelines/*', async (route) => {
-      if (!save(route.request())) return route.fallback();
-      const response = await route.fetch();
-      saved();
-      await opened;
-      await route.fulfill({ response });
-    });
+    const { asked, answer } = await holdAnswers(admin, savesPipeline);
     await admin.getByRole('button', { name: 'Save', exact: true }).click();
-    await held;
+    await asked;
     await goto(admin, leader, '#/build/pipelines/tidy');
     await expect(name).toHaveValue('tidy');
     await name.fill('edited since');
-    const late = admin.waitForEvent('requestfinished', save);
-    answer();
-    await late;
-    await settled(admin);
+    await answer();
     await expect(admin).toHaveURL(/#\/build\/pipelines\/tidy$/);
     await expect(name).toHaveValue('edited since');
   });
+
+// A1, an author saves, types more, and opens another pipeline before the save answers: what they typed is still there
+// when they come back.
+for (const id of ['mine', 'new'])
+  test(`A1: what is typed after saving ${id === 'new' ? 'a new' : 'a'} pipeline is kept when another is opened`, async ({
+    admin,
+    api,
+    leader,
+  }) => {
+    await api.put(`/api/areas/shared/pipelines/tidy${ON}`, { id: 'tidy', name: 'tidy', steps: [] });
+    await api.put(`/api/areas/shared/pipelines/mine${ON}`, { id: 'mine', name: 'mine', steps: [] });
+    await goto(admin, leader, `#/build/pipelines/${id}`);
+    const name = admin.getByRole('textbox', { name: 'pipeline name' });
+    await settled(admin);
+    await name.fill('saved');
+    const { asked, answer } = await holdAnswers(admin, savesPipeline);
+    await admin.getByRole('button', { name: 'Save', exact: true }).click();
+    await asked;
+    await name.fill('typed since');
+    await goto(admin, leader, '#/build/pipelines/tidy');
+    await expect(name).toHaveValue('tidy');
+    await answer();
+
+    const { pipelines } = await api.get(`/api/areas/shared/pipelines${ON}`);
+    const saved = pipelines.find((p: { name: string }) => p.name === 'saved');
+    await goto(admin, leader, `#/build/pipelines/${saved.id}`);
+    await expect(name).toHaveValue('typed since');
+    await expect(admin.getByText('while your edits were waiting')).toHaveCount(0);
+  });
+
+// A1, an author's save is refused because the branch moved, and they open another pipeline.
+test('A1: a refused save is not shown over the next pipeline', async ({ admin, api, leader }) => {
+  for (const id of ['mine', 'tidy'])
+    await api.put(`/api/areas/shared/pipelines/${id}${ON}`, { id, name: id, steps: [] });
+  await goto(admin, leader, '#/build/pipelines/mine');
+  const name = admin.getByRole('textbox', { name: 'pipeline name' });
+  await expect(name).toHaveValue('mine');
+  await settled(admin);
+  await name.fill('edited');
+  await api.put(`/api/areas/shared/pipelines/mine${ON}`, { id: 'mine', name: 'theirs', steps: [] });
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  const refused = admin.getByText('This branch moved while you were editing.');
+  await expect(refused).toBeVisible();
+  await goto(admin, leader, '#/build/pipelines/tidy');
+  await expect(name).toHaveValue('tidy');
+  await expect(refused).toHaveCount(0);
+});
+
+// A1, an author goes from a called pipeline to the pipeline that calls it. While the caller loads, the page already
+// shows its name.
+test('A1: a caller opened from the pipeline it calls shows its own name and runs', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  await api.put(`/api/areas/shared/pipelines/p1${ON}`, { id: 'p1', name: 'called', steps: [] });
+  await api.put(`/api/areas/shared/pipelines/p2${ON}`, {
+    id: 'p2',
+    name: 'calls',
+    steps: [{ type: 'call', id: 'c1', pipeline: 'p1' }],
+  });
+  await goto(admin, leader, '#/build/pipelines/p1');
+  const name = admin.getByRole('textbox', { name: 'pipeline name' });
+  await expect(name).toHaveValue('called');
+  await settled(admin);
+  const { asked, answer } = await holdAnswers(admin, readsPipeline('p2'));
+  await goto(admin, leader, '#/build/pipelines/p2');
+  await asked;
+  await expect(admin.getByText('called', { exact: true })).toHaveCount(0);
+  await answer();
+  await expect(name).toHaveValue('calls');
+  await expect(admin.locator('.builder').getByText('called', { exact: true })).toBeVisible();
+  await expect(admin.getByText('Load failed')).toHaveCount(0);
+});
+
+// A1, an author undoes a pipeline's changes and opens another before the undo answers: they stay on the one they
+// opened.
+test('A1: an undo that answers late leaves the pipeline opened since on screen', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  for (const id of ['mine', 'tidy'])
+    await api.put(`/api/areas/shared/pipelines/${id}${ON}`, { id, name: id, steps: [] });
+  await goto(admin, leader, '#/build/pipelines/mine');
+  await settled(admin);
+  const { asked, answer } = await holdAnswers(admin, (r) => r.url().includes('/undo?'));
+  await admin.getByRole('button', { name: 'Undo changes' }).click();
+  await admin.getByRole('dialog').getByRole('button', { name: 'Undo changes' }).click();
+  await asked;
+  await goto(admin, leader, '#/build/pipelines/tidy');
+  const name = admin.getByRole('textbox', { name: 'pipeline name' });
+  await expect(name).toHaveValue('tidy');
+  await answer();
+  await expect(admin).toHaveURL(/#\/build\/pipelines\/tidy$/);
+  await expect(name).toHaveValue('tidy');
+});
 
 // A1, a viewer: they capture a source feeding a pipeline from its editor's sample menu and run the pipeline over it,
 // unsaved; the menu offers it again after a reload.
