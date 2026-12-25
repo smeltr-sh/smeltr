@@ -770,6 +770,7 @@ fn run(s3: &str, trino: Option<&str>, seed: u64, case: &Case) -> Seen {
             maintain_table: case.maintain_table,
             sorted_file_cluster_bytes: None,
         },
+        listed: Default::default(),
     };
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([
