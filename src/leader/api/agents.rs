@@ -291,12 +291,8 @@ pub async fn put_settings(
     if by_agent.is_some() && request.sites.is_some() {
         return refuse(StatusCode::FORBIDDEN, NO_AGENT_LISTS);
     }
-    write_settings(&auth, &actor, request).await.into_response()
-}
-
-async fn write_settings(auth: &Auth, actor: &Actor, request: PutSettings) -> Envelope<AgentSettings> {
-    let refused = write(auth, actor, request).await.err();
-    answer(auth, refused).await
+    let refused = write(&auth, &actor, request).await.err();
+    answer(&auth, refused).await.into_response()
 }
 
 async fn write(auth: &Auth, actor: &Actor, request: PutSettings) -> Result<(), Refusal> {
@@ -334,7 +330,7 @@ async fn write(auth: &Auth, actor: &Actor, request: PutSettings) -> Result<(), R
         ));
     }
 
-    let _one_at_a_time = auth.settings_writes.lock().await;
+    let _one_at_a_time = auth.chats.settings_writes.lock().await;
     let store = auth.store.clone();
     let was = blocking(move || Settings::read(store.as_ref())).await?;
     let key = SecretSave::sent(

@@ -323,7 +323,7 @@ impl Drop for Cleared<'_> {
 }
 
 /// `settings_writes`, saying so when it has to wait: an order writes only once issued, under the lock every
-/// change to the settings takes.
+/// change to the certificate settings takes.
 async fn settings_writes<'a>(auth: &'a Auth, progress: &acme::Progress) -> tokio::sync::MutexGuard<'a, ()> {
     match auth.settings_writes.try_lock() {
         Ok(held) => held,
