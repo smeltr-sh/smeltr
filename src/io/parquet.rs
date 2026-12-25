@@ -1615,7 +1615,8 @@ pub(crate) fn page_codec_bytes(props: &WriterProperties) -> usize {
     fixed + for_each_byte * page_bytes(props).min(WINDOW)
 }
 
-/// The most bytes a page of a file written with `props` holds, whether of values or of a dictionary.
+/// The limit on the bytes of a page of a file written with `props`, whether the page holds values or a dictionary. The
+/// writer does not split a value, so a value longer than the limit makes a longer page.
 fn page_bytes(props: &WriterProperties) -> usize {
     (props.data_page_size_limit()).max(props.dictionary_page_size_limit())
 }

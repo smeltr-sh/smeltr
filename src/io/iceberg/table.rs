@@ -478,8 +478,8 @@ impl WriteSettings {
         };
         let mut options = parquet::properties(codec)
             .set_statistics_truncate_length(manifest::statistics_length(properties))
-            // Neither a page nor a dictionary is larger than its row group, and zstd's memory is counted for the larger
-            // of the two.
+            // Neither a page nor a dictionary is larger than its row group, and the memory of zstd and of Brotli is
+            // counted for the larger of the two.
             .set_data_page_size_limit(page_bytes.min(row_group_bytes))
             .set_data_page_row_count_limit(page_rows)
             // The writer ends a page only between the batches in which it writes a column.
