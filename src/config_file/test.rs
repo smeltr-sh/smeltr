@@ -34,7 +34,7 @@ use crate::heartbeat::{CaptureBatch, CaptureColumn, CapturedRow};
 pub const TESTS_DIR: &str = "tests";
 
 /// A sample, what it is run through, and the rows and fields of the run the test checks, as the preview showed them.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TestDto {
     /// Stable across renames. The filename is its slug.
@@ -59,7 +59,7 @@ pub struct TestDto {
 }
 
 /// Which row of a run a test's table row is, and how it was made.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Shown {
     /// The row as the records grid numbers it: a pipeline test's output row, or an end-to-end test's record of the
@@ -75,7 +75,7 @@ pub struct Shown {
 
 /// One document a run made on a checked row, cut down to the test's fields, or the row making none: what a test
 /// compares, and what a difference shows of either side.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Outcome {
     row: usize,
@@ -88,7 +88,7 @@ pub struct Outcome {
 
 /// Where a document went: the pipeline that made it, the route that carried it and the destinations it reached, by
 /// their names -- never the runtime ids those name, which shift when a destination is added or removed.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Sent {
     pub(crate) pipeline: String,
@@ -185,7 +185,7 @@ fn leaves_of(value: &Value, path: &mut String, into: &mut Map<String, Value>) {
 
 /// What locking a test asks for: a [`TestDto`] without what the run made. The leader makes that itself
 /// ([`Lock::locked`]) from the same run a test run compares, so a test passes the moment it is locked.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Lock {
     pub name: String,
@@ -285,7 +285,7 @@ fn first_seen<T: PartialEq>(items: impl IntoIterator<Item = T>) -> Vec<T> {
 }
 
 /// What a library listing shows: everything but the outcomes.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TestSummary {
     pub id: String,
@@ -372,7 +372,7 @@ impl TestDto {
 /// Where a run first stopped matching what a test locked: on a checked row, what the test expects and what the run
 /// made, one document at a time. Either side is `None` past its own end -- an end-to-end row whose record now goes
 /// through more routes, or fewer, and a pipeline row the run no longer reaches.
-#[derive(Clone, Debug, Serialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, PartialEq, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Difference {
     pub row: usize,
@@ -389,7 +389,7 @@ pub struct Difference {
 
 /// A value that differs from what a test locked, by its path in the document. An array is followed into its elements,
 /// and an element's own members, so a long array names only the elements that differ.
-#[derive(Clone, Debug, Serialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, PartialEq, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct FieldDifference {
     path: String,
@@ -401,7 +401,7 @@ struct FieldDifference {
 }
 
 /// A field the run types otherwise than the test locked it.
-#[derive(Clone, Debug, Serialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, PartialEq, schemars::JsonSchema)]
 pub struct Retyped {
     pub field: String,
     pub locked: String,
@@ -409,7 +409,7 @@ pub struct Retyped {
 }
 
 /// What a run made of a test.
-#[derive(Clone, Debug, Serialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, PartialEq, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Verdict {
     pub passed: bool,
@@ -428,7 +428,7 @@ pub struct Verdict {
 }
 
 /// How many records a test's sample held when it was locked, and how many it holds now.
-#[derive(Clone, Debug, Serialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, PartialEq, schemars::JsonSchema)]
 pub struct RowsIn {
     pub locked: usize,
     pub now: usize,

@@ -5,7 +5,7 @@
 //! add. The bug this is written against is a route merged after the layer that was supposed to gate it, which is
 //! invisible to anything but the whole thing.
 
-use crate::harness::receiver::free_loopback;
+use crate::harness::port::free_loopback;
 use crate::harness::routes;
 use smeltr::sync::Mutex;
 use std::io::BufRead;
@@ -2447,6 +2447,25 @@ fn a_refused_sign_in_records_a_bounded_subject() {
     assert!(refused.iter().all(|line| line["address"] == "127.0.0.1"), "{refused:?}");
 }
 
+/// A script that misspells a field of a preset request hears of it, and nothing it sent is kept.
+#[test]
+fn a_misspelled_preset_field_is_refused() {
+    let leader = start("misspelled-preset");
+    let op = operator(&leader);
+    let path = "/api/areas/default/sources/events/preset";
+    for (body, wrong) in [
+        (serde_json::json!({ "row": "fast" }), "row"),
+        (serde_json::json!({ "rows": "fast", "sender": "quiet" }), "sender"),
+    ] {
+        let (status, answer) = leader.put_as(&op, path, body);
+        assert_eq!(status, 422, "{answer}");
+        let message = answer["errors"][0]["message"].as_str().unwrap();
+        assert!(message.contains(&format!("unknown field `{wrong}`")), "{message}");
+    }
+    let kept = leader.get_as(&op.session, "/api/areas/default/sources/events/past").1;
+    assert_eq!(kept["preset"], "balanced", "{kept}");
+}
+
 /// An origin carrying a path or a query can never equal what a browser sends, so accepting it would leave every
 /// login refused with nothing saying why.
 #[test]
@@ -3026,6 +3045,46 @@ fn deleting_a_missing_role_is_recorded_as_refused() {
         (delete["subject"].as_str(), delete["outcome"].as_str()),
         ("nobody", "refused")
     );
+}
+
+/// A map color is kept for a worker group on any branch and for `shared`. An id that is neither is refused, and so is a
+/// number that is not on the color wheel, so a script is not told that a mistake worked.
+#[test]
+fn a_map_color_needs_a_worker_group_and_a_number_on_the_wheel() {
+    let leader = start("wrong-hue");
+    let op = operator(&leader);
+    let set = |id: &str, hue: i64| {
+        let path = format!("/api/worker-groups/{id}/hue");
+        leader.put_as(&op, &path, serde_json::json!({ "hue": hue }))
+    };
+    let create = |id: &str, hue: i64| {
+        let group = serde_json::json!({ "id": id, "name": id, "hue": hue });
+        leader.post_as(&op, "/api/worker-groups?branch=work", group)
+    };
+    let (status, answer) = create("east", 359);
+    assert_eq!(status, 200, "{answer}");
+    for id in ["default", "east", "shared"] {
+        let (status, answer) = set(id, 0);
+        assert_eq!(status, 200, "{id}: {answer}");
+    }
+    let (status, answer) = set("esat", 0);
+    assert_eq!(status, 404, "{answer}");
+    assert_eq!(
+        answer["errors"][0]["message"],
+        "there is no worker group esat on any branch"
+    );
+    for hue in [-1, 360, 70_000] {
+        for (status, answer) in [set("east", hue), create("west", hue)] {
+            assert_eq!(status, 422, "{answer}");
+            assert_eq!(
+                answer["errors"][0]["message"],
+                format!("hue is {hue}; send a number from 0 to 359")
+            );
+        }
+    }
+    let (_, listed) = leader.get_as(&op.session, "/api/worker-groups?branch=work");
+    let east = listed["groups"].as_array().unwrap().iter().find(|g| g["id"] == "east");
+    assert_eq!(east.unwrap()["hue"], 0);
 }
 
 /// A key holds what its account's roles give, and nothing it does not.
@@ -5645,22 +5704,6 @@ fn the_references_examples_are_what_a_leader_answers() {
             "kind": "supplied", "name": "collector", "certificate": certificate, "privateKey": private_key,
         }),
     );
-    let steps = json!([
-        { "id": "name", "type": "code", "body": "field: str = _raw; type: str = \"str\";" },
-    ]);
-    let archive = json!({
-        "id": "archive", "type": "kafka", "brokers": "kafka.example.org:9092", "defaultTopic": "archive",
-    });
-    let all = json!({
-        "id": "all", "source": "events", "condition": null, "pipeline": "parse", "deliver": [{ "to": ["archive"] }],
-    });
-    let config = json!({
-        "version": 6,
-        "sources": [{ "id": "events", "type": "metrics", "bucketSeconds": 10 }],
-        "destinations": [archive],
-        "pipelines": [{ "id": "parse", "name": "Parse", "steps": steps }],
-        "routes": [all],
-    });
     let chosen = "a long enough password";
     let filled = |path: &str, body: &Value| -> Value {
         let body = match path {
@@ -5675,7 +5718,6 @@ fn the_references_examples_are_what_a_leader_answers() {
         for (placeholder, real) in [
             ("CERTIFICATE_PEM", stands(&certificate)),
             ("KEY_PEM", stands(&private_key)),
-            ("CONFIG_JSON", stands(&config.to_string())),
             ("REV", stands(&commit)),
         ] {
             body = body.replace(&stands(placeholder), &real);

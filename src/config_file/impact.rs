@@ -19,7 +19,7 @@ use super::dto::{
 use super::links::Links;
 
 /// Everything `after` reaches, and why.
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Impact {
     /// Sorted by id, so two callers comparing the same change agree on the order.
@@ -33,7 +33,7 @@ pub struct Impact {
 }
 
 /// One pipeline or route a change reaches, and every reason it was: reached by two paths at once, it keeps both.
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Reached {
     pub id: String,
@@ -42,7 +42,7 @@ pub struct Reached {
 }
 
 /// Why a change reaches a pipeline or route.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Reason {
     /// The object's own definition changed.

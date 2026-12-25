@@ -8,7 +8,7 @@ use crate::plan::fields::SourceMeta;
 use serde::{Deserialize, Serialize};
 
 /// The KMS key an S3 destination's objects are encrypted under.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct KmsKeyDto {
     /// Absent leaves the bucket's default encryption.
@@ -176,7 +176,7 @@ impl S3AccessDto {
 }
 
 /// S3's notifications on an SQS queue.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SqsDto {
     /// The queue's own URL, which names its region and account.

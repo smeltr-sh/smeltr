@@ -27,7 +27,7 @@ use crate::plan::tree;
 use crate::schema::Schema;
 use axum::http::StatusCode;
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 pub struct PreviewRequest {
     /// A single-file `config_file` JSON document.
     pub config: String,
@@ -75,7 +75,7 @@ pub struct PreviewRequest {
 }
 
 /// The fields and rows on screen: what a saved sample keeps of the output.
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 pub struct ShownCut {
     /// Leaf names, as the records grid names its columns. `None` keeps every field the rows hold.
     #[serde(default)]
@@ -85,7 +85,7 @@ pub struct ShownCut {
 }
 
 /// A capture filter's text, and the destination, by its id, it would run at.
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 pub struct CaptureFilterRequest {
     text: String,
     destination: String,
@@ -93,13 +93,13 @@ pub struct CaptureFilterRequest {
 
 /// The routes delivering to a destination a capture filter there passes over, each with why: it does not compile
 /// against that route's output (`runtime`). `reads` is how many it runs on.
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 struct CaptureFilterCheck {
     reads: usize,
     skips: Vec<RouteSkip>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 struct RouteSkip {
     /// The route's name (`LoadedSystem::route_names`).
     route: String,
@@ -108,7 +108,7 @@ struct RouteSkip {
 
 /// A `.` an author has just typed: the expression's text, the dot's byte offset in it, and where the expression sits,
 /// which decides what its names read.
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 pub struct AfterDotRequest {
     text: String,
     dot: usize,
@@ -116,7 +116,7 @@ pub struct AfterDotRequest {
 }
 
 /// Where an expression sits: its names read the record as it is there.
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum DotAt {
     /// At the start of a step of the request's pipeline, by the step's id.
@@ -131,7 +131,7 @@ enum DotAt {
 
 /// What may follow a `.`: the type of what it follows where it sits, as the engine spells it, an object's fields, and
 /// each function a call there may name. `ty` is absent where it does not resolve.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 struct AfterDot {
     #[serde(skip_serializing_if = "Option::is_none")]
     ty: Option<String>,
@@ -141,7 +141,7 @@ struct AfterDot {
 
 /// A field a schema the pipeline produces types otherwise than the rows hold it: what its warning says, the field's
 /// path, and the type the schemas agree on, which a declaration of it can take.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 struct SchemaFix {
     message: String,
     path: String,
@@ -149,7 +149,7 @@ struct SchemaFix {
     pub(crate) ty: config_file::DataTypeDto,
 }
 
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 pub struct Preview {
     pub stage: Option<&'static str>,
     /// Every pipeline name in the config, even on a compile failure.
@@ -183,6 +183,9 @@ pub struct Preview {
     /// The fields the rows show to be worth a bloom filter (`bloom_filter_fields`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bloom_filters: Vec<String>,
+    /// The fields with a value in the rows that is too long to search in Elasticsearch (`find_long_text`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub long_text: Vec<String>,
     /// The answer to `PreviewRequest::after_dot`. Absent where the dot follows no value: it is in a string, a comment
     /// or a number.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -200,14 +203,14 @@ pub struct Preview {
 
 /// The record by its compiled types alone, and with the sample's output filling what only a row knows. `sampled` is
 /// absent with no sample.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct DictionaryOut {
     compiled: Dictionary,
     pub sampled: Option<Dictionary>,
 }
 
 /// One record type, as its fields with their types spelled, and as an Elasticsearch mapping.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct Dictionary {
     pub fields: Vec<(String, String)>,
     elasticsearch: serde_json::Value,
@@ -225,7 +228,7 @@ impl Dictionary {
 
 /// One parser step's fields, in the order they were bound: declared first, then discovered in the order the rows
 /// introduced them.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct ParserOut {
     fields: Vec<FieldOut>,
@@ -233,7 +236,7 @@ struct ParserOut {
 
 /// One field the parse produced. `present` of `rows` is coverage; `kinds` is what the rows disagreed about, and is
 /// why `suggested` is what it is.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct FieldOut {
     name: String,
@@ -308,7 +311,7 @@ impl Preview {
     }
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct RowOut {
     pub row: u32,
     /// `None` when the row did not survive the pipeline.
@@ -323,7 +326,7 @@ pub struct RowOut {
     pub dropped_by: Option<String>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct ExceptionOut {
     /// The answer the exception's kind takes: `ignore`, `tag`, `drop`, `deliver` or `block`.
     pub(crate) answer: &'static str,
@@ -344,7 +347,7 @@ pub struct ExceptionOut {
 // out, with no source identity and no delivery. Routing selects on a source, so this one needs the source the
 // records stand for, named by the sample or else by the request, and that one must not have it.
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 pub struct RoutePreviewRequest {
     /// A whole-bundle `config_file` JSON document: sources, destinations, routes and pipelines.
     pub config: String,
@@ -361,7 +364,7 @@ pub struct RoutePreviewRequest {
     pub test: Option<String>,
 }
 
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 pub struct RoutePreview {
     /// The pipeline each route dispatches to, by route index. A `RouteConfig` has no name of its own, and what a
     /// reader needs of a matched route is where it sent the row.
@@ -386,7 +389,7 @@ pub struct RoutePreview {
     pub verdict: Option<config_file::Verdict>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct RoutePreviewRow {
     row: usize,
     /// Every route whose condition selected this record.
@@ -398,7 +401,7 @@ pub struct RoutePreviewRow {
     refused: Option<String>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct RoutePreviewThrough {
     route: usize,
     /// What this route made of the record. More than one when the pipeline unrolls an array; none when it was
@@ -409,13 +412,13 @@ pub struct RoutePreviewThrough {
     answer: &'static str,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 struct RoutePreviewException {
     kind: &'static str,
     message: String,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct RoutePreviewDocument {
     pub document: String,
     destinations: Vec<DestId>,
@@ -863,6 +866,7 @@ pub fn run_preview(
             fixes,
             missing,
             bloom_filters: vec![],
+            long_text: vec![],
         });
     }
 
@@ -1000,6 +1004,12 @@ pub fn run_preview(
     let (found, fixes, missing) = schema_warnings(produces, &plan, &sampled, first);
     warnings.extend(found.iter().map(warn));
     let bloom_filters = bloom_filter_fields(&plan, rows.iter().filter_map(|(r, _)| r.json.as_ref()));
+    let compiled = Dictionary::of(&record, &mapped);
+    let mut long_text = BTreeSet::new();
+    for row in rows.iter().filter_map(|(r, _)| r.json.as_ref()) {
+        let mapping = &compiled.elasticsearch["mappings"];
+        find_long_text(row, mapping, &mut Vec::new(), &mapped, &mut long_text);
+    }
     let unfiltered = filter.as_ref().map(|_| rows.len() as u32);
     let rows = rows
         .into_iter()
@@ -1011,7 +1021,7 @@ pub fn run_preview(
         after_dot: None,
         capture_filter: None,
         dictionary: req.dictionary.then(|| DictionaryOut {
-            compiled: Dictionary::of(&record, &mapped),
+            compiled,
             sampled: Some(Dictionary::of(&sampled, &mapped)),
         }),
         rows,
@@ -1023,6 +1033,7 @@ pub fn run_preview(
         fixes,
         missing,
         bloom_filters,
+        long_text: long_text.into_iter().collect(),
         as_sample,
         verdict,
     })
@@ -1191,6 +1202,44 @@ fn bloom_filter_fields<'a>(plan: &Plan, rows: impl Iterator<Item = &'a serde_jso
         .map(|(name, _)| name)
         .filter(|name| plan::compile::column_misfit(plan, ColumnList::BloomFilters, name).is_none() && worth_one(name))
         .collect()
+}
+
+/// Adds to `found` the name of each field in `value` whose text is longer than its Elasticsearch mapping indexes.
+/// `mapping` is that mapping, and `keys` is where `value` is in the record. A field that `mapped` names is left out,
+/// because its author chose its mapping.
+fn find_long_text(
+    value: &serde_json::Value,
+    mapping: &serde_json::Value,
+    keys: &mut Vec<String>,
+    mapped: &crate::io::elastic_mapping::Mapped,
+    found: &mut BTreeSet<String>,
+) {
+    use serde_json::Value;
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                find_long_text(item, mapping, keys, mapped, found);
+            }
+        }
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                if let Some(mapping) = mapping["properties"].get(key) {
+                    keys.push(key.clone());
+                    find_long_text(value, mapping, keys, mapped, found);
+                    keys.pop();
+                }
+            }
+        }
+        Value::String(text) => {
+            // Elasticsearch counts the length in UTF-16 units, not characters.
+            let long = |limit| text.encode_utf16().count() as u64 > limit;
+            let path = keys.join(".");
+            if mapping["ignore_above"].as_u64().is_some_and(long) && !mapped.contains_key(path.as_str()) {
+                found.insert(path);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Clear every `reuse` that would hand away a binding of a name, so `touched` can read each binding after the run.
@@ -1429,7 +1478,7 @@ fn leaves(record: &serde_json::Value) -> BTreeSet<String> {
 }
 
 /// What one test made of the config on a branch.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TestResult {
     pub id: String,
@@ -1757,6 +1806,25 @@ mod tests {
             let code = format!("{written} __destination.bloomFilters{own};");
             assert_eq!(filters_suggested(20, &code), Vec::<String>::new(), "{own}");
         }
+    }
+
+    #[test]
+    fn text_past_what_a_keyword_indexes_is_told_where_no_schema_maps_it() {
+        let config = producing(r#"["stamped"]"#)
+            .replace(
+                r#"{"field":"@timestamp","type":"datetime"}"#,
+                r#"{"field":"chosen.text","type":"str","elasticsearch":{"type":"wildcard"}}"#,
+            )
+            .replace(
+                r#""body":"x = 1;""#,
+                r#""body":"let long = \"é\".repeat(1025); event.original = long; tags = [\"a\", long]; emoji = \"😀\".repeat(513); $[\"chosen.text\"] = long; $[\"host.name\"] = long; fits = \"é\".repeat(1024); events = [{message: \"a\"}, {message: long}];""#,
+            );
+        let row = serde_json::from_value(serde_json::json!({"_raw": "x"})).unwrap();
+        let table = crate::heartbeat::CaptureBatch::pasted(vec![row]);
+        assert_eq!(
+            previewed_over(config, &table).long_text,
+            ["emoji", "event.original", "events.message", "host.name", "tags"]
+        );
     }
 
     #[test]

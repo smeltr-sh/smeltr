@@ -933,9 +933,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_servers_key_that_cannot_be_read_says_where() {
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
+        let port = crate::port::free_loopback().port();
         let error = server_key("127.0.0.1", port, CONNECT_TIMEOUT).unwrap_err();
         assert!(error.starts_with(&format!("127.0.0.1:{port}: ")), "{error}");
     }

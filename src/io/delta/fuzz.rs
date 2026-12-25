@@ -165,6 +165,7 @@ const COVERED: &[&str] = &[
     "type widening enabled",
     "type widening disabled",
     "widened",
+    "date widened to a time",
     "type changes kept",
     "other widen",
     "partition on a key",
@@ -255,6 +256,7 @@ const COVERED: &[&str] = &[
     "old file the table names kept",
     "orphans kept, the table not maintained here",
     "table maintenance off",
+    "sorted file cluster size",
     "table not assigned",
 ];
 
@@ -1678,7 +1680,12 @@ fn run(seed: u64) -> Result<(), String> {
         auto_create: !apart.chance(5),
         evolve_schema: !apart.chance(5),
         maintain_table: !apart.chance(5),
+        // By the seed, not a draw, so the seeds' other draws stay as they were.
+        sorted_file_cluster_bytes: seed.is_multiple_of(2).then_some(1 << 20),
     };
+    if changes.sorted_file_cluster_bytes.is_some() {
+        reach("sorted file cluster size");
+    }
     if !changes.auto_create {
         reach("auto-create off");
     }
@@ -3106,7 +3113,11 @@ impl Run {
                     };
                     let partition = (metadata["partitionColumns"].as_array()).is_some_and(|p| p.contains(&json!(name)));
                     let iceberg = metadata["configuration"]["delta.enableIcebergCompatV2"] == "true";
-                    if !widens || partition || !widens_to(from, to) || (iceberg && from == "date") {
+                    let lists = |features: &str| {
+                        (protocol[features].as_array()).is_some_and(|f| f.contains(&json!("timestampNtz")))
+                    };
+                    let unlisted = to == "timestamp_ntz" && !(lists("readerFeatures") && lists("writerFeatures"));
+                    if !widens || partition || !widens_to(from, to) || (iceberg && from == "date") || unlisted {
                         return Err(format!("commit {version} changes {name} from {from} to {to}"));
                     }
                     let mut change = json!({"fromType": from, "toType": to});
@@ -3120,6 +3131,9 @@ impl Run {
                         ));
                     }
                     reach("widened");
+                    if from == "date" {
+                        reach("date widened to a time");
+                    }
                 }
             }
             for action in &actions {

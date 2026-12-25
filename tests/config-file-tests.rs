@@ -1514,6 +1514,7 @@ fn a_missing_credential_environment_variable_is_refused_at_construction() {
         id_field: None,
         in_flight: 4,
         max_bulk_bytes: 5 * 1024 * 1024,
+        creates: None,
     });
     let destination = crate::harness::destination(kind);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "test");
@@ -7105,5 +7106,36 @@ fn a_postgres_destination_names_its_table_and_takes_no_column_for_each_key() {
         ),
     ] {
         assert!(refused_at(&json, field, says), "{json}: {}", refusal(&json));
+    }
+}
+
+/// The settings of the templates smeltr creates are refused where it creates none, and creating data streams is
+/// refused with the action they do not take.
+#[test]
+fn an_elasticsearch_destination_takes_template_settings_only_where_it_creates_data_streams() {
+    let loaded = |extra: &str| load_str(&bounded_cfg("", &elastic_out(extra)));
+    let creates = |extra: &str| elastic(&loaded(extra).unwrap(), 0).creates.clone();
+    assert_eq!(creates(""), None);
+    let set = creates(r#","autoCreate":true"#).unwrap();
+    assert_eq!((set.component_templates.len(), set.template_priority), (0, 1000));
+    let set = creates(r#","autoCreate":true,"componentTemplates":["ilm"," tuned "],"templatePriority":2000"#).unwrap();
+    assert_eq!(
+        (set.component_templates, set.template_priority),
+        (vec!["ilm".to_string(), "tuned".to_string()], 2000)
+    );
+    for (extra, why) in [
+        (
+            r#","autoCreate":true,"action":"index""#,
+            "take only the bulk action `create`",
+        ),
+        (r#","componentTemplates":["ilm"]"#, "sets `component templates`"),
+        (r#","templatePriority":5"#, "sets `template priority`"),
+        (
+            r#","autoCreate":true,"componentTemplates":[" "]"#,
+            "blank component template",
+        ),
+    ] {
+        let e = loaded(extra).unwrap_err().to_string();
+        assert!(e.contains(why), "{extra}: {e}");
     }
 }

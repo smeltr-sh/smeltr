@@ -1,6 +1,6 @@
 //! The order a table keeps its files' rows in. A destination's file holds its rows until it ends, sorts them and writes
-//! them (`parquet::FileWriter`). Compaction merges files that are each sorted into one that is (`compact::Rewrite`), so
-//! a row is sorted once and merged after that.
+//! them (`parquet::FileWriter`). Compaction merges files that are each sorted (`compact::Rewrite`), so a row is
+//! sorted once and merged after that.
 //!
 //! A sort compares each row's key: the order's columns, transformed as the order says, encoded so that comparing two
 //! rows' bytes compares the rows.
