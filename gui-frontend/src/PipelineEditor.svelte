@@ -14,7 +14,7 @@
   import Button, { BUSY, INCOMPLETE, SAVE_FIRST } from './Button.svelte';
   import StateMark from './StateMark.svelte';
   import InlineError from './InlineError.svelte';
-  import { tick, untrack } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
   import PipelineFindings from './PipelineFindings.svelte';
   import Ticked from './Ticked.svelte';
   import { loadExpanded, opening, saveExpanded } from './StepEditor.svelte';
@@ -163,6 +163,11 @@
   } = $props();
 
   const readOnly = !editable();
+
+  // Set once this editor is off the screen. A slow answer can still arrive then,
+  // and must leave the address and the next editor alone.
+  let gone = false;
+  onDestroy(() => (gone = true));
 
   // `pipelineId` once the pipeline is read or saved, and empty before that.
   let loadedId = $state('');
@@ -500,9 +505,7 @@
         undoError =
           errorText(res.errors) ||
           (res.conflict ? 'The branch moved since this pipeline was read.' : 'Not undone.');
-      } else if (!existedAtBase && id === loadedId) {
-        // `id` follows the address, so once another pipeline is open it no
-        // longer names the one being undone.
+      } else if (!existedAtBase && !gone) {
         location.hash = '#/build/pipelines';
       } else {
         // Clearing what was loaded is what makes the loader read it again.
@@ -573,9 +576,8 @@
 
   /** Save under the pipeline's stable ID, preserving callers through a rename. */
   async function save(): Promise<boolean> {
-    // A slow save can outlive this editor. `id` and `pipelineId` still follow
-    // the address then, so the save keeps both as they were when it started, and
-    // an answer that finds `id` changed must leave the address alone.
+    // A slow save can outlive this editor. `id` and `pipelineId` follow the
+    // address even then, so the save keeps both as they were when it started.
     const savingId = id;
     const targetId = pipelineId;
     if (pipelineName.trim() === '') {
@@ -624,6 +626,9 @@
         );
       }
       if (res.ok) {
+        // An editor was opened since at the same address. The edits held under
+        // that address are now its own, so this save must not drop them.
+        if (gone && id === savingId) return true;
         // Clear the draft under the URL this save was submitted from,
         // including `#/build/pipelines/new` on a new pipeline's first save.
         const held = heldFor(`pipelines/${savingId}`);
@@ -634,7 +639,7 @@
         // save has dropped it, so it must not be held again.
         if (held && !moved)
           hold(`pipelines/${targetId}`, { ...held, baseline: savedSignature, readAtCommit });
-        if (id !== savingId) return true;
+        if (gone) return true;
         loadedId = targetId;
         saveMessage = 'Saved.';
         void runOwnTests();
@@ -649,7 +654,7 @@
         // cannot. When this editor is no longer on screen, the error bar reports
         // the refusal.
         conflict = res.conflict;
-        if (id === savingId) errors.shown(res.errors);
+        if (!gone) errors.shown(res.errors);
       }
       return false;
     } catch {
@@ -676,8 +681,9 @@
       ...(parsed.produces.length > 0 ? { produces: parsed.produces } : {}),
     });
     if (res.ok) {
+      if (gone && id === savingId) return { ok: true, errors: '' };
       drop(`pipelines/${savingId}`);
-      if (id !== savingId) return { ok: true, errors: '' };
+      if (gone) return { ok: true, errors: '' };
       show(parsed);
       loadedId = targetId;
       markSaved(parsed, res.commit);
