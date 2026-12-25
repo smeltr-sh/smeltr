@@ -58,7 +58,8 @@
     <li>
       Each reader feature it names is one of <code>columnMapping</code>,
       <code>deletionVectors</code>, <code>timestampNtz</code>, <code>typeWidening</code>,
-      <code>v2Checkpoint</code>, <code>vacuumProtocolCheck</code> and <code>variantType</code>.
+      <code>v2Checkpoint</code>, <code>vacuumProtocolCheck</code>, <code>variantType</code> and
+      <code>variantShredding</code>.
     </li>
     <li>A Unity Catalog table is an external table. Managed tables are unsupported.</li>
   </ul>

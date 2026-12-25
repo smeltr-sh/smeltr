@@ -82,7 +82,7 @@
     SHARED_SCOPE,
     previewFailure,
     previewPipeline,
-    afterDot,
+    completions,
     type AskAt,
     type DictionaryOut,
     type Dictionary,
@@ -1026,7 +1026,7 @@
   /** Asks the engine what may follow a dot in a step's expression, over the steps as they are being written and the
    * sample's columns. */
   const askAt: AskAt = (at) => (text, dot) =>
-    afterDot({
+    completions({
       config: JSON.stringify(
         buildFileConfig(
           pipelineId,

@@ -56,8 +56,8 @@ use super::transform::{
 use crate::core::column::DataType;
 use crate::heartbeat::TableKey;
 use crate::io::files::{
-    Ask, CommitError, Committer, DataFile, FileConfig, FileDestination, Layout, Lost, ParquetFormat, Partition,
-    Refused, Reopen, Retry, Tables, Target, Writes, wait,
+    Ask, CommitError, Committer, DataFile, FileConfig, FileDestination, Layout, ParquetFormat, Partition, Refused,
+    Reopen, Retry, Tables, Target, Writes, wait,
 };
 use crate::io::gzip::{Inflating, Wrap};
 use crate::io::objects::{self, Credentials, Location, Objects, RENEW_BEFORE, S3_SCHEMES, Signing, Store};
@@ -445,13 +445,6 @@ const SKETCHED_COLUMNS: usize = 100;
 /// (https://iceberg.apache.org/docs/latest/configuration/#write-properties).
 const DICT_SIZE_BYTES: usize = 2 << 20;
 
-/// Iceberg's default for `write.parquet.variant-inference-buffer-size`, used when a table sets none.
-const SHRED_BY_ROWS: usize = 100;
-
-/// The most columns shredding adds to a file: two for each of 300 keys, a typed column and one for the values that do
-/// not fit it. Iceberg's own writer shreds at most 300 keys of one object.
-const MOST_SHREDDED_COLUMNS: usize = 600;
-
 const FORMAT: &str = "write.format.default";
 const CODEC: &str = "write.parquet.compression-codec";
 const LEVEL: &str = "write.parquet.compression-level";
@@ -511,7 +504,7 @@ impl WriteSettings {
             options: options.build(),
             shred_by: property("write.parquet.shred-variants")
                 .filter(|v| v.eq_ignore_ascii_case("true"))
-                .map(|_| positive("write.parquet.variant-inference-buffer-size").unwrap_or(SHRED_BY_ROWS)),
+                .map(|_| positive("write.parquet.variant-inference-buffer-size").unwrap_or(parquet::SHRED_BY_ROWS)),
             row_groups: parquet::RowGroups {
                 bytes: row_group_bytes,
                 uncompressed: property("write.parquet.row-group-size-track-uncompressed")
@@ -947,8 +940,8 @@ struct IcebergCommitter {
     /// started on. A table of the same name with another uuid replaced the first table, and the files do not carry the
     /// new table's ids.
     fit: Fit,
-    /// Lost commits, by their snapshot ids.
-    lost: Lost<i64>,
+    /// The files of the last commit. If it failed, the next try commits them as the same snapshot.
+    added: Option<Added>,
     /// The table as this worker may maintain it (`TableChanges::maintain_table`), listed for this worker's maintenance.
     /// None when this worker does not maintain the table.
     maintained: Option<Listed>,
@@ -983,6 +976,15 @@ struct Fit {
     metrics: Metrics,
     /// The sort order files are written in.
     order: SortOrder,
+}
+
+/// The files that a snapshot adds, with their manifest written. Every try to commit them uses this manifest and its
+/// snapshot id, so a commit whose answer was lost is found in the table by the id.
+struct Added {
+    snapshot_id: i64,
+    /// The files' entries in `manifest`, in order, without their column statistics.
+    entries: Vec<DataFileEntry>,
+    manifest: ManifestFile,
 }
 
 /// A snapshot's statistics, its file written.
@@ -1056,41 +1058,16 @@ impl Committer for IcebergCommitter {
         if files.is_empty() {
             return Ok(());
         }
-        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
-        self.lost.forget_others(&paths);
-        // Judged before the table is read again: a table holds files of its earlier specs, so files of a spec that was
-        // just replaced still commit. Rows written after the table is reopened go by its current default spec.
-        let respecified = self.fit.metadata.default_spec_id != self.fit.spec.spec_id;
-        // Other writers may have committed since the table was last read, and a commit lands only on its newest
-        // snapshot.
-        self.reload().map_err(CommitError::Transient)?;
-        if self.landed() {
-            tracing::debug!(name: "commit_found", target: "destinations", destination = %self.subject, table = %self.config.table.name, "a commit whose answer was lost had landed");
-            return Ok(());
-        }
-        if respecified {
-            return Err(CommitError::Unfit(RESPECIFIED.into()));
-        }
-        let snapshot = self.fit.write_snapshot(files).map_err(CommitError::Transient)?;
-        let id = snapshot.snapshot_id;
-        let statistics = (self.fit).statistics(&self.subject, &self.config, &snapshot, files);
-        match (self.fit).commit_snapshot(&mut self.catalog, &self.subject, &self.config, snapshot, statistics) {
-            Ok(()) => {
-                self.lost.clear();
-                Ok(())
-            }
-            Err(CommitFailure::Conflict) => Err(CommitError::Conflict),
-            Err(CommitFailure::Unknown(why)) => {
-                self.lost.note(&paths, id);
-                if self.reload().is_ok() && self.landed() {
-                    return Ok(());
-                }
-                Err(CommitError::Unknown(format!(
-                    "the commit's answer was lost, and the table is checked before committing again: {why}"
-                )))
-            }
-            Err(CommitFailure::Failed(why)) => Err(CommitError::Transient(why)),
-        }
+        // Written before the table is read, so that another writer has less time to commit first. The files of an
+        // abandoned try come again under other paths.
+        let paths = files.iter().map(|f| self.fit.location.at(&f.path));
+        let added = match self.added.take() {
+            Some(added) if (added.entries.iter()).map(|e| &e.file_path).cloned().eq(paths) => added,
+            _ => self.fit.add(files).map_err(CommitError::Transient)?,
+        };
+        let committed = self.commit_added(&added, files);
+        self.added = Some(added);
+        committed
     }
 }
 
@@ -1151,7 +1128,7 @@ impl IcebergCommitter {
             catalog,
             subject: d.name.clone(),
             fit,
-            lost: Lost::none(),
+            added: None,
             maintained: None,
             config: config.clone(),
         };
@@ -1324,10 +1301,49 @@ impl IcebergCommitter {
         }
     }
 
-    /// Whether a lost commit is in the table as last read.
-    fn landed(&mut self) -> bool {
-        let snapshots = &self.fit.metadata.snapshots;
-        self.lost.landed(|id| snapshots.iter().any(|s| s.snapshot_id == *id))
+    /// Commits `added`, whose data files are `files`, on the table's newest snapshot, unless an earlier try did.
+    fn commit_added(&mut self, added: &Added, files: &[DataFile]) -> Result<(), CommitError> {
+        // Judged before the table is read again: a table holds files of its earlier specs, so files of a spec that was
+        // just replaced still commit. Rows written after the table is reopened go by its current default spec.
+        let respecified = self.fit.metadata.default_spec_id != self.fit.spec.spec_id;
+        // Other writers may have committed since the table was last read, and a commit lands only on its newest
+        // snapshot.
+        self.reload().map_err(CommitError::Transient)?;
+        if self.landed(added) {
+            tracing::debug!(name: "commit_found", target: "destinations", destination = %self.subject, table = %self.config.table.name, "a commit whose answer was lost had landed");
+            return Ok(());
+        }
+        if respecified {
+            return Err(CommitError::Unfit(RESPECIFIED.into()));
+        }
+        let (fit, subject, config) = (&self.fit, &self.subject, &self.config);
+        // Side by side, because neither needs the other, and each round trip gives another writer time to commit.
+        let (snapshot, statistics) = std::thread::scope(|scope| {
+            let snapshot = (std::thread::Builder::new().spawn_scoped(scope, || fit.append(added)))
+                .map_err(|e| format!("a thread could not be started: {e}"))?;
+            let statistics = fit.statistics(subject, config, added.snapshot_id, files);
+            let snapshot = snapshot.join().expect("a snapshot is written or refused")?;
+            Ok((snapshot, statistics))
+        })
+        .map_err(CommitError::Transient)?;
+        match (self.fit).commit_snapshot(&mut self.catalog, &self.subject, &self.config, snapshot, statistics) {
+            Ok(()) => Ok(()),
+            Err(CommitFailure::Conflict) => Err(CommitError::Conflict),
+            Err(CommitFailure::Unknown(why)) => {
+                if self.reload().is_ok() && self.landed(added) {
+                    return Ok(());
+                }
+                Err(CommitError::Unknown(format!(
+                    "the commit's answer was lost, and the table is checked before committing again: {why}"
+                )))
+            }
+            Err(CommitFailure::Failed(why)) => Err(CommitError::Transient(why)),
+        }
+    }
+
+    /// Whether the table as last read has the snapshot of `added`.
+    fn landed(&self, added: &Added) -> bool {
+        (self.fit.metadata.snapshots.iter()).any(|s| s.snapshot_id == added.snapshot_id)
     }
 
     /// Returns the table as it is now. Err when the table is gone, replaced, or no longer fits (`fits`). No commit gets
@@ -1464,14 +1480,14 @@ impl Fit {
         self.data.key(&format!("{a}/{b}/{c}/{d}{end}{name}"))
     }
 
-    /// How files written as `settings` say hold their variants shredded. Each column that shredding adds holds a
-    /// codec. A file gains only as many columns as an eighth of the destination's memory holds codecs for.
+    /// How files written as `settings` say hold their variants shredded.
     fn shredding(&self, settings: &WriteSettings) -> Option<parquet::Shredding> {
-        let codec = parquet::columns_codec_bytes(1, &settings.options).max(1);
-        settings.shred_by.map(|rows| parquet::Shredding {
+        let rows = settings.shred_by?;
+        Some(parquet::Shredding::within(
             rows,
-            columns: (self.objects.memory.most() / 8 / codec).min(MOST_SHREDDED_COLUMNS),
-        })
+            &settings.options,
+            &self.objects.memory,
+        ))
     }
 
     /// Deletes the files under the table's data and metadata locations that were last written before `before` and that
@@ -1534,21 +1550,21 @@ impl Fit {
         Ok(reachable)
     }
 
-    /// `snapshot`'s statistics (`Fit::write_statistics`), for every snapshot the destination commits: its entry is then
-    /// on the current snapshot, which no expiry removes. `None` in three cases: `countDistinctValues` is off; the table
-    /// lists no statistics file and `files` carry no sketch; or the file could not be written. The snapshot then commits
-    /// without statistics, and readers go by the table's newest entry.
+    /// The statistics of snapshot `snapshot_id` (`Fit::write_statistics`), for every snapshot the destination commits:
+    /// its entry is then on the current snapshot, which no expiry removes. `None` in three cases: `countDistinctValues`
+    /// is off; the table lists no statistics file and `files` carry no sketch; or the file could not be written. The
+    /// snapshot then commits without statistics, and readers go by the table's newest entry.
     fn statistics(
         &self,
         subject: &str,
         config: &IcebergDestinationConfig,
-        snapshot: &Snapshot,
+        snapshot_id: i64,
         files: &[DataFile],
     ) -> Option<Statistics> {
         if !config.count_distinct_values {
             return None;
         }
-        let written = self.write_statistics(snapshot, files);
+        let written = self.write_statistics(snapshot_id, files);
         let statistics = written.unwrap_or_else(|why| {
             tracing::warn!(name: "statistics_not_written", target: "destinations", destination = subject, table = %config.table.name, error = %why, "the commit's distinct-value counts could not be added to the table's: the commit goes on without them");
             None
@@ -1563,30 +1579,30 @@ impl Fit {
                 }
             }
         }
-        if statistics::uncounted_rows(&self.metadata, snapshot.parent_snapshot_id) {
+        if statistics::uncounted_rows(&self.metadata, self.metadata.current_snapshot().map(|s| s.snapshot_id)) {
             tracing::warn!(name: "statistics_incomplete", target: "destinations", destination = subject, table = %config.table.name, "recompute the table's statistics with a query engine, in Trino with ANALYZE: the table may hold rows that its distinct-value counts do not include");
         }
         Some(statistics)
     }
 
-    /// Writes the statistics file of `snapshot`, which adds `files` (`statistics::next`). `None` when there is nothing
-    /// to count: the files carry no sketch and the table lists no statistics file. Err when the file cannot be written,
-    /// or when the files carry no sketch and no listed file can be read.
-    fn write_statistics(&self, snapshot: &Snapshot, files: &[DataFile]) -> Result<Option<Statistics>, String> {
+    /// Writes the statistics file of snapshot `snapshot_id`, which adds `files` (`statistics::next`). `None` when there
+    /// is nothing to count: the files carry no sketch and the table lists no statistics file. Err when the file cannot
+    /// be written, or when the files carry no sketch and no listed file can be read.
+    fn write_statistics(&self, snapshot_id: i64, files: &[DataFile]) -> Result<Option<Statistics>, String> {
         let mut grant = self.objects.memory.grant();
         let next = statistics::next(
             &self.metadata,
-            snapshot.parent_snapshot_id,
+            self.metadata.current_snapshot().map(|s| s.snapshot_id),
             |path| self.get(path, &mut grant),
             statistics::of_files(files),
-            (snapshot.snapshot_id, snapshot.sequence_number),
+            (snapshot_id, self.metadata.last_sequence_number + 1),
         );
         if next.blobs.is_empty() {
             return next.failures.into_iter().next().map_or(Ok(None), |why| Err(why.into()));
         }
         let file = puffin::write(next.blobs);
         let name = format!("{}.stats", objects::object_id());
-        let entry = statistics::entry(snapshot.snapshot_id, &self.meta.uri(&name), &file);
+        let entry = statistics::entry(snapshot_id, &self.meta.uri(&name), &file);
         self.put(&self.meta.key(&name), file.bytes)?;
         Ok(Some(Statistics {
             entry,
@@ -1685,20 +1701,25 @@ impl Fit {
         }
     }
 
-    /// Writes the manifest and manifest list of a snapshot adding `files` to the current one, and gives the snapshot.
-    fn write_snapshot(&self, files: &[DataFile]) -> Result<Snapshot, String> {
+    /// Writes the manifest of `files`, for a snapshot with a new id to add.
+    fn add(&self, files: &[DataFile]) -> Result<Added, String> {
         let snapshot_id = snapshot_id();
-        let parent = self.metadata.current_snapshot();
-        let entries = files
-            .iter()
-            .map(|file| self.entry(snapshot_id, file))
-            .collect::<Result<Vec<_>, String>>()?;
-        let mut manifests = vec![self.put_manifest(&self.spec, snapshot_id, &entries)?];
-        if let Some(parent) = parent {
-            manifests.extend(self.carried(parent, snapshot_id)?);
+        let entries = (files.iter().map(|file| self.entry(snapshot_id, file))).collect::<Result<Vec<_>, String>>()?;
+        Ok(Added {
+            snapshot_id,
+            manifest: self.put_manifest(&self.spec, snapshot_id, &entries)?,
+            entries: entries.into_iter().map(DataFileEntry::without_stats).collect(),
+        })
+    }
+
+    /// The snapshot that adds `added` to the table's current snapshot, with its manifest list written.
+    fn append(&self, added: &Added) -> Result<Snapshot, String> {
+        let mut manifests = vec![added.manifest.clone()];
+        if let Some(parent) = self.metadata.current_snapshot() {
+            manifests.extend(self.carried(parent, added.snapshot_id)?);
         }
-        let summary = self.summary("append", &self.spec, &entries, &[])?;
-        self.snapshot_of(snapshot_id, manifests, summary)
+        let summary = self.summary("append", &self.spec, &added.entries, &[])?;
+        self.snapshot_of(added.snapshot_id, manifests, summary)
     }
 
     /// The snapshot `snapshot_id` of `manifests`, on the table's current one: its manifest list written, and the row ids
@@ -1915,8 +1936,9 @@ impl Fit {
             .find(|s| s.spec_id == spec_id)
             .ok_or_else(|| format!("the table has no partition spec {spec_id}"))?;
         let (mut entries, mut held) = (Vec::new(), self.objects.memory.grant());
-        for &i in group {
-            let read = manifest::read_manifest(&self.get(&list[i].manifest_path, &mut held)?, &list[i])?;
+        let read = (self.files()).get_each(group.iter().map(|&i| list[i].manifest_path.as_str()), &mut held)?;
+        for (bytes, &i) in read.into_iter().zip(group) {
+            let read = manifest::read_manifest(&bytes, &list[i])?;
             // The entries' own size. The manifest's bytes, still counted after they are let go, stand in for the
             // strings the entries copied from them.
             held.take_more(size_of_val(read.as_slice()))?;
@@ -3957,14 +3979,14 @@ mod tests {
             .unwrap();
         // The next commit has room for its manifests, and none for the statistics file.
         let files = [sketched(file(&committer, &[], 10), 1, 10..20)];
-        let snapshot = committer.fit.write_snapshot(&files).unwrap();
+        let snapshot = committer.fit.append(&committer.fit.add(&files).unwrap()).unwrap();
         let ample = std::mem::replace(
             &mut committer.fit.objects.memory,
             crate::memory_bank::MemoryBank::new(1).open(0),
         );
         let mut statistics = None;
         let said = crate::logs::said(|| {
-            statistics = (committer.fit).statistics("d", &config(&url, &[]), &snapshot, &files);
+            statistics = (committer.fit).statistics("d", &config(&url, &[]), snapshot.snapshot_id, &files);
         });
         committer.fit.objects.memory = ample;
         assert!(
@@ -3991,11 +4013,12 @@ mod tests {
         let record = st(&[("host", DataType::Str)]);
         let mut committer = committer(&url, &config, &record, &Arc::new(InMemory::new()));
         let files = [sketched(file(&committer, &[], 10), 1, 0..10)];
-        let snapshot = committer.fit.write_snapshot(&files).unwrap();
+        let snapshot = committer.fit.append(&committer.fit.add(&files).unwrap()).unwrap();
         // No object store takes a key with an empty part.
         committer.fit.meta = committer.fit.meta.join("a//b");
         let mut statistics = None;
-        let said = crate::logs::said(|| statistics = committer.fit.statistics("d", &config, &snapshot, &files));
+        let said =
+            crate::logs::said(|| statistics = committer.fit.statistics("d", &config, snapshot.snapshot_id, &files));
         assert!(statistics.is_none());
         assert!(
             matches!(&said[..], [(tracing::Level::WARN, _, name, _)] if name == "statistics_not_written"),
@@ -4556,6 +4579,61 @@ mod tests {
         let mut rows: Vec<_> = live_files(&loser).iter().map(|e| e.record_count).collect();
         rows.sort();
         assert_eq!(rows, [1, 2]);
+        let listed = futures_util::TryStreamExt::try_collect::<Vec<_>>(store.list(None));
+        let written = loser.fit.objects.runtime.block_on(listed).unwrap();
+        let manifests = written.iter().filter(|o| o.location.as_ref().ends_with("-m0.avro"));
+        assert_eq!(manifests.count(), 2, "each wrote its manifest once");
+    }
+
+    /// `committer`'s objects in a store that takes `ROUND_TRIP` for each read and each write.
+    fn slowed(committer: &mut IcebergCommitter, store: &Arc<InMemory>) {
+        let wait = object_store::throttle::ThrottleConfig {
+            wait_get_per_call: ROUND_TRIP,
+            wait_put_per_call: ROUND_TRIP,
+            ..Default::default()
+        };
+        let slow = object_store::throttle::ThrottledStore::new(store.clone(), wait);
+        committer.fit.objects.store = Arc::new(slow);
+    }
+
+    const ROUND_TRIP: Duration = Duration::from_millis(300);
+
+    #[test]
+    fn a_merge_reads_its_manifests_side_by_side() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let store = Arc::new(InMemory::new());
+        let config = config(&url, &[]);
+        let mut committer = committer(&url, &config, &st(&[("a", DataType::Str)]), &store);
+        for rows in 1..=20 {
+            committer.commit(&[file(&committer, &[], rows)]).unwrap();
+        }
+        let to_merge = ("commit.manifest.min-count-to-merge".to_string(), "20".to_string());
+        (fake.lock().table.as_mut().unwrap().properties).extend([to_merge]);
+        slowed(&mut committer, &store);
+        let started = Instant::now();
+        committer.commit(&[file(&committer, &[], 21)]).unwrap();
+        assert!(started.elapsed() < ROUND_TRIP * 20, "{:?}", started.elapsed());
+        // Every manifest's files are in the merged one, in their order.
+        let rows: Vec<_> = live_files(&committer).iter().map(|e| e.record_count).collect();
+        assert_eq!(rows[0], 21);
+        assert_eq!(rows[1..], (1..=20).rev().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_commit_writes_its_statistics_and_its_manifest_list_side_by_side() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let store = Arc::new(InMemory::new());
+        let record = st(&[("host", DataType::Str)]);
+        let mut committer = committer(&url, &config(&url, &[]), &record, &store);
+        (committer.commit(&[sketched(file(&committer, &[], 10), 1, 0..10)])).unwrap();
+        slowed(&mut committer, &store);
+        let started = Instant::now();
+        (committer.commit(&[sketched(file(&committer, &[], 10), 1, 10..20)])).unwrap();
+        // One after another: the manifest written, then the list and the statistics each read and written.
+        assert!(started.elapsed() < ROUND_TRIP * 5, "{:?}", started.elapsed());
+        assert_eq!(counted(&fake, 1).as_deref(), Some("20"));
     }
 
     #[test]

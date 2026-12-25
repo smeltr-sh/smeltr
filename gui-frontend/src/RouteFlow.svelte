@@ -82,7 +82,7 @@
   }: {
     /** The card's routes: every route of one source. */
     routes: RouteDto[];
-    /** Asks the engine what may follow a dot in an expression at `at` (`afterDot`). */
+    /** Asks the engine what may follow a dot in an expression at `at` (`completions`). */
     askAt?: AskAt;
     sourceIds: string[];
     pipelineIds: string[];
