@@ -7,6 +7,7 @@
 //! - a log of consecutive versions, each readable;
 //! - each delivered row in exactly one added file, under the row's own partition values, and no file added twice;
 //! - every added file in the bucket, and every data file in the bucket added or removed;
+//! - each partition column in every file, unless the table leaves them out;
 //! - each checkpoint what replaying the commits up to it gives;
 //! - where the table has an identity column, a value of it in every row, on its grid, within the mark the row's
 //!   commit leaves, and in no other row;
