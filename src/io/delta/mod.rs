@@ -8,6 +8,7 @@ pub(crate) mod fake_store;
 mod identity;
 pub mod log;
 pub(crate) mod schema;
+mod sort;
 pub(crate) mod source;
 pub(crate) mod table;
 mod unity;
