@@ -45,7 +45,9 @@ use crate::format::bytes_text::BytesForm;
 use crate::format::record::RecordView;
 use crate::fuzz::{self, Coverage, Rng};
 use crate::io::delta::fake_store::Fault;
-use crate::io::delta::log::{DeletionVector, FileAction, Name, compacted_name, each_sidecar, file_key, reconciled};
+use crate::io::delta::log::{
+    DeletionVector, FileAction, Name, compacted_name, each_sidecar, each_since, file_key, reconciled,
+};
 use crate::io::parquet::{Chunk, Columns};
 use crate::plan::config::OtherKeys;
 
@@ -2133,8 +2135,13 @@ impl Run {
     /// Writes commit `version` of `actions` where none is, as another writer. False when one is.
     fn put(&self, version: i64, actions: &[Value]) -> bool {
         let body = actions.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
-        let path = Path::from(format!("tbl/_delta_log/{}", commit_name(version)));
-        let put = (self.table.store.inner).put_opts(&path, PutPayload::from(body.into_bytes()), PutMode::Create.into());
+        self.create(&commit_name(version), body.into_bytes())
+    }
+
+    /// Writes the log's file `name` where none is, as another writer. False when one is.
+    fn create(&self, name: &str, bytes: Vec<u8>) -> bool {
+        let path = Path::from(format!("tbl/_delta_log/{name}"));
+        let put = (self.table.store.inner).put_opts(&path, PutPayload::from(bytes), PutMode::Create.into());
         match self.table.runtime.block_on(put) {
             Ok(_) => true,
             Err(object_store::Error::AlreadyExists { .. }) => false,
@@ -2831,10 +2838,7 @@ impl Run {
         let first = *self.apart.pick(&commits);
         // `below(n)` is less than n, so the last version is at most the newest.
         let last = first + 1 + self.apart.below((latest - first) as usize) as i64;
-        if self
-            .log
-            .create(&compacted_name(first, last), reconciled(&self.log, first, last)?)?
-        {
+        if self.create(&compacted_name(first, last), reconciled(&self.log, first, last)?) {
             reach("other compacted commit");
         }
         self.harvest()
@@ -3378,12 +3382,19 @@ impl Run {
             .collect();
         // Once with the file actions held, and once with them read from the log again.
         for _ in 0..2 {
-            let mut read = BTreeSet::new();
-            checkpoint::for_each_live(&self.log, &snapshot, |file, _| {
-                read.insert(file_key(&file.path, file.deletion_vector.as_ref()));
+            // Each file's last action since the checkpoint, and then the checkpoint's files that none of them is of.
+            let mut last = BTreeMap::new();
+            each_since(&self.log, &snapshot, |action| {
+                last.insert(action.key.clone(), action.add);
                 Ok(())
             })?;
-            if read.iter().collect::<BTreeSet<_>>() != live {
+            checkpoint::for_each_live(&self.log, &snapshot, |file, _| {
+                last.entry(file_key(&file.path, file.deletion_vector.as_ref()))
+                    .or_insert(true);
+                Ok(())
+            })?;
+            let read: BTreeSet<&String> = last.iter().filter(|(_, add)| **add).map(|(key, _)| key).collect();
+            if read != live {
                 return Err(format!(
                     "the table reads the files {read:?}, and its commits replay to {live:?}"
                 ));

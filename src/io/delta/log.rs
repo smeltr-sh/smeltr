@@ -1,4 +1,5 @@
-//! The `_delta_log`: its actions, and the table's state read from its last checkpoint and the commits after it.
+//! The `_delta_log`: its actions, and the table's state read from its last checkpoint and the commits after it, or the
+//! compacted commits that contain them.
 //!
 //! The state held is what a commit and a checkpoint need besides the file list: the protocol, the metadata, each
 //! application's last transaction, the domains, and the last checkpoint's files. File actions are held only for
@@ -261,7 +262,7 @@ pub(crate) fn commit_name(version: i64) -> String {
     format!("{version:020}.json")
 }
 
-/// The name of the compacted commit that holds commits `first` through `last`.
+/// The name of the compacted commit that contains commits `first` through `last`.
 pub(crate) fn compacted_name(first: i64, last: i64) -> String {
     format!("{first:020}.{last:020}.compacted.json")
 }
@@ -270,7 +271,7 @@ pub(crate) fn compacted_name(first: i64, last: i64) -> String {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Name {
     Commit(i64),
-    /// A compacted commit, which holds the commits of its first through its last version.
+    /// A compacted commit, which contains the commits from its first to its last version.
     Compacted(i64, i64),
     /// A checkpoint in one file: `n.checkpoint.parquet`, or V2's `n.checkpoint.<uuid>.json|parquet`.
     Checkpoint(i64),
@@ -588,7 +589,7 @@ pub(crate) struct Since {
     /// Whether the actions were let go: nothing here needs them, or they came to more than [`MAX_HELD_BYTES`] or to
     /// more than the account's memory could hold. What needs them then reads them from the commits again.
     pub(crate) spilled: bool,
-    /// The first and the last version of each compacted commit that is read instead of the commits it holds.
+    /// The first and the last version of each compacted commit that is read instead of the commits it contains.
     pub(crate) compacted: Vec<(i64, i64)>,
 }
 
@@ -603,8 +604,8 @@ impl Since {
         }
     }
 
-    /// The name of the file to read commit `version` from, and the last version it holds: the widest compacted commit
-    /// that starts there, or the commit itself.
+    /// The name of the file to read commit `version` from, and the last version it contains: the widest compacted
+    /// commit that starts there, or the commit itself.
     fn file_at(&self, version: i64) -> (String, i64) {
         let compacted = self.compacted.iter().filter(|(first, _)| *first == version);
         match compacted.map(|(_, last)| *last).max() {
@@ -614,13 +615,13 @@ impl Since {
     }
 
     /// Reads commit `version` into `state` and takes its file actions, with those of the commits after it that the same
-    /// file holds. Returns the last version read; None when there is no such commit.
+    /// file contains. Returns the last version read; None when there is no such commit.
     fn read(&mut self, log: &Log, version: i64, state: &mut State) -> Result<Option<i64>, String> {
         let (name, last) = self.file_at(version);
         let mut actions = Vec::new();
         let read = log.lines(&name, |line| state.apply(Action::parse(line)?, &mut actions));
         if last > version && !matches!(read, Ok(true)) {
-            // Nothing depends on a compacted commit: each commit it holds is in the log too.
+            // Nothing depends on a compacted commit: each commit it contains is in the log too.
             self.compacted.retain(|(first, _)| *first != version);
             return self.read(log, version, state);
         }
@@ -696,7 +697,7 @@ pub(crate) fn compact_commits(log: &Log, snapshot: &mut Snapshot) -> Result<(), 
         in_a_row = if last == next { in_a_row + 1 } else { 0 };
         if in_a_row == COMPACTED_COMMITS {
             let first = last + 1 - COMPACTED_COMMITS;
-            // Any writer's compacted commit of these commits holds the same, so one already there is left.
+            // Any writer's compacted commit of these commits has the same contents, so one that is already there is left.
             log.create(&compacted_name(first, last), reconciled(log, first, last)?)?;
             snapshot.since.compacted.push((first, last));
             in_a_row = 0;
@@ -709,7 +710,7 @@ pub(crate) fn compact_commits(log: &Log, snapshot: &mut Snapshot) -> Result<(), 
 /// The lines of commits `first` through `last` that still count after the last of them, as the Delta protocol
 /// reconciles actions (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#action-reconciliation).
 pub(crate) fn reconciled(log: &Log, first: i64, last: i64) -> Result<Vec<u8>, String> {
-    // The last line of each thing that an action replaces, by its kind and name.
+    // The latest line for each thing that a later action can replace, by its kind and name.
     let (mut lines, mut held) = (BTreeMap::new(), log.grant());
     for version in first..=last {
         let name = commit_name(version);
@@ -818,8 +819,8 @@ impl Snapshot {
             }
         }
         if snapshot.in_commit_timestamps() && snapshot.in_commit_timestamp.is_none() {
-            // A checkpoint and a compacted commit keep no commitInfo: the next commit's timestamp follows the commit's
-            // own.
+            // A checkpoint and a compacted commit have no commitInfo, so the timestamp is read from the newest commit
+            // itself. The next commit's timestamp must be later than it.
             snapshot.in_commit_timestamp = in_commit_timestamp(log, snapshot.version)?;
         }
         Ok(Some(snapshot))
