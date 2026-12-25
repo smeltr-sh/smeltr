@@ -1506,6 +1506,24 @@ mod tests {
         );
     }
 
+    /// A required column of a version 3 table's `variant` type takes every variant but a null.
+    #[test]
+    fn a_required_variant_column_takes_every_variant_but_a_null() {
+        let record = st(&[("doc", DataType::Variant)], false);
+        let evolve = |table: Option<&Schema>| {
+            let evolved = table_schema(&record, &OtherKeys::default(), table, 1, VARIANT_VERSION);
+            evolved.unwrap().schema
+        };
+        let mut table = evolve(None);
+        table.fields[0].required = true;
+        let parquet = crate::io::parquet::Schema::new(&record).unwrap();
+        let (written, _) = with_field_ids(parquet.named(), &evolve(Some(&table))).unwrap();
+        assert_eq!(
+            crate::io::parquet::tests::unfit_for_required_variant(written),
+            [false, false, false, true]
+        );
+    }
+
     /// A required column for the other keys, at any depth, takes a row that has other keys (`parquet::Schema::unfit`).
     #[test]
     fn a_required_other_keys_column_takes_a_row_with_other_keys() {

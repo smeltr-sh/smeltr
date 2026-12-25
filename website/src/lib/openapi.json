@@ -1099,6 +1099,16 @@
               }
             ]
           },
+          "sortedFileClusterBytes": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnswerSortedFileClusterBytes"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "stallAfterSecs": {
             "$ref": "#/components/schemas/AnswerStallAfter"
           },
@@ -1601,11 +1611,20 @@
               }
             ]
           },
+          "autoCreate": {
+            "type": "boolean"
+          },
           "certificate": {
             "type": [
               "string",
               "null"
             ]
+          },
+          "componentTemplates": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "compression": {
             "$ref": "#/components/schemas/AnswerCompressionDto"
@@ -1649,6 +1668,14 @@
           },
           "stallAfterSecs": {
             "$ref": "#/components/schemas/AnswerStallAfter"
+          },
+          "templatePriority": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "trustPublic": {
             "type": [
@@ -2849,7 +2876,10 @@
             "$ref": "#/components/schemas/AnswerInFlight"
           },
           "maintainTable": {
-            "type": "boolean"
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "maxObjectBytes": {
             "$ref": "#/components/schemas/AnswerObjectBytes"
@@ -2923,6 +2953,16 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "sortedFileClusterBytes": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnswerSortedFileClusterBytes"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "stallAfterSecs": {
@@ -8143,6 +8183,9 @@
         ],
         "type": "string"
       },
+      "AnswerSortedFileClusterBytes": {
+        "type": "string"
+      },
       "AnswerSourceDto": {
         "oneOf": [
           {
@@ -11193,6 +11236,16 @@
               }
             ]
           },
+          "sortedFileClusterBytes": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SortedFileClusterBytes"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "stallAfterSecs": {
             "$ref": "#/components/schemas/StallAfter"
           },
@@ -11525,11 +11578,20 @@
               }
             ]
           },
+          "autoCreate": {
+            "type": "boolean"
+          },
           "certificate": {
             "type": [
               "string",
               "null"
             ]
+          },
+          "componentTemplates": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "compression": {
             "$ref": "#/components/schemas/CompressionDto"
@@ -11573,6 +11635,14 @@
           },
           "stallAfterSecs": {
             "$ref": "#/components/schemas/StallAfter"
+          },
+          "templatePriority": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "trustPublic": {
             "type": [
@@ -12271,7 +12341,10 @@
             "$ref": "#/components/schemas/InFlight"
           },
           "maintainTable": {
-            "type": "boolean"
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "maxObjectBytes": {
             "$ref": "#/components/schemas/ObjectBytes"
@@ -12345,6 +12418,16 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "sortedFileClusterBytes": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SortedFileClusterBytes"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "stallAfterSecs": {
@@ -15970,6 +16053,9 @@
           "metrics",
           "traces"
         ],
+        "type": "string"
+      },
+      "SortedFileClusterBytes": {
         "type": "string"
       },
       "SourceDto": {
@@ -20685,6 +20771,12 @@
                       },
                       "type": "array"
                     },
+                    "long_text": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
                     "missing": {
                       "items": {
                         "$ref": "#/components/schemas/AnswerMissing"
@@ -20831,6 +20923,12 @@
                     "fixes": {
                       "items": {
                         "$ref": "#/components/schemas/AnswerSchemaFix"
+                      },
+                      "type": "array"
+                    },
+                    "long_text": {
+                      "items": {
+                        "type": "string"
                       },
                       "type": "array"
                     },
@@ -22871,6 +22969,7 @@
           "content": {
             "application/json": {
               "schema": {
+                "additionalProperties": false,
                 "properties": {
                   "rows": {
                     "anyOf": [
@@ -25051,6 +25150,9 @@
               "application/json": {
                 "schema": {
                   "properties": {
+                    "dataStreams": {
+                      "type": "boolean"
+                    },
                     "downstream": {
                       "items": {
                         "$ref": "#/components/schemas/AnswerConnected"
@@ -25095,7 +25197,8 @@
                     "downstream",
                     "groups",
                     "drawnIn",
-                    "iceberg"
+                    "iceberg",
+                    "dataStreams"
                   ],
                   "type": "object"
                 }
@@ -25108,6 +25211,9 @@
               "application/json": {
                 "schema": {
                   "properties": {
+                    "dataStreams": {
+                      "type": "boolean"
+                    },
                     "downstream": {
                       "items": {
                         "$ref": "#/components/schemas/AnswerConnected"
@@ -27379,7 +27485,7 @@
         "x-smeltr-query": "branch?: string, deployed?: boolean = false"
       },
       "post": {
-        "description": "Name a work branch in `branch`. Main cannot be edited directly. Deploy the branch to start using the group. `hue` is the group's map color, in degrees. Leave it out to get one of 12 default colors, one that no other group has, while any are left. An ID that is already taken is refused with 409.",
+        "description": "Name a work branch in `branch`. Main cannot be edited directly. Deploy the branch to start using the group. `hue` is the group's map color, from 0 to 359 degrees. Leave it out to get one of 12 default colors, one that no other group has, while any are left. An ID that is already taken is refused with 409.",
         "parameters": [
           {
             "in": "query",
@@ -27407,8 +27513,8 @@
                 "properties": {
                   "hue": {
                     "default": null,
-                    "format": "uint16",
-                    "maximum": 65535,
+                    "format": "int64",
+                    "maximum": 359,
                     "minimum": 0,
                     "type": [
                       "integer",
@@ -27809,7 +27915,7 @@
     },
     "/api/worker-groups/{id}/hue": {
       "put": {
-        "description": "The change applies at once, without a branch or a deploy. `hue` is in degrees. Use `shared` as the ID to change the color of the shared area.",
+        "description": "The change applies at once, without a branch or a deploy. `hue` is from 0 to 359 degrees. Use `shared` as the ID to change the color of the shared area.",
         "parameters": [
           {
             "in": "path",
@@ -27826,8 +27932,8 @@
               "schema": {
                 "properties": {
                   "hue": {
-                    "format": "uint16",
-                    "maximum": 65535,
+                    "format": "int64",
+                    "maximum": 359,
                     "minimum": 0,
                     "type": "integer"
                   }

@@ -13,7 +13,6 @@
   import { Busy } from './busy.svelte';
   import Button, { BUSY } from './Button.svelte';
   import { untrack } from 'svelte';
-  import { reported } from './errors.svelte';
   import SectionShell from './SectionShell.svelte';
   import PageHeader from './PageHeader.svelte';
   import Help from './Help.svelte';
@@ -55,8 +54,6 @@
       secrets = listed;
       // A regeneration that answered while this was loading is newer than what this read.
       if (key === before) key = read;
-    } catch (e) {
-      reported(e);
     } finally {
       loading = false;
     }

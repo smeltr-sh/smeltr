@@ -37,6 +37,7 @@ pub mod elastic;
 pub mod elastic_mapping;
 pub mod elastic_nodes;
 mod elastic_receiver;
+pub(crate) mod elastic_templates;
 pub(crate) mod entra;
 pub mod files;
 pub mod forms;
@@ -259,7 +260,7 @@ pub struct PartitionLag {
 }
 
 /// Something went wrong talking to the outside world.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct IoError {
     pub message: String,
     kind: IoErrorKind,

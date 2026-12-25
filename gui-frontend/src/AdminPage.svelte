@@ -281,8 +281,6 @@
         groupSaved = { id, branch: currentBranch(), kind: 'deleted' };
       }
       await load();
-    } catch (e) {
-      reported(e);
     } finally {
       deletingId = '';
     }
@@ -487,8 +485,6 @@
       const result = await withdrawEnrollmentCode(code.id);
       if (!result.ok) return;
       await load();
-    } catch (e) {
-      reported(e);
     } finally {
       withdrawingCode = '';
     }

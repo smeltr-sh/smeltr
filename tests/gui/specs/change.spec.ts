@@ -2,7 +2,8 @@
 // it, bringing it current, deploying it, closing it, rolling back, and the branch list.
 import { test, expect, addAccount, goto, signInThroughGui, type Api, type Leader } from '../fleet';
 import { pasted, recordsOf } from '../samples';
-import type { Page } from '@playwright/test';
+import type { Page, Route } from '@playwright/test';
+import { openRowMenu } from '../moves/admin';
 import { historyRow } from '../moves/change';
 
 type Table = { id: string; type: 'inline'; headers: string[]; rows: string[][] };
@@ -86,6 +87,53 @@ test('an edit aimed at main asks for a branch, and saying no saves nothing', asy
   await expect(admin.getByText('1 save, not open for review yet')).toBeVisible();
   expect(await tablesOn(api, 'add-colors')).toEqual(['colors']);
   expect(await tablesOn(api, 'main')).toEqual([]);
+});
+
+test('a second save on main before the branch prompt opens is refused, and the first is saved', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  for (const id of ['first', 'second']) {
+    await api.put(`/api/areas/shared/pipelines/${id}?branch=base`, { id, name: id, steps: [] });
+  }
+  await api.openChange('base', 'two pipelines');
+  await api.deploy('base');
+  await switchBranch(admin, 'main');
+  await goto(admin, leader, '#/build/pipelines');
+
+  const lookups: Route[] = [];
+  await admin.route('**/api/branches', (route) => void lookups.push(route));
+  const remove = admin.getByRole('button', { name: 'Delete', exact: true });
+  await openRowMenu(admin, 'More actions for first');
+  await remove.click();
+  const sure = admin.getByRole('dialog', { name: 'delete pipeline' });
+  await sure.getByRole('button', { name: 'Delete' }).click();
+  await expect.poll(() => lookups.length).toBe(1);
+
+  await openRowMenu(admin, 'More actions for second');
+  await admin.getByRole('button', { name: 'Folder…' }).click();
+  const folder = admin.getByRole('dialog', { name: 'folder for second' });
+  await folder.getByRole('combobox', { name: 'folder' }).click();
+  await admin.getByRole('option', { name: '+ New folder…' }).click();
+  await folder.getByRole('textbox', { name: 'new folder' }).fill('emea');
+  await folder.getByRole('button', { name: 'Set folder' }).click();
+  await expect.poll(() => lookups.length).toBe(2);
+
+  const prompt = admin.getByRole('dialog', { name: 'branch required' });
+  await lookups[0].continue();
+  await expect(prompt).toBeVisible();
+  await lookups[1].continue();
+  await expect(prompt.getByText('not saved -- no branch was chosen to save it on')).toBeVisible();
+  await admin.unroute('**/api/branches');
+  await expect(prompt.getByLabel('branch to edit on')).toHaveValue('admin/pipeline-first');
+  await prompt.getByRole('button', { name: 'Edit on this branch' }).click();
+  await expect(branchChip(admin)).toHaveAccessibleName('Branch: admin/pipeline-first');
+  const pipelines = async () =>
+    (await api.get('/api/areas/shared?branch=admin%2Fpipeline-first')).config.pipelines;
+  await expect.poll(async () => (await pipelines()).length).toBe(1);
+  const [kept] = await pipelines();
+  expect([kept.id, kept.folder]).toEqual(['second', undefined]);
 });
 
 test('the branch bar opens a change from a form filled from what changed', async ({

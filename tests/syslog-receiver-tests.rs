@@ -17,7 +17,8 @@ use smeltr::io::{Source, SourceRecord, build_source};
 
 use crate::certs::{Authority, Issued};
 use crate::harness::fake;
-use crate::harness::receiver::{self, commit, free_loopback};
+use crate::harness::port::free_loopback;
+use crate::harness::receiver::{self, commit};
 use crate::live;
 
 /// A syslog receiver on `listen` admitting senders from `allow_from`, reading messages of up to `max` bytes.

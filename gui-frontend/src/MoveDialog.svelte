@@ -36,7 +36,7 @@
     type MoveRow,
   } from './api';
   import { editableAreas, type Area } from './areas';
-  import { bareError, reported } from './errors.svelte';
+  import { bareError } from './errors.svelte';
   import { untrack } from 'svelte';
 
   let {
@@ -59,9 +59,7 @@
     onmoved: (to: string) => void;
   } = $props();
 
-  editableAreas()
-    .then((a) => (areas = a))
-    .catch(reported);
+  editableAreas().then((a) => (areas = a));
 
   const open = $derived(moving !== null);
   const part = $derived(moving?.part ?? 'source');

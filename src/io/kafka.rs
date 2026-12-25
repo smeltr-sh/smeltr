@@ -3778,20 +3778,25 @@ mod tests {
             panic!("6 records more than the 10 the queue holds were taken");
         };
         assert!(refused.message.contains("queue is full"), "{}", refused.message);
-        // The broker going down queues an error event, which librdkafka counts beside the records until it is polled,
-        // so the poll comes first, and the count then holds only records.
-        dest.poll(Duration::ZERO);
-        assert_eq!(
-            dest.producer.in_flight_count(),
-            6,
-            "none of the refused hand-over is queued"
-        );
+        // While the broker is down, librdkafka keeps queueing error events, and its count includes them until they are
+        // polled. So poll before each read of the count.
+        let queued_is = |records| {
+            crate::wait::wait_until(
+                &format!("a queue of {records} records"),
+                Duration::from_secs(30),
+                || {
+                    dest.poll(Duration::ZERO);
+                    dest.producer.in_flight_count() == records
+                },
+            );
+        };
+        queued_is(6);
 
         mock.broker_up(1).unwrap();
         assert_eq!(crate::fake::answered(&dest, 1).unwrap()[0].batch, 1);
         assert!(dest.send(3, &rows(b'A')).unwrap().is_empty());
         assert_eq!(crate::fake::answered(&dest, 1).unwrap()[0].batch, 3);
-        assert_eq!(dest.producer.in_flight_count(), 0, "the queue's count balances");
+        queued_is(0);
         let values: Vec<u8> = read_all(&mock, topic, 1, 12)
             .into_iter()
             .map(|(_, _, v)| v[0])

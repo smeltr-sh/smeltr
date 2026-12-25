@@ -47,7 +47,7 @@ use crate::io::{
     SourceRecord, TopicPartition,
 };
 use crate::logs::Relog;
-use crate::memory_bank::{Claim, MemoryAccount, MemoryBank, MemoryGrant, Refused};
+use crate::memory_bank::{Claim, GrowingGrant, MemoryAccount, MemoryBank, MemoryGrant, Refused};
 
 /// How much of an object one GET fetches: what the source holds of an object at most, before decompression.
 const CHUNK: u64 = 8 * 1024 * 1024;
@@ -1400,7 +1400,6 @@ fn rows(
         runtime: runtime.clone(),
         stall_after: GET_TIMEOUT,
         memory: shared.reading.clone(),
-        room: None,
     };
     let mut held = 0;
     let hold = |bytes: usize| {
@@ -1549,7 +1548,7 @@ struct Waiting {
     /// taken.
     ahead: MemoryGrant,
     /// What it took once its object was the one read.
-    reading: MemoryGrant,
+    reading: GrowingGrant,
     /// The claim that holds the source's place in line for room past its reserve, from a read that got none until its
     /// object is read whole.
     claim: Option<Claim>,
@@ -1582,7 +1581,7 @@ impl Shared {
                 bytes: 0,
                 gone: false,
                 ahead: ahead.grant(),
-                reading: reading.grant(),
+                reading: reading.growing_grant(),
                 claim: None,
             }),
             taken: Condvar::default(),
@@ -1770,7 +1769,7 @@ impl Shared {
         waiting.gone = true;
         waiting.bytes = 0;
         waiting.ahead = self.ahead.grant();
-        waiting.reading = self.reading.grant();
+        waiting.reading = self.reading.growing_grant();
         waiting.claim = None;
         drop(waiting);
         self.changed.notify_waiters();
