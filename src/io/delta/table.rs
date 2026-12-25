@@ -917,8 +917,10 @@ impl DeltaMaintainer {
         let Some(checkpoint) = &table.checkpoint else {
             return Ok(());
         };
-        if let Some(last) = &mut self.checksum {
+        // If this fails, the field stays empty, so the next run starts from the newest checkpoint.
+        if let Some(mut last) = self.checksum.take() {
             last.write_through(&self.log, table.version)?;
+            self.checksum = Some(last);
         }
         if (self.checksum.as_ref()).is_none_or(|last| last.table.version < checkpoint.version) {
             let counted = Checksum::count(&self.log, checkpoint.version)?;
@@ -930,8 +932,8 @@ impl DeltaMaintainer {
 
 impl Maintain for DeltaMaintainer {
     fn maintain(&mut self, maintenance: Maintenance, memory: &Arc<MemoryAccount>) {
-        // When no destination on this worker maintains its table, maintenance has no memory of its own. A checkpoint
-        // and a compacted commit then take their memory from the destination.
+        // When no destination on this worker maintains its table, maintenance has no memory of its own. The work
+        // done every minute then takes its memory from the destination.
         if self.config.changes.maintain_table {
             self.log.charge_to(memory);
         }
@@ -967,7 +969,7 @@ impl Maintain for DeltaMaintainer {
 }
 
 impl DeltaMaintainer {
-    /// Does all of `maintenance` except writing a checkpoint and compacted commits. It logs what it leaves undone.
+    /// Does all of `maintenance` except what is done every minute. It logs what it leaves undone.
     fn clean_and_compact(&self, fit: &mut Fit, maintenance: Maintenance) {
         let subject = self.log.subject();
         if let Err(why) = checkpoint::clean(&self.log, fit, now_millis()) {

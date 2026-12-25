@@ -421,7 +421,7 @@ pub struct FileAction {
     pub(crate) deleted: Option<i64>,
     /// Whether its commit changed the table's rows, and not only which files hold them.
     pub(crate) data_change: bool,
-    /// Its file's size in bytes. A remove may leave it out.
+    /// Its file's size in bytes. None for a remove without `extendedFileMetadata`.
     pub(crate) size: Option<i64>,
     pub(crate) json: Box<RawValue>,
 }
@@ -438,8 +438,8 @@ impl FileAction {
             deletion_timestamp: Option<i64>,
             #[serde(default)]
             data_change: Option<bool>,
-            #[serde(default)]
             size: Option<i64>,
+            extended_file_metadata: Option<bool>,
         }
         let fields: Fields = serde_json::from_str(json.get()).map_err(|e| format!("a file action in the log: {e}"))?;
         Ok(FileAction {
@@ -447,7 +447,10 @@ impl FileAction {
             key: file_key(&fields.path, fields.deletion_vector.as_ref()),
             deleted: fields.deletion_timestamp,
             data_change: fields.data_change.unwrap_or(true),
-            size: fields.size,
+            // The size of a remove without this flag may be a default, and not the file's.
+            size: fields
+                .size
+                .filter(|_| add || fields.extended_file_metadata == Some(true)),
             json,
         })
     }

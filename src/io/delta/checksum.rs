@@ -39,6 +39,7 @@ impl Checksum {
         checkpoint::for_each_file_batch(log, &table, |batch| {
             let adds = batch.column_by_name("add").expect("a column of the checkpoint");
             let sizes = adds.as_struct().column_by_name("size").expect("a field of an add");
+            // The number of rows in memory fits in an i64.
             files += (adds.len() - adds.null_count()) as i64;
             bytes += sizes.as_primitive::<Int64Type>().iter().flatten().sum::<i64>();
             Ok(())
@@ -133,6 +134,7 @@ mod tests {
     fn sized_remove(path: &str) -> Value {
         let mut action = remove(path, 1);
         action["remove"]["size"] = json!(10);
+        action["remove"]["extendedFileMetadata"] = json!(true);
         action
     }
 
@@ -176,10 +178,13 @@ mod tests {
 
     #[test]
     fn a_commit_whose_files_cannot_be_counted_gets_no_checksum_file() {
+        let mut unflagged = sized_remove("a");
+        unflagged["remove"]["extendedFileMetadata"] = json!(false);
         for (uncounted, why) in [
             (vec![add("b")], "no operation"),
             (vec![info("COMPUTE STATS"), add("a")], "a file added again"),
             (vec![info("DELETE"), remove("a", 1)], "a remove without a size"),
+            (vec![info("DELETE"), unflagged], "a remove whose size may be a default"),
         ] {
             let (_, log) = table();
             create(&log, &[], &["a"]);
