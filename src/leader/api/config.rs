@@ -30,15 +30,230 @@ use crate::config_file::{
     self, DestinationDto, FileConfig, FileSet, LookupSourceDto, LookupTableDto, PipelineDto, RawBundle, RouteDto,
     SourceDto,
 };
-use crate::leader::api::route_list::{Shaped, Shapes, Types};
+use crate::leader::api::route_list::{Methods, Routes, Shaped, Shapes, Types};
 use crate::leader::envelope::{ApiError, Envelope, Refusal};
 use crate::leader::store::Actor;
 use crate::leader::tree::TreeFiles;
-use crate::leader::{blocking, blocking_answer, git, streamed};
+use crate::leader::{AppState, blocking, blocking_answer, git, streamed};
 use crate::lookup::mmdb::{MmdbTable, Survey};
 use crate::plan::config::LookupFile;
 use crate::startup_config::leader_data_dir;
 use crate::topology::TopologyConfig;
+
+pub(crate) fn routes() -> Routes<AppState> {
+    Routes::new()
+        .route(
+            "/api/areas/{area}",
+            Methods::new().get(
+                "Read an area's whole configuration",
+                "Leave out `branch` to read main. Set `at` to read a specific commit. `config` \
+                 has the area's sources, routes, pipelines, destinations, lookup tables, grok \
+                 patterns and schemas. To replace one of those lists, start from the one here \
+                 and change it. Samples and tests are not included. If a file cannot be read, \
+                 the answer is 500. `errors` then names the file, and `config` has what is in \
+                 the other files. Do not send an incomplete list back, as any missing objects \
+                 will be removed.",
+                get_config,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/unreadable",
+            Methods::new().get(
+                "List an area's configuration files that cannot be read",
+                "Leave out `branch` to read main. Set `at` to read a specific commit. For a \
+                 worker group, the list includes the files of `shared`. `why` says what is \
+                 wrong with a file. Its `path` starts with `shared/`, or with `groups/` and the \
+                 worker group's ID. To read or repair the file, use \
+                 `/api/areas/{area}/files/{path}`. For `groups/east/pipelines/broken.json`, \
+                 `area` is `east` and `path` is `pipelines/broken.json`. You can delete the \
+                 file only if `deletable` is true.",
+                get_unreadable,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/sources-and-routes",
+            Methods::new().put(
+                "Replace an area's sources, routes or exception answers on a branch",
+                "Name a work branch in `branch`. Main cannot be edited directly. Send one or \
+                 more of `sources`, `routes` and `exceptions`. They are saved in one commit. A \
+                 part you leave out stays as it is. Each list you send replaces the whole list, \
+                 so an object you leave out of it is removed. Start from the lists in `GET \
+                 /api/areas/{area}`. Set `exceptions` to null to go back to the built-in \
+                 answers. `shared` takes no `exceptions`. The save goes through even if it \
+                 breaks something, and `errors` then says what is broken.",
+                put_sources_and_routes,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/destinations",
+            Methods::new().put(
+                "Replace an area's destinations on a branch",
+                "Name a work branch in `branch`. Main cannot be edited directly. Send every \
+                 destination that the area should have; any omitted destinations will be \
+                 removed. Start from `config.destinations` in `GET /api/areas/{area}`. The save \
+                 goes through even if it breaks something, and `errors` then says what is \
+                 broken.",
+                put_destinations,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/grok-patterns",
+            Methods::new().put(
+                "Replace an area's grok patterns on a branch",
+                "Name a work branch in `branch`. Main cannot be edited directly. Send every \
+                 pattern that the area should have; any omitted patterns will be removed. Start \
+                 from `config.grokPatterns` in `GET /api/areas/{area}`. The save goes through \
+                 even if it breaks something, and `errors` then says what is broken.",
+                put_grok_patterns,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/schemas",
+            Methods::new().put(
+                "Replace an area's schemas on a branch",
+                "Name a work branch in `branch`. Main cannot be edited directly. Send every \
+                 schema that the area should have, including all its fields; any omitted \
+                 schemas will be removed. Start from `config.schemas` in `GET \
+                 /api/areas/{area}`.",
+                put_schemas,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/lookups",
+            Methods::new().put(
+                "Replace an area's lookup tables on a branch",
+                "Name a work branch in `branch`. Main cannot be edited directly. Send every \
+                 table that the area should have; any omitted tables will be removed. Start \
+                 from `config.lookupTables` in `GET /api/areas/{area}`. To replace the rows of \
+                 a `csv` table, send the entire file text in `contents`. For a new `csv` \
+                 table, also set `path` to an empty string. To use a file you uploaded, set \
+                 `path` to the path that `POST /api/areas/{area}/lookups/upload` returns.",
+                put_lookup_tables,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/lookups/file",
+            Methods::new().get(
+                "Read a CSV lookup file's text",
+                "Leave out `branch` to read main. Set `at` to read a specific commit. `path` is \
+                 the path that the lookup table has, such as `lookups/sites.csv`.",
+                get_lookup_file,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/lookups/columns",
+            Methods::new().get(
+                "List a lookup file's columns, with a guess at each type",
+                "Leave out `branch` to read main. Set `at` to read a specific commit. `path` is \
+                 the path that the lookup table has, such as `lookups/sites.csv`. Set \
+                 `delimiter` if the CSV does not use commas. A lookup step can read each column \
+                 that `columns` names.",
+                get_lookup_columns,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/lookups/mmdb",
+            Methods::new().get(
+                "Read what a MaxMind database contains, and look up an IP address in it",
+                "Leave out `branch` to read main. Set `at` to read a specific commit. `path` is \
+                 the path that the lookup table has, such as `lookups/geo.mmdb`. Set `ip` to \
+                 look up an address. `record` is then what the database has for it, or null if \
+                 it has nothing. `networks` is how many networks the database has. `buildEpoch` \
+                 is when it was built, in seconds since the Unix epoch.",
+                get_lookup_mmdb,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/pipelines",
+            Methods::new().get(
+                "List an area's pipelines, with their steps",
+                "Leave out `branch` to read main. The answer lists only the area's own \
+                 pipelines. The routes of a worker group can also use the pipelines of \
+                 `shared`. To list those, use `shared` as the area. If a file cannot be read, \
+                 the answer is 500. `errors` then names the file, and the pipelines from the \
+                 other files are still listed.",
+                list_pipelines,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/pipelines/{id}",
+            Methods::new()
+                .get(
+                    "Read a pipeline by its ID, and the commit it was read at",
+                    "Leave out `branch` to read main. Set `at` to read a specific commit. A 404 with a \
+                     commit means that the commit does not have the pipeline.",
+                    get_pipeline,
+                )
+                .put(
+                    "Create or replace a pipeline on a branch",
+                    "Send the whole pipeline, with its steps in the form GET returns them. A field you leave \
+                     out is removed, so send `folder`, `steps` and `produces` when you rename a pipeline. \
+                     The ID in the path wins over the ID in the body.",
+                    put_pipeline,
+                )
+                .delete(
+                    "Delete a pipeline on a branch",
+                    "Name a work branch in `branch`. Main cannot be edited directly. To see which \
+                     routes and pipelines use it, read `GET \
+                     /api/areas/{area}/pipelines/{id}/connections` first. The pipeline is deleted \
+                     even if something still uses it, and `errors` then says what is broken.",
+                    delete_pipeline,
+                ),
+        )
+        .route(
+            "/api/areas/{area}/samples",
+            Methods::new().get(
+                "List an area's samples",
+                "Leave out `branch` to read main. `records` is how many records the sample has, \
+                 and `source` is the source they stand for. `written` is when the sample was \
+                 last saved, in seconds since the Unix epoch. `captured` is when its records \
+                 were captured or pasted. If a file cannot be read, the answer is 500. `errors` \
+                 then names the file, and the samples from the other files are still listed.",
+                list_samples,
+            ),
+        )
+        .route(
+            "/api/areas/{area}/samples/{id}",
+            Methods::new()
+                .get(
+                    "Read a sample and its records",
+                    "Leave out `branch` to read main. Set `at` to read a specific commit. \
+                     Each of `rows` is a record, with its `values` in the order of \
+                     `columns`. A column with a `value` has that value in every row, and \
+                     the rows leave it out. A 404 with a commit means that the commit does \
+                     not have the sample.",
+                    get_sample,
+                )
+                .put(
+                    "Create or replace a sample on a branch",
+                    "Name a work branch in `branch`. Main cannot be edited directly. Send \
+                     the whole sample, with `columns` and `rows` in the form GET returns \
+                     them. A sample has from 1 to 1000 records. The ID in the path wins \
+                     over the ID in the body. A test of the sample fails when the number \
+                     of records changes.",
+                    put_sample,
+                )
+                .delete(
+                    "Delete a sample on a branch",
+                    "Name a work branch in `branch`. Main cannot be edited directly. The sample's \
+                     tests cannot run without it. Delete them as well, as they will otherwise remain.",
+                    delete_sample,
+                ),
+        )
+        .route(
+            "/api/areas/{area}/undo",
+            Methods::new().post(
+                "Undo a branch's changes to one object or file",
+                "Name a work branch in `branch`. Main cannot be edited directly. The \
+                 object goes back to how it was when the branch left main, in a new \
+                 commit. An object that the branch added is removed. For a sample, a \
+                 test, a lookup file or a file that cannot be read, send only `path`, \
+                 its path in the area, such as `samples/example.json`. If nothing \
+                 changed, the answer is 409.",
+                undo,
+            ),
+        )
+}
 
 /// What a request that names no branch acts on: `main`, so it reads what the fleet runs, and a write is refused by
 /// [`Writing::open`] the same as one aimed at `main` by name.
@@ -98,7 +313,7 @@ impl Shaped for BaseCommit {
         shapes.header = Some(BASE_COMMIT_HEADER);
         // A save that names no branch goes to `main`, and is refused.
         if let Some(query) = &mut shapes.query {
-            query.insert("required".into(), serde_json::json!(["branch"]));
+            query["required"] = serde_json::json!(["branch"]);
         }
     }
 }
@@ -1209,7 +1424,7 @@ fn new_in(
 
 // -- GET /api/areas/{area} -------------------------------------------------
 
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct Config {
     config: Option<FileConfig>,
     /// The commit this was read at. An editor sends it back on the save, and a save is refused if the branch has
@@ -1248,7 +1463,7 @@ impl ConfigQuery {
     }
 }
 
-pub(crate) async fn get_config(AxPath(area): AxPath<String>, Query(q): Query<ConfigQuery>) -> Envelope<Config> {
+async fn get_config(AxPath(area): AxPath<String>, Query(q): Query<ConfigQuery>) -> Envelope<Config> {
     blocking_answer(move || config_in(&leader_data_dir(), &area, &q)).await
 }
 
@@ -1298,7 +1513,7 @@ async fn refuse_unlisted_source_certificates(
 
 /// Any of an area's sources, its routes and, in a group, its `exceptions` setting. A part left out stays as it is; a
 /// `null` `exceptions` gives the built-in answers. An unknown key is refused: a misspelt part would otherwise be left out.
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SourcesAndRoutes {
     sources: Option<Vec<SourceDto>>,
@@ -1352,7 +1567,7 @@ impl SourcesAndRoutes {
 
 /// One commit for every part given, so no commit has a route that names a source it lacks, and a refusal saves none of
 /// them.
-pub(crate) async fn put_sources_and_routes(
+async fn put_sources_and_routes(
     State(state): State<crate::leader::AppState>,
     Extension(actor): Extension<Actor>,
     at: Addressed,
@@ -1370,7 +1585,7 @@ pub(crate) async fn put_sources_and_routes(
     at.save(actor, Touches::Every, message, |file| body.apply(file)).await
 }
 
-pub(crate) async fn put_destinations(
+async fn put_destinations(
     State(state): State<crate::leader::AppState>,
     Extension(actor): Extension<Actor>,
     at: Addressed,
@@ -1449,7 +1664,7 @@ pub(crate) async fn describe_certificates(Json(req): Json<DescribeRequest>) -> E
         .into()
 }
 
-pub(crate) async fn put_grok_patterns(
+async fn put_grok_patterns(
     Extension(actor): Extension<Actor>,
     at: Addressed,
     Json(patterns): Json<Vec<config_file::GrokPatternDto>>,
@@ -1460,7 +1675,7 @@ pub(crate) async fn put_grok_patterns(
     .await
 }
 
-pub(crate) async fn put_schemas(
+async fn put_schemas(
     Extension(actor): Extension<Actor>,
     at: Addressed,
     Json(schemas): Json<Vec<config_file::SchemaDto>>,
@@ -1473,14 +1688,14 @@ pub(crate) async fn put_schemas(
 
 /// A table as the editor sends it. A CSV table may carry its file's new text in `contents`, which is committed under
 /// `lookups/` in the same commit as the table and never stored in the table itself.
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 pub(crate) struct LookupTableEdit {
     #[serde(flatten)]
     table: LookupTableDto,
     contents: Option<String>,
 }
 
-pub(crate) async fn put_lookup_tables(
+async fn put_lookup_tables(
     State(state): State<crate::leader::AppState>,
     Extension(actor): Extension<Actor>,
     at: Addressed,
@@ -1637,41 +1852,54 @@ fn sanitize_filename(name: &str) -> String {
     }
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 pub(crate) struct LookupFileQuery {
     #[serde(flatten)]
     read: ConfigQuery,
     path: String,
-    ip: Option<String>,
 }
 
-/// A CSV lookup file's text, for the editor to page, search and change, and the commit it was read at. The text is
-/// written into the answer from the mapped file as it is sent, so the leader holds no copy of it.
-pub(crate) async fn get_lookup_file(AxPath(area): AxPath<String>, Query(q): Query<LookupFileQuery>) -> Response {
-    lookup_file_in(leader_data_dir(), area, q).await
+/// A CSV lookup file's text, for the editor to page, search and change, and the commit it was read at.
+async fn get_lookup_file(
+    AxPath(area): AxPath<String>,
+    Query(q): Query<LookupFileQuery>,
+) -> Result<LookupFileText, Refusal> {
+    blocking(move || lookup_text_in(&leader_data_dir(), &area, &q)).await
 }
 
-async fn lookup_file_in(data_dir: PathBuf, area: String, q: LookupFileQuery) -> Response {
-    let (map, commit) = match blocking(move || lookup_text_in(&data_dir, &area, &q)).await {
-        Ok(found) => found,
-        Err(e) => return Envelope::<()>::refused(e).into_response(),
-    };
-    let body = streamed(move |out| {
-        let text = std::str::from_utf8(&map).map_err(std::io::Error::other)?;
-        Ok(Envelope::ok(LookupFileText { commit: &commit, text }).write_json(out)?)
-    });
-    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+/// A CSV lookup file, mapped and checked to be UTF-8, and the commit it was read at.
+#[derive(Debug)]
+pub(crate) struct LookupFileText {
+    map: memmap2::Mmap,
+    commit: String,
 }
 
-/// A lookup file's text and the commit it was read at: the data of the answer.
-#[derive(serde::Serialize)]
-struct LookupFileText<'a> {
+/// [`LookupFileText`] as it is sent.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+struct SentText<'a> {
     text: &'a str,
     commit: &'a str,
 }
 
-/// A CSV lookup file, mapped and checked to be UTF-8, and the commit it was read at.
-fn lookup_text_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<(memmap2::Mmap, String), Refusal> {
+/// The text is written into the answer from the mapped file as it is sent, so the leader holds no copy of it.
+impl IntoResponse for LookupFileText {
+    fn into_response(self) -> Response {
+        let body = streamed(move |out| {
+            let text = std::str::from_utf8(&self.map).map_err(std::io::Error::other)?;
+            let commit = &self.commit;
+            Ok(Envelope::ok(SentText { text, commit }).write_json(out)?)
+        });
+        ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+    }
+}
+
+impl Shaped for LookupFileText {
+    fn shape(types: &mut Types, shapes: &mut Shapes) {
+        Envelope::<SentText>::shape(types, shapes);
+    }
+}
+
+fn lookup_text_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<LookupFileText, Refusal> {
     let (file, commit) = read_lookup_file_in(data_dir, area, q)?;
     let map = file.map().map_err(|e| Refusal::internal(e.to_string()))?;
     std::str::from_utf8(&map).map_err(|e| {
@@ -1680,7 +1908,7 @@ fn lookup_text_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<(m
             q.path
         ))
     })?;
-    Ok((map, commit))
+    Ok(LookupFileText { map, commit })
 }
 
 /// A lookup file at the branch's current commit or at `at`, and that commit. Only a path in `lookups/` is read.
@@ -1694,12 +1922,31 @@ fn read_lookup_file_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Resu
     Ok((file, reading.commit))
 }
 
-/// What an MMDB file says about itself, and the record for `ip` when one is named: null when no network holds it.
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+pub(crate) struct MmdbQuery {
+    #[serde(flatten)]
+    file: LookupFileQuery,
+    ip: Option<String>,
+}
+
+/// What an MMDB file says about itself.
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MmdbInfo {
+    database_type: String,
+    build_epoch: u64,
+    ip_version: u16,
+    languages: Vec<String>,
+    networks: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    /// The record for the `ip` asked for: null when no network has it, and absent when none was asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    record: Option<serde_json::Value>,
+}
+
 /// The file is read-only here.
-pub(crate) async fn get_lookup_mmdb(
-    AxPath(area): AxPath<String>,
-    Query(q): Query<LookupFileQuery>,
-) -> Envelope<serde_json::Value> {
+async fn get_lookup_mmdb(AxPath(area): AxPath<String>, Query(q): Query<MmdbQuery>) -> Envelope<MmdbInfo> {
     blocking_answer(move || mmdb_info_in(&leader_data_dir(), &area, &q).into()).await
 }
 
@@ -1726,7 +1973,7 @@ fn surveyed_mmdb(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<(Mm
     Ok((table, survey))
 }
 
-fn mmdb_info_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<serde_json::Value, Refusal> {
+fn mmdb_info_in(data_dir: &Path, area: &str, q: &MmdbQuery) -> Result<MmdbInfo, Refusal> {
     let ip: Option<std::net::IpAddr> = (q.ip.as_deref())
         .map(|ip| {
             ip.trim()
@@ -1734,37 +1981,32 @@ fn mmdb_info_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<serd
                 .map_err(|_| Refusal::invalid(format!("{ip:?} is not an IP address")))
         })
         .transpose()?;
-    let (table, survey) = surveyed_mmdb(data_dir, area, q)?;
-    let networks = survey.networks;
+    let (table, survey) = surveyed_mmdb(data_dir, area, &q.file)?;
     let meta = table.metadata();
-    let mut info = serde_json::json!({
-        "databaseType": meta.database_type,
-        "buildEpoch": meta.build_epoch,
-        "ipVersion": meta.ip_version,
-        "languages": meta.languages,
-        "networks": networks,
-    });
-    if let Some(english) = meta.description.get("en") {
-        info["description"] = english.as_str().into();
-    }
-    if let Some(ip) = ip {
-        let record = table
-            .find(ip)
-            .and_then(|record| record.decode::<serde_json::Value>().ok().flatten());
-        info["record"] = record.unwrap_or_default();
-    }
-    Ok(info)
+    let record = |ip| {
+        let record = table.find(ip)?;
+        record.decode::<serde_json::Value>().ok().flatten()
+    };
+    Ok(MmdbInfo {
+        database_type: meta.database_type.clone(),
+        build_epoch: meta.build_epoch,
+        ip_version: meta.ip_version,
+        languages: meta.languages.clone(),
+        networks: survey.networks,
+        description: meta.description.get("en").cloned(),
+        record: ip.map(|ip| record(ip).unwrap_or_default()),
+    })
 }
 
 /// What a file-backed lookup table is read as.
-#[derive(serde::Deserialize, Clone, Copy)]
+#[derive(serde::Deserialize, Clone, Copy, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum LookupFileKind {
     Csv,
     Mmdb,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 pub(crate) struct LookupColumnsQuery {
     #[serde(flatten)]
     file: LookupFileQuery,
@@ -1776,14 +2018,27 @@ pub(crate) struct LookupColumnsQuery {
 
 /// The columns a lookup step can read from a lookup file: a CSV's header row, or every path an MMDB file's records
 /// give a value at. `guessed` gives each one the type its values are guessed to have, as a table's `fields` would.
-pub(crate) async fn get_lookup_columns(
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct LookupColumns {
+    columns: Vec<String>,
+    guessed: Vec<GuessedColumn>,
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+struct GuessedColumn {
+    name: String,
+    #[serde(rename = "type")]
+    ty: String,
+}
+
+async fn get_lookup_columns(
     AxPath(area): AxPath<String>,
     Query(q): Query<LookupColumnsQuery>,
-) -> Envelope<serde_json::Value> {
+) -> Envelope<LookupColumns> {
     blocking_answer(move || columns_in(&leader_data_dir(), &area, &q).into()).await
 }
 
-fn columns_in(data_dir: &Path, area: &str, q: &LookupColumnsQuery) -> Result<serde_json::Value, Refusal> {
+fn columns_in(data_dir: &Path, area: &str, q: &LookupColumnsQuery) -> Result<LookupColumns, Refusal> {
     let columns = match q.kind {
         LookupFileKind::Mmdb => surveyed_mmdb(data_dir, area, &q.file)?.1.paths,
         LookupFileKind::Csv => {
@@ -1794,11 +2049,14 @@ fn columns_in(data_dir: &Path, area: &str, q: &LookupColumnsQuery) -> Result<ser
             crate::lookup::csv_columns(&q.file.path, &map, delimiter).map_err(|e| Refusal::invalid(e.to_string()))?
         }
     };
-    let guessed: Vec<_> = (columns.iter())
-        .map(|c| serde_json::json!({ "name": c.name, "type": c.ty.to_string() }))
-        .collect();
-    let columns: Vec<_> = columns.into_iter().map(|c| c.name).collect();
-    Ok(serde_json::json!({ "columns": columns, "guessed": guessed }))
+    let guessed = |column: crate::lookup::Guessed| GuessedColumn {
+        ty: column.ty.to_string(),
+        name: column.name,
+    };
+    Ok(LookupColumns {
+        columns: columns.iter().map(|c| c.name.clone()).collect(),
+        guessed: columns.into_iter().map(guessed).collect(),
+    })
 }
 
 // -- pipelines --------------------------------------------------------------
@@ -1810,10 +2068,7 @@ pub(crate) struct Pipelines {
     commit: Option<String>,
 }
 
-pub(crate) async fn list_pipelines(
-    AxPath(area): AxPath<String>,
-    Query(branch): Query<BranchQuery>,
-) -> Envelope<Pipelines> {
+async fn list_pipelines(AxPath(area): AxPath<String>, Query(branch): Query<BranchQuery>) -> Envelope<Pipelines> {
     let q = ConfigQuery { branch, at: None };
     blocking_answer(move || pipelines_in(&leader_data_dir(), &area, &q)).await
 }
@@ -1836,7 +2091,7 @@ pub(crate) struct Pipeline {
     commit: Option<String>,
 }
 
-pub(crate) async fn get_pipeline(
+async fn get_pipeline(
     AxPath((area, id)): AxPath<(String, String)>,
     Query(q): Query<ConfigQuery>,
 ) -> Envelope<Pipeline> {
@@ -1869,7 +2124,7 @@ fn pipeline_in(data_dir: &Path, area: &str, id: &str, q: &ConfigQuery) -> Envelo
 }
 
 /// Create-or-replace by the stable `{id}`. Display names may repeat or change; the path owns the identity.
-pub(crate) async fn put_pipeline(
+async fn put_pipeline(
     Extension(actor): Extension<Actor>,
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
@@ -1892,7 +2147,7 @@ fn replace_pipeline(file: &mut FileConfig, id: &str, mut pipeline: PipelineDto) 
     }
 }
 
-pub(crate) async fn delete_pipeline(
+async fn delete_pipeline(
     Extension(actor): Extension<Actor>,
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
@@ -1976,11 +2231,7 @@ pub(crate) enum UndoRequest {
 
 /// Puts one object, or one file no section owns, back the way it was where the branch left `main`, as one save on
 /// the branch.
-pub(crate) async fn undo(
-    Extension(actor): Extension<Actor>,
-    at: Addressed,
-    Json(req): Json<UndoRequest>,
-) -> Envelope<Save> {
+async fn undo(Extension(actor): Extension<Actor>, at: Addressed, Json(req): Json<UndoRequest>) -> Envelope<Save> {
     blocking_answer(move || undo_in(&leader_data_dir(), &at.branch, at.base, &at.area, req, &actor)).await
 }
 
@@ -2255,7 +2506,7 @@ fn fill_written(reading: &Reading, samples: &mut [config_file::SampleSummary]) -
     Ok(())
 }
 
-pub(crate) async fn list_samples(AxPath(area): AxPath<String>, Query(q): Query<BranchQuery>) -> Envelope<Samples> {
+async fn list_samples(AxPath(area): AxPath<String>, Query(q): Query<BranchQuery>) -> Envelope<Samples> {
     let branch = q.name().to_string();
     let read = blocking(move || {
         let reading = open_for_read(&branch, &area)?;
@@ -2281,10 +2532,7 @@ pub(crate) async fn list_samples(AxPath(area): AxPath<String>, Query(q): Query<B
 }
 
 /// A sample at the branch's tip, or at the commit `at` names.
-pub(crate) async fn get_sample(
-    AxPath((area, id)): AxPath<(String, String)>,
-    Query(q): Query<ConfigQuery>,
-) -> Envelope<Sample> {
+async fn get_sample(AxPath((area, id)): AxPath<(String, String)>, Query(q): Query<ConfigQuery>) -> Envelope<Sample> {
     let read = blocking(move || {
         let reading = q.open_in(&leader_data_dir(), &area)?;
         let sample =
@@ -2310,7 +2558,7 @@ pub(crate) async fn get_sample(
 }
 
 /// Create-or-replace by the `{id}` in the path, which is the sample's id whatever the body says.
-pub(crate) async fn put_sample(
+async fn put_sample(
     Extension(actor): Extension<Actor>,
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
@@ -2336,7 +2584,7 @@ pub(crate) async fn put_sample(
 }
 
 /// Removing it from the branch. The blob stays reachable in history, which is what makes a rollback restore it.
-pub(crate) async fn delete_sample(
+async fn delete_sample(
     Extension(actor): Extension<Actor>,
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
@@ -2468,7 +2716,7 @@ fn write_one_file(
 // names is reachable here, which keeps these routes from opening any other file in the repository.
 
 /// One file that does not load, by its path in the repository.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UnreadableFile {
     path: String,
@@ -2477,7 +2725,7 @@ pub(crate) struct UnreadableFile {
     deletable: bool,
 }
 
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct Unreadable {
     files: Vec<UnreadableFile>,
     /// The commit this was read at, which a write of a listed file sends back. Absent when the read failed.
@@ -2536,7 +2784,7 @@ fn unreadable_of(reading: Reading) -> Result<(Vec<UnreadableFile>, String), Refu
 }
 
 /// What does not load at the branch's tip, or at the commit `at` names.
-pub(crate) async fn get_unreadable(AxPath(area): AxPath<String>, Query(q): Query<ConfigQuery>) -> Envelope<Unreadable> {
+async fn get_unreadable(AxPath(area): AxPath<String>, Query(q): Query<ConfigQuery>) -> Envelope<Unreadable> {
     let read = move || {
         let (files, commit) = unreadable_of(q.open_in(&leader_data_dir(), &area)?)?;
         Ok::<_, Refusal>(Unreadable {
@@ -4476,8 +4724,7 @@ mod tests {
         std::fs::remove_dir_all(&data).ok();
     }
 
-    fn query(path: &str, ip: Option<&str>) -> LookupFileQuery {
-        let (path, ip) = (path.to_string(), ip.map(str::to_string));
+    fn query(path: &str) -> LookupFileQuery {
         LookupFileQuery {
             // Where `a_repo_holding` seeds its files.
             read: ConfigQuery {
@@ -4486,22 +4733,24 @@ mod tests {
                 },
                 at: None,
             },
-            path,
-            ip,
+            path: path.to_string(),
         }
     }
 
-    /// A lookup file's query and its columns' query read `branch` and `at` as any config read does, and `path`; the
-    /// file query also reads `ip`.
+    /// Each query of a lookup file reads `branch` and `at` as any config read does, and `path`; the MMDB query also reads
+    /// `ip`.
     #[test]
     fn a_lookup_files_address_names_its_branch_and_commit() {
         let uri: axum::http::Uri = "/x?branch=work&at=c0ffee&path=lookups%2Fa.csv&ip=10.0.0.1"
             .parse()
             .unwrap();
-        let axum::extract::Query(q) = axum::extract::Query::<LookupFileQuery>::try_from_uri(&uri).unwrap();
-        assert_eq!(q.read.branch.name(), "work");
-        assert_eq!(q.read.at.as_deref(), Some("c0ffee"));
-        assert_eq!((q.path.as_str(), q.ip.as_deref()), ("lookups/a.csv", Some("10.0.0.1")));
+        let axum::extract::Query(q) = axum::extract::Query::<MmdbQuery>::try_from_uri(&uri).unwrap();
+        assert_eq!(q.file.read.branch.name(), "work");
+        assert_eq!(q.file.read.at.as_deref(), Some("c0ffee"));
+        assert_eq!(
+            (q.file.path.as_str(), q.ip.as_deref()),
+            ("lookups/a.csv", Some("10.0.0.1"))
+        );
         let uri: axum::http::Uri = "/x?at=c0ffee&path=lookups%2Fa.csv&type=csv".parse().unwrap();
         let axum::extract::Query(q) = axum::extract::Query::<LookupColumnsQuery>::try_from_uri(&uri).unwrap();
         assert_eq!(q.file.read.at.as_deref(), Some("c0ffee"));
@@ -4521,7 +4770,7 @@ mod tests {
         };
         writing.commit(vec![removed], "remove", &Actor::system()).unwrap();
         let work = |at: Option<&str>| {
-            let mut q = query("lookups/a.csv", None);
+            let mut q = query("lookups/a.csv");
             q.read.at = at.map(str::to_string);
             q
         };
@@ -4529,7 +4778,7 @@ mod tests {
         assert_eq!(
             lookup_text_in(&data, config_file::SHARED_DIR, &work(Some(&held)))
                 .unwrap()
-                .0[..],
+                .map[..],
             *b"ip,host\n"
         );
         std::fs::remove_dir_all(&data).ok();
@@ -4547,26 +4796,16 @@ mod tests {
             ],
         );
         let commit = Reading::open_in(&data, "work", "shared").unwrap().commit;
-        let answer = lookup_file_in(
-            data.clone(),
-            config_file::SHARED_DIR.to_string(),
-            query("lookups/a.csv", None),
-        )
-        .await;
-        assert_eq!(answer.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+        let answer = |path| lookup_text_in(&data, config_file::SHARED_DIR, &query(path)).into_response();
+        let read = answer("lookups/a.csv");
+        assert_eq!(read.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(read.into_body(), usize::MAX).await.unwrap();
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
             serde_json::json!({"ok": true, "errors": [], "text": "ip,host\n10.0.0.1,\"a \\\"b\\\"\"\n", "commit": commit})
         );
-        let refused = lookup_file_in(
-            data.clone(),
-            config_file::SHARED_DIR.to_string(),
-            query("lookups/b.bin", None),
-        )
-        .await;
         assert_eq!(
-            refused.status(),
+            answer("lookups/b.bin").status(),
             StatusCode::UNPROCESSABLE_ENTITY,
             "refused before the answer starts"
         );
@@ -4580,13 +4819,13 @@ mod tests {
             &[("lookups/a.csv", b"ip,host\n"), ("lookups/b.bin", b"\xff")],
         );
         assert_eq!(
-            lookup_text_in(&data, config_file::SHARED_DIR, &query("lookups/a.csv", None))
+            lookup_text_in(&data, config_file::SHARED_DIR, &query("lookups/a.csv"))
                 .unwrap()
-                .0[..],
+                .map[..],
             *b"ip,host\n"
         );
         for refused in ["system.json", "lookups/../system.json", "/etc/passwd", "lookups/b.bin"] {
-            lookup_text_in(&data, config_file::SHARED_DIR, &query(refused, None)).expect_err(refused);
+            lookup_text_in(&data, config_file::SHARED_DIR, &query(refused)).expect_err(refused);
         }
         std::fs::remove_dir_all(&data).ok();
     }
@@ -4600,7 +4839,13 @@ mod tests {
                 include_bytes!("../../lookup/test-data/test-city.mmdb"),
             )],
         );
-        let info = |ip| mmdb_info_in(&data, config_file::SHARED_DIR, &query("lookups/city.mmdb", ip));
+        let info = |ip: Option<&str>| {
+            let q = MmdbQuery {
+                file: query("lookups/city.mmdb"),
+                ip: ip.map(str::to_string),
+            };
+            mmdb_info_in(&data, config_file::SHARED_DIR, &q).map(|info| serde_json::to_value(info).unwrap())
+        };
         let started = std::time::Instant::now();
         let all = info(None).unwrap();
         eprintln!("walked {} networks in {:?}", all["networks"], started.elapsed());
@@ -4635,11 +4880,12 @@ mod tests {
                 &data,
                 config_file::SHARED_DIR,
                 &LookupColumnsQuery {
-                    file: query(path, None),
+                    file: query(path),
                     kind,
                     delimiter: delimiter.map(str::to_string),
                 },
             )
+            .map(|columns| serde_json::to_value(columns).unwrap())
         };
         let csv = columns("lookups/hosts.csv", LookupFileKind::Csv, Some(";")).unwrap();
         assert_eq!(csv["columns"], serde_json::json!(["ip", "host", "port"]));

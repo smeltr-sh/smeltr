@@ -804,10 +804,7 @@
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/{area}",
-    "summary": "Read the area configuration and its revision",
-    "access": "Viewer in this area",
-    "note": "Optional branch selects a work branch. Use at for a specific commit."
+    "path": "/api/areas/{area}"
   },
   {
     "group": "configuration",
@@ -850,20 +847,21 @@
     "group": "configuration",
     "method": "PUT",
     "path": "/api/areas/{area}/destinations",
-    "summary": "Replace the area’s destination list",
-    "access": "Editor in this area",
     "save": true,
     "query": "branch=rename-logs",
-    "body": [],
-    "note": "Use config.destinations from the area response. Replace this empty example before submitting, since it would remove all destinations.",
-    "schema": "destination[]"
+    "body": [
+      {
+        "id": "archive",
+        "type": "kafka",
+        "brokers": "kafka.example.org:9092",
+        "defaultTopic": "archive"
+      }
+    ]
   },
   {
     "group": "configuration",
     "method": "PUT",
     "path": "/api/areas/{area}/grok-patterns",
-    "summary": "Replace the area’s Grok patterns",
-    "access": "Editor in this area",
     "save": true,
     "query": "branch=rename-logs",
     "body": [
@@ -871,9 +869,7 @@
         "id": "STATUS",
         "pattern": "[0-9]+"
       }
-    ],
-    "note": "Preserve every pattern still referenced by a pipeline.",
-    "schema": "Grok pattern[]"
+    ]
   },
   {
     "group": "configuration",
@@ -888,8 +884,6 @@
     "group": "configuration",
     "method": "PUT",
     "path": "/api/areas/{area}/lookups",
-    "summary": "Replace the area’s lookup tables",
-    "access": "Editor in this area",
     "save": true,
     "query": "branch=rename-logs",
     "body": [
@@ -899,47 +893,33 @@
         "headers": ["ip"],
         "rows": [["192.0.2.1"]]
       }
-    ],
-    "note": "Send the complete list. File-backed entries can include contents as a string.",
-    "schema": "lookup table[]"
+    ]
   },
   {
     "group": "configuration",
     "method": "GET",
     "path": "/api/areas/{area}/lookups/columns",
-    "summary": "Discover lookup columns and inferred types",
-    "access": "Viewer in this area",
-    "query": "path=lookups/3b47dd3c7c5252e5-sites.csv&type=csv",
-    "note": "Required type is csv or mmdb. Optional delimiter selects the CSV separator. Optional branch selects a work branch. Use at for a specific commit."
+    "query": "path=lookups/3b47dd3c7c5252e5-sites.csv&type=csv"
   },
   {
     "group": "configuration",
     "method": "GET",
     "path": "/api/areas/{area}/lookups/file",
-    "summary": "Read a UTF-8 CSV lookup and its revision",
-    "access": "Viewer in this area",
-    "query": "path=lookups/3b47dd3c7c5252e5-sites.csv",
-    "note": "Use a path under lookups/. Optional branch selects a work branch. Use at for a specific commit."
+    "query": "path=lookups/3b47dd3c7c5252e5-sites.csv"
   },
   {
     "group": "configuration",
     "method": "GET",
     "path": "/api/areas/{area}/lookups/mmdb",
-    "summary": "Inspect a MaxMind database and optionally query an IP",
-    "access": "Viewer in this area",
-    "query": "path=lookups/geo.mmdb&ip=10.1.5.5",
-    "note": "path is required. Omit ip for metadata only. Optional branch selects a work branch. Use at for a specific commit."
+    "query": "path=lookups/geo.mmdb&ip=10.1.5.5"
   },
   {
     "group": "configuration",
     "method": "POST",
     "path": "/api/areas/{area}/lookups/upload",
-    "summary": "Upload a lookup file and commit it",
-    "access": "Editor in this area",
     "save": true,
     "query": "branch=rename-logs",
-    "file": "sites.csv",
-    "note": "Send a named file part. Optional delimiter query parameter is one ASCII character, default comma."
+    "file": "sites.csv"
   },
   {
     "group": "configuration",
@@ -1022,44 +1002,32 @@
     "group": "configuration",
     "method": "POST",
     "path": "/api/areas/{area}/preview/pipeline",
-    "summary": "Run a pipeline over a sample or capture",
-    "access": "Viewer in this area",
     "body": {
       "config": "{\"version\":6,\"pipelines\":[{\"id\":\"parse\",\"name\":\"Parse\",\"steps\":[]}]}",
       "pipeline": "parse",
       "sample": "example"
-    },
-    "note": "Encode the area config as a JSON string. Use capture instead of sample for held rows. A filter narrows output and attribution traces changes. Use show_internal for control variables. Optional branch selects a work branch.",
-    "schema": "config: string, pipeline?: string, sample?: string, capture?: string, show_internal?: boolean, filter?: string, attribution?: boolean, as_sample?: object, dictionary?: boolean, after_dot?: object, capture_filter?: object, test?: string"
+    }
   },
   {
     "group": "configuration",
     "method": "POST",
     "path": "/api/areas/{area}/preview/routes",
-    "summary": "Preview how records traverse the area’s routes",
-    "access": "Viewer in this area",
     "body": {
-      "config": "CONFIG_JSON",
+      "config": "{\"version\":6,\"sources\":[{\"id\":\"events\",\"type\":\"kafka\",\"brokers\":\"kafka.example.org:9092\",\"groupId\":\"smeltr\",\"topics\":[\"events\"]}],\"destinations\":[{\"id\":\"archive\",\"type\":\"kafka\",\"brokers\":\"kafka.example.org:9092\",\"defaultTopic\":\"archive\"}],\"pipelines\":[{\"id\":\"parse\",\"name\":\"Parse\",\"steps\":[]}],\"routes\":[{\"id\":\"all\",\"source\":\"events\",\"pipeline\":\"parse\",\"deliver\":[{\"to\":[\"archive\"]}]}]}",
       "sample": "example",
       "source": "events"
-    },
-    "note": "Supply serialized config and a sample or capture. Optional source selects the input. A test ID enables comparison. Optional branch selects a work branch.",
-    "schema": "config: string, sample?: string, source?: string, capture?: string, test?: string"
+    }
   },
   {
     "group": "configuration",
     "method": "POST",
     "path": "/api/areas/{area}/preview/schema-import",
-    "summary": "Infer a schema from text using an importer pipeline",
-    "access": "Viewer in this area",
     "body": {
-      "config": "CONFIG_JSON",
+      "config": "{\"version\":6,\"pipelines\":[{\"id\":\"parse\",\"name\":\"Parse\",\"steps\":[{\"id\":\"field\",\"type\":\"code\",\"body\":\"$.field = $._raw; $.type = \\\"str\\\";\"}]}]}",
       "pipeline": "parse",
       "id": "events",
-      "text": "test"
-    },
-    "note": "Use a serialized configuration. title and lineBreaker are optional.",
-    "schema": "config: string, pipeline: string, id: string, text: string, title?: string, lineBreaker?: string"
+      "text": "host"
+    }
   },
   {
     "group": "configuration",
@@ -1116,8 +1084,6 @@
     "group": "configuration",
     "method": "PUT",
     "path": "/api/areas/{area}/schemas",
-    "summary": "Replace the complete schema list",
-    "access": "Editor in this area",
     "save": true,
     "query": "branch=rename-logs",
     "body": [
@@ -1126,23 +1092,37 @@
         "title": "Events",
         "fields": []
       }
-    ],
-    "note": "Include unchanged schemas and preserve field definitions.",
-    "schema": "schema[]"
+    ]
   },
   {
     "group": "configuration",
     "method": "PUT",
     "path": "/api/areas/{area}/sources-and-routes",
-    "summary": "Update sources, routes or exception handling together",
-    "access": "Editor in this area",
     "save": true,
     "query": "branch=rename-logs",
     "body": {
-      "routes": []
-    },
-    "note": "Omitted sections stay unchanged. This example clears all routes. Set exceptions to null to clear it.",
-    "schema": "routes?: array, sources?: object[], exceptions?: object|null"
+      "sources": [
+        {
+          "id": "events",
+          "type": "kafka",
+          "brokers": "kafka.example.org:9092",
+          "groupId": "smeltr",
+          "topics": ["events"]
+        }
+      ],
+      "routes": [
+        {
+          "id": "all",
+          "source": "events",
+          "pipeline": "parse",
+          "deliver": [
+            {
+              "to": ["archive"]
+            }
+          ]
+        }
+      ]
+    }
   },
   {
     "group": "configuration",
@@ -1273,10 +1253,7 @@
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/{area}/unreadable",
-    "summary": "List configuration files that could not be loaded",
-    "access": "Viewer in this area",
-    "note": "Each path starts with shared/ or groups/ID/. The file's area is shared or that ID. To read or repair the file, use that area and the rest of the path. Optional branch selects a work branch. Use at for a specific commit."
+    "path": "/api/areas/{area}/unreadable"
   },
   {
     "group": "configuration",

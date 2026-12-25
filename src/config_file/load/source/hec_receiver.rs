@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 pub type HecReceiverSourceDto = ReceiverSourceDto<HecReceiverDto, NoFramingDto>;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct HecReceiverDto {
     /// Whether a request is answered only once every destination has its records, rather than as soon as it is

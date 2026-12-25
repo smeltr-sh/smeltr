@@ -5,7 +5,7 @@ use crate::config_file::dto;
 use serde::{Deserialize, Serialize};
 
 /// Where a Delta table is. How its storage is reached is flattened beside it (see `NoUnknownKeys`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DeltaTableDto {
     /// The table's root, `s3://bucket/path`, `gs://bucket/path` or
@@ -64,7 +64,7 @@ impl DeltaTableDto {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DeltaDestinationDto {
     #[serde(flatten)]
@@ -199,6 +199,7 @@ impl DestinationSpec for DeltaDestinationDto {
             file_interval: std::time::Duration::from_secs(file_interval_secs.0),
             other_keys: to_other_keys(*other_keys, other_keys_column),
             changes: changes.to_plan(*maintain_table),
+            listed: Default::default(),
         })
     }
 

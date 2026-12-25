@@ -2,7 +2,7 @@ use super::super::shared::*;
 use super::SourceSpec;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct EventHubsSourceDto {
     /// The namespace: its name in Azure's public cloud, its host name in another cloud, or `host:port`.
