@@ -1444,9 +1444,7 @@ mod tests {
         let errors = compiled(r#", "autoCreate": true"#).unwrap_err();
         assert!(
             errors.len() == 1
-                && errors[0]
-                    .message
-                    .contains("`@timestamp` field, and pipeline `q` gives none")
+                && errors[0].message.contains("`@timestamp`, and pipeline `q` gives none")
                 && errors[0].field == Some("autoCreate"),
             "{errors:?}"
         );
@@ -1463,7 +1461,7 @@ mod tests {
         assert!(compiled(TIMED, "").is_ok(), "an index needs no time");
         let errors = compiled(TIMED, r#", "autoCreate": true"#).unwrap_err();
         assert!(
-            errors.len() == 1 && errors[0].message.contains("`@timestamp` field, and source `k`"),
+            errors.len() == 1 && errors[0].message.contains("`@timestamp`, and source `k`"),
             "{errors:?}"
         );
     }
