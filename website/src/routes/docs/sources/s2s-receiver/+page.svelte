@@ -248,8 +248,8 @@ token = 0d2a5f6c-4b1e-4c3a-9f7d-2e8b6a1c5d40`;
     The receiver acknowledges an event once every record holding its bytes has reached every
     destination. Set <code>useACK = true</code> on every forwarder whose events must all arrive; an
     event can then arrive twice. A line longer than what the forwarder sends before it waits for an
-    acknowledgement is acknowledged early, so it is lost if its worker stops or crashes before the
-    line ends. Splunk's
+    acknowledgement is acknowledged early, so it is lost if its worker stops, crashes or frees the
+    line's memory in a long outage before the line ends. Splunk's
     <a
       href="https://help.splunk.com/en/splunk-enterprise/forward-and-process-data/forwarding-and-receiving-data/10.2/perform-advanced-configuration/protect-against-loss-of-in-flight-data"
       >Protect against loss of in-flight data</a

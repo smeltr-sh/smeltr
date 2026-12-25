@@ -66,13 +66,13 @@ pub(crate) fn routes() -> Routes<AppState> {
                  `{\"source\": ID}` for a route's condition or a capture filter at a source, \
                  `{\"when\": route ID}` for a delivery condition, or `{\"destination\": ID}` for \
                  a capture filter at a destination. For a step, send the pipeline's ID in \
-                 `pipeline`. To include the fields of a sample, send its ID in `sample`, or send \
-                 a capture's session ID in `capture`. `ty` is the type of the value before the \
-                 `.`, and is left out if it is not known. `fields` lists the value's fields, each \
-                 with its type. `methods` lists functions, and `fits` says whether each one takes \
-                 that type. `methods` is empty if the type is a variant, null or not known, \
-                 because which functions fit is then unknown. `value` is false if the `.` does \
-                 not follow a value, such as a `.` in a string.",
+                 `pipeline`. To include the fields of a sample in a step, send the sample's ID in \
+                 `sample`, or send a capture's session ID in `capture`. `ty` is the type of the \
+                 value before the `.`, and is left out if it is not known. `fields` lists the \
+                 value's fields, each with its type. `methods` lists functions, and `fits` says \
+                 whether each one takes that type. `methods` is empty if the type is a variant, \
+                 null or not known, because which functions fit is then unknown. `value` is false \
+                 if the `.` does not follow a value, such as a `.` in a string.",
                 completions,
             ),
         )
@@ -364,8 +364,7 @@ fn preview_on(
     match sample {
         Ok(table) => {
             with_branch_schemas(&mut req.config, &reading);
-            let declared_at = merge_shared_into(&mut req, &reading)
-                .unwrap_or_else(|| single_origin_declared_at(&req.config, &reading.at()));
+            let declared_at = merge_shared_into(&mut req, &reading);
             run_preview(req, declared_at, &table)
         }
         Err(refusal) => Preview::failed("sample", vec![ApiError::new(refusal.message())], vec![]),
@@ -459,20 +458,17 @@ fn with_branch_schemas(config: &mut String, reading: &api::config::Reading) {
     }
 }
 
-/// Rewrites `req.config`, a scope's own bundle, into that bundle as it runs ([`api::config::Reading::runnable`]), and
-/// returns where each table in it resolves. For a config that does not parse, a group with no pipelines of its own,
-/// or a `shared/` that cannot be read, it returns `None` and leaves `req.config` as it was; `run_preview` reports a
-/// config that does not parse.
-fn merge_shared_into(req: &mut PreviewRequest, reading: &api::config::Reading) -> Option<config_file::DeclaredAt> {
-    let own = own_bundle(&req.config)?;
-    // Shared's pipelines come first in the merge, so the default -- the first pipeline -- is pinned to the group's
-    // own first before the merge would change which one that is. A group with none previews unmerged, and says so.
+/// Runs `as_it_runs` over `req.config`. A request may name no pipeline. It then gets the group's own first pipeline,
+/// chosen before the merge, because the merge puts shared's pipelines first. A group with no pipelines of its own
+/// previews unmerged, and the answer says so.
+fn merge_shared_into(req: &mut PreviewRequest, reading: &api::config::Reading) -> config_file::DeclaredAt {
     if req.pipeline.is_none() {
-        req.pipeline = Some(own.file.pipelines.first()?.id.clone());
+        req.pipeline = own_bundle(&req.config).and_then(|own| Some(own.file.pipelines.first()?.id.clone()));
+        if req.pipeline.is_none() {
+            return single_origin_declared_at(&req.config, &reading.at());
+        }
     }
-    let run = reading.runnable(own).ok()?;
-    req.config = run.config;
-    Some(run.declared_at)
+    as_it_runs(&mut req.config, reading)
 }
 
 /// `config`, a scope's own bundle as the editor sent it. `None` when it does not parse.
@@ -1418,8 +1414,8 @@ mod tests {
             unknown: Default::default(),
         };
         seed_west_over_shared(&data, &group, &sample);
-        let check = |text: &str| {
-            let mut config = serde_json::to_string(&group).unwrap();
+        let check = |group: &crate::config_file::FileConfig, text: &str| {
+            let mut config = serde_json::to_string(group).unwrap();
             let (_, declared_at) = super::as_it_runs_on(&data, "work", "west", &mut config).unwrap();
             let asked = CaptureFilterRequest {
                 config,
@@ -1429,12 +1425,17 @@ mod tests {
             let answer = check_capture_filter(&asked, &declared_at).unwrap_or_else(|e| panic!("{}", e.message()));
             serde_json::json!(answer)
         };
-        assert_eq!(check("enriched")["reads"], 1);
-        let skipped = check("enriched + 1 > 1");
+        assert_eq!(check(&group, "enriched")["reads"], 1);
+        let skipped = check(&group, "enriched + 1 > 1");
         assert_eq!(
             (&skipped["reads"], skipped["skips"].as_array().unwrap().len()),
             (&0.into(), 1)
         );
+
+        // A group with no pipeline of its own can still route to one of shared's.
+        group.pipelines.clear();
+        group.routes[0].pipeline = "enrich".to_string();
+        assert_eq!(check(&group, "enriched")["reads"], 1);
         std::fs::remove_dir_all(&data).ok();
     }
 

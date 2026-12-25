@@ -96,7 +96,8 @@ pub(crate) struct Supervisor {
     resources: Mutex<crate::resources::Sampler>,
     /// What the leader lists, and the invitations waiting for the deployer. With a runtime running, the runtime
     /// decides -- it is what knows which sources it reads, and a second consumer opened here against one would be
-    /// two on one source -- except for a session this process still holds, which stays here.
+    /// two on one source -- except for a session this process still holds, which stays here. While the runtime stops, a
+    /// new capture that reads its source itself is served here.
     invitations: Mutex<Invitations>,
     /// Capture reports waiting for the leader.
     outbox: Mutex<super::outbox::Outbox>,
@@ -999,16 +1000,22 @@ impl Supervisor {
         outbox.keep_listed(&listed);
 
         let inv = &mut *held;
-        if inv.listed != listed {
-            inv.listed = listed;
-            inv.changed = true;
-        }
+        let listed_before = std::mem::replace(&mut inv.listed, listed);
+        inv.changed |= listed_before != inv.listed;
+        let stopping = self.supervising.lock().phase.as_deref() == Some("stopping");
         inv.answered.retain(|s| inv.listed.contains(s));
         let queued = std::mem::take(&mut inv.queued);
         inv.queued = queued.into_iter().filter(|i| inv.wants(&i.session)).collect();
         let mut unreadable = Vec::new();
         for invitation in invited {
             match invitation {
+                // Served here while the deployer waits for the runtime to stop. A capture that an earlier answer from the
+                // leader listed is left alone, because that runtime may be filling it.
+                crate::heartbeat::Invited::Readable(invitation)
+                    if stopping && invitation.reads_source_itself() && !listed_before.contains(&invitation.session) =>
+                {
+                    self.serve_here(*invitation);
+                }
                 crate::heartbeat::Invited::Readable(invitation) => {
                     if inv.wants(&invitation.session) && !inv.queued.iter().any(|q| q.session == invitation.session) {
                         inv.queued.push(*invitation);
@@ -1449,6 +1456,7 @@ impl Supervisor {
             Slot::Vacant(_) => return slot,
             Slot::Running { handle, inbox, .. } | Slot::Blocked { handle, inbox } => (handle, inbox),
         };
+        self.phase("stopping");
         match self.end(handle, &inbox) {
             Ok(vacant) => {
                 self.retired(&inbox);
@@ -1604,7 +1612,6 @@ impl Supervisor {
         }
         if let Slot::Running { handle, .. } = &slot {
             tracing::info!(name: "restarting", target: "processes", subject = %handle.commit, "restarting the deployment");
-            self.phase("stopping");
             slot = self.stop(slot);
         }
         s.acted = None;
@@ -1654,9 +1661,6 @@ impl Supervisor {
 
         // Nothing may start while something might still be consuming, so the old runtime is confirmed dead
         // before the new one is asked to exist.
-        if matches!(slot, Slot::Running { .. }) {
-            self.phase("stopping");
-        }
         match self.stop(slot) {
             // A process asked to end while the old runtime stopped starts nothing it would only stop again.
             Slot::Vacant(vacant) if self.exiting() => Slot::Vacant(vacant),
@@ -1995,10 +1999,7 @@ impl Supervisor {
     /// that is ending anyway.
     fn end_for_exit(&self, slot: Slot) -> ! {
         let _held = match slot {
-            running @ Slot::Running { .. } => {
-                self.phase("stopping");
-                self.stop(running)
-            }
+            running @ Slot::Running { .. } => self.stop(running),
             slot => slot,
         };
         self.phase("stopped");
@@ -2060,6 +2061,12 @@ impl Supervisor {
                 true
             }
         }
+    }
+
+    /// Serves a capture in this process. The caller holds the invitations lock.
+    fn serve_here(&self, invitation: crate::heartbeat::CaptureInvitation) {
+        let secrets = self.secrets.lock().clone();
+        serve_capture(&self.captures, invitation, &self.registry, &secrets);
     }
 
     /// Hand each waiting invitation to the runtime, or serve it here when none is running. A worker with nothing
@@ -2137,10 +2144,7 @@ impl Supervisor {
                         wedged = true;
                     }
                 }
-                None => {
-                    let secrets = self.secrets.lock().clone();
-                    serve_capture(&self.captures, invitation, &self.registry, &secrets);
-                }
+                None => self.serve_here(invitation),
             }
         }
         if !requeue.is_empty() {
@@ -2536,8 +2540,9 @@ pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime
     .map_err(|e| e.to_string())
 }
 
-/// The captures the supervisor serves itself, while no runtime runs. They are charged to the memory a runtime would
-/// otherwise be sized to, which is idle while none runs.
+/// The captures the supervisor serves itself, while no runtime runs or while the runtime stops. They are charged to the
+/// memory a runtime would otherwise be sized to. A stopping runtime still uses its own, so the two together can use
+/// more than that.
 fn own_captures(memory: usize) -> Arc<capture::session::Captures> {
     let captures = capture::session::Captures::default();
     captures.charge_to(
@@ -3220,6 +3225,31 @@ mod tests {
         let held = supervisor.invitations.lock();
         let sessions: Vec<&str> = held.queued.iter().map(|i| i.session.as_str()).collect();
         assert_eq!(sessions, vec!["s1", "s2"], "a repeated invitation was queued again");
+    }
+
+    /// While a runtime stops, the deployer takes nothing from the queue. A new capture that reads its source itself is
+    /// still served at once. One that taps the deployment waits for the next runtime. So does one listed before the
+    /// stop, which the stopping runtime may be filling.
+    #[test]
+    fn a_capture_that_reads_its_source_itself_is_served_while_the_runtime_stops() {
+        let supervisor = supervisor_for(temp_dir("invitation-stopping"));
+        let reads_itself = |session: &str| {
+            crate::heartbeat::Invited::Readable(Box::new(crate::heartbeat::CaptureInvitation {
+                start: Some(crate::config_file::StartPositionDto::Earliest {}),
+                ..capture_invitation(session)
+            }))
+        };
+        supervisor.follow_captures(vec![reads_itself("before")]);
+
+        supervisor.phase("stopping");
+        for _ in 0..2 {
+            supervisor.follow_captures(vec![reads_itself("before"), invited("taps"), reads_itself("new")]);
+        }
+
+        assert!(supervisor.captures.holds("new"), "a new capture waited for the stop");
+        for waiting in ["before", "taps"] {
+            assert!(!supervisor.captures.holds(waiting), "{waiting} was served here");
+        }
     }
 
     /// The leader lists every capture it still wants on every answer, and wants nothing more of a session it leaves

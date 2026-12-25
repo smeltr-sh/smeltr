@@ -2974,20 +2974,28 @@ async function threads<Thread>(api: Awaited<ReturnType<Journey['truth']>>): Prom
   return workers.flatMap((worker: { threads: Thread[] }) => worker.threads);
 }
 
-/** Waits until a worker of `default` runs the deployed commit: a capture asks the workers running the route, and a
- * deploy reaches them in time. One may never take it: the workers share a host, so only one holds a receiver's port,
- * and the others keep what they ran. */
+/** Waits until a worker of `default` runs the deployed commit and is not stopping it: a capture asks the workers
+ * running the route, and a deploy reaches them in time. One may never take it: the workers share a host, so only one
+ * holds a receiver's port, and the others keep what they ran. */
 async function deployReached(j: Journey) {
   const api = await j.truth();
   await expect
     .poll(
       async () => {
         const { deployed } = await api.get('/api/main/history?limit=1');
-        return (await threads<{ workerId: string; groupId: string; commit: string }>(api)).some(
+        return (
+          await threads<{
+            workerId: string;
+            groupId: string;
+            commit: string;
+            supervising?: { phase?: string };
+          }>(api)
+        ).some(
           (t) =>
             t.groupId === 'default' &&
             heartbeating(j.world).includes(t.workerId) &&
-            t.commit === deployed,
+            t.commit === deployed &&
+            t.supervising?.phase === 'running',
         );
       },
       { timeout: 60_000 },
