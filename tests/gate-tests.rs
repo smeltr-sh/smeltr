@@ -5219,6 +5219,7 @@ fn as_an_example(
                     "value" if fields.contains_key("saidNormal") => value.clone(),
                     "csrf" | "key" | "temporaryPassword" | "value" if value.is_string() => "REDACTED".into(),
                     "lastSeenMillisAgo" => 1000.into(),
+                    "secondsLeft" if *value != 0 => 29.into(),
                     // The lookup file's own date, the same on every run.
                     "buildEpoch" => value.clone(),
                     "id" if value.is_number() => 1.into(),
@@ -5295,9 +5296,8 @@ fn taken(
     answer
 }
 
-/// Enrolls `worker-1`. Returns a function that sends its heartbeat, which reports one warning and `streams`, and
-/// returns the status the leader answered.
-fn reporting_worker(leader: &Leader, op: &Operator, streams: serde_json::Value) -> impl Fn() -> u16 {
+/// Enrolls `worker-1`, whose heartbeat reports one warning and `streams`.
+fn reporting_worker(leader: &Leader, op: &Operator, streams: serde_json::Value) -> ReportingWorker {
     use serde_json::json;
     let made = |path: &str, body| taken(leader, op, "POST", path, Some(body));
     let code = made(
@@ -5316,9 +5316,24 @@ fn reporting_worker(leader: &Leader, op: &Operator, streams: serde_json::Value) 
           "thread": "t0", "message": "source error",
           "fields": [["error", { "kind": "str", "value": "Connection refused" }]] },
     ] });
-    move || {
-        let bearer = [("authorization", bearer.as_str())];
-        with_headers(leader, &bearer, "POST", "/api/worker/heartbeat", Some(beat.clone())).0
+    ReportingWorker { bearer, beat }
+}
+
+/// A worker of the group `east`, enrolled as `worker-1`.
+struct ReportingWorker {
+    bearer: String,
+    beat: serde_json::Value,
+}
+
+impl ReportingWorker {
+    /// Sends its heartbeat, and returns the status the leader answered.
+    fn heartbeat(&self, leader: &Leader) -> u16 {
+        self.sends(leader, "/api/worker/heartbeat", self.beat.clone())
+    }
+
+    fn sends(&self, leader: &Leader, to: &str, body: serde_json::Value) -> u16 {
+        let bearer = [("authorization", self.bearer.as_str())];
+        with_headers(leader, &bearer, "POST", to, Some(body)).0
     }
 }
 
@@ -5419,7 +5434,10 @@ fn tls_examples() -> Vec<(String, serde_json::Value)> {
     ];
     let mut on = Exemplar::new(start_with("reference-tls", &[TLS_ON]), stand_ins);
     // A rotation waits for this worker to have the new authority. With no worker it would end at once.
-    assert_eq!(reporting_worker(&on.leader, &on.op, json!(null))(), 200);
+    assert_eq!(
+        reporting_worker(&on.leader, &on.op, json!(null)).heartbeat(&on.leader),
+        200
+    );
     on.example("POST /api/certificates", &[]);
     on.example("PUT /api/settings/tls", &[]);
     on.example("POST /api/settings/tls/rotation", &[]);
@@ -5580,7 +5598,7 @@ fn fleet_examples() -> Vec<(String, serde_json::Value)> {
         }],
         "unmatched": [{ "source": "events", "rows": 7, "keys": [{ "key": "audit", "rows": 7 }] }],
     });
-    assert_eq!(reporting_worker(&on.leader, &on.op, streams)(), 200);
+    assert_eq!(reporting_worker(&on.leader, &on.op, streams).heartbeat(&on.leader), 200);
     for name in [
         "GET /api/areas/{area}/sources/{id}/chart",
         "GET /api/areas/{area}/sources/{id}/senders/chart",
@@ -5790,8 +5808,8 @@ fn the_references_examples_are_what_a_leader_answers() {
         .unwrap();
     let commit = text(&call("GET", "/api/worker-groups", None), "commit");
     let (_, key) = key_for(&leader, &op, &account);
-    let heartbeat = reporting_worker(&leader, &op, json!(null));
-    assert_eq!(heartbeat(), 200);
+    let worker = reporting_worker(&leader, &op, json!(null));
+    assert_eq!(worker.heartbeat(&leader), 200);
     let code = call("GET", "/api/enrollment-codes", None)["codes"][0].clone();
 
     // A branch with nothing that main could conflict with, for main to be merged into.
@@ -5916,6 +5934,19 @@ fn the_references_examples_are_what_a_leader_answers() {
         let records = json!({ "group": "east", "records": [{ "_raw": "test" }] });
         text(&made("/api/captures/paste", records)["capture"], "session")
     };
+    // A capture that still runs, with the first records the worker caught.
+    let running = || {
+        let asked = json!({ "group": "east", "destination": "archive" });
+        let session = text(&made("/api/captures", asked), "session");
+        worker.heartbeat(&leader);
+        let caught = json!({
+            "columns": [{ "name": "host", "type": "str" }, { "name": "message", "type": "str" }],
+            "rows": [{ "values": ["web01", "Connection refused"] }, { "values": ["web02", "Connection refused"] }],
+        });
+        let report = json!({ "session": session, "workerId": "worker-1", "seq": 1, "batches": [caught] });
+        assert_eq!(worker.sends(&leader, "/api/worker/capture-report", report), 204);
+        session
+    };
     let export = ureq::get(format!(
         "{}/api/areas/east/pipelines/parse/export?branch=work",
         leader.base
@@ -5980,7 +6011,9 @@ fn the_references_examples_are_what_a_leader_answers() {
             .replace("{key}", &key)
             .replace("{path}", &format!("pipelines/broken-{}.json", method.to_lowercase()));
         if at.contains("{session}") {
-            at = at.replace("{session}", &captured());
+            // The worker is revoked by the time a capture is discarded.
+            let session = if method == "DELETE" { captured() } else { running() };
+            at = at.replace("{session}", &session);
         }
         let query = operation["query"].as_str().unwrap_or("branch=rename-logs");
         let mut body = (!operation["body"].is_null()).then(|| filled(path, &operation["body"]));
@@ -6011,7 +6044,7 @@ fn the_references_examples_are_what_a_leader_answers() {
         let answers_part = "--cut\r\nContent-Disposition: form-data; name=\"answers\"\r\n\r\n{}\r\n";
         let decided = if operation["answers"] == true { answers_part } else { "" };
         // However long the run takes, no answer calls the worker silent.
-        heartbeat();
+        worker.heartbeat(&leader);
         if path.ends_with("/encryption-key/regenerate") {
             std::fs::remove_file(leader.data_dir.with_file_name("keys").join("sealing.key")).unwrap();
         }

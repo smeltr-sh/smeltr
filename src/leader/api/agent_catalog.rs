@@ -15,67 +15,6 @@ pub static CATALOG: LazyLock<Vec<Route>> =
 /// The routes not on the route list.
 const UNLISTED: &[Route] = &[
     // -- config --
-    Route {
-        method: "GET",
-        path: "/api/areas/{area}/files/{*path}",
-        what: "One file's raw text and commit, by its path within the area. GET .../unreadable answers each file's full repository path: drop the leading shared/ or groups/<id>/. Query: branch.",
-        body: "",
-    },
-    Route {
-        method: "PUT",
-        path: "/api/areas/{area}/files/{*path}",
-        what: "Overwrite one file's raw text on a branch (repairs an unreadable file). Query: branch.",
-        body: "{ text: string }",
-    },
-    Route {
-        method: "DELETE",
-        path: "/api/areas/{area}/files/{*path}",
-        what: "Delete one file on a branch. Query: branch.",
-        body: "",
-    },
-    // -- captures and samples --
-    Route {
-        method: "POST",
-        path: "/api/captures",
-        what: "Open a capture of one source or at one destination in a group; returns the session id and clamped bounds. No query.",
-        body: "{ group, source?: SourceDto, destination?: id, filter?, start?: StartPosition, raw?: boolean (a receiver as sent, before framing; no filter), maxMatches?, maxBytes?, deadlineSecs? }",
-    },
-    Route {
-        method: "GET",
-        path: "/api/captures/{session}",
-        what: "A capture's status: its workers, how many records it holds, why it ended, time left, and whether it was truncated. Poll this while it runs. It carries no records. No query.",
-        body: "",
-    },
-    Route {
-        method: "GET",
-        path: "/api/captures/{session}/records",
-        what: "What a capture holds so far, running or over, as one table: its columns, and each row's values under them. Read it once the capture is done, or again when the `revision` in its status moves. No query.",
-        body: "",
-    },
-    Route {
-        method: "POST",
-        path: "/api/captures/{session}/stop",
-        what: "End a running capture and keep what it holds. No query.",
-        body: "",
-    },
-    Route {
-        method: "DELETE",
-        path: "/api/captures/{session}",
-        what: "Give up on a capture without saving. No query.",
-        body: "",
-    },
-    Route {
-        method: "GET",
-        path: "/api/captures/mine",
-        what: "The capture the caller holds, as `capture`, while the leader still holds it and the caller views its group; otherwise no `capture`. No query.",
-        body: "",
-    },
-    Route {
-        method: "POST",
-        path: "/api/captures/paste",
-        what: "Keep records you write as the capture you hold, in place of any other: previews run over it and it saves as a capture does. Returns its status. No query.",
-        body: "{ group, source?: id (the source the records stand for), records: object[] (each shaped as in a sample's `records`) }",
-    },
     // -- accounts and roles --
     Route {
         method: "GET",
@@ -498,9 +437,6 @@ mod tests {
         "POST /api/agent/conversations/{id}/stop",
         "GET /api/agent/models",
         "GET /api/agent/web-page",
-        "DELETE /api/areas/{area}/files/{*path}",
-        "GET /api/areas/{area}/files/{*path}",
-        "PUT /api/areas/{area}/files/{*path}",
         "POST /api/auth/login",
         "GET /api/auth/oidc",
         "GET /api/auth/oidc/callback",
@@ -509,13 +445,6 @@ mod tests {
         "DELETE /api/auth/session",
         "GET /api/auth/session",
         "POST /api/auth/session/activity",
-        "POST /api/captures",
-        "GET /api/captures/mine",
-        "POST /api/captures/paste",
-        "DELETE /api/captures/{session}",
-        "GET /api/captures/{session}",
-        "GET /api/captures/{session}/records",
-        "POST /api/captures/{session}/stop",
         "GET /api/certificates",
         "POST /api/certificates",
         "PUT /api/certificates/{name}",

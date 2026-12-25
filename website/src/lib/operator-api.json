@@ -809,34 +809,24 @@
   {
     "group": "configuration",
     "method": "GET",
-    "path": "/api/areas/{area}/files/{path}",
-    "summary": "Read the text of a file that failed to load",
-    "access": "Viewer in this area",
-    "note": "Only paths listed as unreadable can be read here. Keep directory separators. Optional branch selects a work branch."
+    "path": "/api/areas/{area}/files/{path}"
   },
   {
     "group": "configuration",
     "method": "PUT",
     "path": "/api/areas/{area}/files/{path}",
-    "summary": "Repair an unreadable file on a branch",
-    "access": "Editor in this area",
     "save": true,
     "query": "branch=rename-logs",
     "body": {
       "text": "FILE_CONTENTS"
-    },
-    "note": "Send the complete corrected file as a string.",
-    "schema": "text: string"
+    }
   },
   {
     "group": "configuration",
     "method": "DELETE",
     "path": "/api/areas/{area}/files/{path}",
-    "summary": "Remove an unreadable file from a branch",
-    "access": "Editor in this area",
     "save": true,
-    "query": "branch=rename-logs",
-    "note": "The group manifest is protected from deletion."
+    "query": "branch=rename-logs"
   },
   {
     "group": "configuration",
@@ -1554,62 +1544,42 @@
     "group": "preview",
     "method": "POST",
     "path": "/api/captures",
-    "summary": "Start a live capture from a source or destination",
-    "access": "Viewer in the capture group",
     "body": {
       "group": "east",
       "destination": "archive",
       "maxMatches": 10
-    },
-    "note": "Reads production records. Supply a source configuration instead of destination for input. Optional filter, start, raw, maxMatches, maxBytes and deadlineSecs constrain collection.",
-    "schema": "group: string, destination?: string, maxMatches?: integer, source?: object, filter?: string, start?: object, raw?: boolean, maxBytes?: integer, deadlineSecs?: integer"
+    }
   },
   {
     "group": "preview",
     "method": "GET",
-    "path": "/api/captures/{session}",
-    "summary": "Check the progress of a capture",
-    "access": "Viewer in the capture group",
-    "note": "Read capture.records to track how many rows are available."
+    "path": "/api/captures/{session}"
   },
   {
     "group": "preview",
     "method": "DELETE",
-    "path": "/api/captures/{session}",
-    "summary": "Discard a capture and its held records",
-    "access": "Viewer in the capture group",
-    "note": "Save a sample first if the rows are needed later."
+    "path": "/api/captures/{session}"
   },
   {
     "group": "preview",
     "method": "GET",
     "path": "/api/captures/{session}/records",
-    "summary": "Read captured rows in column order",
-    "access": "Viewer in the capture group",
-    "query": "after=0",
-    "note": "For subsequent reads send after with the number held and order with the previous token. Replace local data if from resets to zero."
+    "query": "after=0"
   },
   {
     "group": "preview",
     "method": "POST",
-    "path": "/api/captures/{session}/stop",
-    "summary": "End a live capture but retain collected rows",
-    "access": "Viewer in the capture group"
+    "path": "/api/captures/{session}/stop"
   },
   {
     "group": "preview",
     "method": "GET",
-    "path": "/api/captures/mine",
-    "summary": "Find the capture currently held for your account",
-    "access": "Viewer in the capture group",
-    "note": "The capture field can be absent when there is no active session."
+    "path": "/api/captures/mine"
   },
   {
     "group": "preview",
     "method": "POST",
     "path": "/api/captures/paste",
-    "summary": "Hold synthetic records for a preview",
-    "access": "Viewer in the capture group",
     "body": {
       "group": "east",
       "records": [
@@ -1617,9 +1587,7 @@
           "_raw": "test"
         }
       ]
-    },
-    "note": "Optional source names the input. Use capture.session for the preview.",
-    "schema": "group: string, records: array, source?: string"
+    }
   },
   {
     "group": "preview",
