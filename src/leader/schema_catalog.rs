@@ -67,7 +67,7 @@ pub struct ReadRequest {
 }
 
 /// A schema read from a file, as a bundle declares one, or, asked for, what a CSV holds before it is read.
-#[derive(Debug, Default, serde::Serialize)]
+#[derive(Debug, Default, serde::Serialize, schemars::JsonSchema)]
 pub struct ReadSchema {
     schema: SchemaDto,
     #[serde(skip_serializing_if = "Option::is_none")]

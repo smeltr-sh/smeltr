@@ -80,7 +80,7 @@ pub fn registered() -> Vec<(String, String)> {
             .join("\n");
         // Each registration runs to the next, or to the end of its statement.
         for chunk in text.split(".route(").skip(1) {
-            let chunk = chunk.split(';').next().unwrap_or_default();
+            let chunk = chunk.split(";\n").next().unwrap_or_default();
             let Some(named) = path.captures(chunk) else {
                 continue;
             };
