@@ -333,6 +333,79 @@ fn an_untyped_local_takes_its_type_from_its_own_binding() {
     }
 }
 
+/// A trip reads the keys the trips before it wrote, whatever reads them and however the loop is written.
+#[test]
+fn a_loop_reads_the_keys_its_earlier_trips_wrote() {
+    for (body, expected) in [
+        (
+            "for (let k of [\"a\", \"b\"]) { r = keys(o); o[k] = 1; }",
+            json!(["z", "a"]),
+        ),
+        (
+            "for (let k of [\"a\", \"b\"]) { r = length(entries(o)); o[k] = 1; }",
+            json!(2),
+        ),
+        (
+            "for (let k of [\"a\", \"b\"]) { r = keys(omit(o, \"z\")); o[k] = 1; }",
+            json!(["a"]),
+        ),
+        (
+            "for (let k of [\"a\", \"b\"]) { r = keys({...o}); o[k] = 1; }",
+            json!(["z", "a"]),
+        ),
+        ("for (let k of [\"a\", \"b\"]) { r = o.a; o[k] = 1; }", json!(1)),
+        (
+            "for (let k of [\"a\", \"b\"]) { r = keys(o); if (k == \"b\") { continue; } o[k] = 1; }",
+            json!(["z", "a"]),
+        ),
+        (
+            "for (let i of [\"a\", \"b\"]) { for (let j of [\"x\", \"y\"]) { r = keys(o); o[i + j] = 1; } }",
+            json!(["z", "ax", "ay", "bx"]),
+        ),
+        (
+            "let c = 0; while (c < 2) { r = keys(o); c = c + 1; o[c as str] = 1; }",
+            json!(["z", "1"]),
+        ),
+        (
+            "for (let k of [\"a\", \"b\"]) { r = keys(o); Object.assign(o, json(\"{\\\"y\\\": 1}\")); }",
+            json!(["z", "y"]),
+        ),
+    ] {
+        let plan = ok(vec![code(0, &format!("let o = {{z: 0}}; {body}"))]);
+        assert_eq!(run(&plan, &["{}"])[0]["r"], expected, "{body}");
+    }
+}
+
+/// An object written in a loop or an `if` with keys the compiler knows holds only those: it is a value of its closed
+/// type, and a read of another key is refused.
+#[test]
+fn an_object_written_in_a_loop_or_an_if_holds_only_the_keys_written() {
+    for body in [
+        "for (let q of [1, 2]) { let l = {k: 1}; let x: {k: i64} = l; }",
+        "for (let q of [1, 2]) { o = {k: 2}; let x: {k: i64} = o; }",
+        "for (let q of [1, 2]) { o = {...o, k: 2}; } let x: {k: i64} = o;",
+        "for (let q of [1, 2]) { let x: {k: i64} = {...o, k: 2}; o = x; }",
+        "let c = 0; while (c < 2) { c = c + 1; o = {...o, k: 2}; let x: {k: i64} = o; o = x; }",
+        "if (length(_raw) > 1) { o = {...o, k: 2}; let x: {k: i64} = o; }",
+    ] {
+        ok(vec![code(0, &format!("o = {{k: 1}}; {body}"))]);
+    }
+    for body in [
+        "for (let q of [1, 2]) { o = {k: 2}; } y = o.nope;",
+        "for (let q of [1, 2]) { let l = {k: 1}; y = l.nope; }",
+        "if (length(_raw) > 1) { o = {...o, k: 2}; } y = o.nope;",
+    ] {
+        let e = err(vec![code(0, &format!("o = {{k: 1}}; {body}"))]);
+        assert!(e.contains(".nope` is not a field"), "{body}: {e}");
+    }
+    // A key only the record knows may be any.
+    let plan = ok(vec![code(
+        0,
+        "o = {k: 1}; for (let q of [\"a\"]) { o[q] = 2; } y = o.nope; z = o.a;",
+    )]);
+    assert_eq!(run(&plan, &["{}"])[0]["z"], 2);
+}
+
 /// A name first written `null` or `[]` takes the type the writes after it blend to. A write that cannot blend with
 /// the writes before it is refused: `let x = []; x = 1;`.
 #[test]
