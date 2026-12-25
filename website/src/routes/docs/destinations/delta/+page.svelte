@@ -298,6 +298,40 @@
     no longer references them and their last modification is older than
     <code>delta.deletedFileRetentionDuration</code> (seven days by default).
   </p>
+  <h3 id="deletes-during-merges">When another tool deletes or updates rows</h3>
+  <p>
+    If another tool often deletes or updates rows in a table that has a <a href="#sort-order"
+      >sort order</a
+    >, the assigned worker may keep discarding its merges. To prevent this, do one or more of these:
+  </p>
+  <ul>
+    <li>
+      <strong>Have that tool delete less often.</strong> For example, run its deletes together once a
+      day.
+    </li>
+    <li>
+      <strong>Make each merge smaller.</strong> Lower the <strong>sorted file cluster size</strong>
+      (<code>sortedFileClusterBytes</code>). Each merge then finishes sooner, so a delete is less
+      likely to happen during it. The cost is that queries that filter on the first column of the
+      sort order can skip fewer files.
+    </li>
+  </ul>
+  <p>
+    A merge reads a group of files and replaces them with new ones. If another tool deletes or
+    updates a row in any of those files before the merge finishes, the assigned worker discards the
+    whole merge. The other tool's change stays, and no rows are lost. A later check starts the merge
+    again.
+  </p>
+  <p>
+    In one test, a merge ran at 25 to 31 MiB/s. At that speed, a merge of 100 GiB takes 55 to 70
+    minutes. If another tool changes the same files more often than that, the assigned worker may
+    discard every large merge. Queries then keep reading more files. Smeltr does not log a discarded
+    merge.
+  </p>
+  <p>
+    A merge can also finish while the other tool is deleting rows from the same files. Check that
+    tool's documentation for what it does when the files it is changing have been replaced.
+  </p>
   <h3>Incomplete uploads in S3</h3>
   <p>
     Large files go up as multipart uploads, and a worker that stops without shutting down can leave
