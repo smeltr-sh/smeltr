@@ -9,6 +9,12 @@ use super::metadata::{MAIN, Snapshot, TableMetadata};
 /// (https://iceberg.apache.org/docs/latest/configuration/#table-behavior-properties): five days.
 const MAX_SNAPSHOT_AGE_MS: i64 = 5 * 24 * 60 * 60 * 1000;
 
+/// The most snapshots a branch keeps by default. On a branch with more, the default age is that of its 10,000th newest
+/// snapshot when that is under [`MAX_SNAPSHOT_AGE_MS`]. Every commit reads the table's metadata, which lists each
+/// snapshot in 690 bytes, as a test measured, and a catalog may limit its size, as AWS Glue does at 50 MB
+/// (https://docs.aws.amazon.com/glue/latest/dg/limitation-glue-iceberg-rest-api.html).
+const DEFAULT_SNAPSHOTS: usize = 10_000;
+
 /// Whether the table lets its files be deleted: `gc.enabled`, true unless set to `false`.
 pub(crate) fn gc_enabled(metadata: &TableMetadata) -> bool {
     !metadata
@@ -30,34 +36,32 @@ impl Expiry {
     /// Returns what `metadata`'s retention policy lets go at `now_ms`. `None` when nothing goes, when the table has no `main`,
     /// or when it sets `gc.enabled` to `false`, which forbids expiry.
     pub(crate) fn of(metadata: &TableMetadata, now_ms: i64) -> Option<Expiry> {
-        let positive = |own: Option<i64>, default: i64| own.filter(|&n| n > 0).unwrap_or(default);
-        let property =
-            |key: &str, default| positive(metadata.properties.get(key).and_then(|v| v.parse().ok()), default);
+        let positive = |own: Option<i64>| own.filter(|&n| n > 0);
+        let property = |key: &str| positive(metadata.properties.get(key).and_then(|v| v.parse().ok()));
         if !gc_enabled(metadata) {
             return None;
         }
         metadata.refs.get(MAIN)?;
         let by_id: HashMap<i64, &Snapshot> = metadata.snapshots.iter().map(|s| (s.snapshot_id, s)).collect();
-        let older = |id: i64, age_ms: i64| {
-            by_id
-                .get(&id)
-                .is_some_and(|s| now_ms.saturating_sub(s.timestamp_ms) > age_ms)
-        };
-        let max_ref_age = property("history.expire.max-ref-age-ms", i64::MAX);
-        let (refs, kept_refs): (BTreeMap<_, _>, BTreeMap<_, _>) = metadata
-            .refs
-            .iter()
-            .partition(|(name, r)| *name != MAIN && older(r.snapshot_id, positive(r.max_ref_age_ms, max_ref_age)));
-        let max_age = property("history.expire.max-snapshot-age-ms", MAX_SNAPSHOT_AGE_MS);
-        let min_kept = property("history.expire.min-snapshots-to-keep", 1);
+        let age_of = |s: &Snapshot| now_ms.saturating_sub(s.timestamp_ms);
+        let older = |id: i64, age_ms: i64| by_id.get(&id).is_some_and(|s| age_of(s) > age_ms);
+        let max_ref_age = property("history.expire.max-ref-age-ms").unwrap_or(i64::MAX);
+        let (refs, kept_refs): (BTreeMap<_, _>, BTreeMap<_, _>) = metadata.refs.iter().partition(|(name, r)| {
+            *name != MAIN && older(r.snapshot_id, positive(r.max_ref_age_ms).unwrap_or(max_ref_age))
+        });
+        let max_age = property("history.expire.max-snapshot-age-ms");
+        let min_kept = property("history.expire.min-snapshots-to-keep").unwrap_or(1);
         let mut kept = HashSet::new();
         for r in kept_refs.into_values() {
             kept.insert(r.snapshot_id);
             if r.kind != "branch" {
                 continue;
             }
-            let age = positive(r.max_snapshot_age_ms, max_age);
-            let least = positive(r.min_snapshots_to_keep.map(i64::from), min_kept);
+            let age = positive(r.max_snapshot_age_ms).or(max_age).unwrap_or_else(|| {
+                let last = ancestors(&by_id, r.snapshot_id).nth(DEFAULT_SNAPSHOTS - 1);
+                last.map_or(MAX_SNAPSHOT_AGE_MS, |s| age_of(s).min(MAX_SNAPSHOT_AGE_MS))
+            });
+            let least = positive(r.min_snapshots_to_keep.map(i64::from)).unwrap_or(min_kept);
             // `least` is positive, so it fits.
             let least = usize::try_from(least).unwrap_or(usize::MAX);
             for (count, s) in ancestors(&by_id, r.snapshot_id).enumerate() {
@@ -155,6 +159,68 @@ mod tests {
         assert_eq!(Expiry::of(&table(&LINE, main, &[]), NOW).unwrap().snapshots, [1]);
         let main = json!({"main": {"snapshot-id": 4, "type": "branch", "min-snapshots-to-keep": 4}});
         assert_eq!(Expiry::of(&table(&LINE, main, &[]), NOW), None);
+    }
+
+    /// A table with a commit each `apart_ms`, up to now. Snapshot ids count up from 1, the oldest.
+    fn line(commits: usize, apart_ms: i64, main: serde_json::Value, properties: &[(&str, &str)]) -> TableMetadata {
+        let mut table = table(&[], json!({"main": main}), properties);
+        table.snapshots = (1..=commits as i64)
+            .map(|id| Snapshot {
+                snapshot_id: id,
+                parent_snapshot_id: (id > 1).then_some(id - 1),
+                sequence_number: id,
+                timestamp_ms: NOW - (commits as i64 - id) * apart_ms,
+                manifest_list: String::new(),
+                summary: BTreeMap::new(),
+                schema_id: None,
+                first_row_id: None,
+                added_rows: None,
+            })
+            .collect();
+        table
+    }
+
+    /// Returns how many snapshots expire from `table`, after checking that they are the oldest and that nothing else
+    /// expires.
+    fn oldest_expired(table: &TableMetadata) -> usize {
+        let gone = Expiry::of(table, NOW).map_or(Vec::new(), |expiry| expiry.snapshots);
+        assert!(gone.iter().copied().eq(1..=gone.len() as i64), "only the oldest go");
+        gone.len()
+    }
+
+    /// Ten thousand commits this far apart take three and a half days.
+    const BUSY_MS: i64 = 30_000;
+
+    #[test]
+    fn by_default_a_branch_keeps_five_days_or_its_newest_ten_thousand_whichever_is_fewer() {
+        let main = |commits: usize| json!({"snapshot-id": commits, "type": "branch"});
+        let more = DEFAULT_SNAPSHOTS + 50;
+        let mut busy = line(more, BUSY_MS, main(more), &[]);
+        assert_eq!(oldest_expired(&busy), 50);
+        let most = line(DEFAULT_SNAPSHOTS, BUSY_MS, main(DEFAULT_SNAPSHOTS), &[]);
+        assert_eq!(oldest_expired(&most), 0);
+        // The oldest of the last five days' commits, a minute apart, is the 7,201st newest.
+        assert_eq!(oldest_expired(&line(9_000, 60_000, main(9_000), &[])), 9_000 - 7_201);
+        // Each branch counts its own: one at an old snapshot keeps what `main` alone would expire.
+        (busy.refs).insert("audit".into(), serde_json::from_value(main(50)).unwrap());
+        assert_eq!(oldest_expired(&busy), 0);
+    }
+
+    #[test]
+    fn a_busy_table_keeps_every_snapshot_its_own_retention_does() {
+        let commits = DEFAULT_SNAPSHOTS + 50;
+        let main = json!({"snapshot-id": commits, "type": "branch"});
+        let kept = |main: &serde_json::Value, properties: &[(&str, &str)]| {
+            commits - oldest_expired(&line(commits, BUSY_MS, main.clone(), properties))
+        };
+        let month = ("history.expire.max-snapshot-age-ms", "2592000000");
+        assert_eq!(kept(&main, &[month]), commits);
+        let least = ("history.expire.min-snapshots-to-keep", "10020");
+        assert_eq!(kept(&main, &[least]), 10_020);
+        let own_age = json!({"snapshot-id": commits, "type": "branch", "max-snapshot-age-ms": 30 * DAY});
+        assert_eq!(kept(&own_age, &[]), commits);
+        let own_least = json!({"snapshot-id": commits, "type": "branch", "min-snapshots-to-keep": 10_030});
+        assert_eq!(kept(&own_least, &[least]), 10_030);
     }
 
     #[test]
