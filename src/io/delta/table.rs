@@ -1579,7 +1579,7 @@ fn leaf(schema: &StructType, parts: &[String]) -> Option<(Vec<String>, Option<Ki
     let Type::Primitive(primitive) = &fields.last()?.data_type else {
         return None;
     };
-    let kind = schema::kind(primitive).filter(|k| !matches!(k, Kind::Boolean | Kind::Binary));
+    let kind = schema::kind(primitive).filter(|_| schema::has_bounds(primitive));
     Some((fields.iter().map(|field| field.name.clone()).collect(), kind))
 }
 

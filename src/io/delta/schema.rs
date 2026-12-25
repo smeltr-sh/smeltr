@@ -485,7 +485,7 @@ pub(crate) fn typed_fields(snapshot: &Snapshot) -> Result<Vec<Field>, String> {
         }),
         _ => None,
     };
-    let bound = |ty: &Type| typed(ty).filter(|t| !matches!(t, Arrow::Boolean | Arrow::Binary | Arrow::Struct(_)));
+    let bound = |ty: &Type| typed(ty).filter(|_| matches!(ty, Type::Primitive(p) if has_bounds(p)));
     let (partitions, data): (Vec<_>, Vec<_>) =
         (schema.fields.iter()).partition(|field| snapshot.metadata.partition_columns.contains(&field.name));
     let named = |(name, ty): (&str, Option<Arrow>)| Some(Field::new(name, ty?, true));
@@ -608,6 +608,11 @@ pub(crate) fn kind(primitive: &str) -> Option<Kind> {
         "binary" => Some(Kind::Binary),
         _ => None,
     }
+}
+
+/// Whether a file's statistics have a lowest and a highest value for a column of the primitive the log names `primitive`.
+pub(crate) fn has_bounds(primitive: &str) -> bool {
+    !matches!(primitive, "boolean" | "binary" | VARIANT)
 }
 
 /// The top-level column `name` a table is partitioned by: its physical name and its kind.
@@ -846,7 +851,7 @@ fn refused_type(t: &Type, path: &str) -> Option<String> {
 }
 
 /// The Delta type's name a record's primitive is written as.
-fn primitive(t: &DataType) -> &'static str {
+pub(crate) fn primitive(t: &DataType) -> &'static str {
     match t {
         DataType::Bool => "boolean",
         DataType::I64 | DataType::Duration => "long",

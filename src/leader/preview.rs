@@ -16,9 +16,10 @@ use crate::core::error::{ErrorSink, ExceptionKind};
 use crate::core::id::{DestId, FunctionId, Id, SlotId};
 use crate::core::time::DateTime;
 use crate::format::record::RecordView;
+use crate::io::delta::schema;
 use crate::leader::envelope::{ApiError, Envelope, Refusal};
 use crate::plan;
-use crate::plan::compile::Plan;
+use crate::plan::compile::{Plan, column_misfit, column_type};
 use crate::plan::config::CompileError;
 use crate::plan::fields::{ColumnList, SourceMeta};
 use crate::plan::output::{RowFilter, run_to_json_marked};
@@ -1179,13 +1180,13 @@ fn schema_warnings(
 }
 
 /// A warning for each column that `plan` names in `__destination.sortOrder` and that a Delta table's files have no lowest
-/// or highest value for (`io::delta`), at the step that names it.
+/// or highest value for, at the step that names it. A column that a sort order cannot name gets none.
 fn sorted_without_bounds(plan: &Plan) -> Vec<CompileError> {
     (plan.listed_columns.iter())
-        .filter(|(_, list, _)| *list == ColumnList::SortOrder)
+        .filter(|(_, list, name)| *list == ColumnList::SortOrder && column_misfit(plan, *list, name).is_none())
         .filter_map(|(step, list, name)| {
-            let ty = plan::compile::column_type(plan, name)??;
-            matches!(ty, DataType::Bool | DataType::Bytes).then(|| {
+            let ty = column_type(plan, name)??;
+            (!schema::has_bounds(schema::primitive(ty))).then(|| {
                 let (list, ty) = (list.field(), ty.spell());
                 let message = format!(
                     "Remove `{name}` from `{list}`. Sorting by it does not help a query engine skip files, because Smeltr \
