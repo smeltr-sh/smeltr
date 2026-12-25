@@ -23,8 +23,9 @@ use crate::sync::Mutex;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ::parquet::basic::Compression as Codec;
 use ::parquet::file::metadata::ParquetMetaData;
-use ::parquet::file::properties::WriterProperties;
+use ::parquet::file::properties::{WriterProperties, WriterPropertiesBuilder, WriterVersion};
 use arrow_schema::{Field, Schema as ArrowSchema};
 use object_store::ObjectStore;
 use serde_json::{Map, Value, json};
@@ -48,7 +49,7 @@ use crate::io::iceberg::manifest::truncate_string;
 use crate::io::objects::Location;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{
-    DeltaDestinationConfig, DeltaTable, DestinationConfig, Records, TableChanges, Tls, UnityCatalogTable,
+    Compression, DeltaDestinationConfig, DeltaTable, DestinationConfig, Records, TableChanges, Tls, UnityCatalogTable,
 };
 use crate::io::sort::{Asked, SortOrder, log_asked};
 use crate::io::table::{
@@ -60,6 +61,9 @@ use crate::io::{IoError, ListedColumns, OwnedRecord, objects, parquet};
 use crate::memory_bank::MemoryAccount;
 use crate::ops::civil::MICROS_PER_DAY;
 use crate::plan::config::OtherKeys;
+
+const CODEC: &str = "delta.parquet.compression.codec";
+const PAGE_VERSION: &str = "delta.parquet.format.version";
 
 /// The writer features of a table this writer can write. A table needing any other is refused.
 const WRITER_FEATURES: [&str; 20] = [
@@ -83,7 +87,7 @@ const WRITER_FEATURES: [&str; 20] = [
     "identityColumns",
     // Each commit's timestamp follows the one before it, which the snapshot keeps.
     "inCommitTimestamp",
-    // Our files hold every column the record writes, partition columns too, each its file's partition value.
+    // A table that has it gets its partition columns in every file, each with its file's partition value.
     "materializePartitionColumns",
     // Its tables map their columns and give arrays' elements ids of their own, which our files carry; the rest of what
     // it asks, our files already are.
@@ -214,11 +218,11 @@ fn target(
     });
     let layout = layout(&committer, record, config).map_err(refused)?;
     let ask: Ask = Box::new({
-        let (table, options) = (committer.clone(), WriterProperties::from(config.compression));
+        let table = committer.clone();
         move |listed, format| {
             let mut held = table.lock();
             held.ask(listed.sort_order.as_deref().unwrap_or_default());
-            format.set_options(options.clone(), Some(held.order.clone()));
+            format.set_options(held.options(), Some(held.order.clone()));
         }
     });
     Ok(Target::new(layout, Some(reopen), store, Box::new(committer), file_bytes).asking(ask))
@@ -230,7 +234,7 @@ fn layout(
     record: &DataType,
     config: &DeltaDestinationConfig,
 ) -> Result<Layout, String> {
-    let options = WriterProperties::from(config.compression);
+    let options = table.lock().options();
     let format: Arc<dyn FileFormat> = match config.other_keys {
         OtherKeys::Each => {
             table.lock().widen(record)?;
@@ -366,6 +370,8 @@ struct DeltaCommitter {
     partitions: Vec<PartitionColumn>,
     /// Whether the files' variants are shredded.
     shreds: bool,
+    /// Whether the files leave out the partition columns.
+    leaves_out_partitions: bool,
     /// The sort order files are written in, and the columns it was made from (`sort::columns`).
     order: SortOrder,
     sorted_by: Result<Vec<Vec<String>>, String>,
@@ -473,6 +479,10 @@ impl DeltaCommitter {
             .collect()
     }
 
+    fn options(&self) -> WriterProperties {
+        options(&self.snapshot.metadata, self.config.compression, None).build()
+    }
+
     /// The schema the record's files are written with: under the table's physical names, each column the record does
     /// not write taking its default or its identity values, and the partition columns holding their partition's.
     fn file_schema(&self) -> Result<parquet::Schema, String> {
@@ -480,8 +490,8 @@ impl DeltaCommitter {
             .with_written(self.written.clone())
             .with_defaults(self.defaults())
             .with_computed(self.sequences.computed(&self.schema))
-            .with_partition_columns(self.partition_columns())
-            .with_shredding(shredding(&self.snapshot, &self.log, &self.config.compression.into()))
+            .with_partition_columns(self.partition_columns(), self.leaves_out_partitions)
+            .with_shredding(shredding(&self.snapshot, &self.log, &self.options()))
             .with_row_groups(ROW_GROUPS))
     }
 
@@ -570,6 +580,10 @@ impl DeltaCommitter {
             generated,
             partitions,
         } = evolved(&log, &mut snapshot, record, other_keys, &arrow, changes)?;
+        let named = snapshot.metadata.property(CODEC);
+        if parquet::codec(named, config.compression).is_none() {
+            tracing::warn!(name: "codec_not_written", target: "destinations", destination = log.subject(), table = config.table.name(), codec = named, "the table asks for a codec Smeltr does not write, so Smeltr uses the destination's");
+        }
         let defaulted = schema::defaulted(&arrow, &schema);
         let written = files(&arrow, &schema, &defaulted);
         let sequences = Arc::new(Sequences::new(generated, log.clone()));
@@ -579,6 +593,7 @@ impl DeltaCommitter {
             order: sort::order(&snapshot, &schema, config.table.name()),
             sorted_by: sort::columns(&snapshot),
             shreds: shreds(&snapshot),
+            leaves_out_partitions: leaves_out_partitions(&snapshot),
             identities,
             sequences,
             table_id: snapshot.metadata.id.clone(),
@@ -701,6 +716,8 @@ impl DeltaCommitter {
             "another writer changed the table's partitioning"
         } else if shreds(&self.snapshot) != self.shreds {
             "another writer changed whether the table's variants are shredded"
+        } else if leaves_out_partitions(&self.snapshot) != self.leaves_out_partitions {
+            "another writer changed whether the table's files have its partition columns"
         } else {
             if !widened {
                 self.schema = now.schema;
@@ -885,7 +902,7 @@ impl DeltaMaintainer {
     fn checkpoint(&self, fit: &mut Fit) -> Result<(), String> {
         *fit = self.read()?;
         if checkpoint::due(&fit.snapshot) {
-            fit.snapshot.checkpoint = Some(checkpoint::write(&self.log, &fit.snapshot)?);
+            fit.snapshot.checkpoint = Some(checkpoint::write(&self.log, &fit.snapshot, self.config.compression)?);
         }
         Ok(())
     }
@@ -1230,6 +1247,7 @@ fn fits(snapshot: &Snapshot) -> Result<(), String> {
             "the table has the check constraint {key}, which this writer does not check"
         ));
     }
+    page_version(metadata)?;
     let mapping = mapping(protocol, metadata)?;
     if iceberg_compat_v2(metadata) {
         if mapping == Mapping::None {
@@ -1470,6 +1488,42 @@ fn variants(snapshot: &Snapshot) -> Variants {
     }
 }
 
+/// Whether the table asks for files without its partition columns, and has no feature that requires them there.
+fn leaves_out_partitions(snapshot: &Snapshot) -> bool {
+    snapshot.metadata.flag("delta.writePartitionColumnsToParquet") == Some(false)
+        && !snapshot.protocol.writes("materializePartitionColumns")
+        && !iceberg_compat_v2(&snapshot.metadata)
+}
+
+/// The version of the Parquet pages the table asks for, 1 when it asks for none. Err for a version the protocol does
+/// not have.
+fn page_version(metadata: &Metadata) -> Result<WriterVersion, String> {
+    let version = metadata.property(PAGE_VERSION).unwrap_or("1.0.0");
+    let is_number = |part: &str| part.parse::<u32>().is_ok();
+    match version.split('.').collect::<Vec<_>>()[..] {
+        ["1", "0", "0"] => Ok(WriterVersion::PARQUET_1_0),
+        ["2", minor, patch] if is_number(minor) && is_number(patch) => Ok(WriterVersion::PARQUET_2_0),
+        _ => Err(format!(
+            "the table property {PAGE_VERSION} is {version:?}, which is neither 1.0.0 nor a version 2, such as 2.12.0"
+        )),
+    }
+}
+
+/// The settings the table's data files and checkpoints are written with: its own codec, or `destination`'s when it
+/// names none this writer has, at `level` where the codec has it (`parquet::properties`). `fits` refuses a table whose
+/// page version is not valid.
+pub(super) fn options(metadata: &Metadata, destination: Compression, level: Option<i32>) -> WriterPropertiesBuilder {
+    let name = metadata.property(CODEC);
+    let codec = parquet::codec(name, destination).unwrap_or(destination);
+    let options = parquet::properties(codec, level)
+        .set_writer_version(page_version(metadata).unwrap_or(WriterVersion::PARQUET_1_0));
+    match name {
+        // The protocol's `lz4` has Hadoop's framing, and Smeltr's own is `lz4_raw`.
+        Some(name) if name.eq_ignore_ascii_case("lz4") => options.set_compression(Codec::LZ4),
+        _ => options,
+    }
+}
+
 /// Whether the table asks for its variants shredded. The protocol forbids shredding them in any other table.
 fn shreds(snapshot: &Snapshot) -> bool {
     snapshot.protocol.writes("variantShredding") && snapshot.metadata.flag("delta.enableVariantShredding") == Some(true)
@@ -1679,6 +1733,7 @@ fn insert(object: &mut Map<String, Value>, path: &[String], value: Value) {
 mod tests {
     use std::time::Duration;
 
+    use ::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use ::parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
     use arrow_array::builder::{ListBuilder, StringBuilder};
     use arrow_array::{
@@ -2272,7 +2327,7 @@ mod tests {
         for value in ["x", "y"] {
             committer.commit(&[written(&table, &committer, &[value])]).unwrap();
         }
-        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
+        checkpoint::write(&committer.log, &committer.snapshot, Compression::Snappy).unwrap();
         let why = compact(&committer, Maintenance::Daily).unwrap_err();
         assert!(
             why.contains("column a changed type in a way Delta does not allow"),
@@ -3543,7 +3598,7 @@ mod tests {
 
         commit(&mut committer);
         commit(&mut committer);
-        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
+        checkpoint::write(&committer.log, &committer.snapshot, Compression::Snappy).unwrap();
         commit(&mut committer);
         maintainer.maintain(Maintenance::EveryMinute, &memory);
         assert_eq!(checkpoints(&table), [3, 4, 6], "another writer wrote the one due");
@@ -3757,7 +3812,7 @@ mod tests {
             let file = written(&table, &committer, &[value]);
             committer.commit(&[file]).unwrap();
         }
-        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
+        checkpoint::write(&committer.log, &committer.snapshot, Compression::Snappy).unwrap();
         let version = committer.snapshot.version;
         let mut full = maintainer(&committer);
         full.log.charge_to(&crate::memory_bank::MemoryBank::new(0).open(0));
@@ -3867,7 +3922,7 @@ mod tests {
         add["deletionVector"] = deletion_vector(&table, &deleted);
         table.put(version + 1, &[json!({"remove": remove}), json!({"add": add})]);
         committer.advance().unwrap();
-        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
+        checkpoint::write(&committer.log, &committer.snapshot, Compression::Snappy).unwrap();
 
         assert_eq!(
             compact(&committer, Maintenance::Hourly),
@@ -3925,7 +3980,7 @@ mod tests {
             let file = written(&table, &committer, &[value]);
             committer.commit(&[file]).unwrap();
         }
-        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
+        checkpoint::write(&committer.log, &committer.snapshot, Compression::Snappy).unwrap();
         assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
 
         for (version, data_change) in [(1, true), (2, true), (3, false)] {
@@ -3935,59 +3990,6 @@ mod tests {
             assert_eq!(removes.len(), if data_change { 0 } else { 2 }, "{actions:?}");
             let files = adds(&actions).into_iter().chain(removes);
             assert!(files.into_iter().all(|f| f["dataChange"] == data_change), "{actions:?}");
-        }
-    }
-
-    /// The protocol says a writer should follow these three properties. Smeltr does not follow them.
-    #[test]
-    fn a_property_of_how_files_are_written_changes_nothing_in_this_writers_files() {
-        use ::parquet::basic::Compression;
-        use ::parquet::column::page::Page;
-        use ::parquet::file::reader::{FileReader, SerializedFileReader};
-        let configured = |configuration: Value| {
-            move |a: &mut Value| {
-                if let Some(m) = a.get_mut("metaData") {
-                    m["configuration"] = configuration.clone();
-                }
-            }
-        };
-        let record = st(&[("v", DataType::Variant), ("host", DataType::Str)]);
-        let schema_of = |configuration: Value| {
-            let table = table_with(&record, &["host"], configured(configuration));
-            table.open(&record, &["host"]).unwrap().written
-        };
-        let plain = schema_of(json!({}));
-        let asked = schema_of(json!({"delta.writePartitionColumnsToParquet": "false"}));
-        assert_eq!(asked, plain);
-
-        let record = st(&[("a", DataType::Str)]);
-        let properties = json!({"delta.parquet.compression.codec": "gzip", "delta.parquet.format.version": "2.12.0"});
-        let table = table_with(&record, &[], configured(properties));
-        let mut committer = table.open(&record, &[]).unwrap();
-        for value in ["x", "y"] {
-            let file = written(&table, &committer, &[value]);
-            committer.commit(&[file]).unwrap();
-        }
-        let checkpoint = checkpoint::write(&committer.log, &committer.snapshot).unwrap();
-        let checkpointed = format!("_delta_log/{}", checkpoint.files[0].name);
-        assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
-        let actions = table.commit(3).unwrap();
-        let compacted = adds(&actions)[0]["path"].as_str().unwrap();
-        for path in [&checkpointed, compacted] {
-            let path = Path::from(format!("tbl/{path}"));
-            let bytes = table
-                .runtime
-                .block_on(async { table.store.inner.get(&path).await.unwrap().bytes().await })
-                .unwrap();
-            let file = SerializedFileReader::new(bytes).unwrap();
-            assert_eq!(
-                file.metadata().row_group(0).column(0).compression(),
-                Compression::SNAPPY,
-                "{path}"
-            );
-            let mut pages = file.get_row_group(0).unwrap().get_column_page_reader(0).unwrap();
-            let data = pages.find(|page| !matches!(page, Ok(Page::DictionaryPage { .. })));
-            assert!(matches!(data, Some(Ok(Page::DataPage { .. }))), "{path}");
         }
     }
 
@@ -4006,6 +4008,176 @@ mod tests {
                 metadata["configuration"] = json!({"delta.enableVariantShredding": asks.to_string()});
             }
         })
+    }
+
+    /// The table `record` makes, partitioned by `partition_by`, with the properties `configuration`.
+    fn configured(record: &DataType, partition_by: &[&str], configuration: Value) -> Table {
+        table_with(record, partition_by, move |a| {
+            if let Some(m) = a.get_mut("metaData") {
+                m["configuration"] = configuration.clone();
+            }
+        })
+    }
+
+    /// The object `path` of `table`.
+    fn object(table: &Table, path: &str) -> Bytes {
+        let read = async { table.store.inner.get(&Path::from(path)).await.unwrap().bytes().await };
+        table.runtime.block_on(read).unwrap()
+    }
+
+    /// The codec and the page version of each kind of file this writer makes: a data file, a checkpoint and a compacted
+    /// file.
+    #[test]
+    fn new_files_have_the_codec_and_the_page_version_the_table_asks_for() {
+        use ::parquet::column::page::Page;
+        use ::parquet::file::reader::{FileReader, SerializedFileReader};
+        let record = st(&[("a", DataType::Str)]);
+        let cases = [
+            (json!({}), Codec::SNAPPY, false),
+            (json!({CODEC: "GZIP"}), Codec::GZIP(Default::default()), false),
+            (json!({CODEC: "none"}), Codec::UNCOMPRESSED, false),
+            (json!({CODEC: "uncompressed"}), Codec::UNCOMPRESSED, false),
+            (
+                json!({CODEC: "zstd", PAGE_VERSION: "2.12.0"}),
+                Codec::ZSTD(Default::default()),
+                true,
+            ),
+            (json!({CODEC: "lz4_raw", PAGE_VERSION: "1.0.0"}), Codec::LZ4_RAW, false),
+            (json!({CODEC: "lz4"}), Codec::LZ4, false),
+            (json!({CODEC: "brotli", PAGE_VERSION: "2.0.0"}), Codec::SNAPPY, true),
+        ];
+        for (properties, codec, second) in cases {
+            let table = configured(&record, &[], properties.clone());
+            let mut committer = table.open(&record, &[]).unwrap();
+            let mut writer = parquet::FileWriter::open(&committer.file_schema().unwrap(), &committer.options());
+            let values: ArrayRef = Arc::new(StringArray::from(vec!["x"]));
+            let batch = RecordBatch::try_new(committer.arrow.clone(), vec![values]).unwrap();
+            writer.write(&[Columns {
+                chunk: Arc::new(Chunk::new(batch, None, Vec::new())),
+                row: 0,
+            }]);
+            let (data, _) = writer.finish();
+            for value in ["x", "y"] {
+                let file = written(&table, &committer, &[value]);
+                committer.commit(&[file]).unwrap();
+            }
+            let compression = committer.config.compression;
+            let checkpoint = checkpoint::write(&committer.log, &committer.snapshot, compression).unwrap();
+            let checkpointed = object(&table, &format!("tbl/_delta_log/{}", checkpoint.files[0].name));
+            assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
+            let actions = table.commit(3).unwrap();
+            let compacted = object(&table, &format!("tbl/{}", adds(&actions)[0]["path"].as_str().unwrap()));
+            for bytes in [data.into(), checkpointed, compacted] {
+                let file = SerializedFileReader::new(bytes).unwrap();
+                let group = file.get_row_group(0).unwrap();
+                let named = |codec: Codec| format!("{codec:?}").split('(').next().map(str::to_string);
+                assert_eq!(
+                    named(group.metadata().column(0).compression()),
+                    named(codec),
+                    "{properties}"
+                );
+                let mut pages = group.get_column_page_reader(0).unwrap();
+                let page = pages.find(|page| !matches!(page, Ok(Page::DictionaryPage { .. })));
+                assert_eq!(
+                    matches!(page, Some(Ok(Page::DataPageV2 { .. }))),
+                    second,
+                    "{properties}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_table_with_a_page_version_the_protocol_does_not_have_is_refused() {
+        let record = st(&[("a", DataType::Str)]);
+        for version in ["", "1", "1.1.0", "2", "2.12", "2.x.x", "2.1.0.0", "3.0.0", "v2"] {
+            let table = configured(&record, &[], json!({PAGE_VERSION: version}));
+            let why = table.refused(&record, &[]);
+            assert!(why.contains("is neither 1.0.0 nor a version 2"), "{version:?}: {why}");
+        }
+    }
+
+    #[test]
+    fn files_leave_out_the_partition_columns_when_the_table_says_so() {
+        let record = st(&[("a", DataType::Str), ("p", DataType::Str)]);
+        let left_out = json!({"delta.writePartitionColumnsToParquet": "false"});
+        for (configuration, columns) in [
+            (json!({}), &["a", "p"][..]),
+            (json!({"delta.writePartitionColumnsToParquet": "true"}), &["a", "p"]),
+            (left_out.clone(), &["a"]),
+        ] {
+            let table = configured(&record, &["p"], configuration);
+            let mut committer = table.open(&record, &["p"]).unwrap();
+            let names =
+                |schema: &ArrowSchema| -> Vec<String> { schema.fields().iter().map(|f| f.name().clone()).collect() };
+            for value in ["x", "y"] {
+                let batch = RecordBatch::try_new(
+                    committer.arrow.clone(),
+                    vec![
+                        Arc::new(StringArray::from(vec![value])),
+                        Arc::new(StringArray::from(vec!["north"])),
+                    ],
+                );
+                let row = Columns {
+                    chunk: Arc::new(Chunk::new(batch.unwrap(), None, Vec::new())),
+                    row: 0,
+                };
+                let partition = [("p".to_string(), "north".to_string())];
+                let schema = committer.file_schema().unwrap();
+                let mut writer = parquet::FileWriter::of_partition(&schema, &committer.options(), &partition);
+                writer.write(&[row]);
+                let (bytes, metadata) = writer.finish();
+                let read = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(bytes.clone()));
+                assert_eq!(names(read.unwrap().schema()), columns);
+                let file = DataFile {
+                    size_bytes: bytes.len() as u64,
+                    record_count: 1,
+                    metadata: Some(Arc::new(metadata.metadata)),
+                    ..file(&committer, &["p=north"], &[("p", "north")], None)
+                };
+                let path = Path::from(file.path.as_str());
+                (table.runtime.block_on(table.store.inner.put(&path, bytes.into()))).unwrap();
+                committer.commit(&[file]).unwrap();
+            }
+            checkpoint::write(&committer.log, &committer.snapshot, Compression::Snappy).unwrap();
+            assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
+            let actions = table.commit(3).unwrap();
+            let add = adds(&actions)[0];
+            assert_eq!(add["partitionValues"], json!({"p": "north"}));
+            let stats: Value = serde_json::from_str(add["stats"].as_str().unwrap()).unwrap();
+            assert_eq!(stats["maxValues"], json!({"a": "y"}));
+            let compacted = object(&table, &format!("tbl/{}", add["path"].as_str().unwrap()));
+            let read = ParquetRecordBatchReaderBuilder::try_new(compacted).unwrap();
+            assert_eq!(names(read.schema()), columns);
+        }
+
+        // A file of the partition columns alone keeps them, as it has no rows without a column.
+        let only = st(&[("p", DataType::Str)]);
+        let committer = configured(&only, &["p"], left_out).open(&only, &["p"]).unwrap();
+        let writer = parquet::FileWriter::open(&committer.file_schema().unwrap(), &committer.options());
+        assert_eq!(
+            writer.finish().1.metadata.file_metadata().schema_descr().num_columns(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_table_that_starts_to_need_its_partition_columns_in_its_files_takes_no_file_without_them() {
+        let record = st(&[("a", DataType::Str), ("p", DataType::Str)]);
+        let left_out = json!({"delta.writePartitionColumnsToParquet": "false"});
+        let table = configured(&record, &["p"], left_out);
+        let mut committer = table.open(&record, &["p"]).unwrap();
+        assert!(committer.leaves_out_partitions);
+        let protocol = json!({"minReaderVersion": 1, "minWriterVersion": 7,
+                              "writerFeatures": ["materializePartitionColumns"]});
+        table.put(1, &[json!({"protocol": protocol})]);
+        let refused = committer.commit(&[file(&committer, &["p=x"], &[("p", "x")], None)]);
+        assert!(
+            matches!(&refused, Err(CommitError::Unfit(why)) if why.contains("have its partition columns")),
+            "{refused:?}"
+        );
+        committer.reopen().unwrap();
+        assert!(!committer.leaves_out_partitions);
     }
 
     #[test]
@@ -4182,7 +4354,7 @@ mod tests {
             );
             committer.advance().unwrap();
         }
-        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
+        checkpoint::write(&committer.log, &committer.snapshot, Compression::Snappy).unwrap();
 
         let version = committer.snapshot.version;
         assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
@@ -4200,7 +4372,7 @@ mod tests {
             let file = written(&table, &committer, values);
             committer.commit(std::slice::from_ref(&file)).unwrap();
         }
-        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
+        checkpoint::write(&committer.log, &committer.snapshot, Compression::Snappy).unwrap();
 
         let maintainer = maintainer(&committer);
         let fit = maintainer.read().unwrap();
@@ -4244,7 +4416,7 @@ mod tests {
             table.put(committer.snapshot.version + 1, &[json!({ "add": add })]);
             committer.advance().unwrap();
         }
-        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
+        checkpoint::write(&committer.log, &committer.snapshot, Compression::Snappy).unwrap();
 
         let version = committer.snapshot.version;
         assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
@@ -4282,7 +4454,7 @@ mod tests {
             let files = [written_batch(&table, &committer, Some("a"), &row)];
             committer.commit(&files).unwrap();
         }
-        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
+        checkpoint::write(&committer.log, &committer.snapshot, Compression::Snappy).unwrap();
 
         assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
         let actions = table.commit(3).unwrap();
@@ -4342,7 +4514,7 @@ mod tests {
         table.put(committer.snapshot.version + 2, &[json!({ "add": add })]);
         committer.advance().unwrap();
         assert_eq!(committer.unfit, None);
-        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
+        checkpoint::write(&committer.log, &committer.snapshot, Compression::Snappy).unwrap();
 
         let version = committer.snapshot.version;
         assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
@@ -4404,7 +4576,7 @@ mod tests {
             table.put(committer.snapshot.version + 1, &[json!({ "add": add })]);
             committer.advance().unwrap();
         }
-        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
+        checkpoint::write(&committer.log, &committer.snapshot, Compression::Snappy).unwrap();
 
         let version = committer.snapshot.version;
         let failed = compact(&committer, Maintenance::Daily).unwrap_err();
@@ -4428,7 +4600,7 @@ mod tests {
             table.put(committer.snapshot.version + 1, &[json!({ "add": add })]);
             committer.advance().unwrap();
         }
-        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
+        checkpoint::write(&committer.log, &committer.snapshot, Compression::Snappy).unwrap();
 
         let version = committer.snapshot.version;
         assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
@@ -4473,7 +4645,7 @@ mod tests {
         for file in &files {
             committer.commit(std::slice::from_ref(file)).unwrap();
         }
-        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
+        checkpoint::write(&committer.log, &committer.snapshot, Compression::Snappy).unwrap();
         let version = committer.snapshot.version;
         assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
         let actions = table.commit(version + 1).unwrap();
@@ -4557,7 +4729,7 @@ mod tests {
                     .commit(&[written_batch(&table, &committer, None, &batch)])
                     .unwrap();
             }
-            checkpoint::write(&committer.log, &committer.snapshot).unwrap();
+            checkpoint::write(&committer.log, &committer.snapshot, Compression::Snappy).unwrap();
             let version = committer.snapshot.version;
             let compacted = compact(&committer, Maintenance::Daily);
             if !ids {
@@ -4606,7 +4778,7 @@ mod tests {
         for file in &files {
             committer.commit(std::slice::from_ref(file)).unwrap();
         }
-        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
+        checkpoint::write(&committer.log, &committer.snapshot, Compression::Snappy).unwrap();
         // Gone from the store, as when another tool deleted it.
         let gone = Path::from(files[0].path.as_str());
         table.runtime.block_on(table.store.inner.delete(&gone)).unwrap();
@@ -4667,7 +4839,7 @@ mod tests {
         }
         table.put(version + 1, &lines);
         committer.advance().unwrap();
-        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
+        checkpoint::write(&committer.log, &committer.snapshot, Compression::Snappy).unwrap();
 
         assert_eq!(compact(&committer, Maintenance::Hourly), Ok(0), "not due yet");
         assert_eq!(compact(&committer, Maintenance::Daily), Ok(1));
@@ -4709,7 +4881,7 @@ mod tests {
         committer.advance().unwrap();
         // Room for one large file and one small, but not for two large ones.
         committer.config.max_object_bytes = files[0].size_bytes as usize * 8 / 5;
-        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
+        checkpoint::write(&committer.log, &committer.snapshot, Compression::Snappy).unwrap();
         let version = committer.snapshot.version;
 
         assert_eq!(compact(&committer, Maintenance::Daily), Ok(2));
@@ -4741,7 +4913,7 @@ mod tests {
         }
         // Two partitions' new files, each larger than one of the files it replaces, add up to this.
         committer.config.max_object_bytes = 2 * size as usize;
-        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
+        checkpoint::write(&committer.log, &committer.snapshot, Compression::Snappy).unwrap();
         let version = committer.snapshot.version;
 
         assert_eq!(compact(&committer, Maintenance::Daily), Ok(5));
@@ -4766,7 +4938,7 @@ mod tests {
         committer.commit(&files).unwrap();
         // Two groups of two files, whose new files add up to this.
         committer.config.max_object_bytes = 2 * files[0].size_bytes as usize;
-        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
+        checkpoint::write(&committer.log, &committer.snapshot, Compression::Snappy).unwrap();
         let version = committer.snapshot.version;
 
         assert_eq!(compact(&committer, Maintenance::Daily), Ok(2));
@@ -4789,7 +4961,7 @@ mod tests {
         let files = [("a", "x"), ("a", "y"), ("b", "x"), ("b", "y"), ("c", "x"), ("c", "y")]
             .map(|(p, v)| written_in(&table, &committer, Some(p), &[v]));
         committer.commit(&files).unwrap();
-        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
+        checkpoint::write(&committer.log, &committer.snapshot, Compression::Snappy).unwrap();
         let version = committer.snapshot.version;
         let maintainer = maintainer(&committer);
         let mut fit = maintainer.read().unwrap();
@@ -4815,7 +4987,7 @@ mod tests {
         let table = Table::new();
         let mut committer = table.open(&st(&[("a", DataType::Str)]), &[]).unwrap();
         committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
-        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
+        checkpoint::write(&committer.log, &committer.snapshot, Compression::Snappy).unwrap();
         let remove = |path: &str| json!({"remove": {"path": path, "dataChange": true, "deletionTimestamp": 1}});
         table.put(2, &[remove("early")]);
         let maintainer = maintainer(&committer);
@@ -4845,7 +5017,7 @@ mod tests {
         for file in &files {
             committer.commit(std::slice::from_ref(file)).unwrap();
         }
-        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
+        checkpoint::write(&committer.log, &committer.snapshot, Compression::Snappy).unwrap();
         // Another writer removes the first file after the checkpoint.
         let version = committer.snapshot.version;
         let add = add(&committer, &files[0], 0).unwrap();
@@ -4868,7 +5040,7 @@ mod tests {
         for file in &files {
             committer.commit(std::slice::from_ref(file)).unwrap();
         }
-        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
+        checkpoint::write(&committer.log, &committer.snapshot, Compression::Snappy).unwrap();
         let maintainer = maintainer(&committer);
         let mut fit = maintainer.read().unwrap();
 
@@ -4879,7 +5051,7 @@ mod tests {
             &[json!({"remove": {"path": add["path"], "dataChange": true, "deletionTimestamp": 1}})],
         );
         let theirs = Snapshot::load(&committer.log, "theirs").unwrap().unwrap();
-        checkpoint::write(&committer.log, &theirs).unwrap();
+        checkpoint::write(&committer.log, &theirs, Compression::Snappy).unwrap();
         committer.log.delete(&commit_name(deleted)).unwrap();
 
         maintainer.compact(&mut fit, Maintenance::Daily).unwrap_err();
@@ -4981,7 +5153,7 @@ mod tests {
     /// Runs the daily compaction from a checkpoint of the table as `committer` last read it, and returns how many
     /// replacements it committed and the files they added.
     fn compacted(table: &Table, committer: &mut DeltaCommitter) -> (usize, Vec<Value>) {
-        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
+        checkpoint::write(&committer.log, &committer.snapshot, Compression::Snappy).unwrap();
         let replaced = compact(committer, Maintenance::Daily).unwrap();
         let commits = (committer.snapshot.version + 1..).map_while(|version| table.commit(version));
         let added = commits
@@ -5659,7 +5831,7 @@ mod tests {
         assert_eq!(first_action(3), json!(ahead + 2));
 
         // Read from a checkpoint at its last version, the table still knows that commit's timestamp.
-        checkpoint::write(&committer.log, &committer.snapshot).unwrap();
+        checkpoint::write(&committer.log, &committer.snapshot, Compression::Snappy).unwrap();
         let mut again = table.open(&wider, &[]).unwrap();
         assert_eq!(again.snapshot.version, 3);
         again.commit(&[file(&again, &[], &[], None)]).unwrap();
