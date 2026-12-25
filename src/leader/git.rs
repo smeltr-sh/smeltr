@@ -3928,7 +3928,8 @@ mod tests {
     #[test]
     fn a_pack_is_built_with_every_index_loaded() {
         use gix_pack::data::output::count::objects::ObjectExpansion;
-        let dir = repo_path(&temp_dir("every-pack"));
+        let data = temp_dir("every-pack");
+        let dir = repo_path(&data);
         init_bare_repo(&dir).unwrap();
         let repo = open(&dir).unwrap();
         for n in 0..3 {
@@ -3938,6 +3939,7 @@ mod tests {
         }
         let odb = every_pack(&dir, repo.object_hash()).unwrap();
         assert_eq!(odb.store_ref().metrics().open_reachable_indices, 3);
+        std::fs::remove_dir_all(&data).ok();
     }
 
     /// A repack that finds a handle open for the whole of its wait removes nothing; what it left is there for the next
