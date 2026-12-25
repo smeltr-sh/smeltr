@@ -115,6 +115,8 @@ async function signIn(walk: Walk) {
   const { page, who, leader } = walk;
   const on = await screen(page);
   if (on === 'choose-password') {
+    // Without a session, no password can be chosen here. Loading the page again brings up sign-in.
+    if ((await page.context().cookies()).length === 0) return void (await page.reload());
     const chosen = `fuzz-chosen-password-${walk.seed}`;
     for (const label of ['New password', 'Confirm new password']) {
       const field = page.getByLabel(label, { exact: true });
@@ -129,6 +131,8 @@ async function signIn(walk: Walk) {
   }
   if (on !== 'sign-in') return;
   walk.signIns++;
+  // Closes any help left open, which would cover the ways to sign in.
+  await page.keyboard.press('Escape');
   if (ROLE_OF[who]) {
     // A click may have gone on to the password form, which has its way back to the choice.
     const back = page.getByRole('button', { name: 'Back' });
@@ -175,7 +179,10 @@ async function check(walk: Walk) {
   const { page, who } = walk;
   // Settled first: until the app has loaded, the screen reads as no screen, and a viewer's locks as a finding.
   await settled(page);
-  const mayLock = (await screen(page)) === 'app' && who === 'viewer';
+  const on = await screen(page);
+  if (on === 'other' && page.url().startsWith(walk.leader.url))
+    walk.problems.push(`no screen at ${page.url()}`);
+  const mayLock = on === 'app' && who === 'viewer';
   walk.problems.push(...(await onScreen(page, mayLock)));
   for (const href of await page
     .locator('a[href^="#/"]')

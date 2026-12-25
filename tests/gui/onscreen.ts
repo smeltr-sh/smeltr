@@ -56,6 +56,8 @@ export function topLayer(page: Page) {
  * locked here: a viewer may, in the app. The page must be watched (`watchRequests`). */
 export async function onScreen(page: Page, mayLock: boolean): Promise<string[]> {
   const problems: string[] = [];
+  // Moves the mouse off every control, so that a control shown only on hover does not cover another.
+  await page.mouse.move(0, 0);
   // A page that never stops asking is a finding too, so this is waited on rather than skipped.
   await settled(page);
   const locked = await page.locator('fieldset.read-only').count();
