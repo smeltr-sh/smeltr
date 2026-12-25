@@ -292,8 +292,7 @@ describe('the warnings about what a pipeline writes to Delta', () => {
     saved = [{ id: 'on', type: 'eval', assignments: [{ target: 'n', expr: '1' }] }];
     deltaWarned = ['on'];
     vi.useFakeTimers();
-    Object.assign(route, { id: 'a', sample: 's1' });
-    editor = mount(PipelineEditor, { target, props: { id: 'a', sample: 's1' } });
+    await openOn('a', 's1');
     await lastRan('s1');
     await vi.advanceTimersByTimeAsync(RECOMPUTE_MS);
   }
