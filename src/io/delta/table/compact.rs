@@ -63,7 +63,8 @@ impl DeltaMaintainer {
     /// the target file size, so a table of many partitions takes few commits. Gives how many groups were rewritten.
     /// When a group fails, tries every other group, then gives the first failure as Err.
     pub(super) fn compact(&self, fit: &mut Fit, maintenance: Maintenance) -> Result<usize, String> {
-        let (Some(Rewrites { options, file_bytes }), Some(checkpoint)) = (&self.rewrites, &fit.snapshot.checkpoint) else {
+        let (Some(Rewrites { options, file_bytes }), Some(checkpoint)) = (&self.rewrites, &fit.snapshot.checkpoint)
+        else {
             return Ok(0);
         };
         let target = (fit.snapshot.metadata.property("delta.targetFileSize"))
