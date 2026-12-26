@@ -144,8 +144,9 @@ pub(crate) enum Ret {
     /// `I64` when every argument is `I64`, else `F64`.
     NumericJoin,
     /// `push`: the array's element type met with every value's, as a ternary's branches meet: `I64` widens to `F64`,
-    /// `null` takes the other's type, and types that do not meet make an array of variants. A null array is an empty one. The `usize` is where the values start -- `1` for `push`, `2` for `insert`, whose second
-    /// argument is the position.
+    /// `null` takes the other's type, and types that do not meet make an array of variants. A null array is an empty
+    /// one. The `usize` is where the values start -- `1` for `push`, `2` for `insert`, whose second argument is the
+    /// position.
     Pushed(usize),
     /// Argument `i`'s element type; `null` when the array is null.
     Element(usize),
@@ -263,9 +264,8 @@ impl Ret {
             Ret::Same(0) => "the value's type".into(),
             Ret::Same(i) => format!("argument {}'s type", i + 1),
             Ret::NumericJoin => "i64 when every argument is, else f64".into(),
-            Ret::Pushed(_) => "the array's type".into(),
+            Ret::Pushed(_) | Ret::SameArray => "array".into(),
             Ret::Element(_) => "the element type".into(),
-            Ret::SameArray => "the array's type".into(),
             Ret::Object(fields) => object_type(fields).spell(),
         }
     }
