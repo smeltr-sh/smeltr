@@ -1929,68 +1929,39 @@ fn a_destination_any_thread_may_send_to_is_held_to_its_budget_alone() {
     wait_until("answers to free room", timeout(), || has_room(&h, 64 * 1024));
 }
 
-/// A send that fails on a transform thread is the egress thread's to send again, and its reader hears of it once,
-/// when it lands.
+/// A send that fails on a transform thread, or that would wait on the network there, is the egress thread's: the
+/// transform thread leaves it without waiting, the egress thread sends it, and its reader hears of it once.
 #[test]
-fn a_send_that_fails_on_a_transform_thread_is_sent_again_by_the_egress_thread() {
-    let dest = AsyncDestination::new();
-    dest.fail_next_deliver("the producer's queue is full");
-    let egress = Egress::start(
-        DestId::new(0),
-        "d",
-        Box::new(dest.clone()),
-        timeout(),
-        BUDGET,
-        crate::harness::account(BUDGET),
-        metrics(),
-    );
-    let mut h = hand_on("transform-t", Handle::of(&egress), 1);
+fn a_send_a_transform_thread_cannot_finish_is_sent_by_the_egress_thread() {
+    let fails: fn(&AsyncDestination) = |dest| dest.fail_next_deliver("the producer's queue is full");
+    for (case, first_send) in [("it fails", fails), ("it would wait", AsyncDestination::waits_once)] {
+        let dest = AsyncDestination::new();
+        first_send(&dest);
+        let egress = Egress::start(
+            DestId::new(0),
+            "d",
+            Box::new(dest.clone()),
+            timeout(),
+            BUDGET,
+            crate::harness::account(BUDGET),
+            metrics(),
+        );
+        let mut h = hand_on("transform-t", Handle::of(&egress), 1);
 
-    let outstanding = wait_for("the egress thread to send it again", timeout(), || {
-        Some(dest.outstanding()).filter(|o| !o.is_empty())
-    })
-    .unwrap();
-    let threads = dest.threads();
-    assert_eq!(threads.len(), 1);
-    assert!(
-        threads[0].as_deref().is_some_and(|t| t.starts_with("egress")),
-        "{threads:?}"
-    );
-    dest.complete(outstanding[0]);
-    assert_eq!(completions(&mut h, 1).unwrap().len(), 1);
-    assert!(completions_within(&mut h, SETTLED).is_empty(), "answered once");
-}
-
-/// A hand-over that would wait on the network is the egress thread's: the transform thread leaves it to the egress
-/// thread without waiting, and the egress thread sends it, once.
-#[test]
-fn a_hand_over_that_would_wait_is_sent_by_the_egress_thread() {
-    let dest = AsyncDestination::new();
-    dest.waits_once();
-    let egress = Egress::start(
-        DestId::new(0),
-        "d",
-        Box::new(dest.clone()),
-        timeout(),
-        BUDGET,
-        crate::harness::account(BUDGET),
-        metrics(),
-    );
-    let mut h = hand_on("transform-t", Handle::of(&egress), 1);
-
-    let outstanding = wait_for("the egress thread to send it", timeout(), || {
-        Some(dest.outstanding()).filter(|o| !o.is_empty())
-    })
-    .unwrap();
-    let threads = dest.threads();
-    assert_eq!(threads.len(), 1);
-    assert!(
-        threads[0].as_deref().is_some_and(|t| t.starts_with("egress")),
-        "{threads:?}"
-    );
-    dest.complete(outstanding[0]);
-    assert_eq!(completions(&mut h, 1).unwrap().len(), 1);
-    assert!(completions_within(&mut h, SETTLED).is_empty(), "answered once");
+        let outstanding = wait_for("the egress thread to send it", timeout(), || {
+            Some(dest.outstanding()).filter(|o| !o.is_empty())
+        })
+        .unwrap_or_else(|e| panic!("{case}: {e}"));
+        let threads = dest.threads();
+        assert_eq!(threads.len(), 1, "{case}");
+        assert!(
+            threads[0].as_deref().is_some_and(|t| t.starts_with("egress")),
+            "{case}: {threads:?}"
+        );
+        dest.complete(outstanding[0]);
+        assert_eq!(completions(&mut h, 1).unwrap().len(), 1, "{case}");
+        assert!(completions_within(&mut h, SETTLED).is_empty(), "{case}: answered once");
+    }
 }
 
 /// A delivery unit answered before its send returns is answered once, whichever of the two comes first.
