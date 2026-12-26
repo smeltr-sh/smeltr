@@ -555,16 +555,37 @@ fn a_login_from_another_origin_is_refused() {
 
 /// A form can be posted cross-site and carries no JSON content type, so requiring one closes that door too.
 #[test]
-fn a_login_that_is_not_json_is_refused() {
+fn a_request_with_a_password_that_is_not_json_is_refused() {
     let leader = start("login-form");
-    let status = status_of(
+    let form = status_of(
         ureq::post(format!("{}/api/auth/login", leader.base))
             .header("origin", &leader.origin)
             .header("content-type", "application/x-www-form-urlencoded")
             .send("username=admin&password=whatever"),
         "login",
     );
-    assert_eq!(status, 403);
+    assert_eq!(form, 415);
+
+    let cut_short = status_of(
+        ureq::post(format!("{}/api/auth/login", leader.base))
+            .header("origin", &leader.origin)
+            .header("content-type", "application/json")
+            .send(r#"{"username": "admin", "#),
+        "login",
+    );
+    assert_eq!(cut_short, 400);
+
+    let first = leader.sign_in("admin", &leader.password);
+    let change = status_of(
+        ureq::put(format!("{}/api/auth/password", leader.base))
+            .header("origin", &leader.origin)
+            .header("cookie", &first.cookie)
+            .header("x-smeltr-csrf", &first.csrf)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .send("newPassword=whatever"),
+        "password",
+    );
+    assert_eq!(change, 415);
 }
 
 /// One answer for a wrong password and an account that does not exist.
@@ -3111,7 +3132,12 @@ fn a_request_with_an_unknown_field_is_refused() {
             object["notAField"] = true.into();
             let path = route.replace("{area}", "default").replace(['{', '}'], "");
             let path = format!("{path}?{}", operation["query"].as_str().unwrap_or_default());
-            let (status, answer) = with_key(&leader, &key, &method, &path, Some(body));
+            let (status, answer) = match route.as_str() {
+                // A key cannot send these two.
+                "/api/auth/login" => leader.post_as(&op, &path, body),
+                "/api/auth/password" => leader.put_as(&op, &path, body),
+                _ => with_key(&leader, &key, &method, &path, Some(body)),
+            };
             if status != 422 || !refused(&answer["errors"][0]["message"]) {
                 taken_anyway.push(format!("{method} {route}: {status} {}", answer["errors"]));
             }

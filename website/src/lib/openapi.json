@@ -29483,6 +29483,827 @@
         "x-smeltr-query": "branch?: string"
       }
     },
+    "/api/auth/login": {
+      "post": {
+        "description": "A script does not need to sign in. Send a key with each request instead.\n\nSend the leader's address as the header `Origin`. The answer sets the session cookie. Send the cookie with each later request. If a later request is not a `GET`, also send `Origin`, and send `csrf` from the answer as the header `x-smeltr-csrf`.\n\nIf `mustChangePassword` in the answer is true, send `PUT /api/auth/password` before you do anything else.\n\nAfter too many attempts, the request is refused with 429. The header `Retry-After` in the answer says how many seconds to wait.",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "password": {
+                    "type": "string"
+                  },
+                  "username": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "username",
+                  "password"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "access": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerAccessDto"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "administrator": {
+                      "type": "boolean"
+                    },
+                    "agents": {
+                      "type": "boolean"
+                    },
+                    "authSource": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "authenticated": {
+                      "type": "boolean"
+                    },
+                    "csrf": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "displayName": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "mustChangePassword": {
+                      "type": "boolean"
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "providerLogin": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "userId": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "username": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "authenticated",
+                    "administrator",
+                    "mustChangePassword",
+                    "agents"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "access": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerAccessDto"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "administrator": {
+                      "type": "boolean"
+                    },
+                    "agents": {
+                      "type": "boolean"
+                    },
+                    "authSource": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "authenticated": {
+                      "type": "boolean"
+                    },
+                    "csrf": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "displayName": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "mustChangePassword": {
+                      "type": "boolean"
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "providerLogin": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "userId": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "username": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [],
+        "summary": "Sign in with a username and password",
+        "x-smeltr-access": "Public",
+        "x-smeltr-body": "{\n  \"password\": string,\n  \"username\": string\n}",
+        "x-smeltr-query": null
+      }
+    },
+    "/api/auth/oidc": {
+      "get": {
+        "description": "`offered` is true if OpenID sign-in is turned on and its settings are complete. The leader does not contact the provider to answer, so `offered` can be true while the provider is down.",
+        "parameters": [],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "offered": {
+                      "type": "boolean"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "offered"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "offered": {
+                      "type": "boolean"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [],
+        "summary": "Check whether sign-in through the OpenID provider is on",
+        "x-smeltr-access": "Public",
+        "x-smeltr-body": null,
+        "x-smeltr-query": null
+      }
+    },
+    "/api/auth/oidc/callback": {
+      "get": {
+        "description": "Do not send this request yourself. The provider sends the browser here after a person signs in. Register this address with the provider. It is `redirectUri` in `GET /api/settings/oidc`.\n\nThe browser is sent to `/` with a session cookie. If the sign-in fails, the browser is sent to `/?oidc=` followed by the reason. `refused` means that the provider or the leader refused the sign-in, for example because no group of the person gives a role. `expired` means that the sign-in took more than 10 minutes, or started in another browser. `provider` means that the leader could not reach the provider, or the provider did not accept the sign-in code. `unavailable` means that OpenID sign-in was turned off in the meantime, or that the leader could not open a session.",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "code",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "error",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "303": {
+            "description": "`Location` says where the browser goes next."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [],
+        "summary": "Finish a sign-in through the OpenID provider",
+        "x-smeltr-access": "Public",
+        "x-smeltr-body": null,
+        "x-smeltr-query": "code?: string, error?: string, state?: string"
+      }
+    },
+    "/api/auth/oidc/start": {
+      "get": {
+        "description": "Open this address in a browser. A script cannot sign in this way, so send a key instead.\n\nThe browser is sent to the provider. If the sign-in cannot start, the browser is sent to `/?oidc=unavailable` or `/?oidc=provider` on the leader. `unavailable` means that OpenID sign-in is off, its settings are not complete, or the leader could not read them. `provider` means that the leader could not read the provider's configuration.",
+        "parameters": [],
+        "responses": {
+          "303": {
+            "description": "`Location` says where the browser goes next."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [],
+        "summary": "Start a sign-in through the OpenID provider",
+        "x-smeltr-access": "Public",
+        "x-smeltr-body": null,
+        "x-smeltr-query": null
+      }
+    },
+    "/api/auth/password": {
+      "put": {
+        "description": "All sessions of your account end, this one too. Sign in again with the new password.\n\n`username` is your own username. `newPassword` must have at least 15 characters. Send `currentPassword` too, unless `mustChangePassword` is true in `GET /api/auth/session`. You cannot change a password here if you sign in through your OpenID provider.\n\nTo give another person a new password, send `POST /api/accounts/{id}/reset-password`.",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "currentPassword": {
+                    "default": null,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "newPassword": {
+                    "type": "string"
+                  },
+                  "username": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "username",
+                  "newPassword"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "message"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Change your own password",
+        "x-smeltr-access": "Browser session",
+        "x-smeltr-body": "{\n  \"currentPassword\"?: string,\n  \"newPassword\": string,\n  \"username\": string\n}",
+        "x-smeltr-query": null
+      }
+    },
+    "/api/auth/session": {
+      "delete": {
+        "description": "The session whose cookie you send ends, and the answer clears the cookie. Send the headers `x-smeltr-csrf` and `Origin` too, as `GET /api/auth/session` describes. The request also succeeds if the session has already ended.\n\nThe account's other sessions stay open. To end all of them, an administrator can send `POST /api/accounts/{id}/revoke-sessions`.",
+        "parameters": [],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "message"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Sign out",
+        "x-smeltr-access": "Browser session",
+        "x-smeltr-body": null,
+        "x-smeltr-query": null
+      },
+      "get": {
+        "description": "The answer is about the browser session whose cookie you send. If you send none, or if the session has ended, `authenticated` is false. The answer says nothing about a key.\n\nSend `csrf` from the answer as the header `x-smeltr-csrf`, with the leader's address as the header `Origin`, on each request of the session that is not a `GET`. `access` is what the account's roles let it do.",
+        "parameters": [],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "access": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerAccessDto"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "administrator": {
+                      "type": "boolean"
+                    },
+                    "agents": {
+                      "type": "boolean"
+                    },
+                    "authSource": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "authenticated": {
+                      "type": "boolean"
+                    },
+                    "csrf": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "displayName": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "mustChangePassword": {
+                      "type": "boolean"
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "providerLogin": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "userId": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "username": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "authenticated",
+                    "administrator",
+                    "mustChangePassword",
+                    "agents"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "access": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/AnswerAccessDto"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "administrator": {
+                      "type": "boolean"
+                    },
+                    "agents": {
+                      "type": "boolean"
+                    },
+                    "authSource": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "authenticated": {
+                      "type": "boolean"
+                    },
+                    "csrf": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "displayName": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "mustChangePassword": {
+                      "type": "boolean"
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "providerLogin": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "userId": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "username": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [],
+        "summary": "Check which account is signed in",
+        "x-smeltr-access": "Public",
+        "x-smeltr-body": null,
+        "x-smeltr-query": null
+      }
+    },
+    "/api/auth/session/activity": {
+      "post": {
+        "description": "A session ends when it goes without this request for `idleSeconds` of `GET /api/settings/sessions`. No other request keeps a session open. After `absoluteSeconds`, a session ends even if you send this request.\n\nA key needs no session, so a script that uses one never sends this.",
+        "parameters": [],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Keep a browser session open",
+        "x-smeltr-access": "Browser session",
+        "x-smeltr-body": null,
+        "x-smeltr-query": null
+      }
+    },
     "/api/branches": {
       "get": {
         "description": "The answer leaves out main and any branch you cannot view. Check `head`, `behind` and `touches` before you edit a branch.",

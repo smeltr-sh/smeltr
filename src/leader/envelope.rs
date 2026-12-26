@@ -311,6 +311,13 @@ impl IntoResponse for Refusal {
     }
 }
 
+/// For a handler whose refusal may also set a header, so its `?` takes a [`Refusal`] too.
+impl From<Refusal> for Response {
+    fn from(refusal: Refusal) -> Self {
+        refusal.into_response()
+    }
+}
+
 impl From<&config_file::ValidationError> for Refusal {
     fn from(e: &config_file::ValidationError) -> Self {
         Refusal::new(StatusCode::UNPROCESSABLE_ENTITY, ApiError::from_validation(e))

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use axum::Router;
-use axum::routing::{get, post, put};
+use axum::routing::{get, post};
 
 use crate::leader::api::route_list::Routes;
 use crate::leader::{self, AppState};
@@ -166,13 +166,19 @@ fn listed_with_auth() -> Routes<gate::Auth> {
     modules.into_iter().fold(Routes::new(), Routes::merge)
 }
 
+/// The listed routes that [`policy::Need::Public`] names.
+fn listed_public() -> Routes<gate::Auth> {
+    let modules = [auth::routes(), oidc::public_routes(), status::public_routes()];
+    modules.into_iter().fold(Routes::new(), Routes::merge)
+}
+
 /// Every route on the route list.
 pub(crate) fn listed_routes() -> Vec<route_list::Listed> {
     let mut list = listed().list;
     list.extend(listed_with_auth().list);
     list.extend(certificates::routes().list);
     list.extend(acme::routes().list);
-    list.extend(status::public_routes().list);
+    list.extend(listed_public().list);
     list
 }
 
@@ -185,16 +191,9 @@ pub fn openapi() -> serde_json::Value {
 /// session checks for it itself.
 fn public_router(auth: gate::Auth) -> Router {
     Router::new()
-        .merge(status::public_routes().router)
+        .merge(listed_public().router)
         .route("/api/docs", get(docs::list))
         .route("/api/docs/page", get(docs::page))
-        .route("/api/auth/session", get(auth::session).delete(auth::logout))
-        .route("/api/auth/login", post(auth::login))
-        .route("/api/auth/session/activity", post(auth::activity))
-        .route("/api/auth/password", put(auth::password))
-        .route("/api/auth/oidc", get(oidc::offered))
-        .route("/api/auth/oidc/start", get(oidc::start))
-        .route("/api/auth/oidc/callback", get(oidc::callback))
         .with_state(auth)
 }
 

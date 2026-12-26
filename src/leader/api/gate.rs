@@ -276,9 +276,9 @@ pub(crate) async fn require_principal(
     };
 
     if !is_safe(&method)
-        && let Err(response) = check_browser_protections(&auth, req.headers(), &session.csrf)
+        && let Err(refusal) = check_browser_protections(&auth, req.headers(), &session.csrf)
     {
-        return *response;
+        return refusal.into_response();
     }
 
     // The account as it is now, not as it was when the session was issued. A store that cannot answer makes this
@@ -627,19 +627,14 @@ pub(crate) fn check_browser_protections(
     auth: &Auth,
     headers: &axum::http::HeaderMap,
     csrf: &str,
-) -> Result<(), Box<Response>> {
-    auth.origin
-        .check(headers)
-        .map_err(|why| Box::new(refuse(StatusCode::FORBIDDEN, &why)))?;
+) -> Result<(), Refusal> {
+    auth.origin.check(headers).map_err(Refusal::forbidden)?;
 
     let presented = headers.get(CSRF_HEADER).and_then(|v| v.to_str().ok()).unwrap_or("");
     // An unequal length is refused at once, so timing tells whether the presented value is as long as the token,
     // whose length is fixed, and nothing of the token's bytes.
     if verify_slices_are_equal(presented.as_bytes(), csrf.as_bytes()).is_err() {
-        return Err(Box::new(refuse(
-            StatusCode::FORBIDDEN,
-            "this request carried no valid CSRF token",
-        )));
+        return Err(Refusal::forbidden("this request carried no valid CSRF token"));
     }
     Ok(())
 }
