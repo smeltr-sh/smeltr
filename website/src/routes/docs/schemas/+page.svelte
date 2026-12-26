@@ -218,8 +218,8 @@
       it in the next time it opens the table, such as after a worker restarts.
     </li>
     <li>
-      To leave a column without a comment, remove its field's description from the schema. Then
-      clear the comment.
+      To leave a column without a comment, remove its field's description from every schema the
+      pipeline produces. Then clear the comment.
     </li>
     <li>
       If two of the pipeline's schemas describe one field, the column gets the description from the
