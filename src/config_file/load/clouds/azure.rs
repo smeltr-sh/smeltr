@@ -1,11 +1,9 @@
 //! Azure Blob Storage: how it is reached and signed, how its containers are named, and its Storage queue.
 
-use super::super::{
-    ItemErrors, QUEUE_NAME_MAX, azure_dials, blank, check_entra_sign_in, check_not_blank, check_queue, to_azure_access,
-};
+use super::super::{ItemErrors, blank, check_entra_sign_in, check_not_blank, check_queue, to_secret_ref};
 use super::{AccessDto, AnnouncedDto, ContainerDto, DefaultEncryptionDto, NameRule, QueueDto, plain_name};
 use crate::config_file::dto::{AZURE_ENDPOINT, AzureAccessDto, MaxDeliveries, SecretRefDto, VisibilitySecs};
-use crate::io::settings::{AzureStore, Cloud, ListPlace, ObjectQueue};
+use crate::io::settings::{AzureAccess, AzureCredential, AzureStore, Cloud, ListPlace, ObjectQueue};
 use crate::plan::fields::SourceMeta;
 use serde::{Deserialize, Serialize};
 
@@ -143,3 +141,45 @@ impl QueueDto<AnnouncedDto, AzureAccessDto> for StorageQueueDto {
         Some(("queueUrl", &self.queue_url))
     }
 }
+
+/// Every address a client of this account connects out to: the account's own storage services, which a default
+/// endpoint leaves unnamed, and where it signs in.
+fn azure_dials(dto: &AzureAccessDto) -> Vec<String> {
+    crate::io::storage_queue::blob_services(&to_azure_access(dto))
+        .into_iter()
+        .chain(dto.auth_endpoint.clone())
+        .collect()
+}
+
+fn to_azure_access(dto: &AzureAccessDto) -> AzureAccess {
+    AzureAccess {
+        account: dto.account.clone(),
+        endpoint: dto.endpoint.clone(),
+        auth_endpoint: dto.auth_endpoint.clone(),
+        // More than one, or part of a principal, is refused where the fields are checked.
+        credential: match (
+            &dto.access_key,
+            &dto.sas_token,
+            &dto.tenant_id,
+            &dto.client_id,
+            &dto.client_secret,
+        ) {
+            (Some(key), ..) => Some(AzureCredential::AccessKey(to_secret_ref(key))),
+            (_, Some(token), ..) => Some(AzureCredential::SasToken(to_secret_ref(token))),
+            (_, _, Some(tenant_id), Some(client_id), Some(secret)) => Some(AzureCredential::ClientSecret {
+                tenant_id: tenant_id.clone(),
+                client_id: client_id.clone(),
+                secret: to_secret_ref(secret),
+            }),
+            _ => dto
+                .managed_identity_client_id
+                .as_ref()
+                .map(|client_id| AzureCredential::ManagedIdentity {
+                    client_id: client_id.trim().to_string(),
+                }),
+        },
+    }
+}
+
+/// The longest name an Azure Storage queue takes.
+const QUEUE_NAME_MAX: usize = 63;

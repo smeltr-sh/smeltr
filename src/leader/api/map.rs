@@ -53,7 +53,7 @@ async fn get_map(
     axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     axum::Extension(access): axum::Extension<crate::leader::access::Access>,
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
-) -> Envelope<crate::leader::map::Map> {
+) -> Result<Envelope<crate::leader::map::Map>, Refusal> {
     let branch = q.name().to_string();
     let read = move || -> Result<
         (
@@ -68,14 +68,8 @@ async fn get_map(
         let groups = group_bundles(&shared, visible_groups(&shared, &access)?)?;
         Ok((shared.raw(), shared.at(), groups, shared.commit.clone()))
     };
-    let (shared_raw, shared_at, groups, commit) = match blocking(read).await {
-        Ok(read) => read,
-        Err(e) => return Envelope::refused(e),
-    };
-    let warnings = match crate::leader::warnings::warnings_snapshot(&state).await {
-        Ok(w) => w,
-        Err(e) => return Envelope::refused(e),
-    };
+    let (shared_raw, shared_at, groups, commit) = blocking(read).await?;
+    let warnings = crate::leader::warnings::warnings_snapshot(&state).await?;
     // Compiling is the expensive part -- `run_route_preview` above pays the same cost the same way -- so it runs
     // off the async executor too.
     let build = move || {
@@ -87,13 +81,11 @@ async fn get_map(
             state.registry.series(),
         ))
     };
-    blocking(build)
-        .await
-        .map(|map| crate::leader::map::Map {
-            commit: Some(commit),
-            ..map
-        })
-        .into()
+    let map = blocking(build).await?;
+    Ok(Envelope::ok(crate::leader::map::Map {
+        commit: Some(commit),
+        ..map
+    }))
 }
 
 // -- map measurements ---------------------------------------------------------
@@ -106,13 +98,10 @@ async fn get_map_measurements(
     axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     axum::Extension(access): axum::Extension<crate::leader::access::Access>,
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
-) -> Envelope<crate::leader::measurements::Measurements> {
+) -> Result<Envelope<crate::leader::measurements::Measurements>, Refusal> {
     use crate::leader::measurements::Measurements;
     let branch = q.name().to_string();
-    let warnings = match crate::leader::warnings::warnings_snapshot(&state).await {
-        Ok(w) => w,
-        Err(e) => return Envelope::refused(e),
-    };
+    let warnings = crate::leader::warnings::warnings_snapshot(&state).await?;
     let readings = crate::leader::throughput::readings(
         &state,
         now_millis(),
@@ -160,7 +149,7 @@ async fn get_map_measurements(
             .visible_to(&access)
         })
     };
-    blocking(answer).await.into()
+    Ok(Envelope::ok(blocking(answer).await?))
 }
 
 // -- object stats ------------------------------------------------------------

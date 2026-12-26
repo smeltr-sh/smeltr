@@ -129,18 +129,14 @@ pub(crate) fn routes() -> Routes<AppState> {
         )
 }
 
-#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct StartedCapture {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    session: Option<String>,
+    session: String,
     /// What the bounds actually became, which a caller who asked past a ceiling needs to see.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    max_matches: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    max_bytes: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    deadline_secs: Option<u64>,
+    max_matches: usize,
+    max_bytes: usize,
+    deadline_secs: u64,
 }
 
 /// Open a capture of a source or at a destination. Answers immediately with its id: workers pick the invitation up
@@ -185,7 +181,7 @@ async fn start_capture(
     let open = open_capture(state, request, actor.clone(), config);
     let event = move |(started, lent): &(StartedCapture, Vec<String>)| {
         let mut event = accounts::event_for(&actor, "capture-start", &with_lent(what, lent, &dials), "ok");
-        event.target_id = started.session.clone();
+        event.target_id = Some(started.session.clone());
         Some(event)
     };
     let started = accounts::audited(store, open, event).await;
@@ -308,9 +304,7 @@ async fn open_capture(
         } else {
             crate::worker::capture::session::Filter::compile(Some(filter), source.kind.meta(), &source.id).map(|_| ())
         };
-        if let Err(e) = compiled {
-            return Err(Refusal::invalid(e));
-        }
+        compiled.map_err(Refusal::invalid)?;
     }
 
     let (expected, holding) = waits_for(&state, &request.group, Some(&source.id), None);
@@ -323,10 +317,9 @@ async fn open_capture(
     // every heartbeat that hands the invitation on, and recorded, because this is the one way a value reaches a
     // worker without a commit on `main` naming it -- the trail the deploy path leaves for free.
     let store = state.store.clone();
-    let granted = match blocking(move || lent(&store, &one_source)).await {
-        Ok(v) => v,
-        Err(e) => return Err(Refusal::internal(e)),
-    };
+    let granted = blocking(move || lent(&store, &one_source))
+        .await
+        .map_err(Refusal::internal)?;
     let lent = granted.iter().map(|d| format!("{} v{}", d.name, d.version)).collect();
     let invitation = state.captures.open(
         session.clone(),
@@ -337,10 +330,10 @@ async fn open_capture(
         Opened { owner, config },
     );
     let started = StartedCapture {
-        session: Some(session),
-        max_matches: Some(invitation.max_matches),
-        max_bytes: Some(invitation.max_bytes),
-        deadline_secs: Some(invitation.deadline_secs),
+        session,
+        max_matches: invitation.max_matches,
+        max_bytes: invitation.max_bytes,
+        deadline_secs: invitation.deadline_secs,
     };
     Ok((started, lent))
 }
@@ -376,10 +369,10 @@ fn start_destination_capture(
         Opened { owner, config },
     );
     Ok(StartedCapture {
-        session: Some(session),
-        max_matches: Some(invitation.max_matches),
-        max_bytes: Some(invitation.max_bytes),
-        deadline_secs: Some(invitation.deadline_secs),
+        session,
+        max_matches: invitation.max_matches,
+        max_bytes: invitation.max_bytes,
+        deadline_secs: invitation.deadline_secs,
     })
 }
 
@@ -499,10 +492,10 @@ async fn hold_paste(
         .map_err(Refusal::invalid)?;
     let what = state.captures.described(&session);
     record(&state, &actor, "capture-paste", what, &session).await;
-    Ok(status_of(&state.captures, &access, &session))
+    status_of(&state.captures, &access, &session)
 }
 
-#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Followed {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -556,11 +549,11 @@ async fn capture_status(
     State(state): State<AppState>,
     Extension(access): Extension<Access>,
     AxPath(session): AxPath<String>,
-) -> Envelope<Followed> {
+) -> Result<Envelope<Followed>, Refusal> {
     status_of(&state.captures, &access, &session)
 }
 
-fn status_of(captures: &Captures, access: &Access, session: &str) -> Envelope<Followed> {
+fn status_of(captures: &Captures, access: &Access, session: &str) -> Result<Envelope<Followed>, Refusal> {
     Followed::found(followed_status(captures, access, session))
 }
 
@@ -574,7 +567,7 @@ pub struct Had {
 }
 
 /// A capture's rows after those a reader has, under every column the capture holds.
-#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct HeldRows {
     #[serde(flatten)]
@@ -592,14 +585,14 @@ async fn capture_records(
     Extension(access): Extension<Access>,
     AxPath(session): AxPath<String>,
     Query(had): Query<Had>,
-) -> Envelope<HeldRows> {
+) -> Result<Envelope<HeldRows>, Refusal> {
     records_of(&state.captures, &access, &session, &had)
 }
 
-fn records_of(captures: &Captures, access: &Access, session: &str, had: &Had) -> Envelope<HeldRows> {
+fn records_of(captures: &Captures, access: &Access, session: &str, had: &Had) -> Result<Envelope<HeldRows>, Refusal> {
     match followed_status(captures, access, session) {
-        Some(status) => Envelope::ok(held_rows(captures, session, &status, had)),
-        None => Envelope::refused(Refusal::not_found(NO_CAPTURE)),
+        Some(status) => Ok(Envelope::ok(held_rows(captures, session, &status, had))),
+        None => Err(Refusal::not_found(NO_CAPTURE)),
     }
 }
 
@@ -621,10 +614,10 @@ fn followed_status(captures: &Captures, access: &Access, session: &str) -> Optio
 }
 
 impl Followed {
-    fn found(capture: Option<CaptureStatus>) -> Envelope<Followed> {
+    fn found(capture: Option<CaptureStatus>) -> Result<Envelope<Followed>, Refusal> {
         match capture {
-            Some(capture) => Envelope::ok(Followed { capture: Some(capture) }),
-            None => Envelope::refused(Refusal::not_found(NO_CAPTURE)),
+            Some(capture) => Ok(Envelope::ok(Followed { capture: Some(capture) })),
+            None => Err(Refusal::not_found(NO_CAPTURE)),
         }
     }
 }
@@ -655,13 +648,11 @@ impl SaveCaptureRequest {
     }
 }
 
-#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SavedCapture {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    commit: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    records: Option<usize>,
+    commit: String,
+    records: usize,
 }
 
 /// How recently a worker must have heartbeated to be one a capture waits for. Several heartbeat intervals, so an
@@ -743,12 +734,9 @@ async fn save_capture(
     Extension(access): Extension<Access>,
     at: api::config::Addressed,
     Json(request): Json<SaveCaptureRequest>,
-) -> Envelope<SavedCapture> {
+) -> Result<Envelope<SavedCapture>, Refusal> {
     let session = request.capture.clone();
-    let status = match savable(&state.captures, &access, &session) {
-        Ok(status) => status,
-        Err(e) => return Envelope::refused(e),
-    };
+    let status = savable(&state.captures, &access, &session)?;
 
     let source = status.source.clone().or(request.source.clone());
     let sample = config_file::SampleDto {
@@ -764,7 +752,7 @@ async fn save_capture(
         let path = config_file::sample_path(&sample.id).map_err(|e| Refusal::invalid(e.to_string()))?;
         let writing = at.open()?;
         let content = Some(config_file::sample_bytes(&sample));
-        api::config::refuse_sample_collision(&mut writing.files(), &path, &sample.id, &content)
+        api::samples::refuse_sample_collision(&mut writing.files(), &path, &sample.id, &content)
             .map_err(Refusal::conflict)?;
         writing.commit(
             vec![crate::leader::git::FileEdit { path, content }],
@@ -774,18 +762,11 @@ async fn save_capture(
     })
     .await;
 
-    match saved {
-        Ok(commit) => {
-            // Only once it is durable: a session dropped before the commit landed would lose the records with no
-            // way to ask for them again.
-            state.captures.close(&session);
-            Envelope::ok(SavedCapture {
-                commit: Some(commit),
-                records: Some(records),
-            })
-        }
-        Err(e) => Envelope::refused(e),
-    }
+    let commit = saved?;
+    // Only once it is durable: a session dropped before the commit landed would lose the records with no way to ask for
+    // them again.
+    state.captures.close(&session);
+    Ok(Envelope::ok(SavedCapture { commit, records }))
 }
 
 /// End a capture still running, keeping what it holds for a save or a discard. Records that land after are dropped,
@@ -796,7 +777,7 @@ async fn stop_capture(
     Extension(access): Extension<Access>,
     Extension(actor): Extension<Actor>,
     AxPath(session): AxPath<String>,
-) -> Envelope<Followed> {
+) -> Result<Envelope<Followed>, Refusal> {
     let what = state.captures.described(&session);
     let found = followed(&state.captures, &access, &session);
     let stopped = stop(&state.captures, &access, &session);
@@ -813,7 +794,7 @@ async fn record(state: &AppState, actor: &Actor, action: &str, what: Option<Stri
     accounts::record_event(state.store.clone(), event).await;
 }
 
-fn stop(captures: &Captures, access: &Access, session: &str) -> Envelope<Followed> {
+fn stop(captures: &Captures, access: &Access, session: &str) -> Result<Envelope<Followed>, Refusal> {
     let capture = followed(captures, access, session).then(|| captures.stop(session));
     Followed::found(capture.flatten())
 }
@@ -824,14 +805,14 @@ async fn discard_capture(
     Extension(access): Extension<Access>,
     Extension(actor): Extension<Actor>,
     AxPath(session): AxPath<String>,
-) -> Envelope {
+) -> Result<Envelope, Refusal> {
     let what = state.captures.described(&session);
     match discard(&state.captures, &access, &session) {
         true => {
             record(&state, &actor, "capture-discard", what, &session).await;
-            Envelope::done()
+            Ok(Envelope::done())
         }
-        false => Envelope::refused(Refusal::not_found(NO_CAPTURE)),
+        false => Err(Refusal::not_found(NO_CAPTURE)),
     }
 }
 
@@ -1093,7 +1074,10 @@ mod tests {
         assert_eq!(sample.table, pasted);
         assert_eq!(sample.source.as_deref(), Some("orders"));
         // The records the GUI reads are those a sample holds; a paste was sent by no worker.
-        assert_eq!(records_of(&captures, &own, "p1", &Had::default()).body.table, pasted);
+        assert_eq!(
+            records_of(&captures, &own, "p1", &Had::default()).unwrap().body.table,
+            pasted
+        );
 
         let too_many = vec![record("x"); config_file::MAX_SAMPLE_RECORDS + 1];
         assert!(
@@ -1154,15 +1138,15 @@ mod tests {
     #[test]
     fn a_capture_in_a_group_the_caller_does_not_view_answers_as_unknown() {
         let (captures, own, other) = payments_capture();
-        let unknown = status_of(&captures, &own, "no-such-id").to_json();
+        let unknown = status_of(&captures, &own, "no-such-id").err();
 
-        assert_eq!(status_of(&captures, &other, "c1").to_json(), unknown);
+        assert_eq!(status_of(&captures, &other, "c1").err(), unknown);
         assert_eq!(
-            records_of(&captures, &other, "c1", &Had::default()).to_json(),
-            records_of(&captures, &own, "no-such-id", &Had::default()).to_json()
+            records_of(&captures, &other, "c1", &Had::default()).err(),
+            records_of(&captures, &own, "no-such-id", &Had::default()).err()
         );
-        assert!(records_of(&captures, &own, "c1", &Had::default()).succeeded());
-        assert_eq!(stop(&captures, &other, "c1").to_json(), unknown);
+        assert!(records_of(&captures, &own, "c1", &Had::default()).unwrap().succeeded());
+        assert_eq!(stop(&captures, &other, "c1").err(), unknown);
         assert!(
             !captures.status("c1").unwrap().stopped,
             "not stopped by the refused call"
@@ -1174,7 +1158,7 @@ mod tests {
         );
         assert!(captures.status("c1").is_some(), "not discarded by the refused call");
 
-        assert!(status_of(&captures, &own, "c1").succeeded());
+        assert!(status_of(&captures, &own, "c1").unwrap().succeeded());
         assert!(
             savable(&captures, &own, "c1")
                 .unwrap_err()
@@ -1182,8 +1166,8 @@ mod tests {
                 .contains("still running"),
             "its own group's viewer reaches the save's own checks"
         );
-        assert!(stop(&captures, &own, "c1").body.capture.unwrap().stopped);
-        assert!(status_of(&captures, &Access::Administrator, "c1").succeeded());
+        assert!(stop(&captures, &own, "c1").unwrap().body.capture.unwrap().stopped);
+        assert!(status_of(&captures, &Access::Administrator, "c1").unwrap().succeeded());
         assert!(discard(&captures, &own, "c1"));
         assert!(captures.status("c1").is_none());
     }

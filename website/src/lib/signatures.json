@@ -53,8 +53,8 @@
   ],
   "concat": [
     {
-      "params": "(array of scalars, array of scalars, ...)",
-      "result": "the array's type"
+      "params": "(array, array, ...)",
+      "result": "array"
     },
     {
       "params": "(bytes, bytes, ...)",
@@ -246,7 +246,7 @@
   "insert": [
     {
       "params": "(array, i64, value, ...)",
-      "result": "the array's type"
+      "result": "array"
     }
   ],
   "ipNormalize": [
@@ -470,7 +470,7 @@
   "push": [
     {
       "params": "(array, value, ...)",
-      "result": "the array's type"
+      "result": "array"
     }
   ],
   "readBytes": [
@@ -507,7 +507,7 @@
   ],
   "remove": [
     {
-      "params": "(array of scalars, i64)",
+      "params": "(array, i64)",
       "result": "the array's type"
     }
   ],
@@ -531,7 +531,7 @@
   ],
   "resize": [
     {
-      "params": "(array of scalars, i64)",
+      "params": "(array, i64)",
       "result": "the array's type"
     }
   ],
@@ -581,11 +581,11 @@
       "result": "str"
     },
     {
-      "params": "(array of scalars, i64)",
+      "params": "(array, i64)",
       "result": "the array's type"
     },
     {
-      "params": "(array of scalars, i64, i64)",
+      "params": "(array, i64, i64)",
       "result": "the array's type"
     }
   ],

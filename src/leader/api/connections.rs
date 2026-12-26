@@ -7,7 +7,7 @@ use crate::leader::api;
 use crate::leader::api::map::{group_bundles, visible_groups};
 use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::envelope::{ApiError, Envelope, Refusal};
-use crate::leader::{AppState, blocking, blocking_answer};
+use crate::leader::{AppState, blocking};
 
 pub(crate) fn routes() -> Routes<AppState> {
     Routes::new()
@@ -60,9 +60,9 @@ async fn get_connections(
     axum::Extension(access): axum::Extension<crate::leader::access::Access>,
     axum::extract::Path((area, section, id)): axum::extract::Path<(String, String, String)>,
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
-) -> Envelope<crate::leader::connections::ObjectConnections> {
+) -> Result<Envelope<crate::leader::connections::ObjectConnections>, Refusal> {
     let Some(kind) = kind_of_section(&section) else {
-        return Envelope::refused(Refusal::not_found(format!(
+        return Err(Refusal::not_found(format!(
             "an area holds no section {section:?}; sections are sources, routes, pipelines, destinations, lookups, \
              grok-patterns"
         )));
@@ -80,7 +80,7 @@ async fn get_connections(
         let object = config_file::Object::new(kind, &id);
         Ok(crate::leader::connections::of(&shared.raw(), &groups, &object))
     };
-    blocking(read).await.into()
+    Ok(Envelope::ok(blocking(read).await?))
 }
 
 // -- pipeline callers -------------------------------------------------------
@@ -89,7 +89,7 @@ async fn get_connections(
 // drawn. Answered from `Call` steps alone (`config_file::Links`), so a pipeline mid-edit that does not compile still
 // answers it.
 
-#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PipelineCallers {
     /// Pipeline id -> the pipelines that call it, directly.
@@ -99,11 +99,11 @@ pub(crate) struct PipelineCallers {
 async fn pipeline_callers(
     axum::extract::Path(area): axum::extract::Path<String>,
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
-) -> Envelope<PipelineCallers> {
+) -> Result<Envelope<PipelineCallers>, Refusal> {
     let branch = q.name().to_string();
-    blocking_answer(move || match api::config::Reading::open(&branch, &area) {
-        Ok(reading) => run_pipeline_callers(reading.raw()),
-        Err(e) => Envelope::refused(e),
+    blocking(move || {
+        let reading = api::config::Reading::open(&branch, &area)?;
+        Ok(run_pipeline_callers(reading.raw()))
     })
     .await
 }

@@ -36,7 +36,7 @@ const LAST_SEEN_WINDOW_MS: i64 = 15 * 60 * 1000;
 const NEAR_CAPACITY: f64 = 0.9;
 
 /// What the fleet reports about each node now.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Measurements {
     /// The commit the branch asked about is at. The topology the page drew was compiled from some commit

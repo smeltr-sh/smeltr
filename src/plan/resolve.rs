@@ -625,7 +625,7 @@ fn resolve_node(e: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> 
                 }
                 let t = binop_result(*op, &l.ty, &r.ty).map_err(|err| CompileError::new(None, err))?;
                 let (lt, rt) = (l.ty.clone(), r.ty.clone());
-                let (l, r) = (widen_number(l, &rt, e.span)?, widen_number(r, &lt, e.span)?);
+                let (l, r) = (widen_operand(l, &rt, e.span)?, widen_operand(r, &lt, e.span)?);
                 Ir::new(
                     t,
                     e.span,
@@ -1023,12 +1023,14 @@ fn resolve_call(
             arg_kinds.push(Arg::Pattern);
         } else {
             let ir = resolve(a, syms, res)?;
-            refuse_variant(&ir, a, syms)?;
             arg_kinds.push(Arg::Ty(ir.ty.clone()));
             arg_irs.push(ir);
         }
     }
     let Some(result_ty) = func.result_type(&arg_kinds) else {
+        for (ir, a) in arg_irs.iter().zip(arg_exprs.iter()) {
+            refuse_variant(ir, a, syms)?;
+        }
         return Err(CompileError::new(None, call_type_error(func, name, &arg_kinds)));
     };
     if func == StdFunc::ParseUserAgent {
@@ -1168,8 +1170,7 @@ fn coerce_read(ir: Ir, to: &DataType, time: Option<&TimeSource>, span: Span) -> 
 /// `ir` widened to `ty` where its type meets `ty` as the narrower: the `i64` side of a blend, an `i64` element
 /// beside an `f64`, an argument the result widened. A null reads as any type as it is.
 pub(crate) fn widen_to(ir: Ir, ty: &DataType, span: Span) -> Result<Ir, CompileError> {
-    // A blend into a variant keeps each side as it is; the select holds them.
-    if ir.ty == *ty || ir.ty == DataType::Null || *ty == DataType::Variant || !fits(&ir.ty, ty) {
+    if ir.ty == *ty || ir.ty == DataType::Null || !fits(&ir.ty, ty) {
         return Ok(ir);
     }
     coerce_ir(ir, ty, span)
@@ -1190,12 +1191,12 @@ fn check_ir(
     syms: &SymbolTable,
 ) -> Result<Ir, CompileError> {
     let from = match &ir.ty {
+        from if fits(from, to) => return coerce_ir(ir, to, span),
         DataType::Variant if matches!(site, Site::Declaration(_)) => return coerce_read(ir, to, time, span),
         DataType::Variant => match refuse_variant(&ir, e, syms) {
             Err(err) => return Err(CompileError::new(None, format!("{site}: {}", err.message))),
             Ok(()) => unreachable!("a variant is refused"),
         },
-        from if fits(from, to) => return coerce_ir(ir, to, span),
         from => from,
     };
     let named = named_expr(e).filter(|n| !crate::expr::inline::is_temporary(n));
@@ -1300,8 +1301,8 @@ pub(crate) fn coercible(from: &DataType, to: &DataType) -> bool {
     }
 }
 
-/// `array[index] = value`, as the array with that position set. The value meets the element type as a push's does: a
-/// `null` array or element takes the value's type, and `i64` beside `f64` widens to `f64`. The index is `i64`.
+/// `array[index] = value`, as the array with that position set. The value must meet the element type: a `null` array
+/// or element takes the value's type, and `i64` beside `f64` widens to `f64`. The index is `i64`.
 fn resolve_set_element(
     array: &Expr,
     index: &Expr,
@@ -1315,7 +1316,6 @@ fn resolve_set_element(
     let i = resolve(index, syms, res)?;
     refuse_variant(&i, index, syms)?;
     let v = resolve(value, syms, res)?;
-    refuse_variant(&v, value, syms)?;
     let i = match &i.ty {
         DataType::Null | DataType::I64 => i,
         other => {
@@ -1408,8 +1408,8 @@ fn intern_regex_arg(func: &str, arg: &Expr, res: &mut ResourceBuilder) -> Result
 /// variable-length list builder.
 ///
 /// The items meet as a ternary's branches do: `i64` beside `f64` as `f64`, two objects field by field, `null` as the
-/// other's type. An item may itself be an array or an object, so `[[1]]` is `array<array<i64>>`. `[]` has no item to
-/// take a type from: it is `array<null>`.
+/// other's type, and types that do not meet as a variant. An item may itself be an array or an object, so `[[1]]` is
+/// `array<array<i64>>`. `[]` has no item to take a type from: it is `array<null>`.
 fn resolve_array(
     items: &[Expr],
     span: Span,
@@ -1420,8 +1420,7 @@ fn resolve_array(
     let mut elem_ty = DataType::Null;
     for it in items {
         let ir = resolve(it, syms, res)?;
-        refuse_variant(&ir, it, syms)?;
-        elem_ty = unify_element_types(elem_ty, ir.ty.clone(), it.span)?;
+        elem_ty = elem_ty.unify(&ir.ty).unwrap_or(DataType::Variant);
         elem_irs.push(ir);
     }
     let elem_irs = elem_irs
@@ -1430,20 +1429,6 @@ fn resolve_array(
         .collect::<Result<Vec<Ir>, CompileError>>()?;
     let result_ty = DataType::Array(Box::new(elem_ty));
     Ok(Ir::new(result_ty, span, IrKind::Array(elem_irs)))
-}
-
-/// Fold element types by `DataType::unify`, as two ternary branches meet.
-fn unify_element_types(acc: DataType, next: DataType, span: Span) -> Result<DataType, CompileError> {
-    acc.unify(&next).ok_or_else(|| {
-        CompileError::new(
-            None,
-            format!(
-                "array elements must all have the same type; found {} and {} at {span:?}",
-                acc.spell(),
-                next.spell()
-            ),
-        )
-    })
 }
 
 /// An object literal as a value: the object its entries lay down (`binding::part`), as a name bound to it would be,
@@ -2114,17 +2099,20 @@ fn widens(from: &DataType, to: &DataType) -> bool {
     }
 }
 
-/// `ir` widened where it holds an `i64` that `to` holds as an `f64`; otherwise `ir`. A run-time kernel never meets an
-/// `i64` beside an `f64`.
-fn widen_number(ir: Ir, to: &DataType, span: Span) -> Result<Ir, CompileError> {
-    if !widens(&ir.ty, to) {
-        return Ok(ir);
+/// `ir` widened to the type that it and `other` meet at. If they meet at none, an array becomes an array of variants,
+/// and any other value is unchanged. A run-time kernel never meets an `i64` beside an `f64`, or two arrays that store
+/// their elements differently.
+fn widen_operand(ir: Ir, other: &DataType, span: Span) -> Result<Ir, CompileError> {
+    match ir.ty.unify(other) {
+        Some(met) => widen_to(ir, &met, span),
+        None if matches!(ir.ty, DataType::Array(_)) => {
+            widen_to(ir, &DataType::Array(Box::new(DataType::Variant)), span)
+        }
+        None => Ok(ir),
     }
-    let to = ir.ty.unify(to).unwrap_or_else(|| to.clone());
-    coerce_ir(ir, &to, span)
 }
 
-/// A binary operator's type, its operands widened as `widen_number` widens them.
+/// A binary operator's type, its operands widened as `widen_operand` widens them.
 pub fn binop_result(op: BinOp, a: &DataType, b: &DataType) -> Result<DataType, String> {
     // `??` treats a null operand as the subject of the test, not a hole, and reads a variant's presence. Its sides
     // meet as a ternary's branches do, and a pair that does not meet is a variant.
@@ -2529,8 +2517,7 @@ mod tests {
         assert_eq!(lower("[[1], [2.5]]", &mut t).unwrap().ty, arr(arr(DataType::F64)));
         let s = DataType::Struct(vec![("a".into(), arr(DataType::I64))], false);
         assert_eq!(lower("[{a: [1]}]", &mut t).unwrap().ty, arr(s));
-        let e = lower("[[1], [\"x\"]]", &mut t).unwrap_err();
-        assert!(e.message.contains("same type"), "{}", e.message);
+        assert_eq!(lower("[[1], [\"x\"]]", &mut t).unwrap().ty, arr(DataType::Variant));
     }
 
     // ------------------------------------------------------------------
@@ -2568,7 +2555,7 @@ mod tests {
         let e = lower("kind == \"a\"", &mut t).unwrap_err();
         assert!(e.message.contains("`kind` is a variant"), "{}", e.message);
         assert!(e.message.contains("`kind: type = kind;`"), "{}", e.message);
-        for src in ["kind + 1", "!kind", "kind ? 1 : 2", "length(kind)", "[kind]"] {
+        for src in ["kind + 1", "!kind", "kind ? 1 : 2", "length(kind)"] {
             let e = lower(src, &mut t).unwrap_err();
             assert!(e.message.contains("variant"), "{src}: {}", e.message);
         }
@@ -2584,8 +2571,8 @@ mod tests {
     #[test]
     fn a_call_or_index_that_compiles_does_not_panic_at_run_time() {
         use DataType::*;
-        let scalars = [Bool, I64, F64, Str, Bytes, DateTime, Duration];
-        let arrays = [I64, F64, Str, Bool].map(|t| Array(Box::new(t)));
+        let scalars = [Bool, I64, F64, Str, Bytes, DateTime, Duration, Variant];
+        let arrays = [I64, F64, Str, Bool, Variant, Array(Box::new(I64))].map(|t| Array(Box::new(t)));
         let tys: Vec<DataType> = scalars.into_iter().chain(arrays).collect();
         let names: Vec<String> = (0..tys.len()).map(|i| format!("v{i}")).collect();
         let fields: Vec<(&str, DataType)> = names.iter().map(String::as_str).zip(tys).collect();
@@ -2928,7 +2915,7 @@ mod tests {
     }
 
     /// The widening is in the IR: the `i64` side of a blend is coerced to `f64`, and a blend of types that do not
-    /// meet is a variant with both sides as they are.
+    /// meet is a variant, as is each side.
     #[test]
     fn a_blend_widens_its_i64_side_in_the_ir() {
         let mut t = with_fields(&[
@@ -2955,7 +2942,7 @@ mod tests {
         let IrKind::Ternary { then, else_, .. } = &ir.kind else {
             panic!("{ir:?}")
         };
-        assert!(then.ty == DataType::Str && else_.ty == DataType::I64, "{ir:?}");
+        assert!(then.ty == DataType::Variant && else_.ty == DataType::Variant, "{ir:?}");
         let ir = lower("[n, f]", &mut t).unwrap();
         let IrKind::Array(items) = &ir.kind else {
             panic!("{ir:?}")

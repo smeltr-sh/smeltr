@@ -1,11 +1,9 @@
 //! Cloud Storage: how it is reached and signed, how its buckets are named, and its Pub/Sub subscription.
 
-use super::super::{
-    ACK_DEADLINE_MAX, ItemErrors, check_not_blank, check_subscription, check_visibility, to_gcs_access,
-};
+use super::super::{ACK_DEADLINE_MAX, ItemErrors, check_not_blank, check_visibility, to_secret_ref};
 use super::{AccessDto, AnnouncedDto, BucketDto, DefaultEncryptionDto, NameRule, QueueDto, plain_name};
 use crate::config_file::dto::{GCS_ENDPOINT, GcsAccessDto, PUBSUB_ENDPOINT, SecretRefDto, VisibilitySecs};
-use crate::io::settings::{Cloud, GcsStore, ListPlace, ObjectQueue};
+use crate::io::settings::{Cloud, GcsAccess, GcsStore, ListPlace, ObjectQueue};
 use crate::plan::fields::SourceMeta;
 use serde::{Deserialize, Serialize};
 
@@ -107,5 +105,29 @@ impl QueueDto<AnnouncedDto, GcsAccessDto> for PubSubDto {
             "pubsubEndpoint",
             self.pubsub_endpoint.as_deref().unwrap_or(PUBSUB_ENDPOINT),
         ))
+    }
+}
+
+fn to_gcs_access(dto: &GcsAccessDto) -> GcsAccess {
+    GcsAccess {
+        endpoint: dto.endpoint.clone(),
+        service_account_key: dto.service_account_key.as_ref().map(to_secret_ref),
+    }
+}
+
+/// Refuses a Pub/Sub subscription that is not named in full, as `projects/<project>/subscriptions/<subscription>`.
+fn check_subscription(subscription: &str, what: &str, errors: &mut ItemErrors<'_>) {
+    let parts: Vec<&str> = subscription.trim().split('/').collect();
+    let named = matches!(parts.as_slice(), ["projects", project, "subscriptions", name]
+        if !project.is_empty() && !name.is_empty());
+    if subscription.trim().is_empty() {
+        errors
+            .at("subscription")
+            .push(format!("{what} names no `subscription`"));
+    } else if !named {
+        errors.at("subscription").push(format!(
+            "{what} has the subscription {subscription:?}. Name it in full, as \
+             projects/<project>/subscriptions/<subscription>"
+        ));
     }
 }

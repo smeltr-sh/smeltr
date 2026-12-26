@@ -82,7 +82,7 @@ pub fn bring_current(
     }
     let path = repo_path(data_dir);
     if !branch_exists(&path, branch)? {
-        return Err(GitError::not_found(format!("there is no branch {branch:?}")));
+        return Err(GitError::not_found(format!("there is no branch {branch}")));
     }
     let repo = open(&path)?;
     let work = resolve(&repo, &format!("refs/heads/{branch}"))?;

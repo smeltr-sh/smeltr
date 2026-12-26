@@ -33,7 +33,7 @@ pub(crate) async fn restart_worker(
     State(state): State<AppState>,
     actor: Option<axum::Extension<store::Actor>>,
     Path(worker_id): Path<String>,
-) -> Envelope {
+) -> Result<Envelope, Refusal> {
     ask_worker(
         &state,
         &asked_by(actor),
@@ -49,7 +49,7 @@ pub(crate) async fn shutdown_worker(
     State(state): State<AppState>,
     actor: Option<axum::Extension<store::Actor>>,
     Path(worker_id): Path<String>,
-) -> Envelope {
+) -> Result<Envelope, Refusal> {
     ask_worker(
         &state,
         &asked_by(actor),
@@ -68,7 +68,7 @@ async fn ask_worker(
     worker_id: &str,
     action: crate::heartbeat::DirectiveAction,
     what: &'static str,
-) -> Envelope {
+) -> Result<Envelope, Refusal> {
     let id = worker_id.to_string();
     let revoked = run_store(state.store.clone(), move |s| {
         Ok(s.list_worker_credentials()?
@@ -79,22 +79,21 @@ async fn ask_worker(
     .await;
     // A worker gone without a word would take the request whenever it came back.
     if !state.registry.heartbeating(worker_id, heartbeat_window()) {
-        return Envelope::refused(Refusal::conflict(
+        return Err(Refusal::conflict(
             "this worker is not heartbeating, so it cannot be asked anything",
         ));
     }
-    match revoked {
-        Ok(Some(false)) => match state.directives.ask(worker_id, action) {
+    match revoked? {
+        Some(false) => match state.directives.ask(worker_id, action) {
             Ok(()) => {
                 accounts::record_async(state.store.clone(), actor, what, worker_id, "ok").await;
-                Envelope::done()
+                Ok(Envelope::done())
             }
-            Err(e) => Envelope::refused(Refusal::conflict(e)),
+            Err(e) => Err(Refusal::conflict(e)),
         },
-        Ok(Some(true)) => Envelope::refused(Refusal::conflict(
+        Some(true) => Err(Refusal::conflict(
             "this worker is revoked, so it hears nothing from this leader",
         )),
-        Ok(None) => Envelope::refused(Refusal::not_found("no such worker has ever enrolled")),
-        Err(e) => Envelope::refused(e),
+        None => Err(Refusal::not_found("no such worker has ever enrolled")),
     }
 }

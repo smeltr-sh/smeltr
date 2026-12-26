@@ -40,7 +40,7 @@ pub struct StatementRequest {
     source: SourceDto,
 }
 
-#[derive(Debug, Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Statements {
     /// What a poll runs before any row is sent.
@@ -82,7 +82,7 @@ pub enum BindDto {
 
 /// The statements `source` runs, as `io::sql::statement` writes them. A source that declares no fields yet reads
 /// every poll, as Run reads it.
-async fn sql_statement(Json(request): Json<StatementRequest>) -> Envelope<Statements> {
+async fn sql_statement(Json(request): Json<StatementRequest>) -> Result<Envelope<Statements>, Refusal> {
     statements(request.source)
         .map(
             |Shown {
@@ -98,7 +98,7 @@ async fn sql_statement(Json(request): Json<StatementRequest>) -> Envelope<Statem
             },
         )
         .map_err(Refusal::invalid)
-        .into()
+        .map(Envelope::ok)
 }
 
 struct Shown {

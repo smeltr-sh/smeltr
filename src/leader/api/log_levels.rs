@@ -33,10 +33,10 @@ pub(crate) fn routes() -> Routes<AppState> {
 }
 
 /// The levels, and what they may name.
-#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LogLevelsAnswer {
-    levels: Option<LogLevels>,
+    levels: LogLevels,
     classes: &'static [&'static str],
     services: Vec<&'static str>,
     labels: &'static [&'static str],
@@ -69,21 +69,18 @@ impl From<PutLogLevels> for LogLevels {
     }
 }
 
-fn answer(levels: Result<LogLevels, Refusal>) -> Envelope<LogLevelsAnswer> {
-    match levels {
-        Ok(levels) => Envelope::ok(LogLevelsAnswer {
-            levels: Some(levels),
-            classes: crate::logs::levels::CLASSES,
-            services: crate::logs::levels::services(),
-            labels: crate::logs::LEVEL_LABELS,
-        }),
-        Err(refusal) => Envelope::refused(refusal),
-    }
+fn answer(levels: LogLevels) -> Envelope<LogLevelsAnswer> {
+    Envelope::ok(LogLevelsAnswer {
+        levels,
+        classes: crate::logs::levels::CLASSES,
+        services: crate::logs::levels::services(),
+        labels: crate::logs::LEVEL_LABELS,
+    })
 }
 
 /// `GET /api/settings/log-levels`.
-async fn get_settings(State(state): State<AppState>) -> Envelope<LogLevelsAnswer> {
-    answer(run_store(state.store, LogLevels::read).await.map_err(Refusal::from))
+async fn get_settings(State(state): State<AppState>) -> Result<Envelope<LogLevelsAnswer>, Refusal> {
+    Ok(answer(run_store(state.store, LogLevels::read).await?))
 }
 
 /// `PUT /api/settings/log-levels`: whole and replacing. Recorded with who set it, in the transaction that sets it,
@@ -94,17 +91,15 @@ pub(crate) async fn put_settings(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Json(put): Json<PutLogLevels>,
-) -> Envelope<LogLevelsAnswer> {
+) -> Result<Envelope<LogLevelsAnswer>, Refusal> {
     let levels = LogLevels::from(put);
     if let Some(why) = refused(&levels) {
-        return answer(Err(Refusal::invalid(why)));
+        return Err(Refusal::invalid(why));
     }
     let actor = actor.map(|a| a.0).unwrap_or_else(Actor::system);
     let entry = levels.entry();
     let event = crate::leader::accounts::event_for(&actor, "log-levels-change", &entry.1, "ok");
-    let written = run_store(state.store, move |s| s.put_settings(&[entry], Some(&event))).await;
-    if written.is_ok() {
-        state.log_levels.keep(levels.clone());
-    }
-    answer(written.map(|()| levels).map_err(Refusal::from))
+    run_store(state.store, move |s| s.put_settings(&[entry], Some(&event))).await?;
+    state.log_levels.keep(levels.clone());
+    Ok(answer(levels))
 }

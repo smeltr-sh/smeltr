@@ -143,18 +143,11 @@ fn read_settings(store: &Store, alerts: &Alerts) -> Result<AlertSettingsDto, Sto
     })
 }
 
-fn answer(read: Result<AlertSettingsDto, Refusal>) -> Envelope<Settings<AlertSettingsDto>> {
-    Envelope::settings(read, None)
-}
-
 /// `GET /api/settings/alerts`.
-async fn get_settings(State(state): State<AppState>) -> Envelope<Settings<AlertSettingsDto>> {
+async fn get_settings(State(state): State<AppState>) -> Result<Envelope<Settings<AlertSettingsDto>>, Refusal> {
     let alerts = state.alerts.clone();
-    answer(
-        run_store(state.store.clone(), move |s| read_settings(s, &alerts))
-            .await
-            .map_err(Refusal::from),
-    )
+    let settings = run_store(state.store.clone(), move |s| read_settings(s, &alerts)).await?;
+    Ok(Envelope::settings(settings, None))
 }
 
 /// `PUT /api/settings/alerts/mail`'s body: the mail server, and its password when it changes.
@@ -176,15 +169,13 @@ async fn put_mail(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Json(request): Json<PutMail>,
-) -> Envelope<Settings<AlertSettingsDto>> {
+) -> Result<Envelope<Settings<AlertSettingsDto>>, Refusal> {
     let actor = actor.map(|a| a.0).unwrap_or_else(Actor::system);
     let mut mail = request.mail;
     mail.host = mail.host.trim().to_string();
     mail.from = mail.from.trim().to_string();
     mail.username = mail.username.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
-    if let Err(e) = check_mail(&mail) {
-        return answer(Err(Refusal::invalid(e)));
-    }
+    check_mail(&mail).map_err(Refusal::invalid)?;
     let event = crate::leader::accounts::event_for(&actor, "alerts-mail-change", &mail.host, "ok");
     let alerts = state.alerts.clone();
     let written = run_store(state.store.clone(), move |s| {
@@ -198,12 +189,9 @@ async fn put_mail(
         s.put_settings(&entries, Some(&event))?;
         read_settings(s, &alerts)
     })
-    .await
-    .map_err(Refusal::from);
-    if written.is_ok() {
-        state.alerts.settings_changed.notify_one();
-    }
-    answer(written)
+    .await?;
+    state.alerts.settings_changed.notify_one();
+    Ok(Envelope::settings(written, None))
 }
 
 /// One channel as the page saves it: the channel, and its secret when that changes.
@@ -234,29 +222,27 @@ async fn put_channels(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Json(request): Json<PutChannels>,
-) -> Envelope<Settings<AlertSettingsDto>> {
+) -> Result<Envelope<Settings<AlertSettingsDto>>, Refusal> {
     let actor = actor.map(|a| a.0).unwrap_or_else(Actor::system);
     let mut sent: Vec<PutChannel> = request.channels;
     let mut ids = HashSet::new();
     for put in &mut sent {
         put.channel = tidy(put.channel.clone());
-        if let Err(e) = check_channel(&put.channel) {
-            return answer(Err(Refusal::invalid(e)));
-        }
+        check_channel(&put.channel).map_err(Refusal::invalid)?;
         if !ids.insert(put.channel.id.clone()) {
-            return answer(Err(Refusal::invalid(format!(
+            return Err(Refusal::invalid(format!(
                 "{}: another channel already uses this ID. Choose a unique ID, or leave it blank to assign one automatically.",
                 put.channel.name
-            ))));
+            )));
         }
     }
     let mut names: Vec<&str> = sent.iter().map(|p| p.channel.name.as_str()).collect();
     names.sort_unstable();
     if let Some(twice) = names.windows(2).find(|w| w[0] == w[1]) {
-        return answer(Err(Refusal::invalid(format!(
+        return Err(Refusal::invalid(format!(
             "Rename one of the two channels called {}",
             twice[0]
-        ))));
+        )));
     }
     let event = crate::leader::accounts::event_for(&actor, "alerts-channels-change", &names.join(", "), "ok");
     let alerts = state.alerts.clone();
@@ -297,13 +283,10 @@ async fn put_channels(
         s.forget_alert_channels(&kept.iter().map(|c| c.id.clone()).collect::<Vec<_>>())?;
         read_settings(s, &alerts).map(Ok)
     })
-    .await
-    .map_err(Refusal::from)
-    .and_then(|refused| refused.map_err(Refusal::invalid));
-    if written.is_ok() {
-        state.alerts.settings_changed.notify_one();
-    }
-    answer(written)
+    .await?
+    .map_err(Refusal::invalid)?;
+    state.alerts.settings_changed.notify_one();
+    Ok(Envelope::settings(written, None))
 }
 
 /// `POST /api/settings/alerts/test`: send one test to the channel as the page holds it, saved or not. A secret not
@@ -312,21 +295,19 @@ async fn post_test(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Json(request): Json<PutChannel>,
-) -> Envelope<Tested> {
+) -> Result<Envelope<Tested>, Refusal> {
     let channel = tidy(request.channel);
-    if let Err(e) = check_channel(&channel) {
-        return Envelope::refused(Refusal::invalid(e));
-    }
+    check_channel(&channel).map_err(Refusal::invalid)?;
     // A message left the leader, so who sent it is recorded.
     let actor = actor.map_or_else(Actor::system, |a| a.0);
     let event = crate::leader::accounts::event_for(&actor, "alerts-test", &channel.name, "ok");
     let (sending, sent) = (state.clone(), channel.clone());
     let send = async move { test(&sending, &sent, request.secret).await };
     match crate::leader::accounts::audited(state.store.clone(), send, move |_| Some(event)).await {
-        Ok(tested) => Envelope::ok(tested),
+        Ok(tested) => Ok(Envelope::ok(tested)),
         Err(why) => {
             tracing::warn!(name: "test_failed", target: "alerts", channel = %channel.name, "the test send to the alert channel failed: {why}");
-            Envelope::refused(Refusal::invalid(why))
+            Err(Refusal::invalid(why))
         }
     }
 }

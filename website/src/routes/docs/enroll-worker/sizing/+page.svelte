@@ -167,6 +167,11 @@
     start; add cores or workers while CPU stays high under normal load.
   </p>
   <p>
+    Do not add cores or workers only because CPU is high while a worker merges the files of an
+    Iceberg or Delta table that has a sort order. Such a merge also uses the worker's free cores,
+    and gives them up when other work needs them. Add cores if these merges take too long.
+  </p>
+  <p>
     The cores a worker counts are its CPU limit, or the host's cores when it has none. A container
     with a CPU request and no limit counts every core on its node. Set
     <code>worker.runtime.thread_limit</code> to its request, or give it a CPU limit.

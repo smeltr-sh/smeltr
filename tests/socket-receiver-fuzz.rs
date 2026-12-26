@@ -9,22 +9,21 @@
 //! deterministic PRNG over a seed range, from `harness::fuzz`: a failure names its seed, and the fuzzer checks that
 //! its seeds reached every option it knows.
 
-use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use smeltr::format::encoding::Encoding;
+use smeltr::io::Source;
 use smeltr::io::framing::{ByteOrder, Counts, Framing, LengthPrefix};
 use smeltr::io::line_breaker::{BREAK_SLACK, LineBreaker};
 use smeltr::io::settings::{ConnectionLimits, Receiver, SocketReceiverConfig, Transport};
-use smeltr::io::{Source, SourceRecord};
-use smeltr::plan::fields::SourceMeta;
 
-use crate::harness::docker::{Container, Hook, Scratch, container_logs, share};
+use crate::harness::docker::{Container, Scratch, container_logs, share};
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::port;
-use crate::harness::receiver::{self, Pki, Presents, Tls};
+use crate::harness::receiver::{self, Panics, Pki, Presents, Tls};
+use crate::harness::sender::{self, End, Speaks};
 
 /// One receiver's settings, as an operator could save them.
 struct Settings {
@@ -157,7 +156,7 @@ fn open(settings: &Settings, pki: &Pki) -> Box<dyn Source> {
     );
     receiver::receiver_of(&mut config).connections = settings.connections;
     config.encoding = settings.encoding;
-    receiver::opened(config, &secrets)
+    crate::harness::opened(config, &secrets)
 }
 
 /// What one connection writes, and the records the receiver must take of it.
@@ -165,9 +164,6 @@ struct Connection {
     bytes: Vec<u8>,
     /// How many bytes it writes at a time.
     pieces: Vec<usize>,
-    presents: Presents,
-    /// Whether it hangs up over TLS without saying so first, as a TLS sender may.
-    abrupt: bool,
     taken: Vec<Vec<u8>>,
     /// Whether its last record is one the receiver takes only once the connection ends.
     ended_by_hanging_up: bool,
@@ -342,35 +338,13 @@ fn connection(rng: &mut Rng, n: usize, framing: &Framing, max: usize, labels: &m
         }
         Framing::Syslog(_) => unreachable!("a socket receiver draws no syslog framing"),
     }
-    let pieces = pieces(rng, bytes.len(), labels);
+    let pieces = sender::pieces(rng, bytes.len(), labels);
     Connection {
         bytes,
         pieces,
-        presents: Presents::Nothing,
-        abrupt: false,
         taken,
         ended_by_hanging_up,
     }
-}
-
-/// Random lengths that sum to `len`.
-fn pieces(rng: &mut Rng, len: usize, labels: &mut Vec<String>) -> Vec<usize> {
-    let mut pieces = Vec::new();
-    let mut left = len;
-    while left > 0 {
-        let piece = match rng.below(3) {
-            0 => 1 + rng.below(8),
-            1 => 1 + rng.below(512),
-            _ => left,
-        }
-        .min(left);
-        pieces.push(piece);
-        left -= piece;
-    }
-    if pieces.len() > 1 {
-        labels.push("a connection written in pieces".into());
-    }
-    pieces
 }
 
 /// The kinds of datagram a sender sends.
@@ -397,77 +371,6 @@ fn datagram(rng: &mut Rng, n: usize, max: usize, label: &mut String) -> (Vec<u8>
     };
     let record = (!datagram.is_empty()).then(|| datagram[..datagram.len().min(max)].to_vec());
     (datagram, record)
-}
-
-/// The bytes of the records a socket receiver recorded as sent from `remote`, or an error naming the first record
-/// recorded otherwise.
-fn read_back(records: &[SourceRecord], remote: &str) -> Result<Vec<Vec<u8>>, String> {
-    let objects = SourceMeta::SOCKET_RECEIVER.objects(records, Some("raw"));
-    (records.iter().zip(objects))
-        .map(|(r, object)| {
-            let text = |key: &str| object.get(key).and_then(Value::as_str).map(str::to_string);
-            if text("remote").as_deref() != Some(remote) || text("type").as_deref() != Some("socketReceiver") {
-                return Err(format!("a record filed as from another: {object:?}"));
-            }
-            Ok(r.bytes().unwrap().to_vec())
-        })
-        .collect()
-}
-
-/// Writes `connection` to `at` over a new connection, under TLS where `tls` says, in its pieces, then hangs up, and
-/// waits for the receiver to hang up too. A receiver that closes the connection leaves the rest unwritten. Why the
-/// receiver did not hang up, or `Ok`.
-fn send(at: SocketAddr, tls: Tls, pki: &Pki, connection: &Connection) -> Result<(), String> {
-    let Ok(tcp) = TcpStream::connect(at) else {
-        return Ok(());
-    };
-    tcp.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
-    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    // Each piece its own segment, so the receiver more often reads a message in parts.
-    tcp.set_nodelay(true).unwrap();
-    // Closing a socket with unread data resets the connection, and a reset can drop what the receiver has not yet
-    // read. So the sender reads until the receiver is done.
-    let hang_up = |stream: &mut dyn Read, tcp: &TcpStream| {
-        let _ = tcp.shutdown(Shutdown::Write);
-        match io::copy(stream, &mut io::sink()) {
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
-                Err("the receiver left the connection open".to_string())
-            }
-            _ => Ok(()),
-        }
-    };
-    let write = |stream: &mut dyn Write| {
-        let mut at = 0;
-        for piece in &connection.pieces {
-            if stream
-                .write_all(&connection.bytes[at..at + piece])
-                .and_then(|()| stream.flush())
-                .is_err()
-            {
-                return;
-            }
-            at += piece;
-        }
-    };
-    match tls {
-        Tls::None => {
-            let mut tcp = tcp;
-            write(&mut tcp);
-            hang_up(&mut tcp.try_clone().unwrap(), &tcp)
-        }
-        _ => {
-            let config = pki.client(connection.presents);
-            let tls = rustls::ClientConnection::new(config, "localhost".try_into().unwrap()).unwrap();
-            let mut stream = rustls::StreamOwned::new(tls, tcp);
-            write(&mut stream);
-            if !connection.abrupt {
-                stream.conn.send_close_notify();
-                let _ = stream.flush();
-            }
-            let tcp = stream.sock.try_clone().unwrap();
-            hang_up(&mut stream, &tcp)
-        }
-    }
 }
 
 /// Every label a seed range must reach.
@@ -532,35 +435,35 @@ fn every_framing_takes_each_frame_once_however_it_is_written() {
             Transport::Tcp => {
                 for n in 0..1 + rng.below(4) {
                     let mut reached = Vec::new();
-                    let mut connection = connection(&mut rng, n, &settings.framing, max, &mut reached);
-                    if settings.tls != Tls::None {
-                        connection.presents = *rng.pick(&[
-                            Presents::Trusted,
-                            Presents::Trusted,
-                            Presents::Nothing,
-                            Presents::Stranger,
-                        ]);
-                    }
-                    // A TLS sender may hang up without a close_notify, which the receiver takes as a clean hang-up.
-                    connection.abrupt = settings.tls != Tls::None && rng.chance(4);
-                    if connection.abrupt {
-                        reached.push("a TLS sender hanging up without saying so".into());
-                    }
+                    let connection = connection(&mut rng, n, &settings.framing, max, &mut reached);
+                    let (presents, end) = sender::random_hang_up(&mut rng, settings.tls, &mut reached);
                     if settings.tls == Tls::Vouched && allowed {
-                        cov.reach(format!("presents {:?} under Vouched", connection.presents));
+                        cov.reach(format!("presents {presents:?} under Vouched"));
                     }
-                    let tls_admits = settings.tls != Tls::Vouched || connection.presents == Presents::Trusted;
+                    let tls_admits = settings.tls != Tls::Vouched || presents == Presents::Trusted;
                     what.push(format!(
-                        "connection {n}, presenting {:?}: {:?}",
-                        connection.presents,
+                        "connection {n}, presenting {presents:?}: {:?}",
                         String::from_utf8_lossy(&connection.bytes[..connection.bytes.len().min(512)])
                     ));
                     if allowed && tls_admits {
                         labels.extend(reached);
                         expected.extend(connection.taken.iter().cloned());
                     }
-                    send(settings.connect, settings.tls, &pki, &connection)
-                        .map_err(|why| format!("{}: {why}", what.last().unwrap()))?;
+                    let sent = sender::send(
+                        settings.connect,
+                        &pki,
+                        &sender::Connection {
+                            from: settings.connect.ip(),
+                            speaks: Speaks::over(settings.tls, presents),
+                            bytes: connection.bytes,
+                            pieces: connection.pieces.iter().map(|&piece| (piece, Duration::ZERO)).collect(),
+                            end,
+                            answers: None,
+                        },
+                    );
+                    if let Some(why) = sent.left_open {
+                        return Err(format!("{}: {why}", what.last().unwrap()));
+                    }
                 }
             }
             Transport::Udp => {
@@ -600,7 +503,7 @@ fn every_framing_takes_each_frame_once_however_it_is_written() {
             Duration::from_millis(200),
             deadline,
             |batch| {
-                records.extend(read_back(batch, &remote).map_err(|why| format!("{what}: {why}"))?);
+                records.extend(receiver::read_back(batch, &remote).map_err(|why| format!("{what}: {why}"))?);
                 Ok(records.len() >= expected.len())
             },
         )?;
@@ -636,19 +539,6 @@ fn every_framing_takes_each_frame_once_however_it_is_written() {
 }
 
 // -- live: our own sender, misbehaving ----------------------------------------------------------------------------
-
-/// How a live connection ends.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum End {
-    /// A hang-up; under TLS, one said first with close_notify.
-    HangUp,
-    /// Under TLS, a hang-up without a close_notify.
-    Unsaid,
-    /// A reset.
-    Reset,
-    /// It shuts down writing and holds the connection open a while.
-    HalfClose,
-}
 
 /// What one live connection is to the receiver.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -776,14 +666,7 @@ fn live_misbehaving_senders_never_get_a_record_invented_or_lost() {
     let Some(image) = crate::live::socket_sender(TEST) else {
         return;
     };
-    let panicked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let seen = panicked.clone();
-    let _hook = Hook::set(Box::new(move |info| {
-        if std::thread::current().name() == Some("smeltr-receiver") {
-            seen.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        eprintln!("{info}");
-    }));
+    let panics = Panics::watch();
     crate::certs::install_provider();
     let pki = Pki::new();
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/live/socket-sender/send.py");
@@ -918,8 +801,6 @@ fn live_misbehaving_senders_never_get_a_record_invented_or_lost() {
                             Connection {
                                 bytes,
                                 pieces,
-                                presents: Presents::Nothing,
-                                abrupt: false,
                                 taken,
                                 ended_by_hanging_up: matches!(framing, Framing::LineBreaker(_)),
                             }
@@ -954,12 +835,12 @@ fn live_misbehaving_senders_never_get_a_record_invented_or_lost() {
                     if let (Admitted::Yes, Some((_, refused))) = (admitted, full) {
                         admitted = refused;
                     }
-                    let end = match (tls, rng.below(4)) {
-                        (_, 0) => End::Reset,
-                        (Tls::None, 1) => End::HalfClose,
-                        (Tls::None, _) => End::HangUp,
-                        (_, 1) => End::Unsaid,
-                        _ => End::HangUp,
+                    let (end, named) = match (tls, rng.below(4)) {
+                        (_, 0) => (End::Reset, "rst"),
+                        (Tls::None, 1) => (End::HalfClose, "half_close"),
+                        (Tls::None, _) => (End::HangUp, "fin"),
+                        (_, 1) => (End::Unsaid, "fin"),
+                        _ => (End::HangUp, "notify"),
                     };
                     // A hang-up ends the stream, under TLS with or without a close_notify. A reset cuts it short, so
                     // what waits on the end of the stream is not taken, and what the receiver had not read yet may be
@@ -994,12 +875,7 @@ fn live_misbehaving_senders_never_get_a_record_invented_or_lost() {
                         "tls": presents,
                         "pieces": pieces,
                         "pauses_ms": pauses,
-                        "end": match end {
-                            End::HangUp if tls != Tls::None => "notify",
-                            End::HangUp | End::Unsaid => "fin",
-                            End::Reset => "rst",
-                            End::HalfClose => "half_close",
-                        },
+                        "end": named,
                     }));
                     if admitted != Admitted::Yes {
                         cov.reach(format!("refused by {admitted:?}"));
@@ -1140,10 +1016,8 @@ fn live_misbehaving_senders_never_get_a_record_invented_or_lost() {
             Duration::from_millis(1500),
             deadline,
             |batch| {
-                records.extend(read_back(batch, &remote).map_err(|why| format!("{what}: {why}"))?);
-                if panicked.load(std::sync::atomic::Ordering::Relaxed) {
-                    return Err(format!("{what}: the receiver panicked"));
-                }
+                records.extend(receiver::read_back(batch, &remote).map_err(|why| format!("{what}: {why}"))?);
+                panics.none().map_err(|why| format!("{what}: {why}"))?;
                 Ok(records.len() >= must.len() && report_path.exists())
             },
         )?;

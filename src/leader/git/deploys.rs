@@ -143,7 +143,7 @@ pub(crate) fn squash_change_from(
     }
     let repo = repo_path(data_dir);
     let Some(tip) = branch_tip(&repo, branch) else {
-        return Err(GitError::not_found(format!("there is no branch {branch:?}")));
+        return Err(GitError::not_found(format!("there is no branch {branch}")));
     };
     if expected.is_some_and(|expected| expected != tip) {
         return Err(GitError::conflict(format!(

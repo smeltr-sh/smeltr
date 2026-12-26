@@ -15,13 +15,13 @@ use crate::harness::receiver::{decoded, poll_decoded, poll_until, refused_before
 use crate::harness::remote_write;
 use crate::harness::{wait_for, wait_until};
 use smeltr::heartbeat::pasted_from;
+use smeltr::io::Source;
 use smeltr::io::framing::Framing;
 use smeltr::io::line_breaker::LineBreaker;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     HecReceiverConfig, HttpReceiverConfig, Receiver, ReceiverConfig, SecretRef, SourceConfig, SourceKind, Tls,
 };
-use smeltr::io::{Source, build_source};
 use smeltr::plan::fields::Signal;
 
 /// How long a test waits for what it expects.
@@ -55,21 +55,11 @@ fn open_under(config: ReceiverConfig, tls: Option<Tls>, secrets: &HeldSecrets) -
 
 /// `config` serving `tls`, its sources' bank holding `capacity` bytes, its reserve among them.
 fn open_on(config: ReceiverConfig, tls: Option<Tls>, secrets: &HeldSecrets, capacity: usize) -> Box<dyn Source> {
-    let registry = Arc::new(smeltr::metrics::Metrics::new());
-    let subjects = Arc::new(smeltr::metrics::Subjects::default());
     let source = SourceConfig {
         tls,
         ..crate::harness::source(SourceKind::Receiver(config))
     };
-    build_source(
-        &source,
-        &registry,
-        &subjects,
-        secrets,
-        &smeltr::memory_bank::MemoryBank::new(capacity),
-        &crate::harness::ledgers(),
-    )
-    .expect("opens")
+    crate::harness::open_source(&source, secrets, capacity).expect("opens")
 }
 
 fn receiver(listen: SocketAddr, framing: Framing) -> Box<dyn Source> {

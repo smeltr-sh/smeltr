@@ -48,8 +48,8 @@
     return diff.ask(
       () => commitDiff(from, to, path ?? undefined),
       (res) => {
-        if (path === null) files = res.files;
-        diffText = res.diff;
+        if (path === null) files = res.ok ? res.files : [];
+        diffText = res.ok ? res.diff : '';
         if (!res.ok) diff.error = errorText(res.errors);
       },
     );

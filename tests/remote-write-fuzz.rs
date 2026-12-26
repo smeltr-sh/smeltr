@@ -119,7 +119,7 @@ impl Relay {
             &pki,
         );
         Relay {
-            source: receiver::opened(config, &secrets),
+            source: crate::harness::opened(config, &secrets),
             at,
             pki,
             plan: crate::harness::compile_ok_for(SourceMeta::prometheus_receiver(), Vec::new()),
