@@ -20,6 +20,7 @@ pub mod destination;
 pub mod docker;
 pub mod elastic;
 pub mod http;
+pub mod http_settings;
 pub mod leader_tls;
 pub mod port;
 pub mod real_sender;
