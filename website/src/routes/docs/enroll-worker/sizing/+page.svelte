@@ -3,43 +3,33 @@
   import Prose from '#lib/components/Prose.svelte';
   import data from '#lib/worker-sizing.json';
   import weights from '#lib/worker-weights.json';
+  import { sizeFor } from '#lib/worker-size.ts';
 
   const sections = [
+    { id: 'estimate', title: 'Estimate the size you need' },
     { id: 'memory', title: 'Memory' },
     { id: 'cpu', title: 'CPU' },
     { id: 'disk', title: 'Disk' },
     { id: 'see-also', title: 'See also' },
   ];
 
-  const KiB = 1024;
-  const MiB = 1024 * KiB;
-  const UNITS: Record<string, number> = { KiB, MiB, GiB: 1024 * MiB };
-  /** `"64 MiB"` to bytes. */
-  function bytes(text: string): number {
-    const [n, unit] = text.split(' ');
-    return Number(n) * UNITS[unit];
-  }
-  const least = (id: string) => bytes(data.parts.find((p) => p.id === id)!.least);
-
-  // The worked example: four cores, one Kafka source on a cluster of three brokers, one Elasticsearch and one S3
-  // destination, on a worker with room for whole batches.
-  const threads = 4;
-  const brokers = 3;
-  const batch = 4 * MiB;
-  const fetch = least('kafka');
-  const example = [
-    { what: 'Processes', bytes: least('processes') },
-    { what: `Lanes, 1 source and ${threads} threads`, bytes: (1 + threads) * batch },
-    {
-      what: `Fetch queue and its client, ${brokers} brokers`,
-      bytes: 2 * fetch + (fetch / 2) * brokers,
-    },
-    { what: 'Elasticsearch queue and 4 senders', bytes: batch + 4 * least('senders') },
-    { what: 'S3 queue and open files', bytes: 2 * batch },
-    { what: 'Columnar budget', bytes: least('transform') },
+  let gigabytes = $state(1000);
+  let recordBytes = $state(400);
+  // Each record size is twice the one before it, as each worker size is, so every choice can change the estimate.
+  const recordSizes = [
+    { bytes: 200, logs: 'Cisco ASA or nginx access logs' },
+    { bytes: 400, logs: 'application JSON or Palo Alto firewall logs' },
+    { bytes: 800, logs: 'Suricata, FortiGate or Kubernetes container logs' },
+    { bytes: 1600, logs: 'AWS CloudTrail events' },
   ];
-  const total = example.reduce((sum, row) => sum + row.bytes, 0);
-  const mib = (b: number) => `${Math.round(b / MiB)} MiB`;
+  const estimates = $derived(
+    gigabytes > 0
+      ? [
+          { tables: 'No', ...sizeFor(gigabytes, recordBytes, false) },
+          { tables: 'Yes', ...sizeFor(gigabytes, recordBytes, true) },
+        ]
+      : [],
+  );
 </script>
 
 <GuideLayout
@@ -52,6 +42,72 @@
     A worker sizes itself to its memory. Its CPU is one transform thread per core. Its disk is the
     state directory.
   </p>
+
+  <h2 id="estimate">Estimate the size you need</h2>
+  <div class="inputs" data-pagefind-ignore>
+    <label
+      >Uncompressed data per day, in GB<input type="number" min="1" bind:value={gigabytes} /></label
+    >
+    <label
+      >Average record size<select bind:value={recordBytes}
+        >{#each recordSizes as size (size.bytes)}<option value={size.bytes}
+            >About {size.bytes.toLocaleString('en-US')} bytes, such as {size.logs}</option
+          >{/each}</select
+      ></label
+    >
+  </div>
+  <div class="table-scroll" role="status">
+    <table>
+      <thead
+        ><tr
+          ><th
+            ><a href="#maintain-tables"><code>maintainTable</code></a> is on for an Iceberg or Delta table</th
+          ><th>Workers</th><th>Cores per worker</th><th>Memory per worker</th></tr
+        ></thead
+      >
+      <tbody>
+        {#each estimates as e (e.tables)}
+          <tr><td>{e.tables}</td><td>{e.workers}</td><td>{e.cores}</td><td>{e.gib} GiB</td></tr>
+        {/each}
+      </tbody>
+    </table>
+  </div>
+  <p>
+    This estimate is for one worker group that gets that much data at a steady rate. It includes no
+    extra room. If the parts under <a href="#memory">Memory</a> add up to more than the memory here, give
+    each worker that much. Then decide how much room to add for:
+  </p>
+  <ul>
+    <li>Times of day when more data than average arrives</li>
+    <li>Pipelines that do a lot of work for each record</li>
+    <li>Catching up after a worker or a destination was down</li>
+  </ul>
+
+  <h3 id="grow">Add cores before workers</h3>
+  <p>
+    To handle more data, give each worker more cores and memory before you add workers. Transform
+    can use all the cores you give a worker. Larger workers are also better for compaction of
+    Iceberg and Delta tables:
+  </p>
+  <ul>
+    <li>
+      Only one worker compacts each table, so adding workers does not make the compaction of one
+      table faster.
+    </li>
+    <li>
+      If the table has a sort order, adding cores to each worker can make its compaction faster.
+    </li>
+  </ul>
+  <p>Add workers when:</p>
+  <ul>
+    <li>Your hosts have no more cores to give a worker</li>
+    <li>You want data to keep flowing while a worker is down</li>
+    <li>You have many tables, and compaction falls behind</li>
+    <li>
+      A source that workers share, such as a Kafka topic, falls behind while the workers have idle
+      CPU
+    </li>
+  </ul>
 
   <h2 id="memory">Memory</h2>
   <p>
@@ -81,20 +137,6 @@
             <td><Prose text={p.what} /></td>
           </tr>
         {/each}
-      </tbody>
-    </table>
-  </div>
-  <p>
-    A worker group on four cores reading one Kafka topic from three brokers into Elasticsearch and
-    S3 has full batches at {mib(total)}:
-  </p>
-  <div class="table-scroll">
-    <table>
-      <tbody>
-        {#each example as row (row.what)}
-          <tr><td>{row.what}</td><td>{mib(row.bytes)}</td></tr>
-        {/each}
-        <tr><th>Total</th><th>{mib(total)}</th></tr>
       </tbody>
     </table>
   </div>
@@ -163,8 +205,9 @@
   <p>
     Transform does most of the CPU work, and it runs one thread per core the worker may use. Readers
     and destinations run threads of their own that mostly wait on the network, except a receiver
-    decompressing gzip and an object destination compressing its files. Two cores is a sensible
-    start; add cores or workers while CPU stays high under normal load.
+    decompressing gzip and an object destination compressing its files. Start with the
+    <a href="#estimate">estimate</a> and the room you add to it. Add cores while CPU stays high under
+    normal load.
   </p>
   <p>
     The cores a worker counts are its CPU limit, or the host's cores when it has none. A container
@@ -211,3 +254,23 @@
     <li><a href="/docs/logs-metrics">Logs and metrics</a></li>
   </ul>
 </GuideLayout>
+
+<style>
+  .inputs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    margin: 1rem 0;
+  }
+  label {
+    display: grid;
+    gap: 0.4rem;
+    min-width: 0;
+    font-size: var(--text-label);
+    font-weight: 600;
+  }
+  select {
+    min-width: 0;
+    max-width: 100%;
+  }
+</style>

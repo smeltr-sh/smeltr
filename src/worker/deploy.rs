@@ -45,7 +45,7 @@ pub fn process_memory_budget() -> MemoryBudget {
 
 /// The share of its container's limit, or of the host's memory, a worker sizes to when nothing states its memory. The
 /// rest is left to what runs beside it: a leader in the same process, or the host's own.
-const MACHINE_SHARE: f64 = 0.9;
+pub(super) const MACHINE_SHARE: f64 = 0.9;
 
 /// The bytes a worker sizes its deployments to: `worker.runtime.memory` when set, else [`MACHINE_SHARE`] of its
 /// container's memory limit or, with none, of the host's memory. `None` only where neither could be read.

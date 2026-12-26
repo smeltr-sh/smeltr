@@ -466,6 +466,10 @@
             "prs": [1702]
           },
           {
+            "text": "The Size a worker page in the docs now estimates how many workers you need, and how many cores and how much memory to give each one. Enter how much uncompressed data you get per day, and choose your average record size. The estimate has no extra room, so add some for busy times. It also shows the size you need if Smeltr maintains your Iceberg or Delta tables.",
+            "prs": [2055]
+          },
+          {
             "text": "To write a script that calls the leader's API, start with the new API pages in the docs. In the API reference, choose your release to see every request it supports. For each request, the reference shows the access it needs and an example.",
             "prs": [1703, 1760]
           },
