@@ -17,7 +17,7 @@ use crate::leader::api::config::{
 use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::envelope::{ApiError, Envelope, Refusal};
 use crate::leader::store::Actor;
-use crate::leader::{AppState, blocking, blocking_answer, git};
+use crate::leader::{AppState, blocking, git};
 use crate::startup_config::leader_data_dir;
 
 pub(crate) fn routes() -> Routes<AppState> {
@@ -64,14 +64,14 @@ pub(crate) fn routes() -> Routes<AppState> {
         )
 }
 
-#[derive(Debug, Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct Samples {
     samples: Vec<config_file::SampleSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     commit: Option<String>,
 }
 
-#[derive(Debug, Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct Sample {
     #[serde(skip_serializing_if = "Option::is_none")]
     sample: Option<config_file::SampleDto>,
@@ -90,33 +90,34 @@ fn fill_written(reading: &Reading, samples: &mut [config_file::SampleSummary]) -
     Ok(())
 }
 
-async fn list_samples(AxPath(area): AxPath<String>, Query(q): Query<BranchQuery>) -> Envelope<Samples> {
+async fn list_samples(
+    AxPath(area): AxPath<String>,
+    Query(q): Query<BranchQuery>,
+) -> Result<Envelope<Samples>, Refusal> {
     let branch = q.name().to_string();
-    let read = blocking(move || {
+    let (samples, unreadable, commit) = blocking(move || {
         let reading = open_for_read(&branch, &area)?;
         let (mut samples, unreadable) = config_file::list_samples(&mut reading.files());
         fill_written(&reading, &mut samples)?;
         Ok::<_, Refusal>((samples, unreadable, reading.commit))
     })
-    .await;
-    match read {
-        Ok((samples, unreadable, commit)) => {
-            let status = read_status(&unreadable);
-            let errors = (unreadable.into_iter())
-                .map(|(path, message)| ApiError::new(format!("{path}: {message}")))
-                .collect();
-            let body = Samples {
-                samples,
-                commit: Some(commit),
-            };
-            Envelope::with(body, status, errors)
-        }
-        Err(e) => Envelope::refused(e),
-    }
+    .await?;
+    let status = read_status(&unreadable);
+    let errors = (unreadable.into_iter())
+        .map(|(path, message)| ApiError::new(format!("{path}: {message}")))
+        .collect();
+    let body = Samples {
+        samples,
+        commit: Some(commit),
+    };
+    Ok(Envelope::with(body, status, errors))
 }
 
 /// A sample at the branch's tip, or at the commit `at` names.
-async fn get_sample(AxPath((area, id)): AxPath<(String, String)>, Query(q): Query<ConfigQuery>) -> Envelope<Sample> {
+async fn get_sample(
+    AxPath((area, id)): AxPath<(String, String)>,
+    Query(q): Query<ConfigQuery>,
+) -> Result<Envelope<Sample>, Refusal> {
     let read = blocking(move || {
         let reading = q.open_in(&leader_data_dir(), &area)?;
         let sample =
@@ -124,20 +125,19 @@ async fn get_sample(AxPath((area, id)): AxPath<(String, String)>, Query(q): Quer
         Ok::<_, Refusal>((sample, reading.commit))
     })
     .await;
-    match read {
-        Ok((Some(sample), commit)) => Envelope::ok(Sample {
+    match read? {
+        (Some(sample), commit) => Ok(Envelope::ok(Sample {
             sample: Some(sample),
             commit: Some(commit),
-        }),
-        Ok((None, commit)) => {
+        })),
+        (None, commit) => {
             let body = Sample {
                 sample: None,
                 commit: Some(commit),
             };
             let errors = vec![ApiError::new("there is no sample by that name on this branch")];
-            Envelope::with(body, StatusCode::NOT_FOUND, errors)
+            Ok(Envelope::with(body, StatusCode::NOT_FOUND, errors))
         }
-        Err(e) => Envelope::refused(e),
     }
 }
 
@@ -147,12 +147,12 @@ async fn put_sample(
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
     Json(mut sample): Json<config_file::SampleDto>,
-) -> Envelope<Save> {
+) -> Result<Envelope<Save>, Refusal> {
     sample.id = id;
     if let Err(message) = config_file::refuse_sample_size(sample.table.rows.len()) {
-        return Envelope::refused(Refusal::invalid(message));
+        return Err(Refusal::invalid(message));
     }
-    blocking_answer(move || {
+    blocking(move || {
         let message = format!("save sample {}", sample.name);
         at.open().map_or_else(Save::refused, |writing| {
             write_sample_file(
@@ -172,8 +172,8 @@ async fn delete_sample(
     Extension(actor): Extension<Actor>,
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
-) -> Envelope<Save> {
-    blocking_answer(move || {
+) -> Result<Envelope<Save>, Refusal> {
+    blocking(move || {
         let message = format!("delete sample {id}");
         at.open().map_or_else(Save::refused, |writing| {
             write_sample_file(writing, &id, None, &message, &actor)
@@ -253,10 +253,10 @@ fn write_sample_file(
     content: Option<Vec<u8>>,
     message: &str,
     author: &Actor,
-) -> Envelope<Save> {
+) -> Result<Envelope<Save>, Refusal> {
     match config_file::sample_path(id) {
         Ok(path) => write_one_file(writing, path, id, content, message, author, refuse_sample_collision),
-        Err(e) => Envelope::refused(Refusal::invalid(e.to_string())),
+        Err(e) => Err(Refusal::invalid(e.to_string())),
     }
 }
 
@@ -267,10 +267,10 @@ pub(crate) fn write_test_file(
     content: Option<Vec<u8>>,
     message: &str,
     author: &Actor,
-) -> Envelope<Save> {
+) -> Result<Envelope<Save>, Refusal> {
     match config_file::test_path(id) {
         Ok(path) => write_one_file(writing, path, id, content, message, author, refuse_test_collision),
-        Err(e) => Envelope::refused(Refusal::invalid(e.to_string())),
+        Err(e) => Err(Refusal::invalid(e.to_string())),
     }
 }
 
@@ -284,14 +284,12 @@ fn write_one_file(
     message: &str,
     author: &Actor,
     refuse: RefuseCollision,
-) -> Envelope<Save> {
-    if let Err(e) = refuse(&mut writing.files(), &path, id, &content) {
-        return Envelope::refused(Refusal::conflict(e));
-    }
-    match writing.commit(vec![git::FileEdit { path, content }], message, author) {
-        Ok(commit) => Save::done(commit),
-        Err(e) => Save::refused(e),
-    }
+) -> Result<Envelope<Save>, Refusal> {
+    refuse(&mut writing.files(), &path, id, &content).map_err(Refusal::conflict)?;
+    Save::answer(
+        writing.commit(vec![git::FileEdit { path, content }], message, author),
+        &[],
+    )
 }
 
 #[cfg(test)]

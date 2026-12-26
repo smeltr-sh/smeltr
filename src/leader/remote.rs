@@ -2716,6 +2716,7 @@ mod tests {
         assert!(
             put_settings(State(state.clone()), None, put(&host.url, Some(TOKEN), 0))
                 .await
+                .unwrap()
                 .succeeded()
         );
         let repo = git::repo_path(&state.data_dir);
@@ -2748,22 +2749,21 @@ mod tests {
             )
         };
 
-        let stale_save = overwrite_with(&host_main, &theirs).await;
+        let stale_save = overwrite_with(&host_main, &theirs).await.unwrap_err();
         assert!(
             stale_save.errors[0].message.contains("updated since it was viewed"),
             "{:?}",
             stale_save.errors
         );
 
-        let stale_host = overwrite_with(&ours, &host_main).await;
-        assert!(!stale_host.succeeded());
+        assert!(overwrite_with(&ours, &host_main).await.is_err());
         assert_eq!(
             state.remote.push_failures()["al/fix"].host_tip.as_deref(),
             Some(theirs.as_str())
         );
         assert_eq!(git::branch_tip(&host.repo, "al/fix"), Some(theirs.clone()));
 
-        assert!(overwrite_with(&ours, &theirs).await.succeeded());
+        assert!(overwrite_with(&ours, &theirs).await.unwrap().succeeded());
         assert_eq!(git::branch_tip(&host.repo, "al/fix"), Some(ours));
         assert!(state.remote.push_failures().is_empty());
     }
@@ -2776,6 +2776,7 @@ mod tests {
         assert!(
             put_settings(State(state.clone()), None, put(&host.url, Some(TOKEN), 0))
                 .await
+                .unwrap()
                 .succeeded()
         );
         let body = Json(Overwrite {
@@ -2788,7 +2789,8 @@ mod tests {
             axum::extract::Path(git::MAIN_BRANCH.to_string()),
             body,
         )
-        .await;
+        .await
+        .unwrap_err();
         assert!(refused.errors[0].message.contains("comes back by fetching"));
     }
 
@@ -2801,11 +2803,15 @@ mod tests {
             None,
             put("ssh://git@git.example.com/c.git", Some(TOKEN), 0),
         )
-        .await;
-        assert!(!refused.succeeded() && refused.errors[0].message.contains("SSH"));
+        .await
+        .err()
+        .unwrap();
+        assert!(refused.errors[0].message.contains("SSH"));
 
-        let saved = put_settings(State(state.clone()), None, put(&host.url, Some(TOKEN), 0)).await;
-        let settings = saved.settings.as_ref().unwrap();
+        let saved = put_settings(State(state.clone()), None, put(&host.url, Some(TOKEN), 0))
+            .await
+            .unwrap();
+        let settings = &saved.settings;
         assert!(settings.token_set && settings.remote.poll.is_zero());
         assert!(!saved.to_json().to_string().contains(TOKEN));
 
@@ -2813,11 +2819,8 @@ mod tests {
         let commit = host.commit(&LOADS, "orders");
         let repo = git::repo_path(&state.data_dir);
         assert_ne!(git::main_head(&repo).as_deref(), Some(commit.as_str()));
-        let synced = post_sync(State(state.clone()), None).await;
-        assert_eq!(
-            synced.body.settings.unwrap().sync.remote_head.as_deref(),
-            Some(commit.as_str())
-        );
+        let synced = post_sync(State(state.clone()), None).await.unwrap();
+        assert_eq!(synced.body.settings.sync.remote_head.as_deref(), Some(commit.as_str()));
         assert_eq!(git::main_head(&repo).as_deref(), Some(commit.as_str()));
 
         // A remote that cannot be reached is a warning until a sync succeeds.
@@ -2825,9 +2828,10 @@ mod tests {
         assert!(
             put_settings(State(state.clone()), None, put(unreachable, Some(TOKEN), 0))
                 .await
+                .unwrap()
                 .succeeded()
         );
-        post_sync(State(state.clone()), None).await;
+        post_sync(State(state.clone()), None).await.unwrap();
         let warnings = crate::leader::warnings::warnings_snapshot(&state).await.unwrap();
         assert!(
             warnings
@@ -2840,31 +2844,33 @@ mod tests {
         assert!(
             put_settings(State(state.clone()), None, put(&host.url, Some(TOKEN), 0))
                 .await
+                .unwrap()
                 .succeeded()
         );
-        let synced = post_sync(State(state.clone()), None).await.body.settings.unwrap().sync;
+        let synced = post_sync(State(state.clone()), None).await.unwrap().body.settings.sync;
         assert_eq!((synced.remote_head, synced.failure), (Some(commit), None));
 
         // Saving with no token keeps the stored one for the same URL, and forgets it for another.
         assert!(
             put_settings(State(state.clone()), None, put(&host.url, None, 0))
                 .await
+                .unwrap()
                 .succeeded()
         );
         assert!(
             get_settings(State(state.clone()))
                 .await
+                .unwrap()
                 .body
                 .settings
-                .unwrap()
                 .token_set
         );
         assert!(
             !get_settings(State(state.clone()))
                 .await
+                .unwrap()
                 .body
                 .settings
-                .unwrap()
                 .remote
                 .approve_pushes
         );
@@ -2873,14 +2879,15 @@ mod tests {
         assert!(
             put_settings(State(state.clone()), None, Json(approving))
                 .await
+                .unwrap()
                 .succeeded()
         );
         assert!(
             get_settings(State(state.clone()))
                 .await
+                .unwrap()
                 .body
                 .settings
-                .unwrap()
                 .remote
                 .approve_pushes
         );
@@ -2888,19 +2895,21 @@ mod tests {
         assert!(
             put_settings(State(state.clone()), None, put(&elsewhere, None, 0))
                 .await
+                .unwrap()
                 .succeeded()
         );
         assert!(
             !get_settings(State(state.clone()))
                 .await
+                .unwrap()
                 .body
                 .settings
-                .unwrap()
                 .token_set
         );
         assert!(
             put_settings(State(state.clone()), None, put("", None, 0))
                 .await
+                .unwrap()
                 .succeeded()
         );
         assert!(run_store(state.store.clone(), configured).await.unwrap().is_none());

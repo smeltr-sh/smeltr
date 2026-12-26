@@ -14,7 +14,7 @@ use crate::leader::api::config::{Addressed, BranchQuery, ConfigQuery, Reading, S
 use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::store::Actor;
-use crate::leader::{AppState, blocking, blocking_answer, git};
+use crate::leader::{AppState, blocking, git};
 use crate::startup_config::leader_data_dir;
 
 pub(crate) fn routes() -> Routes<AppState> {
@@ -74,7 +74,7 @@ pub(crate) struct UnreadableFile {
     deletable: bool,
 }
 
-#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct Unreadable {
     files: Vec<UnreadableFile>,
     /// The commit this was read at, which a write of a listed file sends back. Absent when the read failed.
@@ -133,7 +133,10 @@ fn unreadable_of(reading: Reading) -> Result<(Vec<UnreadableFile>, String), Refu
 }
 
 /// What does not load at the branch's tip, or at the commit `at` names.
-async fn get_unreadable(AxPath(area): AxPath<String>, Query(q): Query<ConfigQuery>) -> Envelope<Unreadable> {
+async fn get_unreadable(
+    AxPath(area): AxPath<String>,
+    Query(q): Query<ConfigQuery>,
+) -> Result<Envelope<Unreadable>, Refusal> {
     let read = move || {
         let (files, commit) = unreadable_of(q.open_in(&leader_data_dir(), &area)?)?;
         Ok::<_, Refusal>(Unreadable {
@@ -141,7 +144,7 @@ async fn get_unreadable(AxPath(area): AxPath<String>, Query(q): Query<ConfigQuer
             commit: Some(commit),
         })
     };
-    blocking(read).await.into()
+    blocking(read).await.map(Envelope::ok)
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -150,7 +153,7 @@ pub(crate) struct FileBody {
     text: String,
 }
 
-#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct File {
     path: String,
     text: String,
@@ -201,24 +204,17 @@ fn read_listed_file(data_dir: &Path, branch: &str, area: &str, within: &str) -> 
     }
 }
 
-async fn get_file(AxPath((area, within)): AxPath<(String, String)>, Query(q): Query<BranchQuery>) -> Envelope<File> {
+async fn get_file(
+    AxPath((area, within)): AxPath<(String, String)>,
+    Query(q): Query<BranchQuery>,
+) -> Result<Envelope<File>, Refusal> {
     let path = within.clone();
-    let read = blocking(move || read_listed_file(&leader_data_dir(), q.name(), &area, &within)).await;
-    match read {
-        Ok((text, commit)) => Envelope::ok(File {
-            path,
-            text,
-            commit: Some(commit),
-        }),
-        Err(e) => {
-            let Refusal { status, errors, .. } = e;
-            let body = File {
-                path,
-                ..File::default()
-            };
-            Envelope::with(body, status, errors)
-        }
-    }
+    let (text, commit) = blocking(move || read_listed_file(&leader_data_dir(), q.name(), &area, &within)).await?;
+    Ok(Envelope::ok(File {
+        path,
+        text,
+        commit: Some(commit),
+    }))
 }
 
 async fn put_file(
@@ -226,8 +222,8 @@ async fn put_file(
     AxPath((_, within)): AxPath<(String, String)>,
     at: Addressed,
     Json(body): Json<FileBody>,
-) -> Envelope<Save> {
-    blocking_answer(move || {
+) -> Result<Envelope<Save>, Refusal> {
+    blocking(move || {
         let content = Some(body.text.into_bytes());
         at.open().map_or_else(Save::refused, |writing| {
             write_listed_file(writing, &within, content, &actor)
@@ -240,8 +236,8 @@ async fn delete_file(
     Extension(actor): Extension<Actor>,
     AxPath((_, within)): AxPath<(String, String)>,
     at: Addressed,
-) -> Envelope<Save> {
-    blocking_answer(move || {
+) -> Result<Envelope<Save>, Refusal> {
+    blocking(move || {
         at.open().map_or_else(Save::refused, |writing| {
             write_listed_file(writing, &within, None, &actor)
         })
@@ -251,15 +247,16 @@ async fn delete_file(
 
 /// One commit setting `within`, a path in `writing`'s bundle, to `content`, or removing it when that is `None`, if
 /// the branch's read lists it as a file that does not load.
-fn write_listed_file(writing: Writing, within: &str, content: Option<Vec<u8>>, author: &Actor) -> Envelope<Save> {
+fn write_listed_file(
+    writing: Writing,
+    within: &str,
+    content: Option<Vec<u8>>,
+    author: &Actor,
+) -> Result<Envelope<Save>, Refusal> {
     let path = &format!("{}/{within}", writing.prefix());
-    if let Err(e) = refuse_unlisted(&mut writing.files(), within, path, &writing.branch) {
-        return Envelope::refused(e);
-    }
-    if content.is_none()
-        && let Err(e) = refuse_removing_manifest(&writing, within, path)
-    {
-        return Envelope::refused(e);
+    refuse_unlisted(&mut writing.files(), within, path, &writing.branch)?;
+    if content.is_none() {
+        refuse_removing_manifest(&writing, within, path)?;
     }
     let message = match content {
         Some(_) => format!("edit {path}"),
@@ -269,14 +266,8 @@ fn write_listed_file(writing: Writing, within: &str, content: Option<Vec<u8>>, a
         path: within.to_string(),
         content,
     }];
-    let added = match added_errors(&writing, &writing.in_repo(edits.clone())) {
-        Ok(added) => added,
-        Err(e) => return Envelope::refused(e),
-    };
-    match writing.commit(edits, &message, author) {
-        Ok(commit) => Save::done_with(commit, added),
-        Err(e) => Save::refused(e),
-    }
+    let added = added_errors(&writing, &writing.in_repo(edits.clone()))?;
+    Save::answer(writing.commit(edits, &message, author), &added)
 }
 
 #[cfg(test)]
@@ -358,12 +349,12 @@ mod tests {
         })
         .unwrap();
         let stale = Some("0".repeat(40));
-        let response = write_listed(&data, stale, "west", within, Some(fixed.clone().into_bytes()));
+        let response = write_listed(&data, stale, "west", within, Some(fixed.clone().into_bytes())).unwrap();
         assert!(
             !response.succeeded(),
             "a write against a commit the branch is not at is refused"
         );
-        let response = write_listed(&data, Some(commit), "west", within, Some(fixed.into_bytes()));
+        let response = write_listed(&data, Some(commit), "west", within, Some(fixed.into_bytes())).unwrap();
         assert!(response.succeeded(), "saved: {response:?}");
 
         let still: Vec<String> = listed(&data, "west").into_iter().map(|(p, _)| p).collect();
@@ -395,7 +386,7 @@ mod tests {
                 .0
                 .contains(r#"["x"]"#)
         );
-        let response = write_listed(&data, None, "west", within, None);
+        let response = write_listed(&data, None, "west", within, None).unwrap();
         assert!(response.succeeded(), "deleted: {response:?}");
         assert!(!listed(&data, "west").iter().any(|(p, _)| p == path));
         std::fs::remove_dir_all(&data).ok();
@@ -406,7 +397,7 @@ mod tests {
     #[test]
     fn a_listed_file_other_than_a_group_s_manifest_can_be_deleted() {
         let data = a_repo_with_files_that_do_not_load("unreadable-delete");
-        let response = write_listed(&data, None, "shared", "system.json", None);
+        let response = write_listed(&data, None, "shared", "system.json", None).unwrap();
         assert!(response.succeeded(), "deleted: {response:?}");
         assert_eq!(
             listed(&data, "shared"),
@@ -414,8 +405,10 @@ mod tests {
             "shared/ has no manifest left to fail"
         );
 
-        let response = write_listed(&data, None, "west", "system.json", None);
-        assert!(!response.succeeded(), "a group's manifest is what makes it a group");
+        assert!(
+            write_listed(&data, None, "west", "system.json", None).is_err(),
+            "a group's manifest is what makes it a group"
+        );
         assert!(
             listed(&data, "west")
                 .iter()
@@ -436,8 +429,10 @@ mod tests {
         ] {
             assert!(read_listed_file(&data, "work", area, within).is_err(), "{within} read");
             for content in [Some(b"[]".to_vec()), None] {
-                let response = write_listed(&data, None, area, within, content);
-                assert!(!response.succeeded(), "{within} written: {response:?}");
+                assert!(
+                    write_listed(&data, None, area, within, content).is_err(),
+                    "{within} written"
+                );
             }
         }
         let reading = Reading::open_in(&data, "work", "west").unwrap();
@@ -456,7 +451,7 @@ mod tests {
         area: &str,
         within: &str,
         content: Option<Vec<u8>>,
-    ) -> Envelope<Save> {
+    ) -> Result<Envelope<Save>, Refusal> {
         Writing::open_in(data, "work", base.as_deref(), area).map_or_else(Save::refused, |writing| {
             write_listed_file(writing, within, content, &Actor::system())
         })

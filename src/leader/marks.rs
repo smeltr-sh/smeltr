@@ -288,7 +288,7 @@ impl Marking {
         state: AppState,
         actor: Option<axum::Extension<Actor>>,
         change: impl FnOnce(&mut Marks, &Marking, &Actor, i64) -> Result<(), Refusal> + Send + 'static,
-    ) -> Envelope {
+    ) -> Result<Envelope, Refusal> {
         let actor = actor.map(|a| a.0).unwrap_or_else(Actor::system);
         let written = super::blocking(move || -> Result<(), Refusal> {
             let _changing = CHANGING.lock();
@@ -308,7 +308,7 @@ impl Marking {
             Ok(state.store.put_settings(&[(MARKS_KEY, text)], Some(&event))?)
         })
         .await;
-        written.map(|()| Empty).into()
+        written.map(|()| Empty).map(Envelope::ok)
     }
 }
 
@@ -323,7 +323,7 @@ impl Marking {
         state: AppState,
         actor: Option<axum::Extension<Actor>>,
         marked: Marked,
-    ) -> Envelope {
+    ) -> Result<Envelope, Refusal> {
         let read = state.clone();
         self.write(state, actor, move |marks, m, actor, now_ms| {
             let began = below(
@@ -505,16 +505,17 @@ mod tests {
             .store
             .put_settings(&[(MARKS_KEY, "not json".into())], None)
             .unwrap();
-        let refused = put_preset(State(state.clone()), None, path(), pick()).await;
-        assert!(
-            refused.why_failed().unwrap().contains("the change was not made"),
-            "{refused:?}"
-        );
+        let refused = put_preset(State(state.clone()), None, path(), pick())
+            .await
+            .unwrap_err();
+        assert!(refused.message().contains("the change was not made"), "{refused:?}");
         assert_eq!(state.store.setting(MARKS_KEY).unwrap().as_deref(), Some("not json"));
 
         state.store.put_settings(&[(MARKS_KEY, "{}".into())], None).unwrap();
-        let refused = put_preset(State(state.clone()), None, path(), pick()).await;
-        assert!(refused.why_failed().unwrap().contains("deployed"), "{refused:?}");
+        let refused = put_preset(State(state.clone()), None, path(), pick())
+            .await
+            .unwrap_err();
+        assert!(refused.message().contains("deployed"), "{refused:?}");
     }
 
     #[test]

@@ -14,6 +14,10 @@ import {
   MAIN_BRANCH,
   setBranch,
   captureStatus,
+  listPipelines,
+  listSamples,
+  listEnrollmentCodes,
+  history,
 } from './api';
 import { errors } from './errors.svelte';
 
@@ -430,5 +434,36 @@ describe('what a call that succeeded answers beside it', () => {
     expect(
       errors.entries.some((e) => e.errors.some((x) => x.message === 'a warning about the bundle')),
     ).toBe(false);
+  });
+});
+
+describe('a listing', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  const answering = (status: number, body: object) =>
+    vi.stubGlobal('fetch', () =>
+      Promise.resolve(
+        new Response(JSON.stringify(body), {
+          status,
+          headers: { 'content-type': 'application/json' },
+        }),
+      ),
+    );
+  const refusal = { ok: false, errors: [{ message: 'no such area' }] };
+
+  it.each([
+    ['pipelines', () => listPipelines()],
+    ['samples', () => listSamples()],
+    ['tests', () => listTests()],
+    ['enrollment codes', () => listEnrollmentCodes()],
+    ['history', () => history()],
+  ])('of %s that is refused is thrown', async (_, read) => {
+    answering(404, refusal);
+    await expect(read()).rejects.toThrow('no such area');
+  });
+
+  it('that some files did not read into keeps what did', async () => {
+    answering(200, { ...refusal, pipelines: [{ id: 'p' }] });
+    expect((await listPipelines()).pipelines).toEqual([{ id: 'p' }]);
   });
 });

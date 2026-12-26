@@ -39835,14 +39835,7 @@
                       "const": true
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerSettingsDto"
                     }
                   },
                   "required": [
@@ -39871,14 +39864,7 @@
                       "const": false
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerSettingsDto"
                     }
                   },
                   "required": [
@@ -39992,14 +39978,7 @@
                       "const": true
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerSettingsDto"
                     }
                   },
                   "required": [
@@ -40028,14 +40007,7 @@
                       "const": false
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerSettingsDto"
                     }
                   },
                   "required": [
@@ -40084,14 +40056,7 @@
                       "const": true
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerAlertSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerAlertSettingsDto"
                     }
                   },
                   "required": [
@@ -40120,14 +40085,7 @@
                       "const": false
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerAlertSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerAlertSettingsDto"
                     }
                   },
                   "required": [
@@ -40197,14 +40155,7 @@
                       "const": true
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerAlertSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerAlertSettingsDto"
                     }
                   },
                   "required": [
@@ -40233,14 +40184,7 @@
                       "const": false
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerAlertSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerAlertSettingsDto"
                     }
                   },
                   "required": [
@@ -40339,14 +40283,7 @@
                       "const": true
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerAlertSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerAlertSettingsDto"
                     }
                   },
                   "required": [
@@ -40375,14 +40312,7 @@
                       "const": false
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerAlertSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerAlertSettingsDto"
                     }
                   },
                   "required": [
@@ -40808,14 +40738,7 @@
                       "const": true
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerRemoteSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerRemoteSettingsDto"
                     }
                   },
                   "required": [
@@ -40844,14 +40767,7 @@
                       "const": false
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerRemoteSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerRemoteSettingsDto"
                     }
                   },
                   "required": [
@@ -40936,14 +40852,7 @@
                       "const": true
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerRemoteSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerRemoteSettingsDto"
                     }
                   },
                   "required": [
@@ -40972,14 +40881,7 @@
                       "const": false
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerRemoteSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerRemoteSettingsDto"
                     }
                   },
                   "required": [
@@ -41028,14 +40930,7 @@
                       "const": true
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerRemoteSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerRemoteSettingsDto"
                     }
                   },
                   "required": [
@@ -41064,14 +40959,7 @@
                       "const": false
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerRemoteSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerRemoteSettingsDto"
                     }
                   },
                   "required": [
@@ -41129,14 +41017,7 @@
                       "type": "array"
                     },
                     "levels": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerLogLevels"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerLogLevels"
                     },
                     "ok": {
                       "const": true
@@ -41186,14 +41067,7 @@
                       "type": "array"
                     },
                     "levels": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerLogLevels"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerLogLevels"
                     },
                     "ok": {
                       "const": false
@@ -41283,14 +41157,7 @@
                       "type": "array"
                     },
                     "levels": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerLogLevels"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerLogLevels"
                     },
                     "ok": {
                       "const": true
@@ -41340,14 +41207,7 @@
                       "type": "array"
                     },
                     "levels": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerLogLevels"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerLogLevels"
                     },
                     "ok": {
                       "const": false
@@ -41405,14 +41265,7 @@
                       "const": true
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerSettingsDto2"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerSettingsDto2"
                     }
                   },
                   "required": [
@@ -41441,14 +41294,7 @@
                       "const": false
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerSettingsDto2"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerSettingsDto2"
                     }
                   },
                   "required": [
@@ -41533,14 +41379,7 @@
                       "const": true
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerSettingsDto2"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerSettingsDto2"
                     }
                   },
                   "required": [
@@ -41569,14 +41408,7 @@
                       "const": false
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerSettingsDto2"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerSettingsDto2"
                     }
                   },
                   "required": [
@@ -44141,14 +43973,7 @@
                       "const": true
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerChecking"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerChecking"
                     }
                   },
                   "required": [
@@ -44177,14 +44002,7 @@
                       "const": false
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerChecking"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerChecking"
                     }
                   },
                   "required": [
@@ -44249,14 +44067,7 @@
                       "const": true
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerChecking"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerChecking"
                     }
                   },
                   "required": [
@@ -44285,14 +44096,7 @@
                       "const": false
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerChecking"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerChecking"
                     }
                   },
                   "required": [
@@ -44341,14 +44145,7 @@
                       "const": true
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerChecking"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerChecking"
                     }
                   },
                   "required": [
@@ -44377,14 +44174,7 @@
                       "const": false
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerChecking"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerChecking"
                     }
                   },
                   "required": [
@@ -44433,14 +44223,7 @@
                       "const": true
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerWorkerSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerWorkerSettingsDto"
                     }
                   },
                   "required": [
@@ -44469,14 +44252,7 @@
                       "const": false
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerWorkerSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerWorkerSettingsDto"
                     }
                   },
                   "required": [
@@ -44543,14 +44319,7 @@
                       "const": true
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerWorkerSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerWorkerSettingsDto"
                     }
                   },
                   "required": [
@@ -44579,14 +44348,7 @@
                       "const": false
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerWorkerSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerWorkerSettingsDto"
                     }
                   },
                   "required": [

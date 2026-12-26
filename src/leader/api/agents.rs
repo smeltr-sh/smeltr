@@ -339,18 +339,18 @@ fn names_site(site: &str) -> bool {
 }
 
 /// The settings as stored, with `refused` beside them when a write was: the form shows what to correct.
-async fn answer(auth: &Auth, refused: Option<Refusal>) -> Envelope<AgentSettings> {
+async fn answer(auth: &Auth, refused: Option<Refusal>) -> Result<Envelope<AgentSettings>, Refusal> {
     let store = auth.store.clone();
-    let read = blocking(move || Settings::read(store.as_ref())).await;
-    let shown = read.map(|settings| SettingsDto {
+    let settings = blocking(move || Settings::read(store.as_ref())).await?;
+    let shown = SettingsDto {
         api_key_set: settings.api_key.is_some(),
         settings,
-    });
-    Envelope::settings(shown, refused)
+    };
+    Ok(Envelope::settings(shown, refused))
 }
 
 /// `GET /api/settings/agent`.
-async fn get_settings(State(auth): State<Auth>) -> Envelope<AgentSettings> {
+async fn get_settings(State(auth): State<Auth>) -> Result<Envelope<AgentSettings>, Refusal> {
     answer(&auth, None).await
 }
 
@@ -372,7 +372,7 @@ async fn put_settings(
         return Err(Refusal::forbidden(NO_AGENT_LISTS));
     }
     let refused = write(&auth, &actor, request).await.err();
-    Ok(answer(&auth, refused).await)
+    answer(&auth, refused).await
 }
 
 async fn write(auth: &Auth, actor: &Actor, request: PutSettings) -> Result<(), Refusal> {

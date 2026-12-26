@@ -78,17 +78,13 @@ pub(crate) async fn overwrite(
     actor: Option<axum::Extension<Actor>>,
     axum::extract::Path(branch): axum::extract::Path<String>,
     Json(request): Json<Overwrite>,
-) -> Envelope {
+) -> Result<Envelope, Refusal> {
     let actor = actor.map_or_else(Actor::system, |a| a.0);
     if branch == git::MAIN_BRANCH {
-        return Envelope::refused(Refusal::invalid("main is the remote's, and comes back by fetching"));
+        return Err(Refusal::invalid("main is the remote's, and comes back by fetching"));
     }
     let _pushing = state.remote.pushing.lock().await;
-    let remote = match run_store(state.store.clone(), configured).await {
-        Ok(Some(remote)) => remote,
-        Ok(None) => return Envelope::refused(Refusal::conflict("no remote is set")),
-        Err(e) => return Envelope::refused(e),
-    };
+    let remote = (run_store(state.store.clone(), configured).await?).ok_or(Refusal::conflict("no remote is set"))?;
     let repo = git::repo_path(&state.data_dir);
     let name = branch.clone();
     // The host's branch was replaced, which no commit of ours records.
@@ -111,12 +107,12 @@ pub(crate) async fn overwrite(
     let pushed = crate::leader::accounts::audited(state.store.clone(), push, move |refused| {
         refused.is_none().then_some(event)
     });
-    match pushed.await {
-        Ok(None) => {
+    match pushed.await? {
+        None => {
             state.remote.pushes.lock().remove(&branch);
-            Envelope::done()
+            Ok(Envelope::done())
         }
-        Ok(Some((tip, host_tip))) => {
+        Some((tip, host_tip)) => {
             let failed = PushFailure {
                 tip: Some(tip),
                 message: refused_push(&branch),
@@ -125,11 +121,10 @@ pub(crate) async fn overwrite(
                 at: now_millis(),
             };
             state.remote.pushes.lock().insert(branch.clone(), failed);
-            Envelope::refused(Refusal::conflict(format!(
+            Err(Refusal::conflict(format!(
                 "{branch} on the remote has moved again since it was shown: look at it again before overwriting it"
             )))
         }
-        Err(e) => Envelope::refused(e),
     }
 }
 
@@ -146,14 +141,14 @@ pub(crate) struct RemoteSettingsDto {
 }
 
 /// Returns the remote as set, or the Git remote form's defaults when none is set.
-fn answer(state: &AppState, remote: Result<Option<Remote>, Refusal>) -> Envelope<RemoteSettings> {
-    let shown = remote.map(|remote| RemoteSettingsDto {
+fn answer(state: &AppState, remote: Option<Remote>) -> Envelope<RemoteSettings> {
+    let shown = RemoteSettingsDto {
         token_set: remote.as_ref().is_some_and(|r| r.token.is_some()),
         remote: remote.unwrap_or_default(),
         min_poll_seconds: MIN_POLL.as_secs(),
         max_poll_seconds: MAX_POLL.as_secs(),
         sync: state.remote.state(),
-    });
+    };
     Envelope::settings(shown, None)
 }
 
@@ -172,9 +167,9 @@ pub(crate) struct PutRemoteSettings {
 }
 
 /// `GET /api/settings/git-remote`.
-pub(crate) async fn get_settings(State(state): State<AppState>) -> Envelope<RemoteSettings> {
-    let read = run_store(state.store.clone(), configured).await.map_err(Refusal::from);
-    answer(&state, read)
+pub(crate) async fn get_settings(State(state): State<AppState>) -> Result<Envelope<RemoteSettings>, Refusal> {
+    let read = run_store(state.store.clone(), configured).await?;
+    Ok(answer(&state, read))
 }
 
 /// `PUT /api/settings/git-remote`. Recorded with who set it, in the transaction that sets it. The remote's
@@ -183,7 +178,7 @@ pub(crate) async fn put_settings(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Json(request): Json<PutRemoteSettings>,
-) -> Envelope<RemoteSettings> {
+) -> Result<Envelope<RemoteSettings>, Refusal> {
     let actor = actor.map(|a| a.0).unwrap_or_else(Actor::system);
     let remote = Remote {
         url: request.url.trim().to_string(),
@@ -192,59 +187,49 @@ pub(crate) async fn put_settings(
         poll: Duration::from_secs(request.poll_seconds),
         approve_pushes: request.approve_pushes,
     };
-    if !remote.url.is_empty()
-        && let Err(e) = check_url(&remote.url, true)
-    {
-        return answer(&state, Err(Refusal::invalid(e)));
+    if !remote.url.is_empty() {
+        check_url(&remote.url, true).map_err(Refusal::invalid)?;
     }
     if remote
         .fetch_every()
         .is_some_and(|poll| !(MIN_POLL..=MAX_POLL).contains(&poll))
     {
-        return answer(
-            &state,
-            Err(Refusal::invalid(format!(
-                "the remote is fetched every {} to {} seconds, or 0 for Sync now only",
-                MIN_POLL.as_secs(),
-                MAX_POLL.as_secs()
-            ))),
-        );
+        return Err(Refusal::invalid(format!(
+            "the remote is fetched every {} to {} seconds, or 0 for Sync now only",
+            MIN_POLL.as_secs(),
+            MAX_POLL.as_secs()
+        )));
     }
     let event = crate::leader::accounts::event_for(&actor, "git-remote-change", &remote.url, "ok");
     // After any sync or push in flight, so what it did is never recorded against a remote it was not about.
     let _turn = state.remote.turn.lock().await;
     let _pushing = state.remote.pushing.lock().await;
-    let written = run_store(state.store.clone(), move |s| {
+    let (moved, remote) = run_store(state.store.clone(), move |s| {
         let moved = remote.url != <Remote as StoredSettings>::read(s)?.url;
         let mut entries = vec![remote.entry()];
         entries.extend(SecretSave::sent(request.token, moved).entry(s, TOKEN_KEY)?);
         s.put_settings(&entries, Some(&event))?;
         Ok((moved, configured(s)?))
     })
-    .await
-    .map_err(Refusal::from);
-    if let Ok((moved, _)) = &written {
-        if *moved {
-            forget(&state).await;
-        }
-        state.remote.settings_changed.notify_one();
+    .await?;
+    if moved {
+        forget(&state).await;
     }
-    answer(&state, written.map(|(_, remote)| remote))
+    state.remote.settings_changed.notify_one();
+    Ok(answer(&state, remote))
 }
 
 /// `POST /api/settings/git-remote/sync`: fetch and follow now, without waiting for the timer.
 pub(crate) async fn post_sync(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
-) -> Envelope<RemoteSettings> {
+) -> Result<Envelope<RemoteSettings>, Refusal> {
     // A sync that moves nothing signs nothing, so who asked for it is recorded here.
     let actor = actor.map_or_else(Actor::system, |a| a.0);
     let event = crate::leader::accounts::event_for(&actor, "git-sync", "", "ok");
     let syncing = state.clone();
     let sync = async move { sync_now(&syncing).await };
-    if let Err(e) = crate::leader::accounts::audited(state.store.clone(), sync, move |_| Some(event)).await {
-        return answer(&state, Err(e));
-    }
+    crate::leader::accounts::audited(state.store.clone(), sync, move |_| Some(event)).await?;
     get_settings(State(state)).await
 }
 

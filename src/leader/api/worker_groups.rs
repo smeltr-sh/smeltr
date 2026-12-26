@@ -20,7 +20,7 @@ use crate::config_file::{self, FileConfig, FileSet};
 use crate::leader::access::{Access, Level};
 use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::store::Actor;
-use crate::leader::{AppState, blocking, blocking_answer, git, tree};
+use crate::leader::{AppState, blocking, git, tree};
 use crate::startup_config::leader_data_dir;
 
 use crate::leader::envelope::{Empty, Envelope, Refusal};
@@ -120,7 +120,7 @@ pub(crate) struct WorkerGroupOut {
     pub hue: Option<u16>,
 }
 
-#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WorkerGroups {
     groups: Vec<WorkerGroupOut>,
@@ -253,9 +253,9 @@ async fn list_worker_groups(
     axum::extract::State(state): axum::extract::State<AppState>,
     Extension(access): Extension<Access>,
     Query(q): Query<WorkerGroupQuery>,
-) -> Envelope<WorkerGroups> {
+) -> Result<Envelope<WorkerGroups>, Refusal> {
     let store = state.store.clone();
-    let answer = blocking(move || {
+    let (groups, commit, shared_hue) = blocking(move || {
         let repo = repo_at(&leader_data_dir()).map_err(Refusal::internal)?;
         let (groups, commit) = listed(&repo, &q, store.as_ref())?;
         // Best-effort: `shared`'s hue is a courtesy on top of the listing, and a store hiccup here should not
@@ -266,15 +266,12 @@ async fn list_worker_groups(
             .and_then(|m| m.get(config_file::SHARED_DIR).copied());
         Ok::<_, Refusal>((groups, commit, shared_hue))
     })
-    .await;
-    match answer {
-        Ok((groups, commit, shared_hue)) => Envelope::ok(WorkerGroups {
-            groups: held(groups, &access),
-            shared_hue,
-            commit,
-        }),
-        Err(e) => Envelope::refused(e),
-    }
+    .await?;
+    Ok(Envelope::ok(WorkerGroups {
+        groups: held(groups, &access),
+        shared_hue,
+        commit,
+    }))
 }
 
 /// The groups `access` holds, so a group the person cannot see is not named to them either.
@@ -379,7 +376,7 @@ fn create_group_in(
     req: CreateWorkerGroupRequest,
     store: &crate::leader::store::Store,
     author: &Actor,
-) -> Envelope<Save> {
+) -> Result<Envelope<Save>, Refusal> {
     // Read before the write: a hue is picked against the groups that already exist, so a new one is distinct from
     // every one of them rather than distinct from a guess.
     let taken: Vec<u16> = store
@@ -388,43 +385,37 @@ fn create_group_in(
         .unwrap_or_default();
 
     if !config_file::is_safe_group_name(&req.name) {
-        return Envelope::refused(Refusal::invalid(config_file::unsafe_group_name(&req.name)));
+        return Err(Refusal::invalid(config_file::unsafe_group_name(&req.name)));
     }
 
     let writing = match Writing::open_in(data_dir, branch, base, &req.id) {
         Ok(w) => w,
         Err(e) => return Save::refused(e),
     };
-    match tree::has_group(writing.repo(), &writing.parent, &req.id) {
-        Ok(false) => {}
-        Ok(true) => return Envelope::refused(Refusal::conflict(format!("worker group {:?} already exists", req.id))),
-        Err(e) => return Envelope::refused(e),
+    match tree::has_group(writing.repo(), &writing.parent, &req.id)? {
+        false => {}
+        true => return Err(Refusal::conflict(format!("worker group {:?} already exists", req.id))),
     }
 
-    let hue = match req.hue.map_or_else(|| Ok(next_hue(&taken)), on_the_wheel) {
-        Ok(hue) => hue,
-        Err(e) => return Envelope::refused(e),
-    };
+    let hue = req.hue.map_or_else(|| Ok(next_hue(&taken)), on_the_wheel)?;
     let edit = git::FileEdit {
         path: "system.json".to_string(),
         content: Some(group_manifest(Some(req.name))),
     };
-    match writing.commit(vec![edit], &format!("create worker group {}", req.id), author) {
-        Ok(commit) => {
-            // Best-effort, same as the seeded group's own color: the group exists once the manifest commits, and
-            // a store hiccup here is a color to pick again, not a failed create.
-            if let Err(e) = store.set_group_hue(&req.id, hue, None) {
-                tracing::warn!(
-                    name: "created_group_color_unrecorded", target: "deploy",
-                    subject = %req.id,
-                    error = %e,
-                    "a worker group has no color recorded"
-                );
-            }
-            Save::done(commit)
-        }
-        Err(e) => Save::refused(e),
+    let written = writing.commit(vec![edit], &format!("create worker group {}", req.id), author);
+    // Best-effort, same as the seeded group's own color: the group exists once the manifest commits, and a store
+    // hiccup here is a color to pick again, not a failed create.
+    if written.is_ok()
+        && let Err(e) = store.set_group_hue(&req.id, hue, None)
+    {
+        tracing::warn!(
+            name: "created_group_color_unrecorded", target: "deploy",
+            subject = %req.id,
+            error = %e,
+            "a worker group has no color recorded"
+        );
     }
+    Save::answer(written, &[])
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -445,9 +436,9 @@ fn update_group_in(
     id: &str,
     req: UpdateWorkerGroupRequest,
     author: &Actor,
-) -> Envelope<Save> {
+) -> Result<Envelope<Save>, Refusal> {
     if !config_file::is_safe_group_name(&req.name) {
-        return Envelope::refused(Refusal::invalid(config_file::unsafe_group_name(&req.name)));
+        return Err(Refusal::invalid(config_file::unsafe_group_name(&req.name)));
     }
 
     let writing = match Writing::open_in(data_dir, branch, base, id).and_then(Writing::of_existing_area) {
@@ -458,13 +449,13 @@ fn update_group_in(
         Ok(Some(bytes)) => match serde_json::from_slice::<FileConfig>(&bytes) {
             Ok(file) => file,
             Err(e) => {
-                return Envelope::refused(Refusal::internal(format!(
+                return Err(Refusal::internal(format!(
                     "worker group {id:?} has an unreadable manifest: {e}"
                 )));
             }
         },
         Ok(None) => new_manifest(None),
-        Err(e) => return Envelope::refused(Refusal::internal(e.to_string())),
+        Err(e) => return Err(Refusal::internal(e.to_string())),
     };
 
     let amended = FileConfig {
@@ -475,10 +466,7 @@ fn update_group_in(
         path: "system.json".to_string(),
         content: Some(config_file::manifest_bytes(&amended, writing.read().files_at)),
     };
-    match writing.commit(vec![edit], &format!("worker group {id}"), author) {
-        Ok(commit) => Save::done(commit),
-        Err(e) => Save::refused(e),
-    }
+    Save::answer(writing.commit(vec![edit], &format!("worker group {id}"), author), &[])
 }
 
 // -- DELETE /api/worker-groups/{id} ------------------------------------------
@@ -488,21 +476,22 @@ fn update_group_in(
 /// brings the group back. It does not touch workers. Once it deploys, one still heartbeating under `id` has nothing
 /// to run, so it stops every pipeline and idles under a `groupNotDeployed` warning until someone moves it to another
 /// group or shuts it down (docs/status.md, "Deleting a group does not look at its workers").
-fn delete_group_in(data_dir: &Path, branch: &str, base: Option<&str>, id: &str, author: &Actor) -> Envelope<Save> {
+fn delete_group_in(
+    data_dir: &Path,
+    branch: &str,
+    base: Option<&str>,
+    id: &str,
+    author: &Actor,
+) -> Result<Envelope<Save>, Refusal> {
     // `Writing::open_in` accepts any scope a config write may target, `shared` included -- it is not itself a
     // group, so `id` is checked against the narrower rule before anything opens, the same rule a group's own
     // subtree path is built from.
-    if let Err(e) = config_file::group_subtree(id) {
-        return Envelope::refused(Refusal::invalid(e));
-    }
+    config_file::group_subtree(id).map_err(Refusal::invalid)?;
     let writing = match Writing::open_in(data_dir, branch, base, id).and_then(Writing::of_existing_area) {
         Ok(w) => w,
         Err(e) => return Save::refused(e),
     };
-    match writing.remove_scope(&format!("delete worker group {id}"), author) {
-        Ok(commit) => Save::done(commit),
-        Err(e) => Save::refused(e),
-    }
+    Save::answer(writing.remove_scope(&format!("delete worker group {id}"), author), &[])
 }
 
 async fn delete_worker_group(
@@ -510,9 +499,9 @@ async fn delete_worker_group(
     axum::extract::Path(id): axum::extract::Path<String>,
     Query(q): Query<BranchQuery>,
     BaseCommit(base): BaseCommit,
-) -> Envelope<Save> {
+) -> Result<Envelope<Save>, Refusal> {
     let branch = q.name().to_string();
-    blocking_answer(move || delete_group_in(&leader_data_dir(), &branch, base.as_deref(), &id, &actor)).await
+    blocking(move || delete_group_in(&leader_data_dir(), &branch, base.as_deref(), &id, &actor)).await
 }
 
 // -- PUT /api/worker-groups/{id}/hue -----------------------------------------
@@ -554,14 +543,14 @@ async fn set_group_hue(
     Extension(actor): Extension<Actor>,
     axum::extract::Path(id): axum::extract::Path<String>,
     Json(req): Json<SetGroupHueRequest>,
-) -> Envelope {
+) -> Result<Envelope, Refusal> {
     let store = state.store.clone();
     let event = crate::leader::accounts::event_for(&actor, "group-hue", &format!("{id}: {}", req.hue), "ok");
     let set = blocking(move || -> Result<(), Refusal> {
         takes_a_color(&leader_data_dir(), &id)?;
         Ok(store.set_group_hue(&id, on_the_wheel(req.hue)?, Some(&event))?)
     });
-    set.await.map(|()| Empty).into()
+    set.await.map(|()| Empty).map(Envelope::ok)
 }
 
 async fn update_worker_group(
@@ -570,9 +559,9 @@ async fn update_worker_group(
     Query(q): Query<BranchQuery>,
     BaseCommit(base): BaseCommit,
     Json(req): Json<UpdateWorkerGroupRequest>,
-) -> Envelope<Save> {
+) -> Result<Envelope<Save>, Refusal> {
     let branch = q.name().to_string();
-    blocking_answer(move || update_group_in(&leader_data_dir(), &branch, base.as_deref(), &id, req, &actor)).await
+    blocking(move || update_group_in(&leader_data_dir(), &branch, base.as_deref(), &id, req, &actor)).await
 }
 
 async fn create_worker_group(
@@ -581,10 +570,10 @@ async fn create_worker_group(
     Query(q): Query<BranchQuery>,
     BaseCommit(base): BaseCommit,
     Json(req): Json<CreateWorkerGroupRequest>,
-) -> Envelope<Save> {
+) -> Result<Envelope<Save>, Refusal> {
     let branch = q.name().to_string();
     let store = state.store.clone();
-    blocking_answer(move || {
+    blocking(move || {
         create_group_in(
             &leader_data_dir(),
             &branch,
@@ -724,7 +713,7 @@ mod tests {
     fn a_new_group_is_given_the_first_default_hue() {
         let data = temp_dir("hue-first");
         let store = test_store("hue-first");
-        create_group_in(&data, "work", None, request("west", "West"), &store, &Actor::system());
+        create_group_in(&data, "work", None, request("west", "West"), &store, &Actor::system()).unwrap();
         assert_eq!(hue_of(&data, "work", "west", &store), Some(DEFAULT_HUES[0]));
     }
 
@@ -735,7 +724,7 @@ mod tests {
         let store = test_store("hue-distinct");
         let ids: Vec<String> = (0..DEFAULT_HUES.len()).map(|i| format!("group-{i}")).collect();
         for id in &ids {
-            create_group_in(&data, "work", None, request(id, id), &store, &Actor::system());
+            create_group_in(&data, "work", None, request(id, id), &store, &Actor::system()).unwrap();
         }
         let hues: BTreeSet<u16> = ids.iter().filter_map(|id| hue_of(&data, "work", id, &store)).collect();
         assert_eq!(
@@ -766,7 +755,8 @@ mod tests {
             request_hued("west", "West", 42),
             &store,
             &Actor::system(),
-        );
+        )
+        .unwrap();
         assert_eq!(hue_of(&data, "work", "west", &store), Some(42));
     }
 
@@ -874,7 +864,7 @@ mod tests {
         )
         .unwrap();
 
-        update_group_in(&data, "work", None, "west", update("West Renamed"), &Actor::system());
+        update_group_in(&data, "work", None, "west", update("West Renamed"), &Actor::system()).unwrap();
 
         let head = git::branch_tip(&repo, "work").unwrap();
         let after = group_manifest_at(&repo, &head, "west").expect("the manifest is still readable");
@@ -974,7 +964,7 @@ mod tests {
     fn creating_a_group_writes_its_manifest_and_it_lists_as_pending() {
         let data = temp_dir("create-lists-pending");
         let store = test_store("create-lists-pending");
-        let response = create_group_in(&data, "work", None, request("west", "West"), &store, &Actor::system());
+        let response = create_group_in(&data, "work", None, request("west", "West"), &store, &Actor::system()).unwrap();
         assert!(response.succeeded(), "{:?}", response.errors);
 
         let groups = list_groups_in(&data, "work", &store).unwrap();
@@ -988,7 +978,7 @@ mod tests {
     fn a_second_create_with_the_same_id_is_refused() {
         let data = temp_dir("create-twice");
         let store = test_store("create-twice");
-        let first = create_group_in(&data, "work", None, request("west", "West"), &store, &Actor::system());
+        let first = create_group_in(&data, "work", None, request("west", "West"), &store, &Actor::system()).unwrap();
         assert!(first.succeeded());
 
         let second = create_group_in(
@@ -998,8 +988,8 @@ mod tests {
             request("west", "West Again"),
             &store,
             &Actor::system(),
-        );
-        assert!(!second.succeeded());
+        )
+        .unwrap_err();
         assert!(
             format!("{:?}", second.errors[0]).contains("west"),
             "{:?}",
@@ -1012,8 +1002,10 @@ mod tests {
         let data = temp_dir("create-unsafe-id");
         let store = test_store("create-unsafe-id");
         for id in ["../../ESCAPED", "a/b", ".hidden"] {
-            let response = create_group_in(&data, "work", None, request(id, "Bad"), &store, &Actor::system());
-            assert!(!response.succeeded(), "group id {id:?} must be refused");
+            assert!(
+                create_group_in(&data, "work", None, request(id, "Bad"), &store, &Actor::system()).is_err(),
+                "group id {id:?} must be refused"
+            );
         }
     }
 
@@ -1025,13 +1017,19 @@ mod tests {
         let store = test_store("blank-group-name");
 
         for blank in ["", "   "] {
-            let response = create_group_in(&data, "work", None, request("west", blank), &store, &Actor::system());
-            assert!(!response.succeeded(), "name {blank:?} must be refused");
+            assert!(
+                create_group_in(&data, "work", None, request("west", blank), &store, &Actor::system()).is_err(),
+                "name {blank:?} must be refused"
+            );
         }
 
-        assert!(create_group_in(&data, "work", None, request("west", "West"), &store, &Actor::system()).succeeded());
         assert!(
-            !update_group_in(&data, "work", None, "west", update("  "), &Actor::system()).succeeded(),
+            create_group_in(&data, "work", None, request("west", "West"), &store, &Actor::system())
+                .unwrap()
+                .succeeded()
+        );
+        assert!(
+            update_group_in(&data, "work", None, "west", update("  "), &Actor::system()).is_err(),
             "a rename to blank is refused"
         );
 
@@ -1062,16 +1060,16 @@ mod tests {
         let data = temp_dir("renamed-on-branch");
         let store = test_store("renamed-on-branch");
         deploy_to_main(&data, "east", "East");
-        let renamed = create_group_in(
-            &data,
-            "work",
-            None,
-            request("east", "East Again"),
-            &store,
-            &Actor::system(),
-        );
         assert!(
-            !renamed.succeeded(),
+            create_group_in(
+                &data,
+                "work",
+                None,
+                request("east", "East Again"),
+                &store,
+                &Actor::system(),
+            )
+            .is_err(),
             "the id is taken -- renaming edits the manifest instead of recreating it"
         );
 
@@ -1124,9 +1122,13 @@ mod tests {
     fn deleting_a_group_created_on_the_branch_removes_it_from_the_branchs_listing() {
         let data = temp_dir("delete-undeployed");
         let store = test_store("delete-undeployed");
-        assert!(create_group_in(&data, "work", None, request("west", "West"), &store, &Actor::system()).succeeded());
+        assert!(
+            create_group_in(&data, "work", None, request("west", "West"), &store, &Actor::system())
+                .unwrap()
+                .succeeded()
+        );
 
-        let deleted = delete_group_in(&data, "work", None, "west", &Actor::system());
+        let deleted = delete_group_in(&data, "work", None, "west", &Actor::system()).unwrap();
         assert!(deleted.succeeded(), "{:?}", deleted.errors);
 
         assert!(list_groups_in(&data, "work", &store).unwrap().is_empty());
@@ -1136,7 +1138,11 @@ mod tests {
     fn deleting_a_group_removes_every_file_its_subtree_holds() {
         let data = temp_dir("delete-full-subtree");
         let store = test_store("delete-full-subtree");
-        assert!(create_group_in(&data, "work", None, request("west", "West"), &store, &Actor::system()).succeeded());
+        assert!(
+            create_group_in(&data, "work", None, request("west", "West"), &store, &Actor::system())
+                .unwrap()
+                .succeeded()
+        );
 
         // A pipeline, next to the manifest `create_group_in` wrote. The part of a group's bundle a delete must
         // reach without being told each path by name.
@@ -1157,7 +1163,7 @@ mod tests {
         )
         .unwrap();
 
-        let deleted = delete_group_in(&data, "work", None, "west", &Actor::system());
+        let deleted = delete_group_in(&data, "work", None, "west", &Actor::system()).unwrap();
         assert!(deleted.succeeded(), "{:?}", deleted.errors);
 
         let head = git::branch_tip(&repo, "work").unwrap();
@@ -1170,8 +1176,7 @@ mod tests {
     #[test]
     fn deleting_a_group_that_does_not_exist_is_refused() {
         let data = temp_dir("delete-missing");
-        let deleted = delete_group_in(&data, "work", None, "nowhere", &Actor::system());
-        assert!(!deleted.succeeded());
+        assert!(delete_group_in(&data, "work", None, "nowhere", &Actor::system()).is_err());
     }
 
     /// `Writing::open_in` accepts `shared` as a scope -- it is a real subtree writes target -- so a delete has to
@@ -1180,8 +1185,7 @@ mod tests {
     #[test]
     fn deleting_the_shared_scope_is_refused() {
         let data = temp_dir("delete-shared");
-        let deleted = delete_group_in(&data, "work", None, config_file::SHARED_DIR, &Actor::system());
-        assert!(!deleted.succeeded());
+        assert!(delete_group_in(&data, "work", None, config_file::SHARED_DIR, &Actor::system()).is_err());
     }
 
     /// `delete_group_in` and the branch-scoped listing together: a real delete of a deployed
@@ -1192,7 +1196,7 @@ mod tests {
         let store = test_store("delete-deployed");
         deploy_to_main(&data, "east", "East");
 
-        let deleted = delete_group_in(&data, "work", None, "east", &Actor::system());
+        let deleted = delete_group_in(&data, "work", None, "east", &Actor::system()).unwrap();
         assert!(deleted.succeeded(), "{:?}", deleted.errors);
 
         assert!(list_groups_in(&data, "work", &store).unwrap().is_empty());
@@ -1249,13 +1253,12 @@ mod tests {
             .map(|g| g.id)
             .collect();
         assert_eq!(ids, ["east"]);
-        let again = create_group_in(&data, branch, None, request("east", "East"), &store, &Actor::system());
         assert!(
-            !again.succeeded(),
+            create_group_in(&data, branch, None, request("east", "East"), &store, &Actor::system()).is_err(),
             "an id whose directory holds a file was created again"
         );
 
-        let deleted = delete_group_in(&data, branch, None, "east", &Actor::system());
+        let deleted = delete_group_in(&data, branch, None, "east", &Actor::system()).unwrap();
         assert!(deleted.succeeded(), "{:?}", deleted.errors);
         assert!(list_groups_in(&data, branch, &store).unwrap().is_empty());
     }
@@ -1270,7 +1273,7 @@ mod tests {
         let rename = UpdateWorkerGroupRequest {
             name: "Eastern".to_string(),
         };
-        let renamed = update_group_in(&data, branch, None, "east", rename, &Actor::system());
+        let renamed = update_group_in(&data, branch, None, "east", rename, &Actor::system()).unwrap();
         assert!(renamed.succeeded(), "{:?}", renamed.errors);
         let names: Vec<String> = list_groups_in(&data, branch, &store)
             .unwrap()
@@ -1296,7 +1299,7 @@ mod tests {
         let rename = UpdateWorkerGroupRequest {
             name: "Western".to_string(),
         };
-        let renamed = update_group_in(&data, "work", None, "west", rename, &Actor::system());
+        let renamed = update_group_in(&data, "work", None, "west", rename, &Actor::system()).unwrap();
         assert!(renamed.succeeded(), "{:?}", renamed.errors);
         let after = Writing::open_in(&data, "work", None, "west").unwrap().read();
         assert_eq!(after.file.name.as_deref(), Some("Western"));
@@ -1311,7 +1314,11 @@ mod tests {
         let data = temp_dir("stale-branch");
         let store = test_store("stale-branch");
         deploy_to_main(&data, "west", "West");
-        assert!(create_group_in(&data, "work", None, request("north", "North"), &store, &Actor::system()).succeeded());
+        assert!(
+            create_group_in(&data, "work", None, request("north", "North"), &store, &Actor::system())
+                .unwrap()
+                .succeeded()
+        );
 
         // `main` moves again, after `work` already forked from it.
         deploy_to_main(&data, "south", "South");
@@ -1343,7 +1350,11 @@ mod tests {
     fn resolve_branch_commit_reads_the_branchs_own_tip_once_it_exists() {
         let data = temp_dir("resolve-commit-own-tip");
         let store = test_store("resolve-commit-own-tip");
-        assert!(create_group_in(&data, "work", None, request("west", "West"), &store, &Actor::system()).succeeded());
+        assert!(
+            create_group_in(&data, "work", None, request("west", "West"), &store, &Actor::system())
+                .unwrap()
+                .succeeded()
+        );
         let repo = repo_at(&data).unwrap();
         let tip = git::branch_tip(&repo, "work").unwrap();
         assert_eq!(resolve_branch_commit(&repo, "work").unwrap(), tip);

@@ -185,7 +185,7 @@ pub(crate) async fn create_secret(
     State(state): State<AppState>,
     actor: Option<axum::Extension<store::Actor>>,
     Json(req): Json<CreateSecretRequest>,
-) -> Envelope {
+) -> Result<Envelope, Refusal> {
     let event = accounts::event_for(&asked_by(actor), "secret-create", &req.name, "ok");
     let result = run_store(state.store, move |s| {
         s.create_secret(
@@ -197,14 +197,12 @@ pub(crate) async fn create_secret(
         )
     })
     .await;
-    match result {
-        Ok(()) => Envelope::done(),
-        Err(e) => Envelope::refused(e),
-    }
+    result?;
+    Ok(Envelope::done())
 }
 
 /// Where the secrets encryption key stands, as the Secrets page shows it.
-#[derive(serde::Serialize, Default, schemars::JsonSchema)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct EncryptionKeyOut {
     /// `absent`, `held`, `missing` or `mismatched` (`store::KeyState`).
@@ -265,32 +263,29 @@ impl EncryptionKeyOut {
     }
 }
 
-async fn encryption_key(State(state): State<AppState>) -> Envelope<EncryptionKeyOut> {
-    run_store(state.store, |s| {
+async fn encryption_key(State(state): State<AppState>) -> Result<Envelope<EncryptionKeyOut>, Refusal> {
+    let standing = run_store(state.store, |s| {
         Ok(EncryptionKeyOut::new(
             s.key_standing()?,
             &Vec::<alerts::Channel>::read(s)?,
         ))
-    })
-    .await
-    .into()
+    });
+    Ok(Envelope::ok(standing.await?))
 }
 
 pub(crate) async fn regenerate_encryption_key(
     State(state): State<AppState>,
     // Inserted by the operator gate: who regenerated it is what its security event says.
     axum::Extension(actor): axum::Extension<store::Actor>,
-) -> Envelope<EncryptionKeyOut> {
+) -> Result<Envelope<EncryptionKeyOut>, Refusal> {
     let event = accounts::event_for(&actor, "key-regenerate", "", "ok");
     let regenerated = run_store(state.store, move |s| {
         let channels = Vec::<alerts::Channel>::read(s)?;
         Ok(EncryptionKeyOut::new(s.regenerate_key(&event)?, &channels))
     })
-    .await;
-    if regenerated.is_ok() {
-        RENEW_NOW.notify_one();
-    }
-    regenerated.into()
+    .await?;
+    RENEW_NOW.notify_one();
+    Ok(Envelope::ok(regenerated))
 }
 
 /// Stores a new value and forgets what retention no longer keeps.
@@ -302,11 +297,9 @@ pub(crate) async fn store_secret_value(
     actor: Option<axum::Extension<store::Actor>>,
     Path(name): Path<String>,
     Json(req): Json<SecretValueRequest>,
-) -> Envelope {
-    match not_a_certificate(&state, &name).await {
-        Ok(()) => store_value(state, &asked_by(actor), name, req.value, None).await,
-        Err(e) => Envelope::refused(e),
-    }
+) -> Result<Envelope, Refusal> {
+    not_a_certificate(&state, &name).await?;
+    store_value(state, &asked_by(actor), name, req.value, None).await
 }
 
 /// Deleting a credential the fleet runs, or would run once released, would strand the groups that use it, with no way
@@ -317,37 +310,33 @@ pub(crate) async fn delete_secret(
     State(state): State<AppState>,
     actor: Option<axum::Extension<store::Actor>>,
     Path(name): Path<String>,
-) -> Envelope {
+) -> Result<Envelope, Refusal> {
     let event = accounts::event_for(&asked_by(actor), "secret-delete", &name, "ok");
     if name == tls::OWN_ENTRY {
-        return Envelope::refused(Refusal::conflict(format!(
+        return Err(Refusal::conflict(format!(
             "this leader renews the certificate {name:?} on its own, so it cannot be deleted"
         )));
     }
     match served_names(&tls::dir_of(&state.data_dir)) {
         Ok(served) if served.contains(&name) => {
-            return Envelope::refused(Refusal::conflict(format!(
+            return Err(Refusal::conflict(format!(
                 "the leader serves {name:?}; choose another certificate under Admin → System → Leader certificate \
                  first"
             )));
         }
         Ok(_) => {}
-        Err(e) => return Envelope::refused(Refusal::internal(e)),
+        Err(e) => return Err(Refusal::internal(e)),
     }
-    let users = match users_of(&state, &name).await {
-        Ok(users) => users,
-        Err(e) => return Envelope::refused(Refusal::internal(e)),
-    };
+    let users = users_of(&state, &name).await.map_err(Refusal::internal)?;
     if !users.is_empty() {
-        return Envelope::refused(Refusal::conflict(format!(
+        return Err(Refusal::conflict(format!(
             "{name:?} is named by the deployed bundle or by main's head; take the reference out first, or the \
              workers that run it lose a credential they cannot get back"
         )));
     }
-    match run_store(state.store, move |s| s.delete_secret(&name, Some(&event))).await {
-        Ok(true) => Envelope::done(),
-        Ok(false) => Envelope::refused(Refusal::not_found("no such secret")),
-        Err(e) => Envelope::refused(e),
+    match run_store(state.store, move |s| s.delete_secret(&name, Some(&event))).await? {
+        true => Ok(Envelope::done()),
+        false => Err(Refusal::not_found("no such secret")),
     }
 }
 
@@ -410,7 +399,7 @@ pub(crate) struct PointSecretRequest {
     pub(crate) branch: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PointedSecret {
     pub(crate) commit: Option<String>,
@@ -434,7 +423,7 @@ pub(crate) async fn point_secret(
     axum::Extension(actor): axum::Extension<store::Actor>,
     Path(name): Path<String>,
     Json(req): Json<PointSecretRequest>,
-) -> Envelope<PointedSecret> {
+) -> Result<Envelope<PointedSecret>, Refusal> {
     let held = {
         let wanted = name.clone();
         let version = req.version;
@@ -446,14 +435,13 @@ pub(crate) async fn point_secret(
         .await
     };
     // Never write a reference to a value the leader cannot produce: that is a bundle the fleet would refuse.
-    match held {
-        Ok(true) => {}
-        Ok(false) => return Envelope::refused(Refusal::not_found(format!("{name:?} has no version {}", req.version))),
-        Err(e) => return Envelope::refused(e),
+    match held? {
+        true => {}
+        false => return Err(Refusal::not_found(format!("{name:?} has no version {}", req.version))),
     }
 
     let data_dir = state.data_dir.clone();
-    let drafted = blocking(move || {
+    let (done, opened_change) = blocking(move || {
         let done = point_secret_references(&data_dir, &req.branch, &name, req.version, &actor)?;
         // Nothing moved, so there is no change to open.
         if done.commit.is_none() {
@@ -473,18 +461,14 @@ pub(crate) async fn point_secret(
         }
         Ok::<_, Refusal>((done, !already_open))
     })
-    .await;
-
-    match drafted {
-        Ok((done, opened_change)) => Envelope::ok(PointedSecret {
-            commit: done.commit,
-            files: done.files,
-            groups: done.groups,
-            references: done.references,
-            opened_change,
-        }),
-        Err(e) => Envelope::refused(e),
-    }
+    .await?;
+    Ok(Envelope::ok(PointedSecret {
+        commit: done.commit,
+        files: done.files,
+        groups: done.groups,
+        references: done.references,
+        opened_change,
+    }))
 }
 
 /// Forgets one version on purpose -- what answers a leak, rather than waiting for retention to reach it.
@@ -495,21 +479,20 @@ pub(crate) async fn forget_secret_version(
     State(state): State<AppState>,
     actor: Option<axum::Extension<store::Actor>>,
     Path((name, version)): Path<(String, i64)>,
-) -> Envelope {
+) -> Result<Envelope, Refusal> {
     let target = format!("{name} version {version}");
     let event = accounts::event_for(&asked_by(actor), "secret-version-forget", &target, "ok");
     if name == tls::OWN_ENTRY {
         // Its newest is what a switch back serves, and what the socket presents when the chosen entry cannot be.
         let store = state.store.clone();
-        match run_store(store, |s| certificate_versions(s).map_err(store::StoreError::failed)).await {
-            Ok(newest) if newest.get(tls::OWN_ENTRY) == Some(&version) => {
-                return Envelope::refused(Refusal::conflict(format!(
+        match run_store(store, |s| certificate_versions(s).map_err(store::StoreError::failed)).await? {
+            newest if newest.get(tls::OWN_ENTRY) == Some(&version) => {
+                return Err(Refusal::conflict(format!(
                     "this leader keeps the newest version of its own certificate {name:?}, so v{version} cannot be \
                      forgotten"
                 )));
             }
-            Ok(_) => {}
-            Err(e) => return Envelope::refused(e),
+            _ => {}
         }
     }
     match served_entries(&tls::dir_of(&state.data_dir)) {
@@ -518,30 +501,26 @@ pub(crate) async fn forget_secret_version(
                 .iter()
                 .any(|entry| entry.name == name && entry.version == version) =>
         {
-            return Envelope::refused(Refusal::conflict(format!(
+            return Err(Refusal::conflict(format!(
                 "the leader serves {name:?} v{version}; choose another certificate under Admin → System → Leader \
                  certificate first"
             )));
         }
         Ok(_) => {}
-        Err(e) => return Envelope::refused(Refusal::internal(e)),
+        Err(e) => return Err(Refusal::internal(e)),
     }
-    let users = match users_of(&state, &name).await {
-        Ok(users) => users,
-        Err(e) => return Envelope::refused(Refusal::internal(e)),
-    };
+    let users = users_of(&state, &name).await.map_err(Refusal::internal)?;
     if users.iter().any(|(_, v)| *v == version) {
-        return Envelope::refused(Refusal::conflict(format!(
+        return Err(Refusal::conflict(format!(
             "{name:?} v{version} is named by the deployed bundle or by main's head; point it at another version first"
         )));
     }
     match run_store(state.store, move |s| {
         s.delete_secret_version(&name, version, Some(&event))
     })
-    .await
+    .await?
     {
-        Ok(true) => Envelope::done(),
-        Ok(false) => Envelope::refused(Refusal::not_found("no such version")),
-        Err(e) => Envelope::refused(e),
+        true => Ok(Envelope::done()),
+        false => Err(Refusal::not_found("no such version")),
     }
 }

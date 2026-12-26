@@ -85,7 +85,7 @@
   const readRoster = () => Promise.all([listWorkerGroups(true), listWorkers()]);
 
   function adoptRoster([g, roster]: Awaited<ReturnType<typeof readRoster>>) {
-    groups = g.groups;
+    groups = g.ok ? g.groups : [];
     sharedHue = g.ok ? (g.sharedHue ?? null) : null;
     workerRows = rowsOf(roster.workers);
   }

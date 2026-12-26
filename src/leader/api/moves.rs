@@ -16,7 +16,7 @@ use crate::leader::envelope::{ApiError, Envelope, Refusal};
 use crate::leader::store::Actor;
 
 use crate::leader::api;
-use crate::leader::api::config::{Addressed, NotWritten, Writing};
+use crate::leader::api::config::{Addressed, Writing};
 use crate::leader::api::import::scope_objects;
 
 pub(crate) fn routes() -> Routes<AppState> {
@@ -70,7 +70,7 @@ pub struct MoveAsk {
 
 /// Each object the move lists, what the ticks leave broken, the commit both areas were read at, and once written,
 /// the commit the move made.
-#[derive(Default, Debug, serde::Serialize, schemars::JsonSchema)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct MoveAnswer {
     pub(crate) rows: Vec<MoveRow>,
@@ -88,7 +88,7 @@ async fn move_objects(
     access: Extension<crate::leader::access::Access>,
     at: Addressed,
     ask: Json<MoveAsk>,
-) -> Envelope<MoveAnswer> {
+) -> Result<Envelope<MoveAnswer>, Refusal> {
     asked(actor, access, at, ask, Go::Write).await
 }
 
@@ -99,7 +99,7 @@ async fn preview_move(
     access: Extension<crate::leader::access::Access>,
     at: Addressed,
     ask: Json<MoveAsk>,
-) -> Envelope<MoveAnswer> {
+) -> Result<Envelope<MoveAnswer>, Refusal> {
     asked(actor, access, at, ask, Go::List).await
 }
 
@@ -116,29 +116,21 @@ async fn asked(
     at: Addressed,
     Json(ask): Json<MoveAsk>,
     go: Go,
-) -> Envelope<MoveAnswer> {
+) -> Result<Envelope<MoveAnswer>, Refusal> {
     // The gate judged the area moved from, which the path names. The one moved to is in the body.
     let need = crate::leader::api::policy::Need::Area {
         area: ask.to.clone(),
         level: crate::leader::access::Level::Editor,
     };
     if !need.met_by(&access) {
-        return Envelope::refused(Refusal::from(need));
+        return Err(Refusal::from(need));
     }
-    crate::leader::blocking_answer(move || {
-        let opened = at
-            .open()
-            .and_then(|from| Ok((from, Writing::open(&at.branch, at.base.as_deref(), &ask.to)?)));
-        match opened {
-            Ok((from, to)) => move_between(from, to, ask, go, &actor),
-            Err(e) => not_written(e),
-        }
+    crate::leader::blocking(move || {
+        let from = at.open()?;
+        let to = Writing::open(&at.branch, at.base.as_deref(), &ask.to)?;
+        move_between(from, to, ask, go, &actor)
     })
     .await
-}
-
-fn not_written(e: NotWritten) -> Envelope<MoveAnswer> {
-    Envelope::refused(e.refusal)
 }
 
 /// [`move_objects`] once both areas are open. Blocking.
@@ -148,30 +140,21 @@ pub(crate) fn move_between(
     ask: MoveAsk,
     go: Go,
     author: &Actor,
-) -> Envelope<MoveAnswer> {
+) -> Result<Envelope<MoveAnswer>, Refusal> {
     let what = format!("{} {:?}", describe(ask.part), ask.id);
     if to.area() == from.area() {
-        return Envelope::refused(Refusal::invalid(format!("{what} is in {} already", to.area())));
+        return Err(Refusal::invalid(format!("{what} is in {} already", to.area())));
     }
-    if let Err(e) = from.can_move_to(&to) {
-        return not_written(e);
-    }
-    let here = match all_objects(&from) {
-        Ok(here) => here,
-        Err(e) => return Envelope::refused(e),
-    };
+    from.can_move_to(&to)?;
+    let here = all_objects(&from)?;
     let asked = (ask.part, ask.id.clone());
     if !here.ids().contains(&asked) {
-        return Envelope::refused(Refusal::not_found(format!("{} has no {what}", from.area())));
+        return Err(Refusal::not_found(format!("{} has no {what}", from.area())));
     }
     // Out of `shared/`, the group moved to sees what moves where it is now: compared with the group's own alone.
-    let found = match from.area() == config_file::SHARED_DIR {
-        true => scope_of(&to, &here),
-        false => api::import::here(&to, &here).map(|(there, _)| there),
-    };
-    let there = match found {
-        Ok(found) => found,
-        Err(e) => return Envelope::refused(e),
+    let there = match from.area() == config_file::SHARED_DIR {
+        true => scope_of(&to, &here)?,
+        false => api::import::here(&to, &here)?.0,
     };
 
     let (from_area, to_area) = (from.area().to_string(), to.area().to_string());
@@ -206,23 +189,23 @@ pub(crate) fn move_between(
             .iter()
             .flat_map(|(_, added)| added.iter().map(ApiError::from_validation))
             .collect();
-        return Envelope::with(answer, StatusCode::OK, added);
+        return Ok(Envelope::with(answer, StatusCode::OK, added));
     }
     let Some(edits) = edits else {
         let errors = answer.exceptions.iter().map(ApiError::new).collect();
-        return Envelope::with(answer, StatusCode::CONFLICT, errors);
+        return Ok(Envelope::with(answer, StatusCode::CONFLICT, errors));
     };
     let message = format!("move {} {} to {to_area}", describe(ask.part), ask.id);
-    let saved = from.commit_move(edits, &message, author);
+    let saved = from.commit_move(edits, &message, author)?;
     match saved.body.commit() {
         Some(commit) => {
             let moved = MoveAnswer {
                 commit: Some(commit.to_string()),
                 ..answer
             };
-            Envelope::with(moved, StatusCode::OK, saved.errors)
+            Ok(Envelope::with(moved, StatusCode::OK, saved.errors))
         }
-        None => Envelope::with(answer, saved.status, saved.errors),
+        None => Ok(Envelope::with(answer, saved.status, saved.errors)),
     }
 }
 

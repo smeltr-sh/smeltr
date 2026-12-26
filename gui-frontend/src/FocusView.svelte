@@ -307,7 +307,7 @@
       : [],
   );
   let rateTimes = $derived(
-    answer ? slotTimes(answer.bucketMillis, answer.windowMillis, answer.nowMillis) : [],
+    answer?.ok ? slotTimes(answer.bucketMillis, answer.windowMillis, answer.nowMillis) : [],
   );
   /** The warnings that held in the window, as the chart marks them. */
   let marks = $derived([

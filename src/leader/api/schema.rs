@@ -70,18 +70,20 @@ pub(crate) fn routes() -> Routes<AppState> {
         )
 }
 
-async fn read(Json(req): Json<ReadRequest>) -> Envelope<ReadSchema> {
+async fn read(Json(req): Json<ReadRequest>) -> Result<Envelope<ReadSchema>, Refusal> {
     blocking(move || catalog::read(&req).map_err(Refusal::invalid))
         .await
-        .into()
+        .map(Envelope::ok)
 }
 
-async fn export(Json(req): Json<ExportRequest>) -> Envelope<ExportedSchema> {
+async fn export(Json(req): Json<ExportRequest>) -> Result<Envelope<ExportedSchema>, Refusal> {
     blocking(move || catalog::export(&req).map_err(Refusal::invalid))
         .await
-        .into()
+        .map(Envelope::ok)
 }
 
-async fn standards() -> Envelope<Standards> {
-    blocking(|| Ok::<_, Refusal>(catalog::standards())).await.into()
+async fn standards() -> Result<Envelope<Standards>, Refusal> {
+    blocking(|| Ok::<_, Refusal>(catalog::standards()))
+        .await
+        .map(Envelope::ok)
 }

@@ -88,7 +88,9 @@
       if (read) ticksForm.adopt(read);
       return read;
     });
-    listWorkerGroups().then((result) => (groupNames = result.groups.map((g) => g.id)));
+    listWorkerGroups().then(
+      (result) => (groupNames = result.ok ? result.groups.map((g) => g.id) : []),
+    );
   });
 
   const mailOn = $derived(settings?.mail?.enabled ?? false);

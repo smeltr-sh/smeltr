@@ -13,7 +13,7 @@ use crate::leader::api::config::{Addressed, ConfigQuery, Save, Touches, Writing}
 use crate::leader::api::route_list::{Methods, Routes, Shaped, Shapes, Types};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::store::Actor;
-use crate::leader::{AppState, blocking, blocking_answer, git, streamed};
+use crate::leader::{AppState, blocking, git, streamed};
 use crate::lookup::mmdb::{MmdbTable, Survey};
 use crate::plan::config::LookupFile;
 use crate::startup_config::leader_data_dir;
@@ -86,7 +86,7 @@ pub(crate) fn routes() -> Routes<AppState> {
 //
 // A CSV or MMDB file lands in a directory on this host, where a lookup step can name it.
 
-#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct Upload {
     /// The path a lookup table should name, relative to the bundle it is declared in.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -108,22 +108,17 @@ async fn upload_lookup(
     at: Addressed,
     Query(upload): Query<UploadQuery>,
     mut multipart: Multipart,
-) -> Envelope<Upload> {
-    let delimiter = match config_file::to_byte(upload.delimiter.as_deref().unwrap_or(","), "delimiter") {
-        Ok(delimiter) => delimiter,
-        Err(e) => return Envelope::refused(Refusal::invalid(e)),
-    };
+) -> Result<Envelope<Upload>, Refusal> {
+    let delimiter =
+        config_file::to_byte(upload.delimiter.as_deref().unwrap_or(","), "delimiter").map_err(Refusal::invalid)?;
     // Opened before anything is stored: the store sits inside the repository, which a first save creates.
-    let writing = match blocking(move || at.open()).await {
-        Ok(writing) => writing,
-        Err(e) => return Envelope::refused(e),
-    };
+    let writing = blocking(move || at.open()).await?;
     let mut upload: Option<(String, crate::lookup::store::Incoming)> = None;
     loop {
         let mut field = match multipart.next_field().await {
             Ok(Some(f)) => f,
             Ok(None) => break,
-            Err(e) => return Envelope::refused(Refusal::bad_request(format!("malformed upload: {e}"))),
+            Err(e) => return Err(Refusal::bad_request(format!("malformed upload: {e}"))),
         };
         let (Some("file"), Some(filename)) = (field.name(), field.file_name().map(str::to_string)) else {
             continue;
@@ -131,29 +126,29 @@ async fn upload_lookup(
         // Streamed into the store as it arrives: a lookup file can be gigabytes, and this process holds a chunk.
         let mut incoming = match crate::lookup::store::Incoming::new(writing.repo()) {
             Ok(incoming) => incoming,
-            Err(e) => return Envelope::refused(Refusal::internal(format!("couldn't store the upload: {e}"))),
+            Err(e) => return Err(Refusal::internal(format!("couldn't store the upload: {e}"))),
         };
         loop {
             match field.chunk().await {
                 Ok(Some(chunk)) => {
                     if let Err(e) = tokio::task::block_in_place(|| std::io::Write::write_all(&mut incoming, &chunk)) {
-                        return Envelope::refused(Refusal::internal(format!("couldn't store the upload: {e}")));
+                        return Err(Refusal::internal(format!("couldn't store the upload: {e}")));
                     }
                 }
                 Ok(None) => break,
-                Err(e) => return Envelope::refused(Refusal::bad_request(format!("couldn't read upload: {e}"))),
+                Err(e) => return Err(Refusal::bad_request(format!("couldn't read upload: {e}"))),
             }
         }
         upload = Some((filename, incoming));
     }
     let Some((filename, incoming)) = upload else {
-        return Envelope::refused(Refusal::bad_request("no `file` field in this upload"));
+        return Err(Refusal::bad_request("no `file` field in this upload"));
     };
 
     // A lookup file is configuration the pipeline's behavior depends on, so its pointer belongs in the tree with the
     // config that names it: a rollback restores the table the previous deploy ran with, and the change is in the
     // review. Which makes it a save like any other -- one commit, refused if the branch has moved.
-    let saved = blocking_answer(move || save_lookup_file(&writing, &filename, incoming, delimiter, &actor)).await;
+    let saved = blocking(move || save_lookup_file(&writing, &filename, incoming, delimiter, &actor)).await;
     crate::leader::prune_lookups(&state).await;
     saved
 }
@@ -166,31 +161,28 @@ fn save_lookup_file(
     incoming: crate::lookup::store::Incoming,
     delimiter: u8,
     author: &Actor,
-) -> Envelope<Upload> {
-    let stored = match store_lookup_file(
+) -> Result<Envelope<Upload>, Refusal> {
+    let stored = store_lookup_file(
         writing.repo(),
         writing.prefix(),
         filename,
         incoming,
         delimiter,
         Naming::ByContent,
-    ) {
-        Ok(stored) => stored,
-        Err(e) => return Envelope::refused(e),
-    };
+    )?;
     match writing.commit(
         vec![stored.edit],
         &format!("upload lookup file {}", stored.path),
         author,
     ) {
-        Ok(commit) => Envelope::ok(Upload {
+        Ok(commit) => Ok(Envelope::ok(Upload {
             path: Some(stored.path.to_string()),
             commit: Some(commit),
-        }),
+        })),
         Err(e) => {
             let refusal = Refusal::from(e);
             let message = format!("could not commit the upload: {}", refusal.message());
-            Envelope::refused(Refusal::new(refusal.status, message))
+            Err(Refusal::new(refusal.status, message))
         }
     }
 }
@@ -211,8 +203,8 @@ async fn put_lookup_tables(
     Extension(actor): Extension<Actor>,
     at: Addressed,
     Json(tables): Json<Vec<LookupTableEdit>>,
-) -> Envelope<Save> {
-    let saved = blocking_answer(move || {
+) -> Result<Envelope<Save>, Refusal> {
+    let saved = blocking(move || {
         at.open()
             .map_or_else(Save::refused, |writing| save_lookup_tables(writing, tables, &actor))
     })
@@ -222,7 +214,11 @@ async fn put_lookup_tables(
     saved
 }
 
-fn save_lookup_tables(mut writing: Writing, edits: Vec<LookupTableEdit>, author: &Actor) -> Envelope<Save> {
+fn save_lookup_tables(
+    mut writing: Writing,
+    edits: Vec<LookupTableEdit>,
+    author: &Actor,
+) -> Result<Envelope<Save>, Refusal> {
     let (repo, prefix) = (writing.repo().to_path_buf(), writing.prefix().to_string());
     let (mut tables, contents): (Vec<_>, Vec<_>) = edits.into_iter().map(|e| (e.table, e.contents)).unzip();
     let mut files = Vec::new();
@@ -246,7 +242,7 @@ fn save_lookup_tables(mut writing: Writing, edits: Vec<LookupTableEdit>, author:
             Ok(file) => files.push(file),
             Err(e) => {
                 let message = format!("lookup table {:?}: {}", tables[i].id, e.message());
-                return Envelope::refused(Refusal::new(e.status, message));
+                return Err(Refusal::new(e.status, message));
             }
         }
     }
@@ -446,7 +442,7 @@ pub(crate) struct MmdbQuery {
 }
 
 /// What an MMDB file says about itself.
-#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MmdbInfo {
     database_type: String,
@@ -462,8 +458,11 @@ pub(crate) struct MmdbInfo {
 }
 
 /// The file is read-only here.
-async fn get_lookup_mmdb(AxPath(area): AxPath<String>, Query(q): Query<MmdbQuery>) -> Envelope<MmdbInfo> {
-    blocking_answer(move || mmdb_info_in(&leader_data_dir(), &area, &q).into()).await
+async fn get_lookup_mmdb(
+    AxPath(area): AxPath<String>,
+    Query(q): Query<MmdbQuery>,
+) -> Result<Envelope<MmdbInfo>, Refusal> {
+    blocking(move || mmdb_info_in(&leader_data_dir(), &area, &q).map(Envelope::ok)).await
 }
 
 /// Surveys by the stored file's hash. A survey walks the whole trie, so each file is walked once per process.
@@ -534,7 +533,7 @@ pub(crate) struct LookupColumnsQuery {
 
 /// The columns a lookup step can read from a lookup file: a CSV's header row, or every path an MMDB file's records
 /// give a value at. `guessed` gives each one the type its values are guessed to have, as a table's `fields` would.
-#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct LookupColumns {
     columns: Vec<String>,
     guessed: Vec<GuessedColumn>,
@@ -550,8 +549,8 @@ struct GuessedColumn {
 async fn get_lookup_columns(
     AxPath(area): AxPath<String>,
     Query(q): Query<LookupColumnsQuery>,
-) -> Envelope<LookupColumns> {
-    blocking_answer(move || columns_in(&leader_data_dir(), &area, &q).into()).await
+) -> Result<Envelope<LookupColumns>, Refusal> {
+    blocking(move || columns_in(&leader_data_dir(), &area, &q).map(Envelope::ok)).await
 }
 
 fn columns_in(data_dir: &Path, area: &str, q: &LookupColumnsQuery) -> Result<LookupColumns, Refusal> {
@@ -582,7 +581,7 @@ mod tests {
     use crate::leader::api::config::{BranchQuery, Reading};
     use axum::http::StatusCode;
 
-    fn upload(data: &std::path::Path, bytes: &[u8], delimiter: u8) -> super::Envelope<super::Upload> {
+    fn upload(data: &std::path::Path, bytes: &[u8], delimiter: u8) -> Result<super::Envelope<super::Upload>, Refusal> {
         let writing = Writing::open_in(data, "work", None, "shared").unwrap();
         let mut incoming = crate::lookup::store::Incoming::new(writing.repo()).unwrap();
         std::io::Write::write_all(&mut incoming, bytes).unwrap();
@@ -602,15 +601,15 @@ mod tests {
     fn an_upload_is_stored_by_content_and_committed_as_a_pointer() {
         let data = std::env::temp_dir().join(format!("smeltr-upload-pointer-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
-        let first = upload(&data, b"ip,host\n10.0.0.1,web\n", b',');
+        let first = upload(&data, b"ip,host\n10.0.0.1,web\n", b',').unwrap();
         assert!(first.errors.is_empty(), "{:?}", first.errors);
         let path = first.path.clone().unwrap();
         assert_eq!(
-            upload(&data, b"ip,host\n10.0.0.1,web\n", b',').path.as_ref(),
+            upload(&data, b"ip,host\n10.0.0.1,web\n", b',').unwrap().path.as_ref(),
             Some(&path)
         );
         assert_ne!(
-            upload(&data, b"ip,host\n10.0.0.2,db\n", b',').path.as_ref(),
+            upload(&data, b"ip,host\n10.0.0.2,db\n", b',').unwrap().path.as_ref(),
             Some(&path)
         );
 
@@ -821,7 +820,7 @@ mod tests {
         std::fs::remove_dir_all(&data).ok();
     }
 
-    fn save_hosts(data: &Path, contents: &str) -> Envelope<Save> {
+    fn save_hosts(data: &Path, contents: &str) -> Result<Envelope<Save>, Refusal> {
         let edit =
             serde_json::json!({ "id": "hosts", "type": "csv", "path": "", "delimiter": ";", "contents": contents });
         let edits = vec![serde_json::from_value(edit).unwrap()];
@@ -839,16 +838,16 @@ mod tests {
         let data = a_repo("lookup-no-scope");
         let edit = serde_json::json!({ "id": "hosts", "type": "csv", "path": "", "delimiter": ";", "contents": "x" });
         // As `put_lookup_tables` answers it.
-        let refused = Writing::open_in(&data, "work", None, "../escaped").map_or_else(Save::refused, |writing| {
-            save_lookup_tables(writing, vec![serde_json::from_value(edit).unwrap()], &Actor::system())
-        });
-        assert!(!refused.succeeded());
+        let refused = Writing::open_in(&data, "work", None, "../escaped")
+            .map_or_else(Save::refused, |writing| {
+                save_lookup_tables(writing, vec![serde_json::from_value(edit).unwrap()], &Actor::system())
+            })
+            .unwrap_err();
         assert!(
             refused.errors[0].message.contains("../escaped"),
             "{}",
             refused.errors[0].message
         );
-        assert!(refused.body.commit.is_none() && refused.body.conflict.is_none());
         std::fs::remove_dir_all(&data).ok();
     }
 
@@ -871,7 +870,7 @@ mod tests {
                 ("lookups/old.csv", b"ip;host\n".to_vec()),
             ],
         );
-        let saved = save_hosts(&data, "ip;host\n10.0.0.1;web\n");
+        let saved = save_hosts(&data, "ip;host\n10.0.0.1;web\n").unwrap();
         assert!(saved.succeeded(), "{saved:?}");
 
         let log = git::log(&git::repo_path(&data), "work", 10).unwrap();
@@ -900,8 +899,8 @@ mod tests {
     #[test]
     fn saving_a_table_again_rewrites_its_own_file() {
         let data = a_repo("lookup-contents-again");
-        assert!(save_hosts(&data, "ip;host\n10.0.0.1;web\n").succeeded());
-        let saved = save_hosts(&data, "ip;host\n10.0.0.1;db\n");
+        assert!(save_hosts(&data, "ip;host\n10.0.0.1;web\n").unwrap().succeeded());
+        let saved = save_hosts(&data, "ip;host\n10.0.0.1;db\n").unwrap();
         assert!(saved.succeeded(), "{saved:?}");
 
         let repo = git::repo_path(&data);
@@ -926,10 +925,10 @@ mod tests {
              "outputs": ["host"]}]}"#;
         let data = a_repo("lookup-contents-break");
         commit_to(&data, "work", &[("pipelines/p.json", pipeline.to_vec())]);
-        let first = save_hosts(&data, "ip;host\n10.0.0.1;web\n");
+        let first = save_hosts(&data, "ip;host\n10.0.0.1;web\n").unwrap();
         assert!(first.succeeded(), "{first:?}");
 
-        let saved = save_hosts(&data, "ip;owner\n10.0.0.1;web\n");
+        let saved = save_hosts(&data, "ip;owner\n10.0.0.1;web\n").unwrap();
         assert!(saved.succeeded(), "{saved:?}");
         assert!(
             !saved.errors.is_empty(),
@@ -969,7 +968,8 @@ mod tests {
             Writing::open_in(&data, "work", None, "shared").unwrap(),
             edits,
             &Actor::system(),
-        );
+        )
+        .unwrap();
         assert!(saved.succeeded(), "{saved:?}");
 
         let raw = Reading::open_in(&data, "work", "shared").unwrap().raw();
@@ -1004,7 +1004,8 @@ mod tests {
             Writing::open_in(&data, "work", None, "shared").unwrap(),
             edits,
             &Actor::system(),
-        );
+        )
+        .unwrap();
         assert!(saved.succeeded(), "{saved:?}");
 
         let raw = Reading::open_in(&data, "work", "shared").unwrap().raw();
@@ -1017,11 +1018,8 @@ mod tests {
     #[test]
     fn a_csv_whose_contents_do_not_parse_is_refused_by_name() {
         let data = a_repo("lookup-contents-bad");
-        let refused = save_hosts(&data, "");
-        assert!(
-            !refused.succeeded() && refused.errors[0].message.contains("\"hosts\""),
-            "{refused:?}"
-        );
+        let refused = save_hosts(&data, "").unwrap_err();
+        assert!(refused.errors[0].message.contains("\"hosts\""), "{refused:?}");
         assert!(!git::branch_exists(&git::repo_path(&data), "work").unwrap());
         std::fs::remove_dir_all(&data).ok();
     }

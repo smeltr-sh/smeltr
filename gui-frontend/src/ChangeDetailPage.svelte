@@ -126,7 +126,7 @@
     linesAt = at;
     try {
       const res = await commitDiff(from, to);
-      if (linesAt === at) lines = newSideLines(parseUnifiedDiff(res.diff));
+      if (linesAt === at) lines = newSideLines(parseUnifiedDiff(res.ok ? res.diff : ''));
     } catch {
       // A quote without its line is still a quote: the path and number stand.
       if (linesAt === at) linesAt = '';

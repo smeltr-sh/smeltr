@@ -1449,6 +1449,13 @@ function taken<T>(answer: T | RefusedAnswer, weight: Weight): T {
   throw weight === 'quiet' ? new Error(why) : new Reported(why);
 }
 
+/** A listing in which some files could not be read has `ok` false, with the errors beside the files that were read. A
+ * listing refused outright has only `ok` and `errors`, and is thrown as `readJson` throws it. */
+async function listing<T>(read: Promise<T | RefusedAnswer>): Promise<T> {
+  const answer = await read;
+  return Object.keys(answer as object).length > 2 ? (answer as T) : taken(answer, 'bar');
+}
+
 // -- the branch being edited ----------------------------------------------
 //
 // Every config call names the branch it reads or writes and the commit it
@@ -2022,7 +2029,7 @@ export function deleteConfigFile(path: string, base?: string | null): Promise<Mu
 }
 
 export function listPipelines(): Promise<ListPipelinesResult> {
-  return configJson(inArea('/pipelines'));
+  return listing(configJson(inArea('/pipelines')));
 }
 
 export function getPipeline(id: string): Promise<GetPipelineResult> {
@@ -2317,7 +2324,7 @@ export interface GetSampleResult {
 }
 
 export function listSamples(): Promise<ListSamplesResult> {
-  return configJson(inArea('/samples'));
+  return listing(configJson(inArea('/samples')));
 }
 
 export function getSample(id: string): Promise<GetSampleResult> {
@@ -2869,8 +2876,10 @@ export interface RunTestsResult {
  * another open change's tests without switching the nav's own scope, any more than it switches its
  * branch). */
 export function listTests(onBranch?: string): Promise<ListTestsResult> {
-  return apiJson(
-    onBranch ? `/api/branches/${encodeURIComponent(onBranch)}/tests` : branched(inArea('/tests')),
+  return listing(
+    apiJson(
+      onBranch ? `/api/branches/${encodeURIComponent(onBranch)}/tests` : branched(inArea('/tests')),
+    ),
   );
 }
 
@@ -3848,7 +3857,7 @@ export interface ListEnrollmentCodesResult {
 }
 
 export function listEnrollmentCodes(): Promise<ListEnrollmentCodesResult> {
-  return apiJson('/api/enrollment-codes');
+  return readJson('/api/enrollment-codes');
 }
 
 export function withdrawEnrollmentCode(id: string, weight?: Weight): Promise<AdminActionResult> {
@@ -5580,7 +5589,7 @@ export interface HistoryResult {
 
 /** `main`'s history, newest first, with what the fleet runs and any hold. */
 export function history(limit?: number): Promise<HistoryResult> {
-  return apiJson(`/api/main/history${limit ? `?limit=${limit}` : ''}`);
+  return readJson(`/api/main/history${limit ? `?limit=${limit}` : ''}`);
 }
 
 /** Deploy a commit already in `main`'s history. A rollback is this and

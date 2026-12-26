@@ -81,7 +81,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::heartbeat::{CaptureInvitation, HeartbeatRequest, SecretDelivery, SenderFields, ThreadHeartbeat};
-use envelope::{Envelope, Refusal};
+use envelope::Refusal;
 use registry::{Registry, WorkerFacts};
 use store::{Store, StoreError};
 
@@ -503,15 +503,6 @@ impl std::io::Write for Sending {
     }
 }
 
-/// [`blocking`] for work that answers for itself.
-pub async fn blocking_answer<T: Default + Send + 'static>(
-    f: impl FnOnce() -> Envelope<T> + Send + 'static,
-) -> Envelope<T> {
-    tokio::task::spawn_blocking(f)
-        .await
-        .unwrap_or_else(|e| Envelope::refused(Panicked(format!("internal error: {e}"))))
-}
-
 /// Work on the blocking pool that never finished, which is the leader's fault.
 pub struct Panicked(String);
 
@@ -865,7 +856,7 @@ mod blocking_tests {
             failed.as_ref().is_err_and(|e| e.starts_with("internal error: ")),
             "{failed:?}"
         );
-        let refused = blocking_answer::<envelope::Empty>(|| panic!("the work broke")).await;
+        let refused = blocking::<(), Refusal>(|| panic!("the work broke")).await.unwrap_err();
         assert_eq!(refused.status, StatusCode::INTERNAL_SERVER_ERROR);
         assert!(refused.errors[0].message.starts_with("internal error: "), "{refused:?}");
     }
@@ -1547,6 +1538,7 @@ mod worker_lifecycle_tests {
         assert!(
             restart_worker(State(state.clone()), None, Path("w1".to_string()))
                 .await
+                .unwrap()
                 .succeeded()
         );
         let sent = answer(&state, accepting(None)).await.directive.expect("asked");
@@ -1561,9 +1553,9 @@ mod worker_lifecycle_tests {
         heard(&state);
         answer(&state, beat("g", Vec::new())).await;
         assert!(
-            !shutdown_worker(State(state.clone()), None, Path("w1".to_string()))
+            shutdown_worker(State(state.clone()), None, Path("w1".to_string()))
                 .await
-                .succeeded()
+                .is_err()
         );
     }
 
@@ -1575,6 +1567,7 @@ mod worker_lifecycle_tests {
         assert!(
             revoke_worker(State(state.clone()), None, Path("w1".to_string()))
                 .await
+                .unwrap()
                 .succeeded()
         );
         assert!(
@@ -1584,6 +1577,7 @@ mod worker_lifecycle_tests {
         assert!(
             remove_worker(State(state.clone()), None, Path("w1".to_string()))
                 .await
+                .unwrap()
                 .succeeded()
         );
         assert!(state.store.list_worker_credentials().unwrap().is_empty());
@@ -1595,9 +1589,9 @@ mod worker_lifecycle_tests {
         heard(&state);
         answer(&state, accepting(None)).await;
         assert!(
-            !remove_worker(State(state.clone()), None, Path("w1".to_string()))
+            remove_worker(State(state.clone()), None, Path("w1".to_string()))
                 .await
-                .succeeded(),
+                .is_err(),
             "a heartbeating worker is not removed"
         );
         answer(
@@ -1611,6 +1605,7 @@ mod worker_lifecycle_tests {
         assert!(
             remove_worker(State(state.clone()), None, Path("w1".to_string()))
                 .await
+                .unwrap()
                 .succeeded()
         );
         assert!(state.store.list_worker_credentials().unwrap().is_empty());
@@ -1853,6 +1848,7 @@ mod single_worker_tests {
         assert!(
             revoke_worker(State(state.clone()), None, Path("w1".to_string()))
                 .await
+                .unwrap()
                 .succeeded()
         );
         assert_eq!(answer_as(&state, "w2", runs()).await.assignments.len(), 1);

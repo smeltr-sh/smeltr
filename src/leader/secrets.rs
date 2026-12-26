@@ -315,12 +315,11 @@ pub(crate) fn versions_to_forget<T: Ord + Clone>(held: &[T], keep: usize, pinned
 /// Refuses a secret route that means nothing for a certificate's key: its value is set with its chain, and nothing
 /// verifies it as a secret.
 pub(crate) async fn not_a_certificate(state: &AppState, name: &str) -> Result<(), Refusal> {
-    match is_certificate(state, name).await {
-        Ok(false) => Ok(()),
-        Ok(true) => Err(Refusal::conflict(format!(
+    match is_certificate(state, name).await? {
+        false => Ok(()),
+        true => Err(Refusal::conflict(format!(
             "{name:?} is a certificate; change it on the Certificates page"
         ))),
-        Err(e) => Err(e.into()),
     }
 }
 
@@ -341,9 +340,9 @@ pub(crate) async fn store_value(
     name: String,
     value: String,
     chain: Option<String>,
-) -> Envelope {
+) -> Result<Envelope, Refusal> {
     let store = state.store.clone();
-    let added = {
+    {
         let name = name.clone();
         let what = if chain.is_some() {
             "certificate-replace"
@@ -355,10 +354,7 @@ pub(crate) async fn store_value(
             Some(chain) => s.add_certificate_version(&name, &chain, &value, Some(&event)),
             None => s.add_secret_version(&name, &value, Some(&event)),
         })
-        .await
-    };
-    if let Err(e) = added {
-        return Envelope::refused(e);
+        .await?;
     }
 
     // The versions the leader serves are kept, as the versions the fleet runs are.
@@ -376,7 +372,7 @@ pub(crate) async fn store_value(
     });
     // Unknown pins forget nothing: the value is stored, and the next store prunes once the bundle reads again.
     let Ok(pinned) = pinned else {
-        return Envelope::done();
+        return Ok(Envelope::done());
     };
 
     let keep = crate::startup_config::leader_secret_versions();
@@ -395,8 +391,8 @@ pub(crate) async fn store_value(
     .await;
     match forgotten {
         // The value is stored either way; failing to forget an old one is not a failed rotation.
-        Ok(()) => Envelope::done(),
-        Err(e) => Envelope::with(Empty, StatusCode::OK, vec![e.message.into()]),
+        Ok(()) => Ok(Envelope::done()),
+        Err(e) => Ok(Envelope::with(Empty, StatusCode::OK, vec![e.message.into()])),
     }
 }
 
@@ -741,7 +737,7 @@ mod catalog_tests {
     use crate::leader::api::secrets::{
         PointSecretRequest, PointedSecret, delete_secret, forget_secret_version, point_secret,
     };
-    use crate::leader::envelope::Envelope;
+    use crate::leader::envelope::{Envelope, Refusal};
     use crate::leader::secrets_delivery_tests::{deploy_bundle, destinations, state};
     use crate::leader::store::Custody;
     use crate::leader::{AppState, git, store};
@@ -749,7 +745,12 @@ mod catalog_tests {
     use axum::extract::{Path, State};
     // -- pointing a bundle's references at a version ---------------------
 
-    async fn point(state: &AppState, name: &str, version: i64, branch: &str) -> Envelope<PointedSecret> {
+    async fn point(
+        state: &AppState,
+        name: &str,
+        version: i64,
+        branch: &str,
+    ) -> Result<Envelope<PointedSecret>, Refusal> {
         point_secret(
             State(state.clone()),
             axum::Extension(store::Actor::system()),
@@ -785,7 +786,7 @@ mod catalog_tests {
         let state = state("point");
         state.store.add_secret_version("es-auth", "ApiKey def", None).unwrap();
 
-        let out = point(&state, "es-auth", 2, "rotate-es").await;
+        let out = point(&state, "es-auth", 2, "rotate-es").await.unwrap();
         assert!(out.succeeded(), "{:?}", out.errors);
         assert_eq!(out.references, 1);
         assert_eq!(out.files, vec!["groups/g/destinations.json".to_string()]);
@@ -813,8 +814,7 @@ mod catalog_tests {
         let state = state("point-main");
         state.store.add_secret_version("es-auth", "ApiKey def", None).unwrap();
 
-        let out = point(&state, "es-auth", 2, git::MAIN_BRANCH).await;
-        assert!(!out.succeeded());
+        let out = point(&state, "es-auth", 2, git::MAIN_BRANCH).await.unwrap_err();
         assert!(out.errors[0].message.contains(git::MAIN_BRANCH));
         assert_eq!(
             auth_on(&state, git::MAIN_BRANCH),
@@ -830,8 +830,7 @@ mod catalog_tests {
     #[tokio::test]
     async fn pointing_at_a_version_that_is_not_held_is_refused() {
         let state = state("point-absent");
-        let out = point(&state, "es-auth", 9, "rotate-es").await;
-        assert!(!out.succeeded());
+        let out = point(&state, "es-auth", 9, "rotate-es").await.unwrap_err();
         assert!(out.errors[0].message.contains("version 9"));
         assert!(git::branch_tip(&git::repo_path(&state.data_dir), "rotate-es").is_none());
     }
@@ -840,7 +839,7 @@ mod catalog_tests {
     #[tokio::test]
     async fn pointing_at_what_is_already_named_writes_nothing() {
         let state = state("point-noop");
-        let out = point(&state, "es-auth", 1, "rotate-es").await;
+        let out = point(&state, "es-auth", 1, "rotate-es").await.unwrap();
         assert!(out.succeeded(), "{:?}", out.errors);
         assert_eq!(
             (out.references, out.commit.as_deref(), out.opened_change),
@@ -859,7 +858,7 @@ mod catalog_tests {
             .unwrap();
 
         let main = git::main_head(&git::repo_path(&state.data_dir));
-        let out = point(&state, "unused", 1, git::MAIN_BRANCH).await;
+        let out = point(&state, "unused", 1, git::MAIN_BRANCH).await.unwrap();
         assert!(out.succeeded(), "{:?}", out.errors);
         assert_eq!((out.references, out.commit.as_deref()), (0, None));
         assert_eq!(
@@ -879,7 +878,7 @@ mod catalog_tests {
             .add_secret_version("ES2_AUTH", "not this one either", None)
             .unwrap();
 
-        let out = point(&state, "ES2_AUTH", 2, "rotate-es2").await;
+        let out = point(&state, "ES2_AUTH", 2, "rotate-es2").await.unwrap();
         assert!(out.succeeded(), "{:?}", out.errors);
         assert_eq!(out.references, 0, "nothing names it at a version");
         assert!(git::branch_tip(&git::repo_path(&state.data_dir), "rotate-es2").is_none());
@@ -890,10 +889,10 @@ mod catalog_tests {
     async fn pointing_joins_a_change_already_open() {
         let state = state("point-join");
         state.store.add_secret_version("es-auth", "ApiKey def", None).unwrap();
-        assert!(point(&state, "es-auth", 2, "wip").await.succeeded());
+        assert!(point(&state, "es-auth", 2, "wip").await.unwrap().succeeded());
 
         state.store.add_secret_version("es-auth", "ApiKey ghi", None).unwrap();
-        let out = point(&state, "es-auth", 3, "wip").await;
+        let out = point(&state, "es-auth", 3, "wip").await.unwrap();
         assert!(out.succeeded(), "{:?}", out.errors);
         assert!(!out.opened_change, "the change was already open");
 
@@ -947,7 +946,7 @@ mod catalog_tests {
             ],
         );
 
-        let out = point(&state, "es-auth", 2, "rotate-es").await;
+        let out = point(&state, "es-auth", 2, "rotate-es").await.unwrap();
         assert!(out.succeeded(), "{:?}", out.errors);
         assert_eq!(
             out.files,
@@ -983,8 +982,7 @@ mod catalog_tests {
         state.store.add_secret_version("es-auth", "ApiKey def", None).unwrap();
         commit_to_main(&state, &[("groups/old/sources.json", "[{")]);
 
-        let out = point(&state, "es-auth", 2, "rotate-es").await;
-        assert!(!out.succeeded());
+        let out = point(&state, "es-auth", 2, "rotate-es").await.unwrap_err();
         assert!(
             out.errors[0].message.contains("groups/old/sources.json does not load"),
             "{:?}",
@@ -1020,15 +1018,18 @@ mod catalog_tests {
     async fn a_credential_a_deployed_bundle_names_is_not_deleted() {
         let state = state("delete-in-use");
 
-        let refused = delete_secret(State(state.clone()), None, Path("es-auth".to_string())).await;
-        assert!(!refused.succeeded(), "a deployed group names it");
+        let refused = delete_secret(State(state.clone()), None, Path("es-auth".to_string()))
+            .await
+            .unwrap_err();
         assert!(refused.errors[0].message.contains("es-auth"));
         assert!(
             state.store.verify_secret("es-auth", 1, "ApiKey abc").unwrap(),
             "still there"
         );
 
-        let gone = delete_secret(State(state.clone()), None, Path("unrelated".to_string())).await;
+        let gone = delete_secret(State(state.clone()), None, Path("unrelated".to_string()))
+            .await
+            .unwrap();
         assert!(gone.succeeded(), "nothing names it: {:?}", gone.errors);
         assert!(!state.store.verify_secret("unrelated", 1, "swordfish").unwrap());
     }
@@ -1063,8 +1064,12 @@ mod catalog_tests {
         let first = git::log(&repo, git::MAIN_BRANCH, 10).unwrap()[1].commit.clone();
         git::deploy_commit(&state.data_dir, &first, &store::Actor::system()).unwrap();
 
-        let refused = forget_secret_version(State(state.clone()), None, Path(("es-auth".to_string(), 2))).await;
-        assert!(!refused.succeeded(), "main's head names v2");
+        assert!(
+            forget_secret_version(State(state.clone()), None, Path(("es-auth".to_string(), 2)))
+                .await
+                .is_err(),
+            "main's head names v2"
+        );
         assert!(
             state.store.verify_secret("es-auth", 2, "ApiKey def").unwrap(),
             "still there"
