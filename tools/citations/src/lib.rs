@@ -343,3 +343,54 @@ fn nothing_committed_holds_a_merge_conflict() {
         found.join("\n")
     );
 }
+
+/// The anchor GitHub gives a heading: lowercase, its punctuation dropped, each space a hyphen.
+fn anchor(heading: &str) -> String {
+    heading
+        .trim_start_matches('#')
+        .trim()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+        .map(|c| if c == ' ' { '-' } else { c.to_ascii_lowercase() })
+        .collect()
+}
+
+/// A section that moves to another document leaves its links behind, and a link to a heading that is gone still
+/// opens the file, at its top, so nobody sees that it broke.
+#[test]
+fn every_link_between_documents_resolves() {
+    let root = &repository();
+    let mut files = Vec::new();
+    collect(&root.join("docs"), &["md"], &mut files);
+    files.extend(["README.md", "CLAUDE.md", "CONTRIBUTING.md"].map(|name| root.join(name)));
+
+    let mut broken = Vec::new();
+    for file in &files {
+        let Ok(text) = fs::read_to_string(file) else { continue };
+        for (at, _) in text.match_indices("](") {
+            let link = text[at + 2..].split(')').next().unwrap_or_default();
+            if link.contains("://") || link.starts_with("mailto:") || link.contains(char::is_whitespace) {
+                continue;
+            }
+            let (path, heading) = link.split_once('#').unwrap_or((link, ""));
+            let target = match path {
+                "" => file.clone(),
+                path => file.parent().unwrap_or(root).join(path),
+            };
+            let found = match fs::read_to_string(&target) {
+                Ok(target) => heading.is_empty() || target.lines().any(|l| l.starts_with('#') && anchor(l) == heading),
+                Err(_) => target.is_dir(),
+            };
+            if !found {
+                let shown = file.strip_prefix(root).unwrap_or(file).display();
+                broken.push(format!("  {shown}  {link}"));
+            }
+        }
+    }
+
+    assert!(
+        broken.is_empty(),
+        "these links name a file or a heading that is not there:\n{}",
+        broken.join("\n")
+    );
+}

@@ -100,7 +100,7 @@ pub use test::{
 };
 
 /// The `"version"` this build writes and reads. A change to the format bumps it and adds a converter from the
-/// version before it, so a file nobody has saved since still loads (`docs/architecture/control-plane.md`, Upgrades).
+/// version before it, so a file nobody has saved since still loads (`docs/architecture/upgrades.md`).
 pub const CURRENT_VERSION: u32 = 6;
 
 /// Structural resolution, then compilation. The one check every write path runs. `declared_at` says where each lookup

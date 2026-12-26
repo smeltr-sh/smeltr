@@ -3,7 +3,7 @@
 //! A store's version is how many of its steps it has had, so a rebuild that adds no step leaves it alone. Each step
 //! is additive, which a build without it can still use, or breaking. The store keeps `min_reader`, the fewest steps
 //! a build must know to use it, and only a breaking step raises it. That is what lets an operator roll back to an
-//! older build whenever nothing since has broken the store (`docs/architecture/control-plane.md`, Upgrades).
+//! older build whenever nothing since has broken the store (`docs/architecture/upgrades.md`).
 
 use std::path::Path;
 

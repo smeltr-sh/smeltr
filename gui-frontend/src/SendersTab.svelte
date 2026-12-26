@@ -1,5 +1,5 @@
 <!--
-  A source's senders (`docs/architecture/control-plane.md`): each field of its
+  A source's senders (`docs/architecture/normal-detection.md`): each field of its
   records that may name who sends them, what the pick read of it, and folded under it the senders it
   watches, each against its own normal over the last day. An editor stops watching a field, adds one
   the pick cannot offer, stops watching fields that come later, and lowers a sender's warning to info

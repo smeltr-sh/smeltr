@@ -63,7 +63,7 @@ Fixing or extending a mechanism that already exists is ordinary work and needs n
 ## Stored formats
 
 What a leader stores and what builds send each other outlive the build that wrote them
-(`docs/architecture/control-plane.md`, Upgrades).
+(`docs/architecture/upgrades.md`).
 
 - A change to a store's schema or meaning appends a step to it. Never edit a released step.
 - A change to `system.json`'s format adds a converter from the old version to the new.
