@@ -206,7 +206,7 @@ fn list_in(data_dir: &Path, branch: &str, covers: &Covers, access: &Access) -> R
 #[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Test {
-    test: Option<TestDto>,
+    test: TestDto,
 }
 
 /// A test at the branch's tip, or at the commit `at` names.
@@ -220,7 +220,7 @@ async fn get_test(
     })
     .await;
     match read? {
-        Some(test) => Ok(Envelope::ok(Test { test: Some(test) })),
+        Some(test) => Ok(Envelope::ok(Test { test })),
         None => Err(Refusal::not_found("there is no test by that name on this branch")),
     }
 }

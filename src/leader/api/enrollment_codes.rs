@@ -62,7 +62,7 @@ pub(crate) struct MintRequest {
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct Minted {
-    code: Option<MintedEnrollmentCode>,
+    code: MintedEnrollmentCode,
 }
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
@@ -187,7 +187,7 @@ async fn mint(
     run_store(state.store, move |s| s.create_enrollment_code_recorded(&record, &event)).await?;
 
     Ok(Envelope::ok(Minted {
-        code: Some(MintedEnrollmentCode {
+        code: MintedEnrollmentCode {
             id,
             value: EnrollmentCode {
                 authority,
@@ -198,7 +198,7 @@ async fn mint(
             kind: kind.as_str(),
             expires_at_millis: expires_at,
             max_uses,
-        }),
+        },
     }))
 }
 

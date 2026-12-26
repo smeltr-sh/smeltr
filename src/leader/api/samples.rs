@@ -67,16 +67,14 @@ pub(crate) fn routes() -> Routes<AppState> {
 #[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct Samples {
     samples: Vec<config_file::SampleSummary>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    commit: Option<String>,
+    commit: String,
 }
 
 #[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct Sample {
     #[serde(skip_serializing_if = "Option::is_none")]
     sample: Option<config_file::SampleDto>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    commit: Option<String>,
+    commit: String,
 }
 
 /// Fill in when each of `samples`, as `reading` listed them, was last written.
@@ -106,10 +104,7 @@ async fn list_samples(
     let errors = (unreadable.into_iter())
         .map(|(path, message)| ApiError::new(format!("{path}: {message}")))
         .collect();
-    let body = Samples {
-        samples,
-        commit: Some(commit),
-    };
+    let body = Samples { samples, commit };
     Ok(Envelope::with(body, status, errors))
 }
 
@@ -128,13 +123,10 @@ async fn get_sample(
     match read? {
         (Some(sample), commit) => Ok(Envelope::ok(Sample {
             sample: Some(sample),
-            commit: Some(commit),
+            commit,
         })),
         (None, commit) => {
-            let body = Sample {
-                sample: None,
-                commit: Some(commit),
-            };
+            let body = Sample { sample: None, commit };
             let errors = vec![ApiError::new("there is no sample by that name on this branch")];
             Ok(Envelope::with(body, StatusCode::NOT_FOUND, errors))
         }

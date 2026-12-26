@@ -132,15 +132,11 @@ pub(crate) fn routes() -> Routes<AppState> {
 #[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct StartedCapture {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    session: Option<String>,
+    session: String,
     /// What the bounds actually became, which a caller who asked past a ceiling needs to see.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    max_matches: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    max_bytes: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    deadline_secs: Option<u64>,
+    max_matches: usize,
+    max_bytes: usize,
+    deadline_secs: u64,
 }
 
 /// Open a capture of a source or at a destination. Answers immediately with its id: workers pick the invitation up
@@ -185,7 +181,7 @@ async fn start_capture(
     let open = open_capture(state, request, actor.clone(), config);
     let event = move |(started, lent): &(StartedCapture, Vec<String>)| {
         let mut event = accounts::event_for(&actor, "capture-start", &with_lent(what, lent, &dials), "ok");
-        event.target_id = started.session.clone();
+        event.target_id = Some(started.session.clone());
         Some(event)
     };
     let started = accounts::audited(store, open, event).await;
@@ -334,10 +330,10 @@ async fn open_capture(
         Opened { owner, config },
     );
     let started = StartedCapture {
-        session: Some(session),
-        max_matches: Some(invitation.max_matches),
-        max_bytes: Some(invitation.max_bytes),
-        deadline_secs: Some(invitation.deadline_secs),
+        session,
+        max_matches: invitation.max_matches,
+        max_bytes: invitation.max_bytes,
+        deadline_secs: invitation.deadline_secs,
     };
     Ok((started, lent))
 }
@@ -373,10 +369,10 @@ fn start_destination_capture(
         Opened { owner, config },
     );
     Ok(StartedCapture {
-        session: Some(session),
-        max_matches: Some(invitation.max_matches),
-        max_bytes: Some(invitation.max_bytes),
-        deadline_secs: Some(invitation.deadline_secs),
+        session,
+        max_matches: invitation.max_matches,
+        max_bytes: invitation.max_bytes,
+        deadline_secs: invitation.deadline_secs,
     })
 }
 
@@ -655,10 +651,8 @@ impl SaveCaptureRequest {
 #[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SavedCapture {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    commit: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    records: Option<usize>,
+    commit: String,
+    records: usize,
 }
 
 /// How recently a worker must have heartbeated to be one a capture waits for. Several heartbeat intervals, so an
@@ -772,10 +766,7 @@ async fn save_capture(
     // Only once it is durable: a session dropped before the commit landed would lose the records with no way to ask for
     // them again.
     state.captures.close(&session);
-    Ok(Envelope::ok(SavedCapture {
-        commit: Some(commit),
-        records: Some(records),
-    }))
+    Ok(Envelope::ok(SavedCapture { commit, records }))
 }
 
 /// End a capture still running, keeping what it holds for a save or a discard. Records that land after are dropped,

@@ -76,8 +76,7 @@ pub struct Import {
     listed: Vec<Listed>,
     /// What the sources and destinations that are not the same as one here name.
     credentials: Vec<Credential>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    at: Option<String>,
+    at: String,
     /// The commit the import was saved in. Absent until it is.
     #[serde(skip_serializing_if = "Option::is_none")]
     commit: Option<String>,
@@ -238,7 +237,7 @@ fn imported(
     let listing = Import {
         listed: listed(),
         credentials: objects.unlike(&here).credentials(),
-        at: Some(writing.parent.clone()),
+        at: writing.parent.clone(),
         commit: None,
     };
     let Some(answers) = answers else {
@@ -250,7 +249,7 @@ fn imported(
             Import {
                 listed: listed(),
                 credentials: objects.unlike(&here).credentials(),
-                at: Some(writing.parent.clone()),
+                at: writing.parent.clone(),
                 commit: None,
             },
             StatusCode::CONFLICT,

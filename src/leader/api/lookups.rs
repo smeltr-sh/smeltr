@@ -89,11 +89,9 @@ pub(crate) fn routes() -> Routes<AppState> {
 #[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct Upload {
     /// The path a lookup table should name, relative to the bundle it is declared in.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    path: Option<String>,
+    path: String,
     /// The commit the file landed in, so the editor saving a table that names it works from the same base.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    commit: Option<String>,
+    commit: String,
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -176,8 +174,8 @@ fn save_lookup_file(
         author,
     ) {
         Ok(commit) => Ok(Envelope::ok(Upload {
-            path: Some(stored.path.to_string()),
-            commit: Some(commit),
+            path: stored.path.to_string(),
+            commit,
         })),
         Err(e) => {
             let refusal = Refusal::from(e);
@@ -603,18 +601,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
         let first = upload(&data, b"ip,host\n10.0.0.1,web\n", b',').unwrap();
         assert!(first.errors.is_empty(), "{:?}", first.errors);
-        let path = first.path.clone().unwrap();
-        assert_eq!(
-            upload(&data, b"ip,host\n10.0.0.1,web\n", b',').unwrap().path.as_ref(),
-            Some(&path)
-        );
-        assert_ne!(
-            upload(&data, b"ip,host\n10.0.0.2,db\n", b',').unwrap().path.as_ref(),
-            Some(&path)
-        );
+        let path = first.path.clone();
+        assert_eq!(upload(&data, b"ip,host\n10.0.0.1,web\n", b',').unwrap().path, path);
+        assert_ne!(upload(&data, b"ip,host\n10.0.0.2,db\n", b',').unwrap().path, path);
 
         let repo = crate::leader::git::repo_path(&data);
-        let commit = first.body.commit.unwrap();
+        let commit = first.body.commit;
         let file = crate::plan::config::LookupFile {
             text: path.clone(),
             at: crate::plan::config::LookupAt::InCommit {

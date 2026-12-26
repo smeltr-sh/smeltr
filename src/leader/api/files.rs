@@ -78,8 +78,7 @@ pub(crate) struct UnreadableFile {
 pub(crate) struct Unreadable {
     files: Vec<UnreadableFile>,
     /// The commit this was read at, which a write of a listed file sends back.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    commit: Option<String>,
+    commit: String,
 }
 
 /// Every file of a bundle that does not load, by its path within the bundle, with why: what the lenient read
@@ -139,10 +138,7 @@ async fn get_unreadable(
 ) -> Result<Envelope<Unreadable>, Refusal> {
     let read = move || {
         let (files, commit) = unreadable_of(q.open_in(&leader_data_dir(), &area)?)?;
-        Ok::<_, Refusal>(Unreadable {
-            files,
-            commit: Some(commit),
-        })
+        Ok::<_, Refusal>(Unreadable { files, commit })
     };
     blocking(read).await.map(Envelope::ok)
 }
@@ -158,8 +154,7 @@ pub(crate) struct File {
     path: String,
     text: String,
     /// The commit `text` was read at, which the write sends back.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    commit: Option<String>,
+    commit: String,
 }
 
 /// Whether `within` is a file of `files` that does not load.
@@ -210,11 +205,7 @@ async fn get_file(
 ) -> Result<Envelope<File>, Refusal> {
     let path = within.clone();
     let (text, commit) = blocking(move || read_listed_file(&leader_data_dir(), q.name(), &area, &within)).await?;
-    Ok(Envelope::ok(File {
-        path,
-        text,
-        commit: Some(commit),
-    }))
+    Ok(Envelope::ok(File { path, text, commit }))
 }
 
 async fn put_file(

@@ -1330,11 +1330,10 @@ fn new_in(
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct Config {
-    config: Option<FileConfig>,
+    config: FileConfig,
     /// The commit this was read at. An editor sends it back on the save, and a save is refused if the branch has
     /// moved past it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    commit: Option<String>,
+    commit: String,
 }
 
 fn unreadable_errors(raw: &RawBundle) -> Vec<ApiError> {
@@ -1379,8 +1378,8 @@ fn config_in(data_dir: &Path, area: &str, q: &ConfigQuery) -> Result<Envelope<Co
     let status = read_status(&raw.unreadable);
     Ok(Envelope::with(
         Config {
-            config: Some(raw.file),
-            commit: Some(reading.commit),
+            config: raw.file,
+            commit: reading.commit,
         },
         status,
         errors,
@@ -1585,8 +1584,7 @@ async fn put_schemas(
 #[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct Pipelines {
     pipelines: Vec<PipelineDto>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    commit: Option<String>,
+    commit: String,
 }
 
 async fn list_pipelines(
@@ -1602,7 +1600,7 @@ async fn list_pipelines(
 fn pipelines_in(data_dir: &Path, area: &str, q: &ConfigQuery) -> Result<Envelope<Pipelines>, Refusal> {
     let read = config_in(data_dir, area, q)?;
     let body = Pipelines {
-        pipelines: read.body.config.map(|file| file.pipelines).unwrap_or_default(),
+        pipelines: read.body.config.pipelines,
         commit: read.body.commit,
     };
     Ok(Envelope::with(body, read.status, read.errors))
@@ -1611,8 +1609,7 @@ fn pipelines_in(data_dir: &Path, area: &str, q: &ConfigQuery) -> Result<Envelope
 #[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct Pipeline {
     pipeline: Option<PipelineDto>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    commit: Option<String>,
+    commit: String,
 }
 
 async fn get_pipeline(
@@ -1630,14 +1627,14 @@ fn pipeline_in(data_dir: &Path, area: &str, id: &str, q: &ConfigQuery) -> Result
     match raw.file.pipelines.iter().find(|p| p.id == id).cloned() {
         Some(pipeline) => Ok(Envelope::ok(Pipeline {
             pipeline: Some(pipeline),
-            commit: Some(reading.commit),
+            commit: reading.commit,
         })),
         None => {
             let mut errors = vec![ApiError::new(format!("no pipeline {id:?}"))];
             errors.extend(unreadable_errors(&raw));
             let body = Pipeline {
                 pipeline: None,
-                commit: Some(reading.commit),
+                commit: reading.commit,
             };
             Ok(Envelope::with(body, StatusCode::NOT_FOUND, errors))
         }
@@ -1921,10 +1918,7 @@ pub(crate) mod tests {
         assert!(!listed.errors.is_empty());
         assert_eq!(listed.errors, area.errors);
         assert_eq!(listed.body.commit, area.body.commit);
-        assert_eq!(
-            as_json(&listed.body.pipelines),
-            as_json(&area.body.config.as_ref().map(|file| &file.pipelines))
-        );
+        assert_eq!(as_json(&listed.body.pipelines), as_json(&area.body.config.pipelines));
 
         assert!(pipelines_in(&data, ".hidden", &work).is_err());
         std::fs::remove_dir_all(&data).ok();
@@ -3362,14 +3356,14 @@ pub(crate) mod tests {
         let elsewhere = git::branch_tip(&repo, "other").unwrap();
 
         let tip = config_at(&data, "work", None).unwrap();
-        assert_eq!(tip.commit, git::branch_tip(&repo, "work"));
-        assert_eq!(tip.body.config.unwrap().sources.len(), 2);
+        assert_eq!(Some(tip.commit.as_str()), git::branch_tip(&repo, "work").as_deref());
+        assert_eq!(tip.body.config.sources.len(), 2);
 
         let base = config_at(&data, "work", Some(&left_at)).unwrap();
-        assert_eq!(base.commit.as_deref(), Some(left_at.as_str()));
-        assert_eq!(base.body.config.unwrap().sources.len(), 1, "as the branch started");
+        assert_eq!(base.commit, left_at);
+        assert_eq!(base.body.config.sources.len(), 1, "as the branch started");
         assert!(
-            config_at(&data, "work", Some(&deployed)).unwrap().config.is_some(),
+            config_at(&data, "work", Some(&deployed)).is_ok(),
             "main's history is readable"
         );
 
@@ -3397,10 +3391,10 @@ pub(crate) mod tests {
         let read = |id: &str, at: Option<&str>| pipeline_in(&data, config_file::SHARED_DIR, id, &read_of("work", at));
 
         let tip = read("p", None).unwrap();
-        assert_eq!(tip.commit, git::branch_tip(&repo, "work"));
+        assert_eq!(Some(tip.commit.as_str()), git::branch_tip(&repo, "work").as_deref());
         assert_eq!(as_json(&tip.body.pipeline), as_json(&Some(pipeline_p(Some("1")))));
         let base = read("p", Some(&left_at)).unwrap();
-        assert_eq!(base.commit.as_deref(), Some(left_at.as_str()));
+        assert_eq!(base.commit, left_at);
         assert_eq!(
             as_json(&base.body.pipeline),
             as_json(&Some(pipeline_p(None))),
@@ -3409,11 +3403,7 @@ pub(crate) mod tests {
 
         let not_yet = read("q", Some(&left_at)).unwrap();
         assert!(!not_yet.succeeded() && not_yet.body.pipeline.is_none());
-        assert_eq!(
-            not_yet.commit.as_deref(),
-            Some(left_at.as_str()),
-            "missing at a commit it read"
-        );
+        assert_eq!(not_yet.commit, left_at, "missing at a commit it read");
         assert!(read("p", Some("main")).is_err(), "a read that failed names no commit");
         std::fs::remove_dir_all(&data).ok();
     }
