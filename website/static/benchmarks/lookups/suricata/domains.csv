@@ -1,0 +1,15 @@
+domain,category,owner
+login.idp.example,identity,it-ops
+api.payments.example,finance,finance
+crm.salescloud.example,saas,sales
+chat.teamtalk.example,collaboration,it-ops
+meet.teamtalk.example,collaboration,it-ops
+cdn.fastedge.example,cdn,engineering
+updates.osvendor.example,software-update,it-ops
+pkg.langrepo.example,software-update,engineering
+docs.office.example,productivity,it-ops
+mail.office.example,email,it-ops
+storage.cloudbox.example,file-sharing,it-ops
+telemetry.agent.example,monitoring,security
+news.daily.example,news,
+video.stream.example,streaming,
