@@ -67,3 +67,8 @@ impl DestinationSpec for SftpDestinationDto {
         std::time::Duration::from_secs(self.objects.stall_after_secs.0)
     }
 }
+
+/// The shortest stall threshold an SFTP destination takes. A write is cut off at the threshold, so a shorter one
+/// would cut off a sign-in before it finishes, and a request on a dead connection before the SFTP client's own 10 s
+/// timeout drops that connection.
+const SFTP_MIN_STALL_AFTER: u64 = 15;
