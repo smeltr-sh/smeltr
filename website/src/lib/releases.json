@@ -592,7 +592,7 @@
             "prs": [1918]
           },
           {
-            "text": "In your code and conditions, `isNull`, `== null`, `!= null` and `??` now always treat an object as null if it has no fields or all its fields are null. Before, they treated some of these objects as values, such as `{}` in an array or in a field declared as a `variant`.",
+            "text": "In your code and conditions, `isNull`, `== null`, `!= null` and `??` now always treat an object as null if it has no fields or all its fields are null. `keys` and `entries` now always leave out a field that holds such an object. Before, some of these objects counted as values, such as `{}` in an array or in a field declared as a `variant`.",
             "prs": [2052]
           },
           {
