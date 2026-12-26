@@ -3817,7 +3817,7 @@ fn refused_constructs_are_compile_errors() {
             "the return of `f` is {a: i64}, not i64",
         ),
         // arrays and structs
-        ("x = push(split(\"a,b\", \",\"), 5);", "push"),
+        ("x = push(5, split(\"a,b\", \",\"));", "push"),
         ("out = [1, 2, 3].filter(x => x);", "must be bool"),
         ("let f = x => x + 1; out = f;", "is a function"),
         ("out = [1, 2].map(x);", "`x` is not a field"),
@@ -6128,6 +6128,18 @@ fn arrays_of_any_element_join() {
     for (body, want) in [
         ("let a = concat([1], [\"a\"], [2.5]);", json!([1, "a", 2.5])),
         ("let a = [1] + [\"a\"] + [2.5];", json!([1, "a", 2.5])),
+        ("let a = push([1], \"a\");", json!([1, "a"])),
+        (
+            "let a = push([1], $.v, $.o, {k: 2}, null);",
+            json!([1, "text", {"q": 1}, {"k": 2}, null]),
+        ),
+        ("let a = insert([1, 2], 1, \"a\", [3]);", json!([1, "a", [3], 2])),
+        ("let a = push([[1]], \"a\");", json!([[1], "a"])),
+        ("let a = push([{k: 1}], {k: \"a\"});", json!([{"k": 1}, {"k": "a"}])),
+        (
+            "let a = []; for (let x of [1, 2]) { a = push(a, x); a = push(a, \"s\"); }",
+            json!([1, "s", 2, "s"]),
+        ),
         (
             "let a: array<variant> = [1]; for (let x of [1, 2]) { a = a + [\"s\"]; }",
             json!([1, "s", "s"]),
@@ -6137,7 +6149,13 @@ fn arrays_of_any_element_join() {
         assert_eq!(run(&plan, &[doc])[0]["out"], want, "{body}");
     }
     // A declared element type still holds.
-    for body in ["a = [1] + [\"s\"];", "a = a + [\"s\"];", "a = concat(a, [\"s\"]);"] {
+    for body in [
+        "a = [1] + [\"s\"];",
+        "a = a + [\"s\"];",
+        "a = concat(a, [\"s\"]);",
+        "a = push(a, \"s\");",
+        "a = insert(a, 0, \"s\");",
+    ] {
         let e = err(vec![code(0, &format!("let a: array<i64> = [1]; {body} out = a;"))]);
         assert!(e.contains("array<variant>"), "{body}: {e}");
     }

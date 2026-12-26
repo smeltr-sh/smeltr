@@ -143,9 +143,8 @@ pub(crate) enum Ret {
     Same(usize),
     /// `I64` when every argument is `I64`, else `F64`.
     NumericJoin,
-    /// `push`: the array's element type met with every value's, as two ternary branches meet (`DataType::unify`):
-    /// `I64` widens to `F64`, `null` takes the other's type, and anything else must match exactly. A null
-    /// array is an empty one. The `usize` is where the values start -- `1` for `push`, `2` for `insert`, whose second
+    /// `push`: the array's element type met with every value's, as a ternary's branches meet: `I64` widens to `F64`,
+    /// `null` takes the other's type, and types that do not meet make an array of variants. A null array is an empty one. The `usize` is where the values start -- `1` for `push`, `2` for `insert`, whose second
     /// argument is the position.
     Pushed(usize),
     /// Argument `i`'s element type; `null` when the array is null.
@@ -206,8 +205,6 @@ impl Ret {
                     DataType::F64
                 }
             }
-            // Every value is an element of the same array, so the tail has to agree with itself as well as with the
-            // array: `push(xs, "a", 1)` has no common element type, but `push(xs, 1, 1.5)` is an array of numbers.
             Ret::Pushed(first) => {
                 let mut elem = match ty(0) {
                     DataType::Array(e) => *e,
@@ -215,7 +212,7 @@ impl Ret {
                     _ => return None,
                 };
                 for i in *first..args.len() {
-                    elem = elem.unify(&ty(i))?;
+                    elem = elem.unify(&ty(i)).unwrap_or(DataType::Variant);
                 }
                 DataType::Array(Box::new(elem))
             }
@@ -881,9 +878,9 @@ mod typing {
         );
     }
 
-    /// `push` widens `I64` to `F64`, as `DataType::unify` does everywhere else.
+    /// A pushed value meets the array's elements as `DataType::unify` has it, or makes them variants.
     #[test]
-    fn push_widens_i64_and_f64_like_unify_but_nothing_else() {
+    fn push_meets_the_elements_or_makes_them_variants() {
         assert_eq!(
             StdFunc::Push.result_type(&[k(arr(DataType::I64)), k(DataType::F64)]),
             known(arr(DataType::F64))
@@ -894,7 +891,7 @@ mod typing {
         );
         assert_eq!(
             StdFunc::Push.result_type(&[k(arr(DataType::Str)), k(DataType::Bytes)]),
-            None
+            known(arr(DataType::Variant))
         );
     }
 
@@ -902,10 +899,7 @@ mod typing {
     fn a_type_outside_the_pattern_is_refused() {
         assert_eq!(StdFunc::Trim.result_type(&[k(DataType::I64)]), None);
         assert_eq!(StdFunc::ParseInt.result_type(&[k(DataType::Bytes)]), None);
-        assert_eq!(
-            StdFunc::Push.result_type(&[k(arr(DataType::I64)), k(DataType::Str)]),
-            None
-        );
+        assert_eq!(StdFunc::Push.result_type(&[k(DataType::I64), k(DataType::I64)]), None);
         assert_eq!(
             StdFunc::Min.result_type(&[k(DataType::Duration), k(DataType::Duration)]),
             None
