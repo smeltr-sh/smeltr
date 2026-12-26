@@ -18,11 +18,11 @@ use smeltr::io::prometheus::{self, Samples, Version};
 use smeltr::io::receiver::INBOX_BYTES;
 use smeltr::io::settings::{ConnectionLimits, Receiver};
 
-use crate::harness::docker::{Container, Hook, share};
+use crate::harness::docker::{Container, share};
 use crate::harness::fake;
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::port;
-use crate::harness::receiver::{self, Answer, Pki, Presents, Request, Tls, commit};
+use crate::harness::receiver::{self, Answer, Panics, Pki, Presents, Request, Tls, commit};
 
 use crate::harness::remote_write;
 
@@ -1238,17 +1238,7 @@ fn live_prometheus_remote_writes_under_random_configurations() {
     let Some(image) = crate::live::prometheus(TEST) else {
         return;
     };
-    // A panic on any thread but the test's own is the receiver's: its handlers run on the runtime's threads, where a
-    // panic drops a connection and fails no test by itself.
-    let panicked = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let seen = panicked.clone();
-    let test_thread = std::thread::current().id();
-    let _hook = Hook::set(Box::new(move |info| {
-        if std::thread::current().id() != test_thread {
-            seen.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        eprintln!("{info}");
-    }));
+    let panics = Panics::watch();
 
     let endpoint = Endpoint::serve();
     let web = port::free_loopback();
@@ -1401,9 +1391,7 @@ remote_write:
             records += decoded.rows();
             decoded.batch.reclaim(&mut pool);
             commit(&mut source, &batch);
-            if panicked.load(std::sync::atomic::Ordering::Relaxed) {
-                return Err(format!("{what}: the receiver panicked"));
-            }
+            panics.none().map_err(|why| format!("{what}: {why}"))?;
             let settled = started.elapsed() > Duration::from_secs(4);
             let done = match forced {
                 true => failed(web, &url) > 0.0,

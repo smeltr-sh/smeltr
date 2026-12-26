@@ -19,8 +19,8 @@ use smeltr::io::{Source, SourceRecord};
 use crate::harness::docker::container_logs;
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::port;
-use crate::harness::real_sender::{self, Launch, Panics, RealSender};
-use crate::harness::receiver::{self, Pki, Tls};
+use crate::harness::real_sender::{self, Launch, RealSender};
+use crate::harness::receiver::{self, Panics, Pki, Tls};
 use crate::harness::sender::{self, End, Speaks};
 
 /// One receiver's settings, as an operator could save them.
@@ -660,7 +660,10 @@ fn every_setting_takes_each_message_once_however_it_is_framed() {
             Duration::from_millis(200),
             deadline,
             |batch| {
-                records.extend(receiver::read_back(batch, "syslog", &remote).map_err(|why| format!("{what}: {why}"))?);
+                records.extend(
+                    receiver::read_back(batch, "socketReceiver", "syslog", &remote)
+                        .map_err(|why| format!("{what}: {why}"))?,
+                );
                 Ok(records.len() >= expected.len())
             },
         )?;
@@ -912,7 +915,7 @@ fn live_senders_deliver_every_line_once_under_random_configurations() {
         let real = RealSender::start(&format!("syslog-fuzz-{seed}"), &pki, &log, &launch)?;
         let remote = settings.connect.ip().to_string();
         let read = |batch: &[SourceRecord]| {
-            (receiver::read_back(batch, "syslog", &remote)?.iter())
+            (receiver::read_back(batch, "socketReceiver", "syslog", &remote)?.iter())
                 .map(|record| line_of(record, sender.keeps_newline()))
                 .collect()
         };

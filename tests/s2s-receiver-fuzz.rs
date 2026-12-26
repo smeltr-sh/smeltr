@@ -24,11 +24,11 @@ use smeltr::io::settings::{HecReceiverConfig, Receiver, S2sReceiverConfig};
 use smeltr::io::{Source, SourceFields, SourceRecord};
 use smeltr::plan::fields::SourceMeta;
 
-use crate::harness::docker::{Container, Hook, Scratch, share};
+use crate::harness::docker::{Container, Scratch, share};
 use crate::harness::fake;
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::port;
-use crate::harness::receiver::{self, Pki, Presents, Tls, commit};
+use crate::harness::receiver::{self, Panics, Pki, Presents, Tls, commit};
 use crate::harness::sender::{self, Speaks};
 
 /// One receiver's settings, as an operator could save them.
@@ -1663,10 +1663,7 @@ fn forward(
     let tcp = TcpStream::connect(at).map_err(|e| format!("connecting: {e}"))?;
     tcp.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     tcp.set_write_timeout(Some(Duration::from_secs(30))).unwrap();
-    let speaks = match tls {
-        Tls::None => Speaks::Plain,
-        _ => Speaks::Tls(plan.presents),
-    };
+    let speaks = Speaks::over(tls, plan.presents);
     let mut wire = sender::speaking(tcp, speaks, pki);
     let _ = wire.write_all(&plan.opening).and_then(|()| wire.flush());
     if plan.answered {
@@ -2032,10 +2029,7 @@ fn httpout(at: SocketAddr, tls: Tls, pki: &Pki, token: &str, body: &[u8]) -> (u1
     let tcp = TcpStream::connect(at).unwrap();
     tcp.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     tcp.set_write_timeout(Some(Duration::from_secs(30))).unwrap();
-    let speaks = match tls {
-        Tls::None => Speaks::Plain,
-        _ => Speaks::Tls(Presents::Trusted),
-    };
+    let speaks = Speaks::over(tls, Presents::Trusted);
     let mut wire = sender::speaking(tcp, speaks, pki);
     let expect = body.len() > 16 * 1024;
     let mut head = format!(
@@ -2569,17 +2563,7 @@ fn live_universal_forwarders_send_random_outputs_as_an_indexer_breaks_them() {
         installed.is_ok(),
         "another test set the global subscriber, so the receivers' warnings would go unheard: run this test by itself"
     );
-    // A panic on any thread but the test's own is the receiver's: its handlers run on the runtime's threads, where a
-    // panic drops a connection and fails no test by itself.
-    let panicked = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let seen = panicked.clone();
-    let test_thread = std::thread::current().id();
-    let _hook = Hook::set(Box::new(move |info| {
-        if std::thread::current().id() != test_thread {
-            seen.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        eprintln!("{info}");
-    }));
+    let panics = Panics::watch();
 
     // The forwarder reads every seed's files from its start, so every receiver is open before it starts.
     let seeds = fuzz::seeds(1..25);
@@ -2701,9 +2685,7 @@ fn live_universal_forwarders_send_random_outputs_as_an_indexer_breaks_them() {
             take_all(&mut received);
         }
         deadline = Instant::now() + Duration::from_secs(120);
-        if panicked.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(format!("{what}: a receiver panicked"));
-        }
+        panics.none().map_err(|why| format!("{what}: {why}"))?;
         let warned = std::mem::take(&mut *warnings.lock());
         if !warned.is_empty() {
             return Err(format!("{what}: the receivers warned: {warned:#?}"));
