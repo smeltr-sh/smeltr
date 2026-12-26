@@ -1,0 +1,7 @@
+[
+  { "cores": 2, "gib": 4, "maintains": false },
+  { "cores": 4, "gib": 8, "maintains": true },
+  { "cores": 8, "gib": 16, "maintains": true },
+  { "cores": 16, "gib": 32, "maintains": true },
+  { "cores": 32, "gib": 64, "maintains": true }
+]

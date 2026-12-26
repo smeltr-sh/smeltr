@@ -71,6 +71,15 @@ turndown.addRule('given', {
   replacement: (content, node) =>
     `\`${node.textContent}\`${node.nextElementSibling?.classList.contains('given') ? ';' : ':'}`,
 });
+// A field is written as the value the page shows in it, because the results under it are for that value.
+turndown.addRule('field', {
+  filter: (node) => node.nodeName === 'LABEL' && node.querySelector('input, select') !== null,
+  replacement: (_, node) => {
+    const field = node.querySelector('input, select');
+    const chosen = field.querySelector('option[selected]')?.textContent.trim();
+    return `\n\n${node.firstChild.textContent.trim()}: ${chosen ?? field.getAttribute('value')}\n\n`;
+  },
+});
 // Only for the eye.
 turndown.remove(['button', 'nav', 'script', 'style']);
 turndown.addRule('page tools', {

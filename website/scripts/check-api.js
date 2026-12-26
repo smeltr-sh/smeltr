@@ -6,6 +6,7 @@ import openapi from '../src/lib/openapi.json' with { type: 'json' };
 import { listed } from '../src/lib/openapi.ts';
 import { current, opening, reference, slug, unreleased } from '../src/lib/api-reference.ts';
 import { newestFirst } from '../src/lib/release.ts';
+import { sizeFor } from '../src/lib/worker-size.ts';
 
 const routed = new Set();
 for (const [path, operations] of Object.entries(openapi.paths))
@@ -52,6 +53,21 @@ for (const [linked, opens] of [
     throw Error(`Linked to "${linked}", it opens ${opening(linked, '1.10.0', older)}`);
 if (['1.9.0', '1.10.0', '1.10.1'].sort(newestFirst).join() !== '1.10.1,1.10.0,1.9.0')
   throw Error('Releases are not newest first');
+// The worker size the sizing guide gives, by GB a day, bytes a record and whether the workers maintain tables.
+for (const [gigabytes, recordBytes, maintains, expected] of [
+  [1, 1600, false, '1 x 2'],
+  [1000, 400, false, '1 x 2'],
+  [1000, 400, true, '1 x 4'],
+  [10000, 200, false, '1 x 16'],
+  [10000, 800, false, '1 x 4'],
+  // Four cores are enough for the records, and leave none for table maintenance.
+  [10000, 800, true, '1 x 8'],
+  [200000, 800, false, '3 x 32'],
+]) {
+  const { workers, cores } = sizeFor(gigabytes, recordBytes, maintains);
+  if (`${workers} x ${cores}` !== expected)
+    throw Error(`${gigabytes} GB a day in ${recordBytes}-byte records gets ${workers} x ${cores}`);
+}
 // Each release since 1.5.1, the first with an API reference, keeps the operations it shipped with.
 const at = (path) => new URL('../' + path, import.meta.url);
 const kept = at('src/lib/api-releases/');

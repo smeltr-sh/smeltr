@@ -866,6 +866,13 @@ mod tests {
     /// one HTTP receiver into one maintained table. Its columnar budget is at its most, so weights move memory between
     /// these three alone.
     fn receiver_and_table(lane_batches: usize, weights: MemoryWeights) -> [usize; 3] {
+        let fitted = fit_receiver_and_table(16 * 1024 * MIB, 16, lane_batches, weights);
+        assert_eq!(fitted.columnar, 16 * COLUMNAR_BYTES_PER_THREAD);
+        [fitted.sources, fitted.egress, fitted.maintenance]
+    }
+
+    /// The memory split of a worker running one HTTP receiver into one maintained table.
+    fn fit_receiver_and_table(memory: usize, threads: usize, lane_batches: usize, weights: MemoryWeights) -> Fit {
         let mut topology = crate::config_file::load_str(
             r#"{ "version": 1,
                  "sources": [{ "id": "in", "type": "httpReceiver", "port": 8080, "tokens": { "t": "T" } }],
@@ -874,10 +881,7 @@ mod tests {
         .expect("the bundle loads")
         .topology;
         let delivered = every(&topology);
-        let memory = 16 * 1024 * MIB;
-        let fitted = fit(&mut topology, &delivered, lane_batches, memory, 16, None, weights);
-        assert_eq!(fitted.columnar, 16 * COLUMNAR_BYTES_PER_THREAD);
-        [fitted.sources, fitted.egress, fitted.maintenance]
+        fit(&mut topology, &delivered, lane_batches, memory, threads, None, weights)
     }
 
     #[test]
@@ -945,6 +949,24 @@ mod tests {
             })
         });
         assert_eq!(guide, serde_json::json!(sized));
+    }
+
+    /// The sizing guide marks a size for table maintenance exactly when maintenance then gets the 2.5 GiB that the
+    /// Iceberg and Delta pages say compaction of a sorted table with 100 columns can take.
+    #[test]
+    fn the_sizing_guide_suggests_enough_memory_to_compact() {
+        let sizes: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../../website/src/lib/worker-sizes.json")).unwrap();
+        assert!(sizes.iter().any(|size| size["maintains"] == true));
+        for size in sizes {
+            let threads = size["cores"].as_u64().unwrap() as usize;
+            let limit = size["gib"].as_f64().unwrap() * (1024 * MIB) as f64;
+            let memory = (limit * super::super::deploy::MACHINE_SHARE) as usize;
+            let lanes = super::super::deploy::lane_depth(threads, 1);
+            let fitted = fit_receiver_and_table(memory, threads, lanes, MemoryWeights::default());
+            let enough = fitted.maintenance >= 2560 * MIB;
+            assert_eq!(size["maintains"], enough, "{size}: {fitted:?}");
+        }
     }
 
     /// The weights are the whole split, however many sources and destinations a worker runs and whatever their kinds.
