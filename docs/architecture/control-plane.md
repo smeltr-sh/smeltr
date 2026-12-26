@@ -250,6 +250,10 @@ while it is larger than all before it together. The others go to the next merge
 of the same run. That merge may rewrite a large cluster for little new data. A
 cluster left over alone waits.
 
+When memory is still free after a merge has taken its clusters, the merge
+fetches the next part of each cluster while it reads the one before. When memory
+is not free, it waits for each part as it comes to it.
+
 The fewer clusters a merge has memory for, the more often a row is rewritten
 before its cluster is full. When a merge leaves clusters out for lack of memory
 and has room for fewer than 10, the run logs a warning that says how much memory
