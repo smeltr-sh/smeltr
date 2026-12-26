@@ -4172,8 +4172,8 @@ impl Run {
         files.chain(commits).collect()
     }
 
-    /// Err unless `delta_kernel` refuses the table for a reason known here: a gap in `delta_kernel`, or something
-    /// another writer did that the Delta protocol does not allow.
+    /// Err unless `delta_kernel` refuses the table for a reason known here: a gap in `delta_kernel`, a table that
+    /// has no columns yet, or something another writer did that the Delta protocol does not allow.
     fn refused_by_delta(&self, commits: &BTreeMap<String, Bytes>, latest: i64, why: &str) -> Result<(), String> {
         // The versions after the last one that `delta_kernel` reads. The oldest is the commit it refuses.
         let blamed = (0..=latest).rev().map_while(|version| {
@@ -4189,7 +4189,12 @@ impl Run {
         let ours = !commit.contains(&format!(r#""engineInfo":"{OTHER}""#));
         reach(match () {
             _ if delta_read_back::far_year(&first) => "far partition year refused by delta_kernel",
-            _ if !ours && first.contains("does not have any columns") => "table of no columns refused by delta_kernel",
+            // Under `each`, a table whose record declares no field has no columns until the first key arrives.
+            _ if (!ours || self.config.other_keys == OtherKeys::Each)
+                && first.contains("does not have any columns") =>
+            {
+                "table of no columns refused by delta_kernel"
+            }
             _ if !ours && delta_read_back::not_allowed(&first) => "another writer's table refused by delta_kernel",
             _ => return Err(format!("delta_kernel refuses commit {version}: {first}")),
         });
