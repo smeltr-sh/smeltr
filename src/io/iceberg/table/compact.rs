@@ -38,8 +38,6 @@ enum Committed {
     Yes,
     /// Another writer changed one of the replaced files first.
     Changed,
-    /// Other writers' commits came first for as long as a commit may take.
-    Behind,
 }
 
 impl IcebergMaintainer {
@@ -162,7 +160,7 @@ impl IcebergMaintainer {
                 let each: Vec<_> = halves.map(|half| self.commit(fit, read, half)).collect();
                 each.into_iter().sum()
             }
-            Committed::Changed | Committed::Behind => Ok(0),
+            Committed::Changed => Ok(0),
         }
     }
 
@@ -191,7 +189,7 @@ impl IcebergMaintainer {
                 Err(CommitFailure::Unknown(why) | CommitFailure::Failed(why)) => return Err(why),
             }
             let Some(wait) = retry.next(&CommitError::Conflict, Instant::now()) else {
-                return Ok(Committed::Behind);
+                return Err(retry.conflicted());
             };
             std::thread::sleep(wait);
         }
@@ -232,16 +230,12 @@ impl Fit {
         };
         let mut held = self.objects.memory.grant();
         let list = manifest::read_manifest_list(&self.get(&parent.manifest_list, &mut held)?)?;
-        let spec_of = |id: i32| {
-            (self.metadata.partition_specs.iter())
-                .find(|s| s.spec_id == id)
-                .ok_or_else(|| format!("the table has no partition spec {id}"))
-        };
         // The files' own spec: another writer may have changed the table's default since `read`.
-        let mut manifests = match files {
-            [] => Vec::new(),
-            _ => vec![self.put_manifest(spec_of(spec_id)?, snapshot_id, files)?],
+        let added = match files {
+            [] => None,
+            _ => Some(self.manifest(self.spec_by_id(spec_id)?, snapshot_id, files)?),
         };
+        let (mut manifests, mut written): (Vec<_>, Vec<_>) = added.into_iter().unzip();
         let (mut found, mut removed) = (0, Vec::new());
         let contents = (self.files()).get_each(list.iter().map(|m| m.manifest_path.as_str()), &mut held)?;
         for (m, bytes) in list.into_iter().zip(contents) {
@@ -265,7 +259,7 @@ impl Fit {
                 manifests.push(m);
                 continue;
             }
-            let spec = spec_of(m.partition_spec_id)?;
+            let spec = self.spec_by_id(m.partition_spec_id)?;
             let rewritten: Vec<DataFileEntry> = manifest::merge(entries, snapshot_id)
                 .into_iter()
                 .map(|mut e| {
@@ -276,12 +270,16 @@ impl Fit {
                     e
                 })
                 .collect();
-            manifests.push(self.put_manifest(spec, snapshot_id, &rewritten)?);
+            let (listed, file) = self.manifest(spec, snapshot_id, &rewritten)?;
+            held.take_more(file.1.content_length())?;
+            manifests.push(listed);
+            written.push(file);
         }
         if found != replaced.len() {
             return Ok(None);
         }
-        let summary = self.summary("replace", spec_of(spec_id)?, files, &removed)?;
+        self.put_each(&written)?;
+        let summary = self.summary("replace", self.spec_by_id(spec_id)?, files, &removed)?;
         self.snapshot_of(snapshot_id, manifests, summary).map(Some)
     }
 }
@@ -300,7 +298,7 @@ pub(super) mod tests {
     use roaring::RoaringTreemap;
 
     use super::super::tests::{
-        Fake, ROUND_TRIP, committer, compaction, config, counted, live_files, serve, sketched, slowed, st,
+        Fake, Fault, ROUND_TRIP, committer, compaction, config, counted, live_files, serve, sketched, slowed, st,
     };
     use super::*;
     use crate::core::column::DataType;
@@ -388,23 +386,80 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_compaction_reads_the_tables_manifests_side_by_side_to_commit() {
+    fn a_compaction_reads_and_writes_the_tables_manifests_side_by_side_to_commit() {
         let fake = Arc::new(Mutex::new(Fake::default()));
         let url = serve(fake.clone());
         let store = Arc::new(InMemory::new());
         let record = st(&[("id", DataType::I64), ("host", DataType::Str)]);
         let mut committer = committer(&url, &config(&url, &["host"]), &record, &store);
-        let replaced = commit_rows(&mut committer, &store, "a", &[0]);
-        for id in 1..20 {
-            commit_rows(&mut committer, &store, "a", &[id]);
-        }
+        // More manifests than are read or written at once, each with a file to replace.
+        let files: Vec<_> = (0..40)
+            .map(|id| commit_rows(&mut committer, &store, "a", &[id]))
+            .collect();
         let read = committer.fit.metadata.current_snapshot().unwrap().clone();
         slowed(&mut committer, &store);
         let started = Instant::now();
-        let replaced = HashSet::from([replaced.as_str()]);
+        let replaced = files.iter().map(String::as_str).collect();
         let snapshot = (committer.fit).replace(snapshot_id(), &read, committer.fit.spec.spec_id, &replaced, &[]);
-        assert!(snapshot.unwrap().is_some());
-        assert!(started.elapsed() < ROUND_TRIP * 20, "{:?}", started.elapsed());
+        assert!(started.elapsed() < ROUND_TRIP * 40, "{:?}", started.elapsed());
+
+        let mut held = committer.fit.objects.memory.grant();
+        let list = (committer.fit.files())
+            .manifests(&snapshot.unwrap().unwrap(), &mut held)
+            .unwrap();
+        assert_eq!(
+            list.len(),
+            40,
+            "manifests are not merged below the table's minimum count"
+        );
+        assert!(list.iter().all(|m| m.deleted_files_count == Some(1)));
+    }
+
+    #[test]
+    fn a_compaction_other_writers_keep_beating_logs_how_often_they_did() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let store = Arc::new(InMemory::new());
+        let record = st(&[("id", DataType::I64), ("host", DataType::Str)]);
+        let mut committer = committer(&url, &config(&url, &["host"]), &record, &store);
+        commit_rows(&mut committer, &store, "a", &[1]);
+        commit_rows(&mut committer, &store, "a", &[2]);
+        committer.fit.objects.stall_after = std::time::Duration::from_secs(1);
+        fake.lock().faults = vec![Fault::Refused; 10_000];
+
+        let memory = crate::memory_bank::ample();
+        let said = crate::logs::said(|| committer.maintainer().maintain(Maintenance::Daily, &memory));
+
+        let refused = 10_000 - fake.lock().faults.len();
+        assert!(refused > 1, "{refused}");
+        let error =
+            format!("commit did not land within 1s: other writer commits interrupted the write {refused} times");
+        let told = |fields: &[(String, String)]| fields.contains(&("error".to_string(), error.clone()));
+        assert!(
+            (said.iter()).any(|(_, _, name, fields)| name == "files_not_compacted" && told(fields)),
+            "{said:?}"
+        );
+    }
+
+    #[test]
+    fn a_compaction_writes_nothing_when_a_file_it_replaces_is_gone() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let store = Arc::new(InMemory::new());
+        let record = st(&[("id", DataType::I64), ("host", DataType::Str)]);
+        let mut committer = committer(&url, &config(&url, &["host"]), &record, &store);
+        let file = commit_rows(&mut committer, &store, "a", &[1]);
+        let read = committer.fit.metadata.current_snapshot().unwrap().clone();
+        let added = live_files(&committer);
+        let objects = || {
+            let listed = futures_util::TryStreamExt::try_collect::<Vec<_>>(store.list(None));
+            objects::runtime().unwrap().block_on(listed).unwrap().len()
+        };
+        let before = objects();
+        let replaced = HashSet::from([file.as_str(), "gone"]);
+        let snapshot = (committer.fit).replace(snapshot_id(), &read, committer.fit.spec.spec_id, &replaced, &added);
+        assert_eq!(snapshot, Ok(None));
+        assert_eq!(objects(), before);
     }
 
     /// Commits `deletes`, each with its bytes put at its key, in a snapshot of their own.

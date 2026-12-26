@@ -650,6 +650,8 @@
     const down = (e: PointerEvent) => {
       if (e.button !== 0 || o.skip?.(e)) return;
       e.stopPropagation();
+      // Selected text under the press would start a drag of its own, which cancels this one.
+      getSelection()?.removeAllRanges();
       el.setPointerCapture(e.pointerId);
       start = { x: e.clientX, y: e.clientY };
       moved = false;

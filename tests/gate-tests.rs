@@ -3717,6 +3717,18 @@ fn a_local_account_that_holds_no_area_has_no_session() {
     // The reason is for whoever knows the password.
     let (status, body) = sign_in("not the password at all");
     assert_eq!(status, 401, "{body}");
+    // The log tells an administrator which was which.
+    let refused = leader.logged(&op.session, "accounts", "sign_in_refused", |lines| lines.len() == 2);
+    for reason in [
+        "no role gives access to any area",
+        "no enabled account has this username and password",
+    ] {
+        assert_eq!(
+            refused.iter().filter(|line| line["reason"] == reason).count(),
+            1,
+            "{refused:?}"
+        );
+    }
 
     given(serde_json::json!(["administrator"]));
     assert_eq!(sign_in(CHOSEN_PASSWORD).0, 200);

@@ -373,8 +373,7 @@ async fn worker_list(state: &AppState, access: &access::Access) -> Result<Worker
             }
             threads.sort_by(|a, b| a.report.thread_id.cmp(&b.report.thread_id));
             let revoked = credential.as_ref().is_some_and(|c| c.revoked);
-            let freshest = threads.iter().min_by_key(|t| t.last_seen_millis_ago);
-            let status = registry::WorkerStatus::of(revoked, freshest, heartbeat_window());
+            let status = registry::WorkerStatus::of(revoked, threads.first(), heartbeat_window());
             Some(WorkerOut {
                 accepts: if status == registry::WorkerStatus::Online {
                     state.directives.accepts(&worker_id)

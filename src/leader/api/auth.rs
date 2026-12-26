@@ -318,7 +318,6 @@ async fn login(
     // Only the socket's own peer. A forwarded header is whatever the client wrote unless a trusted proxy replaced
     // it, and trusting one unconditionally would let an attacker spend somebody else's bucket -- or, worse, a
     // fresh one per guess. Behind a proxy the peer is the proxy, so there the address bucket is not counted.
-    let address = peer.ip().to_string();
     let per_address = (!auth.origin.proxied).then_some(peer.ip());
     let canonical = accounts::canonical_username(&request.username).unwrap_or_else(|| request.username.clone());
     if let Err(wait) = auth.throttle.allow(&canonical, per_address, Instant::now()) {
@@ -332,17 +331,16 @@ async fn login(
     };
     let store = auth.store.clone();
     let username = request.username.clone();
-    let password = request.password.clone();
-    let outcome = blocking(move || accounts::authenticate(store.as_ref(), &username, &password)).await;
+    let outcome = blocking(move || accounts::authenticate(store.as_ref(), &username, &request.password)).await;
 
     let outcome = outcome.map_err(|e| store_unavailable_because("a sign-in could not be verified", &e))?;
 
-    let refused = async |refusal: Refusal| {
+    let refused = async |refusal: Refusal, reason: &str| {
         // The username, never the password -- and a bounded form of it. An unknown name is whatever was sent, so
         // recording it whole would let an unauthenticated caller write a body-sized row per attempt and fill the
         // leader's disk through the throttle.
         let subject = bounded(&canonical);
-        tracing::warn!(name: "sign_in_refused", target: "accounts", subject = %subject, %address, "a sign-in was refused");
+        tracing::warn!(name: "sign_in_refused", target: "accounts", subject = %subject, address = %peer.ip(), reason, "a sign-in was refused");
         accounts::record_async(auth.store.clone(), &Actor::anonymous(), "login", &subject, "refused").await;
         Err(refusal.into())
     };
@@ -352,7 +350,7 @@ async fn login(
         rehash,
     } = outcome
     else {
-        return refused(unauthorized(GENERIC_REFUSAL)).await;
+        return refused(unauthorized(GENERIC_REFUSAL), NO_MATCH).await;
     };
 
     // The generation the password was verified against. The session is bound to it, so a reset landing from
@@ -395,11 +393,11 @@ async fn login(
     // A reset, revocation or disable that landed since the hash was checked has moved the account past what
     // was verified. Refused like any other sign-in that no longer matches: the next attempt is judged afresh.
     if current.generation != verified {
-        return refused(unauthorized(GENERIC_REFUSAL)).await;
+        return refused(unauthorized(GENERIC_REFUSAL), NO_MATCH).await;
     }
     // The password was right, so the reason tells a guesser nothing.
     if !admitted(&current, &access) {
-        return refused(Refusal::forbidden(NOTHING_HELD)).await;
+        return refused(Refusal::forbidden(NOTHING_HELD), NO_AREA).await;
     }
 
     let Some(issued) = auth
@@ -452,8 +450,14 @@ pub(crate) fn bounded(text: &str) -> String {
 /// exactly what an attacker is asking.
 const GENERIC_REFUSAL: &str = "that username and password do not match an account that can sign in";
 
+/// The same refusal, as the log gives it to an administrator.
+const NO_MATCH: &str = "no enabled account has this username and password";
+
 /// What a person whose account holds no area is told.
 const NOTHING_HELD: &str = "your account has no permissions -- ask an administrator to give it a role";
+
+/// The same refusal, as the log gives it to an administrator.
+const NO_AREA: &str = "no role gives access to any area";
 
 /// `DELETE /api/auth/session`: end this session.
 ///
