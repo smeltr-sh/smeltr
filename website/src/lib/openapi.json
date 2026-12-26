@@ -30451,7 +30451,7 @@
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_areas__area__destinations",
-            "description": "The branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` from `GET /api/areas/{area}` as `x-smeltr-base-commit`."
+            "description": "The branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` that `GET /api/areas/{area}` answers for the same `branch` as `x-smeltr-base-commit`."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_areas__area__destinations",
@@ -30583,7 +30583,7 @@
           },
           "409": {
             "$ref": "#/components/responses/DELETE_api_areas__area__files__path_",
-            "description": "The branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` from `GET /api/areas/{area}` as `x-smeltr-base-commit`."
+            "description": "The branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` that `GET /api/areas/{area}` answers for the same `branch` as `x-smeltr-base-commit`."
           },
           "422": {
             "$ref": "#/components/responses/DELETE_api_areas__area__files__path_",
@@ -30830,7 +30830,7 @@
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_areas__area__files__path_",
-            "description": "The branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` from `GET /api/areas/{area}` as `x-smeltr-base-commit`."
+            "description": "The branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` that `GET /api/areas/{area}` answers for the same `branch` as `x-smeltr-base-commit`."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_areas__area__files__path_",
@@ -30967,7 +30967,7 @@
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_areas__area__grok-patterns",
-            "description": "The branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` from `GET /api/areas/{area}` as `x-smeltr-base-commit`."
+            "description": "The branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` that `GET /api/areas/{area}` answers for the same `branch` as `x-smeltr-base-commit`."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_areas__area__grok-patterns",
@@ -31122,7 +31122,7 @@
           },
           "409": {
             "$ref": "#/components/responses/POST_api_areas__area__imports",
-            "description": "A `taken` object or a credential has no decision, or a decision cannot be used. Read `errors`, and send the request again with every decision.\n\nThe branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` from `GET /api/areas/{area}` as `x-smeltr-base-commit`."
+            "description": "A `taken` object or a credential has no decision, or a decision cannot be used. Read `errors`, and send the request again with every decision.\n\nThe branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` that `GET /api/areas/{area}` answers for the same `branch` as `x-smeltr-base-commit`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_areas__area__imports",
@@ -31255,7 +31255,7 @@
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_areas__area__lookups",
-            "description": "The branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` from `GET /api/areas/{area}` as `x-smeltr-base-commit`."
+            "description": "The branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` that `GET /api/areas/{area}` answers for the same `branch` as `x-smeltr-base-commit`."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_areas__area__lookups",
@@ -31811,7 +31811,7 @@
           },
           "409": {
             "$ref": "#/components/responses/POST_api_areas__area__lookups_upload",
-            "description": "The branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` from `GET /api/areas/{area}` as `x-smeltr-base-commit`."
+            "description": "The branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` that `GET /api/areas/{area}` answers for the same `branch` as `x-smeltr-base-commit`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_areas__area__lookups_upload",
@@ -31979,11 +31979,11 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_areas__area__moves",
-            "description": "The branch has no such worker group. List its worker groups with `GET /api/worker-groups`.\n\nThe area has no such object. Check `part` and `id` in `GET /api/areas/{area}`."
+            "description": "The branch has no such worker group. List its worker groups with `GET /api/worker-groups`.\n\nThe area has no such object. Check `part` and `id` in `GET /api/areas/{area}`. For a sample or a test, look in `GET /api/areas/{area}/samples` or `GET /api/areas/{area}/tests`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_areas__area__moves",
-            "description": "The move cannot be made as sent, and `exceptions` says why. Change `ticked`, and preview the move again.\n\nThe branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` from `GET /api/areas/{area}` as `x-smeltr-base-commit`."
+            "description": "The move cannot be made as sent, and `exceptions` says why. Change `ticked`, and preview the move again.\n\nThe branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` that `GET /api/areas/{area}` answers for the same `branch` as `x-smeltr-base-commit`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_areas__area__moves",
@@ -32304,7 +32304,7 @@
           },
           "409": {
             "$ref": "#/components/responses/DELETE_api_areas__area__pipelines__id_",
-            "description": "The branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` from `GET /api/areas/{area}` as `x-smeltr-base-commit`."
+            "description": "The branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` that `GET /api/areas/{area}` answers for the same `branch` as `x-smeltr-base-commit`."
           },
           "422": {
             "$ref": "#/components/responses/DELETE_api_areas__area__pipelines__id_",
@@ -32589,7 +32589,7 @@
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_areas__area__pipelines__id_",
-            "description": "The branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` from `GET /api/areas/{area}` as `x-smeltr-base-commit`."
+            "description": "The branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` that `GET /api/areas/{area}` answers for the same `branch` as `x-smeltr-base-commit`."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_areas__area__pipelines__id_",
@@ -33361,7 +33361,7 @@
           },
           "409": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_imports",
-            "description": "The branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` from `GET /api/areas/{area}` as `x-smeltr-base-commit`."
+            "description": "The branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` that `GET /api/areas/{area}` answers for the same `branch` as `x-smeltr-base-commit`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_imports",
@@ -33529,11 +33529,11 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_moves",
-            "description": "The branch has no such worker group. List its worker groups with `GET /api/worker-groups`.\n\nThe area has no such object. Check `part` and `id` in `GET /api/areas/{area}`."
+            "description": "The branch has no such worker group. List its worker groups with `GET /api/worker-groups`.\n\nThe area has no such object. Check `part` and `id` in `GET /api/areas/{area}`. For a sample or a test, look in `GET /api/areas/{area}/samples` or `GET /api/areas/{area}/tests`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_moves",
-            "description": "The branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` from `GET /api/areas/{area}` as `x-smeltr-base-commit`."
+            "description": "The branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` that `GET /api/areas/{area}` answers for the same `branch` as `x-smeltr-base-commit`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_moves",
@@ -34451,7 +34451,7 @@
           },
           "409": {
             "$ref": "#/components/responses/POST_api_areas__area__samples",
-            "description": "The capture is still running. Stop it with `POST /api/captures/{session}/stop`.\n\nThe capture has no records. Capture or paste some first.\n\nThe branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` from `GET /api/areas/{area}` as `x-smeltr-base-commit`.\n\nAnother ID differs from this one only in capital letters, spaces, punctuation or letters outside A to Z. Use an ID with other letters from A to Z, or other digits.\n\nA file that cannot be read is stored under this ID. Delete it with `DELETE /api/areas/{area}/samples/{id}` first, or use another ID."
+            "description": "The capture is still running. Stop it with `POST /api/captures/{session}/stop`.\n\nThe capture has no records. Capture or paste some first.\n\nThe branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` that `GET /api/areas/{area}` answers for the same `branch` as `x-smeltr-base-commit`.\n\nAnother ID differs from this one only in capital letters, spaces, punctuation or letters outside A to Z. Use an ID with other letters from A to Z, or other digits.\n\nA file that cannot be read is stored under this ID. Delete it with `DELETE /api/areas/{area}/samples/{id}` first, or use another ID."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_areas__area__samples",
@@ -34583,11 +34583,11 @@
           },
           "409": {
             "$ref": "#/components/responses/DELETE_api_areas__area__samples__id_",
-            "description": "The branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` from `GET /api/areas/{area}` as `x-smeltr-base-commit`."
+            "description": "The branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` that `GET /api/areas/{area}` answers for the same `branch` as `x-smeltr-base-commit`."
           },
           "422": {
             "$ref": "#/components/responses/DELETE_api_areas__area__samples__id_",
-            "description": "The area or `branch` is not a valid name, or `branch` is missing or is main. Name a work branch."
+            "description": "The area, the ID or `branch` is not a valid name, or `branch` is missing or is main. Name a work branch."
           },
           "default": {
             "$ref": "#/components/responses/DELETE_api_areas__area__samples__id_"
@@ -34866,7 +34866,7 @@
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_areas__area__samples__id_",
-            "description": "The branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` from `GET /api/areas/{area}` as `x-smeltr-base-commit`.\n\nAnother ID differs from this one only in capital letters, spaces, punctuation or letters outside A to Z. Use an ID with other letters from A to Z, or other digits.\n\nA file that cannot be read is stored under this ID. Delete it with `DELETE /api/areas/{area}/samples/{id}` first, or use another ID."
+            "description": "The branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` that `GET /api/areas/{area}` answers for the same `branch` as `x-smeltr-base-commit`.\n\nAnother ID differs from this one only in capital letters, spaces, punctuation or letters outside A to Z. Use an ID with other letters from A to Z, or other digits.\n\nA file that cannot be read is stored under this ID. Delete it with `DELETE /api/areas/{area}/samples/{id}` first, or use another ID."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_areas__area__samples__id_",
@@ -35003,7 +35003,7 @@
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_areas__area__schemas",
-            "description": "The branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` from `GET /api/areas/{area}` as `x-smeltr-base-commit`."
+            "description": "The branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` that `GET /api/areas/{area}` answers for the same `branch` as `x-smeltr-base-commit`."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_areas__area__schemas",
@@ -35169,7 +35169,7 @@
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources-and-routes",
-            "description": "The branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` from `GET /api/areas/{area}` as `x-smeltr-base-commit`."
+            "description": "The branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` that `GET /api/areas/{area}` answers for the same `branch` as `x-smeltr-base-commit`."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources-and-routes",
@@ -36914,11 +36914,11 @@
           },
           "409": {
             "$ref": "#/components/responses/DELETE_api_areas__area__tests__id_",
-            "description": "The branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` from `GET /api/areas/{area}` as `x-smeltr-base-commit`."
+            "description": "The branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` that `GET /api/areas/{area}` answers for the same `branch` as `x-smeltr-base-commit`."
           },
           "422": {
             "$ref": "#/components/responses/DELETE_api_areas__area__tests__id_",
-            "description": "The area or `branch` is not a valid name, or `branch` is missing or is main. Name a work branch."
+            "description": "The area, the ID or `branch` is not a valid name, or `branch` is missing or is main. Name a work branch."
           },
           "default": {
             "$ref": "#/components/responses/DELETE_api_areas__area__tests__id_"
@@ -37197,7 +37197,7 @@
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_areas__area__tests__id_",
-            "description": "The branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` from `GET /api/areas/{area}` as `x-smeltr-base-commit`.\n\nAnother ID differs from this one only in capital letters, spaces, punctuation or letters outside A to Z. Use an ID with other letters from A to Z, or other digits.\n\nA file that cannot be read is stored under this ID. Delete it with `DELETE /api/areas/{area}/tests/{id}` first, or use another ID."
+            "description": "The branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` that `GET /api/areas/{area}` answers for the same `branch` as `x-smeltr-base-commit`.\n\nAnother ID differs from this one only in capital letters, spaces, punctuation or letters outside A to Z. Use an ID with other letters from A to Z, or other digits.\n\nA file that cannot be read is stored under this ID. Delete it with `DELETE /api/areas/{area}/tests/{id}` first, or use another ID."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_areas__area__tests__id_",
@@ -37360,7 +37360,7 @@
           },
           "409": {
             "$ref": "#/components/responses/POST_api_areas__area__undo",
-            "description": "The branch did not change this, so there is nothing to undo.\n\nThe branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` from `GET /api/areas/{area}` as `x-smeltr-base-commit`."
+            "description": "The branch did not change this, so there is nothing to undo.\n\nThe branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` that `GET /api/areas/{area}` answers for the same `branch` as `x-smeltr-base-commit`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_areas__area__undo",
@@ -49472,7 +49472,7 @@
           },
           "409": {
             "$ref": "#/components/responses/POST_api_worker-groups",
-            "description": "The branch already has a worker group with this ID. Use another ID.\n\nThe branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` from `GET /api/worker-groups` as `x-smeltr-base-commit`."
+            "description": "The branch already has a worker group with this ID. Use another ID.\n\nThe branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` that `GET /api/worker-groups` answers for the same `branch` as `x-smeltr-base-commit`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_worker-groups",
@@ -49596,7 +49596,7 @@
           },
           "409": {
             "$ref": "#/components/responses/DELETE_api_worker-groups__id_",
-            "description": "The branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` from `GET /api/worker-groups` as `x-smeltr-base-commit`."
+            "description": "The branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` that `GET /api/worker-groups` answers for the same `branch` as `x-smeltr-base-commit`."
           },
           "422": {
             "$ref": "#/components/responses/DELETE_api_worker-groups__id_",
@@ -49729,7 +49729,7 @@
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_worker-groups__id_",
-            "description": "The branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` from `GET /api/worker-groups` as `x-smeltr-base-commit`."
+            "description": "The branch moved after you read it. Check your change against the branch as it is now. Then send the `commit` that `GET /api/worker-groups` answers for the same `branch` as `x-smeltr-base-commit`."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_worker-groups__id_",

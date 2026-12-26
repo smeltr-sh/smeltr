@@ -19,7 +19,8 @@ use crate::leader::api;
 use crate::leader::api::config::{Addressed, BRANCH_MOVED, NO_GROUP, Writing};
 use crate::leader::api::import::scope_objects;
 
-const NO_OBJECT: &str = "The area has no such object. Check `part` and `id` in `GET /api/areas/{area}`.";
+const NO_OBJECT: &str = "The area has no such object. Check `part` and `id` in `GET /api/areas/{area}`. For a sample \
+                         or a test, look in `GET /api/areas/{area}/samples` or `GET /api/areas/{area}/tests`.";
 
 pub(crate) fn routes() -> Routes<AppState> {
     Routes::new()
