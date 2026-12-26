@@ -542,17 +542,16 @@ impl Store {
     }
 
     /// Whether `candidate` is the value stored as `version` -- the only question the leader answers about one, and
-    /// what tells an admin a credential still needs rotating without showing it to them. `false` for an unknown
-    /// name, an unheld version, and a row the leader's key cannot open.
+    /// what tells an admin a credential still needs rotating without showing it to them. Not found for a
+    /// name or a version the leader does not hold, and `false` for a stored value that the leader's key cannot open.
     pub(crate) fn verify_secret(&self, name: &str, version: i64, candidate: &str) -> Result<bool, StoreError> {
-        let Some(key) = self.key_if_any()? else {
-            return Ok(false);
-        };
-        let conn = self.conn();
-        let Some(sealed) = Self::sealed(&conn, name, version)? else {
-            return Ok(false);
-        };
-        Ok(key.verify(name, &sealed, candidate))
+        let key = self.key_if_any()?;
+        let sealed = Self::sealed(&self.conn(), name, version)?.ok_or_else(|| {
+            StoreError::not_found(format!(
+                "no leader-stored secret named {name:?} has a version {version}"
+            ))
+        })?;
+        Ok(key.is_some_and(|key| key.verify(name, &sealed, candidate)))
     }
 
     /// Where the secrets encryption key stands against what is sealed under it.
@@ -620,6 +619,7 @@ impl Store {
 mod tests {
     use super::super::tests::{actions, recording, store, store_with_key, temp_key};
     use super::*;
+    use crate::leader::envelope::ErrorKind;
 
     fn leader_stored(s: &Store, name: &str, value: &str) {
         s.create_secret(name, Custody::LeaderStored, "", Some(value), None)
@@ -836,16 +836,21 @@ mod tests {
         leader_stored(&s, "kafka-west-sasl", "hunter2");
         assert!(s.verify_secret("kafka-west-sasl", 1, "hunter2").unwrap());
         assert!(!s.verify_secret("kafka-west-sasl", 1, "hunter3").unwrap());
-        assert!(
-            !s.verify_secret("kafka-west-sasl", 2, "hunter2").unwrap(),
+        assert_eq!(
+            s.verify_secret("kafka-west-sasl", 2, "hunter2").unwrap_err().kind,
+            ErrorKind::NotFound,
             "no such version"
         );
-        assert!(!s.verify_secret("never-declared", 1, "hunter2").unwrap());
+        assert_eq!(
+            s.verify_secret("never-declared", 1, "hunter2").unwrap_err().kind,
+            ErrorKind::NotFound
+        );
 
         s.create_secret("KAFKA_EAST_SASL", Custody::WorkerLocal, "", None, None)
             .unwrap();
-        assert!(
-            !s.verify_secret("KAFKA_EAST_SASL", 1, "hunter2").unwrap(),
+        assert_eq!(
+            s.verify_secret("KAFKA_EAST_SASL", 1, "hunter2").unwrap_err().kind,
+            ErrorKind::NotFound,
             "the leader holds no value to compare against"
         );
     }
@@ -887,8 +892,14 @@ mod tests {
             3,
             "counts past what was forgotten"
         );
-        assert!(!s.verify_secret("kafka-west-sasl", 2, "hunter3").unwrap());
-        assert!(!s.verify_secret("kafka-west-sasl", 2, "hunter4").unwrap());
+        assert_eq!(
+            s.verify_secret("kafka-west-sasl", 2, "hunter3").unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            s.verify_secret("kafka-west-sasl", 2, "hunter4").unwrap_err().kind,
+            ErrorKind::NotFound
+        );
     }
 
     #[test]
@@ -902,7 +913,10 @@ mod tests {
         let r = record(&s, "KAFKA_EAST_SASL");
         assert_eq!(r.custody(), Custody::WorkerLocal);
         assert!(r.versions.is_empty());
-        assert!(!s.verify_secret("KAFKA_EAST_SASL", 1, "hunter2").unwrap());
+        assert_eq!(
+            s.verify_secret("KAFKA_EAST_SASL", 1, "hunter2").unwrap_err().kind,
+            ErrorKind::NotFound
+        );
     }
 
     #[test]
@@ -914,8 +928,14 @@ mod tests {
         assert!(s.delete_secret("kafka-west-sasl", None).unwrap());
         assert!(!s.delete_secret("kafka-west-sasl", None).unwrap());
         assert!(s.list_secrets().unwrap().is_empty());
-        assert!(!s.verify_secret("kafka-west-sasl", 1, "hunter2").unwrap());
-        assert!(!s.verify_secret("kafka-west-sasl", 2, "hunter3").unwrap());
+        assert_eq!(
+            s.verify_secret("kafka-west-sasl", 1, "hunter2").unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            s.verify_secret("kafka-west-sasl", 2, "hunter3").unwrap_err().kind,
+            ErrorKind::NotFound
+        );
     }
 
     /// The restore-without-the-key case. It reads as a credential the fleet cannot obtain, which is the same fact
