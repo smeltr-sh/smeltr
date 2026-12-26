@@ -90,9 +90,10 @@ impl Param {
             Param::DateTime => *d == DataType::DateTime,
             Param::Duration => *d == DataType::Duration,
             Param::Sized => matches!(d, DataType::Str | DataType::Bytes | DataType::Array(_)),
-            Param::Array => {
-                matches!(d, DataType::Array(e) if !matches!(**e, DataType::Variant | DataType::Array(_) | DataType::Struct(..)))
-            }
+            Param::Array => match d {
+                DataType::Array(e) => !matches!(**e, DataType::Variant | DataType::Array(_) | DataType::Struct(..)),
+                _ => false,
+            },
             Param::List => matches!(d, DataType::Array(_)),
             Param::Element => true,
             Param::Printable => matches!(
@@ -261,7 +262,7 @@ impl Ret {
         match self {
             Ret::Fixed(t) | Ret::ForElement(t) => type_name(t),
             Ret::ArrayOf(t) => format!("array({})", type_name(t)),
-            Ret::Same(i) if params.get(*i) == Some(&Param::Array) => "the array's type".into(),
+            Ret::Same(i) if matches!(params.get(*i), Some(Param::Array | Param::List)) => "the array's type".into(),
             Ret::Same(0) => "the value's type".into(),
             Ret::Same(i) => format!("argument {}'s type", i + 1),
             Ret::NumericJoin => "i64 when every argument is, else f64".into(),
@@ -436,7 +437,7 @@ stdfuncs! {
     Min         "min"         = some(arith::min_num);          [Num, Num] => (numeric_join);
     Max         "max"         = some(arith::max_num);          [Num, Num] => (numeric_join);
     Clamp       "clamp"       = some(arith::clamp_num);        [Num, Num, Num] => (numeric_join);
-    Slice       "slice"       = some(slice_any);               [Str, I64] => (Str), [Str, I64, I64] => (Str), [Array, I64] => (same 0), [Array, I64, I64] => (same 0);
+    Slice       "slice"       = some(slice_any);               [Str, I64] => (Str), [Str, I64, I64] => (Str), [List, I64] => (same 0), [List, I64, I64] => (same 0);
     IndexOf     "indexOf"     = some(index_of_any);            [Str, Str] => (I64), [Str, Str, I64] => (I64), [Bytes, I64] => (I64), [Bytes, I64, I64] => (I64), [Bytes, Bytes] => (I64), [Bytes, Bytes, I64] => (I64), [Array, Element] => (for_element I64), [Array, Element, I64] => (for_element I64);
     ToUpperCase "toUpperCase" = some(strops::str_to_upper);    [Str] => (Str);
     ToLowerCase "toLowerCase" = some(strops::str_to_lower);    [Str] => (Str);
@@ -471,8 +472,8 @@ stdfuncs! {
     Split       "split"       = some(arrayops::str_split);     [Str, Str] => (array Str), [Str, Pattern] => (array Str);
     Push        "push"        = some(arrayops::array_push);    [List, Element] => (pushed);
     Insert      "insert"      = some(arrayops::array_insert);  [List, I64, Element] => (pushed_at 2);
-    Remove      "remove"      = some(arrayops::array_remove);  [Array, I64] => (same 0);
-    Resize      "resize"      = some(arrayops::array_resize);  [Array, I64] => (same 0);
+    Remove      "remove"      = some(arrayops::array_remove);  [List, I64] => (same 0);
+    Resize      "resize"      = some(arrayops::array_resize);  [List, I64] => (same 0);
     Join        "join"        = some(arrayops::array_join);    [Array, Str] => (Str);
     Concat      "concat"      = some(concat_any);              [List, List] => (same_array), [Bytes, Bytes] => (Bytes);
     Match       "match"       = None;                          [Str, Pattern] => (array Str);
@@ -768,14 +769,14 @@ mod typing {
         DataType::Array(Box::new(t))
     }
 
-    /// The table's array parameter is an array of scalars, so an array of structs or of arrays is refused at the
-    /// type judgment, where it is written, and never reaches a kernel.
+    /// The table's array parameter is an array of scalars, so an array of variants, structs or arrays is
+    /// refused at the type judgment, where it is written, and never reaches a kernel.
     #[test]
     fn an_array_of_non_scalars_is_not_an_array_argument() {
         let nested = arr(arr(DataType::Str));
         let structs = arr(DataType::Struct(vec![("k".to_string(), DataType::Str)], false));
-        for bad in [nested, structs] {
-            for func in [StdFunc::Slice, StdFunc::At, StdFunc::IndexOf, StdFunc::Includes] {
+        for bad in [nested, structs, arr(DataType::Variant)] {
+            for func in [StdFunc::At, StdFunc::IndexOf, StdFunc::Includes] {
                 assert_eq!(
                     func.result_type(&[k(bad.clone()), k(DataType::I64)]),
                     None,

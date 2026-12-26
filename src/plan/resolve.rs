@@ -1191,12 +1191,12 @@ fn check_ir(
     syms: &SymbolTable,
 ) -> Result<Ir, CompileError> {
     let from = match &ir.ty {
+        from if fits(from, to) => return coerce_ir(ir, to, span),
         DataType::Variant if matches!(site, Site::Declaration(_)) => return coerce_read(ir, to, time, span),
         DataType::Variant => match refuse_variant(&ir, e, syms) {
             Err(err) => return Err(CompileError::new(None, format!("{site}: {}", err.message))),
             Ok(()) => unreachable!("a variant is refused"),
         },
-        from if fits(from, to) => return coerce_ir(ir, to, span),
         from => from,
     };
     let named = named_expr(e).filter(|n| !crate::expr::inline::is_temporary(n));
@@ -1316,7 +1316,6 @@ fn resolve_set_element(
     let i = resolve(index, syms, res)?;
     refuse_variant(&i, index, syms)?;
     let v = resolve(value, syms, res)?;
-    refuse_variant(&v, value, syms)?;
     let i = match &i.ty {
         DataType::Null | DataType::I64 => i,
         other => {
@@ -1421,7 +1420,6 @@ fn resolve_array(
     let mut elem_ty = DataType::Null;
     for it in items {
         let ir = resolve(it, syms, res)?;
-        refuse_variant(&ir, it, syms)?;
         elem_ty = unify_element_types(elem_ty, ir.ty.clone(), it.span)?;
         elem_irs.push(ir);
     }
@@ -2568,7 +2566,7 @@ mod tests {
         let e = lower("kind == \"a\"", &mut t).unwrap_err();
         assert!(e.message.contains("`kind` is a variant"), "{}", e.message);
         assert!(e.message.contains("`kind: type = kind;`"), "{}", e.message);
-        for src in ["kind + 1", "!kind", "kind ? 1 : 2", "length(kind)", "[kind]"] {
+        for src in ["kind + 1", "!kind", "kind ? 1 : 2", "length(kind)"] {
             let e = lower(src, &mut t).unwrap_err();
             assert!(e.message.contains("variant"), "{src}: {}", e.message);
         }
@@ -2584,8 +2582,8 @@ mod tests {
     #[test]
     fn a_call_or_index_that_compiles_does_not_panic_at_run_time() {
         use DataType::*;
-        let scalars = [Bool, I64, F64, Str, Bytes, DateTime, Duration];
-        let arrays = [I64, F64, Str, Bool].map(|t| Array(Box::new(t)));
+        let scalars = [Bool, I64, F64, Str, Bytes, DateTime, Duration, Variant];
+        let arrays = [I64, F64, Str, Bool, Variant, Array(Box::new(I64))].map(|t| Array(Box::new(t)));
         let tys: Vec<DataType> = scalars.into_iter().chain(arrays).collect();
         let names: Vec<String> = (0..tys.len()).map(|i| format!("v{i}")).collect();
         let fields: Vec<(&str, DataType)> = names.iter().map(String::as_str).zip(tys).collect();

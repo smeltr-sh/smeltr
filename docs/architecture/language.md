@@ -449,7 +449,7 @@ A declaration names any type of the table, `variant` among them: `v:
 variant = null;` holds a value whose shape only the record knows. A `let`
 needs none: `let x = 1` takes its value's type.
 
-A parameter or a return with a type written, which is never `variant`, must
+A parameter or a return with a type written must
 have it at every call: an argument its parameter's type, and every `return`
 the return type, or the pipeline does not compile. One with no type written
 takes its value's, as a `let` does. A body's last expression
@@ -578,11 +578,12 @@ declared. A field a spread lays over another meets it as a ternary's branches
 do. A path read under it has the leaf's type. A `variant` is a value whose
 shape only the record knows: a blend or a member of a variant. It holds a
 value of any type, a `datetime`, a `duration` and `bytes` among them. A
-variant is assigned, renamed, copied, spread, put in an array by `push` or
-`insert`, encoded and tested for null, and a path read under it is a variant too.
-An `array<variant>` takes a value of any type and keeps it as a variant.
+variant is assigned, renamed, copied, spread, put in an array, encoded and
+tested for null, and a path read under it is a variant too.
 Every other use is a compile error that names the type to give it,
-`name: type = name`, which converts it by the table above. Neither exists where the data has
+`name: type = name`, which converts it by the table above. A value of any other
+type widens to a variant wherever a variant goes: in a name, a parameter, a
+key or an `array<variant>`. Neither exists where the data has
 no object: a path read under a scalar is a compile error, since the type has
 no such path.
 

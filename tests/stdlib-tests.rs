@@ -975,12 +975,12 @@ fn repeat_of_invalid_bytes_produces_valid_text() {
     b.reclaim(&mut env.pool);
 }
 
-/// The array functions take an array of scalars, so an array of structs is
-/// refused where it is written.
+/// The functions that read an array's elements take an array of scalars, so an
+/// array of structs is refused where it is written.
 #[test]
 fn an_array_of_structs_is_refused_by_the_array_functions() {
     let parser = || code(0, "pairs: array<{k: str}>; Object.assign($, json(_raw));");
-    for expr in ["slice(pairs, 0, 1)", "join(pairs, \",\")", "includes(pairs, 1)"] {
+    for expr in ["sort(pairs)", "join(pairs, \",\")", "includes(pairs, 1)"] {
         let errs = compile_err(vec![parser(), code(1, &format!("bad = {expr};"))]);
         assert!(
             errs.iter().any(|e| e.to_string().contains("array of scalars")),

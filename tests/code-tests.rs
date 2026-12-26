@@ -5946,15 +5946,69 @@ fn a_later_parsers_declared_name_replaces_the_paths_declared_under_it() {
     assert!(e.contains("a value or an object on every row"), "{e}");
 }
 
-/// An array literal holding a variant is refused by name.
+/// An array literal with a variant in it is an array of variants, each item as the record holds it.
 #[test]
-fn an_array_literal_of_variants_is_refused() {
+fn an_array_literal_takes_variants() {
+    let doc = r#"{"v":"text","o":{"q":1},"none":null}"#;
+    for (literal, want) in [
+        ("[$.v]", json!(["text"])),
+        ("[$.v, $.o, $.none]", json!(["text", {"q": 1}, null])),
+        ("[1, $.v]", json!([1, "text"])),
+        ("[$.v, {k: 1.5}, null]", json!(["text", {"k": 1.5}, null])),
+        ("[[$.v], [2]]", json!([["text"], [2]])),
+        ("[$.v] + [$.o]", json!(["text", {"q": 1}])),
+    ] {
+        let plan = ok(vec![code(0, JSON), code(1, &format!("out = {literal};"))]);
+        assert_eq!(run(&plan, &[doc])[0]["out"], want, "{literal}");
+    }
+}
+
+/// A function that only moves an array's elements takes elements of any type: variants, objects and arrays among them.
+#[test]
+fn a_function_that_moves_elements_takes_any_array() {
+    let doc = r#"{"v":"text","o":{"q":1}}"#;
+    for (call, want) in [
+        ("slice([$.v, $.o, 1], 1)", json!([{"q": 1}, 1])),
+        ("slice([{k: 1}, {k: 2}, {k: 3}], 0, -1)", json!([{"k": 1}, {"k": 2}])),
+        ("remove([$.v, $.o], 0)", json!([{"q": 1}])),
+        ("remove([[1], [2]], 0)", json!([[2]])),
+        ("resize([$.v], 2)", json!(["text", null])),
+        ("resize([{k: 1}, {k: 2}], 1)", json!([{"k": 1}])),
+        ("at([$.v, $.o], -1)", json!({"q": 1})),
+        ("[$.v, $.o].filter(x => x != null)", json!(["text", {"q": 1}])),
+    ] {
+        let plan = ok(vec![code(0, JSON), code(1, &format!("out = {call};"))]);
+        assert_eq!(run(&plan, &[doc])[0]["out"], want, "{call}");
+    }
+}
+
+/// A `variant` parameter or return takes a variant, and any other value as one.
+#[test]
+fn a_function_takes_and_returns_a_variant() {
+    for (f, call, want) in [
+        ("function f(x: variant) { return x; }", "f($.v)", json!("text")),
+        ("function f(x: variant) { return x; }", "f(5)", json!(5)),
+        ("function f(x): variant { return x; }", "f($.v)", json!("text")),
+        ("function f(x): variant { return 5; }", "f($.v)", json!(5)),
+        ("function f(x: array<variant>) { return x; }", "f([5])", json!([5])),
+    ] {
+        let plan = ok(vec![code(0, JSON), code(1, &format!("{f} out = {call};"))]);
+        assert_eq!(run(&plan, &[r#"{"v":"text"}"#])[0]["out"], want, "{f} {call}");
+    }
     let e = err(vec![
-        code(0, &json("pairs: array<{key: str, value: str}>;")),
-        build(1, "p"),
-        code(2, "first = at([p, p], 0);"),
+        code(0, JSON),
+        code(1, "function f(x: str) { return x; } out = f($.v);"),
     ]);
-    assert!(e.contains("`p` is a variant"), "{e}");
+    assert!(e.contains("is a variant"), "{e}");
+}
+
+/// A function that reads an array's elements refuses an array of variants.
+#[test]
+fn a_function_that_reads_elements_refuses_an_array_of_variants() {
+    for call in ["sort([$.v])", "join([$.v], \",\")", "includes([$.v], \"text\")"] {
+        let e = err(vec![code(0, JSON), code(1, &format!("out = {call};"))]);
+        assert!(e.contains("array<variant>"), "{call}: {e}");
+    }
 }
 
 /// `push` and `insert` put any value into an `array<variant>`, each as the record holds it, whether the write stands
@@ -5979,6 +6033,7 @@ fn an_array_of_variants_takes_any_value() {
             json!([{"q": 1}, 7, "text"]),
         ),
         ("a = push(a, $.v); a[0] = \"s\";", json!(["s"])),
+        ("a = push(a, 1); a[0] = $.o;", json!([{"q": 1}])),
         ("for (let x of [1, 2]) { a = push(a, x); }", json!([1, 2])),
         ("for (let x of [1, 2]) { a = push(a, \"s\"); }", json!(["s", "s"])),
         (
@@ -6004,15 +6059,20 @@ fn an_array_of_variants_takes_any_value() {
     }
 }
 
-/// A variant pushed onto an array of another type is refused where the name keeps that type.
+/// A variant put in an array of another type is refused where the name keeps that type.
 #[test]
-fn a_variant_pushed_onto_a_typed_array_is_refused() {
-    for body in ["a = push(a, $.v);", "for (let x of [1, 2]) { a = push(a, $.v); }"] {
+fn a_variant_put_in_a_typed_array_is_refused() {
+    for body in [
+        "a = push(a, $.v);",
+        "a = [$.v];",
+        "a = [\"s\"]; a[0] = $.v;",
+        "for (let x of [1, 2]) { a = push(a, $.v); }",
+    ] {
         let e = err(vec![
             code(0, JSON),
             code(1, &format!("let a: array<str> = []; {body} out = a;")),
         ]);
-        assert!(e.contains("array<variant>") && e.contains("array<str>"), "{body}: {e}");
+        assert!(e.contains("variant") && e.contains("str"), "{body}: {e}");
     }
 }
 

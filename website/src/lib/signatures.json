@@ -507,7 +507,7 @@
   ],
   "remove": [
     {
-      "params": "(array of scalars, i64)",
+      "params": "(array, i64)",
       "result": "the array's type"
     }
   ],
@@ -531,7 +531,7 @@
   ],
   "resize": [
     {
-      "params": "(array of scalars, i64)",
+      "params": "(array, i64)",
       "result": "the array's type"
     }
   ],
@@ -581,11 +581,11 @@
       "result": "str"
     },
     {
-      "params": "(array of scalars, i64)",
+      "params": "(array, i64)",
       "result": "the array's type"
     },
     {
-      "params": "(array of scalars, i64, i64)",
+      "params": "(array, i64, i64)",
       "result": "the array's type"
     }
   ],
