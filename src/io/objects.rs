@@ -75,6 +75,9 @@ pub(crate) struct Objects {
     pub(crate) memory: Arc<crate::memory_bank::MemoryAccount>,
 }
 
+/// A fetch under way ([`Objects::start_fetch`]). It ends when this is dropped.
+pub(crate) type Fetching = tokio::task::JoinSet<object_store::Result<Vec<Bytes>>>;
+
 impl Objects {
     /// The size and time of the object at `path`, or None when the store holds none.
     pub(crate) fn head(&self, path: &Path) -> Result<Option<ObjectMeta>, String> {
@@ -139,8 +142,22 @@ impl Objects {
     /// Byte ranges of the object at `path`, fetched together. The caller counts what they hold
     /// ([`fetched_bytes`]).
     pub(crate) fn fetch(&self, path: &Path, ranges: &[std::ops::Range<u64>]) -> Result<Vec<Bytes>, String> {
-        super::files::wait(&self.runtime, self.stall_after, self.store.get_ranges(path, ranges))
-            .map_err(|e| format!("reading {path}: {e}"))
+        self.fetched(path, self.start_fetch(path, ranges.to_vec()))
+    }
+
+    /// Starts to fetch byte ranges of the object at `path` together, for [`Objects::fetched`] to wait for.
+    pub(crate) fn start_fetch(&self, path: &Path, ranges: Vec<std::ops::Range<u64>>) -> Fetching {
+        let (store, path) = (self.store.clone(), path.clone());
+        let mut fetching = Fetching::new();
+        let fetch = async move { store.get_ranges(&path, &ranges).await };
+        fetching.spawn_on(fetch, self.runtime.handle());
+        fetching
+    }
+
+    /// Waits for `fetching`, a fetch of the object at `path`.
+    pub(crate) fn fetched(&self, path: &Path, mut fetching: Fetching) -> Result<Vec<Bytes>, String> {
+        let landed = async { fetching.join_next().await.expect("one task")? };
+        super::files::wait(&self.runtime, self.stall_after, landed).map_err(|e| format!("reading {path}: {e}"))
     }
 
     /// An upload of the object `name`, up to `parts_in_flight` parts of it at once. `subject` is the destination, as its

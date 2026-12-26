@@ -155,7 +155,7 @@ impl ObjectStore for FakeStore {
                 Err(lost_answer())
             }
             Some(Fault::Taken) => {
-                let theirs = self.taken.lock().take();
+                let theirs = self.taken.lock().clone();
                 if let Some(theirs) = theirs {
                     now.put_opts(to, theirs, opts.clone()).await?;
                 }
