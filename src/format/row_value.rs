@@ -315,11 +315,7 @@ impl<'r> RowValue<'r> {
                     _ => false,
                 }
             }
-            RowValue::Variant(v) => match variant::read(v) {
-                Value::Null => true,
-                Value::Object(mut entries) => !entries.any(|(_, v)| !RowValue::Variant(v).is_null()),
-                _ => false,
-            },
+            RowValue::Variant(v) => !variant::holds_a_value(v),
             RowValue::Scalar(Scalar::Variant(v)) => RowValue::Variant(v.get()).is_null(),
             RowValue::Scalar(_) => false,
         }
