@@ -19,6 +19,8 @@ mod api_source_fuzz;
 mod api_source_tests;
 #[path = "bad-sender-fuzz.rs"]
 mod bad_sender_fuzz;
+#[path = "bench-log-tests.rs"]
+mod bench_log_tests;
 #[path = "code-tests.rs"]
 mod code_tests;
 #[path = "compile-fuzz.rs"]
