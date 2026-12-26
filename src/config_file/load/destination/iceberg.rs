@@ -386,3 +386,7 @@ impl DestinationSpec for IcebergDestinationDto {
         std::time::Duration::from_secs(self.stall_after_secs.0)
     }
 }
+
+/// The services an Iceberg catalog signed with AWS signatures answers as: Glue's Iceberg endpoint, and S3 Tables.
+/// Another name signs for a service that is no catalog, and AWS signs `s3` unlike the rest.
+const SIGNING_NAMES: [&str; 2] = ["glue", "s3tables"];

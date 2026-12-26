@@ -34,7 +34,8 @@ const APP_SIGN_IN = [
   'scope',
 ] as const;
 
-/** Headers an HTTP API source's client sets on every request. Mirrors `config_file::load::SOURCE_HEADERS`. */
+/** Headers an HTTP API source's client sets on every request. Mirrors
+ * `config_file::load::source::http_api::SOURCE_HEADERS`. */
 const SOURCE_OWNED_HEADERS = new Set(['content-length', 'transfer-encoding', 'host']);
 
 /** Headers smeltr writes from the batch itself, or that the client owns. */

@@ -192,3 +192,155 @@ impl SourceSpec for HttpApiSourceDto {
         true
     }
 }
+
+/// An app's sign-in, once [`check_app_sign_in`] passed it. `None` from one naming nothing.
+fn to_app_sign_in(dto: &AppSignInDto) -> Option<crate::io::settings::AppSignIn> {
+    use crate::io::settings::{AppProof, AppSignIn, TokenAt};
+    let given = |v: &Option<String>| v.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(String::from);
+    let token_at = match (given(&dto.token_url), given(&dto.issuer)) {
+        (Some(url), _) => TokenAt::Url(url),
+        (None, Some(issuer)) => TokenAt::Issuer(issuer),
+        (None, None) => return None,
+    };
+    let proof = match (&dto.client_secret, &dto.private_key) {
+        (Some(secret), _) => AppProof::Secret(to_secret_ref(secret)),
+        (None, Some(key)) => AppProof::Key {
+            private_key: to_secret_ref(key),
+            key_id: given(&dto.key_id),
+        },
+        (None, None) => return None,
+    };
+    Some(AppSignIn {
+        client_id: given(&dto.client_id)?,
+        token_at,
+        scope: given(&dto.scope),
+        proof,
+    })
+}
+
+/// That an app's sign-in names an app, one proof and one place to sign in, and that nothing else sets the header
+/// its token goes in.
+fn check_app_sign_in(
+    what: &str,
+    sign_in: &AppSignInDto,
+    headers: &BTreeMap<String, String>,
+    credentials: &BTreeMap<String, SecretRefDto>,
+    errors: &mut ItemErrors<'_>,
+) {
+    if sign_in.is_empty() {
+        return;
+    }
+    let given = |v: &Option<String>| v.as_deref().is_some_and(|v| !v.trim().is_empty());
+    if !given(&sign_in.client_id) {
+        errors.at("clientId").push(format!(
+            "{what} names part of an app's sign-in and no `client id`; give the app's `client id`, or drop the rest"
+        ));
+    }
+    match (&sign_in.client_secret, &sign_in.private_key) {
+        (Some(_), Some(_)) => errors.at("clientSecret").push(format!(
+            "{what} names both a `client secret` and a `private key`; give the one the app signs in with"
+        )),
+        (None, None) => errors.at("clientSecret").push(format!(
+            "{what} signs in as an app and names no `client secret` or `private key`; give the one the app signs in with"
+        )),
+        _ => {}
+    }
+    if sign_in.key_id.is_some() && sign_in.private_key.is_none() {
+        errors.at("keyId").push(format!(
+            "{what} names a `key id` with no `private key`; give it beside `private key`, or drop it"
+        ));
+    }
+    match (given(&sign_in.token_url), given(&sign_in.issuer)) {
+        (true, true) => errors.at("tokenUrl").push(format!(
+            "{what} names both a `token URL` and an `issuer`; give the token endpoint, or the issuer that names it"
+        )),
+        (false, false) => errors.at("tokenUrl").push(format!(
+            "{what} signs in as an app and names no `token URL` or `issuer`; give the token endpoint, or the issuer \
+             that names it"
+        )),
+        _ => {}
+    }
+    // Plain HTTP to a token endpoint loads, as every address a credential goes to does. An issuer's discovery is
+    // held to the leader's own login rule, which takes plain HTTP on this host alone.
+    if let Some(url) = sign_in
+        .token_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !plain_off_this_host(u))
+        && let Err(e) = crate::io::discovery::check_url(url, true)
+    {
+        errors.at("tokenUrl").push(format!("{what} signs in at {e}"));
+    }
+    if let Some(issuer) = sign_in.issuer.as_deref().map(str::trim)
+        && let Err(e) = crate::io::discovery::check_issuer(issuer)
+    {
+        errors.at("issuer").push(format!("{what} names the issuer {e}"));
+    }
+    if let Some((map, name)) = (headers.keys().map(|k| ("headers", k)))
+        .chain(credentials.keys().map(|k| ("credentials", k)))
+        .find(|(_, name)| name.eq_ignore_ascii_case("authorization"))
+    {
+        errors.at(map).push(format!(
+            "{what} sets the header {name:?} and signs in as an app, whose token goes there; give one"
+        ));
+    }
+}
+
+/// Headers smeltr sets on every request an API source sends, by their lowercase names.
+const SOURCE_HEADERS: &[&str] = &["content-length", "transfer-encoding", "host"];
+
+/// A byte a query parameter's name may hold without being escaped.
+fn is_query_name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"-._~[]".contains(&b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The GUI's `APP_SIGN_IN` (`gui-frontend/src/http.ts`) names every field of an app sign-in, as the load reads them.
+    #[test]
+    fn the_gui_knows_every_field_of_an_app_sign_in() {
+        let source = include_str!("../../../../gui-frontend/src/http.ts");
+        let list = &source[source.find("APP_SIGN_IN = [").expect("APP_SIGN_IN")..];
+        let list = &list[list.find('[').expect("its list") + 1..list.find(']').expect("its end")];
+        // Prettier may end the list with a comma.
+        let mut offered: Vec<&str> = list
+            .split(',')
+            .map(|f| f.trim().trim_matches('\''))
+            .filter(|f| !f.is_empty())
+            .collect();
+        let fields = serde_json::to_value(AppSignInDto {
+            client_id: Some(String::new()),
+            client_secret: Some(SecretRefDto::WorkerLocal(String::new())),
+            private_key: Some(SecretRefDto::WorkerLocal(String::new())),
+            key_id: Some(String::new()),
+            token_url: Some(String::new()),
+            issuer: Some(String::new()),
+            scope: Some(String::new()),
+        })
+        .expect("a sign-in serializes");
+        let mut want: Vec<&str> = fields
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        want.sort_unstable();
+        offered.sort_unstable();
+        assert_eq!(offered, want);
+    }
+
+    /// The GUI's `SOURCE_OWNED_HEADERS` (`gui-frontend/src/http.ts`) refuses, in the row, the headers the load
+    /// refuses.
+    #[test]
+    fn the_gui_refuses_the_headers_an_api_source_sets_itself() {
+        let source = include_str!("../../../../gui-frontend/src/http.ts");
+        let set = &source[source
+            .find("SOURCE_OWNED_HEADERS = new Set([")
+            .expect("SOURCE_OWNED_HEADERS")..];
+        let set = &set[set.find('[').expect("its list") + 1..set.find(']').expect("its end")];
+        let offered: Vec<&str> = set.split(',').map(|h| h.trim().trim_matches('\'')).collect();
+        assert_eq!(offered, SOURCE_HEADERS);
+    }
+}

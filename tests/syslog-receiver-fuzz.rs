@@ -9,21 +9,19 @@
 //! must arrive. A deterministic PRNG over a seed range, from `harness::fuzz`: a failure names its seed, and the fuzzer
 //! checks that its seeds reached every option it knows.
 
-use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpStream, UdpSocket};
+use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
 use smeltr::io::framing::Framing;
 use smeltr::io::settings::{Receiver, SocketReceiverConfig, Transport};
 use smeltr::io::{Source, SourceRecord};
-use smeltr::plan::fields::SourceMeta;
 
 use crate::harness::docker::container_logs;
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::port;
 use crate::harness::real_sender::{self, Launch, Panics, RealSender};
-use crate::harness::receiver::{self, Pki, Presents, Tls};
+use crate::harness::receiver::{self, Pki, Tls};
+use crate::harness::sender::{self, End, Speaks};
 
 /// One receiver's settings, as an operator could save them.
 struct Settings {
@@ -200,14 +198,11 @@ fn padded(prefix: &[u8], len: usize) -> Vec<u8> {
     line
 }
 
-/// One TCP sender's connection: what it writes, how it is presented, and the records it must give.
+/// One TCP sender's connection: what it writes and the records it must give.
 struct Connection {
     bytes: Vec<u8>,
     /// How many bytes it writes at a time.
     pieces: Vec<usize>,
-    presents: Presents,
-    /// Whether it hangs up over TLS without saying so first, as a TLS sender may.
-    abrupt: bool,
     /// Whether it leaves its side open once written, for the receiver to close.
     left_open: bool,
     taken: Vec<Vec<u8>>,
@@ -339,12 +334,10 @@ fn connection(rng: &mut Rng, n: usize, max: usize, labels: &mut Vec<String>) -> 
         7 => bytes.extend(format!("<13>c{n}never read\n").bytes()),
         _ => {}
     }
-    let pieces = pieces(rng, bytes.len(), labels);
+    let pieces = sender::pieces(rng, bytes.len(), labels);
     Connection {
         bytes,
         pieces,
-        presents: Presents::Nothing,
-        abrupt: false,
         left_open: ending == ENDINGS.len() - 1,
         taken,
     }
@@ -451,35 +444,13 @@ fn broken_connection(rng: &mut Rng, n: usize, max: usize, breaker: Breaker, labe
             taken.push(run[..max].to_vec());
         }
     }
-    let pieces = pieces(rng, bytes.len(), labels);
+    let pieces = sender::pieces(rng, bytes.len(), labels);
     Connection {
         bytes,
         pieces,
-        presents: Presents::Nothing,
-        abrupt: false,
         left_open: ending == BROKEN_ENDINGS.len() - 1,
         taken,
     }
-}
-
-/// How many bytes a connection of `len` writes at a time, and the label it reaches when that is more than once.
-fn pieces(rng: &mut Rng, len: usize, labels: &mut Vec<String>) -> Vec<usize> {
-    let mut pieces = Vec::new();
-    let mut left = len;
-    while left > 0 {
-        let piece = match rng.below(3) {
-            0 => 1 + rng.below(8),
-            1 => 1 + rng.below(512),
-            _ => left,
-        }
-        .min(left);
-        pieces.push(piece);
-        left -= piece;
-    }
-    if pieces.len() > 1 {
-        labels.push("a connection written in pieces".into());
-    }
-    pieces
 }
 
 /// One datagram, and the record it must give, if any.
@@ -535,78 +506,6 @@ fn datagram(rng: &mut Rng, n: usize, max: usize, label: &mut String) -> (Vec<u8>
             let datagram = padded(&named, (max + 2 + rng.below(100)).min(LARGEST_DATAGRAM));
             let record = datagram[..max].to_vec();
             (datagram, Some(record))
-        }
-    }
-}
-
-/// The records' bytes, or why one is not filed as from `remote`, by a syslog receiver.
-fn read_back(records: &[SourceRecord], remote: &str) -> Result<Vec<Vec<u8>>, String> {
-    let objects = SourceMeta::SOCKET_RECEIVER.objects(records, Some("syslog"));
-    (records.iter().zip(objects))
-        .map(|(r, object)| {
-            let text = |key: &str| object.get(key).and_then(Value::as_str).map(str::to_string);
-            if text("remote").as_deref() != Some(remote) || text("type").as_deref() != Some("socketReceiver") {
-                return Err(format!("a record filed as from another: {object:?}"));
-            }
-            Ok(r.bytes().unwrap().to_vec())
-        })
-        .collect()
-}
-
-/// Writes `connection` to `at` over a new connection, under TLS where `tls` says, in its pieces, then hangs up, as the
-/// connection says, and waits for the receiver to hang up too. A receiver that closes the connection leaves the rest
-/// unwritten. Why the receiver did not hang up, or `Ok`.
-fn send(at: SocketAddr, tls: Tls, pki: &Pki, connection: &Connection) -> Result<(), String> {
-    let Ok(tcp) = TcpStream::connect(at) else {
-        return Ok(());
-    };
-    tcp.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
-    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    // Each piece its own segment, so the receiver more often reads a frame in parts.
-    tcp.set_nodelay(true).unwrap();
-    // Closing a socket with unread data resets the connection, and a reset can drop what the receiver has not yet
-    // read, as a sender that hangs up properly never sees. So the sender reads until the receiver is done.
-    let hang_up = |stream: &mut dyn Read, tcp: &TcpStream| {
-        if !connection.left_open {
-            let _ = tcp.shutdown(Shutdown::Write);
-        }
-        match io::copy(stream, &mut io::sink()) {
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
-                Err("the receiver left the connection open".to_string())
-            }
-            _ => Ok(()),
-        }
-    };
-    let write = |stream: &mut dyn Write| {
-        let mut at = 0;
-        for piece in &connection.pieces {
-            if stream
-                .write_all(&connection.bytes[at..at + piece])
-                .and_then(|()| stream.flush())
-                .is_err()
-            {
-                return;
-            }
-            at += piece;
-        }
-    };
-    match tls {
-        Tls::None => {
-            let mut tcp = tcp;
-            write(&mut tcp);
-            hang_up(&mut tcp.try_clone().unwrap(), &tcp)
-        }
-        _ => {
-            let config = pki.client(connection.presents);
-            let tls = rustls::ClientConnection::new(config, "localhost".try_into().unwrap()).unwrap();
-            let mut stream = rustls::StreamOwned::new(tls, tcp);
-            write(&mut stream);
-            if !connection.abrupt && !connection.left_open {
-                stream.conn.send_close_notify();
-                let _ = stream.flush();
-            }
-            let tcp = stream.sock.try_clone().unwrap();
-            hang_up(&mut stream, &tcp)
         }
     }
 }
@@ -688,38 +587,38 @@ fn every_setting_takes_each_message_once_however_it_is_framed() {
             Transport::Tcp => {
                 for n in 0..1 + rng.below(4) {
                     let mut reached = Vec::new();
-                    let mut connection = match settings.line_breaker {
+                    let connection = match settings.line_breaker {
                         None => connection(&mut rng, n, max, &mut reached),
                         Some(breaker) => broken_connection(&mut rng, n, max, breaker, &mut reached),
                     };
-                    if settings.tls != Tls::None {
-                        connection.presents = *rng.pick(&[
-                            Presents::Trusted,
-                            Presents::Trusted,
-                            Presents::Nothing,
-                            Presents::Stranger,
-                        ]);
-                    }
-                    // A TLS sender may hang up without a `close_notify`, which the receiver takes as a clean hang-up.
-                    connection.abrupt = settings.tls != Tls::None && rng.chance(4);
+                    let (presents, end) = sender::random_hang_up(&mut rng, settings.tls, &mut reached);
                     if settings.tls.checks_sender() && allowed {
-                        cov.reach(format!("presents {:?} under {:?}", connection.presents, settings.tls));
+                        cov.reach(format!("presents {presents:?} under {:?}", settings.tls));
                     }
-                    let tls_admits = settings.tls.admits(connection.presents);
+                    let tls_admits = settings.tls.admits(presents);
                     what.push(format!(
-                        "connection {n}, presenting {:?}: {:?}",
-                        connection.presents,
+                        "connection {n}, presenting {presents:?}: {:?}",
                         String::from_utf8_lossy(&connection.bytes[..connection.bytes.len().min(4096)])
                     ));
                     if allowed && tls_admits {
                         labels.extend(reached);
-                        if connection.abrupt {
-                            labels.push("a TLS sender hanging up without saying so".into());
-                        }
                         expected.extend(connection.taken.iter().cloned());
                     }
-                    send(settings.connect, settings.tls, &pki, &connection)
-                        .map_err(|why| format!("{}: {why}", what.last().unwrap()))?;
+                    let sent = sender::send(
+                        settings.connect,
+                        &pki,
+                        &sender::Connection {
+                            from: settings.connect.ip(),
+                            speaks: Speaks::over(settings.tls, presents),
+                            bytes: connection.bytes,
+                            pieces: connection.pieces.iter().map(|&piece| (piece, Duration::ZERO)).collect(),
+                            end: if connection.left_open { End::LeftOpen } else { end },
+                            answers: None,
+                        },
+                    );
+                    if let Some(why) = sent.left_open {
+                        return Err(format!("{}: {why}", what.last().unwrap()));
+                    }
                 }
             }
             Transport::Udp => {
@@ -761,7 +660,7 @@ fn every_setting_takes_each_message_once_however_it_is_framed() {
             Duration::from_millis(200),
             deadline,
             |batch| {
-                records.extend(read_back(batch, &remote).map_err(|why| format!("{what}: {why}"))?);
+                records.extend(receiver::read_back(batch, "syslog", &remote).map_err(|why| format!("{what}: {why}"))?);
                 Ok(records.len() >= expected.len())
             },
         )?;
@@ -1013,7 +912,7 @@ fn live_senders_deliver_every_line_once_under_random_configurations() {
         let real = RealSender::start(&format!("syslog-fuzz-{seed}"), &pki, &log, &launch)?;
         let remote = settings.connect.ip().to_string();
         let read = |batch: &[SourceRecord]| {
-            (read_back(batch, &remote)?.iter())
+            (receiver::read_back(batch, "syslog", &remote)?.iter())
                 .map(|record| line_of(record, sender.keeps_newline()))
                 .collect()
         };

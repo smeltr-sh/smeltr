@@ -946,7 +946,7 @@ pub struct ListingDto {
     #[serde(default, skip_serializing_if = "AfterCommitDto::is_default")]
     pub(crate) after_commit: AfterCommitDto,
     /// Where `"move"` puts an object, in place of `prefix`. Allowed only with `"move"`. Its leading `/` is dropped, and
-    /// it ends in `/` exactly when `prefix` does (`load::shared::move_target`).
+    /// it ends in `/` exactly when `prefix` does (`load::shared::files::move_target`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) move_prefix: Option<String>,
     /// Absent is `immediately` on S3 and GCS, which list only whole objects, and `unchanged` on Azure and SFTP.
