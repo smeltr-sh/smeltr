@@ -304,11 +304,9 @@
     change stays, and no rows are lost. A later check starts the merge again.
   </p>
   <p>
-    In one test, a merge ran at 21 to 30 MiB/s on a worker with no free CPU core, and at 42 to 47
-    MiB/s on a worker with two free cores. At those speeds, a merge of 100 GiB takes 57 to 81
-    minutes with no free core, and 36 to 41 minutes with two. If another tool changes the same files
-    at shorter intervals than a large merge takes, the assigned worker may discard every large
-    merge. Queries then keep reading more files. Smeltr does not log a discarded merge.
+    If another tool changes the same files at shorter intervals than a large merge takes, the
+    assigned worker may discard every large merge. Queries then keep reading more files. Smeltr does
+    not log a discarded merge.
   </p>
   <p>
     A merge can also finish while the other tool is deleting rows from the same files. Check that
