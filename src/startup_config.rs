@@ -477,10 +477,10 @@ pub fn worker_state_dir() -> PathBuf {
         .into()
 }
 
-/// Threads in the transform pool, and the most encoder threads one file destination starts. A merge of a table's files
-/// starts at most one fewer than this to encode them, because its own thread goes on merging. Ingest is one reader per
-/// source and egress one thread per destination, and a file destination's writer is one more. Defaults to the core
-/// count, which is what transform and encoding are bound by.
+/// Threads in the transform pool, and the most encoder threads one file destination starts. Compaction starts at most
+/// one fewer than this to encode or sort a table's files, because its own thread goes on reading them. Ingest is one
+/// reader per source and egress one thread per destination, and a file destination's writer is one more. Defaults to
+/// the core count, which is what transform and encoding are bound by.
 ///
 /// 0 is the default too, so the example file can show a value that changes nothing: a pool of zero would be a
 /// worker that runs no pipeline.
