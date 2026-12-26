@@ -168,8 +168,8 @@ person exists.
 
 ### Accounts
 
-Whoever calls the operator API is an **account**, and an account signs in one
-way:
+Whoever calls the operator API is an **account**, and an account signs in one of
+these ways:
 
 - a local account, with a password;
 - an OIDC account, through the organization's OpenID provider;
@@ -268,7 +268,7 @@ object it makes.
   (local, key)              administrator role ──► everything
 ```
 
-A role changed reaches everyone holding it on their next request. A person's
+A role change reaches everyone holding it on their next request. A person's
 groups change at their next refresh.
 
 ### What each level reaches
@@ -354,8 +354,8 @@ The account recovery restores is never deleted.
 A disable, a password reset or a revocation that lands while a sign-in is
 checking the password refuses that sign-in.
 
-Changing a password, one's own or by an administrator's reset, ends every
-session the account holds, the one that asked included.
+Changing a password—one's own or via an administrator reset—ends every session
+the account holds, including the current one.
 
 A refused sign-in is recorded under a subject of bounded length, whatever size
 the caller sent.
@@ -392,9 +392,9 @@ what the receiver may hold. A gzip body counts as it inflates, and is held to
 the receiver's request limit.
 
 **The health path needs no token**, and says only whether the receiver takes
-requests. A receiver that names trusted authorities admits no connection
-without a certificate that chains to them or is one it names by fingerprint, the
-health path's included.
+requests. A receiver that names trusted authorities admits no connection without
+a certificate that chains to them or is named by fingerprint, including the
+health path.
 
 **The syslog protocol and a socket receiver's protocols carry no token.** These
 receivers admit a sender by the networks it connects from and by its
