@@ -996,7 +996,7 @@ impl Source for ObjectSource {
             return Ok(Vec::new());
         }
         // Receive again before the waiting objects run out, so the next ones arrive while these are fetched and read.
-        if self.waiting.len() + self.fetching.len() <= AHEAD {
+        if self.waiting.len() <= AHEAD {
             self.receive(Duration::ZERO, true)?;
         }
         let mut records = Vec::new();
@@ -2448,6 +2448,35 @@ mod tests {
         );
         go.send(()).unwrap();
         assert_eq!(ids(read_table(&mut source, 2)), [0, 3], "the first file's rows");
+    }
+
+    #[test]
+    fn a_source_receives_again_while_every_fetch_still_works() {
+        let (go, held) = std::sync::mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let table = table_after(&[("a.parquet", table_rows(4, 0))], move |_| {
+            let _ = held.lock().recv();
+        });
+        let message: &[&str] = &["a.parquet"];
+        let (mut source, queue) = source_of(table, &[message; 10]);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut poll_until = |done: &dyn Fn(&ObjectSource) -> bool, what: &str| {
+            while !done(&source) {
+                assert!(Instant::now() < deadline, "{what}");
+                let batch = crate::fake::poll(&mut source, 1, 1 << 20, Duration::from_millis(10)).unwrap();
+                assert!(batch.is_empty(), "a fetch gave a record");
+            }
+        };
+        poll_until(
+            &|source| source.fetching.len() == AHEAD + 1,
+            "it did not fetch all it may",
+        );
+        queue.messages.lock().push(Message {
+            handle: "next".to_string(),
+            objects: Ok(vec![lake_object("a.parquet")]),
+        });
+        poll_until(&|_| queue.messages.lock().is_empty(), "it did not receive again");
+        drop(go);
     }
 
     #[test]
