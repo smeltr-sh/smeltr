@@ -1919,7 +1919,7 @@
         }
       ],
       "notes": [
-        "`+` joins two arrays of the same element type, or an `array<variant>` and any other array. It never appends a single element, since `xs + y` would be ambiguous when `y` is itself an array; [push](#push) appends."
+        "`+` joins any two arrays. If their element types do not meet, as in `[1] + [\"a\"]`, the result is an `array<variant>`. `+` never appends a single element, since `xs + y` would be ambiguous when `y` is itself an array; [push](#push) appends."
       ],
       "rejected": [
         {
@@ -2024,7 +2024,7 @@
         {
           "name": "push",
           "signature": "array.push(value, ...)",
-          "summary": "The array with every value appended. A null value is a position, as it is in `[\"a\", null]`.",
+          "summary": "The array with every value appended. If a value's type does not meet the element type, as in `push([1], \"a\")`, the result is an `array<variant>`. A null value is a position, as it is in `[\"a\", null]`.",
           "examples": [
             {
               "expr": "line.split(\",\").push(\"c\")",
