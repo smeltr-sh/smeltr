@@ -9,10 +9,8 @@
 //! must arrive. A deterministic PRNG over a seed range, from `harness::fuzz`: a failure names its seed, and the fuzzer
 //! checks that its seeds reached every option it knows.
 
-use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream, UdpSocket};
-use std::sync::Arc;
+use std::net::{Shutdown, SocketAddr, TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -21,9 +19,10 @@ use smeltr::io::settings::{Receiver, SocketReceiverConfig, Transport};
 use smeltr::io::{Source, SourceRecord};
 use smeltr::plan::fields::SourceMeta;
 
-use crate::harness::docker::{Container, Hook, Scratch, container_logs, share};
+use crate::harness::docker::container_logs;
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::port;
+use crate::harness::real_sender::{self, Launch, Panics, RealSender};
 use crate::harness::receiver::{self, Pki, Presents, Tls};
 
 /// One receiver's settings, as an operator could save them.
@@ -819,66 +818,32 @@ fn network(transport: Transport) -> &'static str {
 }
 
 impl Sender {
-    /// What `docker run` takes after its options: the image and its command, sending to the receiver at `at`.
-    fn command(&self, at: SocketAddr, transport: Transport, images: &Images) -> Vec<String> {
-        match self {
-            Sender::Logger { rfc5424, octet_count } => {
-                let port = at.port().to_string();
-                let mut command = vec![
-                    images.logger.clone(),
-                    "logger".into(),
-                    format!("--{}", network(transport)),
-                    format!("--{}", format(*rfc5424)),
-                ];
-                command.extend(["--server", "127.0.0.1", "--port", &port, "--tag", "smeltr-live"].map(String::from));
-                if *octet_count {
-                    command.push("--octet-count".into());
-                }
-                command.extend(["-f", "/smeltr/app.log"].map(String::from));
-                command
-            }
-            Sender::FluentBit { .. } => vec![
-                images.fluent_bit.clone(),
-                "/fluent-bit/bin/fluent-bit".into(),
-                "-c".into(),
-                "/smeltr/fluent-bit.conf".into(),
-            ],
-            Sender::Collector { .. } => vec![
-                images.collector.clone(),
-                "--config".into(),
-                "/smeltr/collector.yaml".into(),
-            ],
-        }
-    }
-
-    /// The file the sender reads its configuration from, and what it holds: tail `app.log`, and send to the receiver
-    /// at `at` over `transport`, under TLS where `tls` says. `None` for `logger`, told all on its command line.
-    fn config(&self, at: SocketAddr, transport: Transport, tls: Tls) -> Option<(&'static str, String)> {
+    /// The sender from its image of `images`, told to read `app.log` and send to the receiver at `at` over `transport`,
+    /// under TLS where `tls` says.
+    fn launch(&self, at: SocketAddr, transport: Transport, tls: Tls, images: &Images) -> Launch {
         let port = at.port();
         match self {
-            Sender::Logger { .. } => None,
+            Sender::Logger { rfc5424, octet_count } => {
+                let command = format!(
+                    "{} logger --{} --{} --server 127.0.0.1 --port {port} --tag smeltr-live{} -f /smeltr/app.log",
+                    images.logger,
+                    network(transport),
+                    format(*rfc5424),
+                    if *octet_count { " --octet-count" } else { "" }
+                );
+                Launch {
+                    config: None,
+                    run: command.split(' ').map(String::from).collect(),
+                }
+            }
             Sender::FluentBit { rfc5424 } => {
                 let mode = if tls == Tls::None { network(transport) } else { "tls" };
-                let mut output = format!(
+                let output = format!(
                     "[OUTPUT]\n    Name syslog\n    Match *\n    Host 127.0.0.1\n    Port {port}\n    Mode {mode}\n    \
                      Syslog_Format {}\n    Syslog_Message_Key log\n    Retry_Limit 10\n",
                     format(*rfc5424)
                 );
-                if tls != Tls::None {
-                    output.push_str(
-                        "    tls On\n    tls.verify On\n    tls.ca_file /smeltr/ca.pem\n    tls.vhost localhost\n",
-                    );
-                }
-                if tls.checks_sender() {
-                    output.push_str("    tls.crt_file /smeltr/sender.pem\n    tls.key_file /smeltr/sender-key.pem\n");
-                }
-                Some((
-                    "fluent-bit.conf",
-                    format!(
-                        "[SERVICE]\n    Flush 1\n    Grace 1\n    Log_Level info\n[INPUT]\n    Name tail\n    \
-                         Path /smeltr/app.log\n    Read_from_Head On\n{output}"
-                    ),
-                ))
+                Launch::fluent_bit(&images.fluent_bit, "", &output, tls)
             }
             Sender::Collector { rfc5424, octet_count } => {
                 let tls = match tls {
@@ -891,20 +856,18 @@ impl Sender {
                     }
                 };
                 // The exporter sends a log's `message` attribute, so the line read moves there.
-                Some((
-                    "collector.yaml",
-                    format!(
-                        "receivers:\n  filelog:\n    include: [/smeltr/app.log]\n    start_at: beginning\n    \
+                let config = format!(
+                    "receivers:\n  filelog:\n    include: [/smeltr/app.log]\n    start_at: beginning\n    \
                          operators:\n      - {{type: move, from: body, to: attributes.message}}\nexporters:\n  \
                          syslog:\n    endpoint: 127.0.0.1\n    port: {port}\n    network: {}\n    protocol: {}\n    \
                          enable_octet_counting: {octet_count}\n    tls: {tls}\n    sending_queue: {{enabled: false}}\n    \
                          retry_on_failure: {{enabled: true, initial_interval: 100ms, max_interval: 1s}}\nservice:\n  \
                          telemetry:\n    metrics: {{level: none}}\n  pipelines:\n    logs:\n      receivers: [filelog]\n      \
                          exporters: [syslog]\n",
-                        network(transport),
-                        format(*rfc5424)
-                    ),
-                ))
+                    network(transport),
+                    format(*rfc5424)
+                );
+                Launch::collector(&images.collector, config)
             }
         }
     }
@@ -970,15 +933,7 @@ fn live_senders_deliver_every_line_once_under_random_configurations() {
         fluent_bit,
         collector,
     };
-    // A panic on the receiver's threads drops a connection and fails no test by itself.
-    let panicked = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let seen = panicked.clone();
-    let _hook = Hook::set(Box::new(move |info| {
-        if std::thread::current().name() == Some("smeltr-receiver") {
-            seen.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        eprintln!("{info}");
-    }));
+    let panics = Panics::watch();
     crate::certs::install_provider();
     let pki = Pki::new();
     let ipv6 = receiver::ipv6();
@@ -1015,16 +970,11 @@ fn live_senders_deliver_every_line_once_under_random_configurations() {
 
     fuzz::run(1..41, |seed| {
         // Receivers share one runtime, so a panic is this seed's while the test runs alone, as `just check-live` runs it.
-        panicked.store(false, std::sync::atomic::Ordering::Relaxed);
+        panics.forget();
         let mut rng = Rng::seeded(seed);
         let (name, transport, tls) = ways[(seed as usize - 1) % ways.len()];
         let mut settings = random_settings(&mut rng, ipv6);
-        // A sender reaches the receiver over IPv4, on the host's network, by the name its certificate is for, from a
-        // network the receiver admits.
-        settings.connect = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), settings.connect.port());
-        if !settings.listen.ip().is_unspecified() {
-            settings.listen = settings.connect;
-        }
+        real_sender::reach_over_ipv4(&mut settings.listen, &mut settings.connect);
         settings.transport = transport;
         settings.tls = tls;
         // Real senders end each message with a newline, which a line breaker would not break at.
@@ -1055,74 +1005,24 @@ fn live_senders_deliver_every_line_once_under_random_configurations() {
         );
         let mut source = open(&settings, &pki);
 
-        let scratch = Scratch(std::env::temp_dir().join(format!("smeltr-syslog-fuzz-{}-{seed}", std::process::id())));
-        let dir = &scratch.0;
-        std::fs::create_dir_all(dir).unwrap();
         // Datagrams the receiver has not read yet wait in a buffer that a burst could fill.
-        let n = 1 + rng.below(if transport == Transport::Udp { 100 } else { 300 });
-        // Each line names itself.
-        let lines: Vec<String> = (0..n)
-            .map(|i| format!("line {seed}-{i} {} été \"q\" \\", "x".repeat(rng.below(200))))
-            .collect();
-        let file: String = lines.iter().map(|l| format!("{l}\n")).collect();
-        std::fs::write(dir.join("app.log"), file).unwrap();
-        std::fs::write(dir.join("ca.pem"), &pki.authority.pem).unwrap();
-        std::fs::write(dir.join("sender.pem"), &pki.sender.certificate).unwrap();
-        std::fs::write(dir.join("sender-key.pem"), &pki.sender.key).unwrap();
-        if let Some((file, config)) = sender.config(settings.connect, transport, tls) {
-            std::fs::write(dir.join(file), config).unwrap();
-        }
-        share(dir);
-        let container = format!("smeltr-syslog-fuzz-{}-{seed}", std::process::id());
-        let started = std::process::Command::new("docker")
-            .args(["run", "-d", "--network", "host", "--name", &container, "-v"])
-            .arg(format!("{}:/smeltr:ro", dir.display()))
-            .args(sender.command(settings.connect, transport, &images))
-            .output()
-            .expect("docker runs");
-        // A run that fails may still have created its container.
-        let container = Container(container);
-        if !started.status.success() {
-            return Err(format!("docker run: {}", String::from_utf8_lossy(&started.stderr)));
-        }
-
+        let most = if transport == Transport::Udp { 100 } else { 300 };
+        let lines = real_sender::random_lines(&mut rng, seed, most);
+        let log = real_sender::log_of(&lines);
+        let launch = sender.launch(settings.connect, transport, tls, &images);
+        let real = RealSender::start(&format!("syslog-fuzz-{seed}"), &pki, &log, &launch)?;
         let remote = settings.connect.ip().to_string();
-        let mut arrived: BTreeMap<String, usize> = BTreeMap::new();
-        let deadline = Instant::now() + Duration::from_secs(90);
-        let take = |batch: &[SourceRecord]| {
-            for record in read_back(batch, &remote).map_err(|why| format!("{what}: {why}"))? {
-                let line = line_of(&record, sender.keeps_newline()).map_err(|why| format!("{what}: {why}"))?;
-                if !lines.contains(&line) {
-                    return Err(format!("{what}: {line:?} is no line the sender read"));
-                }
-                *arrived.entry(line).or_default() += 1;
-            }
-            if panicked.load(std::sync::atomic::Ordering::Relaxed) {
-                return Err(format!("{what}: the receiver panicked"));
-            }
-            Ok(arrived.len() == n)
+        let read = |batch: &[SourceRecord]| {
+            (read_back(batch, &remote)?.iter())
+                .map(|record| line_of(record, sender.keeps_newline()))
+                .collect()
         };
-        // Once every line is in, a little longer, for any sent again.
-        if !receiver::drain(
-            &mut source,
-            Duration::from_millis(200),
-            Duration::from_secs(3),
-            deadline,
-            take,
-        )? {
-            return Err(format!(
-                "{what}: {} of {n} lines arrived\n{}",
-                arrived.len(),
-                container_logs(&container.0)
-            ));
-        }
-        if let Some((line, times)) = arrived.iter().find(|(_, times)| **times > 1) {
-            return Err(format!("{what}: {line:?} arrived {times} times"));
-        }
-        if let Some(logs) = sender.failed(&container.0) {
-            return Err(format!("{what}: the sender failed\n{logs}"));
-        }
-        Ok(())
+        (real.delivers_each_once(&lines, &mut source, &panics, read))
+            .and_then(|()| match sender.failed(&real.container.0) {
+                Some(logs) => Err(format!("the sender failed\n{logs}")),
+                None => Ok(()),
+            })
+            .map_err(|why| format!("{what}: {why}"))
     });
     cov.assert_complete();
 }

@@ -22,6 +22,7 @@ pub mod elastic;
 pub mod http;
 pub mod leader_tls;
 pub mod port;
+pub mod real_sender;
 pub mod receiver;
 pub mod table_source;
 // The crate's unit tests use items of this file that the integration tests do not.
