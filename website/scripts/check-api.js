@@ -1,4 +1,5 @@
-// The API reference covers every operation on the leader's route list, which openapi.json is written from.
+// Checks that the API reference covers every operation on the leader's route list, which openapi.json is written from,
+// and that the sizing guide gives the right worker sizes.
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import catalog from '../src/lib/operator-api.json' with { type: 'json' };
 import examples from '../src/lib/api-examples.json' with { type: 'json' };

@@ -265,7 +265,12 @@
   label {
     display: grid;
     gap: 0.4rem;
+    min-width: 0;
     font-size: var(--text-label);
     font-weight: 600;
+  }
+  select {
+    min-width: 0;
+    max-width: 100%;
   }
 </style>

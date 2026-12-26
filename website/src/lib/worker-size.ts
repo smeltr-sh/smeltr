@@ -1,6 +1,7 @@
 import sizes from './worker-sizes.json' with { type: 'json' };
 
-/** Records a second that one core handles, below what the benchmarks measure, so the estimate errs on the large side. */
+/** Records a second that one core handles, near the lowest median the benchmarks measure, so the estimate errs on the
+ * large side. */
 const RECORDS_PER_CORE = 45_000;
 
 /** What a worker group needs to process `gigabytes` a day in records of `recordBytes` each, with no extra room: one
