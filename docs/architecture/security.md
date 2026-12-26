@@ -8,7 +8,8 @@ holds. A person signs in to the leader, and the leader alone decides what they
 may do. A sender proves itself to a receiver with a token or a certificate, and
 a scraper to a worker's metrics endpoint with a password or a certificate. A
 bundle names each credential a connector needs and never carries one. One
-module performs the cryptography under all of it, apart from Kerberos's.
+module performs the cryptography under all of it, apart from the five parts
+that Cryptography lists.
 
 ```text
   person ── signs in ──►  leader  ◄── enrolled token ── worker
@@ -661,16 +662,28 @@ left behind would still send its value to the worker.
 
 ## Cryptography
 
-**One module performs the fleet's cryptography.** All of these go through
-AWS-LC:
+**One module performs the fleet's cryptography, with five exceptions.** All of
+these go through AWS-LC:
 
-- every handshake a worker or a leader makes;
+- every TLS handshake a worker or a leader makes;
 - the authority the leader runs and every certificate under it;
 - the hashing that stores an enrollment secret;
 - the randomness behind every unpredictable value;
 - the sealing of a stored secret.
 
-There is one answer to which implementation performed a given operation.
+### What runs outside the module
+
+Five parts use another implementation:
+
+- **SFTP.** Its key exchange, hashes, MACs, AES-CTR ciphers and host key check
+  run on other Rust crates. Only its two AEAD ciphers use AWS-LC.
+- **A local account's password.** The leader hashes it with Argon2id, from a
+  crate of its own.
+- **A PostgreSQL connector's password sign-in.** The driver hashes the password
+  itself. The connection's TLS is the module's.
+- **A MySQL or MariaDB connector's password sign-in.** The driver hashes the
+  password itself, and the connection's TLS is the module's.
+- **Kerberos.** It runs on MIT krb5's own cryptography.
 
 ### Kafka's TLS
 
@@ -695,15 +708,16 @@ cryptography:
 
 ### The validated module
 
-Every build links AWS-LC's validated module, and offers only what its
-validation covers. Both are settled when the binary is built, so a deployment
+Every build links AWS-LC's validated module, and its TLS, apart from Kafka's,
+offers only what that validation covers. Both are settled when the binary is built, so a deployment
 is eligible to claim the module without being configured for it, and nothing
-rustls offers falls outside the claim. There is one algorithm set and no way to
-select another.
+rustls offers falls outside the claim. That TLS has one algorithm set, and there is
+no way to select another.
 
 A claim reaches as far as that set does. It stops at Kafka's transport, whose
-set is librdkafka's, and at Kerberos. A deployment that must hold that traffic
-inside the boundary terminates its TLS outside smeltr.
+set is librdkafka's, and at every part that runs outside the module. A
+deployment that must hold Kafka's traffic inside the boundary terminates its
+TLS outside smeltr.
 
 ## Seams
 
