@@ -54,12 +54,9 @@ const LONGEST_POINT: usize = 64;
 /// The fewest rows that a table's first ranges are made from.
 const FEWEST_ROWS: u64 = 1000;
 
-/// New ranges replace the present ones once the fullest present range has more than this many times the values of the
-/// fullest new one.
-const MOST_DRIFT: usize = 4;
-
-/// How many points a sketch may add to a range or leave out, by the library's estimate of its error: 1.33% of the rows.
-const SKETCH_ERROR: usize = POINTS / 75;
+/// A table gets new ranges once one of its ranges has more than this many of a column's points, besides its commonest
+/// value: a ninth of the rows. New ranges have far fewer, so they are not replaced at once.
+const MOST_IN_RANGE: usize = POINTS / 9;
 
 /// A value of a sort column, as ranges and sketches have it. One column's points compare as its values do,
 /// except texts that differ only at the cut.
@@ -522,14 +519,13 @@ impl Day {
             bytes += older_bytes;
         }
         let points = spread.points();
-        let renewed = Ranges::new(&order.name, &points);
         let fits = |ranges: &Ranges| {
-            (points.iter().zip(&ranges.starts).zip(&renewed.starts)).all(|((points, present), renewed)| {
-                fullest(present, points) <= MOST_DRIFT * fullest(renewed, points).max(SKETCH_ERROR)
-            })
+            let mut columns = ranges.starts.iter().zip(&points);
+            columns.all(|(starts, points)| fullest(starts, points) <= MOST_IN_RANGE)
         };
+        let present = stored.map(|stored| stored.ranges).filter(fits);
         Some(json(&Property {
-            ranges: stored.map(|stored| stored.ranges).filter(fits).unwrap_or(renewed),
+            ranges: present.unwrap_or_else(|| Ranges::new(&order.name, &points)),
             bytes,
             spread,
         }))
@@ -899,7 +895,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn ranges_change_once_the_fullest_holds_four_times_what_the_fullest_new_one_would() {
+    fn ranges_change_once_one_holds_more_than_a_ninth_of_the_rows_besides_its_commonest_value() {
         let order = in_turn(&["a", "b"]).on_curve(None, "o");
         let rng = &mut Rng::seeded(3);
         let first = after(None, &order, &rows_with(rng, |v| v), 900 * MIB);
@@ -938,6 +934,27 @@ pub(crate) mod tests {
             [false, false, true],
             "one value becomes common, stays common, and then the rest move"
         );
+    }
+
+    #[test]
+    fn a_column_of_one_value_gets_ranges_for_the_others_once_they_come() {
+        let order = in_turn(&["a", "b"]).on_curve(None, "o");
+        let rng = &mut Rng::seeded(8);
+        let mut property = after(None, &order, &rows_with(rng, |_| 7), 1000 * MIB);
+        let mut change = |values: &dyn Fn(i64) -> i64| {
+            let next = after(Some(&property), &order, &rows_with(rng, values), 1000 * MIB);
+            let changed = next.ranges.id != property.ranges.id;
+            property = next;
+            (changed, property.ranges.starts[1].len() + 1)
+        };
+        assert_eq!(change(&|_| 7), (false, 1));
+        assert_eq!(
+            change(&|v| 7 + v % 2),
+            (true, 2),
+            "a second value takes half of the rows"
+        );
+        assert_eq!(change(&|v| 7 + v % 2), (false, 2), "new ranges could not divide either");
+        assert_eq!(change(&|v| v), (true, RANGES));
     }
 
     #[test]

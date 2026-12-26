@@ -250,12 +250,11 @@ Two rules keep the ranges fitting the data:
 
 1. **Once a day, compaction checks the table's ranges.** It adds the spread of
    the day's new files to the table's spread, weighted by bytes, so older data
-   counts for less each day. The table gets new ranges when, in any column, its
-   fullest range has more than 4 times as many rows as the fullest new range
-   would. The commonest value of each range does not count, because no new
-   ranges could divide it. A range is too full only if it has
-   more than about 5% of the rows besides that value, because a sketch is not
-   exact.
+   counts for less each day. The table gets new ranges when one range of any
+   sort column has more than a ninth of the rows, not counting the range's
+   commonest value. That value does not count because no new ranges could divide
+   it. New ranges have about a thirty-second of the rows each. When one value has
+   eight ninths of the rows or more, a change among the others is not noticed.
 2. **Clusters on earlier ranges are brought together once they add up to the
    sorted file cluster size.** Files on the same ranges are always merged with
    each other, whether or not the table still uses those ranges. When a
