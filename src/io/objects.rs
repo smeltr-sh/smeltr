@@ -174,20 +174,6 @@ impl Objects {
         )
     }
 
-    /// An upload of the object `name`, up to `parts_in_flight` parts of it at once. `subject` is the destination, as its
-    /// log lines name it.
-    pub(crate) fn upload(&self, name: &str, parts_in_flight: usize, subject: &str) -> Result<Upload, String> {
-        Upload::new(
-            self.store.clone(),
-            self.runtime.clone(),
-            self.stall_after,
-            parts_in_flight,
-            Attributes::new(),
-            subject,
-            name,
-        )
-    }
-
     /// Deletes the object at `path`; an object already gone is not an error.
     pub(crate) fn delete(&self, path: &Path) -> Result<(), String> {
         super::files::wait(&self.runtime, self.stall_after, async {

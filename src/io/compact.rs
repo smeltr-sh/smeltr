@@ -29,6 +29,7 @@ use crate::io::parquet_variant;
 use crate::io::sort::{SortOrder, Sorter};
 use crate::io::table::{self, Batches, Maintenance};
 use crate::memory_bank::{MemoryAccount, MemoryGrant};
+use crate::resources::SpareThreads;
 use crate::worker::memory::mib;
 
 /// The order a rewrite gives the rows of a group's files.
@@ -743,6 +744,8 @@ struct Merge<'a, K> {
     clusters: Vec<MergedCluster<'a, K>>,
     /// The memory held for the file it writes.
     file_held: MemoryGrant,
+    /// Whether that covers the rows that wait to be encoded on other threads ([`FileWriter::write_beside`]).
+    beside: bool,
     /// The memory it ran short of, when that left out inputs and it had room for fewer than `ROOMY_MERGE`.
     short: Option<ShortMemory>,
 }
@@ -775,12 +778,14 @@ impl Rewrite<'_> {
         let Merge {
             mut clusters,
             mut file_held,
+            beside,
             short,
         } = match merger {
             Some(_) => self.open(inputs.by_ref(), &writer())?,
             None => Merge {
                 clusters: Vec::new(),
                 file_held: self.objects.memory.grant(),
+                beside: false,
                 short: None,
             },
         };
@@ -790,6 +795,7 @@ impl Rewrite<'_> {
         let file_bytes = merged / most_files;
         let mut files: Vec<RewrittenFile> = Vec::new();
         let mut open: Option<NewFile> = None;
+        let mut threads = SpareThreads::default();
         let cluster = merger.as_ref().map(|_| objects::object_id());
         let mut write = |batch: RecordBatch| {
             if batch.num_rows() == 0 {
@@ -802,7 +808,8 @@ impl Rewrite<'_> {
                     self.new_file(writer(), &in_cluster.unwrap_or_else(objects::object_id))?
                 }
             };
-            let row_group_full = file.write(batch, &mut file_held)?;
+            let threads = if beside { threads.count(batch.num_columns()) } else { 0 };
+            let row_group_full = file.write(batch, threads, &mut file_held)?;
             // The rows may take more bytes than in the inputs, so the last file of the split has a limit too.
             let most = match (files.len() as u64) + 1 < most_files {
                 true => file_bytes,
@@ -810,7 +817,7 @@ impl Rewrite<'_> {
             };
             let full = match file.writer.is_sorted() {
                 true => row_group_full,
-                false => file.writer.bytes_written() as u64 >= most,
+                false => file.writer.is_full(|writer| writer.bytes_written() as u64 >= most),
             };
             match full {
                 true => files.push(file.finish()?),
@@ -914,7 +921,7 @@ impl Rewrite<'_> {
             needed -= last.most_bytes;
             clusters.pop();
         }
-        let mut planned = memory.grant();
+        let (mut planned, mut beside) = (memory.grant(), false);
         // Two files are merged even where the most they could use can never fit. Then each takes what it uses.
         if needed <= room() {
             planned.take_more(needed)?;
@@ -924,10 +931,13 @@ impl Rewrite<'_> {
                 // The merge begins with a row group of every cluster, so they are fetched at the same time.
                 cluster.open_ahead(0, self)?;
             }
+            // Taken before any memory to fetch ahead with. A merge without it encodes on its own thread.
+            beside = matches!(planned.try_take_more(writer.blocks_bytes()), Ok(true));
         }
         Ok(Merge {
             clusters,
             file_held: planned,
+            beside,
             short,
         })
     }
@@ -978,11 +988,11 @@ struct NewFile<'a> {
 impl NewFile<'_> {
     /// Writes `batch`. Returns whether it filled the row group in progress. That row group then ends here, except when the
     /// writer sorts its rows: then the caller must end the whole file. `held` grows to what the file holds.
-    fn write(&mut self, batch: RecordBatch, held: &mut MemoryGrant) -> Result<bool, String> {
+    fn write(&mut self, batch: RecordBatch, threads: usize, held: &mut MemoryGrant) -> Result<bool, String> {
         let most = most_of_row_group(&self.objects.memory);
         self.writer.check_shreds(&batch)?;
-        self.writer.write_batch(batch);
-        let full = self.writer.row_group_room() == 0 || self.writer.in_progress_bytes() >= most;
+        self.writer.write_beside(batch, threads);
+        let full = (self.writer).is_full(|writer| writer.row_group_room() == 0 || writer.in_progress_bytes() >= most);
         if full && !self.writer.is_sorted() {
             let group = self.writer.take_row_group();
             self.size += group.len();
@@ -2063,11 +2073,15 @@ mod tests {
         }
     }
 
+    fn bytes_of(objects: &Objects, key: &str) -> bytes::Bytes {
+        (objects.runtime)
+            .block_on(async { objects.store.get(&Path::from(key)).await?.bytes().await })
+            .unwrap()
+    }
+
     /// The rows of the file at `key`, a value of each of its columns.
     fn rows_of(objects: &Objects, key: &str) -> Vec<Vec<i64>> {
-        let bytes = (objects.runtime)
-            .block_on(async { objects.store.get(&Path::from(key)).await?.bytes().await })
-            .unwrap();
+        let bytes = bytes_of(objects, key);
         let read = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
         let mut rows = Vec::new();
         for batch in read.build().unwrap() {
@@ -2352,7 +2366,7 @@ mod tests {
         };
         // The rows of each cluster in turn with `bytes` of memory, and how many of its batches were read after the fetch
         // of a later row group had started. Then the memory the merge planned, and the most that a cluster needs.
-        let read = |bytes: usize| {
+        let read = |bytes: usize, beside_from: usize| {
             let objects = Objects {
                 memory: crate::memory_bank::MemoryBank::new(bytes).open(0),
                 ..ample.clone()
@@ -2373,6 +2387,7 @@ mod tests {
             };
             let mut merge = rewrite.open(clusters().into_iter(), &writer()).unwrap();
             let planned = objects.memory.held();
+            assert_eq!(merge.beside, bytes >= beside_from, "{bytes}");
             let (mut rows, mut early) = (Vec::new(), Vec::new());
             for cluster in &mut merge.clusters {
                 assert_eq!(
@@ -2399,16 +2414,17 @@ mod tests {
                 most,
             )
         };
-        let (rows, early, planned, most) = read(1 << 30);
+        let (rows, early, planned, most) = read(1 << 30, 0);
         assert_eq!(rows.num_rows(), 3 * (0..5_000).filter(|i| i % 7 != 0).count());
         // Row groups of 2,000, 2,000 and 1,000 rows are read in 2, 2 and 1 batches. Each row group but a
         // cluster's last is read after the fetch of the next one has started.
         assert_eq!(early, [9, 4]);
         for (bytes, why) in [
             (planned + most, "too little memory is free"),
-            (planned - 1, "the merge has no plan"),
+            (planned - 1, "no memory is left for rows that wait to be encoded"),
+            (planned - writer().blocks_bytes() - 1, "the merge has no plan"),
         ] {
-            let (same, early, ..) = read(bytes);
+            let (same, early, ..) = read(bytes, planned);
             assert_eq!(early, [0, 0], "{why}");
             assert_eq!(same, rows);
         }
@@ -2521,6 +2537,24 @@ mod tests {
         assert_eq!(sizes.len(), 2);
         assert!(sizes[0].abs_diff(sizes[1]) < sizes[0] / 4, "{sizes:?}");
         assert_eq!(objects.memory.held(), 0);
+    }
+
+    #[test]
+    fn a_merge_writes_the_same_files_when_a_core_is_free_to_encode_them() {
+        let objects = objects();
+        let inputs = sorted_numbers(&objects, 20, 10_000);
+        let bytes: u64 = inputs.iter().map(|input| input.size).sum();
+        let merged = || -> Vec<_> {
+            let (written, _) = merge_of(&objects, &inputs, bytes * 30 / 100);
+            (written.files.iter())
+                .map(|file| bytes_of(&objects, &file.key))
+                .collect()
+        };
+        let alone = merged();
+        assert_eq!(alone.len(), 3);
+        crate::resources::tests::free_a_core();
+        assert!(merged() == alone);
+        assert!(crate::resources::tests::core_was_taken());
     }
 
     #[test]
