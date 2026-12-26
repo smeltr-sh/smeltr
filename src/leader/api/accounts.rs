@@ -72,8 +72,8 @@ pub(crate) fn routes() -> Routes<Auth> {
                         409 => "This change would leave no enabled administrator who signs in with a password. First \
                             give the role `administrator` to another enabled account with `authSource` set to \
                             `local`.",
-                        409 => "The groups at the OpenID provider decide this account's roles. Change its groups \
-                            there.",
+                        409 => "You sent `roles`, but the groups at the OpenID provider decide this account's roles. \
+                            Leave `roles` out, and change its groups there.",
                     },
                 )
                 .delete(

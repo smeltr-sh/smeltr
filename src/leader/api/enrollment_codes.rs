@@ -33,8 +33,9 @@ pub(crate) fn routes() -> Routes<AppState> {
                      its own group.",
                     refusing! { mint,
                         409 => "The leader is rotating its authority, and a code issued now would stop working when \
-                            the rotation ends. Wait until `rotation` in `GET /api/settings/tls` is null, or abandon \
-                            the rotation with `DELETE /api/settings/tls/rotation`.",
+                            the leader switches to the new authority. Wait until `rotation` in `GET \
+                            /api/settings/tls` is null, or abandon the rotation with `DELETE \
+                            /api/settings/tls/rotation`.",
                         409 => "The leader's authority has expired. If the leader serves the certificate `leader`, \
                             replace the authority with `POST /api/settings/tls/rotation`. If it serves another, \
                             choose a certificate from a valid authority with `PUT /api/settings/tls`.",
