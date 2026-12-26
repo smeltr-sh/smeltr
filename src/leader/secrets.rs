@@ -1030,7 +1030,7 @@ mod catalog_tests {
 
         let gone = delete_secret(State(state.clone()), None, Path("unrelated".to_string())).await;
         assert!(gone.succeeded(), "nothing names it: {:?}", gone.errors);
-        assert!(!state.store.verify_secret("unrelated", 1, "swordfish").unwrap());
+        assert!(state.store.verify_secret("unrelated", 1, "swordfish").is_err());
     }
 
     /// Every delete, forget and store asks one question of the same answer: the deployed commit's versions, and

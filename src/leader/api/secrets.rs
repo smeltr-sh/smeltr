@@ -74,9 +74,12 @@ pub(crate) fn routes() -> Routes<AppState> {
             "/api/secrets/{name}/verify",
             Methods::new().post(
                 "Check whether a value is the one that a secret has",
-                "`matches` is also false if the secret does not have that version. You can \
-                 check each secret 5 times a minute. After that, the request is refused with \
-                 429.",
+                "`matches` is also false if the leader cannot decrypt that version. For the \
+                 newest version, check whether `unopenable` in `GET \
+                 /api/settings/encryption-key` lists the secret. The leader cannot decrypt an \
+                 older version if the encryption key was replaced after that version was \
+                 stored. You can check each secret 5 times a minute. After that, the request \
+                 is refused with 429.",
                 verify_secret,
             ),
         )
