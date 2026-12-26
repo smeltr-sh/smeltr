@@ -1,7 +1,7 @@
 // What a Delta source's or destination's table may be, in the terms their forms ask it in.
 //
-// The Rust side is the authority: `config_file::load::check_delta` refuses each of these. Everything here says the
-// same thing earlier, in the field that caused it.
+// The Rust side is the authority: `config_file::load::destination::delta` refuses each of these. Everything here says
+// the same thing earlier, in the field that caused it.
 
 import type { DeltaTable, DestinationDto } from './api';
 import { accessModified } from './ConnectorAccess.svelte';

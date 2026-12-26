@@ -28,7 +28,7 @@ export const PROTOCOLS = ['PLAINTEXT', 'SSL', 'SASL_PLAINTEXT', 'SASL_SSL'] as c
 export type Protocol = (typeof PROTOCOLS)[number];
 
 /** The protocols that negotiate TLS. Under the other two nothing the TLS settings
- * say is used. Mirrors `config_file::load::TLS_PROTOCOLS`. */
+ * say is used. Mirrors `config_file::load::shared::kafka::TLS_PROTOCOLS`. */
 export const TLS_PROTOCOLS: readonly Protocol[] = ['SSL', 'SASL_SSL'];
 
 /** What to say when the client's credentials would reach brokers off this host without TLS, or nothing. */

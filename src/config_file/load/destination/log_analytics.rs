@@ -109,3 +109,40 @@ impl DestinationSpec for LogAnalyticsDestinationDto {
         std::time::Duration::from_secs(self.stall_after_secs.0)
     }
 }
+
+/// The Logs Ingestion API version a Log Analytics destination's requests name.
+const LOGS_INGESTION_API_VERSION: &str = "2023-01-01";
+
+/// Where rows for `stream` of the data collection rule `rule_id` are POSTed, under the rule's `endpoint`.
+fn log_analytics_stream_url(endpoint: &str, rule_id: &str, stream: &str) -> String {
+    format!(
+        "{}/dataCollectionRules/{}/streams/{}?api-version={LOGS_INGESTION_API_VERSION}",
+        endpoint.trim().trim_end_matches('/'),
+        crate::io::http::percent_encode(rule_id.trim()),
+        crate::io::http::percent_encode(stream.trim()),
+    )
+}
+
+/// Refuses a Log Analytics destination's rule or stream that the Logs Ingestion API could not name, and an endpoint that
+/// names a path: the rule and stream make the path.
+fn check_log_analytics_rule(id: &str, endpoint: &str, rule_id: &str, stream: &str, errors: &mut ItemErrors<'_>) {
+    let rule = rule_id.trim();
+    let hex = rule.strip_prefix("dcr-").unwrap_or_default();
+    if hex.len() != 32 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        errors.at("ruleId").push(format!(
+            "destination {id:?} has the `rule id` {rule_id:?}; give the data collection rule's immutable id, \"dcr-\" and \
+             32 hex digits, from the rule's JSON view"
+        ));
+    }
+    if stream.trim().is_empty() {
+        errors.at("stream").push(format!(
+            "destination {id:?} names no `stream`; give the rule's stream, such as \"Custom-Events_CL\""
+        ));
+    }
+    if names_a_path(endpoint) {
+        errors.at("endpoint").push(format!(
+            "destination {id:?} has endpoint {endpoint:?}; give the endpoint alone, such as \
+             \"https://dce-1a2b.eastus-1.ingest.monitor.azure.com\": the rule and the stream follow it"
+        ));
+    }
+}

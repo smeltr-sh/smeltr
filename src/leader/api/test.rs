@@ -246,7 +246,7 @@ async fn put_test(
         };
         let test = lock.test(id, locked);
         at.open().map_or_else(Save::refused, |writing| {
-            api::config::write_test_file(
+            api::samples::write_test_file(
                 writing,
                 &test.id,
                 Some(config_file::test_bytes(&test)),
@@ -292,7 +292,7 @@ async fn delete_test(
     let message = format!("delete test {id}");
     blocking_answer(move || {
         at.open().map_or_else(Save::refused, |writing| {
-            api::config::write_test_file(writing, &id, None, &message, &actor)
+            api::samples::write_test_file(writing, &id, None, &message, &actor)
         })
     })
     .await
