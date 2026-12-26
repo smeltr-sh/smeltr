@@ -75,8 +75,12 @@ fn scalars() -> Vec<DataType> {
 fn universe() -> Vec<DataType> {
     let mut out = scalars();
     out.extend(scalars().into_iter().map(|t| DataType::Array(Box::new(t))));
-    out.extend([arr(DataType::Variant), arr(arr(DataType::I64))]);
+    out.extend([arr(DataType::Variant), arr(arr(DataType::I64)), arr(object())]);
     out
+}
+
+fn object() -> DataType {
+    DataType::Struct(vec![("k0".into(), DataType::I64), ("k1".into(), DataType::Str)], false)
 }
 
 fn arr(t: DataType) -> DataType {
@@ -696,7 +700,10 @@ impl Gen {
         match self.rng.below(16) {
             0..=8 => self.rng.pick(&scalars()).clone(),
             9..=12 => arr(self.rng.pick(&scalars()).clone()),
-            13 => arr(self.rng.pick(&[arr(DataType::I64), DataType::Variant]).clone()),
+            13 => arr(self
+                .rng
+                .pick(&[arr(DataType::I64), DataType::Variant, object()])
+                .clone()),
             14 => self.struct_ty(),
             _ => DataType::Variant,
         }

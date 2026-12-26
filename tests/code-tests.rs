@@ -5958,6 +5958,8 @@ fn an_array_literal_takes_variants() {
         ("[1, \"a\", null, 2.5]", json!([1, "a", null, 2.5])),
         ("[{k: 1}, {k: \"a\"}]", json!([{"k": 1}, {"k": "a"}])),
         ("[[1], [\"a\"]]", json!([[1], ["a"]])),
+        ("[$.v != null ? 1 : \"a\"]", json!([1])),
+        ("[$.v == null ? 1 : \"a\"]", json!(["a"])),
         ("[$.v, {k: 1.5}, null]", json!(["text", {"k": 1.5}, null])),
         ("[[$.v], [2]]", json!([["text"], [2]])),
         ("[$.v] + [$.o]", json!(["text", {"q": 1}])),
@@ -5978,6 +5980,8 @@ fn a_function_that_moves_elements_takes_any_array() {
         ("remove([[1], [2]], 0)", json!([[2]])),
         ("resize([$.v], 2)", json!(["text", null])),
         ("resize([{k: 1}, {k: 2}], 1)", json!([{"k": 1}])),
+        ("resize([{k: 1}], 2)", json!([{"k": 1}, null])),
+        ("resize([[1]], 2)", json!([[1], null])),
         ("at([$.v, $.o], -1)", json!({"q": 1})),
         ("[$.v, $.o].filter(x => x != null)", json!(["text", {"q": 1}])),
     ] {
@@ -6061,6 +6065,12 @@ fn an_array_of_variants_takes_any_value() {
         ]);
         assert_eq!(run(&plan, &[doc])[0]["out"], want, "{body}");
     }
+    // `[]` declares no element type: the array takes it from what is pushed.
+    let plan = ok(vec![
+        code(0, JSON),
+        code(1, "let a = []; for (let x of [1, 2]) { a = push(a, $.v); } out = a;"),
+    ]);
+    assert_eq!(run(&plan, &[doc])[0]["out"], json!(["text", "text"]));
 }
 
 /// A variant put in an array of another type is refused where the name keeps that type.
