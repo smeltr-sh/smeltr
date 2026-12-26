@@ -285,12 +285,7 @@ pub(crate) fn scopes_touched(data_dir: &Path, branch: &str) -> Result<Vec<String
 /// Each changed path is judged in its own area: a change to `shared/` is judged as shared, not as every group that
 /// draws on it, since it is shared that the person changes. A path in no area needs an administrator. Every one,
 /// because approving or deploying a change approves or deploys all of it.
-pub(crate) fn lacking_in_change(
-    access: &Access,
-    data_dir: &Path,
-    branch: &str,
-    level: Level,
-) -> Result<Option<String>, Refusal> {
+fn lacking_in_change(access: &Access, data_dir: &Path, branch: &str, level: Level) -> Result<Option<String>, Refusal> {
     if access.is_administrator() {
         return Ok(None);
     }
@@ -353,7 +348,7 @@ fn refused_in_change(access: &Access, data_dir: &Path, branch: &str, level: Leve
 
 /// What stops `access` changing `branch`'s change at `level`: [`seen`] first, answered as a branch that is not
 /// there, then [`refused_in_change`]. Changing a change needs `level` in all of it, as approving one does.
-fn refused_to_change(access: &Access, data_dir: &Path, branch: &str, level: Level) -> Result<(), Refusal> {
+pub(crate) fn refused_to_change(access: &Access, data_dir: &Path, branch: &str, level: Level) -> Result<(), Refusal> {
     seen(access, data_dir, branch)?;
     refused_in_change(access, data_dir, branch, level)
 }

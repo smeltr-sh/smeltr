@@ -101,7 +101,7 @@ impl std::ops::Deref for Repo {
 fn resolve(repo: &gix::Repository, rev: &str) -> Result<gix::ObjectId, GitError> {
     repo.rev_parse_single(rev)
         .map(|id| id.detach())
-        .map_err(|e| GitError::failed(format!("{rev:?} names nothing here: {e}")))
+        .map_err(|e| GitError::not_found(format!("{rev:?} names nothing here: {e}")))
 }
 
 /// The tree a rev holds. Readers are handed both kinds: a commit for what a branch is at, and a bare tree for a

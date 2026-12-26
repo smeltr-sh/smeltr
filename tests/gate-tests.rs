@@ -3104,6 +3104,39 @@ fn a_request_refused_unread_ends_without_a_reset() {
     }
 }
 
+/// A commit, a branch or a lookup file that does not exist is the request's mistake, not the leader's: 404, not 500.
+#[test]
+fn what_does_not_exist_answers_404() {
+    let leader = start("not-there");
+    let op = operator(&leader);
+    let account = serde_json::json!({ "displayName": "runs", "roles": ["administrator"] });
+    let (key, _) = key_for(&leader, &op, &key_account(&leader, &op, account));
+    let commit = "0123456789012345678901234567890123456789";
+    let lookups = "/api/areas/default/lookups";
+    for (method, path, body) in [
+        ("GET", format!("/api/main/diff?from={commit}&to={commit}"), None),
+        (
+            "POST",
+            "/api/main/deploy".to_string(),
+            Some(serde_json::json!({ "commit": commit })),
+        ),
+        ("GET", "/api/branches/gone/tests".to_string(), None),
+        (
+            "POST",
+            "/api/branches/gone/test-runs".to_string(),
+            Some(serde_json::json!({})),
+        ),
+        ("GET", format!("{lookups}/file?path=lookups/gone.csv"), None),
+        ("GET", format!("{lookups}/columns?path=lookups/gone.csv&type=csv"), None),
+        ("GET", format!("{lookups}/mmdb?path=lookups/gone.mmdb"), None),
+    ] {
+        let (status, answer) = with_key(&leader, &key, method, &path, body);
+        assert_eq!(status, 404, "{method} {path}: {answer}");
+        let why = answer["errors"][0]["message"].as_str().unwrap();
+        assert!(why.contains(commit) || why.contains("gone"), "{method} {path}: {why}");
+    }
+}
+
 /// Every JSON request the API reference's OpenAPI file describes is refused if it has a field the leader does not know,
 /// so a script that misspells an optional field is told.
 #[test]
