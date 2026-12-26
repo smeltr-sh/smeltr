@@ -422,14 +422,14 @@ impl Schema {
     }
 }
 
-/// How `schemas` map each field in Elasticsearch. A field has a mapping only when every schema that names it maps it
-/// alike, as `read_as` does for types.
+/// How `schemas` map each field in Elasticsearch. A field has a mapping when every schema that gives it one gives the
+/// same.
 pub(crate) fn mapped<'s>(schemas: impl IntoIterator<Item = &'s Schema>) -> crate::io::elastic_mapping::Mapped<'s> {
     let mut said: HashMap<_, Option<_>> = HashMap::new();
     for f in schemas.into_iter().flat_map(|s| &s.fields) {
-        let m = f.elasticsearch.as_ref();
-        let was = said.entry(f.path.as_str()).or_insert(m);
-        *was = was.filter(|w| Some(*w) == m);
+        let Some(m) = &f.elasticsearch else { continue };
+        let was = said.entry(f.path.as_str()).or_insert(Some(m));
+        *was = was.filter(|w| *w == m);
     }
     said.into_iter().filter_map(|(path, m)| Some((path, m?))).collect()
 }
@@ -446,31 +446,21 @@ pub(crate) fn read_as(schemas: &[Arc<Schema>], path: &str) -> Option<DataType> {
     (readable && each.all(|f| f.ty == ty)).then_some(ty)
 }
 
-/// Where a record breaks the schemas a pipeline produces, all of them at once: a row keeps one of them, so a field
-/// breaks them when every schema that names it says so, a field is missing when every schema requires it, and a
-/// field is recommended when every schema requires or recommends it and some only recommend it.
+/// Where a record breaks the schemas a pipeline produces: the findings of each, since the pipeline must write what each
+/// of them requires. A finding two schemas share is the first's. A field that one requires and another recommends is
+/// reported only as missing.
 pub(crate) fn check(schemas: &[Arc<Schema>], record: &DataType) -> Vec<Finding> {
-    let each: Vec<Vec<Finding>> = schemas.iter().map(|s| s.check(record)).collect();
     let mut out: Vec<Finding> = Vec::new();
-    for (i, findings) in each.iter().enumerate() {
-        for f in findings {
-            let stands = each.iter().enumerate().filter(|(j, _)| *j != i).all(|(j, other)| {
-                let alike = other
-                    .iter()
-                    .any(|o| o.keys == f.keys && same_kind(&o.misfit, &f.misfit));
-                match f.misfit {
-                    Misfit::Type { .. } => alike || schemas[j].field(&f.keys).is_none(),
-                    Misfit::Missing => alike,
-                    Misfit::Recommended => {
-                        alike || other.iter().any(|o| o.keys == f.keys && o.misfit == Misfit::Missing)
-                    }
-                }
-            });
-            if stands && !out.iter().any(|o| o.keys == f.keys && same_kind(&o.misfit, &f.misfit)) {
-                out.push(f.clone());
-            }
+    for f in schemas.iter().flat_map(|s| s.check(record)) {
+        if !out.iter().any(|o| o.keys == f.keys && o.misfit == f.misfit) {
+            out.push(f);
         }
     }
+    let missing: HashSet<Vec<String>> = (out.iter())
+        .filter(|f| f.misfit == Misfit::Missing)
+        .map(|f| f.keys.clone())
+        .collect();
+    out.retain(|f| f.misfit != Misfit::Recommended || !missing.contains(&f.keys));
     out
 }
 
@@ -621,10 +611,6 @@ fn under(schemas: &[Arc<Schema>], finding: &Finding) -> Option<String> {
     most(&mut fields.iter().filter(|f| f.keys().len() == depth + 1)).or_else(|| most(&mut fields.iter()))
 }
 
-fn same_kind(a: &Misfit, b: &Misfit) -> bool {
-    std::mem::discriminant(a) == std::mem::discriminant(b)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -704,9 +690,9 @@ mod tests {
         Arc::new(read(&dto).unwrap())
     }
 
-    /// A field has a mapping only when every schema that names it maps it alike.
+    /// A schema that names a field and gives it no mapping leaves it to the others.
     #[test]
-    fn the_schemas_map_a_field_only_where_they_agree() {
+    fn the_schemas_map_a_field_where_those_that_map_it_agree() {
         let field = |path: &str, mapping: Option<serde_json::Value>| SchemaFieldDto {
             elasticsearch: mapping.map(|m| m.as_object().unwrap().clone()),
             ..row(path, "str", false)
@@ -715,16 +701,30 @@ mod tests {
         let a = declared(
             "a",
             "A",
-            vec![field("message", text()), field("host", text()), field("ip", None)],
+            vec![
+                field("message", text()),
+                field("host", text()),
+                field("ip", None),
+                field("url", text()),
+            ],
         );
         let b = declared(
             "b",
             "B",
-            vec![field("message", text()), field("host", None), field("other", text())],
+            vec![
+                field("message", text()),
+                field("host", None),
+                field("other", text()),
+                field("url", Some(serde_json::json!({ "type": "wildcard" }))),
+            ],
         );
         let mut got: Vec<&str> = mapped([&*a, &*b]).into_keys().collect();
         got.sort();
-        assert_eq!(got, ["message", "other"]);
+        assert_eq!(
+            got,
+            ["host", "message", "other"],
+            "`url` is mapped two ways, and `ip` none"
+        );
     }
 
     #[test]
@@ -916,19 +916,14 @@ mod tests {
     }
 
     #[test]
-    fn several_schemas_recommend_a_field_when_each_asks_for_it_and_one_only_recommends_it() {
-        let a = declared("a", "A", vec![row("x", "str", true), recommended("y", "str")]);
-        let b = declared("b", "B", vec![recommended("x", "str"), recommended("y", "str")]);
-        let c = declared("c", "C", vec![row("z", "str", false)]);
+    fn several_schemas_hold_a_field_to_the_strictest_requirement() {
+        let a = declared("a", "A", vec![recommended("x", "str"), recommended("y", "str")]);
+        let b = declared("b", "B", vec![row("x", "str", true), recommended("y", "str")]);
+        let optional = declared("c", "C", vec![row("x", "str", false), row("z", "str", false)]);
         assert_eq!(
-            shown(&check(&[a.clone(), b.clone()], &st(&[]))),
-            ["a y: recommended", "b x: recommended"],
-            "`x` is required by one and recommended by the other, and `y` told once"
-        );
-        assert_eq!(
-            shown(&check(&[a, b, c], &st(&[]))),
-            Vec::<String>::new(),
-            "a row may keep the schema that asks for neither"
+            shown(&check(&[a, b, optional], &st(&[]))),
+            ["a y: recommended", "b x: missing"],
+            "`x` is required by one and `y` told once, whatever the third leaves optional"
         );
     }
 
@@ -1084,22 +1079,31 @@ mod tests {
     }
 
     #[test]
-    fn several_schemas_break_where_each_naming_the_field_does_and_require_what_all_require() {
+    fn several_schemas_each_find_what_breaks_them() {
         let record = st(&[
             ("user", DataType::Str),
             ("time", DataType::DateTime),
             ("connection", DataType::I64),
         ]);
-        let shown = shown(&check(&[login(), connection()], &record));
         assert_eq!(
-            shown,
+            shown(&check(&[login(), connection()], &record)),
             [
+                "login activity_id: missing",
                 "login time: datetime not i64",
                 "login user: str not {...}",
+                "login metadata: missing",
                 "connection connection: i64 not {...}",
             ],
-            "`user` and `time` break both; `connection` is named by one alone, and no field is required by both and \
-             missing"
+            "`user` and `time` break both alike, and are told once"
         );
+    }
+
+    #[test]
+    fn a_field_two_schemas_type_differently_breaks_each_it_does_not_fit() {
+        let a = declared("a", "A", vec![row("port", "i64", false)]);
+        let b = declared("b", "B", vec![row("port", "str", false)]);
+        let of = |ty| shown(&check(&[a.clone(), b.clone()], &st(&[("port", ty)])));
+        assert_eq!(of(DataType::I64), ["b port: i64 not str"]);
+        assert_eq!(of(DataType::Bool), ["a port: bool not i64", "b port: bool not str"]);
     }
 }
