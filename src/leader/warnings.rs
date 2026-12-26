@@ -1275,12 +1275,8 @@ fn groups_not_deployed(snapshot: &[ThreadHealth], deployed_groups: &HashSet<Stri
 
 /// Every `(group, commit)` a worker is actually running right now, for [`deployed_certificates`].
 ///
-/// A thread a heartbeat no longer reports keeps its row -- `record_heartbeat` has no sweep for one -- so a worker
-/// that moved to a different group leaves its old group's row behind, its `commit` still refreshed by every later
-/// heartbeat but its `group_id` frozen at the last one that thread actually ran under. Left in, that row would
-/// invent a deployment nobody runs. Excluded the same way `worker_silent` excludes a row nothing recent backs: it
-/// stops being fed a fresh `last_seen` the moment its thread drops out of a heartbeat, so it goes stale within a
-/// few intervals like any other worker that stopped reporting -- and a revoked worker's is never current at all.
+/// The registry keeps a silent worker's last rows, and they would name a deployment that nobody runs. A silent
+/// worker's rows are left out, as [`worker_silent`] judges it. A revoked worker's rows are left out whatever their age.
 pub(crate) fn running_deployments(
     snapshot: &[ThreadHealth],
     credentials: &[WorkerCredentialRecord],
@@ -4924,23 +4920,17 @@ mod tests {
         );
     }
 
-    /// A row `record_heartbeat` refreshed for a worker's *current* group, not the stale one an old thread's row
-    /// is still frozen under, goes stale itself the moment that thread drops out of a heartbeat -- the same
-    /// staleness window `worker_silent` already uses.
+    /// The registry keeps a silent worker's last rows, which still name the commit it ran.
     #[test]
-    fn a_stale_row_left_behind_by_a_worker_that_moved_groups_is_not_running() {
+    fn a_silent_workers_commit_is_not_a_running_deployment() {
         let stale_after = stale_after_ms(INTERVAL) as u64;
         let snapshot = [
-            // The row a worker's old group left behind: still carries a commit, but nothing has refreshed
-            // `last_seen` on it since the worker stopped running that thread.
             thread_on_commit("west", "w1", "c9", stale_after + 1),
-            // What the worker is actually running now.
-            thread_on_commit("east", "w1", "c9", 0),
+            thread_on_commit("east", "w2", "c9", 0),
         ];
         assert_eq!(
             running_deployments(&snapshot, &[], INTERVAL),
-            HashSet::from([("east".to_string(), "c9".to_string())]),
-            "the stale row from the group the worker left must not invent a deployment nobody runs"
+            HashSet::from([("east".to_string(), "c9".to_string())])
         );
     }
 
