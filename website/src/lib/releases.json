@@ -1954,7 +1954,7 @@
             "text": "The image holds no shell, git, curl or OpenSSL, and Trivy finds no known CVEs in it."
           },
           {
-            "text": "Kafka's TLS and SASL go through AWS-LC's FIPS module, as the rest of smeltr's cryptography does."
+            "text": "Kafka's TLS now uses AWS-LC's FIPS module."
           },
           {
             "text": "Revoking sessions, abandoning a certificate switch or rotation, and disconnecting the Git remote each ask first."
