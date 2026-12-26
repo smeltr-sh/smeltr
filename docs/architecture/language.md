@@ -453,8 +453,9 @@ needs none: `let x = 1` takes its value's type.
 A parameter or a return with a type written must have it at every call: an
 argument its parameter's type, and every `return` the return type, or the
 pipeline does not compile. One with no type written takes its value's, as a
-`let` does. A body's last expression with no `;` after it is its value, as in Rust, and so is each branch's of a
-final `if`/`else`: `function f(x: i64): i64 { if (x < 0) { 0 } else { x * 2 } }`.
+`let` does. A body's last expression with no `;` after it is its value, as in
+Rust, and so is each branch's of a final `if`/`else`:
+`function f(x: i64): i64 { if (x < 0) { 0 } else { x * 2 } }`.
 A function takes a name of its own, never a built-in's, such as `drop`, `json` or `length`. `null` has every type,
 inside an array or an object too, and an `i64` widens to `f64`. Nothing else
 converts: a plain write of an `f64` to an `i64` name is a compile error, and
