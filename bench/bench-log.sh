@@ -20,11 +20,12 @@
 # CPU µs/doc does, so read head against the reference, in parentheses, in the
 # same row.
 #
-# The reference is built with HEAD's copy of the workload (tests/reference,
-# tests/panos and the two tests over them), so both sides run the same
-# pipelines, and with its own driver (tests/reference/driver.rs), the part
-# that reaches into the engine. A pipeline the reference cannot run logs n/a
-# for the reference; HEAD failing one stops the log.
+# The reference and the previous head are built with HEAD's copy of the
+# workload (tests/reference, tests/panos and the two tests over them), so all
+# three run the same pipelines, and each with its own driver
+# (tests/reference/driver.rs), the part that reaches into the engine. A
+# pipeline the reference cannot run logs n/a for the reference, and one the
+# previous head fails prints no line for it; HEAD failing one stops the log.
 #
 # BENCH_HEAD logs another commit in HEAD's place, under the date BENCH_DATE
 # names (today unset), as when the log is filled in for days it missed.
@@ -53,9 +54,10 @@ workload="tests/panos tests/reference tests/panos-ecs-profile.rs tests/reference
 workload_id=$(cd "$root" && { git ls-files -s $workload; git diff HEAD -- $workload; } | sha1sum | cut -c1-12)
 
 # Builds `commit` with HEAD's workload and the commit's own driver into `bin`, as `[profile.optimized]` builds: as
-# overrides of release, since the reference predates that profile. Each side has a target of its own: cargo hashes a
-# path package by name and version, so a shared one runs one side's build script for the other. The binary is kept
-# under target/bench-bins by commit and workload, so a run that comes back to either builds neither. The test
+# overrides of release, since the reference predates that profile. The reference has a target of its own, and the heads
+# share one. Cargo hashes a path package by name and version, so it takes two heads in one target for one package. It
+# still compiles the second, because the files of its worktree, just made, are newer than the last build. The binary is
+# kept under target/bench-bins by commit and workload, so a run that comes back to one does not build it. The test
 # binary's path changes with its hash, so cargo is asked for it. A commit from before the rename reads only
 # `SMELTR_ALLOW_STALE_GUI`, so both are set.
 build() {
@@ -107,9 +109,10 @@ for i in $(seq "$RUNS"); do
                 "$work/$side.bin" --ignored --exact log_run --nocapture --test-threads=1 >"$work/$name.$side.$i.out" 2>&1 &&
                 grep -q '^BENCH ' "$work/$name.$side.$i.out" && continue
             tail -5 "$work/$name.$side.$i.out" >&2
-            # Only the driver's own load or compile panic means an older build cannot run this pipeline.
-            [ "$side" != head ] && [ "$i" = 1 ] && grep -qE 'bundle loads: |the workload bundle must compile' \
-                "$work/$name.$side.$i.out" || { echo "$name on $side printed no result" >&2; exit 1; }
+            # Only the driver's own load or compile panic means the reference cannot run this pipeline. The previous
+            # head may fail in any way: stopping would keep it the log's last row, and stop every later log too.
+            [ "$side" = prev ] || { [ "$side" = ref ] && [ "$i" = 1 ] && grep -qE 'bundle loads: |the workload bundle must compile' \
+                "$work/$name.$side.$i.out"; } || { echo "$name on $side printed no result" >&2; exit 1; }
             echo "$name: $side cannot run it" >&2
             touch "$work/$name.no-$side"
         done
