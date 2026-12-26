@@ -76,7 +76,7 @@ pub(crate) fn routes() -> Routes<Auth> {
                      because it had made too many requests for one message. To let it go on, send \
                      another message.\n\n\
                      If `ended` is null, `error` says why the answer failed. If both are null, the \
-                     leader has restarted since, so check `items` for the answer.\n\n\
+                     leader has restarted since then, so check `items` for the answer.\n\n\
                      Without query fields, `items` has the whole conversation. Each item says in \
                      `turn` which turn it is from, counted from 0. To get only what is new, send \
                      the last `turns` you got as `since`.\n\n\
@@ -86,7 +86,7 @@ pub(crate) fn routes() -> Routes<Auth> {
                      To search, send `q`. The answer has a `snippet` of each item that contains \
                      every word of `q`, for the newest 20 matches, and `found` is how many items \
                      match. To search only some of the turns, send `from` or `to` as well. To read \
-                     older matches, send in `skip` how many of the newest to pass over.\n\n\
+                     older matches, use `skip` to specify how many of the newest matches to skip.\n\n\
                      An agent can read only the conversation it works in. It sends `this` as the \
                      ID, and at least one of `from`, `to` and `q`.",
                     read,
