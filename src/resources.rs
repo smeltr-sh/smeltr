@@ -25,6 +25,8 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::sync::Mutex;
+
 /// The CPU time a worker used between two samples, and the wall time between them.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct CpuUsed {
@@ -172,6 +174,100 @@ pub(crate) fn own_memory_bytes() -> u64 {
 /// worker's tree.
 pub(crate) fn own_cpu_time() -> Option<Duration> {
     platform::tree_cpu_time(&[std::process::id()], &mut Default::default())
+}
+
+/// How long a reading of this process's CPU time covers.
+const READ_EVERY: Duration = Duration::from_secs(1);
+
+/// The one reading of the worker's cores, shared by everything that starts a thread only when a core is free.
+static CORES: Mutex<Cores> = Mutex::new(Cores {
+    began: None,
+    last: Spare::Unknown,
+});
+
+/// See [`CORES`].
+struct Cores {
+    /// When the reading under way began, and the CPU time used by then where it can be read. None before the first.
+    began: Option<(Instant, Option<Duration>)>,
+    last: Spare,
+}
+
+/// What the last reading found of the worker's thread limit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Spare {
+    /// No reading has ended since the last free core was taken.
+    Unknown,
+    /// A core was free, and nothing has taken it.
+    Core,
+    /// No core was free in the reading that ended then.
+    None(Instant),
+}
+
+impl Cores {
+    /// Ends the reading under way if it is due.
+    fn read(&mut self, now: Instant, cpu: impl Fn() -> Option<Duration>, limit: usize) -> Spare {
+        let (began, before) = *self.began.get_or_insert_with(|| (now, cpu()));
+        let over = now - began;
+        if over >= READ_EVERY {
+            let after = cpu();
+            // A worker that cannot read its CPU time is taken to have a free core at each reading.
+            let busy = after.zip(before).is_some_and(|(after, before)| {
+                after.saturating_sub(before).as_secs_f64() / over.as_secs_f64() + 1.0 > limit as f64
+            });
+            self.began = Some((now, after));
+            self.last = if busy { Spare::None(now) } else { Spare::Core };
+        }
+        self.last
+    }
+
+    /// Takes the free core. A new reading begins, which says whether another core is still free once a thread runs on
+    /// this one.
+    fn take(&mut self) {
+        *self = Cores {
+            began: None,
+            last: Spare::Unknown,
+        };
+    }
+}
+
+/// Takes a core of the worker's thread limit for a thread that the caller starts and keeps. False when none is free.
+/// Each reading gives out one at most.
+pub(crate) fn take_spare_core() -> bool {
+    SpareThreads::default().count(1) == 1
+}
+
+/// The extra threads that a job of many short steps runs on free cores, beside its own thread.
+#[derive(Default)]
+pub(crate) struct SpareThreads {
+    count: usize,
+    /// When the last reading that took a thread away ended.
+    lost: Option<Instant>,
+}
+
+impl SpareThreads {
+    /// How many threads the next step may use, up to `most`: one more when a core is free, and one fewer after each
+    /// reading that finds none.
+    pub(crate) fn count(&mut self, most: usize) -> usize {
+        let limit = crate::startup_config::worker_thread_limit();
+        let mut cores = CORES.lock();
+        let last = cores.read(Instant::now(), own_cpu_time, limit);
+        self.follow(last, most.min(limit - 1), || cores.take())
+    }
+
+    fn follow(&mut self, last: Spare, most: usize, take: impl FnOnce()) -> usize {
+        match last {
+            Spare::Core if self.count < most => {
+                take();
+                self.count += 1;
+            }
+            Spare::None(ended) if self.lost != Some(ended) => {
+                self.lost = Some(ended);
+                self.count = self.count.saturating_sub(1);
+            }
+            _ => {}
+        }
+        self.count
+    }
 }
 
 /// Every logical core the host reports, for whichever platform found no real limit to measure
@@ -1680,6 +1776,70 @@ compile_error!("smeltr runs on Linux and Windows, and has no resource sampler fo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Asks `cores`, with a thread limit of 4, at a given time since `start` and with a given CPU time used, both in
+    /// tenths of a second.
+    fn read(cores: &mut Cores, start: Instant, tenths: u32, used: u32) -> Spare {
+        let tenth = Duration::from_millis(100);
+        cores.read(start + tenth * tenths, || Some(tenth * used), 4)
+    }
+
+    fn unread() -> Cores {
+        Cores {
+            began: None,
+            last: Spare::Unknown,
+        }
+    }
+
+    #[test]
+    fn a_free_core_is_taken_once_and_another_only_after_a_reading_that_finds_one() {
+        let start = Instant::now();
+        let mut cores = unread();
+        assert_eq!(read(&mut cores, start, 0, 0), Spare::Unknown, "no reading has ended");
+        assert_eq!(read(&mut cores, start, 9, 9), Spare::Unknown);
+        assert_eq!(read(&mut cores, start, 10, 30), Spare::Core, "3 of 4 cores were used");
+        assert_eq!(read(&mut cores, start, 15, 45), Spare::Core, "nothing has taken it");
+        cores.take();
+        assert_eq!(
+            read(&mut cores, start, 15, 45),
+            Spare::Unknown,
+            "a second caller gets none"
+        );
+        assert_eq!(read(&mut cores, start, 24, 81), Spare::Unknown);
+        let ended = Spare::None(start + Duration::from_millis(2500));
+        assert_eq!(read(&mut cores, start, 25, 76), ended, "3.1 cores were used");
+        assert_eq!(read(&mut cores, start, 34, 76), ended, "the same reading");
+        assert_eq!(read(&mut cores, start, 35, 106), Spare::Core);
+    }
+
+    #[test]
+    fn a_worker_that_cannot_read_its_cpu_time_has_a_free_core_each_reading() {
+        let start = Instant::now();
+        let mut cores = unread();
+        let mut ask = |secs| cores.read(start + Duration::from_secs(secs), || None, 1);
+        assert_eq!([0, 1].map(&mut ask), [Spare::Unknown, Spare::Core]);
+    }
+
+    #[test]
+    fn spare_threads_gain_one_for_each_free_core_and_lose_one_for_each_reading_without() {
+        let mut threads = SpareThreads::default();
+        let mut taken = 0;
+        let mut ask = |last, most| (threads.follow(last, most, || taken += 1), taken);
+        let ended = Instant::now();
+        let later = Spare::None(ended + READ_EVERY);
+        assert_eq!(ask(Spare::Core, 2), (1, 1));
+        assert_eq!(
+            ask(Spare::Unknown, 2),
+            (1, 1),
+            "a core another thread took is not one lost"
+        );
+        assert_eq!(ask(Spare::Core, 2), (2, 2));
+        assert_eq!(ask(Spare::Core, 2), (2, 2), "at the most, the core is left to others");
+        assert_eq!(ask(Spare::None(ended), 2), (1, 2));
+        assert_eq!(ask(Spare::None(ended), 2), (1, 2), "the same reading");
+        assert_eq!(ask(later, 2), (0, 2));
+        assert_eq!(ask(Spare::None(ended + 2 * READ_EVERY), 2), (0, 2));
+    }
 
     #[test]
     fn a_first_sample_reports_no_cpu_rate() {
