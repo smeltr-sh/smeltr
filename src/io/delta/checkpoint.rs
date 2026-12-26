@@ -25,9 +25,9 @@ use std::time::{Duration, SystemTime};
 use crate::core::time::now_millis;
 use crate::format::bytes_text::BytesForm;
 use crate::io::compact::{self, By, Input};
-use crate::io::files::Upload;
+use crate::io::files::{OpenFile, ParquetEncoder};
 use crate::io::objects::Location;
-use crate::io::parquet::columns_codec_bytes;
+use crate::io::parquet::{FileWriter, RowGroups};
 use crate::io::settings::Compression;
 use crate::io::table;
 use crate::memory_bank::MemoryGrant;
@@ -41,8 +41,7 @@ use arrow_json::writer::{EncoderOptions, make_encoder};
 use arrow_schema::{ArrowError, DataType as Arrow, Field, FieldRef, Fields, Schema as ArrowSchema};
 use md5::{Digest, Md5};
 use object_store::path::Path;
-use parquet::arrow::{ArrowSchemaConverter, ArrowWriter, parquet_to_arrow_schema};
-use parquet::errors::ParquetError;
+use parquet::arrow::{ArrowSchemaConverter, parquet_to_arrow_schema};
 use parquet::file::properties::{DEFAULT_PAGE_SIZE, WriterPropertiesBuilder};
 use roaring::RoaringTreemap;
 use serde_json::{Value, json};
@@ -178,7 +177,7 @@ pub(super) fn write_split(
     }
     let mut write = |batch: &RecordBatch| match &mut sidecars {
         Some(sidecars) => sidecars.write(batch),
-        None => out.write(batch),
+        None => out.write(batch).map(drop),
     };
     for (name, size) in holders {
         read_files(log, snapshot, &name, size, |batch| write(&filtered(batch, &keep)?))?;
@@ -189,7 +188,8 @@ pub(super) fn write_split(
         rows.push("sidecar", to_value(sidecar));
     }
     out.write(&rows.take(columns)?)?;
-    let (size, actions) = out.finish()?;
+    let file = out.file.finish()?;
+    let (size, actions) = (file.size_bytes, file.record_count as i64);
 
     // Another writer's later checkpoint keeps its place in `_last_checkpoint`.
     if last_checkpoint(log).is_none_or(|v| v <= snapshot.version) {
@@ -466,14 +466,9 @@ impl Keep {
 /// The checkpoint being written, a row group at a time, each uploaded as it is written.
 struct Out {
     schema: Arc<ArrowSchema>,
-    upload: Upload,
-    writer: ArrowWriter<Vec<u8>>,
-    /// Counts the row group the writer holds and the bytes the upload has yet to put.
+    file: OpenFile<ParquetEncoder>,
+    /// Counts the memory `file` holds.
     held: MemoryGrant,
-    rows: i64,
-    group_bytes: usize,
-    /// What the columns' codecs hold, which the writer's own count leaves out.
-    codec_bytes: usize,
 }
 
 impl Out {
@@ -492,25 +487,23 @@ impl Out {
         let options = (options.set_data_page_size_limit(page_bytes))
             .set_dictionary_page_size_limit(page_bytes)
             .build();
-        let codec_bytes = columns_codec_bytes(columns, &options);
-        let writer = ArrowWriter::try_new(Vec::new(), schema.clone(), Some(options)).map_err(failed)?;
+        let row_groups = RowGroups {
+            bytes: group_bytes,
+            uncompressed: false,
+        };
+        let writer = FileWriter::of_table(schema.clone(), &options, &[], None, row_groups);
         Ok(Out {
             schema,
-            upload: log.upload(name)?,
-            writer,
+            file: OpenFile::new(writer, log.upload(name)?, name.to_string()),
             held: log.grant(),
-            rows: 0,
-            group_bytes,
-            codec_bytes,
         })
     }
 
-    /// Adds `batch`, of a schema `schema_of` gives.
-    fn write(&mut self, batch: &RecordBatch) -> Result<(), String> {
+    /// Adds `batch`, of a schema `schema_of` gives. Returns whether that ended a row group.
+    fn write(&mut self, batch: &RecordBatch) -> Result<bool, String> {
         if batch.num_rows() == 0 {
-            return Ok(());
+            return Ok(false);
         }
-        let failed = |e: ParquetError| format!("writing a checkpoint: {e}");
         let mut typed = conformed(batch, self.schema.clone())?;
         if let Some(adds) = batch.column_by_name("add") {
             let adds = adds.as_struct();
@@ -519,23 +512,9 @@ impl Out {
             })?;
             typed = with_add_field(typed, "stats_parsed", |field, _| typed_stats(adds, field))?;
         }
-        self.writer.write(&typed).map_err(failed)?;
-        self.rows += batch.num_rows() as i64;
-        if self.writer.in_progress_size() >= self.group_bytes {
-            self.writer.flush().map_err(failed)?;
-            // The writer counts the bytes it wrote; those already in the upload are not asked for again.
-            self.upload.write(std::mem::take(self.writer.inner_mut()))?;
-        }
-        (self.held).resize(self.codec_bytes + self.writer.memory_size() + self.upload.pending())
-    }
-
-    /// Ends the file. Gives its size, and how many actions it holds.
-    fn finish(mut self) -> Result<(u64, i64), String> {
-        self.writer.finish().map_err(|e| format!("writing a checkpoint: {e}"))?;
-        self.upload.write(std::mem::take(self.writer.inner_mut()))?;
-        let size = self.writer.bytes_written() as u64;
-        self.upload.finish()?;
-        Ok((size, self.rows))
+        let ended = self.file.write(typed, 0, usize::MAX)?;
+        self.held.resize(self.file.holds())?;
+        Ok(ended)
     }
 }
 
@@ -596,8 +575,7 @@ impl Sidecars<'_> {
                 (name, out)
             }
         };
-        out.write(batch)?;
-        let full = !out.writer.flushed_row_groups().is_empty();
+        let full = out.write(batch)?;
         self.open = Some((name, out));
         if full { self.end() } else { Ok(()) }
     }
@@ -605,14 +583,14 @@ impl Sidecars<'_> {
     /// Ends the sidecar being written.
     fn end(&mut self) -> Result<(), String> {
         if let Some((name, out)) = self.open.take() {
-            let (size, rows) = out.finish()?;
+            let file = out.file.finish()?;
             self.done.push(Sidecar {
                 path: name,
-                size_in_bytes: size as i64,
+                size_in_bytes: file.size_bytes as i64,
                 modification_time: now_millis(),
                 tags: None,
             });
-            self.rows += rows;
+            self.rows += file.record_count as i64;
         }
         Ok(())
     }
@@ -1172,6 +1150,7 @@ pub(crate) mod tests {
     use crate::io::delta::fake_store::FakeStore;
     use crate::io::delta::log::commit_name;
     use crate::io::objects::{Objects, runtime};
+    use parquet::arrow::ArrowWriter;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use tokio_util::bytes::Bytes;
 
@@ -1490,6 +1469,30 @@ pub(crate) mod tests {
             checkpoint.files[0].size
         );
         assert_eq!(named(&log, &checkpoint).len(), paths.len());
+    }
+
+    #[test]
+    fn a_checkpoint_of_several_row_groups_and_its_sidecars_give_their_stored_size_and_count() {
+        for config in [&[][..], &[V2]] {
+            let (_, log) = table();
+            create(&log, config, &["a0", "b0"]);
+            ours(&log, 1, &["a1"]);
+
+            // Each batch fills a row group.
+            let checkpoint = write_split(&log, &load(&log), 1).unwrap();
+
+            let stored = |name: &str| log.get(name).unwrap().unwrap().0;
+            let file = stored(&checkpoint.files[0].name);
+            assert_eq!(checkpoint.files[0].size, file.len() as u64);
+            let reader = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
+            assert!(reader.metadata().num_row_groups() > 1);
+            for sidecar in &checkpoint.sidecars {
+                assert_eq!(sidecar.size_in_bytes, stored(&sidecar_name(&sidecar.path)).len() as i64);
+            }
+            let last = last_checkpoint_file(&log);
+            assert_eq!(last["size"], file_rows(&log, &checkpoint).len());
+            assert_eq!(log.objects().memory.held(), 0);
+        }
     }
 
     #[test]
