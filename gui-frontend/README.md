@@ -25,7 +25,7 @@ serving TLS needs `SMELTR_DEV_API=https://127.0.0.1:4000 npm run dev` on top of 
   `ClusterPage`. Each config page is sugar over one JSON file in the
   bundle and has a raw-JSON view (`JsonEditPage`).
 - `api.ts`: the REST client and the wire types, mirroring
-  `src/config_file/dto.rs` and `src/leader/api/config.rs`.
+  `src/config_file/dto.rs` and `src/leader/api/`.
 - `pipeline.ts`: the builder's step model and its `StepDto` codec.
 - `workers.ts`, `diff.ts`, `autocomplete.ts`, `sparkline.ts`: pure logic
   behind a component, each with a test file beside it.
