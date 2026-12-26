@@ -1194,14 +1194,13 @@ fn a_declared_bracketed_key_fills_from_the_record() {
 fn run_after_parse(step: Step) -> Vec<serde_json::Value> {
     let plan = compile_ok(vec![code(0, &json("")), step]);
     let mut env = Env::new();
-    let rows = env.run_raw(
+    env.run_raw(
         &plan,
         &[
             r#"{"kind":"client","addr":"10.0.0.1"}"#,
             r#"{"kind":"server","addr":"10.0.0.2"}"#,
         ],
-    );
-    rows
+    )
 }
 
 const SERVER: &str = r#"(kind as str) == "server""#;
