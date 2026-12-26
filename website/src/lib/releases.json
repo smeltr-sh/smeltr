@@ -374,7 +374,7 @@
           },
           {
             "text": "When an Iceberg or Delta table has two or more sort columns, a query that filters on any one of them can now skip files. Keep maintain table on for this, name as few columns as you can, and put a time first. Smeltr's first compaction that reads at least 1,000 of the table's rows finds how the values in the sort columns are spread. Files written after that keep rows with close values in every sort column together, along a Hilbert curve. Compaction also moves small files to the curve. Full-size files written before that first compaction stay as they are until more than 5% of their rows are deleted.",
-            "prs": []
+            "prs": [2000]
           },
           {
             "text": "A query engine can now skip more files of a Delta table when it filters on a long text column. For text longer than 32 characters, a Delta destination now records the highest value in each file's statistics. Before, it recorded only the lowest value.",
