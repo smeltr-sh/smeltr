@@ -618,16 +618,15 @@ pub(crate) mod tests {
         }
 
         /// Writes a file of `columns`, each under its field id when it has one, and gives its add action.
-        fn file_of_ids(&self, path: &str, columns: &[(Option<i32>, &str, Int64Array)]) -> Value {
+        fn file_of_ids(&self, path: &str, columns: &[(Option<i32>, &str, ArrayRef)]) -> Value {
             let fields: Vec<Field> = (columns.iter())
-                .map(|(id, name, _)| {
+                .map(|(id, name, column)| {
                     let id = id.map(|id| (parquet::arrow::PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string()));
-                    Field::new(*name, Arrow::Int64, true).with_metadata(id.into_iter().collect::<HashMap<_, _>>())
+                    Field::new(*name, column.data_type().clone(), true)
+                        .with_metadata(id.into_iter().collect::<HashMap<_, _>>())
                 })
                 .collect();
-            let columns = (columns.iter())
-                .map(|(_, _, c)| Arc::new(c.clone()) as ArrayRef)
-                .collect();
+            let columns = columns.iter().map(|(_, _, column)| column.clone()).collect();
             self.batch(
                 path,
                 &RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap(),
@@ -1307,10 +1306,15 @@ pub(crate) mod tests {
                               "delta.rowTracking.materializedRowCommitVersionColumnName": "_row_version"});
         let mut lake = mapped_by_id(tracking, &["body"]);
         // The file names the table's column `id` otherwise, and gives its name to a column the table does not have.
+        let ids = |ids: Vec<i64>| Arc::new(Int64Array::from(ids)) as ArrayRef;
         let columns = [
-            (Some(9), "id", Int64Array::from(vec![70, 80])),
-            (Some(1), "other", Int64Array::from(vec![7, 7])),
-            (None, "_row_version", Int64Array::from(vec![Some(1), None])),
+            (Some(9), "id", ids(vec![70, 80])),
+            (Some(1), "other", ids(vec![7, 7])),
+            (
+                None,
+                "_row_version",
+                Arc::new(Int64Array::from(vec![Some(1), None])) as ArrayRef,
+            ),
         ];
         let mut add = lake.file_of_ids("a.parquet", &columns);
         add["add"]["partitionValues"] = json!({"body": "row 7"});
@@ -1324,6 +1328,21 @@ pub(crate) mod tests {
         changed["add"]["defaultRowCommitVersion"] = json!(3);
         lake.commit(&[changed]);
         assert_eq!(read(&mut source, 1), [7], "the first row is as commit 1 left it");
+
+        // `_change_type` has no field id, in a data file, where it means nothing, or in a change data file.
+        let typed = |id: Vec<i64>, types: Vec<Option<&str>>| {
+            let types = Arc::new(StringArray::from(types)) as ArrayRef;
+            [(Some(1), "id", ids(id)), (None, "_change_type", types)]
+        };
+        let mut data = lake.file_of_ids("c.parquet", &typed(vec![8, 8], vec![None, Some("delete")]));
+        data["add"]["partitionValues"] = json!({"body": "row 8"});
+        lake.commit(&[data]);
+        assert_eq!(read(&mut source, 2), [8, 8]);
+        let types = vec![Some("insert"), Some("delete")];
+        let mut changes = lake.file_of_ids("_change_data/d.parquet", &typed(vec![9, 9], types));
+        changes["add"]["partitionValues"] = json!({"body": "row 9"});
+        lake.commit(&[json!({"cdc": rearranged(changes)["add"]})]);
+        assert_eq!(read(&mut source, 1), [9]);
     }
 
     #[test]

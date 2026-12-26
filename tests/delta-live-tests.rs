@@ -574,7 +574,7 @@ fn live_a_source_sends_what_trino_changes_in_a_table() {
         (false, "none", false, "read", vec![1, 2, 3]),
         (false, "id", false, "skip", vec![]),
         (false, "none", true, "read", vec![2]),
-        (false, "name", true, "skip", vec![2]),
+        (false, "id", true, "skip", vec![2]),
     ] {
         let case = format!(
             "deletion vectors {vectors}, column mapping {mapping}, change data feed {change_data}, rewritten files \

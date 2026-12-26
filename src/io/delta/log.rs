@@ -458,7 +458,7 @@ impl FileAction {
     }
 }
 
-/// A live data file, as its add action has it.
+/// A live data file as its add action has it, or a change data file as its cdc action has it.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Live {

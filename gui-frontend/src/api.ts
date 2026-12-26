@@ -859,7 +859,10 @@ export interface TableRead {
   fields: SqlField[];
   /** Where it starts the first time it runs, a time being when rows were committed. Absent is `earliest`. */
   start?: StartPosition;
-  /** What it sends of a commit that replaces files, when the table does not track rows. Absent is `read`. */
+  /**
+   * What it sends of a commit that replaces files, when neither row tracking nor change data files tell which rows
+   * changed. Absent is `read`.
+   */
   rewrittenFiles?: 'read' | 'skip';
   /** Absent is 60. */
   pollIntervalSecs?: number;
