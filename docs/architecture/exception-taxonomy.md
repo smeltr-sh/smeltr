@@ -101,10 +101,10 @@ steps and nothing else.
 
 ## The tag
 
-A record its pipeline marked with an exception not ignored gets the tag field,
-whatever its answer. The delivery kinds set no tag. Under drop and block the
-record is not sent, so the tag reaches a destination only on a tagged or
-delivered record.
+A record marked by its pipeline with an exception not ignored gets the tag
+field, whatever its answer. The delivery kinds set no tag. Under drop and
+block the record is not sent, so the tag reaches a destination only on a
+tagged or delivered record.
 
 The tag says where the record failed and why:
 
@@ -171,10 +171,10 @@ acknowledgment, never as the batch's failure: a failed batch commits nothing,
 so one bad record would hold the stream.
 
 A refused record delivered elsewhere goes once to each destination its answer
-names, and the commit waits for every one of them. A destination that refuses
-it too answers with its own `Refused` answer, so refusals chain. A chain that
-leads back to where it started is an error at save, since a record refused
-along it would go round forever.
+names, and the commit waits for every one of them. A destination that also
+refuses it answers with its own `Refused` answer, so refusals chain. A chain
+that leads back to where it started is an error at save, since a record
+refused along it would go round forever.
 
 ## Releasing a block
 
