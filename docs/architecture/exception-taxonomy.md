@@ -4,9 +4,11 @@ A system of the [design document](../smeltr-design.md).
 
 Seven things go wrong, kept separate because the right response differs. Each
 names who decides, what stops, and what bounds memory while it is stopped.
-Three of them the runtime waits out or works around on its own, until one
-record alone is too large. The other four are exceptions: each has a kind, every kind is answered from one list of five
-answers, and a record takes the strongest answer of its kinds.
+Three of them the runtime handles on its own: it waits out an unreachable
+destination, and splits what is too large until one record alone does not fit.
+The other four are exceptions: each has a kind, every kind is answered from
+one list of five answers, and a record takes the strongest answer of its
+kinds.
 
 ```mermaid
 flowchart LR
@@ -42,8 +44,8 @@ answers for. Each has a kind, and each kind belongs to one category:
   was replaced, or an encoding was guessed.
 - **delivery**: the kinds no pipeline answers on its own record:
   - `Unmatched`, a record no route took or no delivery rule of its route took;
-  - `Unprocessable`, a record no pipeline could finish, or one too large alone
-    for its destination;
+  - `Unprocessable`, a record no pipeline could finish, or one too large on its
+    own for the memory budget or its destination;
   - `Refused`, a record a destination refused.
 
 A `try` catches every category but encoding and delivery
