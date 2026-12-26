@@ -163,7 +163,7 @@
             "prs": [1878]
           },
           {
-            "text": "Kafka sources and destinations that connect over TLS: before you upgrade, check that each broker accepts TLS 1.2 or 1.3 with an AES-GCM cipher suite. With TLS 1.2, the suite must use ECDHE. The broker must also accept the P-256, P-384 or X25519MLKEM768 group, and sign its handshake with SHA-256 or stronger, or with Ed25519. After the upgrade, Smeltr offers a broker nothing else. To keep connecting to a broker that needs something else, name what it accepts in the connector's `ssl.cipher.suites`, `ssl.curves.list` and `ssl.sigalgs.list` properties.",
+            "text": "Kafka and Azure Event Hubs sources and destinations that connect over TLS: before you upgrade, check that each broker accepts TLS 1.2 or 1.3 with an AES-GCM cipher suite. With TLS 1.2, the suite must use ECDHE. The broker must also accept the P-256, P-384 or X25519MLKEM768 group, and sign its handshake with SHA-256 or stronger, or with Ed25519. After the upgrade, Smeltr offers a broker nothing else. To keep connecting to a broker that needs something else, name what it accepts in the Kafka connector's `ssl.cipher.suites`, `ssl.curves.list` and `ssl.sigalgs.list` properties. Azure Event Hubs connectors do not have these properties.",
             "prs": [2070]
           }
         ]

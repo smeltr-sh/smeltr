@@ -694,8 +694,11 @@ suites and groups that its other TLS offers, and those of its signature
 algorithms that AWS-LC's OpenSSL API can name.
 
 A connector's own properties replace these lists, so a broker that accepts
-nothing in them can still be reached. The lists do not cover a broker's
-certificate: one signed with SHA-1, or with a 1024-bit RSA key, is accepted.
+nothing in them can still be reached. A connector that names only TLS 1.2 suites
+also offers AWS-LC's default TLS 1.3 suites, ChaCha20-Poly1305 among them.
+
+The lists do not cover a broker's certificate: one signed with SHA-1, or with a
+1024-bit RSA key, is accepted.
 
 Kerberos is outside the module, on MIT krb5's own cryptography:
 
