@@ -58,7 +58,7 @@ pub fn open(table: Value, fields: &[(&str, &str)], start: &str, client_secret: &
     ]);
     let mut failed = String::new();
     let open = || {
-        crate::harness::open_source(&system.topology.sources[0], &secrets, 1 << 30)
+        super::open_source(&system.topology.sources[0], &secrets, 1 << 30)
             .map_err(|e| failed = e.message)
             .ok()
     };
