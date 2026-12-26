@@ -310,8 +310,8 @@ session timeout before the group hands it on.
 ## A connector names a certificate
 
 A connector's TLS is its own settings: the certificate it presents, which is
-an entry of the leader's list named by name (`security.md`, A certificate
-travels with its key), and the trusted authorities it verifies the far end against,
+an entry of the leader's list named by name (`security.md`, A connector's
+certificate), and the trusted authorities it verifies the far end against,
 PEM in the bundle. A worker presents the entry's newest version. A form's
 save refuses a name the list does not hold. A client
 trusts the authorities on top of the public roots, Mozilla's and its host's,
