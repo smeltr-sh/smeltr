@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use smeltr::core::batch::Batch;
 
-use smeltr::core::column::{Column, DataType};
+use smeltr::core::column::Column;
 use smeltr::core::error::ExceptionKind;
 use smeltr::plan::compile::{Plan, compile};
 use smeltr::plan::config::{
@@ -100,10 +100,13 @@ fn temp_lookup_file(contents: &str) -> String {
     path.to_str().unwrap().to_string()
 }
 
-fn seed_offset(env: &mut Env, batch: &mut Batch, offsets: &[i64]) {
-    let mut c = Column::alloc(&mut env.pool, &DataType::I64, offsets.len());
-    c.i64_mut().unwrap().values.copy_from_slice(offsets);
-    batch.put(slot_of(SourceMeta::KAFKA, "__source.offset"), c, &mut env.pool);
+/// The rows `plan` makes of Kafka records whose `_raw` is empty, at each of `statuses` as `__source.offset`.
+fn run_statuses(env: &mut Env, plan: &Plan, statuses: &[i64]) -> Vec<serde_json::Value> {
+    let rows = env.run_seeded(plan, statuses.len(), |env, batch| {
+        seed_offset(env, batch, statuses);
+        seed_raw_empty(env, batch, statuses.len());
+    });
+    rows.iter().map(|row| parsed(row)).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -113,20 +116,12 @@ fn a_matching_key_resolves_to_its_table_value() {
     let path = temp_lookup_file("code,message\n200,ok\n404,not found\n500,server error\n");
     let plan = compile_ok_with(vec![code(0, STATUS_TEXT)], &[("codes", csv(&path))]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 2, 0);
-    seed_offset(&mut env, &mut b, &[200, 404]);
-    seed_raw_empty(&mut env, &mut b, 2);
-
-    let rows = env.run(&plan, &mut b);
+    let rows = run_statuses(&mut env, &plan, &[200, 404]);
+    assert_eq!(rows[0], parsed(br#"{"_raw":"","status":200,"status_text":"ok"}"#));
     assert_eq!(
-        parsed(&rows[0]),
-        parsed(br#"{"_raw":"","status":200,"status_text":"ok"}"#)
-    );
-    assert_eq!(
-        parsed(&rows[1]),
+        rows[1],
         parsed(br#"{"_raw":"","status":404,"status_text":"not found"}"#)
     );
-    b.reclaim(&mut env.pool);
     std::fs::remove_file(path).unwrap();
 }
 
@@ -142,20 +137,12 @@ fn a_computed_number_is_a_lookup_key() {
         &[("codes", csv(&path))],
     );
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 2, 0);
-    seed_offset(&mut env, &mut b, &[200, 404]);
-    seed_raw_empty(&mut env, &mut b, 2);
-
-    let rows = env.run(&plan, &mut b);
+    let rows = run_statuses(&mut env, &plan, &[200, 404]);
+    assert_eq!(rows[0], parsed(br#"{"_raw":"","status":200,"status_text":"ok"}"#));
     assert_eq!(
-        parsed(&rows[0]),
-        parsed(br#"{"_raw":"","status":200,"status_text":"ok"}"#)
-    );
-    assert_eq!(
-        parsed(&rows[1]),
+        rows[1],
         parsed(br#"{"_raw":"","status":404,"status_text":"not found"}"#)
     );
-    b.reclaim(&mut env.pool);
     std::fs::remove_file(path).unwrap();
 }
 
@@ -164,17 +151,12 @@ fn a_miss_with_no_default_is_null_not_a_failure() {
     let path = temp_lookup_file("code,message\n200,ok\n");
     let plan = compile_ok_with(vec![code(0, STATUS_TEXT)], &[("codes", csv(&path))]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[999]);
-    seed_raw_empty(&mut env, &mut b, 1);
-
-    let rows = env.run(&plan, &mut b);
-    assert_eq!(parsed(&rows[0]), parsed(br#"{"_raw":"","status":999}"#));
+    let rows = run_statuses(&mut env, &plan, &[999]);
+    assert_eq!(rows[0], parsed(br#"{"_raw":"","status":999}"#));
     assert!(
         env.errors.entries().is_empty(),
         "a miss is unremarkable, not an exception"
     );
-    b.reclaim(&mut env.pool);
     std::fs::remove_file(path).unwrap();
 }
 
@@ -189,16 +171,8 @@ fn a_miss_with_a_default_uses_it() {
         &[("codes", csv(&path))],
     );
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[999]);
-    seed_raw_empty(&mut env, &mut b, 1);
-
-    let rows = env.run(&plan, &mut b);
-    assert_eq!(
-        parsed(&rows[0]),
-        parsed(br#"{"_raw":"","status":999,"status_text":"unknown"}"#)
-    );
-    b.reclaim(&mut env.pool);
+    let rows = run_statuses(&mut env, &plan, &[999]);
+    assert_eq!(rows[0], parsed(br#"{"_raw":"","status":999,"status_text":"unknown"}"#));
     std::fs::remove_file(path).unwrap();
 }
 
@@ -207,16 +181,11 @@ fn a_quoted_lookup_value_can_contain_the_delimiter() {
     let path = temp_lookup_file("code,message\n200,\"ok, all good\"\n");
     let plan = compile_ok_with(vec![code(0, STATUS_TEXT)], &[("codes", csv(&path))]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[200]);
-    seed_raw_empty(&mut env, &mut b, 1);
-
-    let rows = env.run(&plan, &mut b);
+    let rows = run_statuses(&mut env, &plan, &[200]);
     assert_eq!(
-        parsed(&rows[0]),
+        rows[0],
         parsed(br#"{"_raw":"","status":200,"status_text":"ok, all good"}"#)
     );
-    b.reclaim(&mut env.pool);
     std::fs::remove_file(path).unwrap();
 }
 
@@ -233,19 +202,14 @@ fn chaining_two_lookups_works_like_any_other_field_reference() {
         &[("codes", csv(&text_path)), ("severities", csv(&severity_path))],
     );
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[404]);
-    seed_raw_empty(&mut env, &mut b, 1);
-
-    let rows = env.run(&plan, &mut b);
+    let rows = run_statuses(&mut env, &plan, &[404]);
     // Live fields serialize alphabetically (`plan::output::run_to_json`'s
     // own convention, unrelated to declaration order): severity < status <
     // status_text.
     assert_eq!(
-        parsed(&rows[0]),
+        rows[0],
         parsed(br#"{"_raw":"","severity":"high","status":404,"status_text":"not found"}"#)
     );
-    b.reclaim(&mut env.pool);
     std::fs::remove_file(severity_path).unwrap();
     std::fs::remove_file(text_path).unwrap();
 }
@@ -261,15 +225,11 @@ fn multiple_outputs_land_in_their_own_fields() {
         &[("geo", csv(&path))],
     );
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_raw_empty(&mut env, &mut b, 1);
-
-    let rows = env.run(&plan, &mut b);
+    let rows = env.run_raw(&plan, &[""]);
     assert_eq!(
-        parsed(&rows[0]),
+        rows[0],
         parsed(br#"{"_raw":"","client_ip":"10.0.0.1","geo":{"city":"Springfield","country":"US"}}"#)
     );
-    b.reclaim(&mut env.pool);
     std::fs::remove_file(path).unwrap();
 }
 
@@ -294,12 +254,8 @@ fn a_lookup_step_writes_under_a_closed_object() {
         &[("geo", csv(&path))],
     );
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_raw_empty(&mut env, &mut b, 1);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_raw(&plan, &[""]);
     assert_eq!(rows[0]["destination"]["geo"]["country"], "US", "{}", rows[0]);
-    b.reclaim(&mut env.pool);
     std::fs::remove_file(path).unwrap();
 }
 
@@ -321,12 +277,8 @@ fn a_lookup_step_writes_an_mmdb_path_nested() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/lookup/test-data/test-city.mmdb");
     let plan = compile_ok_with(vec![code(0, r#"ip = "10.1.5.5";"#), lookup], &[("geo", mmdb(path))]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_raw_empty(&mut env, &mut b, 1);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_raw(&plan, &[""]);
     assert_eq!(rows[0]["geo"]["city"]["names"]["en"], "Springfield", "{}", rows[0]);
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -415,25 +367,19 @@ fn a_variant_key_is_refused_until_it_is_given_a_type() {
 
     let plan = compile_ok_with(vec![json(), build(), code(2, "ip: str = ip;"), table(3)], &hosts);
     let mut env = Env::new();
-    let mut b = raw_batch(
+    let rows = env.run_raw(
         &plan,
         &[
             r#"{"pairs":[{"key":"ip","value":"10.0.0.1"}]}"#,
             r#"{"pairs":[{"key":"ip","value":"10.0.0.2"}]}"#,
         ],
-        &mut env.pool,
     );
-    let rows = env.run_json(&plan, &mut b);
     assert_eq!(rows[0]["name"], "gw", "{}", rows[0]);
     assert!(rows[1].get("name").is_none(), "{}", rows[1]);
-    b.reclaim(&mut env.pool);
 
     let plan = compile_ok_with(vec![code(0, "ip: str = null;"), table(1)], &hosts);
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_raw_empty(&mut env, &mut b, 1);
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_raw(&plan, &[""]);
     assert!(rows[0].get("name").is_none(), "{}", rows[0]);
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -454,11 +400,7 @@ fn a_typed_output_lands_as_its_type_and_a_miss_default_does_too() {
         &[("apps", apps)],
     );
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 2, 0);
-    seed_offset(&mut env, &mut b, &[0, 1]);
-    seed_raw_empty(&mut env, &mut b, 2);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = run_statuses(&mut env, &plan, &[0, 1]);
     assert_eq!(rows[0]["risk"], 4, "{}", rows[0]);
     assert_eq!(rows[0]["next"], 5, "an i64 output adds like one");
     assert_eq!(rows[0]["ok"], true);
@@ -469,7 +411,6 @@ fn a_typed_output_lands_as_its_type_and_a_miss_default_does_too() {
     assert_eq!(rows[1]["next"], 1);
     assert!(rows[1].get("ok").is_none(), "a miss with no default is null");
     assert!(env.errors.entries().is_empty(), "{:?}", env.errors.entries());
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -482,11 +423,8 @@ fn every_match_under_all_is_typed() {
         &[("t", inline(&["k", "n"], &[&["a", "1"], &["a", "2"], &["b", "3"]]))],
     );
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_raw_empty(&mut env, &mut b, 1);
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_raw(&plan, &[""]);
     assert_eq!(rows[0]["ns"], serde_json::json!([1, 2]), "{}", rows[0]);
-    b.reclaim(&mut env.pool);
 }
 
 /// An i64 output reads a cell, a default and an MMDB value as `lookup::fits` checked them: a decimal text or a float
@@ -502,14 +440,10 @@ fn an_i64_output_rounds_a_decimal_as_it_was_checked() {
         &[("t", inline(&["k", "n"], &[&["a", "2.0"], &["b", "2.5"]]))],
     );
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 3, 0);
-    seed_offset(&mut env, &mut b, &[0, 1, 2]);
-    seed_raw_empty(&mut env, &mut b, 3);
-    let rows = env.run_json(&plan, &mut b);
+    let rows = run_statuses(&mut env, &plan, &[0, 1, 2]);
     let ns: Vec<_> = rows.iter().map(|r| r["n"].clone()).collect();
     assert_eq!(ns, [2, 3, 2], "{rows:?}");
     assert!(env.errors.entries().is_empty(), "{:?}", env.errors.entries());
-    b.reclaim(&mut env.pool);
 
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/lookup/test-data/every-type.mmdb");
     let plan = compile_ok_with(
@@ -519,12 +453,9 @@ fn an_i64_output_rounds_a_decimal_as_it_was_checked() {
         )],
         &[("geo", mmdb(path))],
     );
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_raw_empty(&mut env, &mut b, 1);
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_raw(&plan, &[""]);
     assert_eq!(rows[0]["f"], -98, "{}", rows[0]);
     assert!(env.errors.entries().is_empty(), "{:?}", env.errors.entries());
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -553,9 +484,7 @@ fn an_mmdb_value_that_does_not_fit_is_null_with_a_field_parse_failure() {
         &[("geo", mmdb(path))],
     );
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_raw_empty(&mut env, &mut b, 1);
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_raw(&plan, &[""]);
     assert_eq!(rows[0]["i"], -5, "{}", rows[0]);
     assert_eq!(rows[0]["b"], true);
     assert_eq!(rows[0]["f"], -97.822);
@@ -568,7 +497,6 @@ fn an_mmdb_value_that_does_not_fit_is_null_with_a_field_parse_failure() {
         .collect();
     assert_eq!(failures.len(), 1, "{failures:?}");
     assert_eq!(failures[0].row, 0);
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -611,11 +539,7 @@ fn found_table() -> (&'static str, LookupSource) {
 
 fn run_three(plan: &Plan) -> (Vec<serde_json::Value>, Env) {
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 3, 0);
-    seed_offset(&mut env, &mut b, &[0, 1, 2]);
-    seed_raw_empty(&mut env, &mut b, 3);
-    let rows = env.run_json(plan, &mut b);
-    b.reclaim(&mut env.pool);
+    let rows = run_statuses(&mut env, plan, &[0, 1, 2]);
     (rows, env)
 }
 
@@ -706,14 +630,11 @@ fn the_code_an_old_lookup_step_becomes_writes_what_it_wrote() {
             &[("apps", apps.clone())],
         );
         let mut env = Env::new();
-        let mut b = Batch::new(&plan.slot_layout, 1, 0);
-        seed_raw_empty(&mut env, &mut b, 1);
-        let row = &env.run_json(&plan, &mut b)[0];
+        let row = &env.run_raw(&plan, &[""])[0];
         assert_eq!(row["panw"]["app_risk"], risk, "{row}");
         match seen {
             "" => assert!(row.get("seen").is_none_or(serde_json::Value::is_null), "{row}"),
             seen => assert_eq!(row["seen"], seen, "{row}"),
         }
-        b.reclaim(&mut env.pool);
     }
 }

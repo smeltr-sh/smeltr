@@ -215,8 +215,8 @@ fn too_many(wait: std::time::Duration, what: &str) -> Response {
         .into_response()
 }
 
-/// Reads the body of a request that holds a password. A refusal says only `expected`, because serde's own message can
-/// contain a value that was sent.
+/// Reads the body of a request that holds a password. Where the body is not what the handler takes, the refusal says
+/// only `expected`, because serde's own message can contain a value that was sent.
 fn read<T>(body: Result<Json<T>, JsonRejection>, expected: &str) -> Result<T, Refusal> {
     match body {
         Ok(Json(request)) => Ok(request),
@@ -457,7 +457,7 @@ const NO_MATCH: &str = "no enabled account has this username and password";
 const NOTHING_HELD: &str = "your account has no permissions -- ask an administrator to give it a role";
 
 /// The same refusal, as the log gives it to an administrator.
-const NO_AREA: &str = "no role gives access to any area";
+pub(crate) const NO_AREA: &str = "no role gives access to any area";
 
 /// `DELETE /api/auth/session`: end this session.
 ///

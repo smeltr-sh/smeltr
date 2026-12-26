@@ -40,7 +40,7 @@ use crate::leader::store::{Actor, OidcSignIn, SecretSave, Store, StoreError, Sto
 use crate::leader::{accounts, blocking};
 
 use crate::leader::api::accounts::unprintable;
-use crate::leader::api::auth::bounded;
+use crate::leader::api::auth::{NO_AREA, bounded};
 use crate::leader::api::gate::{Auth, store_unavailable_because};
 use crate::leader::api::route_list::{Methods, Routes};
 
@@ -324,16 +324,17 @@ impl Oidc {
         }
         let jwks = oidc::fetch_jwks(&known.client, &known.provider.jwks_uri)
             .await
-            .map_err(Unverified::KeysUnavailable)?;
+            .map_err(|why| {
+                tracing::warn!(name: "provider", target: "accounts", issuer = %known.issuer, error = %why, "the OIDC provider's keys could not be read");
+                Unverified::KeysUnavailable
+            })?;
         let checked = oidc::verify_id_token(token, &jwks, expect, groups_claim);
         if let Some(held) = self.cache().known.as_mut().filter(|k| k.issuer == known.issuer) {
             held.jwks = jwks;
         }
         checked.map_err(|refusal| {
             Unverified::Refused(match refusal {
-                oidc::Refusal::UnknownKey => {
-                    "the ID token was signed with a key the provider does not publish".to_string()
-                }
+                oidc::Refusal::UnknownKey => "it was signed with a key the provider does not publish".to_string(),
                 oidc::Refusal::Invalid(why) => why,
             })
         })
@@ -345,15 +346,7 @@ enum Unverified {
     /// The token is not one to believe.
     Refused(String),
     /// It names a key the provider's set could not be read for, so nothing is known of the token.
-    KeysUnavailable(String),
-}
-
-impl std::fmt::Display for Unverified {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Unverified::Refused(why) | Unverified::KeysUnavailable(why) => f.write_str(why),
-        }
-    }
+    KeysUnavailable,
 }
 
 /// Discovery for `issuer`, and the keys it names.
@@ -570,20 +563,19 @@ async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query): Qu
     }
     // Said only for a flow this browser started. Anyone can start one, so a refusal here costs what any refused
     // request costs: a log line.
-    let refused = async |target: &str| {
-        accounts::record_async(
-            auth.store.clone(),
-            &Actor::anonymous(),
-            "login",
-            &bounded(target),
-            "refused",
-        )
-        .await;
+    let refused = async |subject: &str, claims: Option<&oidc::Claims>, reason: &str| {
+        let subject = bounded(subject);
+        let login = claims.and_then(fit_login);
+        // The groups as the provider sent them: the one place an administrator sees the names a role's groups must
+        // match before anybody has been let in.
+        let groups = claims.map(|claims| bounded(&claims.groups.join(", ")));
+        tracing::warn!(name: "sign_in_refused", target: "accounts", subject, login, groups, reason, "an OIDC sign-in was refused");
+        accounts::record_async(auth.store.clone(), &Actor::anonymous(), "login", &subject, "refused").await;
         back_to_gui(&auth, Ended::Refused, Some(state))
     };
     if let Some(error) = query.error {
-        tracing::warn!(name: "sign_in_refused", target: "accounts", provider_error = %bounded(&error), "the OIDC provider refused a sign-in");
-        return refused("oidc").await;
+        let reason = format!("the provider refused the sign-in: {}", bounded(&error));
+        return refused("oidc", None, &reason).await;
     }
     let Some(code) = query.code else {
         return back_to_gui(&auth, Ended::Expired, Some(state));
@@ -635,10 +627,10 @@ async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query): Qu
         .await
     {
         Ok(claims) => claims,
-        Err(e) => {
-            tracing::warn!(name: "sign_in_refused", target: "accounts", error = %e, "an OIDC ID token was refused");
-            return refused(&settings.issuer).await;
+        Err(Unverified::Refused(why)) => {
+            return refused(&settings.issuer, None, &format!("the ID token was refused: {why}")).await;
         }
+        Err(Unverified::KeysUnavailable) => return back_to_gui(&auth, Ended::Provider, Some(state)),
     };
     let store = auth.store.clone();
     let roles = match blocking(move || store.list_roles()).await {
@@ -649,16 +641,7 @@ async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query): Qu
         }
     };
     if !admitted(&roles, &claims.groups) {
-        // The groups as the provider sent them: the one place an administrator sees the names a role's groups must
-        // match before anybody has been let in.
-        tracing::warn!(
-            name: "sign_in_refused", target: "accounts",
-            subject = %bounded(&claims.subject),
-            login = %fit_login(&claims).unwrap_or_default(),
-            groups = %bounded(&claims.groups.join(", ")),
-            "an OIDC sign-in is in no group that has a role"
-        );
-        return refused(&claims.subject).await;
+        return refused(&claims.subject, Some(&claims), NO_AREA).await;
     }
 
     let store = auth.store.clone();
@@ -692,7 +675,7 @@ async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query): Qu
         }
     };
     if !user.enabled {
-        return refused(&user.id).await;
+        return refused(&user.id, Some(&claims), "the account is disabled").await;
     }
     let Some(issued) = auth.sessions.issue(&user.id, user.generation, false, Instant::now()) else {
         tracing::warn!(name: "sign_in_refused", target: "accounts", "too many sessions are open for an OIDC sign-in");
@@ -831,8 +814,7 @@ async fn refreshed_one(
         Err(Unverified::Refused(why)) => {
             return end_session(auth, &d, &format!("its refreshed ID token was refused: {why}")).await;
         }
-        Err(Unverified::KeysUnavailable(why)) => {
-            tracing::warn!(name: "provider", target: "accounts", issuer = %settings.issuer, error = %why, "the OIDC provider's keys could not be read");
+        Err(Unverified::KeysUnavailable) => {
             // Renewed rather than retried, so a refresh token the provider rotated is the one spent next time.
             return auth.sessions.renewed(&d.key, refreshed.refresh_token, Instant::now());
         }

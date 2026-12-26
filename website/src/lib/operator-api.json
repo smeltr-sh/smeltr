@@ -536,10 +536,10 @@
     "group": "docs",
     "method": "GET",
     "path": "/api/docs",
-    "summary": "List documentation pages or search their sections",
-    "access": "Public",
     "query": "q=worker",
     "result": {
+      "ok": true,
+      "errors": [],
       "hits": [
         {
           "heading": "Enroll a worker on a host",
@@ -549,21 +549,19 @@
           "title": "Enroll a worker on a host"
         }
       ]
-    },
-    "note": "Omit q to receive pages and headings instead."
+    }
   },
   {
     "group": "docs",
     "method": "GET",
     "path": "/api/docs/page",
-    "summary": "Read a page introduction or a named section",
-    "access": "Public",
     "query": "path=%2Fdocs%2Fapi&section=key",
     "result": {
+      "ok": true,
+      "errors": [],
       "path": "/docs/api",
       "text": "## Make a first request…"
-    },
-    "note": "Use path from the page list. Omit section to receive the opening and heading IDs."
+    }
   },
   {
     "group": "configuration",

@@ -39,7 +39,7 @@ use std::time::Duration;
 
 use smeltr::core::batch::{Batch, SLOT_LIVE, SLOT_RAW};
 use smeltr::core::buffer::BufferPool;
-use smeltr::core::column::{StrBuilder, VarType};
+use smeltr::core::column::{Column, DataType, StrBuilder, VarType};
 use smeltr::core::ctx::Ctx;
 use smeltr::core::error::ErrorSink;
 use smeltr::core::id::{DestId, FunctionId, SlotId, SourceId};
@@ -236,6 +236,27 @@ impl Env {
         self.run(plan, batch).iter().map(|row| parsed(row)).collect()
     }
 
+    /// The rows `plan` makes of a batch of `rows` rows that `seed` fills, as serialized JSON.
+    pub fn run_seeded(&mut self, plan: &Plan, rows: usize, seed: impl FnOnce(&mut Env, &mut Batch)) -> Vec<Vec<u8>> {
+        let mut batch = Batch::new(&plan.slot_layout, rows, 0);
+        seed(self, &mut batch);
+        let out = self.run(plan, &mut batch);
+        batch.reclaim(&mut self.pool);
+        out
+    }
+
+    /// The rows `plan` makes of records whose `_raw` is each of `texts`, parsed.
+    pub fn run_raw(&mut self, plan: &Plan, texts: &[&str]) -> Vec<serde_json::Value> {
+        let rows = self.run_seeded(plan, texts.len(), |env, batch| seed_raw(env, batch, texts));
+        rows.iter().map(|row| parsed(row)).collect()
+    }
+
+    /// The rows `plan` makes of Kafka records at each of `offsets`, with no `_raw`, parsed.
+    pub fn run_offsets(&mut self, plan: &Plan, offsets: &[i64]) -> Vec<serde_json::Value> {
+        let rows = self.run_seeded(plan, offsets.len(), |env, batch| seed_offset(env, batch, offsets));
+        rows.iter().map(|row| parsed(row)).collect()
+    }
+
     /// Run the plan without serializing: for tests that read the batch after.
     pub fn exec(&mut self, plan: &Plan, batch: &mut Batch) {
         let mut ctx = Ctx::new(&mut self.pool, &mut self.errors);
@@ -293,6 +314,13 @@ pub fn raw_batch(plan: &Plan, texts: &[&str], pool: &mut BufferPool) -> Batch {
     let mut batch = Batch::new(&plan.delivery_layout(), texts.len(), 0);
     put_raw(pool, &mut batch, texts);
     batch
+}
+
+/// Seed a Kafka record's `__source.offset`, one per row: input that varies by row and needs no parser.
+pub fn seed_offset(env: &mut Env, batch: &mut Batch, offsets: &[i64]) {
+    let mut c = Column::alloc(&mut env.pool, &DataType::I64, offsets.len());
+    c.i64_mut().unwrap().values.copy_from_slice(offsets);
+    batch.put(slot_of(SourceMeta::KAFKA, "__source.offset"), c, &mut env.pool);
 }
 
 /// `rows` rows whose `_raw` is empty -- for a pipeline that never reads it.

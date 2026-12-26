@@ -23,7 +23,7 @@ import { openSettings, pill, pillDests, routeFrom, showExceptions } from '../mov
 import { REPO } from '../demo';
 import { onScreen } from '../onscreen';
 import { freePort } from '../ports';
-import type { Download, Page, Request } from '@playwright/test';
+import type { Download, Locator, Page, Request } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -48,6 +48,23 @@ async function captureThree(page: Page, name: string, enter = false) {
   if (enter) await capture.getByLabel('Save as').press('Enter');
   else await capture.getByRole('button', { name: 'Save sample' }).click();
   await expect(capture).toBeHidden();
+}
+
+/** Opens the form of a new `kind` destination from the Destinations page, and answers its dialog. */
+async function newDestination(page: Page, leader: Leader, kind: string): Promise<Locator> {
+  await goto(page, leader, '#/build/destinations');
+  await expect(page.getByRole('heading', { name: 'Destinations' })).toBeVisible();
+  await page.getByRole('button', { name: '+ Add destination' }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByRole('button', { name: kind, exact: true }).click();
+  return dialog;
+}
+
+/** Saves what the page is editing, and waits until nothing on it is unsaved. */
+async function saveAndWait(page: Page) {
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
+  await expect(page.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
 }
 
 // A1, a sample that no longer loads -- written in a shape this build does not read -- is not lost from view.
@@ -1105,8 +1122,7 @@ test('a source renamed keeps its routes, and a source removed takes its routes',
   await expect(admin.locator('#route-card-m1')).toHaveCount(0);
   // Each save leaves the routes naming only sources that exist, so no error is left on the page.
   const save = async () => {
-    await admin.getByRole('button', { name: 'Save', exact: true }).click();
-    await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+    await saveAndWait(admin);
     await expect(admin.getByRole('alert')).toHaveCount(0);
   };
   await save();
@@ -3808,9 +3824,7 @@ test('A8: a route sends its unparseable rows where the analyst says, and the pre
   await showExceptions(admin, admin.locator('.box.pipe'));
   await admin.getByRole('radio', { name: 'parse: deliver' }).click();
   await admin.getByRole('combobox', { name: 'parse: add destination' }).selectOption('es-dlq');
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.routes[0].exceptions).toEqual({
@@ -3911,9 +3925,7 @@ test('A9: a lookup table typed in by hand enriches the records of a pipeline tha
   await key.fill('key');
   await expect(admin.getByRole('combobox', { name: 'value type' })).toHaveValue('str');
   await expect(admin.getByRole('combobox', { name: 'key type' })).toHaveValue('variant');
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.lookupTables).toEqual([
@@ -3955,8 +3967,7 @@ test('a grok pattern added on its page is named by a grok step in a pipeline', a
   await expect(admin.getByRole('textbox', { name: 'SHOP pattern' })).toBeVisible();
   await admin.getByRole('textbox', { name: 'name', exact: true }).fill('STORE');
   await search.fill('');
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.grokPatterns).toEqual([{ id: 'STORE', pattern: 'store-%{INT:store}' }]);
@@ -4007,9 +4018,7 @@ test('A9: an uploaded CSV lookup table enriches the records of a pipeline that n
   await expect(admin.getByText('already committed to the branch')).toBeVisible();
   await admin.getByRole('tab', { name: 'Rows' }).click();
   await expect(admin.getByLabel('row 2 region')).toHaveValue('east');
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.lookupTables).toMatchObject([{ id: 'store-regions', type: 'csv' }]);
@@ -4151,8 +4160,7 @@ test('A9: an MMDB lookup ticks its outputs in the paths the file holds', async (
   await admin.getByRole('tab', { name: 'Fields' }).click();
   await expect(admin.getByRole('combobox', { name: 'country.iso_code type' })).toHaveValue('str');
   await admin.getByRole('combobox', { name: 'city.names.en type' }).selectOption('variant');
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.lookupTables[0].fields).toEqual([
     { name: 'country.iso_code', type: 'str' },
@@ -4317,8 +4325,7 @@ test('E8: a Kafka source is moved to now by changing its start, and the page say
       'Deploying this moves the source to the new position, so records are skipped or read again.',
     ),
   ).toBeVisible();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   const [source] = saved.config.sources;
@@ -4353,9 +4360,7 @@ test('A10: an S3 source that lists its bucket is added from its form and saved a
   await dialog.getByRole('combobox', { name: /^read when/ }).selectOption('settled');
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.sources).toEqual([
@@ -4407,9 +4412,7 @@ test('A10: an Okta source is added from its form as a service app and saved as t
   await dialog.screenshot({ path: test.info().outputPath('okta-source-form.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.sources).toEqual([
@@ -4553,9 +4556,7 @@ test('A10: a Delta source fills its columns from the table and is saved as the l
     await dialog.getByRole('combobox', { name: /^rewritten files/ }).selectOption('skip');
     await add.click();
     await expect(dialog).toBeHidden();
-    await admin.getByRole('button', { name: 'Save', exact: true }).click();
-    // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
-    await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+    await saveAndWait(admin);
 
     const saved = await api.get(`/api/areas/shared${ON}`);
     expect(saved.config.sources).toEqual([
@@ -4621,9 +4622,7 @@ test('A10: an Iceberg source fills its columns from the table and is saved as th
     await dialog.getByRole('combobox', { name: /^rewritten files/ }).selectOption('skip');
     await dialog.getByRole('button', { name: 'Add', exact: true }).click();
     await expect(dialog).toBeHidden();
-    await admin.getByRole('button', { name: 'Save', exact: true }).click();
-    // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
-    await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+    await saveAndWait(admin);
 
     const saved = await api.get(`/api/areas/shared${ON}`);
     expect(saved.config.sources).toEqual([
@@ -4716,8 +4715,7 @@ test('A10: HTTP, HEC, OTLP, Prometheus and Elasticsearch receivers are added fro
   await add();
 
   await admin.screenshot({ path: test.info().outputPath('receiver-rows.png') });
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.sources).toEqual([
@@ -4839,8 +4837,7 @@ test('A10: S2S and syslog receivers show as receivers, and a syslog receiver edi
   await expect(lineBreaker).toBeHidden();
   await admin.getByRole('button', { name: /^Limits\b/ }).click();
   await expect(admin.getByRole('textbox', { name: /^message size/ })).toBeVisible();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.sources).toEqual([
@@ -4917,8 +4914,7 @@ test('A10: a socket receiver is cut by the framing its form chooses, and over UD
     });
     await admin.keyboard.press('Escape');
   }
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
   let saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.sources).toEqual([
     {
@@ -4941,8 +4937,7 @@ test('A10: a socket receiver is cut by the framing its form chooses, and over UD
   await admin.screenshot({ path: test.info().outputPath('socket-fixed.png') });
   await admin.getByRole('combobox', { name: /^transport/ }).selectOption('udp');
   await expect(framing).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
   saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.sources).toEqual([
     {
@@ -4988,8 +4983,7 @@ test('A10: an HTTP API source is added from its form, reading an array and askin
   await dialog.screenshot({ path: test.info().outputPath('http-api-source-form.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.sources).toEqual([
@@ -5049,8 +5043,7 @@ test('A10: an HTTP API source signs in as an app through its issuer and is saved
   await dialog.screenshot({ path: test.info().outputPath('http-api-sign-in-form.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.sources).toEqual([
@@ -5091,8 +5084,7 @@ test('A10: an HTTP API source POSTs a JSON body and is saved as the leader accep
   await dialog.screenshot({ path: test.info().outputPath('http-api-post-form.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.sources).toEqual([
@@ -5121,11 +5113,7 @@ test('A10: an SFTP destination is added from its form and saved as the leader ac
   const hostKey =
     'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID3o82ivVxzYDbjz/HQTXSvCvoEb7fBpGzXPVbqK+q63';
 
-  await goto(admin, leader, '#/build/destinations');
-  await expect(admin.getByRole('heading', { name: 'Destinations' })).toBeVisible();
-  await admin.getByRole('button', { name: '+ Add destination' }).click();
-  const dialog = admin.getByRole('dialog');
-  await dialog.getByRole('button', { name: 'SFTP', exact: true }).click();
+  const dialog = await newDestination(admin, leader, 'SFTP');
   await expect(dialog.getByRole('heading', { name: 'new SFTP destination' })).toBeVisible();
   await dialog.getByRole('textbox', { name: /^id/ }).fill('drop-box');
   await dialog.getByRole('textbox', { name: /^host(?! key)/ }).fill('sftp.example.com');
@@ -5136,9 +5124,7 @@ test('A10: an SFTP destination is added from its form and saved as the leader ac
   await dialog.getByRole('textbox', { name: /^directory/ }).fill('/upload');
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.destinations).toEqual([
@@ -5168,10 +5154,7 @@ test('A10: an SFTP host key is asked of the server, and a server that cannot be 
   fleet,
 }) => {
   await fleet.startWorker(leader, api, 'default', 'w1');
-  await goto(admin, leader, '#/build/destinations');
-  await admin.getByRole('button', { name: '+ Add destination' }).click();
-  const dialog = admin.getByRole('dialog');
-  await dialog.getByRole('button', { name: 'SFTP', exact: true }).click();
+  const dialog = await newDestination(admin, leader, 'SFTP');
   const get = dialog.getByRole('button', { name: 'Get key', exact: true });
   await expect(get).toBeDisabled();
   await dialog.getByRole('textbox', { name: /^host(?! key)/ }).fill('127.0.0.1');
@@ -5195,10 +5178,7 @@ test('A10: an SFTP password is added from its picker, which offers no private ke
     value:
       '-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE=\n-----END OPENSSH PRIVATE KEY-----\n',
   });
-  await goto(admin, leader, '#/build/destinations');
-  await admin.getByRole('button', { name: '+ Add destination' }).click();
-  const dialog = admin.getByRole('dialog').first();
-  await dialog.getByRole('button', { name: 'SFTP', exact: true }).click();
+  const dialog = (await newDestination(admin, leader, 'SFTP')).first();
   await expect(dialog.getByRole('heading', { name: 'new SFTP destination' })).toBeVisible();
   const password = dialog.getByRole('combobox', { name: 'password source' });
   await expect.poll(() => choicesOf(password)).toEqual(['none', '+ New secret\u2026']);
@@ -5236,10 +5216,7 @@ test('A10: an Elasticsearch destination signs in with a username and password', 
     value: 'changeme',
   });
 
-  await goto(admin, leader, '#/build/destinations');
-  await admin.getByRole('button', { name: '+ Add destination' }).click();
-  const dialog = admin.getByRole('dialog');
-  await dialog.getByRole('button', { name: 'Elasticsearch', exact: true }).click();
+  const dialog = await newDestination(admin, leader, 'Elasticsearch');
   await dialog.getByRole('textbox', { name: 'id', exact: true }).fill('search');
   await dialog.getByRole('textbox', { name: 'url' }).fill('https://es.example.com:9200');
   await dialog.getByRole('textbox', { name: 'default index' }).fill('logs');
@@ -5253,8 +5230,7 @@ test('A10: an Elasticsearch destination signs in with a username and password', 
   await pick(dialog.getByRole('combobox', { name: 'password source' }), 'es-password');
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.destinations).toEqual([
@@ -5298,8 +5274,7 @@ test('A10: an Elasticsearch ID field starts empty, with __destination.id as its 
   await dialog.getByRole('textbox', { name: 'ID field' }).fill('event.id');
   await dialog.getByRole('combobox', { name: 'bulk action' }).selectOption('index');
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   const common = {
@@ -5327,10 +5302,7 @@ test('A10: Elasticsearch and Splunk HEC send each request gzipped', async ({
     value: '00000000-0000-0000-0000-000000000001',
   });
 
-  await goto(admin, leader, '#/build/destinations');
-  await admin.getByRole('button', { name: '+ Add destination' }).click();
-  let dialog = admin.getByRole('dialog');
-  await dialog.getByRole('button', { name: 'Elasticsearch', exact: true }).click();
+  let dialog = await newDestination(admin, leader, 'Elasticsearch');
   await dialog.getByRole('textbox', { name: /^id$/ }).fill('search');
   await dialog.getByRole('textbox', { name: 'url' }).fill('https://es.example.com:9200');
   await dialog.getByRole('textbox', { name: 'default index' }).fill('logs');
@@ -5357,8 +5329,7 @@ test('A10: Elasticsearch and Splunk HEC send each request gzipped', async ({
   await dialog.screenshot({ path: test.info().outputPath('splunk-hec-compression.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.destinations).toEqual([
@@ -5385,11 +5356,7 @@ test('A10: a Delta destination is added from its form and saved as the leader ac
   leader,
   api,
 }) => {
-  await goto(admin, leader, '#/build/destinations');
-  await expect(admin.getByRole('heading', { name: 'Destinations' })).toBeVisible();
-  await admin.getByRole('button', { name: '+ Add destination' }).click();
-  const dialog = admin.getByRole('dialog');
-  await dialog.getByRole('button', { name: 'Delta', exact: true }).click();
+  const dialog = await newDestination(admin, leader, 'Delta');
   await expect(dialog.getByRole('heading', { name: 'new Delta destination' })).toBeVisible();
   await dialog.getByRole('textbox', { name: /^id/ }).fill('lake-web');
   const location = dialog.getByRole('textbox', { name: /^location/ });
@@ -5439,9 +5406,7 @@ test('A10: a Delta destination is added from its form and saved as the leader ac
   await about.click();
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   // A switch left on stays out of the file; one turned off is named.
   const saved = await api.get(`/api/areas/shared${ON}`);
@@ -5470,11 +5435,7 @@ test('A10: a PostgreSQL destination is added from its form and saved as the lead
   leader,
   api,
 }) => {
-  await goto(admin, leader, '#/build/destinations');
-  await expect(admin.getByRole('heading', { name: 'Destinations' })).toBeVisible();
-  await admin.getByRole('button', { name: '+ Add destination' }).click();
-  const dialog = admin.getByRole('dialog');
-  await dialog.getByRole('button', { name: 'PostgreSQL', exact: true }).click();
+  const dialog = await newDestination(admin, leader, 'PostgreSQL');
   await expect(dialog.getByRole('heading', { name: 'new PostgreSQL destination' })).toBeVisible();
   await dialog.getByRole('textbox', { name: /^id/ }).fill('warehouse');
   await dialog.getByRole('textbox', { name: /^host/ }).fill('db.internal');
@@ -5495,8 +5456,7 @@ test('A10: a PostgreSQL destination is added from its form and saved as the lead
   await admin.screenshot({ path: test.info().outputPath('postgres-destination-advanced.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.destinations).toEqual([
@@ -5528,11 +5488,7 @@ test('A10: a Unity Catalog Delta destination is added from its form and saved as
     value: 'dose0123456789',
   });
 
-  await goto(admin, leader, '#/build/destinations');
-  await expect(admin.getByRole('heading', { name: 'Destinations' })).toBeVisible();
-  await admin.getByRole('button', { name: '+ Add destination' }).click();
-  const dialog = admin.getByRole('dialog');
-  await dialog.getByRole('button', { name: 'Delta', exact: true }).click();
+  const dialog = await newDestination(admin, leader, 'Delta');
   await expect(dialog.getByRole('heading', { name: 'new Delta destination' })).toBeVisible();
   await dialog.getByRole('textbox', { name: /^id/ }).fill('lake-uc');
   await dialog.getByRole('textbox', { name: /^location/ }).fill('s3://lake/tables/web');
@@ -5563,9 +5519,7 @@ test('A10: a Unity Catalog Delta destination is added from its form and saved as
   await dialog.screenshot({ path: test.info().outputPath('delta-unity-catalog-form.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.destinations).toEqual([
@@ -5603,11 +5557,7 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
     value: 'polaris0123456789',
   });
 
-  await goto(admin, leader, '#/build/destinations');
-  await expect(admin.getByRole('heading', { name: 'Destinations' })).toBeVisible();
-  await admin.getByRole('button', { name: '+ Add destination' }).click();
-  const dialog = admin.getByRole('dialog');
-  await dialog.getByRole('button', { name: 'Iceberg', exact: true }).click();
+  const dialog = await newDestination(admin, leader, 'Iceberg');
   await dialog.getByRole('textbox', { name: /^id/ }).fill('lake-ice');
   await dialog
     .getByRole('textbox', { name: /^catalog/ })
@@ -5703,9 +5653,7 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
   await expect(maintain).toBeChecked();
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.destinations).toEqual([
@@ -5745,11 +5693,7 @@ test('A10: an Event Hubs destination is added from its form and saved as the lea
       'Endpoint=sb://acme-logs.servicebus.windows.net/;SharedAccessKeyName=send;SharedAccessKey=k',
   });
 
-  await goto(admin, leader, '#/build/destinations');
-  await expect(admin.getByRole('heading', { name: 'Destinations' })).toBeVisible();
-  await admin.getByRole('button', { name: '+ Add destination' }).click();
-  const dialog = admin.getByRole('dialog');
-  await dialog.getByRole('button', { name: 'Azure Event Hubs', exact: true }).click();
+  const dialog = await newDestination(admin, leader, 'Azure Event Hubs');
   await expect(
     dialog.getByRole('heading', { name: 'new Azure Event Hubs destination' }),
   ).toBeVisible();
@@ -5764,9 +5708,7 @@ test('A10: an Event Hubs destination is added from its form and saved as the lea
   await dialog.screenshot({ path: test.info().outputPath('event-hubs-destination-form.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.destinations).toEqual([
@@ -5801,10 +5743,7 @@ test('A10: an Event Hubs destination signs in as a service principal or the host
     value: 'secret',
   });
 
-  await goto(admin, leader, '#/build/destinations');
-  await admin.getByRole('button', { name: '+ Add destination' }).click();
-  const dialog = admin.getByRole('dialog');
-  await dialog.getByRole('button', { name: 'Azure Event Hubs', exact: true }).click();
+  const dialog = await newDestination(admin, leader, 'Azure Event Hubs');
   await dialog.getByRole('textbox', { name: /^id/ }).fill('alerts-hub');
   await dialog.getByRole('textbox', { name: /^namespace/ }).fill('acme-logs');
   await dialog.getByRole('textbox', { name: /^default event hub/ }).fill('alerts');
@@ -5833,8 +5772,7 @@ test('A10: an Event Hubs destination signs in as a service principal or the host
   await dialog.screenshot({ path: test.info().outputPath('event-hubs-service-principal.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   let saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.destinations).toEqual([
@@ -5862,8 +5800,7 @@ test('A10: an Event Hubs destination signs in as a service principal or the host
     .getByRole('textbox', { name: /^client id/ })
     .fill('72f988bf-86f1-41af-91ab-2d7cd011db47');
   await admin.screenshot({ path: test.info().outputPath('event-hubs-user-assigned-identity.png') });
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
   saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.destinations).toEqual([
     {
@@ -5879,8 +5816,7 @@ test('A10: an Event Hubs destination signs in as a service principal or the host
   await admin.getByRole('combobox', { name: /^credential/ }).selectOption('host');
   await expect(admin.getByRole('textbox', { name: /^client id/ })).toBeHidden();
   await admin.screenshot({ path: test.info().outputPath('event-hubs-managed-identity.png') });
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
   saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.destinations).toEqual([
     { id: 'alerts-hub', type: 'eventHubs', namespace: 'acme-logs', defaultEventHub: 'alerts' },
@@ -5901,11 +5837,7 @@ test('A10: an HTTP destination is added from its form, its secret header as a cr
     value: 'Bearer abc',
   });
 
-  await goto(admin, leader, '#/build/destinations');
-  await expect(admin.getByRole('heading', { name: 'Destinations' })).toBeVisible();
-  await admin.getByRole('button', { name: '+ Add destination' }).click();
-  const dialog = admin.getByRole('dialog');
-  await dialog.getByRole('button', { name: 'HTTP', exact: true }).click();
+  const dialog = await newDestination(admin, leader, 'HTTP');
   await expect(dialog.getByRole('heading', { name: 'new HTTP destination' })).toBeVisible();
   await dialog.getByRole('textbox', { name: /^id/ }).fill('intake');
   await dialog.getByRole('textbox', { name: /^url/ }).fill('https://intake.example.com/v1/logs');
@@ -5921,9 +5853,7 @@ test('A10: an HTTP destination is added from its form, its secret header as a cr
   await pick(dialog.getByRole('combobox', { name: /source$/ }).last(), 'intake-token');
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.destinations).toEqual([
@@ -5949,10 +5879,7 @@ test('A10: an HTTP destination batches text or bytes as a JSON array of strings'
   leader,
   api,
 }) => {
-  await goto(admin, leader, '#/build/destinations');
-  await admin.getByRole('button', { name: '+ Add destination' }).click();
-  const dialog = admin.getByRole('dialog');
-  await dialog.getByRole('button', { name: 'HTTP', exact: true }).click();
+  const dialog = await newDestination(admin, leader, 'HTTP');
   await dialog.getByRole('textbox', { name: /^id/ }).fill('archive');
   await dialog.getByRole('textbox', { name: /^url/ }).fill('https://archive.example.com/v1/raw');
   await dialog.getByRole('combobox', { name: /^format/ }).selectOption('textArray');
@@ -5967,8 +5894,7 @@ test('A10: an HTTP destination batches text or bytes as a JSON array of strings'
   );
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.destinations).toEqual([
@@ -5989,10 +5915,7 @@ test('A10: an HTTP destination of text lines refuses line breaks, and a text arr
   leader,
   api,
 }) => {
-  await goto(admin, leader, '#/build/destinations');
-  await admin.getByRole('button', { name: '+ Add destination' }).click();
-  const dialog = admin.getByRole('dialog');
-  await dialog.getByRole('button', { name: 'HTTP', exact: true }).click();
+  const dialog = await newDestination(admin, leader, 'HTTP');
   await dialog.getByRole('textbox', { name: /^id/ }).fill('intake');
   await dialog.getByRole('textbox', { name: /^url/ }).fill('https://intake.example.com/v1/lines');
   await expect(dialog.getByRole('combobox', { name: /^newlines/ })).toHaveCount(0);
@@ -6006,8 +5929,7 @@ test('A10: an HTTP destination of text lines refuses line breaks, and a text arr
   await dialog.getByRole('combobox', { name: /^newlines/ }).selectOption('refuse');
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.destinations).toEqual([
@@ -6023,10 +5945,7 @@ test('A10: an HTTP destination of text lines refuses line breaks, and a text arr
 
 // A10, sources and destinations from a form. A text object refuses line breaks as a bytes one does.
 test('A10: an S3 destination of text refuses line breaks', async ({ admin, leader, api }) => {
-  await goto(admin, leader, '#/build/destinations');
-  await admin.getByRole('button', { name: '+ Add destination' }).click();
-  const dialog = admin.getByRole('dialog');
-  await dialog.getByRole('button', { name: 'S3', exact: true }).click();
+  const dialog = await newDestination(admin, leader, 'S3');
   await dialog.getByRole('textbox', { name: /^id/ }).fill('archive');
   await dialog.getByRole('textbox', { name: /^bucket/ }).fill('archive-zone');
   await dialog.getByRole('combobox', { name: /^format/ }).selectOption('text');
@@ -6034,8 +5953,7 @@ test('A10: an S3 destination of text refuses line breaks', async ({ admin, leade
   await dialog.screenshot({ path: test.info().outputPath('s3-text-newlines.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.destinations).toMatchObject([
@@ -6057,11 +5975,7 @@ test('A10: a Prometheus remote_write destination is added from its form, its Aut
     value: 'Bearer abc',
   });
 
-  await goto(admin, leader, '#/build/destinations');
-  await expect(admin.getByRole('heading', { name: 'Destinations' })).toBeVisible();
-  await admin.getByRole('button', { name: '+ Add destination' }).click();
-  const dialog = admin.getByRole('dialog');
-  await dialog.getByRole('button', { name: 'Prometheus remote_write', exact: true }).click();
+  const dialog = await newDestination(admin, leader, 'Prometheus remote_write');
   await expect(
     dialog.getByRole('heading', { name: 'new Prometheus remote_write destination' }),
   ).toBeVisible();
@@ -6081,8 +5995,7 @@ test('A10: a Prometheus remote_write destination is added from its form, its Aut
   await dialog.screenshot({ path: test.info().outputPath('prometheus-destination-form.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.destinations).toEqual([
@@ -6116,11 +6029,7 @@ test('A10: an OTLP destination is added from its form, sending spans gzipped, it
     value: 'Bearer abc',
   });
 
-  await goto(admin, leader, '#/build/destinations');
-  await expect(admin.getByRole('heading', { name: 'Destinations' })).toBeVisible();
-  await admin.getByRole('button', { name: '+ Add destination' }).click();
-  const dialog = admin.getByRole('dialog');
-  await dialog.getByRole('button', { name: 'OTLP', exact: true }).click();
+  const dialog = await newDestination(admin, leader, 'OTLP');
   await expect(dialog.getByRole('heading', { name: 'new OTLP destination' })).toBeVisible();
   await dialog.getByRole('textbox', { name: /^id/ }).fill('otel-out');
   await dialog
@@ -6142,8 +6051,7 @@ test('A10: an OTLP destination is added from its form, sending spans gzipped, it
   await dialog.screenshot({ path: test.info().outputPath('otlp-destination-form.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.destinations).toEqual([
@@ -6177,10 +6085,7 @@ test('A10: a Log Analytics workspace destination is added from its form, signed 
     value: 'principal-secret',
   });
 
-  await goto(admin, leader, '#/build/destinations');
-  await admin.getByRole('button', { name: '+ Add destination' }).click();
-  const dialog = admin.getByRole('dialog');
-  await dialog.getByRole('button', { name: 'Log Analytics workspace', exact: true }).click();
+  const dialog = await newDestination(admin, leader, 'Log Analytics workspace');
   await expect(
     dialog.getByRole('heading', { name: 'new Log Analytics workspace destination' }),
   ).toBeVisible();
@@ -6208,8 +6113,7 @@ test('A10: a Log Analytics workspace destination is added from its form, signed 
   await dialog.screenshot({ path: test.info().outputPath('log-analytics-destination-form.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.destinations).toEqual([
@@ -6237,11 +6141,7 @@ test('A10: an Elasticsearch destination sends from each zone to its own address,
   leader,
   api,
 }) => {
-  await goto(admin, leader, '#/build/destinations');
-  await expect(admin.getByRole('heading', { name: 'Destinations' })).toBeVisible();
-  await admin.getByRole('button', { name: '+ Add destination' }).click();
-  const dialog = admin.getByRole('dialog');
-  await dialog.getByRole('button', { name: 'Elasticsearch', exact: true }).click();
+  const dialog = await newDestination(admin, leader, 'Elasticsearch');
   await dialog.getByRole('textbox', { name: /^id/ }).fill('logs');
   await dialog.getByRole('textbox', { name: /^url/ }).fill('https://es.internal:9200');
   await dialog.getByRole('textbox', { name: /^default index/ }).fill('logs');
@@ -6272,8 +6172,7 @@ test('A10: an Elasticsearch destination sends from each zone to its own address,
   await dialog.screenshot({ path: test.info().outputPath('elasticsearch-zone-urls.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.destinations).toEqual([
@@ -6297,10 +6196,7 @@ test('an Elasticsearch destination that creates data streams names their templat
   leader,
   api,
 }) => {
-  await goto(admin, leader, '#/build/destinations');
-  await admin.getByRole('button', { name: '+ Add destination' }).click();
-  const dialog = admin.getByRole('dialog');
-  await dialog.getByRole('button', { name: 'Elasticsearch', exact: true }).click();
+  const dialog = await newDestination(admin, leader, 'Elasticsearch');
   await dialog.getByRole('textbox', { name: /^id/ }).fill('logs');
   await dialog.getByRole('textbox', { name: /^url/ }).fill('https://es.internal:9200');
   await dialog.getByRole('textbox', { name: /^default index/ }).fill('logs-app-prod');
@@ -6337,8 +6233,7 @@ test('an Elasticsearch destination that creates data streams names their templat
   await priority.blur();
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.destinations).toEqual([
@@ -6376,11 +6271,7 @@ for (const [kind, button, url, zoneA, zoneB] of [
     leader,
     api,
   }) => {
-    await goto(admin, leader, '#/build/destinations');
-    await expect(admin.getByRole('heading', { name: 'Destinations' })).toBeVisible();
-    await admin.getByRole('button', { name: '+ Add destination' }).click();
-    const dialog = admin.getByRole('dialog');
-    await dialog.getByRole('button', { name: button, exact: true }).click();
+    const dialog = await newDestination(admin, leader, button);
     await dialog.getByRole('textbox', { name: /^id/ }).fill('metrics');
     await dialog.getByRole('textbox', { name: /^url/ }).fill(url);
     await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
@@ -6400,8 +6291,7 @@ for (const [kind, button, url, zoneA, zoneB] of [
     await dialog.screenshot({ path: test.info().outputPath(`${kind}-zone-urls.png`) });
     await dialog.getByRole('button', { name: 'Add', exact: true }).click();
     await expect(dialog).toBeHidden();
-    await admin.getByRole('button', { name: 'Save', exact: true }).click();
-    await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+    await saveAndWait(admin);
 
     const saved = await api.get(`/api/areas/shared${ON}`);
     expect(saved.config.destinations).toEqual([
@@ -6421,11 +6311,7 @@ test('A10: an S3 destination writes unmodified source bytes, which an S3 source 
   leader,
   api,
 }) => {
-  await goto(admin, leader, '#/build/destinations');
-  await expect(admin.getByRole('heading', { name: 'Destinations' })).toBeVisible();
-  await admin.getByRole('button', { name: '+ Add destination' }).click();
-  const dialog = admin.getByRole('dialog');
-  await dialog.getByRole('button', { name: 'S3', exact: true }).click();
+  const dialog = await newDestination(admin, leader, 'S3');
   await dialog.getByRole('textbox', { name: /^id/ }).fill('archive');
   await dialog.getByRole('textbox', { name: /^bucket/ }).fill('archive-zone');
   await dialog.getByRole('combobox', { name: /^format/ }).selectOption('bytes');
@@ -6437,9 +6323,7 @@ test('A10: an S3 destination writes unmodified source bytes, which an S3 source 
   await dialog.screenshot({ path: test.info().outputPath('destination-source-bytes.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   await goto(admin, leader, '#/build/sources');
   await expect(admin.getByRole('heading', { name: 'Routes' })).toBeVisible();
@@ -6455,8 +6339,7 @@ test('A10: an S3 destination writes unmodified source bytes, which an S3 source 
   await dialog.screenshot({ path: test.info().outputPath('source-escaped-lines.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.destinations).toMatchObject([
@@ -6477,11 +6360,7 @@ test('A10: a Parquet destination writes native variants, and another format drop
   leader,
   api,
 }) => {
-  await goto(admin, leader, '#/build/destinations');
-  await expect(admin.getByRole('heading', { name: 'Destinations' })).toBeVisible();
-  await admin.getByRole('button', { name: '+ Add destination' }).click();
-  const dialog = admin.getByRole('dialog');
-  await dialog.getByRole('button', { name: 'S3', exact: true }).click();
+  const dialog = await newDestination(admin, leader, 'S3');
   await dialog.getByRole('textbox', { name: /^bucket/ }).fill('lake-zone');
   const format = dialog.getByRole('combobox', { name: /^format/ });
   const variant = dialog.getByRole('combobox', { name: /^variant/ });
@@ -6498,8 +6377,7 @@ test('A10: a Parquet destination writes native variants, and another format drop
   await dialog.screenshot({ path: test.info().outputPath('destination-native-variant.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.destinations).toMatchObject([
@@ -6513,11 +6391,7 @@ test('A10: a destination that writes the record type writes its other keys in on
   leader,
   api,
 }) => {
-  await goto(admin, leader, '#/build/destinations');
-  await expect(admin.getByRole('heading', { name: 'Destinations' })).toBeVisible();
-  await admin.getByRole('button', { name: '+ Add destination' }).click();
-  const dialog = admin.getByRole('dialog');
-  await dialog.getByRole('button', { name: 'S3', exact: true }).click();
+  const dialog = await newDestination(admin, leader, 'S3');
   await dialog.getByRole('textbox', { name: /^bucket/ }).fill('lake-zone');
   const format = dialog.getByRole('combobox', { name: /^format/ });
   const keys = dialog.getByRole('combobox', { name: /^other keys/ });
@@ -6542,8 +6416,7 @@ test('A10: a destination that writes the record type writes its other keys in on
   await dialog.screenshot({ path: test.info().outputPath('destination-other-keys.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.destinations).toMatchObject([
@@ -6559,11 +6432,7 @@ test("A10: a parquet file takes the parquet writer's gzip levels, and changing f
   leader,
   api,
 }) => {
-  await goto(admin, leader, '#/build/destinations');
-  await expect(admin.getByRole('heading', { name: 'Destinations' })).toBeVisible();
-  await admin.getByRole('button', { name: '+ Add destination' }).click();
-  const dialog = admin.getByRole('dialog');
-  await dialog.getByRole('button', { name: 'S3', exact: true }).click();
+  const dialog = await newDestination(admin, leader, 'S3');
   await dialog.getByRole('textbox', { name: /^bucket/ }).fill('lake-zone');
   await dialog.getByRole('textbox', { name: /^id/ }).fill('lake');
   await dialog.getByRole('button', { name: /^Endpoint and delivery/ }).click();
@@ -6582,8 +6451,7 @@ test("A10: a parquet file takes the parquet writer's gzip levels, and changing f
   await dialog.screenshot({ path: test.info().outputPath('destination-gzip-level-parquet.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.destinations).toMatchObject([
@@ -7004,10 +6872,7 @@ test("a grok capture is stored at the pipeline's type, and a schema's warning wr
 // A form longer than its dialog scrolls under the dialog's actions, and a person scrolls to what is there.
 test("a field under a dialog's actions is one a person scrolls to", async ({ admin, leader }) => {
   await admin.setViewportSize({ width: 1440, height: 900 });
-  await goto(admin, leader, '#/build/destinations');
-  await admin.getByRole('button', { name: '+ Add destination' }).click();
-  const dialog = admin.getByRole('dialog');
-  await dialog.getByRole('button', { name: 'Elasticsearch', exact: true }).click();
+  const dialog = await newDestination(admin, leader, 'Elasticsearch');
   await dialog.getByText('Advanced', { exact: true }).click();
   await expect(dialog.getByText('stall after (seconds)')).toBeAttached();
   expect(await onScreen(admin, false)).toEqual([]);
@@ -7325,8 +7190,7 @@ test('a pipeline that reaches Iceberg is offered bloom filters, which Add writes
   await suggestion.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(suggestion).toBeHidden();
   await admin.screenshot({ path: test.info().outputPath('bloom-filters-added.png') });
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
   const saved = await api.get(`/api/areas/shared/pipelines/access${ON}`);
   expect(saved.pipeline.steps.at(-1).assignments).toEqual([
     { target: '__destination.bloomFilters', expr: '["account", "source.ip", "user.name"]' },
@@ -7429,8 +7293,7 @@ for (const [kind, table] of [
     await add.click();
     await expect(suggestion).toBeHidden();
     await shot('added');
-    await admin.getByRole('button', { name: 'Save', exact: true }).click();
-    await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+    await saveAndWait(admin);
     const saved = await api.get(`/api/areas/shared/pipelines/logins${ON}`);
     expect(saved.pipeline.steps.at(-1).assignments).toEqual([
       { target: '__destination.sortOrder', expr: '["host", "account"]' },

@@ -2,25 +2,11 @@
 //! `plan::output::run_to_json`. No parser step: per-row variation comes
 //! from the reserved `__source.offset` slot, seeded directly.
 
-use smeltr::core::batch::Batch;
-
-use smeltr::core::column::Column;
-use smeltr::core::column::DataType;
 use smeltr::core::error::ExceptionKind;
 use smeltr::plan::config::{FunctionKind, Step};
 
-use smeltr::plan::fields::SourceMeta;
-
 use crate::harness;
 use harness::*;
-
-/// Seed the reserved `__source.offset` slot with per-row values. Stands in for
-/// varying input a real parser would eventually supply.
-fn seed_offset(env: &mut Env, batch: &mut Batch, vals: &[i64]) {
-    let mut c = Column::alloc(&mut env.pool, &DataType::I64, vals.len());
-    c.i64_mut().unwrap().values.copy_from_slice(vals);
-    batch.put(slot_of(SourceMeta::KAFKA, "__source.offset"), c, &mut env.pool);
-}
 
 fn json(bytes: &[u8]) -> &str {
     std::str::from_utf8(bytes).unwrap()
@@ -39,14 +25,10 @@ fn a_pipeline_with_no_functions_outputs_the_raw_input_unchanged() {
     // silently swallow its input.
     let plan = compile_ok(vec![]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 2, 0);
-    seed_raw(&mut env, &mut b, &["hello world", "{\"a\":1}"]);
-
-    let rows = env.run(&plan, &mut b);
+    let rows = env.run_seeded(&plan, 2, |env, b| seed_raw(env, b, &["hello world", "{\"a\":1}"]));
     assert_eq!(rows.len(), 2);
     assert_eq!(json(&rows[0]), r#"{"_raw":"hello world"}"#);
     assert_eq!(json(&rows[1]), r#"{"_raw":"{\"a\":1}"}"#);
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -56,12 +38,8 @@ fn a_parser_or_eval_pipeline_still_carries_raw() {
     // silently consumed on the pipeline's behalf.
     let plan = compile_ok(vec![code(0, "x = 1;")]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_raw(&mut env, &mut b, &["hello world"]);
-
-    let rows = env.run(&plan, &mut b);
+    let rows = env.run_seeded(&plan, 1, |env, b| seed_raw(env, b, &["hello world"]));
     assert_eq!(json(&rows[0]), r#"{"_raw":"hello world","x":1}"#);
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -71,12 +49,8 @@ fn raw_null_clears_it_like_any_other_field() {
     // _raw" mechanism.
     let plan = compile_ok(vec![code(0, "x = 1;"), code(1, "_raw = null;")]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_raw(&mut env, &mut b, &["hello world"]);
-
-    let rows = env.run(&plan, &mut b);
+    let rows = env.run_seeded(&plan, 1, |env, b| seed_raw(env, b, &["hello world"]));
     assert_eq!(json(&rows[0]), r#"{"x":1}"#);
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -86,15 +60,11 @@ fn varying_input_drives_varying_output() {
         code(1, r#"severity = status >= 400 ? "high" : "low";"#),
     ]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 3, 0);
-    seed_offset(&mut env, &mut b, &[200, 500, 404]);
-
-    let rows = env.run(&plan, &mut b);
+    let rows = env.run_seeded(&plan, 3, |env, b| seed_offset(env, b, &[200, 500, 404]));
     assert_eq!(rows.len(), 3);
     assert_eq!(json(&rows[0]), r#"{"severity":"low","status":200}"#);
     assert_eq!(json(&rows[1]), r#"{"severity":"high","status":500}"#);
     assert_eq!(json(&rows[2]), r#"{"severity":"high","status":404}"#);
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -104,25 +74,19 @@ fn dropped_rows_are_excluded_and_order_is_preserved() {
         code(1, "if (status >= 400) drop()"),
     ]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 5, 0);
-    seed_offset(&mut env, &mut b, &[200, 500, 201, 404, 250]);
-
-    let rows = env.run(&plan, &mut b);
+    let rows = env.run_seeded(&plan, 5, |env, b| seed_offset(env, b, &[200, 500, 201, 404, 250]));
     assert_eq!(rows.len(), 3, "only the < 400 rows survive");
     assert_eq!(json(&rows[0]), r#"{"status":200}"#);
     assert_eq!(json(&rows[1]), r#"{"status":201}"#);
     assert_eq!(json(&rows[2]), r#"{"status":250}"#);
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
 fn everything_dropped_yields_no_output_rows() {
     let plan = compile_ok(vec![code(0, "x = 1;"), code(1, "if (x == 1) drop()")]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 4, 0);
-    let rows = env.run(&plan, &mut b);
+    let rows = env.run_seeded(&plan, 4, |_, _| {});
     assert!(rows.is_empty());
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -132,10 +96,8 @@ fn rename_survives_to_the_serialized_output() {
         code(1, "move(srcip, source.ip)"),
     ]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    let rows = env.run(&plan, &mut b);
+    let rows = env.run_seeded(&plan, 1, |_, _| {});
     assert_eq!(json(&rows[0]), r#"{"source":{"ip":"10.0.0.1"}}"#);
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -149,13 +111,9 @@ fn conditional_branches_produce_the_right_value_per_row() {
         ),
     ]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 2, 0);
-    seed_offset(&mut env, &mut b, &[500, 200]);
-
-    let rows = env.run(&plan, &mut b);
+    let rows = env.run_seeded(&plan, 2, |env, b| seed_offset(env, b, &[500, 200]));
     assert_eq!(json(&rows[0]), r#"{"severity":"high","status":500}"#);
     assert_eq!(json(&rows[1]), r#"{"severity":"low","status":200}"#);
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -174,27 +132,19 @@ fn a_nested_else_runs_only_where_its_outer_branch_does() {
         ),
     ]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 3, 0);
-    seed_offset(&mut env, &mut b, &[500, 200, 50]);
-
-    let rows = env.run(&plan, &mut b);
+    let rows = env.run_seeded(&plan, 3, |env, b| seed_offset(env, b, &[500, 200, 50]));
     assert_eq!(json(&rows[0]), r#"{"inner":"high","status":500}"#);
     assert_eq!(json(&rows[1]), r#"{"inner":"low","status":200}"#);
     assert_eq!(json(&rows[2]), r#"{"outer":"none","status":50}"#);
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
 fn a_null_condition_keeps_the_prior_value_of_what_its_branch_assigns() {
     let plan = compile_ok(vec![n_null_on_offset_zero(), code(1, r#"if (n > 0) { y = "then"; }"#)]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 2, 0);
-    seed_offset(&mut env, &mut b, &[0, 7]);
-
-    let rows = env.run(&plan, &mut b);
+    let rows = env.run_seeded(&plan, 2, |env, b| seed_offset(env, b, &[0, 7]));
     assert_eq!(json(&rows[0]), r#"{"y":"prior"}"#);
     assert_eq!(json(&rows[1]), r#"{"n":7,"y":"then"}"#);
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -210,26 +160,18 @@ fn a_filter_null_on_a_row_keeps_the_prior_value_of_what_its_step_assigns() {
     }
     let plan = compile_ok(vec![n_null_on_offset_zero(), filtered]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 2, 0);
-    seed_offset(&mut env, &mut b, &[0, 7]);
-
-    let rows = env.run(&plan, &mut b);
+    let rows = env.run_seeded(&plan, 2, |env, b| seed_offset(env, b, &[0, 7]));
     assert_eq!(json(&rows[0]), r#"{"y":"prior"}"#);
     assert_eq!(json(&rows[1]), r#"{"n":7,"y":"filtered"}"#);
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
 fn a_drop_under_a_null_condition_keeps_the_row() {
     let plan = compile_ok(vec![n_null_on_offset_zero(), code(1, "if (n > 0) drop()")]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 2, 0);
-    seed_offset(&mut env, &mut b, &[0, 7]);
-
-    let rows = env.run(&plan, &mut b);
+    let rows = env.run_seeded(&plan, 2, |env, b| seed_offset(env, b, &[0, 7]));
     assert_eq!(rows.len(), 1, "the row with a true condition drops");
     assert_eq!(json(&rows[0]), r#"{"y":"prior"}"#);
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -240,13 +182,9 @@ fn an_if_else_under_a_null_outer_condition_runs_neither_branch() {
         code(2, r#"if (n > 0) { if (b) { z = 1; } else { y = "else"; } }"#),
     ]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 2, 0);
-    seed_offset(&mut env, &mut b, &[0, 7]);
-
-    let rows = env.run(&plan, &mut b);
+    let rows = env.run_seeded(&plan, 2, |env, b| seed_offset(env, b, &[0, 7]));
     assert_eq!(json(&rows[0]), r#"{"b":true,"y":"prior","z":0}"#);
     assert_eq!(json(&rows[1]), r#"{"b":true,"n":7,"y":"prior","z":1}"#);
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -257,13 +195,9 @@ fn an_if_else_whose_own_condition_is_null_runs_its_else() {
         code(2, r#"if (true) { if (n > 0) { z = 1; } else { y = "else"; } }"#),
     ]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 2, 0);
-    seed_offset(&mut env, &mut b, &[0, 7]);
-
-    let rows = env.run(&plan, &mut b);
+    let rows = env.run_seeded(&plan, 2, |env, b| seed_offset(env, b, &[0, 7]));
     assert_eq!(json(&rows[0]), r#"{"y":"else","z":0}"#);
     assert_eq!(json(&rows[1]), r#"{"n":7,"y":"prior","z":1}"#);
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -275,13 +209,9 @@ fn null_fields_are_omitted_end_to_end() {
         code(1, r#"note: str = null; if (status >= 400) { note = "error"; }"#),
     ]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 2, 0);
-    seed_offset(&mut env, &mut b, &[500, 200]);
-
-    let rows = env.run(&plan, &mut b);
+    let rows = env.run_seeded(&plan, 2, |env, b| seed_offset(env, b, &[500, 200]));
     assert_eq!(json(&rows[0]), r#"{"note":"error","status":500}"#);
     assert_eq!(json(&rows[1]), r#"{"status":200}"#, "note omitted, not null");
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -300,17 +230,13 @@ fn the_conditional_source_split_resolves_correctly_end_to_end() {
     assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
 
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 2, 0);
-    seed_offset(&mut env, &mut b, &[50, 150]);
-
-    let rows = env.run(&plan, &mut b);
+    let rows = env.run_seeded(&plan, 2, |env, b| seed_offset(env, b, &[50, 150]));
     // "status" is never nulled out or shadowed, so it's live and non-null
     // like any other field -- "every non-null field gets serialized, full
     // stop" (design doc) applies to it exactly the same as to "source.ip"/
     // "source.address".
     assert_eq!(json(&rows[0]), r#"{"source":{"ip":"192.168.1.1"},"status":50}"#);
     assert_eq!(json(&rows[1]), r#"{"source":{"address":"2001:db8::1"},"status":150}"#);
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -320,13 +246,9 @@ fn reserved_control_fields_never_appear_in_output() {
     // ordinarily present -- see `a_parser_or_eval_pipeline_still_carries_raw`).
     let plan = compile_ok(vec![code(0, "x = 1;"), code(1, "if (false) drop()")]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[42]);
-
-    let rows = env.run(&plan, &mut b);
+    let rows = env.run_seeded(&plan, 1, |env, b| seed_offset(env, b, &[42]));
     let text = json(&rows[0]);
     assert!(!text.contains("__source.offset"), "{text} leaked __source.offset");
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -338,11 +260,8 @@ fn a_larger_batch_round_trips_row_for_row() {
     ]);
     let mut env = Env::new();
     let n = 500;
-    let mut b = Batch::new(&plan.slot_layout, n, 0);
     let vals: Vec<i64> = (0..n as i64).collect();
-    seed_offset(&mut env, &mut b, &vals);
-
-    let rows = env.run(&plan, &mut b);
+    let rows = env.run_seeded(&plan, n, |env, b| seed_offset(env, b, &vals));
     assert_eq!(rows.len(), n - 1, "row 0 is dropped by status == 0");
     assert_eq!(
         json(&rows[0]),
@@ -353,7 +272,6 @@ fn a_larger_batch_round_trips_row_for_row() {
         json(rows.last().unwrap()),
         format!(r#"{{"severity":"high","status":{}}}"#, n - 1)
     );
-    b.reclaim(&mut env.pool);
 }
 
 // ---------------------------------------------------------------------------
@@ -366,20 +284,10 @@ fn a_larger_batch_round_trips_row_for_row() {
 // the row is what the tests above are for.
 // ---------------------------------------------------------------------------
 
-fn value(bytes: &[u8]) -> serde_json::Value {
-    serde_json::from_slice(bytes).unwrap()
-}
-
 /// `body` over `__source.offset`, run against `offsets`, parsed.
 fn compute(body: &str, offsets: &[i64]) -> Vec<serde_json::Value> {
     let plan = compile_ok(vec![code(0, body)]);
-    let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, offsets.len(), 0);
-    seed_offset(&mut env, &mut b, offsets);
-    let rows = env.run(&plan, &mut b);
-    let out = rows.iter().map(|r| value(r)).collect();
-    b.reclaim(&mut env.pool);
-    out
+    Env::new().run_offsets(&plan, offsets)
 }
 
 #[test]
@@ -416,12 +324,9 @@ fn integer_division_yields_a_float() {
 fn a_concat_chain_flattens_and_still_computes() {
     let plan = compile_ok(vec![code(0, r#"joined = _raw + "-" + _raw + "!";"#)]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 2, 0);
-    seed_raw(&mut env, &mut b, &["a", "b"]);
-    let rows = env.run(&plan, &mut b);
-    assert_eq!(value(&rows[0])["joined"], "a-a!");
-    assert_eq!(value(&rows[1])["joined"], "b-b!");
-    b.reclaim(&mut env.pool);
+    let rows = env.run_raw(&plan, &["a", "b"]);
+    assert_eq!(rows[0]["joined"], "a-a!");
+    assert_eq!(rows[1]["joined"], "b-b!");
 }
 
 /// An `i64` sum that overflows is null on that row and marked `Overflow`;
@@ -434,10 +339,8 @@ fn overflow_is_null_on_its_row_and_the_expression_stays_i64() {
         "big = 9223372036854775807 - __source.offset; sum = big + 1 + 10;",
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 2, 0);
-    seed_offset(&mut env, &mut b, &[0, 100]);
-    let rows = env.run(&plan, &mut b);
-    let (first, second) = (value(&rows[0]), value(&rows[1]));
+    let rows = env.run_offsets(&plan, &[0, 100]);
+    let (first, second) = (&rows[0], &rows[1]);
     assert!(first.get("sum").is_none(), "the overflowed row is null: {first}");
     assert_eq!(second["sum"], 9223372036854775807i64 - 100 + 11);
     assert!(second["sum"].is_i64(), "the column stays i64: {second}");
@@ -449,7 +352,6 @@ fn overflow_is_null_on_its_row_and_the_expression_stays_i64() {
         .collect();
     assert_eq!(overflow.len(), 1, "{:?}", env.errors.entries());
     assert_eq!(overflow[0].row, 0);
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
