@@ -219,21 +219,21 @@ table.
 ## The deployed pointer
 
 What workers fetch is a pointer to one commit of `main`'s history, not `main`
-itself. Approving a change moves `main` and the pointer together. Rolling back
-moves only the pointer, to an earlier commit, and writes nothing: the fleet is
-then *held*, and stays held while `main` moves on, until somebody releases it by
-deploying `main`'s head or approves another change. A hold is a warning for as
-long as it lasts, naming who held the fleet, when, and how many commits on
-`main` it does not run, since a fleet that does not take what was deployed after
-it looks to everyone else like a deploy that failed. Every move of the pointer
-is a marker in a deploy log the leader keeps beside it, which is where who held
-it comes from.
+itself. Approving a change moves `main` and the pointer together, unless the
+fleet is held. Rolling back moves only the pointer, to an earlier commit, and
+writes nothing: the fleet is then *held*. It stays held while `main` moves on,
+even through an approval, until somebody releases it by deploying `main`'s head.
+A hold is a warning for as long as it lasts, naming who held the fleet, when,
+and how many commits on `main` it does not run, since a fleet that does not take
+what was deployed after it looks to everyone else like a deploy that failed.
+Every move of the pointer is a marker in a deploy log the leader keeps beside
+it, which is where who held it comes from.
 
 ```text
   approve ──► main and the pointer move together          not held
   roll back ──► the pointer moves back, main stays        held
-  main moves on ──► the pointer stays                     still held
-  release, or approve ──► the pointer moves to main       not held
+  approve while held ──► main moves, the pointer stays    still held
+  release ──► the pointer moves to main's head            not held
 ```
 
 ## Lifecycle

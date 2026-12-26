@@ -612,14 +612,13 @@ impl Registry {
 
     /// Reconcile the fact clock against `active`, everything a catalog entry currently reads as true. A key seen
     /// for the first time is stamped `now_ms`; one no longer present is forgotten -- so a fact that stops is a fact
-    /// this clock has no memory of, same as the warning it times (design doc, Control plane: "derived, never
-    /// stored"). Returns
-    /// every active key's start time, for `warnings::derive` to attach to the warning it becomes. The log names a
-    /// pipeline as `pipelines` does.
+    /// this clock has no memory of, same as the warning it times, which is never stored (design doc, Control plane).
+    /// Returns every active key's start time, for `warnings::derive` to attach to the warning it becomes. The log
+    /// names a pipeline as `pipelines` does.
     ///
-    /// Call this on every heartbeat, not only when a warning is read: a start time is only as accurate as how often
-    /// this runs, and nothing else ticks this clock (design doc, Control plane: "recomputed ... on every
-    /// heartbeat").
+    /// `warnings::catalog` calls this each time the warnings are read, and once every heartbeat interval from
+    /// `housekeeping::run`. A start time is only as accurate as how often this runs, and nothing else ticks this
+    /// clock.
     pub(crate) fn observe_facts(
         &self,
         active: &HashSet<FactKey>,
