@@ -483,14 +483,14 @@ impl Panics {
     }
 }
 
-/// The bytes of the records a receiver of type `kind` reading `format` took, or an error naming the first not recorded
-/// as sent to one from `remote`.
-pub fn read_back(records: &[SourceRecord], kind: &str, format: &str, remote: &str) -> Result<Vec<Vec<u8>>, String> {
-    let objects = SourceMeta::of_kind(kind).unwrap().objects(records, Some(format));
+/// The bytes of the records a socket or HTTP receiver took, or an error naming the first not recorded as sent from
+/// `remote`.
+pub fn read_back(records: &[SourceRecord], remote: &str) -> Result<Vec<Vec<u8>>, String> {
+    // An HTTP receiver's records have the same `__source` fields.
+    let objects = SourceMeta::SOCKET_RECEIVER.objects(records, None);
     (records.iter().zip(objects))
         .map(|(r, object)| {
-            let text = |key: &str| object.get(key).and_then(Value::as_str).map(str::to_string);
-            if text("remote").as_deref() != Some(remote) || text("type").as_deref() != Some(kind) {
+            if object.get("remote").and_then(Value::as_str) != Some(remote) {
                 return Err(format!("a record filed as from another: {object:?}"));
             }
             Ok(r.bytes().unwrap().to_vec())

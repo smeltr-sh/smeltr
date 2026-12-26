@@ -699,7 +699,7 @@ fn every_setting_answers_random_requests_and_cuts_their_records() {
         let answers =
             receiver::take_while_sending(&mut source, sender, after_delivery, Duration::from_secs(60), |batch| {
                 check_decoded(batch, &meta, settings.encoding)?;
-                records.extend(receiver::read_back(batch, "httpReceiver", "http", &remote)?);
+                records.extend(receiver::read_back(batch, &remote)?);
                 Ok(())
             })?;
 
@@ -878,7 +878,7 @@ fn live_fluent_bit_delivers_every_line_once_under_random_configurations() {
         let read = |batch: &[SourceRecord]| {
             check_decoded(batch, &meta, settings.encoding)?;
             let mut lines = Vec::new();
-            for record in receiver::read_back(batch, "httpReceiver", "http", &remote)? {
+            for record in receiver::read_back(batch, &remote)? {
                 lines.extend(lines_of(&record)?);
             }
             Ok(lines)

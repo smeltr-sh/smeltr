@@ -503,10 +503,7 @@ fn every_framing_takes_each_frame_once_however_it_is_written() {
             Duration::from_millis(200),
             deadline,
             |batch| {
-                records.extend(
-                    receiver::read_back(batch, "socketReceiver", "raw", &remote)
-                        .map_err(|why| format!("{what}: {why}"))?,
-                );
+                records.extend(receiver::read_back(batch, &remote).map_err(|why| format!("{what}: {why}"))?);
                 Ok(records.len() >= expected.len())
             },
         )?;
@@ -1019,10 +1016,7 @@ fn live_misbehaving_senders_never_get_a_record_invented_or_lost() {
             Duration::from_millis(1500),
             deadline,
             |batch| {
-                records.extend(
-                    receiver::read_back(batch, "socketReceiver", "raw", &remote)
-                        .map_err(|why| format!("{what}: {why}"))?,
-                );
+                records.extend(receiver::read_back(batch, &remote).map_err(|why| format!("{what}: {why}"))?);
                 panics.none().map_err(|why| format!("{what}: {why}"))?;
                 Ok(records.len() >= must.len() && report_path.exists())
             },

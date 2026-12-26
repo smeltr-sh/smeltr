@@ -660,10 +660,7 @@ fn every_setting_takes_each_message_once_however_it_is_framed() {
             Duration::from_millis(200),
             deadline,
             |batch| {
-                records.extend(
-                    receiver::read_back(batch, "socketReceiver", "syslog", &remote)
-                        .map_err(|why| format!("{what}: {why}"))?,
-                );
+                records.extend(receiver::read_back(batch, &remote).map_err(|why| format!("{what}: {why}"))?);
                 Ok(records.len() >= expected.len())
             },
         )?;
@@ -915,7 +912,7 @@ fn live_senders_deliver_every_line_once_under_random_configurations() {
         let real = RealSender::start(&format!("syslog-fuzz-{seed}"), &pki, &log, &launch)?;
         let remote = settings.connect.ip().to_string();
         let read = |batch: &[SourceRecord]| {
-            (receiver::read_back(batch, "socketReceiver", "syslog", &remote)?.iter())
+            (receiver::read_back(batch, &remote)?.iter())
                 .map(|record| line_of(record, sender.keeps_newline()))
                 .collect()
         };
