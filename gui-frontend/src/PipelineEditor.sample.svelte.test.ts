@@ -6,6 +6,7 @@ import PipelineEditor from './PipelineEditor.svelte';
 import { RECOMPUTE_MS } from './FindBox.svelte';
 import { setBranch, setScope, SHARED_SCOPE } from './api';
 import { dropAll } from './edits';
+import { editorAnswer, NO_CONNECTIONS } from './editorAnswers';
 import { load, signedOut } from './session';
 import { saveExpanded } from './StepEditor.svelte';
 
@@ -70,14 +71,7 @@ beforeEach(async () => {
       const pipeline = /^\/api\/areas\/shared\/pipelines\/([^/]+)$/.exec(path)?.[1];
       const sample = /^\/api\/areas\/shared\/samples\/([^/]+)$/.exec(path)?.[1];
       let answer: unknown;
-      if (path === '/api/auth/session') {
-        answer = {
-          authenticated: true,
-          administrator: true,
-          mustChangePassword: false,
-          access: { administrator: true, areas: {} },
-        };
-      } else if (pipeline) {
+      if (pipeline) {
         answer = { ok: true, pipeline: { id: pipeline, name: pipeline, steps: saved }, errors: [] };
       } else if (path === '/api/areas/shared/samples') {
         answer = {
@@ -114,23 +108,13 @@ beforeEach(async () => {
         };
       } else if (path === '/api/areas/shared/tests') {
         answer = { ok: true, tests: [], errors: [] };
-      } else if (path === '/api/worker-groups') {
-        answer = { ok: true, groups: [], errors: [] };
       } else if (path.endsWith('/connections')) {
-        answer = {
-          ok: true,
-          errors: [],
-          upstream: [],
-          downstream: [],
-          groups: [],
-          drawnIn: [],
-          iceberg,
-          delta,
-          partitionedBy,
-          dataStreams,
-        };
+        answer = { ...NO_CONNECTIONS, iceberg, delta, partitionedBy, dataStreams };
       } else {
-        answer = { ok: false, errors: [] };
+        answer = editorAnswer(path, { administrator: true, areas: {} }) ?? {
+          ok: false,
+          errors: [],
+        };
       }
       const body = JSON.stringify(answer);
       await gate(path, String(init?.body ?? ''));
