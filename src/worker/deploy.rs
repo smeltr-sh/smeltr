@@ -1064,6 +1064,14 @@ mod tests {
         stop_deployment(deployment);
     }
 
+    /// A source that nothing sends to, so that stopping the deployment does not wait for a delivery.
+    fn idle_source() -> String {
+        format!(
+            r#"{{"id":"m","type":"socketReceiver","framing":"syslog","port":{},"allowFrom":["127.0.0.1"]}}"#,
+            free_loopback().port()
+        )
+    }
+
     /// A destination that cannot be built leaves the rest of its deployment running, and is reported down with nothing
     /// sent to it.
     #[test]
@@ -1075,7 +1083,8 @@ mod tests {
             "destination-cannot-be-built",
             &format!(
                 r#"[{{"id":"in","type":"httpReceiver","port":{port},"tokens":{{"t":{{"secret":"t","version":1}}}}}},
-                    {{"id":"m","type":"metrics","bucketSeconds":3600}}]"#
+                    {}]"#,
+                idle_source()
             ),
             r#"[{"id":"r","source":"in","pipeline":"p","deliver":[{"to":["d"]}]},
                 {"id":"r2","source":"m","pipeline":"p","deliver":[{"to":["broken"]}]}]"#,
@@ -1123,10 +1132,7 @@ mod tests {
     fn a_destination_slow_to_open_does_not_hold_up_the_start() {
         let spec = unanswered(
             "destination-slow-to-open",
-            &format!(
-                r#"[{{"id":"m","type":"socketReceiver","framing":"syslog","port":{},"allowFrom":["127.0.0.1"]}}]"#,
-                free_loopback().port()
-            ),
+            &format!("[{}]", idle_source()),
             r#"[{"id":"r","source":"m","pipeline":"p","deliver":[{"to":["d"]}]}]"#,
         );
         let began = Instant::now();
@@ -1142,7 +1148,7 @@ mod tests {
     fn a_deployment_that_maintains_a_table_reports_the_memory_maintenance_has_and_holds() {
         let mut spec = unanswered(
             "maintenance-memory",
-            r#"[{"id":"m","type":"metrics","bucketSeconds":1}]"#,
+            &format!("[{}]", idle_source()),
             r#"[{"id":"r","source":"m","pipeline":"p","deliver":[{"to":["d"]}]}]"#,
         );
         write(

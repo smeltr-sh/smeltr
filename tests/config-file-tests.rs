@@ -3677,28 +3677,6 @@ fn an_s3_list_source_with_no_bucket_is_refused() {
 }
 
 #[test]
-fn an_s3_list_source_with_a_bucket_name_s3_would_not_give_is_refused() {
-    for bad in [
-        "s3://acme-logs",
-        "acme-logs/app",
-        "Acme-Logs",
-        "ab",
-        "-acme",
-        "acme.",
-        "acme_logs",
-    ] {
-        let e = refusal(&s3_list_config("").replace("acme-logs", bad));
-        assert!(e.contains("which is not a valid bucket name"), "{bad}: {e}");
-    }
-    for good in ["abc", "acme.logs-2", &"a".repeat(63)] {
-        let e = refusal(&s3_list_config("").replace("acme-logs", good));
-        assert!(e.is_empty(), "{good}: {e}");
-    }
-    let e = refusal(&s3_list_config("").replace("acme-logs", &"a".repeat(64)));
-    assert!(e.contains("which is not a valid bucket name"), "{e}");
-}
-
-#[test]
 fn an_s3_list_source_polling_every_0_seconds_is_refused() {
     let e = refusal(&s3_list_config(r#","pollIntervalSecs":0"#));
     assert!(e.contains("lists its bucket every 0 seconds"), "{e}");
@@ -3950,6 +3928,10 @@ fn a_gcs_list_source_with_no_bucket_is_refused() {
 /// and reads it without the spaces around it.
 #[test]
 fn each_cloud_holds_a_store_name_to_its_own_rule() {
+    /// 63 letters, the most S3 takes.
+    const LONGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    /// 64 letters.
+    const TOO_LONG: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     /// One cloud's store kinds, and the names its rule takes and refuses.
     struct Cloud {
         /// The listing source's kind and fields but its name.
@@ -3965,8 +3947,17 @@ fn each_cloud_holds_a_store_name_to_its_own_rule() {
             source: r#""type":"s3List""#,
             destination: r#""type":"s3""#,
             field: "bucket",
-            good: &["logs", "a.b-c", " logs "],
-            bad: &["s3://logs", "logs/in", "Logs", "ab", "logs_eu", "-logs"],
+            good: &["logs", "abc", "a.b-c", " logs ", LONGEST],
+            bad: &[
+                "s3://logs",
+                "logs/in",
+                "Logs",
+                "ab",
+                "logs_eu",
+                "-logs",
+                "logs.",
+                TOO_LONG,
+            ],
         },
         Cloud {
             source: r#""type":"gcsList""#,

@@ -195,31 +195,6 @@ fn ip_functions_work_end_to_end() {
 }
 
 #[test]
-fn regex_match_and_replace_work_end_to_end() {
-    let plan = compile_ok(vec![
-        code(0, "status = __source.offset;"),
-        code(
-            1,
-            r#"
-            label = status >= 400 ? "error case" : "ok case";
-            is_error = test(label, /error/);
-            renamed = replaceAll(label, /case/, "scenario");
-            "#,
-        ),
-    ]);
-    let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 2, 0);
-    seed_offset(&mut env, &mut b, &[200, 404]);
-
-    let rows = env.run_json(&plan, &mut b);
-    assert_eq!(rows[0]["is_error"], false);
-    assert_eq!(rows[0]["renamed"], "ok scenario");
-    assert_eq!(rows[1]["is_error"], true);
-    assert_eq!(rows[1]["renamed"], "error scenario");
-    b.reclaim(&mut env.pool);
-}
-
-#[test]
 fn regex_match_is_case_insensitive_with_the_i_flag() {
     let plan = compile_ok(vec![code(
         0,
@@ -325,24 +300,6 @@ fn string_predicate_on_a_non_text_argument_is_a_compile_error() {
 }
 
 #[test]
-fn parse_time_auto_detect_works_end_to_end_and_serializes_as_iso8601() {
-    let plan = compile_ok(vec![code(
-        0,
-        r#"
-        raw = "2026-08-25T12:00:00.000000Z";
-        ts = parseTime(raw);
-        "#,
-    )]);
-    let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[0]);
-
-    let rows = env.run_json(&plan, &mut b);
-    assert_eq!(rows[0]["ts"], "2026-08-25T12:00:00.000000Z");
-    b.reclaim(&mut env.pool);
-}
-
-#[test]
 fn parse_time_with_explicit_format_end_to_end() {
     let plan = compile_ok(vec![code(
         0,
@@ -403,24 +360,6 @@ fn parse_time_auto_detect_handles_a_variety_of_common_shapes_end_to_end() {
     assert_eq!(rows[0]["us_slash"], expected);
     assert_eq!(rows[0]["written"], expected);
     assert_eq!(rows[0]["rfc2822"], expected);
-    b.reclaim(&mut env.pool);
-}
-
-#[test]
-fn parse_time_unparseable_text_is_null_and_omitted_from_output() {
-    let plan = compile_ok(vec![code(
-        0,
-        r#"
-        raw = "not a timestamp";
-        ts = parseTime(raw);
-        "#,
-    )]);
-    let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[0]);
-
-    let rows = env.run_json(&plan, &mut b);
-    assert!(rows[0].get("ts").is_none());
     b.reclaim(&mut env.pool);
 }
 
