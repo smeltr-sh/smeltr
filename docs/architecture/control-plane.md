@@ -81,7 +81,7 @@ When running, the worker reports:
 - the metrics accumulated since the last acknowledged heartbeat;
 - the progress of every single-worker source assigned to it.
 
-Down, the leader says only what the leader alone knows, such as:
+The leader's answer carries only what it alone knows, such as:
 
 - every capture it still wants from this worker ([captures](captures.md));
 - the single-worker sources assigned to this worker;

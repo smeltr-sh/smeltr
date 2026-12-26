@@ -366,8 +366,8 @@ records into the group's pipelines.
 
 ### Who a receiver admits
 
-A receiver whose protocol carries a token admits a sender that passes either of
-these:
+A receiver whose protocol carries a token asks a sender for each of these that
+it names:
 
 - **A token.** The sender presents one of the receiver's tokens, each a
   credential like any other.
@@ -391,7 +391,8 @@ the receiver's request limit.
 
 **The health path needs no token**, and says only whether the receiver takes
 requests. A receiver that names trusted authorities admits no connection
-without a certificate that chains to them, the health path's included.
+without a certificate that chains to them or is one it names by fingerprint, the
+health path's included.
 
 **The syslog protocol and a socket receiver's protocols carry no token.** These
 receivers admit a sender by the networks it connects from and by its

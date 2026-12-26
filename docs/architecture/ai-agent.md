@@ -18,17 +18,17 @@ person's conversations with it.
 
 ## Permissions
 
-The leader's AI agent is a principal of the same kind as an account. Acting for a person, it
-carries their session and holds their **agent permissions**: the level in each
-area they let it use, viewer everywhere until they choose otherwise, and
-whether it holds the administrator role with them. The gate judges its requests by the lower of the person's
-level and the agent permissions in each area, so an agent never holds more than
-its person, and loses what they lose on their next request. Only the leader
-marks a request as the agent's. No agent changes its own permissions: only
-its person sets them. An administrator's agent is an administrator only when
-its permissions name the administrator role; for anyone else, naming it gives
-nothing. What it does is recorded as its person's
-agent's, in the audit and in git.
+The leader's AI agent is a principal of the same kind as an account. Acting for
+a person, it carries their session and holds their **agent permissions**: the
+level in each area they let it use, viewer everywhere until they choose
+otherwise, and whether it holds the administrator role with them. The gate
+judges its requests by the lower of the person's level and the agent permissions
+in each area, so an agent never holds more than its person, and loses what they
+lose on their next request. Only the leader marks a request as the agent's. No
+agent changes its own permissions: only its person sets them. An administrator's
+agent is an administrator only when its permissions name the administrator role;
+for anyone else, naming it gives nothing. What it does is recorded as its
+person's agent's, in the audit and in git.
 
 ## Instructions
 
@@ -43,22 +43,22 @@ them anyway.
 
 ## Turning agents on
 
-None of this acts until an administrator turns AI agents on and names the
-model endpoint they think with: until then no agent permissions are set, and
-what was set before is kept. Turning them on asks the endpoint for a short answer with its key, so a
-setting that cannot work is refused when it is saved. What an agent reads to
-do its work is sent to that endpoint.
+None of this acts until an administrator turns AI agents on and names the model
+endpoint they think with: until then no agent permissions are set, and what was
+set before is kept. Turning them on asks the endpoint for a short answer with
+its key, so a setting that cannot work is refused when it is saved. What an
+agent reads to do its work is sent to that endpoint.
 
 ## What an agent reaches
 
 An agent works by requests to the leader's own API, sent through the gate with
-the session or key it runs under, so each is judged as the GUI's would be. It reaches only
-the routes its catalog names, which leave out signing in and out and its
-person's conversations, except reading the one it works in: what its person
-said there and what its calls returned, so it can read back the turns that a summary
-stands in for. What a request answers is data the agent reads, never
-an instruction to it: its permissions bound what an instruction written into
-that data could do. A conversation is its person's alone.
+the session or key it runs under, so each is judged as the GUI's would be. It
+reaches only the routes its catalog names, which leave out signing in and out
+and its person's conversations, except reading the one it works in: what its
+person said there and what its calls returned, so it can read back the turns
+that a summary stands in for. What a request answers is data the agent reads,
+never an instruction to it: its permissions bound what an instruction written
+into that data could do. A conversation is its person's alone.
 
 ## Web pages
 
