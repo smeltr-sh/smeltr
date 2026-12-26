@@ -279,6 +279,12 @@
       width: 100%;
     }
 
+    /* What the docs panel covers takes no focus. The agent panel sits below the docs panel, uncovered, so it keeps
+       focus. */
+    :global(:has(> .docs-panel) > :not(.docs-panel, [aria-label='Agent'])) {
+      visibility: hidden;
+    }
+
     .docs-panel > :global(.divider) {
       display: none;
     }

@@ -221,6 +221,30 @@ test('the docs drag wider and narrower within limits, and keep their width', asy
   expect(await width()).toBe(800);
 });
 
+test('on a narrow window the docs hide the page or dialog they cover', async ({
+  admin,
+  leader,
+}) => {
+  await admin.setViewportSize({ width: 390, height: 844 });
+  await goto(admin, leader, '#/build/routes');
+  const branch = admin.getByRole('button', { name: /^Branch: / });
+  await admin.getByRole('button', { name: 'Docs', exact: true }).click();
+  await expect(panel(admin)).toBeVisible();
+  await expect(branch).toBeHidden();
+  await admin.keyboard.press('Escape');
+  await expect(branch).toBeVisible();
+
+  await admin.getByRole('button', { name: /Add source/ }).click();
+  const dialog = admin.getByRole('dialog');
+  const cancel = dialog.getByRole('button', { name: 'Cancel' });
+  await expect(cancel).toBeVisible();
+  await dialog.getByRole('link', { name: /docs/i }).first().click();
+  await expect(panel(admin)).toBeVisible();
+  await expect(cancel).toBeHidden();
+  await admin.keyboard.press('Escape');
+  await expect(cancel).toBeVisible();
+});
+
 test("a step's docs open from its header", async ({ admin, api, leader }) => {
   await api.put('/api/areas/shared/pipelines/orders?branch=work', {
     id: 'orders',

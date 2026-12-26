@@ -36,7 +36,9 @@ export async function screen(page: Page): Promise<'sign-in' | 'choose-password' 
   if (await page.getByRole('heading', { name: 'Sign in to smeltr' }).isVisible()) return 'sign-in';
   if (await page.getByRole('heading', { name: 'Choose your own password' }).isVisible())
     return 'choose-password';
-  if (await page.getByRole('navigation').first().isVisible()) return 'app';
+  // The docs hide the navigation where they cover a narrow window.
+  const docs = page.getByRole('complementary', { name: 'Docs' });
+  if (await page.getByRole('navigation').or(docs).first().isVisible()) return 'app';
   return 'other';
 }
 
