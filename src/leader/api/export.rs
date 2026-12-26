@@ -422,7 +422,7 @@ mod tests {
     #[test]
     fn an_export_is_a_bundle_holding_the_lookup_bytes_and_the_tests_samples() {
         let data = seeded("whole");
-        let (_, files) = exported(&data, "west", "audit", &query(), &BTreeSet::new()).unwrap();
+        let (_, files) = exported::<ANY>(&data, "west", "audit", &query(), &BTreeSet::new()).unwrap();
         let mut zip = Vec::new();
         zipped(&files, &mut zip).unwrap();
         let files = unzipped(zip);
@@ -449,7 +449,7 @@ mod tests {
         let data = seeded("left-out");
         let uri = r#"/?leftOut=[{"part":"test","id":"t1"}]"#.replace('"', "%22");
         let Query(q) = Query::<ExportQuery>::try_from_uri(&uri.parse().unwrap()).unwrap();
-        let (_, files) = exported(&data, "west", "audit", &q, &q.left_out().unwrap()).unwrap();
+        let (_, files) = exported::<ANY>(&data, "west", "audit", &q, &q.left_out::<ANY>().unwrap()).unwrap();
         assert!(files.contains_key("pipelines/audit.json") && files.contains_key("lookups/sites.csv"));
         assert!(
             !files
@@ -464,7 +464,7 @@ mod tests {
     #[test]
     fn a_pipeline_the_area_lacks_is_not_found() {
         let data = seeded("missing");
-        let refused = exported(&data, "west", "nope", &query(), &BTreeSet::new())
+        let refused: Refusal = exported(&data, "west", "nope", &query(), &BTreeSet::new())
             .err()
             .unwrap();
         assert!(refused.message().contains("no pipeline"), "{}", refused.message());
@@ -474,7 +474,7 @@ mod tests {
     #[test]
     fn the_contents_name_what_the_export_holds() {
         let data = seeded("contents");
-        let contents = contents_in(&data, "west", "audit", &query()).unwrap();
+        let contents = contents_in::<ANY>(&data, "west", "audit", &query()).unwrap();
         assert_eq!(
             contents.pipelines,
             [Named {

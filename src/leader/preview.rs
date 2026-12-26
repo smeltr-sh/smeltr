@@ -2467,7 +2467,7 @@ mod tests {
             text: text.into(),
             at,
         };
-        completions(&asked, &Default::default(), &[]).unwrap_or_else(|e| panic!("{:?}", e.errors))
+        completions(&asked, &Default::default(), &[]).unwrap_or_else(|e: Refusal| panic!("{:?}", e.errors))
     }
 
     fn method<'a>(answer: &'a Completions, name: &str) -> &'a plan::dot::Method {
@@ -2540,7 +2540,7 @@ mod tests {
                 text: text.into(),
                 destination: "both".into(),
             };
-            check_capture_filter(&asked, &Default::default()).unwrap_or_else(|e| panic!("{:?}", e.errors))
+            check_capture_filter(&asked, &Default::default()).unwrap_or_else(|e: Refusal| panic!("{:?}", e.errors))
         };
         let both = check("n > 1");
         assert_eq!((both.reads, both.skips.len()), (2, 0));
@@ -2566,7 +2566,7 @@ mod tests {
             dot: 4,
             at: DotAt::Source("nope".into()),
         };
-        assert!(completions(&asked, &Default::default(), &[]).is_err());
+        assert!(completions::<ANY>(&asked, &Default::default(), &[]).is_err());
     }
 
     /// An unroll copies none of a record's payload into the rows it makes: a large record, its bulk deleted, unrolls

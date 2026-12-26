@@ -588,7 +588,7 @@ mod tests {
     use axum::http::StatusCode;
 
     fn upload(data: &std::path::Path, bytes: &[u8], delimiter: u8) -> Result<super::Envelope<super::Upload>, Refusal> {
-        let writing = Writing::open_in(data, "work", None, "shared").unwrap();
+        let writing = Writing::open_in::<ANY>(data, "work", None, "shared").unwrap();
         let mut incoming = crate::lookup::store::Incoming::new(writing.repo()).unwrap();
         std::io::Write::write_all(&mut incoming, bytes).unwrap();
         super::save_lookup_file(
@@ -666,21 +666,21 @@ mod tests {
     #[test]
     fn a_lookup_file_a_later_commit_removed_is_read_at_one_that_holds_it() {
         let data = a_repo_holding("lookup-at", &[("lookups/a.csv", b"ip,host\n")]);
-        let held = Reading::open_in(&data, "work", "shared").unwrap().commit;
-        let writing = Writing::open_in(&data, "work", None, "shared").unwrap();
+        let held = Reading::open_in::<ANY>(&data, "work", "shared").unwrap().commit;
+        let writing = Writing::open_in::<ANY>(&data, "work", None, "shared").unwrap();
         let removed = git::FileEdit {
             path: "lookups/a.csv".to_string(),
             content: None,
         };
-        writing.commit(vec![removed], "remove", &Actor::system()).unwrap();
+        writing.commit::<ANY>(vec![removed], "remove", &Actor::system()).unwrap();
         let work = |at: Option<&str>| {
             let mut q = query("lookups/a.csv");
             q.read.at = at.map(str::to_string);
             q
         };
-        lookup_text_in(&data, config_file::SHARED_DIR, &work(None)).expect_err("gone at the tip");
+        lookup_text_in::<ANY>(&data, config_file::SHARED_DIR, &work(None)).expect_err("gone at the tip");
         assert_eq!(
-            lookup_text_in(&data, config_file::SHARED_DIR, &work(Some(&held)))
+            lookup_text_in::<ANY>(&data, config_file::SHARED_DIR, &work(Some(&held)))
                 .unwrap()
                 .map[..],
             *b"ip,host\n"
@@ -699,8 +699,8 @@ mod tests {
                 ("lookups/b.bin", b"\xff"),
             ],
         );
-        let commit = Reading::open_in(&data, "work", "shared").unwrap().commit;
-        let answer = |path| lookup_text_in(&data, config_file::SHARED_DIR, &query(path)).into_response();
+        let commit = Reading::open_in::<ANY>(&data, "work", "shared").unwrap().commit;
+        let answer = |path| lookup_text_in::<ANY>(&data, config_file::SHARED_DIR, &query(path)).into_response();
         let read = answer("lookups/a.csv");
         assert_eq!(read.status(), StatusCode::OK);
         let body = axum::body::to_bytes(read.into_body(), usize::MAX).await.unwrap();
@@ -723,13 +723,13 @@ mod tests {
             &[("lookups/a.csv", b"ip,host\n"), ("lookups/b.bin", b"\xff")],
         );
         assert_eq!(
-            lookup_text_in(&data, config_file::SHARED_DIR, &query("lookups/a.csv"))
+            lookup_text_in::<ANY>(&data, config_file::SHARED_DIR, &query("lookups/a.csv"))
                 .unwrap()
                 .map[..],
             *b"ip,host\n"
         );
         for refused in ["system.json", "lookups/../system.json", "/etc/passwd", "lookups/b.bin"] {
-            lookup_text_in(&data, config_file::SHARED_DIR, &query(refused)).expect_err(refused);
+            lookup_text_in::<ANY>(&data, config_file::SHARED_DIR, &query(refused)).expect_err(refused);
         }
         std::fs::remove_dir_all(&data).ok();
     }
@@ -748,7 +748,7 @@ mod tests {
                 file: query("lookups/city.mmdb"),
                 ip: ip.map(str::to_string),
             };
-            mmdb_info_in(&data, config_file::SHARED_DIR, &q).map(|info| serde_json::to_value(info).unwrap())
+            mmdb_info_in::<ANY>(&data, config_file::SHARED_DIR, &q).map(|info| serde_json::to_value(info).unwrap())
         };
         let started = std::time::Instant::now();
         let all = info(None).unwrap();
@@ -780,7 +780,7 @@ mod tests {
             ],
         );
         let columns = |path: &str, kind, delimiter: Option<&str>| {
-            columns_in(
+            columns_in::<ANY>(
                 &data,
                 config_file::SHARED_DIR,
                 &LookupColumnsQuery {
@@ -825,7 +825,7 @@ mod tests {
             serde_json::json!({ "id": "hosts", "type": "csv", "path": "", "delimiter": ";", "contents": contents });
         let edits = vec![serde_json::from_value(edit).unwrap()];
         save_lookup_tables(
-            Writing::open_in(data, "work", None, "shared").unwrap(),
+            Writing::open_in::<ANY>(data, "work", None, "shared").unwrap(),
             edits,
             &Actor::system(),
         )
@@ -838,7 +838,7 @@ mod tests {
         let data = a_repo("lookup-no-scope");
         let edit = serde_json::json!({ "id": "hosts", "type": "csv", "path": "", "delimiter": ";", "contents": "x" });
         // As `put_lookup_tables` answers it.
-        let refused = Writing::open_in(&data, "work", None, "../escaped")
+        let refused = Writing::open_in::<ANY>(&data, "work", None, "../escaped")
             .map_or_else(Save::refused, |writing| {
                 save_lookup_tables(writing, vec![serde_json::from_value(edit).unwrap()], &Actor::system())
             })
@@ -875,7 +875,7 @@ mod tests {
 
         let log = git::log(&git::repo_path(&data), "work", 10).unwrap();
         assert_eq!(log.len(), 3, "main's first commit, the seed, and this save");
-        let raw = Reading::open_in(&data, "work", "shared").unwrap().raw();
+        let raw = Reading::open_in::<ANY>(&data, "work", "shared").unwrap().raw();
         let path = raw.file.lookup_tables[0].source.file().unwrap();
         assert_eq!(&**path, "lookups/hosts.csv");
         for file in [
@@ -964,15 +964,15 @@ mod tests {
             table("a b", Some("ip;host\n")),
             table("b", Some("ip;host\n")),
         ];
-        let saved = save_lookup_tables(
-            Writing::open_in(&data, "work", None, "shared").unwrap(),
+        let saved = save_lookup_tables::<ANY>(
+            Writing::open_in::<ANY>(&data, "work", None, "shared").unwrap(),
             edits,
             &Actor::system(),
         )
         .unwrap();
         assert!(saved.succeeded(), "{saved:?}");
 
-        let raw = Reading::open_in(&data, "work", "shared").unwrap().raw();
+        let raw = Reading::open_in::<ANY>(&data, "work", "shared").unwrap().raw();
         let paths: Vec<_> = raw.file.lookup_tables.iter().filter_map(|t| t.source.file()).collect();
         assert_eq!(&**paths[0], "lookups/b.csv/rows.csv");
         assert!(paths[1].ends_with("-a_b.csv"), "{paths:?}");
@@ -1000,15 +1000,15 @@ mod tests {
             serde_json::from_value(other).unwrap(),
             serde_json::from_value(hosts).unwrap(),
         ];
-        let saved = save_lookup_tables(
-            Writing::open_in(&data, "work", None, "shared").unwrap(),
+        let saved = save_lookup_tables::<ANY>(
+            Writing::open_in::<ANY>(&data, "work", None, "shared").unwrap(),
             edits,
             &Actor::system(),
         )
         .unwrap();
         assert!(saved.succeeded(), "{saved:?}");
 
-        let raw = Reading::open_in(&data, "work", "shared").unwrap().raw();
+        let raw = Reading::open_in::<ANY>(&data, "work", "shared").unwrap().raw();
         let paths: Vec<_> = raw.file.lookup_tables.iter().filter_map(|t| t.source.file()).collect();
         assert_eq!(&**paths[0], "lookups/hosts.csv");
         assert!(paths[1].ends_with("-hosts.csv"), "{paths:?}");

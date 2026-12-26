@@ -955,10 +955,7 @@ async fn answer<const CODES: u16>(
         redirect_uri: redirect_uri(auth),
         settings,
     };
-    Ok(match refused {
-        Some(Refusal { status, errors, .. }) => Envelope::with(envelope::Settings { settings: shown }, status, errors),
-        None => Envelope::settings(shown),
-    })
+    Ok(Envelope::settings(shown).unless(refused))
 }
 
 /// `GET /api/settings/oidc`.

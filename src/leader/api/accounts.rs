@@ -812,14 +812,14 @@ mod tests {
     /// A duplicate username and a last-administrator refusal are both conflicts; a missing account is not.
     #[test]
     fn an_account_refusal_carries_the_status_that_describes_it() {
-        assert_eq!(Refusal::from(AccountError::UsernameTaken).status, StatusCode::CONFLICT);
+        assert_eq!(Refusal::<ANY>::from(AccountError::UsernameTaken).status, StatusCode::CONFLICT);
         assert_eq!(
-            Refusal::from(AccountError::LastAdministrator).status,
+            Refusal::<ANY>::from(AccountError::LastAdministrator).status,
             StatusCode::CONFLICT
         );
-        assert_eq!(Refusal::from(AccountError::NoSuchUser).status, StatusCode::NOT_FOUND);
+        assert_eq!(Refusal::<ANY>::from(AccountError::NoSuchUser).status, StatusCode::NOT_FOUND);
         assert_eq!(
-            Refusal::from(AccountError::WrongAuthSource).status,
+            Refusal::<ANY>::from(AccountError::WrongAuthSource).status,
             StatusCode::CONFLICT
         );
     }

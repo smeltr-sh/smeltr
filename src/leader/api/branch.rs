@@ -1425,7 +1425,7 @@ mod tests {
     /// A commit on `branch`, built from the commit it is based on, exactly as a real save lands one
     /// (`leader::git`'s own `save` test fixture).
     fn save(data: &Path, branch: &str, files: &[(&str, &[u8])], message: &str) -> String {
-        let repo = repo_at(data).unwrap();
+        let repo = repo_at::<ANY>(data).unwrap();
         let expected = git::branch_tip(&repo, branch);
         let parent = expected.clone().or_else(|| git::main_head(&repo)).unwrap();
         let edits: Vec<git::FileEdit> = files
@@ -1504,7 +1504,7 @@ mod tests {
             "q",
         );
 
-        let found = branch_findings(&data, "work").unwrap().findings;
+        let found = branch_findings::<ANY>(&data, "work").unwrap().findings;
         let pipelines: Vec<_> = found.iter().map(|f| (f.group.as_str(), f.pipeline.as_str())).collect();
         assert_eq!(pipelines, [("west", "q")], "main's own finding for p is left out");
     }
@@ -1548,7 +1548,7 @@ mod tests {
             "user and ip",
         );
 
-        let found = branch_findings(&data, "work").unwrap().findings;
+        let found = branch_findings::<ANY>(&data, "work").unwrap().findings;
         let messages: Vec<_> = found.iter().map(|f| f.message.as_str()).collect();
         assert_eq!(
             messages,
@@ -1563,7 +1563,7 @@ mod tests {
     fn two_source_additions_both_survive_bringing_current() {
         let data = temp_dir("two-sources");
         seed_main(&data, &["west"]);
-        let repo = repo_at(&data).unwrap();
+        let repo = repo_at::<ANY>(&data).unwrap();
         git::create_branch(&data, "work").unwrap();
         git::create_branch(&data, "work2").unwrap();
         let path = "groups/west/sources.json";
@@ -1574,7 +1574,7 @@ mod tests {
         git::deploy_change(&data, "work2", &Actor::system()).unwrap();
         let main = git::main_head(&repo);
 
-        let response = brought_current(&data, "work", &Actor::system(), None).unwrap();
+        let response = brought_current::<ANY>(&data, "work", &Actor::system(), None).unwrap();
         assert!(
             response.succeeded() && response.warning.is_none(),
             "{:?}",
@@ -1613,9 +1613,9 @@ mod tests {
         git::create_branch(&data, "work").unwrap();
         let work = save(&data, "work", &[(path, source("20").as_bytes())], "work");
         save(&data, "main", &[(path, source("30").as_bytes())], "main");
-        let repo = repo_at(&data).unwrap();
+        let repo = repo_at::<ANY>(&data).unwrap();
 
-        let response = brought_current(&data, "work", &Actor::system(), None).unwrap();
+        let response = brought_current::<ANY>(&data, "work", &Actor::system(), None).unwrap();
         assert!(!response.succeeded() && response.errors.is_empty());
         let conflicts = response.body.conflicts.expect("the conflicts");
         assert_eq!(git::branch_tip(&repo, "work"), Some(work), "nothing was written");
@@ -1626,7 +1626,7 @@ mod tests {
             "picks": [{"path": path, "id": "a", "side": "work"}],
         });
         let choices: git::Choices = serde_json::from_value(body).unwrap();
-        let response = brought_current(&data, "work", &Actor::system(), Some(&choices)).unwrap();
+        let response = brought_current::<ANY>(&data, "work", &Actor::system(), Some(&choices)).unwrap();
         assert!(response.succeeded(), "{:?}", response.errors);
         assert_eq!(git::ahead_behind(&repo, "work").unwrap().1, 0);
     }
@@ -1636,7 +1636,7 @@ mod tests {
     fn a_timeline_event_carries_the_fields_its_kind_has() {
         let data = temp_dir("timeline-json");
         seed_main(&data, &["west"]);
-        let repo = repo_at(&data).unwrap();
+        let repo = repo_at::<ANY>(&data).unwrap();
         let left_at = git::main_head(&repo);
         let commit = save(&data, "work", &[("groups/west/routes.json", b"[]")], "edit west");
         let ann = Actor::account("u-ann", "Ann");
@@ -1666,7 +1666,7 @@ mod tests {
     fn a_thread_reaches_the_timeline_with_its_anchor() {
         let data = temp_dir("timeline-thread-json");
         seed_main(&data, &["west"]);
-        let repo = repo_at(&data).unwrap();
+        let repo = repo_at::<ANY>(&data).unwrap();
         let head = save(&data, "work", &[("groups/west/routes.json", b"[]")], "edit west");
         let ann = Actor::account("u-ann", "Ann");
         git::open_change(&repo, "work", "Edit west", "", &ann).unwrap();
@@ -1721,7 +1721,7 @@ mod tests {
     fn a_verdict_carries_its_body_even_when_empty() {
         let data = temp_dir("timeline-verdict-json");
         seed_main(&data, &["west"]);
-        let repo = repo_at(&data).unwrap();
+        let repo = repo_at::<ANY>(&data).unwrap();
         save(&data, "work", &[("groups/west/routes.json", b"[]")], "edit west");
         let ann = Actor::account("u-ann", "Ann");
         let bob = Actor::account("u-bob", "Bob");
@@ -1767,7 +1767,7 @@ mod tests {
             "edit west and east",
         );
         assert_eq!(
-            scopes_touched(&data, "work").unwrap(),
+            scopes_touched::<ANY>(&data, "work").unwrap(),
             vec!["east".to_string(), "west".to_string()]
         );
     }
@@ -1780,7 +1780,7 @@ mod tests {
         seed_main(&data, &["west", "east"]);
         save(&data, "work", &[("shared/routes.json", b"[]")], "edit shared");
         assert_eq!(
-            scopes_touched(&data, "work").unwrap(),
+            scopes_touched::<ANY>(&data, "work").unwrap(),
             vec!["east".to_string(), "shared".to_string(), "west".to_string()]
         );
     }
@@ -1798,7 +1798,7 @@ mod tests {
             "edit shared and add south",
         );
         assert_eq!(
-            scopes_touched(&data, "work").unwrap(),
+            scopes_touched::<ANY>(&data, "work").unwrap(),
             vec!["shared".to_string(), "south".to_string(), "west".to_string()]
         );
     }
@@ -1818,12 +1818,12 @@ mod tests {
         save(&data, "work", &[("shared/routes.json", b"[]")], "edit shared");
         let shared_deployer = holding(&[("shared", Level::Deployer)]);
         assert_eq!(
-            lacking_in_change(&shared_deployer, &data, "work", Level::Deployer).unwrap(),
+            lacking_in_change::<ANY>(&shared_deployer, &data, "work", Level::Deployer).unwrap(),
             None
         );
         let west_deployer = holding(&[("west", Level::Deployer), ("east", Level::Deployer)]);
         assert!(
-            lacking_in_change(&west_deployer, &data, "work", Level::Deployer)
+            lacking_in_change::<ANY>(&west_deployer, &data, "work", Level::Deployer)
                 .unwrap()
                 .unwrap()
                 .contains("shared")
@@ -1841,14 +1841,14 @@ mod tests {
             "edit west and east",
         );
         let west_only = holding(&[("west", Level::Deployer), ("east", Level::Editor)]);
-        let lacking = lacking_in_change(&west_only, &data, "work", Level::Deployer)
+        let lacking = lacking_in_change::<ANY>(&west_only, &data, "work", Level::Deployer)
             .unwrap()
             .unwrap();
         assert!(lacking.contains("east"), "{lacking}");
         let both = holding(&[("west", Level::Deployer), ("east", Level::Deployer)]);
-        assert_eq!(lacking_in_change(&both, &data, "work", Level::Deployer).unwrap(), None);
+        assert_eq!(lacking_in_change::<ANY>(&both, &data, "work", Level::Deployer).unwrap(), None);
         assert_eq!(
-            lacking_in_change(&Access::Administrator, &data, "work", Level::Deployer).unwrap(),
+            lacking_in_change::<ANY>(&Access::Administrator, &data, "work", Level::Deployer).unwrap(),
             None
         );
     }
@@ -1859,7 +1859,7 @@ mod tests {
         seed_main(&data, &["west"]);
         save(&data, "work", &[("README.md", b"hi")], "outside every area");
         let everywhere = holding(&[("shared", Level::Deployer), ("west", Level::Deployer)]);
-        let lacking = lacking_in_change(&everywhere, &data, "work", Level::Deployer)
+        let lacking = lacking_in_change::<ANY>(&everywhere, &data, "work", Level::Deployer)
             .unwrap()
             .unwrap();
         assert!(lacking.contains("administrator"), "{lacking}");
@@ -1885,7 +1885,7 @@ mod tests {
 
     /// `main`'s head, deployed.
     fn deploy_head(data: &Path) -> String {
-        let head = git::main_head(&repo_at(data).unwrap()).unwrap();
+        let head = git::main_head(&repo_at::<ANY>(data).unwrap()).unwrap();
         git::deploy_commit(data, &head, &Actor::system()).unwrap();
         head
     }
@@ -1895,17 +1895,17 @@ mod tests {
     fn a_first_deploy_needs_deployer_in_every_area_the_commit_holds() {
         let data = temp_dir("lacking-fleet");
         seed_main(&data, &["west", "east"]);
-        let head = git::main_head(&repo_at(&data).unwrap()).unwrap();
+        let head = git::main_head(&repo_at::<ANY>(&data).unwrap()).unwrap();
         let most = holding(&[("shared", Level::Deployer), ("west", Level::Deployer)]);
-        let lacking = lacking_for_fleet(&most, &data, &head).unwrap().unwrap();
+        let lacking = lacking_for_fleet::<ANY>(&most, &data, &head).unwrap().unwrap();
         assert!(lacking.contains("east"), "{lacking}");
         let all = holding(&[
             ("shared", Level::Deployer),
             ("west", Level::Deployer),
             ("east", Level::Deployer),
         ]);
-        assert_eq!(lacking_for_fleet(&all, &data, &head).unwrap(), None);
-        assert_eq!(lacking_for_fleet(&Access::Administrator, &data, &head).unwrap(), None);
+        assert_eq!(lacking_for_fleet::<ANY>(&all, &data, &head).unwrap(), None);
+        assert_eq!(lacking_for_fleet::<ANY>(&Access::Administrator, &data, &head).unwrap(), None);
     }
 
     /// A rollback is judged by what it changes: a team can roll back a change to its own area, and cannot roll back
@@ -1919,13 +1919,13 @@ mod tests {
         deploy_head(&data);
         let west = holding(&[("west", Level::Deployer)]);
         let east = holding(&[("east", Level::Deployer)]);
-        assert_eq!(lacking_for_fleet(&west, &data, &target).unwrap(), None);
-        let lacking = lacking_for_fleet(&east, &data, &target).unwrap().unwrap();
+        assert_eq!(lacking_for_fleet::<ANY>(&west, &data, &target).unwrap(), None);
+        let lacking = lacking_for_fleet::<ANY>(&east, &data, &target).unwrap().unwrap();
         assert!(lacking.contains("west"), "{lacking}");
 
         save(&data, git::MAIN_BRANCH, &[("groups/east/x.json", b"1")], "east");
         deploy_head(&data);
-        let lacking = lacking_for_fleet(&west, &data, &target).unwrap().unwrap();
+        let lacking = lacking_for_fleet::<ANY>(&west, &data, &target).unwrap().unwrap();
         assert!(lacking.contains("east"), "{lacking}");
     }
 
@@ -1935,7 +1935,7 @@ mod tests {
     fn rolling_back_needs_deployer_in_the_groups_the_target_has() {
         let data = temp_dir("lacking-removed");
         seed_main(&data, &["west", "east"]);
-        let repo = repo_at(&data).unwrap();
+        let repo = repo_at::<ANY>(&data).unwrap();
         let target = git::main_head(&repo).unwrap();
         let removed = git::FileEdit {
             path: "groups/east/system.json".into(),
@@ -1953,7 +1953,7 @@ mod tests {
         .unwrap();
         deploy_head(&data);
         let west = holding(&[("shared", Level::Deployer), ("west", Level::Deployer)]);
-        let lacking = lacking_for_fleet(&west, &data, &target).unwrap().unwrap();
+        let lacking = lacking_for_fleet::<ANY>(&west, &data, &target).unwrap().unwrap();
         assert!(lacking.contains("east"), "{lacking}");
     }
 
@@ -1976,7 +1976,7 @@ mod tests {
             let refused = refused_to_change(lacking, &data, "work", Level::Editor);
             assert_eq!(status_of(refused), StatusCode::FORBIDDEN);
         }
-        assert!(refused_to_change(&editor, &data, "work", Level::Editor).is_ok());
+        assert!(refused_to_change::<ANY>(&editor, &data, "work", Level::Editor).is_ok());
 
         let west_only = holding(&[("west", Level::Editor)]);
         let hidden = refused_to_change(&west_only, &data, "work", Level::Editor);
@@ -1984,16 +1984,16 @@ mod tests {
         let missing = refused_to_change(&Access::Administrator, &data, "gone", Level::Editor);
         assert_eq!(status_of(missing), StatusCode::NOT_FOUND);
         assert_eq!(
-            seen(&west_only, &data, "work").unwrap_err(),
+            seen::<ANY>(&west_only, &data, "work").unwrap_err(),
             Refusal::not_found("there is no branch work")
         );
         assert_eq!(
-            seen(&editor, &data, "gone").unwrap_err(),
+            seen::<ANY>(&editor, &data, "gone").unwrap_err(),
             Refusal::not_found("there is no branch gone")
         );
         assert_eq!(
             git::delete_branch(&data, "gone", None).unwrap_err().to_string(),
-            seen(&editor, &data, "gone").unwrap_err().message(),
+            seen::<ANY>(&editor, &data, "gone").unwrap_err().message(),
             "a missing branch reads the same at every step"
         );
     }
@@ -2024,7 +2024,7 @@ mod tests {
                 "east",
             );
         }
-        let repo = repo_at(&data).unwrap();
+        let repo = repo_at::<ANY>(&data).unwrap();
         let west = holding(&[("west", Level::Viewer)]);
         let subjects = |limit| -> Vec<String> {
             seen_history(&repo, &west, limit)
@@ -2043,11 +2043,11 @@ mod tests {
     fn a_deploy_squashes_the_tip_it_judged() {
         let data = temp_dir("deploy-tip");
         seed_main(&data, &["west", "east"]);
-        let repo = repo_at(&data).unwrap();
+        let repo = repo_at::<ANY>(&data).unwrap();
         save(&data, "work", &[("groups/west/routes.json", b"[]")], "edit west");
         git::open_change(&repo, "work", "West", "", &Actor::system()).unwrap();
         let west = holding(&[("west", Level::Deployer), ("east", Level::Viewer)]);
-        let tip = judged_tip(&west, &data, "work").unwrap();
+        let tip = judged_tip::<ANY>(&west, &data, "work").unwrap();
         save(&data, "work", &[("groups/east/routes.json", b"[]")], "edit east");
         assert_eq!(status_of(judged_tip(&west, &data, "work")), StatusCode::FORBIDDEN);
 
@@ -2064,6 +2064,6 @@ mod tests {
         let data = temp_dir("no-touch");
         seed_main(&data, &["west"]);
         git::create_branch(&data, "work").unwrap();
-        assert!(scopes_touched(&data, "work").unwrap().is_empty());
+        assert!(scopes_touched::<ANY>(&data, "work").unwrap().is_empty());
     }
 }

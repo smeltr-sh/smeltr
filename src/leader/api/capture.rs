@@ -1092,7 +1092,7 @@ mod tests {
         assert_eq!(sample.source.as_deref(), Some("orders"));
         // The records the GUI reads are those a sample holds; a paste was sent by no worker.
         assert_eq!(
-            records_of(&captures, &own, "p1", &Had::default()).unwrap().body.table,
+            records_of::<ANY>(&captures, &own, "p1", &Had::default()).unwrap().body.table,
             pasted
         );
 
@@ -1155,14 +1155,14 @@ mod tests {
     #[test]
     fn a_capture_in_a_group_the_caller_does_not_view_answers_as_unknown() {
         let (captures, own, other) = payments_capture();
-        let unknown = status_of(&captures, &own, "no-such-id").err();
+        let unknown = status_of::<ANY>(&captures, &own, "no-such-id").err();
 
         assert_eq!(status_of(&captures, &other, "c1").err(), unknown);
         assert_eq!(
-            records_of(&captures, &other, "c1", &Had::default()).err(),
+            records_of::<ANY>(&captures, &other, "c1", &Had::default()).err(),
             records_of(&captures, &own, "no-such-id", &Had::default()).err()
         );
-        assert!(records_of(&captures, &own, "c1", &Had::default()).unwrap().succeeded());
+        assert!(records_of::<ANY>(&captures, &own, "c1", &Had::default()).unwrap().succeeded());
         assert_eq!(stop(&captures, &other, "c1").err(), unknown);
         assert!(
             !captures.status("c1").unwrap().stopped,
@@ -1170,21 +1170,21 @@ mod tests {
         );
         assert!(!discard(&captures, &other, "c1"));
         assert_eq!(
-            savable(&captures, &other, "c1").unwrap_err(),
+            savable::<ANY>(&captures, &other, "c1").unwrap_err(),
             savable(&captures, &own, "no-such-id").unwrap_err()
         );
         assert!(captures.status("c1").is_some(), "not discarded by the refused call");
 
-        assert!(status_of(&captures, &own, "c1").unwrap().succeeded());
+        assert!(status_of::<ANY>(&captures, &own, "c1").unwrap().succeeded());
         assert!(
-            savable(&captures, &own, "c1")
+            savable::<ANY>(&captures, &own, "c1")
                 .unwrap_err()
                 .message()
                 .contains("still running"),
             "its own group's viewer reaches the save's own checks"
         );
-        assert!(stop(&captures, &own, "c1").unwrap().body.capture.unwrap().stopped);
-        assert!(status_of(&captures, &Access::Administrator, "c1").unwrap().succeeded());
+        assert!(stop::<ANY>(&captures, &own, "c1").unwrap().body.capture.unwrap().stopped);
+        assert!(status_of::<ANY>(&captures, &Access::Administrator, "c1").unwrap().succeeded());
         assert!(discard(&captures, &own, "c1"));
         assert!(captures.status("c1").is_none());
     }
@@ -1214,9 +1214,9 @@ mod tests {
         let repo = git::repo_path(&data);
         git::init_bare_repo(&repo).unwrap();
         git::ensure_main_commit(&repo).unwrap();
-        let commit = api::config::Writing::open_in(&data, "work", None, "payments")
+        let commit = api::config::Writing::open_in::<ANY>(&data, "work", None, "payments")
             .unwrap()
-            .commit(
+            .commit::<ANY>(
                 vec![git::FileEdit {
                     path: "sources.json".to_string(),
                     content: Some(serde_json::to_vec(&[source]).unwrap()),

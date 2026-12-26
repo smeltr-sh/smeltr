@@ -433,12 +433,12 @@ mod tests {
 
     /// `path`, within `shared/`, set to `content` on `work`, or removed when that is `None`.
     fn edit_work(data: &Path, path: &str, content: Option<&[u8]>) {
-        let writing = Writing::open_in(data, "work", None, "shared").unwrap();
+        let writing = Writing::open_in::<ANY>(data, "work", None, "shared").unwrap();
         let edit = git::FileEdit {
             path: path.to_string(),
             content: content.map(<[u8]>::to_vec),
         };
-        writing.commit(vec![edit], "an edit", &Actor::system()).unwrap();
+        writing.commit::<ANY>(vec![edit], "an edit", &Actor::system()).unwrap();
     }
 
     fn undo_file_on_work(data: &Path, path: &str) -> Result<Envelope<Save>, Refusal> {

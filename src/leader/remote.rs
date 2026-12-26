@@ -2282,7 +2282,7 @@ mod tests {
         ));
         git::deploy_commit(data_dir(&repo), &held, &Actor::system()).unwrap();
 
-        let merged = approve(data_dir(&repo), &remote, "al/more", &Actor::system()).unwrap();
+        let merged = approve::<ANY>(data_dir(&repo), &remote, "al/more", &Actor::system()).unwrap();
         assert_eq!(git::main_head(&host.repo), Some(merged.clone()));
         assert_eq!(git::main_head(&repo), Some(merged.clone()));
         assert_eq!(git::deployed(&repo), Some(held));

@@ -1128,7 +1128,7 @@ mod tests {
                 pattern: pattern.to_string(),
             })
             .err()
-            .map(|refused| refused.message())
+            .map(|refused: Refusal| refused.message())
         };
         assert_eq!(verdict(r"([\r\n]+)\d{4}-"), None);
         assert!(
@@ -1303,7 +1303,7 @@ mod tests {
         seed_west_over_shared(&data, &group, &sample);
 
         // The editor sends only the group's own bundle.
-        let response = super::preview_on(
+        let response = super::preview_on::<ANY>(
             &data,
             "work",
             "west",
@@ -1343,7 +1343,7 @@ mod tests {
 
         // A group with no pipeline of its own does not preview one of shared's.
         assert!(
-            !super::preview_on(
+            !super::preview_on::<ANY>(
                 &data,
                 "work",
                 "west",
@@ -1397,7 +1397,7 @@ mod tests {
             };
             let answer =
                 super::completions_on(&data, "work", "west", asked, given).map(|c| serde_json::json!(c)["ty"].clone());
-            answer.map_err(|refusal| refusal.message())
+            answer.map_err(|refusal: Refusal| refusal.message())
         };
         assert_eq!(
             ask("enriched.", None, None),
@@ -1444,13 +1444,13 @@ mod tests {
         seed_west_over_shared(&data, &group, &sample);
         let check = |group: &crate::config_file::FileConfig, text: &str| {
             let mut config = serde_json::to_string(group).unwrap();
-            let (_, declared_at) = super::as_it_runs_on(&data, "work", "west", &mut config).unwrap();
+            let (_, declared_at) = super::as_it_runs_on::<ANY>(&data, "work", "west", &mut config).unwrap();
             let asked = CaptureFilterRequest {
                 config,
                 text: text.to_string(),
                 destination: "out".to_string(),
             };
-            let answer = check_capture_filter(&asked, &declared_at).unwrap_or_else(|e| panic!("{}", e.message()));
+            let answer = check_capture_filter(&asked, &declared_at).unwrap_or_else(|e: Refusal| panic!("{}", e.message()));
             serde_json::json!(answer)
         };
         assert_eq!(check(&group, "enriched")["reads"], 1);
@@ -1496,7 +1496,7 @@ mod tests {
             schemas: vec![],
             ..group
         };
-        let response = super::preview_on(
+        let response = super::preview_on::<ANY>(
             &data,
             "work",
             "west",
@@ -1556,7 +1556,7 @@ mod tests {
         seed_west_over_shared(&data, &group, &sample);
 
         // The editor sends only the group's own bundle.
-        let response = super::route_preview_on(
+        let response = super::route_preview_on::<ANY>(
             &data,
             "work",
             "west",
@@ -1602,10 +1602,10 @@ mod tests {
             id: "c1".to_string(),
             ..sample.clone()
         };
-        let captured = super::route_preview_on(&data, "work", "west", request(None), Some(held.clone())).unwrap();
+        let captured = super::route_preview_on::<ANY>(&data, "work", "west", request(None), Some(held.clone())).unwrap();
         assert_eq!(captured.route_ids, vec!["audit-orders"]);
         assert_eq!(captured.rows[0].through.len(), 1, "the held capture was routed");
-        assert!(super::route_preview_on(&data, "work", "west", request(None), None).is_err());
+        assert!(super::route_preview_on::<ANY>(&data, "work", "west", request(None), None).is_err());
         // Records that name no source, as a capture at a destination holds, route from the source the request names;
         // records that name one keep it.
         let sourceless = config_file::SampleDto {
@@ -1613,16 +1613,16 @@ mod tests {
             ..held.clone()
         };
         assert!(
-            super::route_preview_on(&data, "work", "west", request(None), Some(sourceless.clone())).is_err(),
+            super::route_preview_on::<ANY>(&data, "work", "west", request(None), Some(sourceless.clone())).is_err(),
             "with no source anywhere, routing has nothing to select on"
         );
-        let named = super::route_preview_on(&data, "work", "west", request(Some("orders")), Some(sourceless)).unwrap();
+        let named = super::route_preview_on::<ANY>(&data, "work", "west", request(Some("orders")), Some(sourceless)).unwrap();
         assert_eq!(
             named.rows[0].through.len(),
             1,
             "routed from the source the request names"
         );
-        let kept = super::route_preview_on(&data, "work", "west", request(Some("elsewhere")), Some(held)).unwrap();
+        let kept = super::route_preview_on::<ANY>(&data, "work", "west", request(Some("elsewhere")), Some(held)).unwrap();
         assert_eq!(kept.rows[0].through.len(), 1, "the sample's own source wins");
         std::fs::remove_dir_all(&data).ok();
     }
@@ -1664,7 +1664,7 @@ mod tests {
         let at = config_file::BundleAt::Dir(std::path::PathBuf::from("."));
         let declared_at = super::single_origin_declared_at(config, &at);
 
-        let response = super::run_route_preview(config, sample, declared_at).unwrap();
+        let response = super::run_route_preview::<ANY>(config, sample, declared_at).unwrap();
 
         assert!(
             response.succeeded(),

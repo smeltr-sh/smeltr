@@ -181,7 +181,7 @@ fn list_groups_in(
     };
     listed(&repo_at(data_dir)?, &q, store)
         .map(|(groups, _)| groups)
-        .map_err(|e| e.message())
+        .map_err(|e: Refusal| e.message())
 }
 
 /// The groups `q` asks for, and the commit they were read at: the deployed commit's, or the branch's. With nothing
@@ -713,7 +713,7 @@ mod tests {
     fn a_new_group_is_given_the_first_default_hue() {
         let data = temp_dir("hue-first");
         let store = test_store("hue-first");
-        create_group_in(&data, "work", None, request("west", "West"), &store, &Actor::system()).unwrap();
+        create_group_in::<ANY>(&data, "work", None, request("west", "West"), &store, &Actor::system()).unwrap();
         assert_eq!(hue_of(&data, "work", "west", &store), Some(DEFAULT_HUES[0]));
     }
 
@@ -724,7 +724,7 @@ mod tests {
         let store = test_store("hue-distinct");
         let ids: Vec<String> = (0..DEFAULT_HUES.len()).map(|i| format!("group-{i}")).collect();
         for id in &ids {
-            create_group_in(&data, "work", None, request(id, id), &store, &Actor::system()).unwrap();
+            create_group_in::<ANY>(&data, "work", None, request(id, id), &store, &Actor::system()).unwrap();
         }
         let hues: BTreeSet<u16> = ids.iter().filter_map(|id| hue_of(&data, "work", id, &store)).collect();
         assert_eq!(
@@ -748,7 +748,7 @@ mod tests {
     fn a_hue_an_admin_chose_is_kept_whatever_it_is() {
         let data = temp_dir("hue-chosen");
         let store = test_store("hue-chosen");
-        create_group_in(
+        create_group_in::<ANY>(
             &data,
             "work",
             None,
@@ -864,7 +864,7 @@ mod tests {
         )
         .unwrap();
 
-        update_group_in(&data, "work", None, "west", update("West Renamed"), &Actor::system()).unwrap();
+        update_group_in::<ANY>(&data, "work", None, "west", update("West Renamed"), &Actor::system()).unwrap();
 
         let head = git::branch_tip(&repo, "work").unwrap();
         let after = group_manifest_at(&repo, &head, "west").expect("the manifest is still readable");
@@ -947,7 +947,7 @@ mod tests {
             branch: None,
             deployed: true,
         };
-        let (groups, commit) = listed(&repo, &q, &store).unwrap();
+        let (groups, commit) = listed::<ANY>(&repo, &q, &store).unwrap();
         assert_eq!(commit.as_deref(), Some(parent.as_str()));
         assert_eq!(groups.len(), 1);
         assert_eq!(
@@ -964,7 +964,7 @@ mod tests {
     fn creating_a_group_writes_its_manifest_and_it_lists_as_pending() {
         let data = temp_dir("create-lists-pending");
         let store = test_store("create-lists-pending");
-        let response = create_group_in(&data, "work", None, request("west", "West"), &store, &Actor::system()).unwrap();
+        let response = create_group_in::<ANY>(&data, "work", None, request("west", "West"), &store, &Actor::system()).unwrap();
         assert!(response.succeeded(), "{:?}", response.errors);
 
         let groups = list_groups_in(&data, "work", &store).unwrap();
@@ -978,10 +978,10 @@ mod tests {
     fn a_second_create_with_the_same_id_is_refused() {
         let data = temp_dir("create-twice");
         let store = test_store("create-twice");
-        let first = create_group_in(&data, "work", None, request("west", "West"), &store, &Actor::system()).unwrap();
+        let first = create_group_in::<ANY>(&data, "work", None, request("west", "West"), &store, &Actor::system()).unwrap();
         assert!(first.succeeded());
 
-        let second = create_group_in(
+        let second: Refusal = create_group_in(
             &data,
             "work",
             None,
@@ -1003,7 +1003,7 @@ mod tests {
         let store = test_store("create-unsafe-id");
         for id in ["../../ESCAPED", "a/b", ".hidden"] {
             assert!(
-                create_group_in(&data, "work", None, request(id, "Bad"), &store, &Actor::system()).is_err(),
+                create_group_in::<ANY>(&data, "work", None, request(id, "Bad"), &store, &Actor::system()).is_err(),
                 "group id {id:?} must be refused"
             );
         }
@@ -1018,18 +1018,18 @@ mod tests {
 
         for blank in ["", "   "] {
             assert!(
-                create_group_in(&data, "work", None, request("west", blank), &store, &Actor::system()).is_err(),
+                create_group_in::<ANY>(&data, "work", None, request("west", blank), &store, &Actor::system()).is_err(),
                 "name {blank:?} must be refused"
             );
         }
 
         assert!(
-            create_group_in(&data, "work", None, request("west", "West"), &store, &Actor::system())
+            create_group_in::<ANY>(&data, "work", None, request("west", "West"), &store, &Actor::system())
                 .unwrap()
                 .succeeded()
         );
         assert!(
-            update_group_in(&data, "work", None, "west", update("  "), &Actor::system()).is_err(),
+            update_group_in::<ANY>(&data, "work", None, "west", update("  "), &Actor::system()).is_err(),
             "a rename to blank is refused"
         );
 
@@ -1061,7 +1061,7 @@ mod tests {
         let store = test_store("renamed-on-branch");
         deploy_to_main(&data, "east", "East");
         assert!(
-            create_group_in(
+            create_group_in::<ANY>(
                 &data,
                 "work",
                 None,
@@ -1123,12 +1123,12 @@ mod tests {
         let data = temp_dir("delete-undeployed");
         let store = test_store("delete-undeployed");
         assert!(
-            create_group_in(&data, "work", None, request("west", "West"), &store, &Actor::system())
+            create_group_in::<ANY>(&data, "work", None, request("west", "West"), &store, &Actor::system())
                 .unwrap()
                 .succeeded()
         );
 
-        let deleted = delete_group_in(&data, "work", None, "west", &Actor::system()).unwrap();
+        let deleted = delete_group_in::<ANY>(&data, "work", None, "west", &Actor::system()).unwrap();
         assert!(deleted.succeeded(), "{:?}", deleted.errors);
 
         assert!(list_groups_in(&data, "work", &store).unwrap().is_empty());
@@ -1139,7 +1139,7 @@ mod tests {
         let data = temp_dir("delete-full-subtree");
         let store = test_store("delete-full-subtree");
         assert!(
-            create_group_in(&data, "work", None, request("west", "West"), &store, &Actor::system())
+            create_group_in::<ANY>(&data, "work", None, request("west", "West"), &store, &Actor::system())
                 .unwrap()
                 .succeeded()
         );
@@ -1163,7 +1163,7 @@ mod tests {
         )
         .unwrap();
 
-        let deleted = delete_group_in(&data, "work", None, "west", &Actor::system()).unwrap();
+        let deleted = delete_group_in::<ANY>(&data, "work", None, "west", &Actor::system()).unwrap();
         assert!(deleted.succeeded(), "{:?}", deleted.errors);
 
         let head = git::branch_tip(&repo, "work").unwrap();
@@ -1176,7 +1176,7 @@ mod tests {
     #[test]
     fn deleting_a_group_that_does_not_exist_is_refused() {
         let data = temp_dir("delete-missing");
-        assert!(delete_group_in(&data, "work", None, "nowhere", &Actor::system()).is_err());
+        assert!(delete_group_in::<ANY>(&data, "work", None, "nowhere", &Actor::system()).is_err());
     }
 
     /// `Writing::open_in` accepts `shared` as a scope -- it is a real subtree writes target -- so a delete has to
@@ -1185,7 +1185,7 @@ mod tests {
     #[test]
     fn deleting_the_shared_scope_is_refused() {
         let data = temp_dir("delete-shared");
-        assert!(delete_group_in(&data, "work", None, config_file::SHARED_DIR, &Actor::system()).is_err());
+        assert!(delete_group_in::<ANY>(&data, "work", None, config_file::SHARED_DIR, &Actor::system()).is_err());
     }
 
     /// `delete_group_in` and the branch-scoped listing together: a real delete of a deployed
@@ -1196,7 +1196,7 @@ mod tests {
         let store = test_store("delete-deployed");
         deploy_to_main(&data, "east", "East");
 
-        let deleted = delete_group_in(&data, "work", None, "east", &Actor::system()).unwrap();
+        let deleted = delete_group_in::<ANY>(&data, "work", None, "east", &Actor::system()).unwrap();
         assert!(deleted.succeeded(), "{:?}", deleted.errors);
 
         assert!(list_groups_in(&data, "work", &store).unwrap().is_empty());
@@ -1254,11 +1254,11 @@ mod tests {
             .collect();
         assert_eq!(ids, ["east"]);
         assert!(
-            create_group_in(&data, branch, None, request("east", "East"), &store, &Actor::system()).is_err(),
+            create_group_in::<ANY>(&data, branch, None, request("east", "East"), &store, &Actor::system()).is_err(),
             "an id whose directory holds a file was created again"
         );
 
-        let deleted = delete_group_in(&data, branch, None, "east", &Actor::system()).unwrap();
+        let deleted = delete_group_in::<ANY>(&data, branch, None, "east", &Actor::system()).unwrap();
         assert!(deleted.succeeded(), "{:?}", deleted.errors);
         assert!(list_groups_in(&data, branch, &store).unwrap().is_empty());
     }
@@ -1273,7 +1273,7 @@ mod tests {
         let rename = UpdateWorkerGroupRequest {
             name: "Eastern".to_string(),
         };
-        let renamed = update_group_in(&data, branch, None, "east", rename, &Actor::system()).unwrap();
+        let renamed = update_group_in::<ANY>(&data, branch, None, "east", rename, &Actor::system()).unwrap();
         assert!(renamed.succeeded(), "{:?}", renamed.errors);
         let names: Vec<String> = list_groups_in(&data, branch, &store)
             .unwrap()
@@ -1293,15 +1293,15 @@ mod tests {
             path: "system.json".to_string(),
             content: Some(older),
         };
-        let writing = Writing::open_in(&data, "work", None, "west").unwrap();
-        writing.commit(vec![edit], "an older group", &Actor::system()).unwrap();
+        let writing = Writing::open_in::<ANY>(&data, "work", None, "west").unwrap();
+        writing.commit::<ANY>(vec![edit], "an older group", &Actor::system()).unwrap();
 
         let rename = UpdateWorkerGroupRequest {
             name: "Western".to_string(),
         };
-        let renamed = update_group_in(&data, "work", None, "west", rename, &Actor::system()).unwrap();
+        let renamed = update_group_in::<ANY>(&data, "work", None, "west", rename, &Actor::system()).unwrap();
         assert!(renamed.succeeded(), "{:?}", renamed.errors);
-        let after = Writing::open_in(&data, "work", None, "west").unwrap().read();
+        let after = Writing::open_in::<ANY>(&data, "work", None, "west").unwrap().read();
         assert_eq!(after.file.name.as_deref(), Some("Western"));
         assert_eq!(after.files_at, 4);
     }
@@ -1315,7 +1315,7 @@ mod tests {
         let store = test_store("stale-branch");
         deploy_to_main(&data, "west", "West");
         assert!(
-            create_group_in(&data, "work", None, request("north", "North"), &store, &Actor::system())
+            create_group_in::<ANY>(&data, "work", None, request("north", "North"), &store, &Actor::system())
                 .unwrap()
                 .succeeded()
         );
@@ -1343,7 +1343,7 @@ mod tests {
         deploy_to_main(&data, "west", "West");
         let repo = repo_at(&data).unwrap();
         let main_head = git::main_head(&repo).unwrap();
-        assert_eq!(resolve_branch_commit(&repo, "work").unwrap(), main_head);
+        assert_eq!(resolve_branch_commit::<ANY>(&repo, "work").unwrap(), main_head);
     }
 
     #[test]
@@ -1351,13 +1351,13 @@ mod tests {
         let data = temp_dir("resolve-commit-own-tip");
         let store = test_store("resolve-commit-own-tip");
         assert!(
-            create_group_in(&data, "work", None, request("west", "West"), &store, &Actor::system())
+            create_group_in::<ANY>(&data, "work", None, request("west", "West"), &store, &Actor::system())
                 .unwrap()
                 .succeeded()
         );
         let repo = repo_at(&data).unwrap();
         let tip = git::branch_tip(&repo, "work").unwrap();
-        assert_eq!(resolve_branch_commit(&repo, "work").unwrap(), tip);
+        assert_eq!(resolve_branch_commit::<ANY>(&repo, "work").unwrap(), tip);
     }
 
     /// A name git refuses is the asker's to correct, not the leader failing.
@@ -1365,7 +1365,7 @@ mod tests {
     fn a_branch_name_git_refuses_is_refused_as_invalid() {
         let data = temp_dir("resolve-commit-bad-name");
         let repo = repo_at(&data).unwrap();
-        let refused = resolve_branch_commit(&repo, "ünïcødé x").unwrap_err();
+        let refused: Refusal = resolve_branch_commit(&repo, "ünïcødé x").unwrap_err();
         assert_eq!(refused.status, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
     }
 }

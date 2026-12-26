@@ -911,7 +911,7 @@ mod tests {
         let sample = one_record_sample("no-source", None);
         write_sample(&dir, &sample);
 
-        let err = check_lockable(&mut DirFileSet { root: &dir }, &sample.id).expect_err("the sample names no source");
+        let err: Refusal = check_lockable(&mut DirFileSet { root: &dir }, &sample.id).expect_err("the sample names no source");
         assert!(err.message().contains("names no source"), "{err}");
     }
 
@@ -992,7 +992,7 @@ mod tests {
             git::Committed::Moved(now) => panic!("the fixture's branch was at {now:?}"),
         }
 
-        let (results, touched) = run_scoped(&data, "work", &["west".to_string(), "east".to_string()], vec![], false)
+        let (results, touched) = run_scoped::<ANY>(&data, "work", &["west".to_string(), "east".to_string()], vec![], false)
             .expect("both scopes read");
 
         assert!(touched.is_empty(), "not asked for: {touched:?}");
@@ -1088,7 +1088,7 @@ mod tests {
             git::Committed::Moved(now) => panic!("the fixture's branch was at {now:?}"),
         }
 
-        let (_, impact) = run_on_branch(&data, "work", "west", vec![], true).expect("west reads");
+        let (_, impact) = run_on_branch::<ANY>(&data, "work", "west", vec![], true).expect("west reads");
         assert_eq!(
             impact.pipelines,
             vec![Reached {
@@ -1106,7 +1106,7 @@ mod tests {
             content: Some(stored(&repo, b"city_id,country\n1,CA\n")),
         };
         git::commit_edits(&repo, "rows", &parent, None, &[rows], "edit a row", &Actor::system()).unwrap();
-        let (_, impact) = run_on_branch(&data, "rows", "west", vec![], true).expect("west reads");
+        let (_, impact) = run_on_branch::<ANY>(&data, "rows", "west", vec![], true).expect("west reads");
         assert_eq!(
             impact.pipelines,
             vec![Reached {
@@ -1206,7 +1206,7 @@ mod tests {
         seed_main(&repo, &data, &shared, &[("west", &group_file)], fixture_files);
 
         let (results, _) =
-            run_on_branch(&data, "main", "west", vec!["audit-test".to_string()], false).expect("west runs");
+            run_on_branch::<ANY>(&data, "main", "west", vec!["audit-test".to_string()], false).expect("west runs");
         assert_eq!(results.len(), 1);
         assert_eq!(
             results[0].error, None,
@@ -1319,7 +1319,7 @@ mod tests {
         );
         git::commit_edits(&repo, "work", &parent, None, &edits, "edit enrich", &Actor::system()).unwrap();
 
-        let (_, impact) = run_on_branch(&data, "work", "west", vec![], true).expect("west reads");
+        let (_, impact) = run_on_branch::<ANY>(&data, "work", "west", vec![], true).expect("west reads");
         assert_eq!(
             impact.pipelines,
             vec![Reached {
@@ -1332,7 +1332,7 @@ mod tests {
         );
 
         let (_, shared_impact) =
-            run_on_branch(&data, "work", config_file::SHARED_DIR, vec![], true).expect("shared reads");
+            run_on_branch::<ANY>(&data, "work", config_file::SHARED_DIR, vec![], true).expect("shared reads");
         assert_eq!(
             shared_impact.pipelines,
             vec![Reached {
@@ -1406,7 +1406,7 @@ mod tests {
             git::Committed::Moved(now) => panic!("the fixture's branch was at {now:?}"),
         }
 
-        let (results, impact) = run_on_branch(&data, "work", "west", vec![], true).expect("west reads");
+        let (results, impact) = run_on_branch::<ANY>(&data, "work", "west", vec![], true).expect("west reads");
         assert!(impact_is_empty(&impact), "no pipeline changed: {impact:?}");
         let mut ids: Vec<&str> = results.iter().map(|r| r.id.as_str()).collect();
         ids.sort();
@@ -1467,7 +1467,7 @@ mod tests {
         let change = ("work", &Covers::Change);
         let holding = |level: Level| Access::Areas(BTreeMap::from([(config_file::SHARED_DIR.to_string(), level)]));
 
-        let listed = list_in(&data, change.0, change.1, &holding(Level::Viewer)).unwrap();
+        let listed = list_in::<ANY>(&data, change.0, change.1, &holding(Level::Viewer)).unwrap();
         assert_eq!(listed.status, StatusCode::OK);
         let listed = listed.to_json();
         assert_eq!(listed["ok"], true, "{listed}");
@@ -1476,7 +1476,7 @@ mod tests {
             "a shared change still lists west's tests: {listed}"
         );
 
-        let ran = run_as(
+        let ran = run_as::<ANY>(
             &data,
             change.0,
             change.1,
@@ -1490,7 +1490,7 @@ mod tests {
         assert_eq!(ran["results"][0]["id"], "west-test", "{ran}");
         assert_eq!(ran["results"][0]["area"], "west", "{ran}");
 
-        let ran = run_as(
+        let ran = run_as::<ANY>(
             &data,
             change.0,
             change.1,
@@ -1506,14 +1506,14 @@ mod tests {
 
         // West's editor reads shared but does not edit it.
         let west_editor = Access::Areas(BTreeMap::from([("west".to_string(), Level::Editor)]));
-        let refused = run_as(&data, change.0, change.1, &west_editor, RunRequest::default())
+        let refused: Refusal = run_as(&data, change.0, change.1, &west_editor, RunRequest::default())
             .err()
             .unwrap();
         assert_eq!(refused.status, StatusCode::FORBIDDEN);
 
         let unheld = Access::Areas(BTreeMap::new());
         assert_eq!(
-            list_in(&data, change.0, change.1, &unheld).err().unwrap().status,
+            list_in::<ANY>(&data, change.0, change.1, &unheld).err().unwrap().status,
             StatusCode::NOT_FOUND,
             "a change the caller cannot see answers as a branch that is not there"
         );

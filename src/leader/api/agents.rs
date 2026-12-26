@@ -346,10 +346,7 @@ async fn answer<const CODES: u16>(
         api_key_set: settings.api_key.is_some(),
         settings,
     };
-    Ok(match refused {
-        Some(Refusal { status, errors, .. }) => Envelope::with(envelope::Settings { settings: shown }, status, errors),
-        None => Envelope::settings(shown),
-    })
+    Ok(Envelope::settings(shown).unless(refused))
 }
 
 /// `GET /api/settings/agent`.

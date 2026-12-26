@@ -285,16 +285,16 @@ mod tests {
     #[test]
     fn a_file_a_later_commit_fixed_is_listed_at_the_commit_before() {
         let data = a_repo_with_files_that_do_not_load("unreadable-at");
-        let broken = Reading::open_in(&data, "work", "west").unwrap().commit;
+        let broken = Reading::open_in::<ANY>(&data, "work", "west").unwrap().commit;
         let fix = git::FileEdit {
             path: "pipelines/x.json".to_string(),
             content: Some(br#"{"id": "x", "name": "x", "steps": []}"#.to_vec()),
         };
-        let writing = Writing::open_in(&data, "work", None, "west").unwrap();
-        writing.commit(vec![fix], "fix", &Actor::system()).unwrap();
+        let writing = Writing::open_in::<ANY>(&data, "work", None, "west").unwrap();
+        writing.commit::<ANY>(vec![fix], "fix", &Actor::system()).unwrap();
         let at = |commit: Option<&str>| -> Vec<String> {
             let q: ConfigQuery = serde_json::from_value(serde_json::json!({ "branch": "work", "at": commit })).unwrap();
-            unreadable_of(q.open_in(&data, "west").unwrap())
+            unreadable_of::<ANY>(q.open_in::<ANY>(&data, "west").unwrap())
                 .unwrap()
                 .0
                 .into_iter()
@@ -307,7 +307,7 @@ mod tests {
     }
 
     fn listed(data: &Path, scope: &str) -> Vec<(String, bool)> {
-        unreadable_in(data, "work", scope)
+        unreadable_in::<ANY>(data, "work", scope)
             .unwrap()
             .0
             .into_iter()
@@ -319,8 +319,8 @@ mod tests {
     fn a_group_lists_its_own_files_that_do_not_load_and_shared_s() {
         let data = a_repo_with_files_that_do_not_load("unreadable-list");
 
-        let (files, commit) = unreadable_in(&data, "work", "west").unwrap();
-        assert_eq!(commit, Reading::open_in(&data, "work", "west").unwrap().commit);
+        let (files, commit) = unreadable_in::<ANY>(&data, "work", "west").unwrap();
+        assert_eq!(commit, Reading::open_in::<ANY>(&data, "work", "west").unwrap().commit);
         let by_path: Vec<(&str, bool)> = files.iter().map(|f| (f.path.as_str(), f.deletable)).collect();
         assert_eq!(
             by_path,
@@ -341,7 +341,7 @@ mod tests {
     fn a_listed_file_is_read_and_written_as_text_and_leaves_the_list_once_it_loads() {
         let data = a_repo_with_files_that_do_not_load("unreadable-edit");
         let (path, within) = ("groups/west/pipelines/x.json", "pipelines/x.json");
-        let (text, commit) = read_listed_file(&data, "work", "west", within).unwrap();
+        let (text, commit) = read_listed_file::<ANY>(&data, "work", "west", within).unwrap();
         assert_eq!(text, "{ broken");
 
         let fixed = serde_json::to_string(&PipelineDto {
@@ -364,7 +364,7 @@ mod tests {
         let still: Vec<String> = listed(&data, "west").into_iter().map(|(p, _)| p).collect();
         assert!(!still.iter().any(|p| p == path), "{still:?}");
         assert!(
-            read_listed_file(&data, "work", "west", within).is_err(),
+            read_listed_file::<ANY>(&data, "work", "west", within).is_err(),
             "it loads now, so it is not listed"
         );
         std::fs::remove_dir_all(&data).ok();
@@ -375,17 +375,17 @@ mod tests {
     fn a_sample_that_does_not_load_is_listed_and_can_be_deleted() {
         let data = a_repo("unreadable-sample");
         let path = "groups/west/samples/old.json";
-        let writing = Writing::open_in(&data, "work", None, "west").unwrap();
+        let writing = Writing::open_in::<ANY>(&data, "work", None, "west").unwrap();
         let old = git::FileEdit {
             path: "samples/old.json".to_string(),
             content: Some(br#"{"id": "old", "name": "old", "records": ["x"]}"#.to_vec()),
         };
-        writing.commit(vec![old], "seed", &Actor::system()).unwrap();
+        writing.commit::<ANY>(vec![old], "seed", &Actor::system()).unwrap();
 
         assert!(listed(&data, "west").contains(&(path.to_string(), true)));
         let within = "samples/old.json";
         assert!(
-            read_listed_file(&data, "work", "west", within)
+            read_listed_file::<ANY>(&data, "work", "west", within)
                 .unwrap()
                 .0
                 .contains(r#"["x"]"#)
@@ -431,7 +431,7 @@ mod tests {
             ("west", ""),
             ("..", "README.md"),
         ] {
-            assert!(read_listed_file(&data, "work", area, within).is_err(), "{within} read");
+            assert!(read_listed_file::<ANY>(&data, "work", area, within).is_err(), "{within} read");
             for content in [Some(b"[]".to_vec()), None] {
                 assert!(
                     write_listed(&data, None, area, within, content).is_err(),
@@ -439,7 +439,7 @@ mod tests {
                 );
             }
         }
-        let reading = Reading::open_in(&data, "work", "west").unwrap();
+        let reading = Reading::open_in::<ANY>(&data, "work", "west").unwrap();
         assert_eq!(
             config_file::FileSet::read(&mut reading.files(), "sources.json").unwrap(),
             Some(b"[]".to_vec()),

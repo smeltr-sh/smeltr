@@ -307,10 +307,10 @@ mod tests {
             unknown: Default::default(),
         };
 
-        let writing = Writing::open_in(&data, "work", None, "shared").unwrap();
+        let writing = Writing::open_in::<ANY>(&data, "work", None, "shared").unwrap();
         let path = config_file::sample_path(&sample.id).unwrap();
         writing
-            .commit(
+            .commit::<ANY>(
                 vec![git::FileEdit {
                     path,
                     content: Some(config_file::sample_bytes(&sample)),
@@ -320,7 +320,7 @@ mod tests {
             )
             .expect("the sample lands");
 
-        let reading = Reading::open_in(&data, "work", "shared").unwrap();
+        let reading = Reading::open_in::<ANY>(&data, "work", "shared").unwrap();
         let read = config_file::read_sample(&mut reading.files(), &sample.id)
             .unwrap()
             .expect("the sample reads back");
@@ -330,7 +330,7 @@ mod tests {
         assert_eq!(read.source.as_deref(), Some("orders-west"));
 
         let (mut listed, unreadable) = config_file::list_samples(&mut reading.files());
-        fill_written(&reading, &mut listed).unwrap();
+        fill_written::<ANY>(&reading, &mut listed).unwrap();
         assert!(unreadable.is_empty());
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].records, 1);
@@ -348,9 +348,9 @@ mod tests {
     #[test]
     fn a_sample_does_not_reach_a_deployment() {
         let data = a_repo("sample-not-deployed");
-        let writing = Writing::open_in(&data, "work", None, "shared").unwrap();
+        let writing = Writing::open_in::<ANY>(&data, "work", None, "shared").unwrap();
         writing
-            .commit(
+            .commit::<ANY>(
                 vec![git::FileEdit {
                     path: config_file::sample_path("some records").unwrap(),
                     content: Some(br#"{"id":"some records","name":"some records","columns":[{"name":"...","type":"variant"}],"rows":[{"values":[{"_raw":"{}"}]}]}"#.to_vec()),
@@ -360,7 +360,7 @@ mod tests {
             )
             .expect("the sample lands");
 
-        let reading = Reading::open_in(&data, "work", "shared").unwrap();
+        let reading = Reading::open_in::<ANY>(&data, "work", "shared").unwrap();
         let raw = reading.raw();
         assert!(raw.unreadable.is_empty(), "a sample is not read as configuration");
         assert!(raw.file.pipelines.is_empty(), "and not as a pipeline");
@@ -384,9 +384,9 @@ mod tests {
         let data = a_repo("sample-collision");
         let west = sample("Orders: West");
         let path = config_file::sample_path(&west.id).unwrap();
-        Writing::open_in(&data, "work", None, "shared")
+        Writing::open_in::<ANY>(&data, "work", None, "shared")
             .unwrap()
-            .commit(
+            .commit::<ANY>(
                 vec![git::FileEdit {
                     path: path.clone(),
                     content: Some(config_file::sample_bytes(&west)),
@@ -402,7 +402,7 @@ mod tests {
             path,
             "both slug to one file"
         );
-        let writing = Writing::open_in(&data, "work", None, "shared").unwrap();
+        let writing = Writing::open_in::<ANY>(&data, "work", None, "shared").unwrap();
         let content = Some(config_file::sample_bytes(&collide));
         let err = refuse_sample_collision(&mut writing.files(), &path, &collide.id, &content)
             .expect_err("a different id at the same path is refused");
@@ -417,9 +417,9 @@ mod tests {
         let data = a_repo("sample-same-id-resave");
         let original = sample("orders-west");
         let path = config_file::sample_path(&original.id).unwrap();
-        Writing::open_in(&data, "work", None, "shared")
+        Writing::open_in::<ANY>(&data, "work", None, "shared")
             .unwrap()
-            .commit(
+            .commit::<ANY>(
                 vec![git::FileEdit {
                     path: path.clone(),
                     content: Some(config_file::sample_bytes(&original)),
@@ -431,7 +431,7 @@ mod tests {
 
         let mut updated = original;
         updated.table.rows.push(Default::default());
-        let writing = Writing::open_in(&data, "work", None, "shared").unwrap();
+        let writing = Writing::open_in::<ANY>(&data, "work", None, "shared").unwrap();
         let content = Some(config_file::sample_bytes(&updated));
         refuse_sample_collision(&mut writing.files(), &path, &updated.id, &content)
             .expect("the same id re-saving over itself is not a collision");
@@ -444,9 +444,9 @@ mod tests {
         let data = a_repo("sample-delete-not-blocked");
         let original = sample("orders-west");
         let path = config_file::sample_path(&original.id).unwrap();
-        Writing::open_in(&data, "work", None, "shared")
+        Writing::open_in::<ANY>(&data, "work", None, "shared")
             .unwrap()
-            .commit(
+            .commit::<ANY>(
                 vec![git::FileEdit {
                     path: path.clone(),
                     content: Some(config_file::sample_bytes(&original)),
@@ -456,7 +456,7 @@ mod tests {
             )
             .expect("the sample lands");
 
-        let writing = Writing::open_in(&data, "work", None, "shared").unwrap();
+        let writing = Writing::open_in::<ANY>(&data, "work", None, "shared").unwrap();
         refuse_sample_collision(&mut writing.files(), &path, "some other id", &None)
             .expect("deleting is never refused as a collision");
         std::fs::remove_dir_all(&data).ok();
@@ -468,9 +468,9 @@ mod tests {
     fn an_unparseable_existing_file_is_treated_as_occupied() {
         let data = a_repo("sample-unparseable");
         let path = config_file::sample_path("orders-west").unwrap();
-        Writing::open_in(&data, "work", None, "shared")
+        Writing::open_in::<ANY>(&data, "work", None, "shared")
             .unwrap()
-            .commit(
+            .commit::<ANY>(
                 vec![git::FileEdit {
                     path: path.clone(),
                     content: Some(b"not json".to_vec()),
@@ -480,7 +480,7 @@ mod tests {
             )
             .expect("the broken file lands");
 
-        let writing = Writing::open_in(&data, "work", None, "shared").unwrap();
+        let writing = Writing::open_in::<ANY>(&data, "work", None, "shared").unwrap();
         let content = Some(config_file::sample_bytes(&sample("orders-west")));
         let err = refuse_sample_collision(&mut writing.files(), &path, "orders-west", &content)
             .expect_err("an unreadable file is not a license to destroy it");

@@ -555,7 +555,7 @@ mod certificate_list_tests {
         );
 
         for _ in 0..crate::startup_config::leader_secret_versions() + 1 {
-            let stored = store_value(
+            let stored = store_value::<ANY>(
                 state.clone(),
                 &store::Actor::system(),
                 "chosen".to_string(),
@@ -636,7 +636,7 @@ mod certificate_list_tests {
 
     /// What the list says of `name`.
     async fn listed(state: &AppState, name: &str) -> CertificateOut {
-        let all = list_certificates(State(state.clone())).await.expect("the list reads");
+        let all = list_certificates::<ANY>(State(state.clone())).await.expect("the list reads");
         all.body
             .certificates
             .into_iter()
@@ -649,7 +649,7 @@ mod certificate_list_tests {
     #[tokio::test]
     async fn the_leader_issues_a_certificate_for_the_names_asked() {
         let state = issuing("issue");
-        let out = issue(&state, "acme", &["receiver.example.com", "10.0.0.7"])
+        let out = issue::<ANY>(&state, "acme", &["receiver.example.com", "10.0.0.7"])
             .await
             .unwrap();
         assert!(out.succeeded(), "{:?}", out.errors);
@@ -669,13 +669,13 @@ mod certificate_list_tests {
     #[tokio::test]
     async fn issuing_for_no_names_or_no_time_is_refused() {
         let state = issuing("issue-no-names");
-        assert!(issue(&state, "acme", &[" "]).await.is_err());
-        assert!(issue_lasting(&state, "acme", &["a.example.com"], 0).await.is_err());
+        assert!(issue::<ANY>(&state, "acme", &[" "]).await.is_err());
+        assert!(issue_lasting::<ANY>(&state, "acme", &["a.example.com"], 0).await.is_err());
         assert_eq!(listed_names(&state).await, [tls::OWN_ENTRY]);
     }
 
     async fn listed_names(state: &AppState) -> Vec<String> {
-        let all = list_certificates(State(state.clone())).await.expect("the list reads");
+        let all = list_certificates::<ANY>(State(state.clone())).await.expect("the list reads");
         all.body.certificates.into_iter().map(|c| c.name).collect()
     }
 
@@ -684,13 +684,13 @@ mod certificate_list_tests {
     async fn an_issued_certificate_is_not_replaced() {
         let state = issuing("issue-replace");
         assert!(
-            issue(&state, "acme", &["receiver.example.com"])
+            issue::<ANY>(&state, "acme", &["receiver.example.com"])
                 .await
                 .unwrap()
                 .succeeded()
         );
         let (_, chain, key) = newest_certificate(state.store.as_ref(), "acme").unwrap().unwrap();
-        let out = replace_certificate(
+        let out: Refusal = replace_certificate(
             State(state.clone()),
             None,
             Path("acme".to_string()),
@@ -744,7 +744,7 @@ mod certificate_list_tests {
                 certificate: params.self_signed(&key).unwrap().pem(),
                 private_key: key.serialize_pem(),
             };
-            let out = create_certificate(State(state.clone()), None, Json(supplied(name, request)))
+            let out = create_certificate::<ANY>(State(state.clone()), None, Json(supplied(name, request)))
                 .await
                 .unwrap();
             assert!(out.succeeded(), "{:?}", out.errors);
@@ -774,12 +774,12 @@ mod certificate_list_tests {
             }
         };
         let first = only_signing(vec![DigitalSignature]);
-        let created = create_certificate(State(state.clone()), None, Json(supplied("acme", first)))
+        let created = create_certificate::<ANY>(State(state.clone()), None, Json(supplied("acme", first)))
             .await
             .unwrap();
         assert!(created.succeeded(), "{:?}", created.errors);
         let replace = |req| replace_certificate(State(state.clone()), None, Path("acme".to_string()), Json(req));
-        let refused = replace(only_signing(vec![KeyEncipherment])).await.unwrap_err();
+        let refused: Refusal = replace(only_signing(vec![KeyEncipherment])).await.unwrap_err();
         assert!(refused.errors[0].message.contains("usable for signing"), "{refused:?}");
         assert!(replace(only_signing(vec![DigitalSignature])).await.unwrap().succeeded());
     }
@@ -805,7 +805,7 @@ mod certificate_list_tests {
         use rcgen::ExtendedKeyUsagePurpose::{ClientAuth, ServerAuth};
         let state = issuing("replace-purpose");
         assert!(
-            create_certificate(
+            create_certificate::<ANY>(
                 State(state.clone()),
                 None,
                 Json(supplied("acme", for_purposes(vec![ServerAuth])))
@@ -817,7 +817,7 @@ mod certificate_list_tests {
         let replace = |req| replace_certificate(State(state.clone()), None, Path("acme".to_string()), Json(req));
         let newest = || newest_chain(state.store.as_ref(), "acme").unwrap().unwrap().0;
 
-        let refused = replace(for_purposes(vec![ClientAuth])).await.unwrap_err();
+        let refused: Refusal = replace(for_purposes(vec![ClientAuth])).await.unwrap_err();
         assert!(
             refused.errors[0].message.contains("usable as a server certificate"),
             "{refused:?}"
@@ -856,7 +856,7 @@ mod certificate_list_tests {
     async fn a_due_certificate_is_renewed_unattended() {
         let state = issuing("renew");
         assert!(
-            issue_lasting(&state, "acme", &["receiver.example.com"], 90)
+            issue_lasting::<ANY>(&state, "acme", &["receiver.example.com"], 90)
                 .await
                 .unwrap()
                 .succeeded()
@@ -903,7 +903,7 @@ mod certificate_list_tests {
             validity_days: 90,
             key_type: tls::KeyType::MlDsa87,
         };
-        let out = issue_certificate(state.clone(), &store::Actor::system(), request)
+        let out = issue_certificate::<ANY>(state.clone(), &store::Actor::system(), request)
             .await
             .unwrap();
         assert!(out.succeeded(), "{:?}", out.errors);
@@ -924,7 +924,7 @@ mod certificate_list_tests {
     async fn a_certificate_a_regenerated_key_cannot_open_is_renewed() {
         let state = issuing("renew-regenerated");
         assert!(
-            issue(&state, "acme", &["receiver.example.com"])
+            issue::<ANY>(&state, "acme", &["receiver.example.com"])
                 .await
                 .unwrap()
                 .succeeded()

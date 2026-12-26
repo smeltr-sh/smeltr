@@ -684,7 +684,7 @@ mod tests {
     }
 
     fn import_to(data: &Path, area: &str, zip: &[u8], answers: Option<Answers>) -> Result<Envelope<Import>, Refusal> {
-        let writing = Writing::open_in(data, "work", None, area).unwrap();
+        let writing = Writing::open_in::<ANY>(data, "work", None, area).unwrap();
         let unpacking = Unpacking::new(writing.repo()).unwrap();
         std::fs::write(unpacking.zip(), zip).unwrap();
         imported(writing, &unpacking, answers, &[], &Actor::system())
@@ -725,7 +725,7 @@ mod tests {
         let answer = import_into(&data, &export_zip(&[]), Some(answers)).unwrap();
         assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.errors);
         assert!(answer.body.commit.is_some());
-        let reading = crate::leader::api::config::Reading::open_in(&data, "work", "west").unwrap();
+        let reading = crate::leader::api::config::Reading::open_in::<ANY>(&data, "work", "west").unwrap();
         let file = reading.raw().file;
         let ids = |v: Vec<&String>| v.into_iter().cloned().collect::<Vec<_>>();
         // Pipelines are read back in their files' order.
@@ -801,7 +801,7 @@ mod tests {
         .unwrap();
         let answer = import_into(&data, &export_zip(&[]), Some(answers)).unwrap();
         assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.errors);
-        let reading = crate::leader::api::config::Reading::open_in(&data, "work", "west").unwrap();
+        let reading = crate::leader::api::config::Reading::open_in::<ANY>(&data, "work", "west").unwrap();
         let raw = reading.raw();
         let path = raw.file.lookup_tables[0].source.file().unwrap();
         assert_ne!(&**path, "lookups/848eac143ba4496d-sites.csv");
@@ -858,7 +858,7 @@ mod tests {
         .unwrap();
         let answer = import_into(&data, &export_zip(&[]), Some(answers)).unwrap();
         assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.errors);
-        let reading = crate::leader::api::config::Reading::open_in(&data, "work", "west").unwrap();
+        let reading = crate::leader::api::config::Reading::open_in::<ANY>(&data, "work", "west").unwrap();
         let file = reading.raw().file;
         assert_eq!(
             file.pipelines.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),

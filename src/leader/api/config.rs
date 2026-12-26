@@ -482,7 +482,7 @@ pub(crate) struct Conflict {
 
 /// A save that was not written: why, at its status, and the two commits when the branch moving is why.
 #[derive(Debug)]
-pub(crate) struct NotWritten<const CODES: u16> {
+pub(crate) struct NotWritten<const CODES: u16 = ANY> {
     pub refusal: Refusal<CODES>,
     pub conflict: Option<Conflict>,
 }
@@ -1789,7 +1789,7 @@ pub(crate) mod tests {
 
     /// Returns what a save of `edits` to `writing`'s area would add, compared by message; `Err` when it adds anything.
     fn added(writing: &Writing, edits: &[git::FileEdit]) -> Result<(), Vec<String>> {
-        let found: Vec<String> = (added_errors(writing, &writing.in_repo(edits.to_vec()))
+        let found: Vec<String> = (added_errors::<ANY>(writing, &writing.in_repo(edits.to_vec()))
             .unwrap()
             .into_iter())
         .map(|e| e.message)
@@ -1827,9 +1827,9 @@ pub(crate) mod tests {
     #[test]
     fn what_breaks_shared_alone_is_answered_once() {
         let data = a_repo("shared-once");
-        Writing::open_in(&data, "work", None, "west")
+        Writing::open_in::<ANY>(&data, "work", None, "west")
             .unwrap()
-            .commit(
+            .commit::<ANY>(
                 vec![git::FileEdit {
                     path: "system.json".to_string(),
                     content: Some(br#"{"version":1}"#.to_vec()),
@@ -1838,7 +1838,7 @@ pub(crate) mod tests {
                 &Actor::system(),
             )
             .unwrap();
-        let writing = Writing::open_in(&data, "work", None, "shared").unwrap();
+        let writing = Writing::open_in::<ANY>(&data, "work", None, "shared").unwrap();
         let said = added(
             &writing,
             &[git::FileEdit {
@@ -1856,14 +1856,14 @@ pub(crate) mod tests {
     fn a_group_a_save_does_not_reach_is_judged_once() {
         let data = a_repo("judged-once");
         for group in ["west", "east"] {
-            let writing = Writing::open_in(
+            let writing = Writing::open_in::<ANY>(
                 &data,
                 "work",
                 git::branch_tip(&git::repo_path(&data), "work").as_deref(),
                 group,
             );
             (writing.unwrap())
-                .commit(
+                .commit::<ANY>(
                     vec![git::FileEdit {
                         path: "system.json".to_string(),
                         content: Some(br#"{"version":1}"#.to_vec()),
@@ -1875,7 +1875,7 @@ pub(crate) mod tests {
         }
         let repo = git::repo_path(&data);
         let before = git::branch_tip(&repo, "work").unwrap();
-        let writing = Writing::open_in(&data, "work", None, "west").unwrap();
+        let writing = Writing::open_in::<ANY>(&data, "work", None, "west").unwrap();
         let edits = writing.in_repo(vec![git::FileEdit {
             path: "routes.json".to_string(),
             content: Some(br#"[{"id":"r1","source":"m","pipeline":"gone"}]"#.to_vec()),
@@ -1915,7 +1915,7 @@ pub(crate) mod tests {
         };
         let old = RawBundle::current(file.clone());
 
-        let err = edits_for(&file, &old, Touches::OnlyPipelines).expect_err("one file, two pipelines");
+        let err: Refusal = edits_for(&file, &old, Touches::OnlyPipelines).expect_err("one file, two pipelines");
         assert!(
             err.message().contains("Orders") && err.message().contains("orders"),
             "it names both: {err}"
@@ -1940,9 +1940,9 @@ pub(crate) mod tests {
     pub(crate) fn a_repo_with_files_that_do_not_load(label: &str) -> PathBuf {
         let data = a_repo(label);
         let put = |scope: &str, path: &str, body: &[u8]| {
-            Writing::open_in(&data, "work", None, scope)
+            Writing::open_in::<ANY>(&data, "work", None, scope)
                 .unwrap()
-                .commit(
+                .commit::<ANY>(
                     vec![git::FileEdit {
                         path: path.to_string(),
                         content: Some(body.to_vec()),
@@ -1965,15 +1965,15 @@ pub(crate) mod tests {
     fn a_pipeline_list_answers_as_the_area_s_read_does() {
         let data = a_repo_with_files_that_do_not_load("pipelines-listed");
         let work = read_of("work", None);
-        let area = config_in(&data, "west", &work).unwrap();
-        let listed = pipelines_in(&data, "west", &work).unwrap();
+        let area = config_in::<ANY>(&data, "west", &work).unwrap();
+        let listed = pipelines_in::<ANY>(&data, "west", &work).unwrap();
         assert_eq!(listed.status, area.status);
         assert!(!listed.errors.is_empty());
         assert_eq!(listed.errors, area.errors);
         assert_eq!(listed.body.commit, area.body.commit);
         assert_eq!(as_json(&listed.body.pipelines), as_json(&area.body.config.pipelines));
 
-        assert!(pipelines_in(&data, ".hidden", &work).is_err());
+        assert!(pipelines_in::<ANY>(&data, ".hidden", &work).is_err());
         std::fs::remove_dir_all(&data).ok();
     }
 
@@ -1981,7 +1981,7 @@ pub(crate) mod tests {
     #[test]
     fn a_group_s_read_names_shared_s_files_with_their_subtree() {
         let data = a_repo_with_files_that_do_not_load("unreadable-named");
-        let reading = Reading::open_in(&data, "work", "west").unwrap();
+        let reading = Reading::open_in::<ANY>(&data, "work", "west").unwrap();
         let raw = reading.raw();
         let said: Vec<String> = unreadable_errors(&raw)
             .into_iter()
@@ -2013,9 +2013,9 @@ pub(crate) mod tests {
             produces: vec![],
         };
         let save = |id: &str, pipeline| {
-            let response = Writing::open_in(&data, "work", None, "west")
+            let response = Writing::open_in::<ANY>(&data, "work", None, "west")
                 .unwrap()
-                .save(Touches::OnlyPipelines, "save pipeline", &Actor::system(), |file| {
+                .save::<ANY>(Touches::OnlyPipelines, "save pipeline", &Actor::system(), |file| {
                     replace_pipeline(file, id, pipeline)
                 })
                 .unwrap();
@@ -2027,7 +2027,7 @@ pub(crate) mod tests {
         }];
         save("pipeline-a", pipeline("New Pipeline", steps.clone()));
         save("pipeline-b", pipeline("New Pipeline", vec![]));
-        let raw = Reading::open_in(&data, "work", "west").unwrap().raw();
+        let raw = Reading::open_in::<ANY>(&data, "work", "west").unwrap().raw();
         assert_eq!(raw.file.pipelines.len(), 2);
         let first = raw.file.pipelines.iter().find(|p| p.id == "pipeline-a").unwrap();
         assert_eq!(first.name, "New Pipeline");
@@ -2054,9 +2054,9 @@ pub(crate) mod tests {
             deliver: vec![],
             on_exception: None,
         };
-        let response = Writing::open_in(&data, "work", None, "west")
+        let response = Writing::open_in::<ANY>(&data, "work", None, "west")
             .unwrap()
-            .save(Touches::Routes, "add reference", &Actor::system(), |file| {
+            .save::<ANY>(Touches::Routes, "add reference", &Actor::system(), |file| {
                 file.sources.push(SourceDto {
                     folder: None,
                     id: "source-a".into(),
@@ -2067,7 +2067,7 @@ pub(crate) mod tests {
             .unwrap();
         assert!(response.succeeded(), "{response:?}");
         save("pipeline-a", pipeline("Renamed", steps));
-        let raw = Reading::open_in(&data, "work", "west").unwrap().raw();
+        let raw = Reading::open_in::<ANY>(&data, "work", "west").unwrap().raw();
         assert_eq!(raw.file.pipelines.len(), 2);
         assert_eq!(raw.file.routes[0].pipeline, "pipeline-a");
         assert_eq!(
@@ -2093,9 +2093,9 @@ pub(crate) mod tests {
         let data = a_repo("partial-save");
         let exceptions = r#"{"kinds":{"Unmatched":{"deliver":["leftovers"]}}}"#;
         let manifest = format!(r#"{{"version":1,"exceptions":{exceptions}}}"#).into_bytes();
-        Writing::open_in(&data, "work", None, "west")
+        Writing::open_in::<ANY>(&data, "work", None, "west")
             .unwrap()
-            .commit(
+            .commit::<ANY>(
                 vec![git::FileEdit {
                     path: "system.json".to_string(),
                     content: Some(manifest),
@@ -2105,9 +2105,9 @@ pub(crate) mod tests {
             )
             .expect("seeded");
 
-        let response = Writing::open_in(&data, "work", None, "west")
+        let response = Writing::open_in::<ANY>(&data, "work", None, "west")
             .unwrap()
-            .save(Touches::Sources, "a sources save", &Actor::system(), |file| {
+            .save::<ANY>(Touches::Sources, "a sources save", &Actor::system(), |file| {
                 file.sources = vec![SourceDto {
                     folder: None,
                     id: "source-1".to_string(),
@@ -2117,7 +2117,7 @@ pub(crate) mod tests {
             .unwrap();
         assert!(response.succeeded(), "saved: {response:?}");
 
-        let saved = Reading::open_in(&data, "work", "west").unwrap().raw().file;
+        let saved = Reading::open_in::<ANY>(&data, "work", "west").unwrap().raw().file;
         assert_eq!(saved.sources.len(), 1, "the save landed");
         assert_eq!(saved.on_exception, Some(serde_json::from_str(exceptions).unwrap()));
         std::fs::remove_dir_all(&data).ok();
@@ -2127,9 +2127,9 @@ pub(crate) mod tests {
     #[test]
     fn a_source_renamed_with_its_routes_saves_without_errors() {
         let data = main_with_routes("rename-with-routes");
-        let response = Writing::open_in(&data, "work", None, "shared")
+        let response = Writing::open_in::<ANY>(&data, "work", None, "shared")
             .unwrap()
-            .save(Touches::Every, "a rename", &Actor::system(), |file| {
+            .save::<ANY>(Touches::Every, "a rename", &Actor::system(), |file| {
                 file.sources = vec![a_source("s2")];
                 for route in &mut file.routes {
                     route.source = "s2".to_string();
@@ -2142,7 +2142,7 @@ pub(crate) mod tests {
             "no route names a missing source: {:?}",
             response.errors
         );
-        let saved = Reading::open_in(&data, "work", "shared").unwrap().raw().file;
+        let saved = Reading::open_in::<ANY>(&data, "work", "shared").unwrap().raw().file;
         assert!(saved.routes.iter().all(|r| r.source == "s2"));
         std::fs::remove_dir_all(&data).ok();
     }
@@ -2153,14 +2153,14 @@ pub(crate) mod tests {
         let data = a_repo("every-manifest");
         let exceptions: config_file::OnExceptionDto =
             serde_json::from_str(r#"{"kinds":{"Unmatched":"drop"}}"#).unwrap();
-        let response = Writing::open_in(&data, "work", None, "west")
+        let response = Writing::open_in::<ANY>(&data, "work", None, "west")
             .unwrap()
-            .save(Touches::Every, "exceptions", &Actor::system(), |file| {
+            .save::<ANY>(Touches::Every, "exceptions", &Actor::system(), |file| {
                 file.on_exception = Some(exceptions.clone())
             })
             .unwrap();
         assert!(response.succeeded(), "saved: {response:?}");
-        let saved = Reading::open_in(&data, "work", "west").unwrap().raw().file;
+        let saved = Reading::open_in::<ANY>(&data, "work", "west").unwrap().raw().file;
         assert_eq!(saved.on_exception, Some(exceptions));
         std::fs::remove_dir_all(&data).ok();
     }
@@ -2170,10 +2170,10 @@ pub(crate) mod tests {
     fn only_a_group_takes_an_answer_to_exceptions() {
         let body = |json: &str| serde_json::from_str::<SourcesAndRoutes>(json).unwrap();
         let exceptions = r#"{"exceptions":null}"#;
-        assert!(body(exceptions).message_in(config_file::SHARED_DIR).is_err());
-        assert_eq!(body(exceptions).message_in("west").unwrap(), "edit exceptions");
+        assert!(body(exceptions).message_in::<ANY>(config_file::SHARED_DIR).is_err());
+        assert_eq!(body(exceptions).message_in::<ANY>("west").unwrap(), "edit exceptions");
         assert_eq!(
-            body(r#"{"sources":[]}"#).message_in(config_file::SHARED_DIR).unwrap(),
+            body(r#"{"sources":[]}"#).message_in::<ANY>(config_file::SHARED_DIR).unwrap(),
             "edit sources"
         );
     }
@@ -2182,7 +2182,7 @@ pub(crate) mod tests {
     #[test]
     fn a_save_of_sources_and_routes_takes_at_least_one_part() {
         let body: SourcesAndRoutes = serde_json::from_str("{}").unwrap();
-        assert!(body.message_in("west").is_err());
+        assert!(body.message_in::<ANY>("west").is_err());
         assert!(
             serde_json::from_str::<SourcesAndRoutes>(r#"{"manifest":{}}"#).is_err(),
             "an unknown part is refused"
@@ -2195,12 +2195,12 @@ pub(crate) mod tests {
         let data = a_repo("parts-left-out");
         let save = |json: &str| {
             let body: SourcesAndRoutes = serde_json::from_str(json).unwrap();
-            let response = Writing::open_in(&data, "work", None, "west")
+            let response = Writing::open_in::<ANY>(&data, "work", None, "west")
                 .unwrap()
-                .save(Touches::Every, "a part", &Actor::system(), |file| body.apply(file))
+                .save::<ANY>(Touches::Every, "a part", &Actor::system(), |file| body.apply(file))
                 .unwrap();
             assert!(response.succeeded(), "saved: {response:?}");
-            Reading::open_in(&data, "work", "west").unwrap().raw().file
+            Reading::open_in::<ANY>(&data, "work", "west").unwrap().raw().file
         };
         save(r#"{"sources":[{"id":"s1","type":"metrics","bucketSeconds":10}]}"#);
         let saved = save(r#"{"exceptions":{"kinds":{"Unmatched":"drop"}}}"#);
@@ -2219,9 +2219,9 @@ pub(crate) mod tests {
     fn a_sources_save_leaves_an_unreadable_manifest_alone() {
         let data = a_repo("unreadable-manifest");
         let manifest = br#"{"version":1,"name":"West","unmatchedDlq":"leftovers"}"#.to_vec();
-        Writing::open_in(&data, "work", None, "west")
+        Writing::open_in::<ANY>(&data, "work", None, "west")
             .unwrap()
-            .commit(
+            .commit::<ANY>(
                 vec![git::FileEdit {
                     path: "system.json".to_string(),
                     content: Some(manifest.clone()),
@@ -2231,9 +2231,9 @@ pub(crate) mod tests {
             )
             .expect("seeded");
 
-        let response = Writing::open_in(&data, "work", None, "west")
+        let response = Writing::open_in::<ANY>(&data, "work", None, "west")
             .unwrap()
-            .save(Touches::Sources, "a sources save", &Actor::system(), |file| {
+            .save::<ANY>(Touches::Sources, "a sources save", &Actor::system(), |file| {
                 file.sources = vec![SourceDto {
                     folder: None,
                     id: "source-1".to_string(),
@@ -2243,7 +2243,7 @@ pub(crate) mod tests {
             .unwrap();
         assert!(response.succeeded(), "saved: {response:?}");
 
-        let reading = Reading::open_in(&data, "work", "west").unwrap();
+        let reading = Reading::open_in::<ANY>(&data, "work", "west").unwrap();
         assert_eq!(reading.raw().file.sources.len(), 1, "the save landed");
         assert_eq!(
             config_file::FileSet::read(&mut reading.files(), "system.json").unwrap(),
@@ -2273,12 +2273,12 @@ pub(crate) mod tests {
                     path: path.to_string(),
                     content,
                 };
-                let writing = Writing::open_in(&data, "work", None, "west").unwrap();
-                writing.commit(vec![edit], "seed", &Actor::system()).expect("seeded");
+                let writing = Writing::open_in::<ANY>(&data, "work", None, "west").unwrap();
+                writing.commit::<ANY>(vec![edit], "seed", &Actor::system()).expect("seeded");
             };
             write(Some(broken.clone()));
-            let writing = Writing::open_in(&data, "work", None, "west").unwrap();
-            let refused = writing
+            let writing = Writing::open_in::<ANY>(&data, "work", None, "west").unwrap();
+            let refused: Refusal = writing
                 .save(touches, "a save", &Actor::system(), |file| {
                     let new = serde_json::json!([{ "id": "new", "name": "new", "steps": [] }]);
                     file.pipelines = serde_json::from_value(new).unwrap();
@@ -2293,7 +2293,7 @@ pub(crate) mod tests {
                 )),
                 "{said}"
             );
-            let reading = Reading::open_in(&data, "work", "west").unwrap();
+            let reading = Reading::open_in::<ANY>(&data, "work", "west").unwrap();
             let kept = config_file::FileSet::read(&mut reading.files(), path).unwrap();
             assert_eq!(kept.as_ref(), Some(&broken), "{path}");
             write(None);
@@ -2315,9 +2315,9 @@ pub(crate) mod tests {
                 "{\"id\":\"orders\",\"name\":\"orders\",\"steps\":[]}\n",
             ),
         ];
-        Writing::open_in(&data, "work", None, "west")
+        Writing::open_in::<ANY>(&data, "work", None, "west")
             .unwrap()
-            .commit(
+            .commit::<ANY>(
                 untouched
                     .iter()
                     .map(|(path, content)| git::FileEdit {
@@ -2330,9 +2330,9 @@ pub(crate) mod tests {
             )
             .expect("seeded");
         let save = |touches, mutate: &dyn Fn(&mut FileConfig)| {
-            let response = Writing::open_in(&data, "work", None, "west")
+            let response = Writing::open_in::<ANY>(&data, "work", None, "west")
                 .unwrap()
-                .save(touches, "a save", &Actor::system(), mutate)
+                .save::<ANY>(touches, "a save", &Actor::system(), mutate)
                 .unwrap();
             assert!(response.succeeded(), "saved: {response:?}");
         };
@@ -2353,7 +2353,7 @@ pub(crate) mod tests {
             })
         });
 
-        let reading = Reading::open_in(&data, "work", "west").unwrap();
+        let reading = Reading::open_in::<ANY>(&data, "work", "west").unwrap();
         let mut files = reading.files();
         for (path, content) in untouched {
             assert_eq!(
@@ -2400,7 +2400,7 @@ pub(crate) mod tests {
         changed.pipelines[1].name = "edited".to_string();
         changed.pipelines.push(pipeline("add"));
 
-        let mut edits: Vec<_> = edits_for(&changed, &old, Touches::OnlyPipelines)
+        let mut edits: Vec<_> = edits_for::<ANY>(&changed, &old, Touches::OnlyPipelines)
             .unwrap()
             .into_iter()
             .map(|e| (e.path, e.content.is_some()))
@@ -2422,9 +2422,9 @@ pub(crate) mod tests {
     fn a_manifest_save_repairs_a_manifest_with_an_unknown_key() {
         let data = a_repo("repair-manifest");
         let manifest = br#"{"version":1,"name":"West","unmatchedDlq":"leftovers"}"#.to_vec();
-        Writing::open_in(&data, "work", None, "west")
+        Writing::open_in::<ANY>(&data, "work", None, "west")
             .unwrap()
-            .commit(
+            .commit::<ANY>(
                 vec![git::FileEdit {
                     path: "system.json".to_string(),
                     content: Some(manifest),
@@ -2436,15 +2436,15 @@ pub(crate) mod tests {
 
         let body: SourcesAndRoutes =
             serde_json::from_str(r#"{"exceptions":{"categories":{"math":"drop"}}}"#).expect("an exceptions body");
-        let response = Writing::open_in(&data, "work", None, "west")
+        let response = Writing::open_in::<ANY>(&data, "work", None, "west")
             .unwrap()
-            .save(Touches::OnlyManifest, "edit manifest", &Actor::system(), |file| {
+            .save::<ANY>(Touches::OnlyManifest, "edit manifest", &Actor::system(), |file| {
                 body.apply(file)
             })
             .unwrap();
         assert!(response.succeeded(), "saved: {response:?}");
 
-        let raw = Reading::open_in(&data, "work", "west").unwrap().raw();
+        let raw = Reading::open_in::<ANY>(&data, "work", "west").unwrap().raw();
         assert!(raw.unreadable.is_empty(), "the key is gone: {:?}", raw.unreadable);
         assert_eq!(raw.file.name.as_deref(), Some("West"));
         assert_eq!(
@@ -2456,7 +2456,7 @@ pub(crate) mod tests {
             "the edit landed"
         );
         let system = config_file::FileSet::read(
-            &mut Reading::open_in(&data, "work", "west").unwrap().files(),
+            &mut Reading::open_in::<ANY>(&data, "work", "west").unwrap().files(),
             "system.json",
         )
         .unwrap()
@@ -2475,9 +2475,9 @@ pub(crate) mod tests {
     fn a_read_of_a_group_does_not_report_its_own_use_of_shared() {
         let data = a_repo("read-merged");
         let put = |scope: &str, path: &str, body: Vec<u8>| {
-            Writing::open_in(&data, "work", None, scope)
+            Writing::open_in::<ANY>(&data, "work", None, scope)
                 .unwrap()
-                .commit(
+                .commit::<ANY>(
                     vec![git::FileEdit {
                         path: path.to_string(),
                         content: Some(body),
@@ -2525,7 +2525,7 @@ pub(crate) mod tests {
             .unwrap(),
         );
 
-        let reading = Reading::open_in(&data, "work", "west").unwrap();
+        let reading = Reading::open_in::<ANY>(&data, "work", "west").unwrap();
         let said: Vec<String> = errors_of_read(&reading).into_iter().map(|e| e.message).collect();
         assert!(said.is_empty(), "the merged bundle resolves the source: {said:?}");
     }
@@ -2537,9 +2537,9 @@ pub(crate) mod tests {
     fn one_unparseable_file_does_not_hide_a_group_s_other_problems() {
         let data = a_repo("lenient-merge");
         let put = |scope: &str, path: &str, body: Vec<u8>| {
-            Writing::open_in(&data, "work", None, scope)
+            Writing::open_in::<ANY>(&data, "work", None, scope)
                 .unwrap()
-                .commit(
+                .commit::<ANY>(
                     vec![git::FileEdit {
                         path: path.to_string(),
                         content: Some(body),
@@ -2568,7 +2568,7 @@ pub(crate) mod tests {
             .unwrap(),
         );
 
-        let reading = Reading::open_in(&data, "work", "west").unwrap();
+        let reading = Reading::open_in::<ANY>(&data, "work", "west").unwrap();
         let raw = reading.raw();
         let said: Vec<String> = errors_of_read(&reading).into_iter().map(|e| e.message).collect();
 
@@ -2594,8 +2594,8 @@ pub(crate) mod tests {
                 }),
             })
             .collect();
-        (Writing::open_in(data, "work", None, area).unwrap())
-            .commit(edits, "seed", &Actor::system())
+        (Writing::open_in::<ANY>(data, "work", None, area).unwrap())
+            .commit::<ANY>(edits, "seed", &Actor::system())
             .expect("seeded");
     }
 
@@ -2636,8 +2636,8 @@ pub(crate) mod tests {
         part: Part,
         id: &str,
     ) -> Result<Envelope<crate::leader::api::moves::MoveAnswer>, Refusal<CODES>> {
-        let from = Writing::open_in(data, "work", None, from).unwrap();
-        let to_writing = Writing::open_in(data, "work", None, to).unwrap();
+        let from = Writing::open_in::<ANY>(data, "work", None, from).unwrap();
+        let to_writing = Writing::open_in::<ANY>(data, "work", None, to).unwrap();
         let ask = crate::leader::api::moves::MoveAsk {
             part,
             id: id.to_string(),
@@ -2656,7 +2656,7 @@ pub(crate) mod tests {
 
     /// The ids of `part` that `area` holds.
     fn ids_in(data: &Path, area: &str, part: Part) -> Vec<String> {
-        let reading = Reading::open_in(data, "work", area).unwrap();
+        let reading = Reading::open_in::<ANY>(data, "work", area).unwrap();
         let file = reading.raw().file;
         match part {
             Part::Source => file.sources.into_iter().map(|s| s.id).collect(),
@@ -2685,8 +2685,8 @@ pub(crate) mod tests {
     #[test]
     fn a_source_moves_with_its_routes_in_one_commit() {
         let data = a_shared_repo("move-source");
-        let before = Reading::open_in(&data, "work", "shared").unwrap().commit;
-        let response = move_to(&data, "shared", "west", Part::Source, "fleet-audit").unwrap();
+        let before = Reading::open_in::<ANY>(&data, "work", "shared").unwrap().commit;
+        let response = move_to::<ANY>(&data, "shared", "west", Part::Source, "fleet-audit").unwrap();
         assert!(response.succeeded(), "moved: {response:?}");
 
         assert_eq!(ids_in(&data, "shared", Part::Source), Vec::<String>::new());
@@ -2717,7 +2717,7 @@ pub(crate) mod tests {
         let route = serde_json::json!([{"id": "r2", "source": "fleet-audit", "pipeline": "passthrough"}]);
         seed(&data, "east", serde_json::json!({ "routes.json": route }));
 
-        let response = move_to(&data, "shared", "west", Part::Source, "fleet-audit").unwrap();
+        let response = move_to::<ANY>(&data, "shared", "west", Part::Source, "fleet-audit").unwrap();
         assert!(response.succeeded(), "moved: {response:?}");
         assert_eq!(ids_in(&data, "west", Part::Source), ["fleet-audit"]);
         let said = format!("{:?}", response.errors);
@@ -2738,7 +2738,7 @@ pub(crate) mod tests {
             "rowsIn": 1, "table": {"columns": [], "rows": []}, "shown": [],
         });
         seed(&data, "west", serde_json::json!({ "tests/t1.json": own }));
-        let response = move_to(&data, "shared", "west", Part::Sample, "logins").unwrap();
+        let response = move_to::<ANY>(&data, "shared", "west", Part::Sample, "logins").unwrap();
         assert!(response.succeeded(), "moved: {response:?}");
 
         assert_eq!(ids_in(&data, "shared", Part::Sample), Vec::<String>::new());
@@ -2756,7 +2756,7 @@ pub(crate) mod tests {
                 "shared/tests/t1.json"
             ]
         );
-        let reading = Reading::open_in(&data, "work", "west").unwrap();
+        let reading = Reading::open_in::<ANY>(&data, "work", "west").unwrap();
         let t1 = config_file::read_test(&mut reading.files(), "t1").unwrap().unwrap();
         assert_eq!(t1.name, "t1", "shared's, not west's own");
         std::fs::remove_dir_all(&data).ok();
@@ -2783,7 +2783,7 @@ pub(crate) mod tests {
             }),
         );
 
-        let response = move_to(&data, "west", "east", Part::Source, "fw").unwrap();
+        let response = move_to::<ANY>(&data, "west", "east", Part::Source, "fw").unwrap();
         assert!(response.succeeded(), "moved: {response:?}");
         let (subject, files) = last_commit(&data);
         assert_eq!(subject, "move source fw to east");
@@ -2811,8 +2811,8 @@ pub(crate) mod tests {
         let data = a_shared_repo("deleted-group");
         let open = || Writing::open_in(&data, "work", None, "west").and_then(Writing::of_existing_area);
         let west = open().unwrap();
-        west.remove_scope("delete west", &Actor::system()).unwrap();
-        let refusal = open().expect_err("a save").refusal;
+        west.remove_scope::<ANY>("delete west", &Actor::system()).unwrap();
+        let refusal: Refusal = open().expect_err("a save").refusal;
         assert_eq!(refusal.status, StatusCode::NOT_FOUND);
         assert_eq!(refusal.message(), "this branch has no worker group \"west\"");
         std::fs::remove_dir_all(&data).ok();
@@ -2823,9 +2823,9 @@ pub(crate) mod tests {
     fn a_move_into_a_list_that_does_not_read_is_refused() {
         let data = a_shared_repo("move-into-unreadable");
         seed(&data, "west", serde_json::json!({ "sources.json": "[{ broken" }));
-        let before = Reading::open_in(&data, "work", "shared").unwrap().commit;
-        let response = move_to(&data, "shared", "west", Part::Source, "fleet-audit").unwrap();
-        let after = Reading::open_in(&data, "work", "shared").unwrap().commit;
+        let before = Reading::open_in::<ANY>(&data, "work", "shared").unwrap().commit;
+        let response = move_to::<ANY>(&data, "shared", "west", Part::Source, "fleet-audit").unwrap();
+        let after = Reading::open_in::<ANY>(&data, "work", "shared").unwrap().commit;
         assert_eq!(after, before, "nothing written: {response:?}");
         let said = &response.errors[0].message;
         assert!(
@@ -2840,12 +2840,12 @@ pub(crate) mod tests {
     #[test]
     fn a_move_names_what_it_cannot_find_and_where_it_already_is() {
         let data = a_shared_repo("move-refusals");
-        let response = move_to(&data, "shared", "west", Part::Source, "nowhere").unwrap_err();
+        let response: Refusal = move_to(&data, "shared", "west", Part::Source, "nowhere").unwrap_err();
         assert_eq!(
             response.errors[0].message, "shared has no source \"nowhere\"",
             "{response:?}"
         );
-        let response = move_to(&data, "shared", "shared", Part::Source, "fleet-audit").unwrap_err();
+        let response: Refusal = move_to(&data, "shared", "shared", Part::Source, "fleet-audit").unwrap_err();
         assert_eq!(
             response.errors[0].message, "source \"fleet-audit\" is in shared already",
             "{response:?}"
@@ -2861,7 +2861,7 @@ pub(crate) mod tests {
         let manifest = br#"{"version":1}"#.to_vec();
 
         let put = |scope: &str, path: &str, body: Vec<u8>, msg: &str| {
-            Writing::open_in(&data, "work", None, scope)
+            Writing::open_in::<ANY>(&data, "work", None, scope)
                 .unwrap()
                 .commit(
                     vec![git::FileEdit {
@@ -2871,7 +2871,7 @@ pub(crate) mod tests {
                     msg,
                     &Actor::system(),
                 )
-                .unwrap_or_else(|e| panic!("{msg}: {e:?}"));
+                .unwrap_or_else(|e: NotWritten| panic!("{msg}: {e:?}"));
         };
 
         put("west", "system.json", manifest.clone(), "the group");
@@ -2911,7 +2911,7 @@ pub(crate) mod tests {
         }])
         .unwrap();
 
-        let writing = Writing::open_in(&data, "work", None, "west").unwrap();
+        let writing = Writing::open_in::<ANY>(&data, "work", None, "west").unwrap();
         let edits = vec![git::FileEdit {
             path: "routes.json".to_string(),
             content: Some(route),
@@ -2964,9 +2964,9 @@ pub(crate) mod tests {
             let data = a_repo(&format!("merge-{first}-first"));
 
             // The group has to exist for either side to merge into it.
-            Writing::open_in(&data, "work", None, "west")
+            Writing::open_in::<ANY>(&data, "work", None, "west")
                 .unwrap()
-                .commit(
+                .commit::<ANY>(
                     vec![git::FileEdit {
                         path: "system.json".to_string(),
                         content: Some(manifest.clone()),
@@ -2976,9 +2976,9 @@ pub(crate) mod tests {
                 )
                 .expect("a group to merge into");
 
-            Writing::open_in(&data, "work", None, first)
+            Writing::open_in::<ANY>(&data, "work", None, first)
                 .unwrap()
-                .commit(
+                .commit::<ANY>(
                     vec![git::FileEdit {
                         path: "sources.json".to_string(),
                         content: Some(source("source-1")),
@@ -2988,7 +2988,7 @@ pub(crate) mod tests {
                 )
                 .expect("the first one lands: nothing holds that id yet");
 
-            let writing = Writing::open_in(&data, "work", None, second).unwrap();
+            let writing = Writing::open_in::<ANY>(&data, "work", None, second).unwrap();
             let edits = vec![git::FileEdit {
                 path: "sources.json".to_string(),
                 content: Some(source("source-1")),
@@ -3030,13 +3030,13 @@ pub(crate) mod tests {
                 path: "sources.json".to_string(),
                 content: Some(content),
             }));
-            Writing::open_in(&data, "work", None, group)
+            Writing::open_in::<ANY>(&data, "work", None, group)
                 .unwrap()
-                .commit(edits, "a group", &Actor::system())
+                .commit::<ANY>(edits, "a group", &Actor::system())
                 .expect("each group lands on its own");
         }
 
-        let writing = Writing::open_in(&data, "work", None, "east").unwrap();
+        let writing = Writing::open_in::<ANY>(&data, "work", None, "east").unwrap();
         let save = |content: Vec<u8>| {
             added(
                 &writing,
@@ -3056,7 +3056,7 @@ pub(crate) mod tests {
         save(source("orders-east", "")).expect("a group of its own shares no offsets");
 
         // A group the branch does not hold yet is checked the same as one it does.
-        let north = Writing::open_in(&data, "work", None, "north").unwrap();
+        let north = Writing::open_in::<ANY>(&data, "work", None, "north").unwrap();
         let refused = added(
             &north,
             &[
@@ -3081,9 +3081,9 @@ pub(crate) mod tests {
         let repo = git::repo_path(&data);
         let read_at = git::main_head(&repo).unwrap();
 
-        let writing = Writing::open_in(&data, "work", Some(&read_at), "shared").unwrap();
+        let writing = Writing::open_in::<ANY>(&data, "work", Some(&read_at), "shared").unwrap();
         let moved = writing
-            .commit(
+            .commit::<ANY>(
                 vec![git::FileEdit {
                     path: "sources.json".to_string(),
                     content: Some(b"[]".to_vec()),
@@ -3094,7 +3094,7 @@ pub(crate) mod tests {
             .expect("the first save lands");
         assert_ne!(moved, read_at);
 
-        let err = Writing::open_in(&data, "work", Some(&read_at), "shared").expect_err("the branch moved");
+        let err: NotWritten = Writing::open_in(&data, "work", Some(&read_at), "shared").expect_err("the branch moved");
         assert!(err.refusal.message().contains(&read_at[..8]), "{err:?}");
         assert!(err.refusal.message().contains(&moved[..8]), "{err:?}");
         // The refused change is the one thing here that is not in git, so the message must say so rather than
@@ -3113,9 +3113,9 @@ pub(crate) mod tests {
     #[test]
     fn a_save_that_names_no_commit_is_not_checked() {
         let data = a_repo("base-absent");
-        Writing::open_in(&data, "work", None, "shared")
+        Writing::open_in::<ANY>(&data, "work", None, "shared")
             .unwrap()
-            .commit(
+            .commit::<ANY>(
                 vec![git::FileEdit {
                     path: "sources.json".to_string(),
                     content: Some(b"[]".to_vec()),
@@ -3124,7 +3124,7 @@ pub(crate) mod tests {
                 &Actor::system(),
             )
             .expect("the first save lands");
-        assert!(Writing::open_in(&data, "work", None, "shared").is_ok());
+        assert!(Writing::open_in::<ANY>(&data, "work", None, "shared").is_ok());
         std::fs::remove_dir_all(&data).ok();
     }
 
@@ -3137,7 +3137,7 @@ pub(crate) mod tests {
         git::init_bare_repo(&repo).unwrap();
         git::ensure_main_commit(&repo).unwrap();
 
-        let reading = Reading::open_in(&data, "no-such-branch", "shared").expect("an unstarted branch reads");
+        let reading = Reading::open_in::<ANY>(&data, "no-such-branch", "shared").expect("an unstarted branch reads");
         assert_eq!(reading.branch, git::MAIN_BRANCH);
         assert_eq!(Some(reading.commit.clone()), git::main_head(&repo));
         assert!(
@@ -3150,7 +3150,7 @@ pub(crate) mod tests {
     /// `main` moves by deploy, never by an editor.
     #[test]
     fn main_is_not_editable() {
-        let err = Writing::open(git::MAIN_BRANCH, None, "shared").expect_err("main is refused");
+        let err: NotWritten = Writing::open(git::MAIN_BRANCH, None, "shared").expect_err("main is refused");
         assert!(err.refusal.message().contains("deploy"), "{err:?}");
         // Not a conflict: nothing moved, and there is nothing to carry anywhere.
         assert!(err.conflict.is_none(), "{err:?}");
@@ -3170,8 +3170,8 @@ pub(crate) mod tests {
                 content: Some(incoming.finish(None).unwrap().text().into_bytes()),
             }
         });
-        let writing = Writing::open_in(&data, "work", None, "shared").unwrap();
-        writing.commit(edits.collect(), "seed", &Actor::system()).unwrap();
+        let writing = Writing::open_in::<ANY>(&data, "work", None, "shared").unwrap();
+        writing.commit::<ANY>(edits.collect(), "seed", &Actor::system()).unwrap();
         data
     }
 
@@ -3180,13 +3180,13 @@ pub(crate) mod tests {
     #[test]
     fn a_judgment_is_made_again_once_a_file_it_names_leaves_or_reaches_the_store() {
         let data = a_repo_holding("judged-store", &[("lookups/a.csv", b"ip,host\n")]);
-        let writing = Writing::open_in(&data, "work", None, "shared").unwrap();
+        let writing = Writing::open_in::<ANY>(&data, "work", None, "shared").unwrap();
         let tables = br#"[{"id": "a", "type": "csv", "path": "lookups/a.csv", "delimiter": ","}]"#;
         let edits = vec![git::FileEdit {
             path: "lookup-tables.json".to_string(),
             content: Some(tables.to_vec()),
         }];
-        let commit = writing.commit(edits, "a table", &Actor::system()).unwrap();
+        let commit = writing.commit::<ANY>(edits, "a table", &Actor::system()).unwrap();
         let repo = git::repo_path(&data);
         let judge = Judge::open(&repo, &commit);
         let first = judge.shared();
@@ -3220,7 +3220,7 @@ pub(crate) mod tests {
         let data = a_repo("unnamed-branch");
         let unnamed = BranchQuery::default();
         assert_eq!(unnamed.name(), git::MAIN_BRANCH);
-        assert!(Writing::open_in(&data, unnamed.name(), None, config_file::SHARED_DIR).is_err());
+        assert!(Writing::open_in::<ANY>(&data, unnamed.name(), None, config_file::SHARED_DIR).is_err());
         std::fs::remove_dir_all(&data).ok();
     }
 
@@ -3244,15 +3244,15 @@ pub(crate) mod tests {
         );
         let body: SourcesAndRoutes =
             serde_json::from_str(r#"{"exceptions":{"categories":{"math":"drop"}}}"#).expect("an exceptions body");
-        let response = Writing::open_in(&data, "work", None, "shared")
+        let response = Writing::open_in::<ANY>(&data, "work", None, "shared")
             .unwrap()
-            .save(Touches::OnlyManifest, "edit manifest", &Actor::system(), |file| {
+            .save::<ANY>(Touches::OnlyManifest, "edit manifest", &Actor::system(), |file| {
                 body.apply(file)
             })
             .unwrap();
         assert!(response.succeeded(), "saved: {response:?}");
 
-        let raw = Reading::open_in(&data, "work", "shared").unwrap().raw();
+        let raw = Reading::open_in::<ANY>(&data, "work", "shared").unwrap().raw();
         assert!(raw.unreadable.is_empty(), "{:?}", raw.unreadable);
         assert_eq!(raw.files_at, 4);
         assert_eq!(raw.file.lookup_tables[0].id, "hosts");
@@ -3341,9 +3341,9 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn save_work(data: &Path, touches: Touches, mutate: impl FnOnce(&mut FileConfig)) {
-        let response = Writing::open_in(data, "work", None, "shared")
+        let response = Writing::open_in::<ANY>(data, "work", None, "shared")
             .unwrap()
-            .save(touches, "an edit", &Actor::system(), mutate)
+            .save::<ANY>(touches, "an edit", &Actor::system(), mutate)
             .unwrap();
         assert!(response.succeeded(), "saved: {response:?}");
     }
@@ -3356,7 +3356,7 @@ pub(crate) mod tests {
         save_work(&data, Touches::OnlyPipelines, |file| {
             file.pipelines = vec![pipeline_p(Some("1"))]
         });
-        let writing = Writing::open_in(&data, "work", None, "shared").unwrap();
+        let writing = Writing::open_in::<ANY>(&data, "work", None, "shared").unwrap();
         let read_at = writing.parent.clone();
         save_work(&data, Touches::OnlyPipelines, |file| {
             file.pipelines = vec![pipeline_p(Some("2"))]
@@ -3364,7 +3364,7 @@ pub(crate) mod tests {
         let moved = git::branch_tip(&git::repo_path(&data), "work").unwrap();
 
         let refused = writing
-            .save(Touches::OnlyPipelines, "undo", &Actor::system(), |file| {
+            .save::<ANY>(Touches::OnlyPipelines, "undo", &Actor::system(), |file| {
                 file.pipelines = vec![pipeline_p(None)]
             })
             .unwrap();
@@ -3380,7 +3380,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn work(data: &Path) -> FileConfig {
-        Reading::open_in(data, "work", "shared").unwrap().raw().file
+        Reading::open_in::<ANY>(data, "work", "shared").unwrap().raw().file
     }
 
     /// A read of `branch`, at `at` where one is named.
@@ -3412,20 +3412,20 @@ pub(crate) mod tests {
         commit_to(&data, "other", &[("sources.json", b"[]".to_vec())]);
         let elsewhere = git::branch_tip(&repo, "other").unwrap();
 
-        let tip = config_at(&data, "work", None).unwrap();
+        let tip = config_at::<ANY>(&data, "work", None).unwrap();
         assert_eq!(Some(tip.commit.as_str()), git::branch_tip(&repo, "work").as_deref());
         assert_eq!(tip.body.config.sources.len(), 2);
 
-        let base = config_at(&data, "work", Some(&left_at)).unwrap();
+        let base = config_at::<ANY>(&data, "work", Some(&left_at)).unwrap();
         assert_eq!(base.commit, left_at);
         assert_eq!(base.body.config.sources.len(), 1, "as the branch started");
         assert!(
-            config_at(&data, "work", Some(&deployed)).is_ok(),
+            config_at::<ANY>(&data, "work", Some(&deployed)).is_ok(),
             "main's history is readable"
         );
 
         for refused in [elsewhere.as_str(), &left_at[..12], "main"] {
-            assert!(config_at(&data, "work", Some(refused)).is_err(), "{refused}");
+            assert!(config_at::<ANY>(&data, "work", Some(refused)).is_err(), "{refused}");
         }
         std::fs::remove_dir_all(&data).ok();
     }
@@ -3445,7 +3445,7 @@ pub(crate) mod tests {
                 },
             ]
         });
-        let read = |id: &str, at: Option<&str>| pipeline_in(&data, config_file::SHARED_DIR, id, &read_of("work", at));
+        let read = |id: &str, at: Option<&str>| pipeline_in::<ANY>(&data, config_file::SHARED_DIR, id, &read_of("work", at));
 
         let tip = read("p", None).unwrap();
         assert_eq!(Some(tip.commit.as_str()), git::branch_tip(&repo, "work").as_deref());
@@ -3472,7 +3472,7 @@ pub(crate) mod tests {
     #[test]
     fn an_unsafe_group_id_is_refused_as_a_scope() {
         for unsafe_id in ["../../escaped", "a/b", ".hidden"] {
-            let err = Scope::parse(unsafe_id).expect_err("not a safe path component");
+            let err: Refusal = Scope::parse(unsafe_id).expect_err("not a safe path component");
             assert!(err.message().contains(unsafe_id), "names what was wrong: {err}");
         }
     }

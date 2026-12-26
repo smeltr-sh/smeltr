@@ -83,6 +83,14 @@ impl<T> Envelope<Settings<T>> {
     pub fn settings(settings: T) -> Self {
         Envelope::ok(Settings { settings })
     }
+
+    /// These settings, refused as `refused` says when a write was: the form shows them and what to correct.
+    pub fn unless<const CODES: u16>(self, refused: Option<Refusal<CODES>>) -> Self {
+        match refused {
+            Some(Refusal { status, errors, .. }) => Envelope { status, errors, ..self },
+            None => self,
+        }
+    }
 }
 
 /// An answer that is `STATUS` when nothing is refused, where any other is 200.
@@ -517,10 +525,10 @@ mod tests {
     /// A write refused stands beside the settings as stored, so the form shows them and what to correct.
     #[test]
     fn settings_stand_beside_a_refusal() {
-        let refused = Envelope::settings(7, Some(Refusal::invalid("no")));
+        let refused = Envelope::settings(7).unless(Some(Refusal::<ANY>::invalid("no")));
         assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(refused.body.settings, 7);
-        let read = Envelope::settings(7, None);
+        let read = Envelope::settings(7).unless::<ANY>(None);
         assert_eq!((read.status, read.errors.len()), (StatusCode::OK, 0));
     }
 
@@ -538,12 +546,12 @@ mod tests {
 
     #[test]
     fn a_refused_answer_carries_its_reason_and_a_good_one_does_not() {
-        let refused = Refusal::conflict("the name exists").into_response();
+        let refused = Refusal::<ANY>::conflict("the name exists").into_response();
         assert_eq!(
             refused.extensions().get::<Reason>().map(|s| s.0.as_str()),
             Some("the name exists")
         );
-        let kept_back = Refusal {
+        let kept_back: Refusal = Refusal {
             logged: Some("store.db is locked".into()),
             ..Refusal::unavailable("the account store is unavailable")
         };
@@ -669,7 +677,7 @@ mod tests {
 
     #[test]
     fn a_failure_answers_its_status() {
-        let response = Refusal::not_found("gone").into_response();
+        let response = Refusal::<ANY>::not_found("gone").into_response();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
         assert_eq!(Envelope::done().into_response().status(), StatusCode::OK);
@@ -712,7 +720,7 @@ mod tests {
             field: Some("topic"),
             ..config_file::ValidationError::from("no topic".to_string())
         };
-        let refused = Refusal::from(&invalid);
+        let refused: Refusal = Refusal::from(&invalid);
         assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(refused.errors, vec![ApiError::from_validation(&invalid)]);
     }

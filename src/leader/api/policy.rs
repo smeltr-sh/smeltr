@@ -256,7 +256,7 @@ mod tests {
 
     #[test]
     fn an_unmet_need_is_refused_as_forbidden() {
-        let refused = Refusal::from(area("payments", Level::Editor));
+        let refused: Refusal = Refusal::from(area("payments", Level::Editor));
         assert_eq!(refused.status, axum::http::StatusCode::FORBIDDEN);
         assert_eq!(refused.message(), "this needs editor in payments");
     }
