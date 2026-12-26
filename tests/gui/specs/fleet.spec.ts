@@ -1412,6 +1412,7 @@ test("a worker's partitions and threads fold, closed until opened", async ({
   await expect(line).toBeHidden();
   await threads.locator('summary').click();
   await expect(line).toBeVisible();
+  await expect(threads.locator('.thread-line b:empty')).toHaveCount(0);
 
   const partitions = admin.locator('details.partitions');
   await expect(partitions.getByText('No partitions owned.')).toBeHidden();

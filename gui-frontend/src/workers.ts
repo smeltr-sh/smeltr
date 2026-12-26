@@ -15,10 +15,10 @@ import type {
 
 /** How many of these are threads. A `worker` report is the process
  * itself -- the bootstrap placeholder, or the deploy-time gauges -- and
- * is no thread. A worker older than the pool states no kind, and its
- * report is a thread. */
+ * is no thread. A report with no kind is no thread either: it has samples
+ * that name none of the worker's running threads. */
 export function runningThreads(threads: ThreadHealth[]): number {
-  return threads.filter((t) => t.kind !== 'worker').length;
+  return threads.filter((t) => t.kind && t.kind !== 'worker').length;
 }
 
 /** One row of the Workers table. */

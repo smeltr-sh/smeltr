@@ -6,7 +6,7 @@
   listed above its file, and one on a file the diff does not hold above them all.
 -->
 <script lang="ts">
-  import { commitDiff, type CommentAnchor, type FileChangeDto } from './api';
+  import { commitDiff, errorText, type CommentAnchor, type FileChangeDto } from './api';
   import { openOnBranch } from './unsavedGuard';
   import { count, shortPath } from './time';
   import { editorFor } from './nav';
@@ -14,6 +14,7 @@
   import ThreadView from './ThreadView.svelte';
   import { threadsOnLine, type Thread } from './threads';
   import { parseUnifiedDiff } from './unifiedDiff';
+  import { Latest } from './latest.svelte';
   import SortButton from './SortButton.svelte';
   import { TableSort } from './sort.svelte';
 
@@ -39,29 +40,19 @@
   let files = $state<FileChangeDto[]>([]);
   let selectedPath = $state<string | null>(null);
   let diffText = $state('');
-  let diffLoading = $state(false);
-  let diffFailed = $state(false);
-
-  /** Which load is newest, so a slower earlier one cannot land over it. */
-  let loads = 0;
+  const diff = new Latest();
 
   /** `path === null` is the whole range; only that call updates `files`, so
    * narrowing to one file never shrinks the table it was picked from. */
-  async function loadDiff(path: string | null) {
-    const mine = ++loads;
-    diffLoading = true;
-    diffFailed = false;
-    try {
-      const res = await commitDiff(from, to, path ?? undefined);
-      if (mine !== loads) return;
-      if (path === null) files = res.files;
-      diffText = res.diff;
-      if (!res.ok) diffFailed = true;
-    } catch (e) {
-      if (mine === loads) diffFailed = true;
-    } finally {
-      if (mine === loads) diffLoading = false;
-    }
+  function loadDiff(path: string | null) {
+    return diff.ask(
+      () => commitDiff(from, to, path ?? undefined),
+      (res) => {
+        if (path === null) files = res.files;
+        diffText = res.diff;
+        if (!res.ok) diff.error = errorText(res.errors);
+      },
+    );
   }
 
   $effect(() => {
@@ -198,9 +189,9 @@
     <h2 class="uppercase-label">Diff</h2>
     <span class="dim mono scope">{selectedPath ? shortPath(selectedPath) : 'whole change'}</span>
   </div>
-  {#if diffLoading}
+  {#if diff.running}
     <div class="card-body"><p class="dim">Loading&hellip;</p></div>
-  {:else if diffFailed}
+  {:else if diff.error}
     <!-- The error bar says why. -->
   {:else}
     {#each away as t (t.id)}
