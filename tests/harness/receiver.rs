@@ -1,6 +1,6 @@
 //! What the receiver fuzzers share: how a receiver listens and under what TLS, the authorities and certificates every
 //! receiver and sender here is under, the receiver built as a source, one HTTP request to it as a client of each kind,
-//! and the commit of what it took, alone or as it drains the source.
+//! the commit of what it took, alone or as it drains the source, and the watch for a panic on its threads.
 //!
 //! Each fuzzer keeps its settings beyond these, its requests, its checks and its live half.
 

@@ -1357,7 +1357,7 @@ remote_write:
                 let (status, answer) = plain(web, "POST", "/-/reload", Duration::from_secs(60));
                 if let Some((stop, drain)) = draining {
                     stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                    let _ = drain.join();
+                    drain.join().unwrap();
                 }
                 if status != 200 {
                     let logs = std::process::Command::new("docker")
