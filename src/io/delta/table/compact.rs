@@ -254,7 +254,7 @@ impl DeltaMaintainer {
                 break;
             }
             let Some(wait) = retry.next(&CommitError::Conflict, Instant::now()) else {
-                return Ok(0);
+                return Err(retry.conflicted());
             };
             std::thread::sleep(wait);
         }

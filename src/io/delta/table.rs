@@ -3803,6 +3803,35 @@ mod tests {
         maintainer.compact(&mut maintainer.read()?, maintenance)
     }
 
+    #[test]
+    fn a_compaction_another_writer_beats_until_the_stall_timeout_logs_it() {
+        let table = Table::new();
+        let mut committer = table.open(&st(&[("a", DataType::Str)]), &[]).unwrap();
+        for value in ["x", "y"] {
+            let file = written(&table, &committer, &[value]);
+            committer.commit(&[file]).unwrap();
+        }
+        checkpoint::write(&committer.log, &committer.snapshot, Compression::Snappy).unwrap();
+        let mut maintainer = maintainer(&committer);
+        // Over by the first try's end. The store in memory answers at once, so no request runs out of time.
+        let objects = objects::Objects {
+            stall_after: Duration::from_nanos(1),
+            ..table.log().objects().clone()
+        };
+        maintainer.log = Log::new(objects, "tbl");
+        table.take_next(&[json!({"commitInfo": {}})]);
+
+        let memory = crate::memory_bank::ample();
+        let said = crate::logs::said(|| maintainer.maintain(Maintenance::Daily, &memory));
+
+        let error = "commit did not land within 1ns: other writer commits interrupted the write 1 time";
+        let told = |fields: &[(String, String)]| fields.contains(&("error".to_string(), error.to_string()));
+        assert!(
+            (said.iter()).any(|(_, _, name, fields)| name == "files_not_compacted" && told(fields)),
+            "{said:?}"
+        );
+    }
+
     /// Maintenance has memory of its own, so a destination whose own is all taken still has its table compacted.
     #[test]
     fn maintenance_compacts_while_the_destination_has_no_memory_free() {
