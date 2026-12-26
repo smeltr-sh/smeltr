@@ -4,7 +4,7 @@
 //! ```mermaid
 //! flowchart LR
 //!   L["route list<br/>(path, method, what it does, handler)"] --> R[the leader's router]
-//!   L --> A["the AI agent's catalog,<br/>without the public routes and the uploads"]
+//!   L --> A["the AI agent's catalog,<br/>without what is not the agent's to call"]
 //!   L --> O["website/src/lib/openapi.json"] --> W[the website's API reference]
 //! ```
 //!
@@ -189,7 +189,6 @@ pub(crate) struct Listed {
     operation: Operation,
 }
 
-#[cfg(test)]
 impl Listed {
     /// Whether this is `method` on `path`.
     pub(crate) fn is(&self, method: &str, path: &str) -> bool {

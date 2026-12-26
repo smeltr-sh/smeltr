@@ -1763,7 +1763,7 @@ fn a_persons_agent_calls_the_api_as_them_within_what_they_let_it() {
     let fresh = read["items"].as_array().unwrap().last().unwrap().clone();
     assert_eq!(
         fresh,
-        serde_json::json!({"kind": "fresh", "summary": "They read what runs in shared."}),
+        serde_json::json!({"kind": "fresh", "turn": 16, "summary": "They read what runs in shared."}),
         "{read}"
     );
     assert_eq!(read["context"]["used"], 1, "{read}");
@@ -1854,9 +1854,9 @@ fn an_agent_reads_back_only_its_own_conversation() {
     // A search for no word would match every item.
     let (status, _) = leader.get_as(&op.session, &format!("/api/agent/conversations/{id}?q=%20"));
     assert_eq!(status, 400);
-    // Naming no turns, the GUI reads the conversation whole, as before.
+    // Naming no turns, the GUI reads the conversation whole.
     let (_, whole) = leader.get_as(&op.session, &format!("/api/agent/conversations/{id}"));
-    assert!(whole["conversation"]["items"][0].get("turn").is_none(), "{whole}");
+    assert_eq!(whole["conversation"]["items"][0]["turn"], 0, "{whole}");
     // `since` reads only the turns after those the GUI holds, and says how many there are.
     let (_, all) = leader.get_as(&op.session, &format!("/api/agent/conversations/{id}?since=0"));
     assert_eq!(all["conversation"]["items"], whole["conversation"]["items"], "{all}");

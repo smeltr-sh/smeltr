@@ -97,7 +97,7 @@ pub struct ByAgent {
 /// How much of what a person holds their agent may use: at most `default` in every area the person holds, or the
 /// level `areas` names for that area. With `administrator`, the agent of a person holding the [`ADMINISTRATOR`] role
 /// holds that role too, and so everything; for anyone else it gives nothing.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AgentPermissions {
     #[serde(default)]

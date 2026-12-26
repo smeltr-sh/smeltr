@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use axum::Router;
-use axum::routing::{get, post};
+use axum::routing::get;
 
 use crate::leader::api::route_list::Routes;
 use crate::leader::{self, AppState};
@@ -74,24 +74,7 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
         ));
     let routes = compose(state.clone(), stateful);
 
-    let people = listed_with_auth()
-        .router
-        .route(
-            "/api/me/agent-permissions",
-            get(agents::get_permissions).put(agents::put_permissions),
-        )
-        .route(
-            "/api/me/agent-instructions",
-            get(agents::get_instructions).put(agents::put_instructions),
-        )
-        .route("/api/agent/models", get(chat::models))
-        .route("/api/agent/web-page", get(agents::web_page))
-        .route("/api/agent/conversations", get(chat::list).post(chat::start))
-        .route("/api/agent/conversations/{id}", get(chat::read).delete(chat::delete))
-        .route("/api/agent/conversations/{id}/messages", post(chat::add_message))
-        .route("/api/agent/conversations/{id}/stop", post(chat::stop))
-        .route("/api/agent/conversations/{id}/context", post(chat::context))
-        .with_state(auth.clone());
+    let people = listed_with_auth().router.with_state(auth.clone());
 
     // Merged after the limit, so a caller nobody knows cannot send a large body.
     let people = people
@@ -159,6 +142,7 @@ fn listed_with_auth() -> Routes<gate::Auth> {
     let modules = [
         accounts::routes(),
         agents::routes(),
+        chat::routes(),
         key_accounts::routes(),
         oidc::routes(),
         roles::routes(),

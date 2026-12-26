@@ -25,17 +25,80 @@ use crate::leader::api::gate::Auth;
 use crate::leader::api::route_list::{Methods, Routes};
 
 pub(crate) fn routes() -> Routes<Auth> {
-    Routes::new().route(
-        "/api/settings/agent",
-        Methods::new()
-            .get(
-                "Read the AI agent settings",
-                "The answer has no API key. `apiKeySet` says whether one is stored.",
-                get_settings,
-            )
-            .put(
-                "Set the model and the rules for AI agents",
-                "What an agent reads is sent to `endpoint`, so make sure that you may send your \
+    Routes::new()
+        .route(
+            "/api/me/agent-permissions",
+            Methods::new()
+                .get(
+                    "Read what your AI agent may do",
+                    "`default` is the most that your agent may do in an area, and `areas` has the \
+                     areas with another limit. Your agent never has more access than your own \
+                     account.",
+                    get_permissions,
+                )
+                .put(
+                    "Set what your AI agent may do",
+                    "Your agent never has more access than your own account. `default` is the most \
+                     that it may do in an area: `viewer`, `editor` or `deployer`. To set another \
+                     limit for an area, add it to `areas`. Each key in `areas` is `shared` or a \
+                     worker group's ID.\n\n\
+                     The request replaces all the permissions, so if you leave out `areas`, every \
+                     area gets the `default`. If you leave out `administrator`, it is false. Set \
+                     `administrator` to true only if your agent may do everything that you may do \
+                     as an administrator. If your account is not an administrator, `administrator` \
+                     changes nothing.\n\n\
+                     If AI agents are turned off, the request is refused with 409. An agent cannot \
+                     send this request.",
+                    put_permissions,
+                ),
+        )
+        .route(
+            "/api/me/agent-instructions",
+            Methods::new()
+                .get(
+                    "Read the instructions that your AI agent follows",
+                    "`instructions` are your own, and only your agent follows them. \
+                     `administratorInstructions` are the ones that an administrator set for every \
+                     agent.",
+                    get_instructions,
+                )
+                .put(
+                    "Set the instructions that your AI agent follows",
+                    "Your agent follows them from your next message on. They can be up to 16 KiB. \
+                     To remove them, send an empty string.\n\n\
+                     If AI agents are turned off, the request is refused with 409. An agent cannot \
+                     send this request.",
+                    put_instructions,
+                ),
+        )
+        .route(
+            "/api/agent/web-page",
+            Methods::new().get(
+                "Read a web page that AI agents may read",
+                "This reads the page at `url` and does not search the web. The page must be on \
+                     a site that an administrator lists, or on a subdomain of one. If it is not, \
+                     the request is refused with 403. An administrator can read the list as `sites` \
+                     in `GET /api/settings/agent`. The leader does not follow a redirect. It \
+                     refuses the request with 502, and the error names the address to send instead.\n\n\
+                     An HTML page comes without scripts, styles, or any attribute but `href`.\n\n\
+                     A long page comes in parts. If the answer has `next`, send that number as \
+                     `from` to read on.\n\n\
+                     If AI agents are turned off, the request is refused with 409. If the leader \
+                     cannot read the page, it is refused with 502.",
+                web_page,
+            ),
+        )
+        .route(
+            "/api/settings/agent",
+            Methods::new()
+                .get(
+                    "Read the AI agent settings",
+                    "The answer has no API key. `apiKeySet` says whether one is stored.",
+                    get_settings,
+                )
+                .put(
+                    "Set the model and the rules for AI agents",
+                    "What an agent reads is sent to `endpoint`, so make sure that you may send your \
                      data there. While `enabled` is true, the leader asks the endpoint for a short \
                      answer before it saves, and refuses settings that do not work.\n\n\
                      If you leave out `apiKey`, the stored one is kept, unless you change \
@@ -49,9 +112,9 @@ pub(crate) fn routes() -> Routes<Auth> {
                      can read web pages only on the `sites` you list, such as `docs.example.com`, \
                      and on their subdomains. List only sites you trust, because an agent could \
                      send them data it has read. An agent cannot set `instructions` or `sites`.",
-                put_settings,
-            ),
-    )
+                    put_settings,
+                ),
+        )
 }
 
 /// Why an agent is refused a change to what it may do: only a person sets that.
@@ -84,7 +147,7 @@ pub(crate) async fn agents_are_on(auth: &Auth) -> Result<(), Refusal> {
 }
 
 /// `GET /api/me/agent-permissions`: what the caller lets their own agent use.
-pub(crate) async fn get_permissions(
+async fn get_permissions(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
 ) -> Result<Envelope<AgentPermissions>, Refusal> {
@@ -94,7 +157,7 @@ pub(crate) async fn get_permissions(
 }
 
 /// `PUT /api/me/agent-permissions`: replace what the caller lets their own agent use. Refused to their agent.
-pub(crate) async fn put_permissions(
+async fn put_permissions(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
     by_agent: Option<Extension<ByAgent>>,
@@ -121,7 +184,7 @@ pub(crate) async fn put_permissions(
 }
 
 /// What a person's agent is told to do in every conversation.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct InstructionsDto {
     instructions: String,
@@ -129,14 +192,14 @@ pub(crate) struct InstructionsDto {
     administrator_instructions: String,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PutInstructions {
     instructions: String,
 }
 
 /// `GET /api/me/agent-instructions`: what the caller tells their own agent, and what the administrator tells everyone's.
-pub(crate) async fn get_instructions(
+async fn get_instructions(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
 ) -> Result<Envelope<InstructionsDto>, Refusal> {
@@ -152,7 +215,7 @@ pub(crate) async fn get_instructions(
 }
 
 /// `PUT /api/me/agent-instructions`: replace what the caller tells their own agent. Refused to their agent.
-pub(crate) async fn put_instructions(
+async fn put_instructions(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
     by_agent: Option<Extension<ByAgent>>,
@@ -178,7 +241,7 @@ pub(crate) async fn put_instructions(
 /// (`agent::MAX_RESULT`).
 const MOST_PAGE: usize = 30 * 1024;
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 pub(crate) struct WebPageQuery {
     url: String,
     /// The byte of the page's text to read from: `next` of the answer before.
@@ -186,7 +249,7 @@ pub(crate) struct WebPageQuery {
     from: usize,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct WebPage {
     url: String,
     /// Where the rest of the text begins, when there is more.
@@ -210,7 +273,7 @@ impl WebPage {
 
 /// `GET /api/agent/web-page`: a page on a listed site. The request is recorded, with who made it, before the
 /// site is asked.
-pub(crate) async fn web_page(
+async fn web_page(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
     Query(WebPageQuery { url, from }): Query<WebPageQuery>,
