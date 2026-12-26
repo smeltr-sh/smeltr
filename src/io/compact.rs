@@ -2150,7 +2150,10 @@ mod tests {
         let values = arrow_array::BinaryArray::from_iter_values(random.chunks(64 << 10));
         let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(values)]).unwrap();
         let most_at_once = |parts_in_flight, row_group: usize| {
-            let store = Arc::new(FakeStore::default());
+            // One call of `Upload::write` starts as many parts as may upload at once, in far less than this.
+            let mut store = FakeStore::default();
+            store.part_takes = std::time::Duration::from_millis(50);
+            let store = Arc::new(store);
             let objects = Objects {
                 store: store.clone(),
                 ..objects()

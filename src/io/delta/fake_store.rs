@@ -51,29 +51,29 @@ pub(crate) struct FakeStore {
     pub(super) then: Option<(AtomicUsize, Arc<InMemory>)>,
     /// The parts uploading now, and the most that were ever uploading at once.
     pub(crate) uploading: Arc<Mutex<(usize, usize)>>,
+    /// How long a part's upload takes, so that parts sent together are uploading at the same time.
+    pub(crate) part_takes: Duration,
 }
-
-/// How long a part's upload takes, so that parts sent together are uploading at the same time.
-const PART_LANDS_AFTER: Duration = Duration::from_millis(50);
 
 /// A multipart upload that counts its parts in [`FakeStore::uploading`].
 #[derive(Debug)]
 struct Parts {
     inner: Box<dyn MultipartUpload>,
     uploading: Arc<Mutex<(usize, usize)>>,
+    part_takes: Duration,
 }
 
 #[async_trait]
 impl MultipartUpload for Parts {
     fn put_part(&mut self, data: PutPayload) -> UploadPart {
-        let (part, uploading) = (self.inner.put_part(data), self.uploading.clone());
+        let (part, uploading, takes) = (self.inner.put_part(data), self.uploading.clone(), self.part_takes);
         {
             let mut counts = uploading.lock();
             counts.0 += 1;
             counts.1 = counts.1.max(counts.0);
         }
         Box::pin(async move {
-            tokio::time::sleep(PART_LANDS_AFTER).await;
+            tokio::time::sleep(takes).await;
             uploading.lock().0 -= 1;
             part.await
         })
@@ -168,6 +168,7 @@ impl ObjectStore for FakeStore {
         Ok(Box::new(Parts {
             inner: self.now().put_multipart_opts(to, opts).await?,
             uploading: self.uploading.clone(),
+            part_takes: self.part_takes,
         }))
     }
 
