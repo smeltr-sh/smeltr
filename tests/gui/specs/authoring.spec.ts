@@ -4539,6 +4539,11 @@ test('A10: a Delta source fills its columns from the table and is saved as the l
     await expect(failed).toBeHidden();
     await expect(dialog.getByRole('cell', { name: 'c1@example.com' })).toBeVisible();
     await admin.screenshot({ path: test.info().outputPath('delta-source-columns.png') });
+    const rewritten = dialog.getByRole('button', { name: 'About rewritten files', exact: true });
+    await rewritten.click();
+    await expect(admin.getByText(/the commit has no\s+change data files/)).toBeVisible();
+    await admin.screenshot({ path: test.info().outputPath('delta-rewritten-files-help.png') });
+    await rewritten.click();
     await dialog.getByRole('combobox', { name: /^start at/ }).selectOption('latest');
     await dialog.getByRole('combobox', { name: /^rewritten files/ }).selectOption('skip');
     await add.click();
