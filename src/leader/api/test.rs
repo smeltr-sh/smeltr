@@ -18,7 +18,7 @@ use crate::config_file::{self, Impact, Lock, Locked, TestDto, TestSummary, Verdi
 use crate::leader::access::{Access, Level};
 use crate::leader::api::branch::{NO_BRANCH, NOT_A_BRANCH_NAME};
 use crate::leader::api::route_list::{Methods, Routes, refusing};
-use crate::leader::api::samples::ID_CLASHES;
+use crate::leader::api::samples::{BAD_DELETE, ID_CLASHES};
 use crate::leader::deploy_checks::FailingTest;
 use crate::leader::envelope::{ApiError, Envelope, Refusal};
 use crate::leader::preview::{TestResult, lock_test, run_test};
@@ -28,8 +28,7 @@ use crate::startup_config::leader_data_dir;
 
 use crate::leader::api;
 use crate::leader::api::config::{
-    Addressed, BAD_NAME, BAD_NAME_OR_COMMIT, BAD_WRITE, BRANCH_MOVED, BranchQuery, ConfigQuery, NO_GROUP,
-    NOT_IN_HISTORY, Save,
+    Addressed, BAD_NAME, BAD_NAME_OR_COMMIT, BRANCH_MOVED, BranchQuery, ConfigQuery, NO_GROUP, NOT_IN_HISTORY, Save,
 };
 
 pub(crate) fn routes() -> Routes<AppState> {
@@ -83,7 +82,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                 .delete(
                     "Delete a test on a branch",
                     "Name a work branch in `branch`. Main cannot be edited directly.",
-                    refusing!(delete_test, 404 => NO_GROUP, 409 => BRANCH_MOVED, 422 => BAD_WRITE),
+                    refusing!(delete_test, 404 => NO_GROUP, 409 => BRANCH_MOVED, 422 => BAD_DELETE),
                 ),
         )
         .route(

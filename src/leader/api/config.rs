@@ -40,8 +40,8 @@ pub(crate) const NO_GROUP: &str =
 pub(crate) const NO_PIPELINE: &str =
     "There is no pipeline with this ID in the area. Look it up in `GET /api/areas/{area}/pipelines`.";
 pub(crate) const BRANCH_MOVED: &str = "The branch moved after you read it. Check your change against the branch as it \
-                                       is now. Then send the `commit` from `GET /api/areas/{area}` as \
-                                       `x-smeltr-base-commit`.";
+                                       is now. Then send the `commit` that `GET /api/areas/{area}` answers for the \
+                                       same `branch` as `x-smeltr-base-commit`.";
 pub(crate) const NOT_IN_HISTORY: &str =
     "The commit in `at` is not on the branch or on main. Leave out `at` to read the newest commit.";
 pub(crate) const BAD_NAME: &str = "The area or `branch` is not a valid name. Look up a branch in `GET /api/branches`.";
