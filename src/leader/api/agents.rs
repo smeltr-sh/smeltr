@@ -43,9 +43,10 @@ pub(crate) fn routes() -> Routes<Auth> {
                      limit for an area, add it to `areas`. Each key in `areas` is `shared` or a \
                      worker group's ID.\n\n\
                      The request replaces all the permissions, so if you leave out `areas`, every \
-                     area gets the `default`. Set `administrator` to true only if your agent may do \
-                     everything that you may do as an administrator. If your account is not an \
-                     administrator, `administrator` changes nothing.\n\n\
+                     area gets the `default`. If you leave out `administrator`, it is false. Set \
+                     `administrator` to true only if your agent may do everything that you may do \
+                     as an administrator. If your account is not an administrator, `administrator` \
+                     changes nothing.\n\n\
                      If AI agents are turned off, the request is refused with 409. An agent cannot \
                      send this request.",
                     put_permissions,
@@ -76,8 +77,10 @@ pub(crate) fn routes() -> Routes<Auth> {
                 "Read a web page that AI agents may read",
                 "This reads the page at `url` and does not search the web. The page must be on \
                      one of the `sites` in `GET /api/settings/agent`, or on a subdomain of one. If \
-                     it is not, the request is refused with 403. An HTML page comes without \
-                     scripts, styles, or any attribute but `href`.\n\n\
+                     it is not, the request is refused with 403. The leader does not follow a \
+                     redirect. It refuses the request with 502, and the error names the address to \
+                     send instead.\n\n\
+                     An HTML page comes without scripts, styles, or any attribute but `href`.\n\n\
                      A long page comes in parts. If the answer has `next`, send that number as \
                      `from` to read on.\n\n\
                      If AI agents are turned off, the request is refused with 409. If the leader \

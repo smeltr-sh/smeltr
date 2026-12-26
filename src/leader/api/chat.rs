@@ -44,8 +44,10 @@ pub(crate) fn routes() -> Routes<Auth> {
                 .get(
                     "List your conversations with your AI agent",
                     "The conversation with the newest message comes first. The answer has only your \
-                     own conversations. The leader deletes a conversation `keepDays` after its last \
-                     message. `keepDays` is in `GET /api/settings/agent`.",
+                     own conversations. Each account has its own AI agent. If a script sends a key, \
+                     these are the conversations of the key account, not yours.\n\n\
+                     The leader deletes a conversation `keepDays` after its last message. \
+                     `keepDays` is in `GET /api/settings/agent`.",
                     list,
                 )
                 .post(
@@ -53,10 +55,12 @@ pub(crate) fn routes() -> Routes<Auth> {
                     "The status of the answer is 202, and `id` is the new conversation's ID. The \
                      agent has not answered yet. Send `GET /api/agent/conversations/{id}` until \
                      `running` is false, and then read the agent's answer there.\n\n\
-                     What the agent may do is in `GET /api/me/agent-permissions`. To choose a \
-                     model, send an `id` from `GET /api/agent/models` as `model`, and one of its \
-                     `efforts` as `effort`. `page` tells the agent which page of the GUI you are \
-                     on, so a script leaves it out.\n\n\
+                     What the agent may do is in `GET /api/me/agent-permissions`. If a script sends \
+                     a key, set the permissions with the same key, because they belong to the key \
+                     account.\n\n\
+                     To choose a model, send an `id` from `GET /api/agent/models` as `model`, and \
+                     one of its `efforts` as `effort`. `page` tells the agent which page of the GUI \
+                     you are on, so a script leaves it out.\n\n\
                      If AI agents are turned off, the request is refused with 409.",
                     start,
                 ),
@@ -68,11 +72,13 @@ pub(crate) fn routes() -> Routes<Auth> {
                     "Read a conversation with an AI agent",
                     "If `running` is true, the agent is still answering. After that, `ended` is \
                      `answered`, `stopped` or `rounds`. `rounds` means that the agent stopped \
-                     because it had made too many requests for one message. If the answer failed, \
-                     `error` says why.\n\n\
-                     Without query fields, `items` has the whole conversation, and `turn` counts \
-                     the turns from 0. To get only what is new, send the last `turns` you got as \
-                     `since`.\n\n\
+                     because it had made too many requests for one message. To let it go on, send \
+                     another message.\n\n\
+                     If `ended` is null, `error` says why the answer failed. If both are null, the \
+                     leader has restarted since, so check `items` for the answer.\n\n\
+                     Without query fields, `items` has the whole conversation. Each item says in \
+                     `turn` which turn it is from, counted from 0. To get only what is new, send \
+                     the last `turns` you got as `since`.\n\n\
                      To read a range, send `from` and `to`. `to` is the turn to stop before. With \
                      only `from`, you get that one turn. With only `to`, you get every turn before \
                      it.\n\n\
