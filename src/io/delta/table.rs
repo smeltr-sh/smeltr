@@ -41,6 +41,7 @@ use super::source::{needs, supported};
 use super::unity::{Operation, UnityCatalog};
 use crate::core::column::DataType;
 use crate::heartbeat::TableKey;
+use crate::io::compact::LONGEST_NAME;
 use crate::io::files::{
     Ask, CommitError, Committer, DataFile, FileConfig, FileDestination, FileFormat, Layout, ParquetFormat, Partition,
     Partitioner, Refused, Reopen, Retry, Tables, Target, Writes,
@@ -51,6 +52,7 @@ use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{
     Compression, DeltaDestinationConfig, DeltaTable, DestinationConfig, Records, TableChanges, Tls, UnityCatalogTable,
 };
+use crate::io::sort::curve::Day;
 use crate::io::sort::{Asked, SortOrder, log_asked};
 use crate::io::table::{
     Kind, Listed, Literal, Maintain, Maintenance, NOT_CREATED, ROW_GROUPS, column_at, column_stats, in_chunk, iso_date,
@@ -504,7 +506,7 @@ impl DeltaCommitter {
             columns: self.partitions.clone(),
             in_chunk,
             defaults: self.partition_defaults()?,
-            unpartitioned_key_bytes: self.root.key(&format!("{}.parquet", "0".repeat(32))).len(),
+            unpartitioned_key_bytes: self.root.key(&format!("{}.parquet", "0".repeat(LONGEST_NAME))).len(),
         })
     }
 
@@ -628,10 +630,11 @@ impl DeltaCommitter {
         log_asked(self.log.subject(), self.config.table.name(), columns, asked);
         // An order that has not changed is not read again, so a warning that it cannot be applied comes once.
         let sorted_by = sort::columns(&self.snapshot);
-        if sorted_by != self.sorted_by {
-            self.sorted_by = sorted_by;
-            self.order = sort::order(&self.snapshot, &self.schema, self.config.table.name());
-        }
+        self.order = match sorted_by == self.sorted_by {
+            true => sort::with_ranges(self.order.clone(), &self.snapshot),
+            false => sort::order(&self.snapshot, &self.schema, self.config.table.name()),
+        };
+        self.sorted_by = sorted_by;
     }
 
     /// Sorts the table by `columns`, when `evolve schema` lets the destination change the table and it has no sort order.
@@ -671,6 +674,7 @@ impl DeltaCommitter {
             root: self.root.clone(),
             config: self.config.clone(),
             kept: None,
+            day: Day::default(),
         };
         let key = TableKey {
             destination: self.log.subject().to_string(),
@@ -810,7 +814,7 @@ fn add_action(
         let stats = stats(metadata, schema, &snapshot.metadata, &ordered, file.record_count);
         action["stats"] = json!(stats.to_string());
     }
-    if let Some(order) = &file.sort_order {
+    if let Some(order) = file.sort_order.as_ref().filter(|order| order.declared_id().is_some()) {
         action["tags"] = json!({ sort::SORT_ORDER: sort::text(order) });
     }
     Ok(Added {
@@ -855,6 +859,8 @@ struct DeltaMaintainer {
     config: DeltaDestinationConfig,
     /// The table as the last run left it, so a run that finds no checkpoint due reads only the commits made since then.
     kept: Option<Fit>,
+    /// The new files that compaction has read since it last checked the table's ranges.
+    day: Day,
 }
 
 /// The table as a run of maintenance read it, which this writer supports (`fits`). Each step that deletes or rewrites
@@ -945,8 +951,8 @@ impl Maintain for DeltaMaintainer {
 
 impl DeltaMaintainer {
     /// Does all of `maintenance` except writing a checkpoint and compacted commits. It logs what it leaves undone.
-    fn clean_and_compact(&self, fit: &mut Fit, maintenance: Maintenance) {
-        let subject = self.log.subject();
+    fn clean_and_compact(&mut self, fit: &mut Fit, maintenance: Maintenance) {
+        let subject = self.log.subject().to_string();
         if let Err(why) = checkpoint::clean(&self.log, fit, now_millis()) {
             tracing::warn!(name: "log_not_cleaned", target: "destinations", destination = subject, error = %why, "the table's expired log entries could not be deleted: the worker tries again in an hour");
         }
@@ -3799,7 +3805,7 @@ mod tests {
     /// The table's small files rewritten as a run of `committer`'s maintenance rewrites them, on the table as it is
     /// now.
     fn compact(committer: &DeltaCommitter, maintenance: Maintenance) -> Result<usize, String> {
-        let maintainer = maintainer(committer);
+        let mut maintainer = maintainer(committer);
         maintainer.compact(&mut maintainer.read()?, maintenance)
     }
 
@@ -3883,6 +3889,7 @@ mod tests {
             root: committer.root.clone(),
             config: committer.config.clone(),
             kept: None,
+            day: Day::default(),
         }
     }
 
@@ -4992,7 +4999,7 @@ mod tests {
         committer.commit(&files).unwrap();
         checkpoint::write(&committer.log, &committer.snapshot, Compression::Snappy).unwrap();
         let version = committer.snapshot.version;
-        let maintainer = maintainer(&committer);
+        let mut maintainer = maintainer(&committer);
         let mut fit = maintainer.read().unwrap();
         // Another writer removes one of partition b's files once the maintainer has read the table.
         let add = add(&committer, &files[2], 0).unwrap();
@@ -5070,7 +5077,7 @@ mod tests {
             committer.commit(std::slice::from_ref(file)).unwrap();
         }
         checkpoint::write(&committer.log, &committer.snapshot, Compression::Snappy).unwrap();
-        let maintainer = maintainer(&committer);
+        let mut maintainer = maintainer(&committer);
         let mut fit = maintainer.read().unwrap();
 
         let deleted = committer.snapshot.version + 1;
@@ -5144,10 +5151,12 @@ mod tests {
             None => file(&committer.lock(), &[], &[], None),
         };
         let mut encoder = format.open(&file.partition);
+        let path = committer.lock().file_path(&file.partition, &encoder.new_name());
         encoder.write(&rows);
         let (bytes, written) = encoder.finish();
         let written = written.unwrap();
         let file = DataFile {
+            path,
             size_bytes: bytes.len() as u64,
             record_count: rows.len() as u64,
             metadata: Some(Arc::new(written.metadata)),
@@ -5698,6 +5707,70 @@ mod tests {
         for add in &added {
             assert_eq!(add["tags"], json!({"smeltr.sortOrder": r#"[["a"]]"#}));
         }
+    }
+
+    #[test]
+    fn a_table_with_two_sort_columns_goes_on_a_curve_once_compaction_has_read_its_rows() {
+        let table = Table::new();
+        let record = st(&[("a", DataType::Str), ("b", DataType::Str)]);
+        let committer = table.open_as(&record, &sorted_config(&[], &["a", "b"])).unwrap();
+        let committer = Arc::new(Mutex::new(committer));
+        let rng = &mut crate::fuzz::Rng::seeded(1);
+        let mut values: Vec<[String; 2]> = Vec::new();
+        // Commits two files, and returns their add actions.
+        let mut two_files = |committer: &Arc<Mutex<DeltaCommitter>>| {
+            let files = [(); 2].map(|()| {
+                let rows: Vec<[String; 2]> = (0..800)
+                    .map(|_| [(); 2].map(|()| format!("{:06}", rng.below(1_000_000))))
+                    .collect();
+                let texts: Vec<[&str; 2]> = rows.iter().map(|row| row.each_ref().map(String::as_str)).collect();
+                let file = destination_file(&table, committer, None, &texts);
+                values.extend(rows);
+                file
+            });
+            let mut held = committer.lock();
+            held.commit(&files).unwrap();
+            adds(&table.commit(held.snapshot.version).unwrap())
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let tagged = |add: &Value| add["tags"].get(sort::SORT_ORDER).is_some();
+        let ranges = |committer: &DeltaCommitter| {
+            let property = committer.snapshot.metadata.property("smeltr.sortRanges")?;
+            Some(serde_json::from_str::<Value>(property).unwrap()["ranges"].clone())
+        };
+
+        // Until the table has ranges, its files are sorted by the columns in turn.
+        assert!(two_files(&committer).iter().all(tagged));
+        assert_eq!(ranges(&committer.lock()), None);
+        let (replaced, added) = compacted(&table, &mut committer.lock());
+        assert!(replaced == 1 && added.iter().all(tagged));
+
+        committer.lock().ask(&["a".into(), "b".into()]);
+        let first = ranges(&committer.lock()).expect("the run set the ranges");
+        let order = committer.lock().order.clone();
+        let on_curve =
+            |add: &Value| sort::file_order(add, &order) == crate::io::compact::FileOrder::Table && !tagged(add);
+        assert!(two_files(&committer).iter().all(on_curve));
+
+        // The two on the curve are merged, and the one that is not is sorted.
+        let (replaced, added) = compacted(&table, &mut committer.lock());
+        assert!(
+            replaced == 2 && added.len() == 2 && added.iter().all(on_curve),
+            "{added:?}"
+        );
+        committer.lock().advance().unwrap();
+        let (replaced, added) = compacted(&table, &mut committer.lock());
+        assert!(replaced == 1 && added.len() == 1 && on_curve(&added[0]), "{added:?}");
+        assert_eq!(added[0]["clusteringProvider"], sort::CLUSTERING_PROVIDER);
+        committer.lock().advance().unwrap();
+        assert_eq!(ranges(&committer.lock()), Some(first), "rows alike keep the ranges");
+        let (a, b) = (texts_of(&table, &added[0], "a"), texts_of(&table, &added[0], "b"));
+        let mut kept: Vec<[String; 2]> = a.into_iter().zip(b).map(|(a, b)| [a, b]).collect();
+        kept.sort();
+        values.sort();
+        assert!(kept == values, "every row is kept");
     }
 
     #[test]

@@ -55,6 +55,7 @@ use super::transform::{
 };
 use crate::core::column::DataType;
 use crate::heartbeat::TableKey;
+use crate::io::compact::LONGEST_NAME;
 use crate::io::files::{
     Ask, CommitError, Committer, DataFile, FileConfig, FileDestination, Layout, ParquetFormat, Partition, Refused,
     Reopen, Retry, Tables, Target, Writes, wait_each,
@@ -67,6 +68,7 @@ use crate::io::settings::{
     AwsSignIn, CatalogSignIn, Compression, DestinationConfig, IcebergDestinationConfig, IcebergTable, Records,
     S3Access, Tls,
 };
+use crate::io::sort::curve::Day;
 use crate::io::sort::{Asked, SortOrder, log_asked};
 use crate::io::table::{Listed, Maintain, Maintenance, NOT_CREATED, ROW_GROUPS, not_evolved, sweep};
 use crate::io::vended::{self, Credential};
@@ -1000,6 +1002,8 @@ struct IcebergMaintainer {
     subject: String,
     objects: Objects,
     config: IcebergDestinationConfig,
+    /// The new files that compaction has read since it last checked the table's ranges.
+    day: Day,
 }
 
 /// Returns the table's default spec. Err when files written with `schema` cannot be partitioned by it.
@@ -1015,7 +1019,7 @@ fn property_on(metadata: &TableMetadata, key: &str, default: bool) -> bool {
 
 /// The longest name a data file takes under the table's data location, after any hash: a partition's digest
 /// folder, then the file.
-const LONGEST_DATA_NAME: usize = "partition-".len() + 32 + 1 + 32 + ".parquet".len();
+const LONGEST_DATA_NAME: usize = "partition-".len() + 32 + 1 + LONGEST_NAME + ".parquet".len();
 
 /// The longest name a manifest or manifest list takes under the table's metadata location: a snapshot's list, whose
 /// snapshot id is never negative.
@@ -1138,6 +1142,7 @@ impl IcebergCommitter {
             subject: self.subject.clone(),
             objects: self.fit.objects.clone(),
             config: self.config.clone(),
+            day: Day::default(),
         }
     }
 
@@ -1212,9 +1217,11 @@ impl IcebergCommitter {
     fn take_order(&mut self) {
         let fit = &mut self.fit;
         let id = sort::default_id(&fit.metadata);
-        if id != fit.order.id {
-            fit.order = sort::order(&fit.metadata, id, &fit.schema, &self.config.table.name);
-        }
+        // An order that has not changed is not read again, so a warning that it cannot be applied comes once.
+        fit.order = match id == fit.order.id {
+            true => sort::with_ranges(fit.order.clone(), &fit.metadata),
+            false => sort::order(&fit.metadata, id, &fit.schema, &self.config.table.name),
+        };
     }
 
     /// Adds a bloom filter on each of `columns`, when `evolve schema` lets the destination change the table. A column
@@ -1841,7 +1848,7 @@ impl Fit {
             file.size_bytes as i64,
             stats,
         );
-        entry.sort_order_id = file.sort_order.as_ref().map(|order| order.id);
+        entry.sort_order_id = file.sort_order.as_ref().and_then(SortOrder::declared_id);
         Ok(entry)
     }
 

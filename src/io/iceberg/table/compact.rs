@@ -1,7 +1,7 @@
 //! Compaction of an Iceberg table. The table's assigned worker reads the live data files of its current snapshot that
 //! its default spec partitions, and the delete files that apply to them, as the spec's scan planning says. It rewrites
 //! groups of a partition's files (`compact::rewrites`) without their deleted rows. Without a sort order, each group
-//! becomes one file, or several when one file would pass twice the target file size. With one, files marked with it are
+//! becomes one file, or several when one file would pass twice the target file size. With one, files in it are
 //! merged into files that are each in that order, and in order from one to the next, and the others are sorted into one
 //! or more files, which a later run merges.
 //!
@@ -19,14 +19,16 @@ use arrow_array::RecordBatch;
 use arrow_schema::{Field, Schema as ArrowSchema};
 
 use super::{Fit, IcebergMaintainer, WriteSettings, snapshot_id};
-use crate::io::compact::{self, By, Cluster, Rewrite, Rewritten, RowOrder};
+use crate::io::compact::{self, By, FileOrder, Group, Rewrite, Rewritten, Run};
 use crate::io::files::{CommitError, Retry};
-use crate::io::iceberg::catalog::CommitFailure;
+use crate::io::iceberg::catalog::{CommitFailure, Requirement, Update};
 use crate::io::iceberg::manifest::{self, DataFileEntry, FileContent, Status};
 use crate::io::iceberg::metadata::Snapshot;
 use crate::io::iceberg::read::{Deletes, Listed, last_updated, row_id};
 use crate::io::iceberg::schema::{initial_defaults, parquet_annotations, with_field_ids};
 use crate::io::parquet::FileWriter;
+use crate::io::sort::SortOrder;
+use crate::io::sort::curve::{self, Day};
 use crate::io::table::Maintenance;
 use crate::memory_bank::MemoryGrant;
 
@@ -54,33 +56,62 @@ impl IcebergMaintainer {
         let cluster_bytes = compact::cluster_bytes(self.config.changes.sorted_file_cluster_bytes, target);
         let files = (data.into_iter()).filter(|l| l.spec_id == fit.spec.spec_id).map(|l| {
             let (bytes, written) = (l.entry.file_size_in_bytes as u64, l.entry.file_sequence_number);
-            ((l.partition(), fit.sorted(&l)), bytes, written, l)
+            (l.partition(), bytes, written, l)
         });
         let deleted = deletes.counts();
         let worn = |file: &Listed| {
             let deleted = deleted.get(file.entry.file_path.as_str());
             deleted.is_some_and(|&deleted| compact::worn(maintenance, deleted, file.entry.record_count))
         };
-        let groups = compact::rewrites(
-            files,
-            target,
-            cluster_bytes,
-            maintenance,
-            |(_, sorted)| RowOrder::of(&fit.order, *sorted),
-            worn,
-            |file| &file.entry.file_path,
-        );
+        let run = Run::new(target, cluster_bytes, std::mem::take(&mut self.day));
+        let file_order = |file: &Listed| fit.file_order(file);
+        let groups = run.rewrites(files, maintenance, &fit.order, file_order, worn, |file| {
+            &file.entry.file_path
+        });
         let rewritten = compact::run(
-            &mut (self, fit),
+            &mut (&mut *self, &mut *fit),
             groups,
             target,
             worn,
-            |(maintainer, fit), group| maintainer.rewrite(fit, &read, group, &deletes, target, cluster_bytes),
+            |(maintainer, fit), group| maintainer.rewrite(fit, &read, group, &deletes, &run),
             |(maintainer, fit), batch| maintainer.commit(fit, &read, &batch),
         );
         // The listed files are given back only once every group is rewritten or skipped.
         drop(held);
-        rewritten
+        self.day = run.day.into_inner();
+        let set = self.set_ranges(fit, maintenance, cluster_bytes);
+        rewritten.and_then(|rewritten| set.map(|()| rewritten))
+    }
+
+    /// Brings the table's ranges up to date with the files that maintenance has read (`Day::property`).
+    fn set_ranges(&mut self, fit: &Fit, maintenance: Maintenance, cluster_bytes: u64) -> Result<(), String> {
+        let stored = fit.metadata.properties.get(curve::PROPERTY).map(String::as_str);
+        let Some(ranges) = self
+            .day
+            .property(stored, &fit.order, maintenance == Maintenance::Daily, cluster_bytes)
+        else {
+            return Ok(());
+        };
+        let requirements = [Requirement::TableUuid(fit.metadata.table_uuid.clone())];
+        let updates = [Update::SetProperties([(curve::PROPERTY.to_string(), ranges)].into())];
+        let table = &self.config.table;
+        let mut retry = Retry::new(Instant::now(), fit.objects.stall_after);
+        loop {
+            let why = match (self.catalog).commit(&table.namespace, &table.name, &requirements, &updates) {
+                Ok(_) => break,
+                Err(CommitFailure::Unknown(why) | CommitFailure::Failed(why)) => why,
+                Err(CommitFailure::Conflict) => match retry.next(&CommitError::Conflict, Instant::now()) {
+                    Some(wait) => {
+                        std::thread::sleep(wait);
+                        continue;
+                    }
+                    None => "other writers' commits came first".to_string(),
+                },
+            };
+            return Err(format!("the table's sort ranges could not be set: {why}"));
+        }
+        self.day = Day::default();
+        Ok(())
     }
 
     /// Rewrites the first clusters of `group`, read in `read`, as many as one rewrite takes ([`Rewritten::inputs`]),
@@ -89,10 +120,9 @@ impl IcebergMaintainer {
         &self,
         fit: &Fit,
         read: &Snapshot,
-        group: &[Cluster<Listed>],
+        group: &Group<Listed>,
         deletes: &Deletes,
-        target: u64,
-        cluster_bytes: u64,
+        run: &Run,
     ) -> Result<Rewritten<DataFileEntry>, String> {
         let lineage = fit.metadata.next_row_id().is_some();
         let (written, _) = with_field_ids(&ArrowSchema::empty(), &fit.schema)?;
@@ -110,7 +140,10 @@ impl IcebergMaintainer {
             let (input, equality) = (fit.files()).input(&file.entry, &deletes.of(file)?, &schema, &by, &mut held)?;
             Ok((input, move |batch: &RecordBatch| equality.kept(batch)))
         };
-        let inputs = group.iter().map(|cluster| cluster.iter().map(&mut input).collect());
+        let inputs = group
+            .clusters
+            .iter()
+            .map(|cluster| cluster.iter().map(&mut input).collect());
         let settings = WriteSettings::of(&fit.metadata.properties, &self.config);
         let writer = || {
             FileWriter::of_table(
@@ -121,16 +154,23 @@ impl IcebergMaintainer {
                 settings.row_groups,
             )
         };
+        let key = |file: &Listed| fit.location.key_of(&file.entry.file_path);
+        let first = &group.clusters[0][0];
+        // Another writer may have changed the table's sort order since the files were grouped.
+        let (order, in_order) = group.order(
+            &fit.order,
+            &fit.objects,
+            |file| fit.file_order(file),
+            |file| Ok((key(file)?, file.entry.file_size_in_bytes as u64)),
+        )?;
         let rewrite = Rewrite {
             objects: &fit.objects,
-            beside: &fit.location.key_of(&group[0][0].entry.file_path)?,
+            beside: &key(first)?,
             schema: &schema,
             by: &by,
-            order: &fit.order,
-            // Another writer may have changed the table's sort order since the files were grouped.
-            in_order: group.iter().flatten().all(|file| fit.sorted(file)),
-            target,
-            cluster_bytes,
+            order: &order,
+            in_order,
+            run,
             subject: &self.subject,
         };
         rewrite.write(inputs, writer, |file| {
@@ -138,13 +178,13 @@ impl IcebergMaintainer {
                 // `commit_together` puts the new snapshot's id here.
                 read.snapshot_id,
                 fit.location.at(&file.key),
-                group[0][0].entry.partition.clone(),
+                first.entry.partition.clone(),
                 file.rows as i64,
                 file.size as i64,
                 manifest::stats(&file.metadata, &fit.schema, &fit.metrics),
             );
             entry.sequence_number = Some(read.sequence_number);
-            entry.sort_order_id = file.sorted.then_some(fit.order.id);
+            entry.sort_order_id = file.order.as_ref().and_then(SortOrder::declared_id);
             Ok(entry)
         })
     }
@@ -197,9 +237,11 @@ impl IcebergMaintainer {
 }
 
 impl Fit {
-    /// Whether the rows of `file` are in the table's sort order.
-    fn sorted(&self, file: &Listed) -> bool {
-        self.order.applied().is_some() && file.entry.sort_order_id == self.order.applied()
+    /// The order that the rows of `file` are in.
+    fn file_order(&self, file: &Listed) -> FileOrder {
+        compact::file_order(&self.order, &file.entry.file_path, || {
+            file.entry.sort_order_id == Some(self.order.id)
+        })
     }
 
     /// The live files of `snapshot`, data and deletes, and the grant that holds them.
@@ -338,6 +380,7 @@ pub(super) mod tests {
             .map(|f| match f.name().as_str() {
                 "id" => Arc::new(Int64Array::from(ids.to_vec())) as ArrayRef,
                 "host" => Arc::new(StringArray::from(vec![host; ids.len()])),
+                "other" => Arc::new(Int64Array::from(ids.to_vec())),
                 _ => Arc::new(StringArray::from(vec!["e"; ids.len()])),
             })
             .collect();
@@ -1253,6 +1296,99 @@ pub(super) mod tests {
         let mut expected: Vec<_> = (0..6).flat_map(ids).map(Some).collect();
         expected.sort();
         assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn a_table_with_two_sort_columns_goes_on_a_curve_once_compaction_has_read_its_rows() {
+        use super::super::super::sort::tests::{declare, field};
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let record = st(&[("id", DataType::I64), ("other", DataType::I64), ("host", DataType::Str)]);
+        let store = Arc::new(InMemory::new());
+        let config = config(&url, &["host"]);
+        drop(committer(&url, &config, &record, &store));
+        {
+            let mut fake = fake.lock();
+            let table = fake.table.as_mut().unwrap();
+            let column = |name: &str| table.schemas[0].fields.iter().find(|f| f.name == name).unwrap().id;
+            let fields = vec![field(column("id"), "identity"), field(column("other"), "identity")];
+            declare(table, 1, fields);
+        }
+        let mut committer = committer(&url, &config, &record, &store);
+        let rng = &mut crate::fuzz::Rng::seeded(1);
+        let mut two_files = |committer: &mut IcebergCommitter| {
+            for _ in 0..2 {
+                let rows: Vec<[i64; 2]> = (0..800).map(|_| [(); 2].map(|()| rng.below(1 << 40) as i64)).collect();
+                let (schema, _) = with_field_ids(&ArrowSchema::empty(), &committer.fit.schema).unwrap();
+                let column = |at: usize| Arc::new(rows.iter().map(|row| row[at]).collect::<Int64Array>()) as ArrayRef;
+                let hosts = Arc::new(StringArray::from(vec!["a"; rows.len()]));
+                let batch = RecordBatch::try_new(schema.clone(), vec![column(0), column(1), hosts]).unwrap();
+                let mut sorted = Vec::new();
+                let order = committer.fit.order.clone();
+                let sorter = crate::io::sort::Sorter::new(&order, &schema).unwrap();
+                sorter.sort(&[batch], |batch| sorted.push(batch)).unwrap();
+                let file = file_of(committer, &store, "a", &[]);
+                let bytes = parquet(&sorted[0]);
+                let file = DataFile {
+                    path: committer.file_path(&file.partition, &compact::name_alone(Some(&order))),
+                    size_bytes: bytes.len() as u64,
+                    record_count: 800,
+                    ..file
+                };
+                put(&store, &file.path, bytes);
+                committer.commit(&[file]).unwrap();
+            }
+        };
+        // How many of the table's files are on its curve, in its declared order, and in neither.
+        let orders = |committer: &IcebergCommitter| {
+            let live = live_files(committer);
+            let files = data_of(&live, "a");
+            let on_curve = |file: &&&DataFileEntry| {
+                committer.fit.order.ranges.is_some()
+                    && compact::file_order(&committer.fit.order, &file.file_path, || false) == FileOrder::Table
+            };
+            let (curve, others): (Vec<&&DataFileEntry>, Vec<_>) = files.iter().partition(on_curve);
+            assert!(curve.iter().all(|file| file.sort_order_id.is_none()));
+            let declared = others.iter().filter(|file| file.sort_order_id == Some(1)).count();
+            (curve.len(), declared, others.len() - declared)
+        };
+
+        // Until the table has ranges, its files are in its declared order.
+        two_files(&mut committer);
+        assert_eq!(orders(&committer), (0, 2, 0));
+        {
+            // The commit of the merged file takes no fault, so the first one of the ranges is refused.
+            let mut fake = fake.lock();
+            fake.meanwhile = Some(serde_json::json!({"action": "set-properties", "updates": {"owner": "another"}}));
+            fake.faults = vec![Fault::Refused];
+        }
+        assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(1));
+        assert!(
+            fake.lock().faults.is_empty(),
+            "the ranges were set after another writer's commit came first"
+        );
+        committer.reopen().unwrap();
+        let first = committer
+            .fit
+            .order
+            .ranges_id()
+            .expect("the run set the ranges")
+            .to_string();
+        two_files(&mut committer);
+        assert_eq!(orders(&committer), (2, 1, 0));
+        // The two on the curve are merged, and the one that is not is sorted.
+        assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(2));
+        committer.reopen().unwrap();
+        assert_eq!(orders(&committer), (2, 0, 0));
+        assert_eq!(compaction(&mut committer, Maintenance::Daily), Ok(1));
+        committer.reopen().unwrap();
+        assert_eq!(orders(&committer), (1, 0, 0));
+        assert_eq!(
+            committer.fit.order.ranges_id(),
+            Some(&*first),
+            "rows alike keep the ranges"
+        );
+        assert_eq!(data_of(&live_files(&committer), "a")[0].record_count, 3200);
     }
 
     #[test]

@@ -247,7 +247,7 @@
       table’s current <a href="#sort-order">sort order</a>.
     </li>
     <li>
-      <strong>Sorted file clusters.</strong> To let queries that filter on the first column of the
+      <strong>Sorted file clusters.</strong> To let queries that filter on the columns of the
       table’s
       <a href="#sort-order">sort order</a> skip more files, raise
       <strong>sorted file cluster size</strong> (<code>sortedFileClusterBytes</code>). The default
@@ -288,8 +288,8 @@
     <li>
       <strong>Make each merge smaller.</strong> Lower the <strong>sorted file cluster size</strong>
       (<code>sortedFileClusterBytes</code>). Each merge then finishes sooner, so a delete is less
-      likely to happen during it. The cost is that queries that filter on the first column of the
-      sort order can skip fewer files.
+      likely to happen during it. The cost is that queries that filter on the sort columns can skip
+      fewer files.
     </li>
     <li>
       <strong>Have that tool write a position delete file for each data file,</strong> if it can. A position
@@ -413,20 +413,36 @@
   </ul>
   <h2 id="sort-order">Sort order</h2>
   <p>
-    If most of your queries filter on the same column, such as <code>host</code>, give the table a
-    sort order that starts with that column. Each file then keeps rows with the same value together,
-    which can let a query engine read less of the file.
+    If most of your queries filter on the same one or two columns, such as <code>host</code> and
+    <code>user</code>, give the table a sort order that names them. Each file then keeps rows with
+    close values together, which can let a query engine skip files.
   </p>
   <ul>
+    <li>
+      Name as few columns as you can. Each column you add makes queries that filter on the other
+      columns read more files.
+    </li>
+    <li>
+      Put a column whose values only grow, such as a time, first. If it comes later, queries for a
+      range of its values read more files.
+    </li>
     <li>
       Check that your workers have CPU to spare before you set or change the sort order. The next
       daily compaction sorts every small file that is not in the new order.
     </li>
     <li>
-      Keep <code>maintainTable</code> on, or have another tool compact the files. Smeltr sorts each
-      file in memory, which makes the files smaller. <a href="#maintenance">Compaction</a> then merges
-      them into larger sorted files. When one merge writes several files, their rows are in order from
-      one file to the next, which can let a query engine skip whole files.
+      With one sort column, keep <code>maintainTable</code> on, or have another tool compact the
+      files. Smeltr sorts each file in memory, which makes the files smaller.
+      <a href="#maintenance">Compaction</a> then merges them into larger sorted files. When one merge
+      writes several files, their rows are in order from one file to the next, which can let a query engine
+      skip whole files.
+    </li>
+    <li>
+      With two or more sort columns, keep <code>maintainTable</code> on, so that a query that filters
+      on any one of them can skip files. Smeltr's first compaction that reads at least 1,000 rows finds
+      how the values in the sort columns are spread. Files written after that keep rows with close values
+      in every sort column together, along a Hilbert curve. Until then, each file is sorted by the first
+      column, then by the next.
     </li>
     <li>
       Do not sort a table by a column that partitions it without a transform. For example, do not
@@ -437,21 +453,21 @@
       in <code>day(time)</code>, because its values can differ within a partition.
     </li>
     <li>
-      To sort full-size files that are not in the current order, rewrite them with your query
-      engine. Compaction leaves them as they are until more than 5% of their rows are deleted.
+      With one sort column, to sort full-size files that are not in the current order, rewrite them
+      with your query engine. Compaction leaves them as they are until more than 5% of their rows
+      are deleted.
     </li>
   </ul>
   <p>
     Set <strong>sort order</strong> in the destination's Advanced section. It applies to every table
-    the destination writes. Put the column that most of your queries filter on first. Name a nested
-    column by its path, such as <code>source.ip</code>.
+    the destination writes. Name a nested column by its path, such as <code>source.ip</code>.
   </p>
   <p>
     If a pipeline's tables need a different order, name the columns in a
     <a href="/docs/steps/code">Code step</a> of that pipeline. If they need no sort order, set
     <code>__destination.sortOrder</code> to <code>[] as array&lt;str&gt;</code>.
   </p>
-  <pre><code>{@html highlight('__destination.sortOrder = ["host", "time"];')}</code></pre>
+  <pre><code>{@html highlight('__destination.sortOrder = ["time", "host"];')}</code></pre>
   <ul>
     <li>
       When Smeltr creates a table, it sets the sort order that its first records name. If
@@ -474,7 +490,7 @@
       A table keeps the first sort order it gets, even if another pipeline or the destination names
       a different one.
     </li>
-    <li>Each column is sorted from low to high, with nulls first.</li>
+    <li>With one sort column, rows are sorted from low to high, with nulls first.</li>
   </ul>
   <h2 id="distinct-value-counts">Distinct-value counts</h2>
   <p>

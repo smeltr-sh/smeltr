@@ -61,23 +61,26 @@
   let partitionColumn = $derived(
     d.autoCreate !== false && d.sortOrder?.find((column) => d.partitionBy?.includes(column)),
   );
+  let sortWarning = $derived.by(() => {
+    if (partitionColumn)
+      return `Sort by \`${partitionColumn}\` only if this destination also writes to a table that is not partitioned by it. The tables that Smeltr creates for this destination are partitioned by \`${partitionColumn}\`. Every row in a partition has the same value for it, so sorting by it does not help a query engine skip files.`;
+    if ((d.sortOrder?.length ?? 0) > 2)
+      return 'Keep only the columns that most of your queries filter on. Each column you add makes queries that filter on the other columns read more files.';
+    return null;
+  });
 </script>
 
 {@render children()}
-<Field
-  optional
-  field="sortOrder"
-  label="sort order"
-  group
-  warning={partitionColumn
-    ? `Sort by \`${partitionColumn}\` only if this destination also writes to a table that is not partitioned by it. The tables that Smeltr creates for this destination are partitioned by \`${partitionColumn}\`. Every row in a partition has the same value for it, so sorting by it does not help a query engine skip files.`
-    : null}
->
+<Field optional field="sortOrder" label="sort order" group warning={sortWarning}>
   {#snippet help()}
-    List the columns to sort each file by. Put first the column that most of your queries filter on.
-    A pipeline that sets <code>__destination.sortOrder</code> uses its own columns instead. Smeltr
-    sets this order when it creates a table. If evolve schema is on, it also sets it on a Delta
-    table that has none, or on an Iceberg table that never had one.
+    List the columns that most of your queries filter on, two at most if you can. If one is a time,
+    put it first. With one column, Smeltr sorts the table by it. With two or more, it groups rows so
+    that a query that filters on any one of them can skip files. A pipeline that sets <code
+      >__destination.sortOrder</code
+    >
+    uses its own columns instead. Smeltr sets this order when it creates a table. If evolve schema
+    is on, it also sets it on a Delta table that has none, or on an Iceberg table that never had
+    one.
     {#if inS3Tables === undefined}
       <ul>
         <li>
@@ -163,12 +166,12 @@
   <Nested>
     <Field optional field="sortedFileClusterBytes" label="sorted file cluster size">
       {#snippet help()}
-        Raise this so that queries that filter on the first column of a table's sort order can skip
-        more files. Lower it so that each run of table maintenance rewrites less data. The default
-        is 100 GiB. A sorted file cluster is the files that Smeltr writes when it merges sorted
-        files, with their rows in order from one file to the next. Smeltr merges a cluster again as
-        data arrives, until it reaches 75% of this size. A value below the table's target file size
-        counts as the target file size. This has no effect on a table without a sort order.
+        Raise this so that queries that filter on a table's sort columns can skip more files. Lower
+        it so that each run of table maintenance rewrites less data. The default is 100 GiB. A
+        sorted file cluster is the files that Smeltr writes when it merges sorted files, with their
+        rows in order from one file to the next. Smeltr merges a cluster again as data arrives,
+        until it reaches 75% of this size. A value below the table's target file size counts as the
+        target file size. This has no effect on a table without a sort order.
       {/snippet}
       <LimitedInput
         bytes

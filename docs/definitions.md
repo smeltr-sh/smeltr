@@ -25,7 +25,7 @@ flowchart LR
 | stream | The bytes a source receives over one connection or from one object, before they are framed into payloads, and the bytes a destination sends, once its payloads are framed. |
 | payload | The bytes of one thing outside smeltr: a Kafka message's value, or one line of an object in storage. A source hands over the payloads it received, and transform decodes them into records. Transform encodes records into the payloads a destination sends. A source and a destination change nothing within a payload. A received payload is a value in the batch's payload column, the field `__source.bytes`. |
 | source fields | The `__source` fields of a record: where it came from. Such as its topic, partition, offset and headers, and the payload column, `__source.bytes`. |
-| sorted file cluster | The files that one merge of a compaction writes, with their rows in the table's sort order within each file and from one file to the next. |
+| sorted file cluster | The files that one merge of a compaction writes, with their rows in the table's sort order, or on its Hilbert curve, within each file and from one file to the next. |
 
 ## What is done to data
 

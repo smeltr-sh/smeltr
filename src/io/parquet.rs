@@ -62,6 +62,7 @@ use crate::io::files::{Refused, TAKE_BYTES};
 use crate::io::parquet_variant;
 use crate::io::settings::Compression;
 use crate::io::sketch::{Sketch, Sketching};
+use crate::io::sort::curve::Spreading;
 use crate::io::sort::{SortOrder, Sorter};
 use crate::io::table::uuid_bytes;
 use crate::memory_bank::MemoryAccount;
@@ -1417,6 +1418,11 @@ pub(crate) struct FileWriter {
     /// Sorts the rows of each row group; None when they stay in the order they came in.
     sorter: Option<Arc<Sorter>>,
     sketching: Sketching,
+    /// Finds how its rows are spread over the columns of its table's sort order, for its footer; None when the order takes
+    /// no curve.
+    spreading: Option<Spreading>,
+    /// Whether compaction writes it (`Footer`).
+    compacted: bool,
 }
 
 /// What a file is opened with.
@@ -1612,7 +1618,9 @@ fn columns_of(file: &ArrowSchema, props: &WriterProperties) -> SchemaDescriptor 
 /// and for its sketches while the file is open.
 pub(crate) fn codec_bytes(schema: &Schema, props: &WriterProperties) -> usize {
     let file = file_schema(schema);
-    columns_bytes(&columns_of(&file, props), props) + Sketching::of(&file, &schema.sketched).bytes()
+    let spreading = schema.sort_order().and_then(Spreading::new);
+    let sketches = Sketching::of(&file, &schema.sketched).bytes() + spreading.map_or(0, |spreading| spreading.bytes());
+    columns_bytes(&columns_of(&file, props), props) + sketches
 }
 
 /// The columns of `file` that hold a table's variants (`variant_group`).
@@ -1721,12 +1729,15 @@ impl FileWriter {
     fn new(cut: Option<Schema>, mut opening: Opening) -> FileWriter {
         // A file with no variant waits for no rows.
         opening.shredding = (opening.shredding).filter(|_| variant_columns(&opening.file).next().is_some());
+        let sorter = cut.as_ref().and_then(|schema| schema.sorter.clone());
         FileWriter {
             open: None,
             held: Vec::new(),
             rows: 0,
             sketching: Sketching::of(&opening.file, cut.as_ref().map_or(&[][..], |schema| &schema.sketched)),
-            sorter: cut.as_ref().and_then(|schema| schema.sorter.clone()),
+            spreading: sorter.as_ref().and_then(|sorter| Spreading::new(sorter.order())),
+            compacted: false,
+            sorter,
             schema: cut,
             nulled: Vec::new(),
             held_bytes: 0,
@@ -1739,6 +1750,16 @@ impl FileWriter {
     pub(crate) fn sorted_by(self, sorter: Arc<Sorter>) -> FileWriter {
         FileWriter {
             sorter: Some(sorter),
+            ..self
+        }
+    }
+
+    /// This writer, for compaction: its file keeps the spread of its rows over the columns of `order`, which its rows are
+    /// already sorted by, or are sorted by with [`FileWriter::sorted_by`].
+    pub(crate) fn spread_over(self, order: &SortOrder) -> FileWriter {
+        FileWriter {
+            spreading: Spreading::new(order),
+            compacted: true,
             ..self
         }
     }
@@ -1814,6 +1835,11 @@ impl FileWriter {
         self.sorter.is_some()
     }
 
+    /// The table's sort order that the file is in (`Schema::with_sorted`); None when it is in none.
+    pub(crate) fn sort_order(&self) -> Option<&SortOrder> {
+        self.schema.as_ref().and_then(Schema::sort_order)
+    }
+
     /// Err when the file is shredded and `batch`, of the writer's own schema, has a variant that cannot be
     /// shredded.
     pub(crate) fn check_shreds(&self, batch: &RecordBatch) -> Result<(), String> {
@@ -1828,6 +1854,9 @@ impl FileWriter {
     /// Appends `batch`, of the writer's own schema, to the row group in progress.
     pub(crate) fn write_batch(&mut self, batch: RecordBatch) {
         self.sketching.update(&batch);
+        if let Some(spreading) = &mut self.spreading {
+            (spreading.add(&batch)).expect("columns of types that sort");
+        }
         self.rows += batch.num_rows() as u64;
         self.held_bytes += batch.get_array_memory_size();
         let held = |column: &ArrayRef| column.to_data().get_slice_memory_size().expect("a type Parquet holds");
@@ -1877,7 +1906,11 @@ impl FileWriter {
     /// group in progress is taken, and its sketches until the file is finished.
     pub fn codec_bytes(&self) -> usize {
         let open = self.open.as_ref().filter(|_| self.in_progress_bytes() > 0);
-        open.map_or(0, |open| open.codec_bytes) + self.sketching.bytes()
+        open.map_or(0, |open| open.codec_bytes) + self.sketch_bytes()
+    }
+
+    fn sketch_bytes(&self) -> usize {
+        self.sketching.bytes() + self.spreading.as_ref().map_or(0, Spreading::bytes)
     }
 
     /// The most that [`FileWriter::codec_bytes`] returns for this file: what it returns when its variants are shredded into
@@ -1885,7 +1918,7 @@ impl FileWriter {
     pub(crate) fn most_codec_bytes(&self) -> usize {
         let Opening { file, props, .. } = &self.opening;
         let shredded = self.opening.shredding.map_or(0, |shredding| shredding.columns);
-        columns_bytes(&columns_of(file, props), props) + columns_codec_bytes(shredded, props) + self.sketching.bytes()
+        columns_bytes(&columns_of(file, props), props) + columns_codec_bytes(shredded, props) + self.sketch_bytes()
     }
 
     /// Ends the row group in progress and hands back every byte written so far and not yet taken. Empty if nothing is
@@ -1917,8 +1950,13 @@ impl FileWriter {
 
     /// Ends the file: the remaining bytes (the last row group and the footer), and what was written.
     pub(crate) fn finish(mut self) -> (Vec<u8>, Written) {
-        let sort_order = self.schema.as_ref().and_then(Schema::sort_order).cloned();
+        let sort_order = self.sort_order().cloned();
+        let spreading = self.spreading.take();
+        let compacted = self.compacted;
         let Open { writer, sink, .. } = self.opened();
+        if let Some(spreading) = spreading {
+            writer.append_key_value_metadata(spreading.footer(compacted));
+        }
         let metadata = writer.finish().expect("writing to memory");
         writer.sync().expect("writing to memory");
         let bytes = sink.drain();

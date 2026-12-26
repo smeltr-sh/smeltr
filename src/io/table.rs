@@ -419,6 +419,11 @@ impl<'a> Batches<'a> {
         })
     }
 
+    /// The file's footer.
+    pub(crate) fn footer(&self) -> &ParquetMetaData {
+        self.metadata.metadata()
+    }
+
     /// How many rows the file has.
     pub(crate) fn rows(&self) -> u64 {
         u64::try_from(self.metadata.metadata().file_metadata().num_rows()).unwrap_or(0)

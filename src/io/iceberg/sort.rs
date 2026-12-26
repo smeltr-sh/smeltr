@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use super::metadata::{Literal, Primitive, Schema, TableMetadata, Transform, Type};
 use super::table::column_id;
 use super::transform::{apply, result_type, source_path};
-use crate::io::sort::{KeyTransform, SortKey, SortOrder};
+use crate::io::sort::{KeyTransform, SortKey, SortOrder, curve};
 use crate::io::table::{Kind, read};
 
 /// The sort order every table has, of no fields.
@@ -25,7 +25,18 @@ pub(crate) fn default_id(metadata: &TableMetadata) -> i32 {
 /// The table's sort order `id`, for files written with `schema`. It has no keys when the table's files are not sorted,
 /// or when Smeltr cannot sort them so, which is a warning that names `table`.
 pub(crate) fn order(metadata: &TableMetadata, id: i32, schema: &Schema, table: &str) -> SortOrder {
-    SortOrder::declared(id, keys(metadata, id, schema), table)
+    with_ranges(SortOrder::declared(id, keys(metadata, id, schema), table), metadata)
+}
+
+/// `order`, a sort order of the table's, with the ranges that the table now has for it.
+pub(crate) fn with_ranges(order: SortOrder, metadata: &TableMetadata) -> SortOrder {
+    let name = name(&order);
+    order.on_curve(metadata.properties.get(curve::PROPERTY).map(String::as_str), &name)
+}
+
+/// What the table's ranges call `order`.
+pub(crate) fn name(order: &SortOrder) -> String {
+    order.id.to_string()
 }
 
 /// Every sort order in the table's metadata.
