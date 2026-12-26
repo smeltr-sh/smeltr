@@ -27,14 +27,14 @@ use crate::leader::access::ByAgent;
 use crate::leader::agent::{self, Answer, ApiCall, Ended, Host, Instructions};
 use crate::leader::blocking;
 use crate::leader::docs::snippet;
-use crate::leader::envelope::Envelope;
+use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::model::{self, Effort, Fresh, Page, Said, Settings, Turn};
 use crate::leader::store::{Actor, ConversationRecord, StoreError};
 
-use crate::leader::api::accounts::store_call;
+use crate::leader::api::accounts::{store_call, unavailable};
 use crate::leader::api::agent_catalog::CATALOG;
-use crate::leader::api::agents::refused_while_off;
-use crate::leader::api::gate::{Auth, CSRF_HEADER, presented_key, presented_token, refuse};
+use crate::leader::api::agents::{AGENTS_ARE_OFF, agents_are_on};
+use crate::leader::api::gate::{Auth, CSRF_HEADER, presented_key, presented_token};
 
 /// The most of a request's answer read back from the router. Far beyond any JSON answer the API gives; the model
 /// reads only [`agent::MAX_RESULT`] of it.
@@ -214,36 +214,29 @@ pub(crate) struct ConversationDto {
 
 /// What every chat route but reading one refuses first: an agent, since a conversation is its person's, and anyone
 /// while AI agents are off.
-async fn refused(auth: &Auth, by_agent: &Option<Extension<ByAgent>>) -> Option<Response> {
+async fn may_chat(auth: &Auth, by_agent: &Option<Extension<ByAgent>>) -> Result<(), Refusal> {
     if by_agent.is_some() {
-        return Some(refuse(
-            StatusCode::FORBIDDEN,
-            "an agent cannot use its person's conversations",
-        ));
+        return Err(Refusal::forbidden("an agent cannot use its person's conversations"));
     }
-    refused_while_off(auth).await
+    agents_are_on(auth).await
 }
 
 /// What `request` says, or the refusal of a message that says nothing.
-fn said(request: &Message) -> Result<String, Box<Response>> {
+fn said(request: &Message) -> Result<String, Refusal> {
     let message = request.message.trim().to_string();
     match message.is_empty() {
-        true => Err(Box::new(refuse(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "a message says something",
-        ))),
+        true => Err(Refusal::invalid("a message cannot be empty")),
         false => Ok(message),
     }
 }
 
 /// The caller's conversation `id`, or the refusal to answer with.
-async fn owned(auth: &Auth, actor: &Actor, id: &str) -> Result<ConversationRecord, Box<Response>> {
+async fn owned(auth: &Auth, actor: &Actor, id: &str) -> Result<ConversationRecord, Refusal> {
     let store = auth.store.clone();
     let id = id.to_string();
-    match store_call(move || store.conversation(&id)).await {
-        Ok(Some(c)) if c.user_id == actor.id => Ok(c),
-        Ok(_) => Err(Box::new(refuse(StatusCode::NOT_FOUND, NO_CONVERSATION))),
-        Err(response) => Err(response),
+    match store_call(move || store.conversation(&id)).await? {
+        Some(c) if c.user_id == actor.id => Ok(c),
+        _ => Err(Refusal::not_found(NO_CONVERSATION)),
     }
 }
 
@@ -264,14 +257,9 @@ pub(crate) async fn start(
     by_agent: Option<Extension<ByAgent>>,
     headers: HeaderMap,
     Json(request): Json<Message>,
-) -> Response {
-    if let Some(refused) = refused(&auth, &by_agent).await {
-        return refused;
-    }
-    let message = match said(&request) {
-        Ok(message) => message,
-        Err(refused) => return *refused,
-    };
+) -> Result<Response, Refusal> {
+    may_chat(&auth, &by_agent).await?;
+    let message = said(&request)?;
     let at = now_millis();
     let conversation = ConversationRecord {
         id: format!("c_{}", crate::leader::auth::generate_secret().split_at(24).0),
@@ -282,14 +270,10 @@ pub(crate) async fn start(
     };
     let store = auth.store.clone();
     let kept = conversation.clone();
-    if let Err(response) = store_call(move || store.create_conversation(&kept)).await {
-        return *response;
-    }
+    store_call(move || store.create_conversation(&kept)).await?;
     let job = Job::Message(request.asked(message));
-    if let Err(refused) = begin(&auth, &actor, &headers, &conversation.id, job, request.picked(), any).await {
-        return *refused;
-    }
-    (StatusCode::ACCEPTED, Envelope::ok(json!({"id": conversation.id}))).into_response()
+    begin(&auth, &actor, &headers, &conversation.id, job, request.picked(), any).await?;
+    Ok((StatusCode::ACCEPTED, Envelope::ok(json!({"id": conversation.id}))).into_response())
 }
 
 /// `POST /api/agent/conversations/{id}/messages`: say something more, once the turn before has ended.
@@ -300,22 +284,13 @@ pub(crate) async fn add_message(
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(request): Json<Message>,
-) -> Response {
-    if let Some(refused) = refused(&auth, &by_agent).await {
-        return refused;
-    }
-    let message = match said(&request) {
-        Ok(message) => message,
-        Err(refused) => return *refused,
-    };
-    if let Err(refused) = owned(&auth, &actor, &id).await {
-        return *refused;
-    }
+) -> Result<Response, Refusal> {
+    may_chat(&auth, &by_agent).await?;
+    let message = said(&request)?;
+    owned(&auth, &actor, &id).await?;
     let job = Job::Message(request.asked(message));
-    if let Err(refused) = begin(&auth, &actor, &headers, &id, job, request.picked(), any).await {
-        return *refused;
-    }
-    (StatusCode::ACCEPTED, Envelope::done()).into_response()
+    begin(&auth, &actor, &headers, &id, job, request.picked(), any).await?;
+    Ok((StatusCode::ACCEPTED, Envelope::done()).into_response())
 }
 
 /// `POST /api/agent/conversations/{id}/context`: begin the model's reading of the conversation again, from a summary
@@ -327,13 +302,9 @@ pub(crate) async fn context(
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(request): Json<Restart>,
-) -> Response {
-    if let Some(refused) = refused(&auth, &by_agent).await {
-        return refused;
-    }
-    if let Err(refused) = owned(&auth, &actor, &id).await {
-        return *refused;
-    }
+) -> Result<Response, Refusal> {
+    may_chat(&auth, &by_agent).await?;
+    owned(&auth, &actor, &id).await?;
     let job = Job::Fresh {
         summarize: request.summarize,
     };
@@ -341,10 +312,8 @@ pub(crate) async fn context(
         matches!(turns.last(), None | Some(Turn::Fresh(_)))
             .then_some("nothing has been said since the conversation began again")
     };
-    if let Err(refused) = begin(&auth, &actor, &headers, &id, job, Picked::default(), said_nothing).await {
-        return *refused;
-    }
-    (StatusCode::ACCEPTED, Envelope::done()).into_response()
+    begin(&auth, &actor, &headers, &id, job, Picked::default(), said_nothing).await?;
+    Ok((StatusCode::ACCEPTED, Envelope::done()).into_response())
 }
 
 /// No refusal: any conversation can take a message.
@@ -362,21 +331,18 @@ async fn begin(
     job: Job,
     picked: Picked,
     refusal: fn(&[Turn]) -> Option<&'static str>,
-) -> Result<(), Box<Response>> {
+) -> Result<(), Refusal> {
     let stop = Arc::new(AtomicBool::new(false));
     let slot = auth.chats.slot(id);
     let (held, store, read, flag) = (slot.clone(), auth.store.clone(), id.to_string(), stop.clone());
-    let begun = store_call(move || {
+    let turns = store_call(move || {
         let mut run = hold(&held);
         if run.as_ref().is_some_and(|r| r.running) {
-            return Ok(Err(Box::new(refuse(
-                StatusCode::CONFLICT,
-                "the agent is still answering",
-            ))));
+            return Ok(Err(Refusal::conflict("the agent is still answering")));
         }
         // Deleted since the caller found it: there is nothing to answer in.
         if store.conversation(&read)?.is_none() {
-            return Ok(Err(Box::new(refuse(StatusCode::NOT_FOUND, NO_CONVERSATION))));
+            return Ok(Err(Refusal::not_found(NO_CONVERSATION)));
         }
         let (turns, _) = store.turns_of(&read, 0, None)?;
         let turns: Result<Vec<Turn>, _> = turns.iter().map(|t| serde_json::from_str(t)).collect();
@@ -384,11 +350,11 @@ async fn begin(
             Ok(turns) => turns,
             Err(e) => {
                 let why = format!("a turn of this conversation cannot be read: {e}");
-                return Ok(Err(Box::new(refuse(StatusCode::INTERNAL_SERVER_ERROR, &why))));
+                return Ok(Err(Refusal::internal(why)));
             }
         };
         if let Some(why) = refusal(&turns) {
-            return Ok(Err(Box::new(refuse(StatusCode::CONFLICT, why))));
+            return Ok(Err(Refusal::conflict(why)));
         }
         *run = Some(Run {
             stop: flag,
@@ -399,12 +365,7 @@ async fn begin(
         });
         Ok(Ok(turns))
     })
-    .await;
-    let turns = match begun {
-        Ok(Ok(turns)) => turns,
-        Ok(Err(refused)) => return Err(refused),
-        Err(response) => return Err(response),
-    };
+    .await??;
     let host = Turned {
         auth: auth.clone(),
         conversation: id.to_string(),
@@ -472,7 +433,7 @@ async fn client(host: &Turned, turns: &[Turn]) -> Result<(Box<dyn model::Model>,
     let (store, account) = (host.auth.store.clone(), host.account.clone());
     let read = blocking(move || Ok::<_, StoreError>((Settings::read(&store)?, store.agent_instructions_of(&account)?)));
     let (settings, person) = read.await.map_err(|e| e.to_string())?;
-    let mut endpoint = settings.endpoint().ok_or("AI agents are not turned on")?;
+    let mut endpoint = settings.endpoint().ok_or(AGENTS_ARE_OFF)?;
     let instructions = Instructions {
         administrator: settings.instructions,
         person,
@@ -660,43 +621,33 @@ pub(crate) async fn list(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
     by_agent: Option<Extension<ByAgent>>,
-) -> Response {
-    if let Some(refused) = refused(&auth, &by_agent).await {
-        return refused;
-    }
+) -> Result<Response, Refusal> {
+    may_chat(&auth, &by_agent).await?;
     let store = auth.store.clone();
     let user_id = actor.id.clone();
-    match store_call(move || store.conversations_of(&user_id)).await {
-        Ok(conversations) => {
-            let conversations: Vec<ConversationSummary> = conversations
-                .into_iter()
-                .map(|c| {
-                    let running = auth.chats.running(&c.id);
-                    summary(c, running)
-                })
-                .collect();
-            Envelope::ok(json!({"conversations": conversations})).into_response()
-        }
-        Err(response) => *response,
-    }
+    let conversations: Vec<ConversationSummary> = store_call(move || store.conversations_of(&user_id))
+        .await?
+        .into_iter()
+        .map(|c| {
+            let running = auth.chats.running(&c.id);
+            summary(c, running)
+        })
+        .collect();
+    Ok(Envelope::ok(json!({"conversations": conversations})).into_response())
 }
 
 /// `GET /api/agent/models`: the models the stored key reaches, and the administrator's, which a new conversation
 /// starts from. Asked of the provider each time, so a model it adds shows without a restart.
-pub(crate) async fn models(State(auth): State<Auth>) -> Response {
-    if let Some(refused) = refused_while_off(&auth).await {
-        return refused;
-    }
+pub(crate) async fn models(State(auth): State<Auth>) -> Result<Response, Refusal> {
+    agents_are_on(&auth).await?;
     let store = auth.store.clone();
-    let endpoint = match store_call(move || Settings::read(store.as_ref()).map(|s| s.endpoint())).await {
-        Ok(Some(endpoint)) => endpoint,
-        Ok(None) => return refuse(StatusCode::CONFLICT, "AI agents are not turned on"),
-        Err(response) => return *response,
-    };
-    match model::models(&endpoint).await {
-        Ok(models) => Envelope::ok(json!({"models": models, "default": endpoint.model})).into_response(),
-        Err(why) => refuse(StatusCode::BAD_GATEWAY, &why),
-    }
+    let endpoint = store_call(move || Settings::read(store.as_ref()).map(|s| s.endpoint()))
+        .await?
+        .ok_or_else(|| Refusal::conflict(AGENTS_ARE_OFF))?;
+    let models = model::models(&endpoint)
+        .await
+        .map_err(|why| Refusal::new(StatusCode::BAD_GATEWAY, why))?;
+    Ok(Envelope::ok(json!({"models": models, "default": endpoint.model})).into_response())
 }
 
 /// `GET /api/agent/conversations/{id}?from=&to=&q=`: some of a conversation's turns, as its agent reads them back
@@ -738,31 +689,23 @@ pub(crate) async fn read(
     by_agent: Option<Extension<ByAgent>>,
     Path(id): Path<String>,
     Query(reading): Query<Reading>,
-) -> Response {
+) -> Result<Response, Refusal> {
     // The agent names the conversation it works in as `this`, so its prompt is the same in every conversation.
     let id = match &by_agent {
         Some(Extension(mark)) if id == THIS => mark.conversation.clone(),
-        Some(_) => return refuse(StatusCode::NOT_FOUND, NO_CONVERSATION),
+        Some(_) => return Err(Refusal::not_found(NO_CONVERSATION)),
         None => id,
     };
-    if let Some(refused) = refused_while_off(&auth).await {
-        return refused;
-    }
+    agents_are_on(&auth).await?;
     let named = reading.named();
     // A long conversation read whole would fill the model's context again.
     if by_agent.is_some() && !named {
-        return refuse(
-            StatusCode::BAD_REQUEST,
-            "name the turns with from or to, or search with q",
-        );
+        return Err(Refusal::bad_request("name the turns with from or to, or search with q"));
     }
     if reading.q.as_deref().is_some_and(|q| q.trim().is_empty()) {
-        return refuse(StatusCode::BAD_REQUEST, "q needs a word to search for");
+        return Err(Refusal::bad_request("q needs a word to search for"));
     }
-    let conversation = match owned(&auth, &actor, &id).await {
-        Ok(c) => c,
-        Err(refused) => return *refused,
-    };
+    let conversation = owned(&auth, &actor, &id).await?;
     let (from, to) = match named {
         true => (
             reading.from.unwrap_or(0),
@@ -775,10 +718,7 @@ pub(crate) async fn read(
         let run = hold(&slot);
         Ok((store.turns_of(&id, from, to)?, run.clone()))
     });
-    let ((turns, held), run) = match read.await {
-        Ok(read) => read,
-        Err(response) => return *response,
-    };
+    let ((turns, held), run) = read.await?;
     let running = run.as_ref().is_some_and(|r| r.running);
     let parsed: Vec<Turn> = turns.iter().filter_map(|t| serde_json::from_str(t).ok()).collect();
     let last = last_answer(&parsed);
@@ -801,7 +741,7 @@ pub(crate) async fn read(
         effort: last.and_then(|r| r.effort),
         context: filled(&parsed),
     };
-    Envelope::ok(json!({"conversation": body})).into_response()
+    Ok(Envelope::ok(json!({"conversation": body})).into_response())
 }
 
 /// The items of `turns`, read for `reading` from turn `from`, each saying which turn it is of: whole, or with `q` a
@@ -895,18 +835,14 @@ pub(crate) async fn stop(
     actor: Extension<Actor>,
     by_agent: Option<Extension<ByAgent>>,
     Path(id): Path<String>,
-) -> Response {
-    if let Some(refused) = refused(&auth, &by_agent).await {
-        return refused;
-    }
-    if let Err(refused) = owned(&auth, &actor, &id).await {
-        return *refused;
-    }
+) -> Result<Response, Refusal> {
+    may_chat(&auth, &by_agent).await?;
+    owned(&auth, &actor, &id).await?;
     let slot = auth.chats.slots().get(&id).cloned();
     if let Some(run) = slot.as_ref().and_then(|slot| hold(slot).clone()) {
         run.stop.store(true, Ordering::SeqCst);
     }
-    Envelope::done().into_response()
+    Ok(Envelope::done().into_response())
 }
 
 /// `DELETE /api/agent/conversations/{id}`: delete a conversation and its turns, stopping one that runs.
@@ -915,13 +851,9 @@ pub(crate) async fn delete(
     actor: Extension<Actor>,
     by_agent: Option<Extension<ByAgent>>,
     Path(id): Path<String>,
-) -> Response {
-    if let Some(refused) = refused(&auth, &by_agent).await {
-        return refused;
-    }
-    if let Err(refused) = owned(&auth, &actor, &id).await {
-        return *refused;
-    }
+) -> Result<Response, Refusal> {
+    may_chat(&auth, &by_agent).await?;
+    owned(&auth, &actor, &id).await?;
     let (chats, store, gone) = (auth.chats.clone(), auth.store.clone(), id.clone());
     // That it was deleted is recorded; what it said is not kept.
     let mut event = crate::leader::accounts::event_for(&actor, "conversation-delete", "conversation", "ok");
@@ -937,10 +869,10 @@ pub(crate) async fn delete(
         chats.slots().remove(&id);
         Ok::<_, StoreError>(deleted)
     });
-    match crate::leader::accounts::audited(auth.store.clone(), deleted, move |_| Some(event)).await {
-        Ok(_) => Envelope::done().into_response(),
-        Err(e) => crate::leader::api::accounts::unavailable(e),
-    }
+    crate::leader::accounts::audited(auth.store.clone(), deleted, move |_| Some(event))
+        .await
+        .map_err(unavailable)?;
+    Ok(Envelope::done().into_response())
 }
 
 /// Delete conversations nobody has added to for the days the settings keep them, on a schedule.

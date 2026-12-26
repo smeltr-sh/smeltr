@@ -9,17 +9,44 @@
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
 
 use crate::core::time::now_millis;
-use crate::leader::envelope::Envelope;
+use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::store::{Actor, ApiKeyRecord, NewApiKey, NewKeyAccount};
 use crate::leader::{accounts, auth as tokens};
 
-use crate::leader::api::accounts::{
-    account_error, current_account, display_name, known_roles, store_call, unprintable,
-};
-use crate::leader::api::gate::{Auth, refuse};
+use crate::leader::api::accounts::{AccountDto, current_account, display_name, known_roles, store_call, unprintable};
+use crate::leader::api::gate::Auth;
+use crate::leader::api::route_list::{Methods, Routes};
+
+pub(crate) fn routes() -> Routes<Auth> {
+    Routes::new()
+        .route(
+            "/api/accounts/{id}/keys",
+            Methods::new().post(
+                "Create a key for a key account",
+                "Save the `key` in the answer, because the leader does not show it again. A \
+                     script sends it as `Authorization: Bearer`, followed by the key.\n\n\
+                     `expiresInDays` is 1 or more, and 90 if you leave it out. For a key that never \
+                     expires, send null. `label` can be up to 128 characters long. An account can \
+                     have several keys, so you can give a script a new key before you revoke the \
+                     old one.\n\n\
+                     If the account's `authSource` is not `key`, the request is refused with 404. \
+                     If the account is disabled, it is refused with 409.\n\n\
+                     The status of the answer is 201.",
+                create_key,
+            ),
+        )
+        .route(
+            "/api/accounts/{id}/keys/{key}",
+            Methods::new().delete(
+                "Revoke a key",
+                "You cannot undo this. The leader refuses the key from the next request on. In \
+                     the path, use the key's `id` from `GET /api/accounts`, not the key itself.",
+                revoke_key,
+            ),
+        )
+}
 
 /// The longest key label, in characters: room for what the key is for, and no more.
 const MAX_LABEL_CHARS: usize = 128;
@@ -31,7 +58,7 @@ const DAY_MILLIS: i64 = 86_400_000;
 const DEFAULT_DAYS: u32 = 90;
 
 /// A key not revoked, as the roster shows it, expired or not.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyDto {
     pub id: String,
@@ -42,7 +69,7 @@ pub struct KeyDto {
 }
 
 /// A key just made: the one answer that carries it.
-#[derive(serde::Serialize)]
+#[derive(Clone, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CreatedKeyDto {
     pub id: String,
@@ -64,21 +91,20 @@ impl From<ApiKeyRecord> for KeyDto {
     }
 }
 
-/// An enabled key account holding no key yet, answered as the roster shows it.
-pub async fn create_key_account(auth: &Auth, actor: &Actor, display_name: &str, roles: Vec<String>) -> Response {
-    let name = match self::display_name(display_name) {
-        Ok(name) => name,
-        Err(why) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, why),
-    };
-    let roles = match known_roles(auth, roles).await {
-        Ok(roles) => roles,
-        Err(response) => return *response,
-    };
+/// An enabled key account with no key yet, as the roster shows it.
+pub async fn create_key_account(
+    auth: &Auth,
+    actor: &Actor,
+    display_name: &str,
+    roles: Vec<String>,
+) -> Result<AccountDto, Refusal> {
+    let name = self::display_name(display_name).map_err(Refusal::invalid)?;
+    let roles = known_roles(auth, roles).await?;
     let id = accounts::generate_user_id();
     let event = accounts::event_for(actor, "account-create", &id, "ok");
     let store = auth.store.clone();
     let created = id.clone();
-    let outcome = store_call(move || {
+    store_call(move || {
         store.create_key_account(
             NewKeyAccount {
                 id: &created,
@@ -88,14 +114,11 @@ pub async fn create_key_account(auth: &Auth, actor: &Actor, display_name: &str, 
             &event,
         )
     })
-    .await;
-    if let Err(response) = outcome {
-        return *response;
-    }
-    (StatusCode::CREATED, current_account(auth, &id).await).into_response()
+    .await?;
+    current_account(auth, &id).await
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CreateKeyRequest {
     #[serde(default)]
@@ -111,21 +134,15 @@ fn default_days() -> Option<u32> {
 }
 
 /// `POST /api/accounts/{id}/keys`: a new key for an enabled key account, answered this once.
-pub async fn create_key(
+async fn create_key(
     State(auth): State<Auth>,
     actor: axum::Extension<Actor>,
     Path(id): Path<String>,
     Json(request): Json<CreateKeyRequest>,
-) -> Response {
-    let label = match label(&request.label) {
-        Ok(label) => label,
-        Err(why) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, &why),
-    };
+) -> Result<Envelope<CreatedKeyDto>, Refusal> {
+    let label = label(&request.label).map_err(Refusal::invalid)?;
     if request.expires_in_days == Some(0) {
-        return refuse(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "a key expires in one day or more, or never",
-        );
+        return Err(Refusal::invalid("a key expires in one day or more, or never"));
     }
     // A fixed start, so that a person or a secret scanner can recognize a leaked key.
     let key = format!("smeltr_{}", tokens::generate_secret());
@@ -136,14 +153,21 @@ pub async fn create_key(
         .map(|days| created_at + i64::from(days) * DAY_MILLIS);
     let event = accounts::event_for(&actor, "key-create", &key_id, "ok");
     let store = auth.store.clone();
-    let (target, written_id, written_label, token_hash) =
-        (id.clone(), key_id.clone(), label.clone(), tokens::hash_secret(&key));
+    let token_hash = tokens::hash_secret(&key);
+    let created = CreatedKeyDto {
+        id: key_id,
+        label,
+        created_at,
+        expires_at,
+        key,
+    };
+    let (target, written) = (id.clone(), created.clone());
     let outcome = store_call(move || {
         store.create_api_key(
             &target,
             NewApiKey {
-                id: &written_id,
-                label: &written_label,
+                id: &written.id,
+                label: &written.label,
                 token_hash: &token_hash,
                 created_at,
                 expires_at,
@@ -151,45 +175,28 @@ pub async fn create_key(
             &event,
         )
     })
-    .await;
-    match outcome {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            accounts::record_async(auth.store.clone(), &actor, "key-create", &id, "refused").await;
-            return account_error(e);
-        }
-        Err(response) => return *response,
+    .await?;
+    if outcome.is_err() {
+        accounts::record_async(auth.store.clone(), &actor, "key-create", &id, "refused").await;
     }
-    (
-        StatusCode::CREATED,
-        Envelope::ok(CreatedKeyDto {
-            id: key_id,
-            label,
-            created_at,
-            expires_at,
-            key,
-        }),
-    )
-        .into_response()
+    outcome?;
+    Ok(Envelope::with(created, StatusCode::CREATED, vec![]))
 }
 
 /// `DELETE /api/accounts/{id}/keys/{key}`: the key stops letting anyone in from the next request.
-pub async fn revoke_key(
+async fn revoke_key(
     State(auth): State<Auth>,
     actor: axum::Extension<Actor>,
     Path((id, key_id)): Path<(String, String)>,
-) -> Response {
+) -> Result<Envelope, Refusal> {
     let event = accounts::event_for(&actor, "key-revoke", &key_id, "ok");
     let store = auth.store.clone();
-    let (target, revoked) = (id.clone(), key_id.clone());
-    match store_call(move || store.revoke_api_key(&target, &revoked, now_millis(), &event)).await {
-        Ok(true) => Envelope::done().into_response(),
-        Ok(false) => {
-            accounts::record_async(auth.store.clone(), &actor, "key-revoke", &key_id, "refused").await;
-            refuse(StatusCode::NOT_FOUND, "that account holds no such key")
-        }
-        Err(response) => *response,
+    let revoked = key_id.clone();
+    if store_call(move || store.revoke_api_key(&id, &revoked, now_millis(), &event)).await? {
+        return Ok(Envelope::done());
     }
+    accounts::record_async(auth.store.clone(), &actor, "key-revoke", &key_id, "refused").await;
+    Err(Refusal::not_found("that account holds no such key"))
 }
 
 /// A key's label, checked. `Err` carries the sentence to answer with.

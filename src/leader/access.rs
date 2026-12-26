@@ -18,7 +18,9 @@ use std::collections::BTreeMap;
 const SHARED: &str = "shared";
 
 /// What a person may do in one area. Ordered: each level includes every level before it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Level {
     /// Reads the area's configuration and its samples, previews over them, and captures.

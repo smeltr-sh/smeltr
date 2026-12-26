@@ -493,7 +493,7 @@ pub(crate) fn openapi(list: &[Listed]) -> Value {
             "security": security,
             "parameters": parameters,
             "responses": {
-                "200": { "description": "Done. `errors` holds any warnings.", "content": answers(true) },
+                "2XX": { "description": "Done. `errors` holds any warnings.", "content": answers(true) },
                 "default": { "description": "Refused. `errors` says why.", "content": answers(false) },
             },
         });

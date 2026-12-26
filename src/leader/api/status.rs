@@ -95,7 +95,7 @@ pub(crate) struct Health {
 
 /// `GET /api/health`: whether this leader is up and reads its store, for a load balancer or a Kubernetes probe. Anyone
 /// may ask.
-async fn health(State(auth): State<gate::Auth>) -> Result<Envelope<Health>, Response> {
+async fn health(State(auth): State<gate::Auth>) -> Result<Envelope<Health>, Refusal> {
     match run_store(auth.store, |s| s.any_user_exists()).await {
         Ok(_) => Ok(Envelope::ok(Health {
             version: crate::version::RELEASE.unwrap_or(crate::version::VERSION),
