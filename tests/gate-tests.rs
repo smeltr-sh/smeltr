@@ -4251,6 +4251,44 @@ fn a_provider_sign_in_ends_in_a_session_like_a_password_one() {
     assert!(again.is_some());
     assert_eq!(leader.get_as(&session, "/api/accounts").0, 401);
 
+    // An ID token that names nobody, and a provider that refuses, end the same way.
+    provider.becomes(Person {
+        subject: String::new(),
+        ..ada()
+    });
+    assert_eq!(oidc_sign_in(&leader), ("/?oidc=refused".to_string(), None));
+    let started = browser()
+        .get(format!("{}/api/auth/oidc/start", leader.base))
+        .call()
+        .unwrap();
+    let to_provider = location(&started);
+    let state = to_provider.split(['?', '&']).find(|p| p.starts_with("state=")).unwrap();
+    let refused = browser()
+        .get(format!(
+            "{}/api/auth/oidc/callback?error=access_denied&{state}",
+            leader.base
+        ))
+        .header("cookie", binding_cookie(&started).unwrap())
+        .call()
+        .unwrap();
+    assert_eq!(location(&refused), "/?oidc=refused");
+
+    // An administrator reads why each was refused and, once the provider has said who it was, who it was.
+    let lines = leader.logged(&op.session, "accounts", "sign_in_refused", |lines| lines.len() == 4);
+    for (reason, login) in [
+        ("no role gives access to any area", Some("ada@example.com")),
+        ("the account is disabled", Some("ada@example.com")),
+        (
+            "the ID token was refused: its subject is empty or longer than 255 characters",
+            None,
+        ),
+        ("the provider refused the sign-in: access_denied", None),
+    ] {
+        let line = lines.iter().find(|line| line["reason"] == reason);
+        let line = line.unwrap_or_else(|| panic!("no line says {reason:?}: {lines:?}"));
+        assert_eq!(line.get("login").map(String::as_str), login, "{line:?}");
+    }
+
     // Every refusal is on the record, and so is what the settings change touched.
     let refused = |events: &[Recorded]| {
         events
@@ -4258,8 +4296,8 @@ fn a_provider_sign_in_ends_in_a_session_like_a_password_one() {
             .filter(|e| e["action"] == "login" && e["outcome"] == "refused")
             .count()
     };
-    let events = leader.recorded(&op.session, |events| refused(events) >= 2 && has(events, "oidc-change"));
-    assert_eq!(refused(&events), 2, "{events:?}");
+    let events = leader.recorded(&op.session, |events| refused(events) >= 4 && has(events, "oidc-change"));
+    assert_eq!(refused(&events), 4, "{events:?}");
     let change = events.iter().find(|e| e["action"] == "oidc-change").unwrap();
     assert_eq!(
         change["subject"], "turned on, issuer, client id, client secret",

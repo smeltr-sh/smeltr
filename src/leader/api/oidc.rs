@@ -40,7 +40,7 @@ use crate::leader::store::{Actor, OidcSignIn, SecretSave, Store, StoreError, Sto
 use crate::leader::{accounts, blocking};
 
 use crate::leader::api::accounts::unprintable;
-use crate::leader::api::auth::bounded;
+use crate::leader::api::auth::{NO_AREA, bounded};
 use crate::leader::api::gate::{Auth, store_unavailable_because};
 use crate::leader::api::route_list::{Methods, Routes};
 
@@ -539,20 +539,19 @@ pub(crate) async fn callback(
     }
     // Said only for a flow this browser started. Anyone can start one, so a refusal here costs what any refused
     // request costs: a log line.
-    let refused = async |target: &str| {
-        accounts::record_async(
-            auth.store.clone(),
-            &Actor::anonymous(),
-            "login",
-            &bounded(target),
-            "refused",
-        )
-        .await;
+    let refused = async |subject: &str, claims: Option<&oidc::Claims>, reason: &str| {
+        let subject = bounded(subject);
+        let login = claims.and_then(fit_login);
+        // The groups as the provider sent them: the one place an administrator sees the names a role's groups must
+        // match before anybody has been let in.
+        let groups = claims.map(|claims| bounded(&claims.groups.join(", ")));
+        tracing::warn!(name: "sign_in_refused", target: "accounts", subject, login, groups, reason, "an OIDC sign-in was refused");
+        accounts::record_async(auth.store.clone(), &Actor::anonymous(), "login", &subject, "refused").await;
         back_to_gui(&auth, Ended::Refused, Some(state))
     };
     if let Some(error) = query.error {
-        tracing::warn!(name: "sign_in_refused", target: "accounts", provider_error = %bounded(&error), "the OIDC provider refused a sign-in");
-        return refused("oidc").await;
+        let reason = format!("the provider refused the sign-in: {}", bounded(&error));
+        return refused("oidc", None, &reason).await;
     }
     let Some(code) = query.code else {
         return back_to_gui(&auth, Ended::Expired, Some(state));
@@ -604,10 +603,7 @@ pub(crate) async fn callback(
         .await
     {
         Ok(claims) => claims,
-        Err(e) => {
-            tracing::warn!(name: "sign_in_refused", target: "accounts", error = %e, "an OIDC ID token was refused");
-            return refused(&settings.issuer).await;
-        }
+        Err(e) => return refused(&settings.issuer, None, &format!("the ID token was refused: {e}")).await,
     };
     let store = auth.store.clone();
     let roles = match blocking(move || store.list_roles()).await {
@@ -618,16 +614,7 @@ pub(crate) async fn callback(
         }
     };
     if !admitted(&roles, &claims.groups) {
-        // The groups as the provider sent them: the one place an administrator sees the names a role's groups must
-        // match before anybody has been let in.
-        tracing::warn!(
-            name: "sign_in_refused", target: "accounts",
-            subject = %bounded(&claims.subject),
-            login = %fit_login(&claims).unwrap_or_default(),
-            groups = %bounded(&claims.groups.join(", ")),
-            "an OIDC sign-in is in no group that has a role"
-        );
-        return refused(&claims.subject).await;
+        return refused(&claims.subject, Some(&claims), NO_AREA).await;
     }
 
     let store = auth.store.clone();
@@ -661,7 +648,7 @@ pub(crate) async fn callback(
         }
     };
     if !user.enabled {
-        return refused(&user.id).await;
+        return refused(&user.id, Some(&claims), "the account is disabled").await;
     }
     let Some(issued) = auth.sessions.issue(&user.id, user.generation, false, Instant::now()) else {
         tracing::warn!(name: "sign_in_refused", target: "accounts", "too many sessions are open for an OIDC sign-in");
