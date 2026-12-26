@@ -195,6 +195,7 @@ cat > "$K/env" <<EOF
 KRB5_CONFIG=$KRB5_CONFIG
 KAFKA_GSSAPI_BROKERS=$HOST:9092
 KAFKA_GSSAPI_KEYTAB=$K/client.keytab
+KAFKA_CLIENT_LOG=$K/client.log
 EOF
 
 echo "KDC and GSSAPI broker up. Environment: $K/env"
