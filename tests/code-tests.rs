@@ -6110,6 +6110,7 @@ fn arrays_of_any_element_join() {
             "let a: array<variant> = []; a = push(a, $.v); let b: array<str> = [];",
             json!(["text"]),
         ),
+        ("let a = [1]; let b = [2.5];", json!([1.0, 2.5])),
         ("let a = [{k: 1}]; let b = [{k: 2.5}];", json!([{"k": 1.0}, {"k": 2.5}])),
         ("let a = [{k: 1}]; let b = [{m: \"x\"}];", json!([{"k": 1}, {"m": "x"}])),
         ("let a = [[1]]; let b = [[2, 3], []];", json!([[1], [2, 3], []])),
