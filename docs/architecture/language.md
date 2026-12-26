@@ -664,15 +664,15 @@ function's parameter of a closed object type given an open value is a compile
 error; a conversion to a closed type closes it.
 
 `keys(o)` is the object's keys on each record, in the order the encoder writes
-them: each field that has a value, then, where `o` is open, each unclaimed key
-that has a value and that no field names. `entries(o)` pairs each key with its
-value, as `{key, value}`, so the values meet as one type, a variant where `o`
-is open. `fromEntries(pairs)` is an open object with no fields, holding each
-pair, a later key winning. `omit(o, k, ...)` is `o` without those paths: a
-literal key drops its field, and a key only the record knows nulls the field it
-names there, at any depth. `declared(o)` is `o`'s fields as a closed object,
-and `undeclared(o)` its unclaimed fields as an open one, so together they are
-`o`; `undeclared` of a closed object is a compile error. Each is also a method:
+them: each field that has a value, then, if `o` is open, any unclaimed key with
+a value not named by a field. `entries(o)` pairs each key with its value, as
+`{key, value}`, so the values meet as one type, a variant where `o` is open.
+`fromEntries(pairs)` is an open object with no fields, holding each pair, a
+later key winning. `omit(o, k, ...)` is `o` without those paths: a literal key
+drops its field, and a key only the record knows nulls the field it names
+there, at any depth. `declared(o)` is `o`'s fields as a closed object, and
+`undeclared(o)` its unclaimed fields as an open one, so together they are `o`;
+`undeclared` of a closed object is a compile error. Each is also a method:
 `o.keys()`.
 
 ## Rename
