@@ -191,8 +191,7 @@ described!(A B C D);
 described!(A B C D E);
 described!(A B C D E F);
 
-/// `handler`, which refuses with `statuses`. Those that its access, its path, its query and its body give are known
-/// without this.
+/// `handler`, for a route that refuses with `statuses`. Leave out what [`Operation::refusals`] adds.
 pub(crate) fn refusing<H>(statuses: &'static [u16], handler: H) -> Refusing<H> {
     Refusing { statuses, handler }
 }
@@ -245,13 +244,13 @@ struct Operation {
     shapes: fn(&mut Types) -> Shapes,
     /// The status of its answer when nothing is refused.
     success: u16,
-    /// The statuses it refuses with, beside those of [`Operation::refusals`] that its shapes give.
+    /// The statuses that [`refusing`] names.
     refuses: &'static [u16],
 }
 
 impl Operation {
-    /// Every status it refuses with on `path`, in order. Any operation can also answer 500 or 503, so these are not
-    /// listed.
+    /// Every status it refuses with on `path`: those that [`refusing`] names, and those that follow from who may call
+    /// it and from its path, query and body. 500 and 503 are left out, because any operation can answer them.
     fn refusals(&self, path: &str, shapes: &Shapes) -> BTreeSet<u16> {
         let mut refusals = BTreeSet::from_iter(self.refuses.iter().copied());
         if need(&self.method, path) != Need::Public || shapes.own_session {
@@ -269,7 +268,7 @@ impl Operation {
         refusals
     }
 
-    /// Whether it lists `status`.
+    /// Whether `status` is one it answers with on `path`.
     fn answers(&self, path: &str, status: u16) -> bool {
         let shapes = (self.shapes)(&mut Types::new());
         let success = if shapes.redirect { 303 } else { self.success };
@@ -331,7 +330,7 @@ impl<S: Clone + Send + Sync + 'static> Methods<S> {
         self.on(Method::DELETE, summary, note, handler)
     }
 
-    /// The status that the method added before it answers with when nothing is refused, where any other answers 200.
+    /// The method added just before this answers with `status`, instead of 200, when nothing is refused.
     pub(crate) fn succeeds(mut self, status: u16) -> Self {
         let added = self.list.last_mut().expect("a method comes before what it answers");
         added.success = status;
@@ -399,8 +398,8 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
     }
 }
 
-/// The answer to `request`, or 500 when its status is not one that its operation lists. Only a build with debug
-/// assertions checks this, so a test fails where the list and the handler differ.
+/// The answer to `request`, or a 500 when the answer's status is not one that its operation lists. A test that gets
+/// such a status then fails. Only a build with debug assertions uses this.
 async fn checked(path: &'static str, operations: Arc<[Operation]>, request: Request, next: Next) -> Response {
     let method = match request.method() {
         &Method::HEAD => Method::GET,
