@@ -103,6 +103,10 @@
             "prs": [1773]
           },
           {
+            "text": "Scripts that check a secret with `POST /api/secrets/{name}/verify`: handle a 404. The leader now sends it for a secret or version that does not exist. Before, it answered with `matches` false.",
+            "prs": [2022]
+          },
+          {
             "text": "Scripts that read `GET /api/map/measurements`: a source's `holder` is now `assignedWorker`, and `holderHeardMillis` is now `assignedWorkerHeardMillis`. Read the new keys instead.",
             "prs": [1648]
           },

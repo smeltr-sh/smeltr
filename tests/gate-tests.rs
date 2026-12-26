@@ -1098,6 +1098,22 @@ fn a_connector_names_only_a_certificate_the_list_holds() {
     assert_eq!(saved["ok"], true, "{saved}");
 }
 
+/// A script that mistypes a secret's name or version is told so, and not that its value is wrong.
+#[test]
+fn a_secret_that_does_not_exist_is_not_verified() {
+    let leader = start("verify-missing");
+    let op = operator(&leader);
+    let secret = serde_json::json!({ "name": "token", "custody": "leader-stored", "value": "hunter2" });
+    let (_, created) = leader.post_as(&op, "/api/secrets", secret);
+    assert_eq!(created["ok"], true, "{created}");
+    for (name, version, expected) in [("token", 1, 200), ("token", 2, 404), ("tokn", 1, 404)] {
+        let body = serde_json::json!({ "version": version, "candidate": "hunter2" });
+        let (status, answer) = leader.post_as(&op, &format!("/api/secrets/{name}/verify"), body);
+        assert_eq!(status, expected, "{name} {version}: {answer}");
+        assert_eq!(answer["ok"], expected == 200, "{name} {version}: {answer}");
+    }
+}
+
 /// A certificate is uploaded to the list, kept out of the secrets, replaced by a new version and deleted. A key that
 /// is not the certificate's is refused before anything is stored.
 #[test]
@@ -3124,6 +3140,39 @@ fn a_request_refused_unread_ends_without_a_reset() {
         let head = "POST /api/branches HTTP/1.1\r\nHost: leader\r\n";
         let refusal = refused_before_its_body(at, tls, head);
         assert!(refusal.starts_with("HTTP/1.1 401"), "{scheme}: {refusal}");
+    }
+}
+
+/// A commit, a branch or a lookup file that does not exist is the request's mistake, not the leader's: 404, not 500.
+#[test]
+fn what_does_not_exist_answers_404() {
+    let leader = start("not-there");
+    let op = operator(&leader);
+    let account = serde_json::json!({ "displayName": "runs", "roles": ["administrator"] });
+    let (key, _) = key_for(&leader, &op, &key_account(&leader, &op, account));
+    let commit = "0123456789012345678901234567890123456789";
+    let lookups = "/api/areas/default/lookups";
+    for (method, path, body) in [
+        ("GET", format!("/api/main/diff?from={commit}&to={commit}"), None),
+        (
+            "POST",
+            "/api/main/deploy".to_string(),
+            Some(serde_json::json!({ "commit": commit })),
+        ),
+        ("GET", "/api/branches/gone/tests".to_string(), None),
+        (
+            "POST",
+            "/api/branches/gone/test-runs".to_string(),
+            Some(serde_json::json!({})),
+        ),
+        ("GET", format!("{lookups}/file?path=lookups/gone.csv"), None),
+        ("GET", format!("{lookups}/columns?path=lookups/gone.csv&type=csv"), None),
+        ("GET", format!("{lookups}/mmdb?path=lookups/gone.mmdb"), None),
+    ] {
+        let (status, answer) = with_key(&leader, &key, method, &path, body);
+        assert_eq!(status, 404, "{method} {path}: {answer}");
+        let why = answer["errors"][0]["message"].as_str().unwrap();
+        assert!(why.contains(commit) || why.contains("gone"), "{method} {path}: {why}");
     }
 }
 
