@@ -53,8 +53,8 @@ A capture does not end on its total
 before every worker that held such records when it opened has reported. A worker
 holding them takes no other record for the capture, and reports nothing, until it
 has shown them. Once a capture
-is over at the leader, what the leader holds of it is final. What it holds,
-saved, is a **sample**: a bundle file on the branch it was saved to, which
+is over at the leader, what the leader holds of it is final. When saved,
+what it holds becomes a **sample**: a bundle file on the branch it was saved to, which
 reaches `main` when that branch deploys ([config-plane.md](config-plane.md)). The leader reads
 worker reports within a bank of their own, and answers busy to a report that
 finds no room; the worker sends it again. While a capture fills, a worker

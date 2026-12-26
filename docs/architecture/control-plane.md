@@ -80,7 +80,7 @@ health, sampling and access.
 
 A heartbeat is a short-interval poll, not a standing connection.
 
-Up, the worker says:
+When running, the worker reports:
 
 - its identity;
 - the commit it runs;
@@ -170,8 +170,8 @@ never makes anything in `leader.db` wait. A ledger is written before its cursor.
 Progress belongs to a source in its group at the place it reads. The leader
 keeps it while either of these holds:
 
-- A bundle the leader may run reads the source there: the deployed commit's,
-  `main`'s head's, or one a worker still runs.
+- A bundle the leader may run reads the source there: the deployed commit,
+  `main`'s head, or a commit still run by a worker.
 - A worker the leader hears lists the source.
 
 Once neither holds, the leader forgets the assignment and its progress, so its
