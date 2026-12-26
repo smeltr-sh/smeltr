@@ -161,6 +161,10 @@
           {
             "text": "Workers can share their memory differently after the upgrade. If destinations or sources fall behind, raise `worker.runtime.destinations_weight` or `worker.runtime.sources_weight` in the worker's startup settings, or give the worker more memory. The number of sources and destinations no longer changes how much weight each part has.",
             "prs": [1878]
+          },
+          {
+            "text": "Kafka sources and destinations that connect over TLS: before you upgrade, check that each broker accepts TLS 1.2 or 1.3 with an AES-GCM cipher suite. With TLS 1.2, the suite must use ECDHE. The broker must also accept the P-256, P-384 or X25519MLKEM768 group, and sign its handshake with SHA-256 or stronger, or with Ed25519. After the upgrade, Smeltr offers a broker nothing else. To keep connecting to a broker that needs something else, name what it accepts in the connector's `ssl.cipher.suites`, `ssl.curves.list` and `ssl.sigalgs.list` properties.",
+            "prs": [0]
           }
         ]
       },

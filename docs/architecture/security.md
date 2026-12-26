@@ -689,18 +689,22 @@ Five parts use another implementation:
 ### Kafka's TLS
 
 librdkafka speaks Kafka's TLS and SASL itself, through AWS-LC's OpenSSL API, so
-its cryptography is the same module's. What it offers is its own: librdkafka's
-defaults, which reach past the module's validation (ChaCha20, X25519, TLS 1.0
-and 1.1, SHA-1 signatures). Kerberos sits beside both, on MIT krb5's own
-cryptography:
+its cryptography is the same module's. Smeltr gives librdkafka the cipher
+suites and groups that its other TLS offers, and those of its signature
+algorithms that AWS-LC's OpenSSL API can name.
+
+A connector's own properties replace these lists, so a broker that accepts
+nothing in them can still be reached. The lists do not cover a broker's
+certificate: one signed with SHA-1, or with a 1024-bit RSA key, is accepted.
+
+Kerberos is outside the module, on MIT krb5's own cryptography:
 
 ```text
                    +---------------- AWS-LC ---------------+
   leader  --TLS----|  a connector's TLS, the leader's      |
   git     --TLS----|  authority, enrollment secrets,       |
   Elastic --TLS----|  sealed values                        |
-  Kafka   --TLS----|  the same TLS, and SCRAM, offered as  |
-                   |  librdkafka offers it                 |
+  Kafka   --TLS----|  the same algorithms, and SCRAM       |
                    +---------------------------------------+
                    +------------ MIT krb5 -----------------+
   Kafka   --GSSAPI-|  Kerberos tickets                     |
@@ -709,16 +713,13 @@ cryptography:
 
 ### The validated module
 
-Every build links AWS-LC's validated module, and its TLS, apart from Kafka's,
-offers only what that validation covers. Both are settled when the binary is
-built, so a deployment is eligible to claim the module without being configured
-for it, and nothing rustls offers falls outside the claim. That TLS has one
-algorithm set, and there is no way to select another.
+Every build links AWS-LC's validated module, and its TLS offers only what that
+validation covers. Both are settled when the binary is built, so a deployment
+is eligible to claim the module without being configured for it. There is one
+algorithm set, and only a Kafka connector's own properties select another.
 
-A claim reaches as far as that set does. It stops at Kafka's transport, whose
-set is librdkafka's, and at every part that runs outside the module. A
-deployment that must hold Kafka's traffic inside the boundary terminates its
-TLS outside smeltr.
+A claim reaches as far as that set does. It stops at a Kafka connector whose
+properties replace the lists, and at every part that runs outside the module.
 
 ## Seams
 
