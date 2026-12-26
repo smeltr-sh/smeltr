@@ -76,7 +76,7 @@ socket2 = "0.6"
 # feature cannot be turned off from here).
 rdkafka = { version = "0.40", features = ["cmake-build", "ssl", "libz-static", "curl-static", "zstd"] }
 # What `ssl` builds librdkafka against: AWS-LC's FIPS module, the one `aws-lc-rs` links below, through its
-# OpenSSL API. So Kafka's cryptography is the same module's as everything else's, and no OpenSSL is built.
+# OpenSSL API. So Kafka's TLS runs on the same module as smeltr's other TLS, and no OpenSSL is built.
 openssl-sys = { version = "0.9.118", features = ["aws-lc-fips"] }
 
 # Git, in-process, for both tiers. `parallel` is what makes
@@ -128,8 +128,8 @@ time = { version = "0.3.55", default-features = false, features = ["std"] }
 # leaves the rest out.
 # `verify-aws` is the exception, and it answers which root in a bundle signed a given certificate: what an
 # enrollment code names, and what bounds the certificate's expiry. Nothing else here can tell two roots with the
-# same subject apart. The `-aws` half of the name is the backend, the same AWS-LC every other signature check goes
-# through; the plain `verify` is the same code over `ring`.
+# same subject apart. The `-aws` half of the name is the backend, the same AWS-LC every other certificate signature
+# check goes through; the plain `verify` is the same code over `ring`.
 x509-parser = { version = "0.18.1", default-features = false, features = ["verify-aws"] }
 axum-server = { version = "0.9.2", default-features = false, features = ["tls-rustls-no-provider"] }
 # The ACME client behind a certificate the leader orders for itself (`leader::acme`). `fips` signs its requests
@@ -204,8 +204,8 @@ mysql_async = { version = "0.37", default-features = false, features = ["minimal
 ctrlc = { version = "3.5.2", features = ["termination"] }
 
 # Hashing, randomness and the sealing of stored secrets, and -- through `rustls`, `rcgen` and `x509-parser` --
-# every signature this fleet makes or checks. One provider, so there is one answer to which implementation
-# performed a given operation.
+# every TLS and certificate signature this fleet makes or checks. `docs/architecture/security.md` (Cryptography)
+# lists what runs on another implementation.
 #
 # `fips` links the validated AWS-LC module rather than the ordinary one. Every build links it, so a deployment
 # never has to be rebuilt to become eligible: `aws_lc_rs::try_fips_mode()` answers yes in all of them. It makes
