@@ -11,8 +11,8 @@ use super::{BinOp, OpKernel, UnOp, arith, arrayops, cmp, logic, strops};
 /// `Array(T) + Array(T)` -> `Array(T)`, which no `binops!` row can express: the macro matches `DataType::$lhs` as a
 /// bare pattern and an `Array` carries its element type.
 ///
-/// Both sides must be the same array. `+` never pushes a scalar onto an array -- that is `push`, and making the
-/// operator mean both would make `xs + y` ambiguous the moment `y` is itself an array.
+/// Both sides must be arrays whose element types meet. `+` never adds a single value to an array: `push` does. If `+`
+/// did both, `xs + y` would be ambiguous when `y` is itself an array.
 fn array_add(op: BinOp, lhs: &DataType, rhs: &DataType) -> Option<DataType> {
     let (DataType::Array(a), DataType::Array(b)) = (lhs, rhs) else {
         return None;
