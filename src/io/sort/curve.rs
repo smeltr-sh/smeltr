@@ -324,7 +324,7 @@ pub(crate) struct Spread {
 
 impl Spread {
     /// Of no rows yet. None when `order` takes no curve.
-    fn new(order: &SortOrder) -> Option<Spread> {
+    pub(crate) fn new(order: &SortOrder) -> Option<Spread> {
         order.takes_curve().then(|| Spread {
             order: order.name.to_string(),
             sketches: order.keys.iter().map(|_| Sketch::default()).collect(),
@@ -355,8 +355,13 @@ impl Spread {
         self.sketches.iter().map(Sketch::points).collect()
     }
 
+    /// New ranges that fit the rows. None when there are no rows.
+    pub(crate) fn ranges(&self) -> Option<Ranges> {
+        (self.rows() > 0).then(|| Ranges::new(&self.order, &self.points()))
+    }
+
     /// Adds the rows that `other` describes.
-    fn merge(&mut self, other: &Spread) {
+    pub(crate) fn merge(&mut self, other: &Spread) {
         for (sketch, other) in self.sketches.iter_mut().zip(&other.sketches) {
             sketch.0.merge(&other.0);
         }
@@ -424,7 +429,8 @@ impl Spreading {
         KeyValue::new(FOOTER_KEY.to_string(), json(&footer))
     }
 
-    /// An estimate of the most memory that it uses.
+    /// An estimate of the most memory that its own sketches use. A merge has up to two more for each column, which are not
+    /// counted.
     pub(crate) fn bytes(&self) -> usize {
         self.spread.sketches.len() * SKETCH_BYTES
     }
@@ -450,13 +456,6 @@ impl Footer {
         let footer: Footer = serde_json::from_str(entry.value.as_ref()?).ok()?;
         (footer.spread.is_of(order) && footer.ranges.iter().all(|ranges| ranges.sorts(order))).then_some(footer)
     }
-}
-
-/// New ranges for `order` that fit the files whose footers are `footers` together. None when there are none.
-pub(crate) fn together(footers: &[Footer], order: &SortOrder) -> Option<Ranges> {
-    let mut all = Spread::new(order).filter(|_| !footers.is_empty())?;
-    footers.iter().for_each(|footer| all.merge(&footer.spread));
-    Some(Ranges::new(&order.name, &all.points()))
 }
 
 /// The files that compaction has read for the first time since the table's property was last written.
@@ -1047,12 +1046,10 @@ pub(crate) mod tests {
         let order = in_turn(&["a", "b"]).on_curve(None, "o");
         let rng = &mut Rng::seeded(5);
         let files = [rows_with(rng, |v| v), rows_with(rng, |v| v + 1_000_000)];
-        let footer = |rows: &RecordBatch| Footer {
-            spread: spread_of(&order, rows),
-            ranges: None,
-            counted: true,
-        };
-        let ranges = together(&files.each_ref().map(footer), &order).unwrap();
+        let mut spread = Spread::new(&order).unwrap();
+        assert!(spread.ranges().is_none());
+        files.iter().for_each(|rows| spread.merge(&spread_of(&order, rows)));
+        let ranges = spread.ranges().unwrap();
         for rows in &files {
             let points = points_of(rows.column(1));
             let held: BTreeSet<usize> = points.iter().map(|point| range_of(&ranges.starts[1], point)).collect();
@@ -1061,6 +1058,5 @@ pub(crate) mod tests {
                 "each file fills half the ranges: {held:?}"
             );
         }
-        assert!(together(&[], &order).is_none());
     }
 }

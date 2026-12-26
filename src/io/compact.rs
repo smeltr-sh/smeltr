@@ -32,7 +32,7 @@ use crate::io::files::{self, PART_BYTES, Upload};
 use crate::io::objects::{self, Objects};
 use crate::io::parquet::{FileWriter, variant_group};
 use crate::io::parquet_variant;
-use crate::io::sort::curve::{self, Day, Footer, Ranges, Spread};
+use crate::io::sort::curve::{Day, Footer, Ranges, Spread};
 use crate::io::sort::{SortOrder, Sorter};
 use crate::io::table::{self, Batches, Maintenance};
 use crate::memory_bank::{MemoryAccount, MemoryGrant};
@@ -188,15 +188,18 @@ impl<F> Group<F> {
             // Files that are in order already share the ranges that the first one's footer has.
             let read = if theirs { 1 } else { files().count() };
             let mut held = objects.memory.grant();
-            let mut footers = Vec::new();
+            let (mut shared, mut spread) = (None, Spread::new(table));
             for file in files().take(read) {
                 let (path, size) = object(file)?;
                 let footer = table::footer(objects, &path, size, |bytes| held.resize(bytes))?;
-                footers.extend(Footer::read(&footer, table));
+                if let (Some(footer), Some(spread)) = (Footer::read(&footer, table), &mut spread) {
+                    spread.merge(&footer.spread);
+                    shared = footer.ranges;
+                }
             }
             self.ranges.get_or_init(|| match theirs {
-                true => footers.pop().and_then(|footer| footer.ranges),
-                false => curve::together(&footers, table).map(Arc::new),
+                true => shared,
+                false => spread.and_then(|spread| spread.ranges()).map(Arc::new),
             });
         }
         let ranges = self.ranges.get().cloned().flatten();
@@ -1072,10 +1075,9 @@ impl Rewrite<'_> {
                 live: None,
                 live_bytes: 0,
                 most_bytes: 0,
-                spread: None,
+                spread: Spread::new(self.order),
                 held: memory.grant(),
             };
-            let mut spreads = Vec::new();
             for (input, kept) in &cluster.files {
                 let mut footer_held = memory.grant();
                 let hold = &mut |bytes| footer_held.resize(bytes);
@@ -1089,9 +1091,9 @@ impl Rewrite<'_> {
                 // At most the file's size, because no more rows are live than it has.
                 cluster.live_bytes += (u128::from(input.size) * u128::from(live) / u128::from(rows)) as u64;
                 cluster.most_bytes = cluster.most_bytes.max(file.most_bytes());
-                spreads.push(Footer::read(file.footer(), self.order).map(|footer| footer.spread));
+                let footer = Footer::read(file.footer(), self.order);
+                cluster.spread = Spread::sum(self.order, [cluster.spread, footer.map(|footer| footer.spread)]);
             }
-            cluster.spread = Spread::sum(self.order, spreads);
             needed += cluster.most_bytes;
             live_bytes += cluster.live_bytes;
             clusters.push(cluster);
