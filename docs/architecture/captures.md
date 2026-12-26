@@ -55,7 +55,7 @@ holding them takes no other record for the capture, and reports nothing, until i
 has shown them. Once a capture
 is over at the leader, what the leader holds of it is final. What it holds,
 saved, is a **sample**: a bundle file on the branch it was saved to, which
-reaches `main` when that branch deploys (`config-plane.md`). The leader reads
+reaches `main` when that branch deploys ([config-plane.md](config-plane.md)). The leader reads
 worker reports within a bank of their own, and answers busy to a report that
 finds no room; the worker sends it again. While a capture fills, a worker
 reports the records it caught since its last report. Its reports are numbered,

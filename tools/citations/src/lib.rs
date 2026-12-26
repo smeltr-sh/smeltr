@@ -344,15 +344,31 @@ fn nothing_committed_holds_a_merge_conflict() {
     );
 }
 
-/// The anchor GitHub gives a heading: lowercase, its punctuation dropped, each space a hyphen.
-fn anchor(heading: &str) -> String {
-    heading
-        .trim_start_matches('#')
-        .trim()
-        .chars()
-        .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
-        .map(|c| if c == ' ' { '-' } else { c.to_ascii_lowercase() })
-        .collect()
+/// The anchors GitHub gives the headings of `text`: each lowercase, its punctuation dropped and each space a hyphen,
+/// and a heading that repeats numbered from its second, `-1`. A `#` line inside a code block is no heading.
+fn anchors(text: &str) -> HashSet<String> {
+    let mut found = HashSet::new();
+    let mut fenced = false;
+    for line in text.lines() {
+        fenced ^= line.starts_with("```");
+        if fenced || !line.starts_with('#') {
+            continue;
+        }
+        let anchor: String = line
+            .trim_start_matches('#')
+            .trim()
+            .chars()
+            .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+            .map(|c| if c == ' ' { '-' } else { c.to_ascii_lowercase() })
+            .collect();
+        let repeat = (1..)
+            .map(|n| format!("{anchor}-{n}"))
+            .find(|numbered| !found.contains(numbered));
+        if !found.insert(anchor) {
+            found.extend(repeat);
+        }
+    }
+    found
 }
 
 /// A section that moves to another document leaves its links behind, and a link to a heading that is gone still
@@ -378,7 +394,7 @@ fn every_link_between_documents_resolves() {
                 path => file.parent().unwrap_or(root).join(path),
             };
             let found = match fs::read_to_string(&target) {
-                Ok(target) => heading.is_empty() || target.lines().any(|l| l.starts_with('#') && anchor(l) == heading),
+                Ok(target) => heading.is_empty() || anchors(&target).contains(heading),
                 Err(_) => target.is_dir(),
             };
             if !found {

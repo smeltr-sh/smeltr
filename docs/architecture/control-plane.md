@@ -45,11 +45,12 @@ changes over captured data and shows the fleet. It holds:
 The refusal names the directory, and says to stop the other leader or give this
 one a directory of its own.
 
-**A security event is a line in the leader's logs.** A security event is what
-somebody did to an account, a role, a setting, a secret or an enrollment code.
-It is logged once its write commits ([observability.md](observability.md)). The
-leader keeps it as long as it keeps those logs. Whoever must keep it longer
-collects the leader's console output.
+**A security event is a line in the leader's logs.** It records what somebody
+did, such as a change to an account, a role, a setting, a secret or an
+enrollment code. [observability.md](observability.md#what-a-line-says) says
+which requests leave one. It is logged once its write commits. The leader keeps
+it as long as it keeps those logs. Whoever must keep it longer collects the
+leader's console output.
 
 **The leader keeps each person's conversations with their AI agent.** It deletes
 a conversation nobody has added to for the days an administrator sets. What the
@@ -215,7 +216,7 @@ it while it has the table open, and only the assigned worker maintains it
 carries no progress, and the leader forgets it once no worker it hears lists the
 table.
 
-## Deploying moves a pointer
+## The deployed pointer
 
 What workers fetch is a pointer to one commit of `main`'s history, not `main`
 itself. Approving a change moves `main` and the pointer together. Rolling back
@@ -281,7 +282,7 @@ A credential that arrives after the deployment started restarts it. Until a
 destination opens, each source with records for it stops committing once it has
 a batch for that destination, and stops reading once its queue is full.
 
-## A worker asked to stop ends its deployment, then says so, then exits
+## Stopping a worker
 
 ```text
   asked to stop ──► deployment ends ──► last heartbeat ──► exit
@@ -303,7 +304,7 @@ not answer, delays the exit and never prevents it. A notice that does not land
 leaves a worker that stopped without one. A second request to stop exits at
 once.
 
-## A worker is a supervisor and a deployment, and the deployment is a process
+## The supervisor and the runtime
 
 Talking to the leader must never wait on what the worker is running, because
 what it is running is the thing that can refuse to stop: a stalled connector
@@ -336,7 +337,7 @@ stop a listening socket this way. An OTLP port that another signal's receiver
 serves stays open, and answers 503 for the signal whose receiver is not open,
 so that signal's exporters retry.
 
-## The invariant: no deployment state can stop a worker from being given a new one
+## A deployment that will not load, start or stop
 
 A target that will not load, will not start or will not stop is a
 bounded attempt followed by a retry, and the newest observation always wins --
