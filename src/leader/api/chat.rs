@@ -225,7 +225,7 @@ async fn may_chat(auth: &Auth, by_agent: &Option<Extension<ByAgent>>) -> Result<
 fn said(request: &Message) -> Result<String, Refusal> {
     let message = request.message.trim().to_string();
     match message.is_empty() {
-        true => Err(Refusal::invalid("a message says something")),
+        true => Err(Refusal::invalid("a message cannot be empty")),
         false => Ok(message),
     }
 }
