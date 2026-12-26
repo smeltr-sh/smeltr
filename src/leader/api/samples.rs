@@ -12,8 +12,8 @@ use axum::http::StatusCode;
 
 use crate::config_file;
 use crate::leader::api::config::{
-    Addressed, BAD_NAME, BAD_NAME_OR_COMMIT, BRANCH_MOVED, BranchQuery, ConfigQuery, NO_GROUP, NOT_IN_HISTORY, Reading,
-    Save, Writing, open_for_read, read_status,
+    Addressed, BAD_NAME, BAD_NAME_OR_COMMIT, BAD_WRITE, BRANCH_MOVED, BranchQuery, ConfigQuery, NO_GROUP,
+    NOT_IN_HISTORY, Reading, Save, Writing, open_for_read, read_status,
 };
 use crate::leader::api::route_list::{Methods, Routes, refusing};
 use crate::leader::envelope::{ApiError, Envelope, Refusal};
@@ -23,8 +23,6 @@ use crate::startup_config::leader_data_dir;
 
 pub(crate) const NO_SAMPLE: &str =
     "There is no sample with this ID in the area. Look it up in `GET /api/areas/{area}/samples`.";
-pub(crate) const BAD_DELETE: &str = "The area, the ID or `branch` is not a valid name, or `branch` is missing or is \
-                                     main. Name a work branch.";
 pub(crate) const ID_CLASHES: &str = "Another ID differs from this one only in capital letters, spaces, punctuation or \
                                      letters outside A to Z. Use an ID with other letters from A to Z, or other \
                                      digits.";
@@ -75,7 +73,13 @@ pub(crate) fn routes() -> Routes<AppState> {
                     "Delete a sample on a branch",
                     "Name a work branch in `branch`. Main cannot be edited directly. The sample's \
                      tests cannot run without it. Delete them as well, as they will otherwise remain.",
-                    refusing!(delete_sample, 404 => NO_GROUP, 409 => BRANCH_MOVED, 422 => BAD_DELETE),
+                    refusing! { delete_sample,
+                        404 => NO_GROUP,
+                        409 => BRANCH_MOVED,
+                        422 => BAD_WRITE,
+                        422 => "The ID has no letter from A to Z and no digit, so no sample can have it. Look up the \
+                            ID in `GET /api/areas/{area}/samples`.",
+                    },
                 ),
         )
 }
