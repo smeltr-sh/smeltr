@@ -32263,6 +32263,12 @@
           "400": {
             "$ref": "#/components/responses/Refused"
           },
+          "401": {
+            "$ref": "#/components/responses/Refused"
+          },
+          "403": {
+            "$ref": "#/components/responses/Refused"
+          },
           "413": {
             "$ref": "#/components/responses/Refused"
           },
