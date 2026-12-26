@@ -27,7 +27,7 @@ use crate::leader::api::gate::{
     AccessDto, Auth, access_of, admitted, check_browser_protections, presented_token, store_unavailable,
     store_unavailable_because,
 };
-use crate::leader::api::route_list::{Methods, Routes, Shaped, Shapes, Types, refusing};
+use crate::leader::api::route_list::{Methods, Routes, Shaped, Shapes, THROTTLED, Types, refusing};
 
 pub(crate) fn routes() -> Routes<Auth> {
     Routes::new()
@@ -64,10 +64,12 @@ pub(crate) fn routes() -> Routes<Auth> {
                      `GET`, also send `Origin`, and send `csrf` from the answer as the header \
                      `x-smeltr-csrf`.\n\n\
                      If `mustChangePassword` in the answer is true, send `PUT /api/auth/password` \
-                     before you do anything else.\n\n\
-                     After too many attempts, the request is refused with 429. The header \
-                     `Retry-After` in the answer says how many seconds to wait.",
-                refusing(&[401, 403, 429], login),
+                     before you do anything else.",
+                refusing! { login,
+                    401 => "The username or password is wrong, or the account is disabled.",
+                    403 => "`Origin` is not the leader's address, or the account has no role.",
+                    429 => "There were too many attempts. Wait as many seconds as `Retry-After` says.",
+                },
             ),
         )
         .route(
@@ -93,7 +95,7 @@ pub(crate) fn routes() -> Routes<Auth> {
                      through your OpenID provider.\n\n\
                      To give another person a new password, send `POST \
                      /api/accounts/{id}/reset-password`.",
-                refusing(&[429], password),
+                refusing!(password, 429 => THROTTLED),
             ),
         )
 }

@@ -11,7 +11,7 @@ use axum::extract::{Extension, Query};
 
 use crate::config_file;
 use crate::leader::api::config::{Addressed, BranchQuery, ConfigQuery, Reading, Save, Writing, added_errors};
-use crate::leader::api::route_list::{Methods, Routes, refusing};
+use crate::leader::api::route_list::{CONFLICT, INVALID, Methods, NOT_FOUND, Routes, refusing};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::store::Actor;
 use crate::leader::{AppState, blocking, git};
@@ -30,7 +30,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  `/api/areas/{area}/files/{path}`. For `groups/east/pipelines/broken.json`, \
                  `area` is `east` and `path` is `pipelines/broken.json`. You can delete the \
                  file only if `deletable` is true.",
-                refusing(&[404, 422], get_unreadable),
+                refusing!(get_unreadable, 404 => NOT_FOUND, 422 => INVALID),
             ),
         )
         .route(
@@ -44,7 +44,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                      `pipelines/broken.json`. For a file under `shared/`, `area` is `shared`, even \
                      if a worker group's list names it. Any other file is refused with 404. Leave \
                      out `branch` to read main. To repair the file, use PUT on the same path.",
-                    refusing(&[404, 422], get_file),
+                    refusing!(get_file, 404 => NOT_FOUND, 422 => INVALID),
                 )
                 .put(
                     "Repair a configuration file that cannot be read",
@@ -52,14 +52,14 @@ pub(crate) fn routes() -> Routes<AppState> {
                      corrected file in `text`. Only a file that `GET /api/areas/{area}/unreadable` \
                      lists for the branch can be repaired this way. The file is saved even if it \
                      still cannot be read, so read that list again afterwards.",
-                    refusing(&[404, 409], put_file),
+                    refusing!(put_file, 404 => NOT_FOUND, 409 => CONFLICT),
                 )
                 .delete(
                     "Delete a configuration file that cannot be read",
                     "Name a work branch in `branch`. Main cannot be edited directly. Only a file \
                      that `GET /api/areas/{area}/unreadable` lists for the branch can be deleted \
                      this way, and only if its `deletable` is true.",
-                    refusing(&[404, 409, 422], delete_file),
+                    refusing!(delete_file, 404 => NOT_FOUND, 409 => CONFLICT, 422 => INVALID),
                 ),
         )
 }

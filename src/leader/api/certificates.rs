@@ -13,6 +13,7 @@ use axum::extract::{Path, State};
 use crate::core::time::now_millis;
 use crate::leader::api::gate::Auth;
 use crate::leader::api::route_list::{Methods, Routes, refusing};
+use crate::leader::api::secrets::KEY_IS_BROKEN;
 use crate::leader::certificates::{self, CertificateList, CertificateRequest, NewCertificate};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::store::Actor;
@@ -63,6 +64,12 @@ pub fn router(auth: Auth, tls: Option<Arc<Tls>>, leader: crate::leader::AppState
         .with_state(state)
 }
 
+const NO_TLS: &str = "The leader does not serve TLS, so its certificate is wherever TLS ends in front of it.";
+const ALREADY_ROTATING: &str =
+    "A rotation is already running. Finish or abandon it first. `rotation` in `GET /api/settings/tls` shows it.";
+const NOT_THIS_ROTATION: &str =
+    "The leader is not rotating to the authority in `incoming`. Read `rotation` in `GET /api/settings/tls` again.";
+
 pub(crate) fn routes() -> Routes<Certificates> {
     Routes::new()
         .route(
@@ -93,7 +100,11 @@ pub(crate) fn routes() -> Routes<Certificates> {
                      then serves the new certificate as soon as every worker holds that authority, \
                      or at `rotation.deadlineMillis`. A worker that does not hold the authority by \
                      then can no longer verify the leader, and must enroll again.",
-                    refusing(&[404, 409], install),
+                    refusing! { install,
+                        404 => "There is no certificate with this name. Look it up in `GET /api/certificates`.",
+                        409 => NO_TLS,
+                        409 => ALREADY_ROTATING,
+                    },
                 ),
         )
         .route(
@@ -109,18 +120,24 @@ pub(crate) fn routes() -> Routes<Certificates> {
                      the new authority as soon as every worker holds it, and at the latest after \
                      `waitHours`, from 1 to 336. The new authority is valid for \
                      `authorityValidityDays`, from 1 to 36500. If you leave that out, \
-                     `leader.tls.ca_validity` decides.\n\n\
-                     If the leader serves a certificate other than `leader`, or a rotation is \
-                     already running, the request is refused with 409.",
-                    refusing(&[404, 409], begin_rotation),
+                     `leader.tls.ca_validity` decides.",
+                    refusing! { begin_rotation,
+                        409 => NO_TLS,
+                        409 => ALREADY_ROTATING,
+                        409 => "If the leader serves a certificate other than `leader`, choose `leader` with `PUT \
+                            /api/settings/tls` first.",
+                    },
                 )
                 .delete(
                     "Abandon the rotation of the leader's authority",
                     "The leader keeps the authority and the certificate it has. Send the \
-                     `fingerprint` of `rotation.incoming` in `GET /api/settings/tls` as `incoming`. \
-                     If the leader is not rotating to that authority, the request is refused with \
-                     409.",
-                    refusing(&[409], abandon_rotation),
+                     `fingerprint` of `rotation.incoming` in `GET /api/settings/tls` as `incoming`.",
+                    refusing! { abandon_rotation,
+                        409 => NO_TLS,
+                        409 => NOT_THIS_ROTATION,
+                        409 => "If the leader already uses the new authority, finish the rotation with `POST \
+                            /api/settings/tls/rotation/cutover` instead.",
+                    },
                 ),
         )
         .route(
@@ -133,7 +150,12 @@ pub(crate) fn routes() -> Routes<Certificates> {
                      from the leader, so give them the new one yourself. Enrollment codes that name \
                      the old authority stop working.\n\n\
                      Send the `fingerprint` of `rotation.incoming` as `incoming`.",
-                refusing(&[409], cut_over),
+                refusing! { cut_over,
+                    409 => NO_TLS,
+                    409 => NOT_THIS_ROTATION,
+                    409 => "If `errors` says that the new authority or certificate cannot be used, abandon the \
+                        rotation and start another.",
+                },
             ),
         )
         .route(
@@ -146,7 +168,11 @@ pub(crate) fn routes() -> Routes<Certificates> {
                      the future, and no later than `rotation.latestDeadlineMillis` in `GET \
                      /api/settings/tls`. Send the `fingerprint` of `rotation.incoming` as \
                      `incoming`.",
-                refusing(&[409], move_deadline),
+                refusing! { move_deadline,
+                    409 => NO_TLS,
+                    409 => NOT_THIS_ROTATION,
+                    409 => "The time must be in the future, and no later than `rotation.latestDeadlineMillis`.",
+                },
             ),
         )
         .route(
@@ -169,10 +195,13 @@ pub(crate) fn routes() -> Routes<Certificates> {
                      To have the leader issue one from its own authority, set `kind` to `issued`. \
                      Set `names` to the DNS names and IP addresses it is for. The leader renews it. \
                      Each version is valid for `validityDays`, or until the leader's authority \
-                     expires if that is sooner. If you leave out `validityDays`, it is 365. If the \
-                     leader does not serve TLS, it cannot issue a certificate, and the request is \
-                     refused with 409.",
-                    refusing(&[409], create),
+                     expires if that is sooner. If you leave out `validityDays`, it is 365.",
+                    refusing! { create,
+                        409 => "The name is taken by another certificate or a secret. Choose another name, or \
+                            replace the certificate with `PUT /api/certificates/{name}`.",
+                        409 => KEY_IS_BROKEN,
+                        409 => "If the leader does not serve TLS, it cannot issue a certificate.",
+                    },
                 ),
         )
         .route(
@@ -183,11 +212,15 @@ pub(crate) fn routes() -> Routes<Certificates> {
                      uses the certificate takes the new version from its next heartbeat. If the \
                      leader serves the certificate, it also serves the new version. If that version \
                      is from another authority, this starts a rotation, as in `PUT \
-                     /api/settings/tls`.\n\n\
-                     The request is refused with 409 if the new version cannot do something the old \
-                     one can, such as serving TLS. It is also refused for a certificate that the \
-                     leader renews itself.",
-                refusing(&[404, 409], replace),
+                     /api/settings/tls`.",
+                refusing! { replace,
+                    404 => "There is no certificate with this name. Add it with `POST /api/certificates`.",
+                    409 => "The leader renews this certificate itself, or the new version cannot do something the \
+                        old one can, such as serving TLS. Add yours under another name.",
+                    409 => KEY_IS_BROKEN,
+                    409 => "If the leader serves this certificate and a rotation is running, finish or abandon it \
+                        before you send a version from another authority.",
+                },
             ),
         )
 }

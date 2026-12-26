@@ -22,7 +22,7 @@ use crate::leader::{accounts, blocking, web};
 
 use crate::leader::api::accounts::store_call;
 use crate::leader::api::gate::Auth;
-use crate::leader::api::route_list::{Methods, Routes, refusing};
+use crate::leader::api::route_list::{CONFLICT, Methods, NOT_FOUND, Routes, UPSTREAM, refusing};
 
 pub(crate) fn routes() -> Routes<Auth> {
     Routes::new()
@@ -49,7 +49,7 @@ pub(crate) fn routes() -> Routes<Auth> {
                      changes nothing.\n\n\
                      If AI agents are turned off, the request is refused with 409. An agent cannot \
                      send this request.",
-                    refusing(&[404, 409], put_permissions),
+                    refusing!(put_permissions, 404 => NOT_FOUND, 409 => CONFLICT),
                 ),
         )
         .route(
@@ -68,7 +68,7 @@ pub(crate) fn routes() -> Routes<Auth> {
                      To remove them, send an empty string.\n\n\
                      If AI agents are turned off, the request is refused with 409. An agent cannot \
                      send this request.",
-                    refusing(&[404, 409], put_instructions),
+                    refusing!(put_instructions, 404 => NOT_FOUND, 409 => CONFLICT),
                 ),
         )
         .route(
@@ -85,7 +85,7 @@ pub(crate) fn routes() -> Routes<Auth> {
                      `from` to read on.\n\n\
                      If AI agents are turned off, the request is refused with 409. If the leader \
                      cannot read the page, it is refused with 502.",
-                refusing(&[409, 502], web_page),
+                refusing!(web_page, 409 => CONFLICT, 502 => UPSTREAM),
             ),
         )
         .route(
@@ -112,7 +112,7 @@ pub(crate) fn routes() -> Routes<Auth> {
                      can read web pages only on the `sites` you list, such as `docs.example.com`, \
                      and on their subdomains. List only sites you trust, because an agent could \
                      send them data it has read. An agent cannot set `instructions` or `sites`.",
-                    refusing(&[409], put_settings),
+                    refusing!(put_settings, 409 => CONFLICT),
                 ),
         )
 }
