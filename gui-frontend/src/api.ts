@@ -788,7 +788,7 @@ export type DestinationSettings =
       exceptions?: ExceptionsDto;
       /** The partition spec a created table takes: `host`, `day(ts)`, `bucket(16, id)`, `truncate(4, name)`. */
       partitionBy?: string[];
-      /** The columns a table is sorted by when the pipeline names no sort order, the most important first. */
+      /** The columns a table is sorted by when the pipeline names no sort order. */
       sortOrder?: string[];
       /** The format version a created table takes. Absent is 2. */
       formatVersion?: 2 | 3;
@@ -811,7 +811,7 @@ export type DestinationSettings =
       exceptions?: ExceptionsDto;
       /** The columns a created table is partitioned by, each a top-level column of the record. */
       partitionBy?: string[];
-      /** The columns a table is sorted by when the pipeline names no sort order, the most important first. */
+      /** The columns a table is sorted by when the pipeline names no sort order. */
       sortOrder?: string[];
       /** How each Parquet file compresses its columns. Absent is `zstd`. */
       compression?: Compression;

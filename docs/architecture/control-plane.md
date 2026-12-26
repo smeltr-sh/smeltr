@@ -210,22 +210,99 @@ provider, so another engine can still cluster it. Compaction leaves alone every
 file that names another provider, whatever its size and however many of its rows
 are deleted.
 
-Smeltr sorts each file as it writes it, so rows are only sorted once. When
-Smeltr cannot sort by the order, it writes the files unsorted. Compacting sorted
-files merges them without re-sorting. A merge can write several files, each near
-the target file size. Rows are in order within each file and from one file to
-the next, so a query that filters on the order's first column can skip whole
+A table with one sort column is sorted by it. A table with two or more keeps its
+rows on a Hilbert curve instead, so that a query that filters on any one of the
+columns can skip files:
+
+```mermaid
+flowchart LR
+  W["workers write files, each<br/>with its rows' spread"] -->|"compaction adds up<br/>the new files"| D["the day's spread"]
+  D -->|"once a day"| P["the table's spread<br/>and ranges"]
+  P -->|"every writer<br/>uses the ranges"| W
+  W -->|"merges of files<br/>on the same ranges"| C["sorted file clusters"]
+  P -.->|"new ranges strand clusters<br/>that are not full"| O["clusters on<br/>earlier ranges"]
+  O -->|"once they fill a cluster together,<br/>each file is sorted again"| C
+```
+
+- Each column's values are divided into 32 ranges that have about as many rows
+  each. A value that many rows share has a range of its own, and the other
+  values share the rest. A row's place on the curve comes from its range in each
+  column. The curve always steps to a neighbouring range, so rows close together
+  on it have close values in every column. Rows in one place are sorted by each
+  column in turn.
+- A column's spread is a KLL sketch of its values. Each file's footer has the
+  sketch of each sort column, up to about 20 KB each for numbers and short text,
+  and the ranges that sorted the file. A merge adds up the sketches of the files
+  it reads instead of looking at every row again, so its sketches still count
+  rows that have been deleted. Each file it writes has a share of the sum.
+- The table property `smeltr.sortRanges` has the table's ranges and the spread
+  of its newest data, as much as fills one sorted file cluster. Each save
+  replaces the whole property, so it does not grow. Every version checksum file
+  of a Delta table, and every metadata file of an Iceberg table, repeats it.
+  Every writer reads the ranges from it, so files from different writers can be
+  merged. Ranges made for another sort order are ignored.
+- A file on the curve is not in the table's declared order, so it is not marked
+  as sorted. Its name gives the id of its ranges instead.
+- Until a table has ranges, its files are sorted by each column in turn. The
+  first compaction that reads at least 1,000 rows sets them.
+
+Two rules keep the ranges fitting the data:
+
+1. **Once a day, compaction checks the table's ranges.** It adds the spread of
+   the day's new files to the table's spread, weighted by bytes, so older data
+   counts for less each day. The table gets new ranges when one range of any
+   sort column has more than a ninth of the rows, not counting the range's
+   commonest value. That value does not count because no new ranges could divide
+   it. New ranges have about a thirty-second of the rows each. When one value has
+   eight ninths of the rows or more, a change among the others is not noticed.
+2. **Clusters on earlier ranges are brought together once they add up to the
+   sorted file cluster size.** Files on the same ranges are always merged with
+   each other, whether or not the table still uses those ranges. When a
+   partition's clusters that are not full, on two or more earlier sets of
+   ranges, add up to that size, the daily run makes one set of ranges from their
+   files' own spreads. It sorts each file again by that set, and later runs
+   merge them. The result is a full cluster unless sorting and merging make the
+   files more than a quarter smaller, so its rows are seldom sorted again. In a
+   partition that stops growing before they add up to that size, those clusters
+   stay apart.
+
+The day's spread is in the memory of the worker that maintains the table. If the
+worker stops, that day's new files are not counted. Saving the property changes
+the table's metadata, so another engine's write to a Delta table at that moment
+can fail and need a retry.
+
+Small files on earlier ranges that are too few to make one file are sorted again
+with the partition's other small files.
+
+When the table's sort order changes to another of two or more columns, clusters
+that are not full on the curve of the old one are merged with each other too.
+That merge sorts their rows by the new order. Full clusters stay on the old one.
+
+New rows of a column that only grows, such as a time, are past the end of the
+table's ranges, so they are all in one range until the ranges change. The other
+columns alone place them on the curve. A time that comes first in the sort order
+is still in order within each place, so a query for a time range can skip files
+too.
+
+Each added column makes a filter on any of the others read more files, so the
+destination's form warns from the third column on.
+
+Smeltr sorts each file as it writes it. When Smeltr cannot sort by the order, it
+writes the files unsorted. Compacting files on the same order and ranges merges
+them without sorting them again. A merge can write several files, each near the
+target file size. Rows are in order, or on the curve, within each file and from
+one file to the next, so a query that filters on a sort column can skip whole
 files.
 
 The files that one merge writes are a sorted file cluster. A query that filters
-on the order's first column can read as little as one file of each cluster, so the fewer
-the clusters, the fewer files it reads. Clusters are merged until they are full,
-at three quarters of the sorted file cluster size. That size is never less than
-the target file size, and is 100 GiB unless the destination sets it.
+on the only sort column can read as little as one file of each cluster, so the
+fewer the clusters, the fewer files it reads. Clusters are merged until they are
+full, at three quarters of the sorted file cluster size. That size is never less
+than the target file size, and is 100 GiB unless the destination sets it.
 
-A merge takes all of a partition's small sorted files, then the clusters that are
-not full, smallest first. It ends at the largest cluster that is no larger than
-everything smaller together:
+A merge takes all of a partition's small sorted files, then the clusters that
+are not full, smallest first. It ends at the largest cluster that is no larger
+than everything smaller together:
 
 ```text
   small files   clusters    merged               waiting
@@ -236,9 +313,9 @@ everything smaller together:
 
 So each cluster merged at least doubles, as long as they all fit in one merge,
 and a row is rewritten few times, not every hour. A partition keeps some
-clusters that are not full, and once data stops arriving they stay. One run takes
-clusters only until they add up to the sorted file cluster size, so a partition
-with many small clusters is rewritten over several runs.
+clusters that are not full, and once data stops arriving they stay. One run
+takes clusters only until they add up to the sorted file cluster size, so a
+partition with many small clusters is rewritten over several runs.
 
 A cluster's files are in order from one to the next, so a merge reads them as
 one file, a part at a time. It needs memory for a part of each cluster, and for
@@ -269,9 +346,11 @@ and has room for fewer than 10, the run logs a warning that says how much memory
 A file's name says which cluster it is in: `<cluster id>-<place>.parquet`, on
 both formats. The name counts only in a file marked as in the table's order. Any
 other file is a cluster of its own, so files written by another tool or an
-earlier release are merged into clusters too. If a name is wrong, every row is
-kept, but the rows can come out of order. Then the new files are not marked as
-sorted.
+earlier release are merged into clusters too. A file on the curve is named
+`<cluster id>-<place>-<ranges id>.parquet`, and can be merged with files whose
+names give the same ranges. If a name is wrong, every row is kept, but the rows
+can come out of order. Then the new files are not marked as sorted, or are
+copied to names without a ranges id.
 
 Small files not in the table's sort order (such as files written before the
 order was set, or left unsorted by another writer) are sorted during compaction.

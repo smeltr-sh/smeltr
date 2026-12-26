@@ -133,6 +133,8 @@ const COVERED: &[&str] = &[
     "sort order changed by another writer",
     "sorted files merged",
     "sorted files merged into several",
+    "files on a curve merged",
+    "ranges changed by another writer",
     "unsorted files sorted",
     "partition null",
     "partition path shortened",
@@ -1350,7 +1352,8 @@ fn order_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Resul
     let table = fake.lock().table.clone().ok_or("no table was made")?;
     if sorted_by(&table).is_some() {
         let w = Writing { config: &config, ..*w };
-        merged_into_several(rng, &w, &fake, &store, taken, reached)?;
+        merged_into_several(rng, &w, &fake, &store, &mut taken, reached)?;
+        curves(&w, &fake, &store, taken, reached)?;
     }
     reached.push("sort order changed by another writer".into());
     Ok(())
@@ -1363,12 +1366,12 @@ fn merged_into_several(
     w: &Writing,
     fake: &Arc<Mutex<Fake>>,
     store: &Arc<InMemory>,
-    mut taken: Vec<i64>,
+    taken: &mut Vec<i64>,
     reached: &mut Vec<String>,
 ) -> Result<(), String> {
     let mut dest = writer(w.config, w.d, w.secrets, w.record, store, w.runtime).map_err(|e| format!("{e:?}"))?;
     for batch in 7..=12 {
-        send_rows(&mut dest, rng, w, batch, &mut taken)?;
+        send_rows(&mut dest, rng, w, batch, taken)?;
     }
     drop(dest);
     let mut committer =
@@ -1398,7 +1401,7 @@ fn merged_into_several(
         .map(|(id, _)| id)
         .collect();
     ids.sort();
-    if ids != taken {
+    if ids != *taken {
         return Err(format!(
             "after a merge into several files, the table holds rows {ids:?}"
         ));
@@ -1413,6 +1416,103 @@ fn merged_into_several(
         reached.push("sorted files merged into several".into());
     }
     Ok(())
+}
+
+/// Another writer gives the table in `fake` ranges twice, when its sort order has several columns. The files written
+/// next name them, and once compacted, so does every file. Each has its rows on the curve and names no sort order. A
+/// second compaction leaves one file, with every row of `taken`.
+fn curves(
+    w: &Writing,
+    fake: &Arc<Mutex<Fake>>,
+    store: &Arc<InMemory>,
+    mut taken: Vec<i64>,
+    reached: &mut Vec<String>,
+) -> Result<(), String> {
+    use crate::io::compact;
+    use crate::io::sort::{Sorter, curve};
+    // A generator of its own, so this step does not change what a seed draws elsewhere.
+    let rng = &mut Rng::seeded(taken.len() as u64);
+    let open = || committer(w.config, w.d, w.secrets, w.record, store, w.runtime).map_err(|e| format!("{e:?}"));
+    let root = open()?.fit.location.at("");
+    let live = || {
+        let table = fake.lock().table.clone().ok_or("no table was made")?;
+        let objects = objects_in(store, w.runtime, &root)?;
+        let bytes: BTreeMap<String, Vec<u8>> = objects.iter().cloned().collect();
+        let metadata = serde_json::to_value(&table).map_err(|e| e.to_string())?;
+        let files = read_back::read(&metadata, objects)?.files.into_iter();
+        Ok::<_, String>(
+            files
+                .map(|file| (file.sort_order_id, batch_of(&bytes[&file.path]), file.path))
+                .collect::<Vec<_>>(),
+        )
+    };
+    for round in 0..2 {
+        let order = open()?.fit.order.clone();
+        if order.keys.len() < 2 {
+            return Ok(());
+        }
+        let ranges = curve::tests::property_for(&order, &live()?[0].1);
+        let order = order.clone().on_curve(Some(&ranges), &order.name);
+        {
+            let mut fake = fake.lock();
+            let properties = &mut fake.table.as_mut().ok_or("no table was made")?.properties;
+            properties.remove("write.target-file-size-bytes");
+            properties.insert(curve::PROPERTY.to_string(), ranges);
+        }
+        let mut dest = writer(w.config, w.d, w.secrets, w.record, store, w.runtime).map_err(|e| format!("{e:?}"))?;
+        for batch in 0..2 {
+            send_rows(&mut dest, rng, w, 13 + 2 * round + batch, &mut taken)?;
+        }
+        drop(dest);
+        let mut committer = open()?;
+        for compactions in 0..=2 {
+            if compactions > 0 {
+                super::tests::compaction(&mut committer, Maintenance::Daily)?;
+            }
+            let files = live()?;
+            let mut on_curve = 0;
+            for (mark, rows, path) in &files {
+                if compact::file_order(&order, path, || false) != compact::FileOrder::Table {
+                    continue;
+                }
+                on_curve += 1;
+                let mut sorted = Vec::new();
+                Sorter::new(&order, &rows.schema())?.sort(std::slice::from_ref(rows), |batch| sorted.push(batch))?;
+                let sorted =
+                    arrow_select::concat::concat_batches(&rows.schema(), &sorted).map_err(|e| e.to_string())?;
+                if sorted != *rows || mark.is_some() {
+                    return Err(format!(
+                        "{path}, of sort order {mark:?}, does not hold its rows on the curve it names"
+                    ));
+                }
+            }
+            let expected = [2, files.len(), 1][compactions];
+            if on_curve != expected || (compactions == 2 && files.len() != 1) {
+                return Err(format!(
+                    "after {compactions} compactions, {on_curve} of {} files are on the curve",
+                    files.len()
+                ));
+            }
+        }
+        let mut ids: Vec<i64> = (live_ids(fake, store, w.runtime, w.leaves)?.into_iter())
+            .map(|(id, _)| id)
+            .collect();
+        ids.sort();
+        if ids != taken {
+            return Err(format!("on a curve, the table holds rows {ids:?}"));
+        }
+        reached.push("files on a curve merged".into());
+    }
+    reached.push("ranges changed by another writer".into());
+    Ok(())
+}
+
+/// The rows of a data file.
+fn batch_of(bytes: &[u8]) -> arrow_array::RecordBatch {
+    let reader = ParquetRecordBatchReaderBuilder::try_new(tokio_util::bytes::Bytes::copy_from_slice(bytes)).unwrap();
+    let schema = reader.schema().clone();
+    let batches: Vec<arrow_array::RecordBatch> = reader.build().unwrap().map(|batch| batch.unwrap()).collect();
+    arrow_select::concat::concat_batches(&schema, &batches).unwrap()
 }
 
 /// Another writer deletes rows from an unpartitioned table by a deletion vector, a position delete file or an equality

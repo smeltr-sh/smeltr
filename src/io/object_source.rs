@@ -1420,6 +1420,7 @@ fn rows(
         by: &file.by,
         rows_per_batch: ROWS_PER_CHUNK,
         any_timestamp: true,
+        counted: None,
         kept: &file.kept,
     };
     reading.rows(&objects, hold, |batch| {

@@ -89,6 +89,13 @@ describe('a Delta destination', () => {
     expect(shown({ ...sorted, sortOrder: ['user'] })).not.toContain('Sort by');
     expect(shown({ ...sorted, autoCreate: false })).not.toContain('Sort by');
   });
+
+  it('warns from the third sort column on', () => {
+    const shown = (sortOrder: string[]) =>
+      render(DeltaFields, { props: { value: { ...delta(), sortOrder } } }).body;
+    expect(shown(['host', 'user', 'time'])).toContain('Keep only the columns');
+    expect(shown(['host', 'user'])).not.toContain('Keep only the columns');
+  });
 });
 
 const catalogued = (): DeltaDestination => ({

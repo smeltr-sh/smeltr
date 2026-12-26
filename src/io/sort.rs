@@ -3,7 +3,10 @@
 //! sorted once and merged after that.
 //!
 //! A sort compares each row's key: the order's columns, transformed as the order says, encoded so that comparing two
-//! rows' bytes compares the rows.
+//! rows' bytes compares the rows. When the order has several columns, and the table has ranges for them, the row's place
+//! on a Hilbert curve comes before them (`curve`).
+
+pub(crate) mod curve;
 
 use std::sync::Arc;
 
@@ -14,6 +17,7 @@ use arrow_row::{OwnedRow, RowConverter, Rows, SortField};
 use arrow_schema::{DataType as Arrow, Schema as ArrowSchema, SortOptions};
 
 use crate::io::table::ROWS_PER_BATCH;
+use curve::{Property, Ranges};
 
 /// A table's sort order. One with no keys sorts nothing.
 #[derive(Clone, Debug, Default)]
@@ -21,6 +25,10 @@ pub struct SortOrder {
     /// What an Iceberg table calls it, which each file sorted by it names. A Delta table's orders have no ids.
     pub(crate) id: i32,
     pub(crate) keys: Arc<[SortKey]>,
+    /// What the table's ranges call it.
+    pub(crate) name: Arc<str>,
+    /// The ranges that put rows on a curve; None when the columns sort them in turn.
+    pub(crate) ranges: Option<Arc<Ranges>>,
 }
 
 impl SortOrder {
@@ -31,7 +39,46 @@ impl SortOrder {
             tracing::warn!(name: "files_not_sorted", target: "destinations", table, error = %why, "the table's sort order cannot be applied, so its files are written unsorted");
             Arc::default()
         });
-        SortOrder { id, keys }
+        SortOrder {
+            id,
+            keys,
+            ..SortOrder::default()
+        }
+    }
+
+    /// This order, on the curve through the ranges that `stored`, the table's property `curve::PROPERTY`, gives an order
+    /// that the table's format calls `name`. Without such ranges, the order's columns sort in turn.
+    pub(crate) fn on_curve(self, stored: Option<&str>, name: &str) -> SortOrder {
+        let named = SortOrder {
+            name: name.into(),
+            ranges: None,
+            ..self
+        };
+        let property = (stored.filter(|_| named.takes_curve())).and_then(|stored| Property::read(stored, &named));
+        SortOrder {
+            ranges: property.map(|property| Arc::new(property.ranges)),
+            ..named
+        }
+    }
+
+    /// Whether ranges put its rows on a curve. A curve through one column is a plain sort.
+    pub(crate) fn takes_curve(&self) -> bool {
+        self.keys.len() > 1
+    }
+
+    /// The order's columns in `batch`.
+    fn columns(&self, batch: &RecordBatch) -> Result<Vec<ArrayRef>, String> {
+        self.keys.iter().map(|key| key.of(batch)).collect()
+    }
+
+    /// What the names of the files in this order call its ranges.
+    pub(crate) fn ranges_id(&self) -> Option<&str> {
+        self.ranges.as_ref().map(|ranges| ranges.id.as_str())
+    }
+
+    /// The order's id when its columns sort rows in turn, as a table's format means a sort order; None on a curve.
+    pub(crate) fn declared_id(&self) -> Option<i32> {
+        self.applied().filter(|_| self.ranges.is_none())
     }
 
     /// The order's id when it sorts files, None when it has no keys.
@@ -125,14 +172,14 @@ impl Sorter {
     /// Sorts batches of `schema` by `order`. Err when a key's type has no order.
     pub(crate) fn new(order: &SortOrder, schema: &Arc<ArrowSchema>) -> Result<Sorter, String> {
         let none = RecordBatch::new_empty(schema.clone());
-        let fields = (order.keys.iter())
-            .map(|key| {
-                Ok(SortField::new_with_options(
-                    key.of(&none)?.data_type().clone(),
-                    key.options,
-                ))
-            })
-            .collect::<Result<_, String>>()?;
+        let place = (order.ranges.iter()).map(|ranges| Ok(SortField::new(ranges.place_type())));
+        let columns = (order.keys.iter()).map(|key| {
+            Ok(SortField::new_with_options(
+                key.of(&none)?.data_type().clone(),
+                key.options,
+            ))
+        });
+        let fields = place.chain(columns).collect::<Result<_, String>>()?;
         Ok(Sorter {
             order: order.clone(),
             converter: RowConverter::new(fields).map_err(|e| e.to_string())?,
@@ -145,9 +192,10 @@ impl Sorter {
     }
 
     fn keys(&self, batch: &RecordBatch) -> Result<Rows, String> {
-        let columns = (self.order.keys.iter())
-            .map(|key| key.of(batch))
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut columns = self.order.columns(batch)?;
+        if let Some(ranges) = &self.order.ranges {
+            columns.insert(0, ranges.places(&columns)?);
+        }
         self.converter.convert_columns(&columns).map_err(|e| e.to_string())
     }
 
@@ -276,6 +324,15 @@ pub(crate) mod tests {
         order(id, &[(names, SortOptions::new(false, true))])
     }
 
+    /// The order that sorts by each of the root columns `names` in turn, its least values and its nulls first.
+    pub(crate) fn in_turn(names: &[&str]) -> SortOrder {
+        let keys: Vec<[&str; 1]> = names.iter().map(|name| [*name]).collect();
+        let keys: Vec<(&[&str], SortOptions)> = (keys.iter())
+            .map(|names| (&names[..], SortOptions::new(false, true)))
+            .collect();
+        order(0, &keys)
+    }
+
     fn order(id: i32, keys: &[(&[&str], SortOptions)]) -> SortOrder {
         let key = |(names, options): &(&[&str], SortOptions)| SortKey {
             names: names.iter().map(|name| name.to_string()).collect(),
@@ -285,6 +342,7 @@ pub(crate) mod tests {
         SortOrder {
             id,
             keys: keys.iter().map(key).collect(),
+            ..SortOrder::default()
         }
     }
 

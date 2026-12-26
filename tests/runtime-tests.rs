@@ -1162,7 +1162,7 @@ fn a_records_source_coordinates_make_a_unique_id() {
 }
 
 /// A Kafka record's headers are an object of key to text: a repeated key holds its last value, a header with no value
-/// is no entry, and a value that is not UTF-8 is repaired and noted.
+/// is no entry, and a value that is not UTF-8 is repaired and noted. A record with no headers has null there.
 #[test]
 fn a_records_headers_are_an_object_of_text() {
     let pipelines = vec![pipeline(
@@ -1170,18 +1170,21 @@ fn a_records_headers_are_an_object_of_text() {
         vec![code(
             0,
             r#"trace = __source.headers.trace; tenant = __source.headers.tenant; bad = __source.headers.bad;
-               none = __source.headers.missing ?? "none"; kind = __source.type;"#,
+               none = __source.headers.missing ?? "none"; kind = __source.type; bare = isNull(__source.headers);"#,
         )],
     )];
     let r = record("{}", 0, 0).with_headers(&[("trace", b"t1"), ("tenant", b"a"), ("tenant", b"b"), ("bad", b"x\xff")]);
-    let src = FakeSource::new([r]);
+    let src = FakeSource::new([r, record("{}", 0, 1)]);
     let mut w = worker(plain_route(), pipelines, &src);
     let dest = FakeDestination::new();
     w.add_destination(target(DestId::new(0), dest.clone()));
 
     tick(&mut w).unwrap();
 
-    let row = body(&dest.sent()[0].value);
+    let sent = dest.sent();
+    assert_eq!(body(&sent[1].value)["bare"], true);
+    let row = body(&sent[0].value);
+    assert_eq!(row["bare"], false, "{row}");
     assert_eq!(row["trace"], "t1", "{row}");
     assert_eq!(row["tenant"], "b", "the last value of a repeated key: {row}");
     assert_eq!(row["bad"], "x\u{fffd}", "{row}");

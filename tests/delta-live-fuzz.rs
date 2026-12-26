@@ -1490,7 +1490,12 @@ fn verify(s3: &str, root: &str, case: &Case) -> Seen {
             let held = read[0].column_by_name(column).is_some();
             assert_eq!(held, !case.leaves_out_partitions(), "{path} has the column {column}");
         }
-        if !case.order.is_empty() {
+        // The name of a file on a Hilbert curve gives its ranges, after its cluster and its place there.
+        let on_curve = path.rsplit('/').next().is_some_and(|name| name.split('-').count() == 3);
+        if on_curve {
+            assert!(case.order.len() > 1, "{path} is on a curve of {:?}", case.order);
+            assert!(add["tags"]["smeltr.sortOrder"].is_null(), "{path}'s tags");
+        } else if !case.order.is_empty() {
             let paths: Vec<[&String; 1]> = case.order.iter().map(|column| [column]).collect();
             assert_eq!(
                 add["tags"],
@@ -1503,12 +1508,13 @@ fn verify(s3: &str, root: &str, case: &Case) -> Seen {
             assert!(in_order(&read, &held), "{path} is not in its sort order");
             seen.sorted |= read.iter().map(RecordBatch::num_rows).sum::<usize>() > 1;
         }
-        // Every file is written in the table's order and no reader deletes a row, so compaction only merges.
-        let provider = (seen.clustered && add["dataChange"] == false).then_some("smeltr");
-        assert_eq!(
-            add["clusteringProvider"].as_str(),
-            provider,
-            "{path}'s clustering provider"
+        let provider = add["clusteringProvider"].as_str();
+        let merged = (seen.clustered && add["dataChange"] == false).then_some("smeltr");
+        // Every file is written in the table's order and no reader deletes a row, so compaction only merges, but for a
+        // file that it sorts onto a curve, which names no provider.
+        assert!(
+            provider == merged || (on_curve && provider.is_none()),
+            "{path}'s clustering provider is {provider:?}"
         );
         seen.provider |= provider.is_some();
         seen.no_provider |= seen.clustered && provider.is_none();

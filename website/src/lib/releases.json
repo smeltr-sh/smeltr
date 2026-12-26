@@ -377,20 +377,24 @@
             "prs": [1693]
           },
           {
-            "text": "An Iceberg destination now sorts each file it writes by the table's sort order. This can let a query engine read less when it filters on the first column of the order. Compaction merges sorted files into larger sorted files. Compaction also sorts small files that are not in the table's current sort order. It leaves full-size files that are not in that order as they are until more than 5% of their rows are deleted. To set the order in Trino, use the `sorted_by` table property. Before, the destination ignored the sort order.",
+            "text": "An Iceberg destination now sorts each file it writes by the table's sort order. This can let a query engine read fewer files when it filters on the sort columns. Compaction merges sorted files into larger sorted files. Compaction also sorts small files that are not in the table's current sort order. With one sort column, it leaves full-size files that are not in that order as they are until more than 5% of their rows are deleted. To set the order in Trino, use the `sorted_by` table property. Before, the destination ignored the sort order.",
             "prs": [1737, 1762, 1798]
           },
           {
-            "text": "A pipeline can now set the sort order of the Iceberg tables it writes. Set `__destination.sortOrder` to the columns that most of your queries filter on, the most important first, such as `[\"host\", \"time\"]`. To set a default for every table that an Iceberg destination writes, set the sort order in the destination's Advanced section. Smeltr sets the order on each table it creates. An existing table gets the order only if evolve schema is on and the table never had one. Before, you had to set the order with another tool.",
+            "text": "A pipeline can now set the sort order of the Iceberg tables it writes. Set `__destination.sortOrder` to the columns that most of your queries filter on, with a time first, such as `[\"time\", \"host\"]`. To set a default for every table that an Iceberg destination writes, set the sort order in the destination's Advanced section. Smeltr sets the order on each table it creates. An existing table gets the order only if evolve schema is on and the table never had one. Before, you had to set the order with another tool.",
             "prs": [1749, 1881]
           },
           {
-            "text": "A Delta destination can now sort each file it writes. Set `__destination.sortOrder` in the pipeline that writes the table to the columns that most of your queries filter on, the most important first. To set a default for every table that a Delta destination writes, set the sort order in the destination's Advanced section. Smeltr sets the order on each table it creates. An existing table gets the order only if evolve schema is on and the table has none. Compaction merges sorted files into larger sorted files, and sorts small files that are not in the table's sort order. Before you name a sort order for a Delta table that Smeltr will create without partition columns, check that every other tool that writes to the table supports Delta's `clustering` and `domainMetadata` writer features. Smeltr creates a clustered table. The sort order's columns are its clustering columns.",
+            "text": "A Delta destination can now sort each file it writes. Set `__destination.sortOrder` in the pipeline that writes the table to the columns that most of your queries filter on, with a time first. To set a default for every table that a Delta destination writes, set the sort order in the destination's Advanced section. Smeltr sets the order on each table it creates. An existing table gets the order only if evolve schema is on and the table has none. Compaction merges sorted files into larger sorted files, and sorts small files that are not in the table's sort order. Before you name a sort order for a Delta table that Smeltr will create without partition columns, check that every other tool that writes to the table supports Delta's `clustering` and `domainMetadata` writer features. Smeltr creates a clustered table. The sort order's columns are its clustering columns.",
             "prs": [1901, 1881, 1916]
           },
           {
             "text": "Compaction now keeps a sorted table's rows in order across files, for Iceberg and Delta. The files that one merge writes are a sorted file cluster. Their rows are in order from one file to the next, which can let a query engine skip whole files. As more data arrives, compaction merges clusters again until each reaches 75% of the destination's sorted file cluster size, which is 100 GiB by default. To let a query engine skip more files, raise that size. If a worker has too little memory for this, it logs a warning.",
             "prs": [1869, 1922]
+          },
+          {
+            "text": "When an Iceberg or Delta table has two or more sort columns, a query that filters on any one of them can now skip files. Keep maintain table on for this, name as few columns as you can, and put a time first. Smeltr's first compaction that reads at least 1,000 of the table's rows finds how the values in the sort columns are spread. Files written after that keep rows with close values in every sort column together, along a Hilbert curve. Compaction also moves small files to the curve. Full-size files written before that first compaction stay as they are until more than 5% of their rows are deleted.",
+            "prs": [2000]
           },
           {
             "text": "A query engine can now skip more files of a Delta table when it filters on a long text column. For text longer than 32 characters, a Delta destination now records the highest value in each file's statistics. Before, it recorded only the lowest value.",
@@ -586,6 +590,10 @@
           {
             "text": "Saving a list, such as an area's destinations, is now refused if Smeltr cannot read the file that holds it. The error names the file. Repair or delete the file, then save again. Before, the save replaced the file, and everything in it was lost from the branch without a warning.",
             "prs": [1918]
+          },
+          {
+            "text": "In your code and conditions, `isNull`, `== null`, `!= null` and `??` now always treat an object as null if it has no fields or all its fields are null. Before, they treated some of these objects as values, such as `{}` in an array or in a field declared as a `variant`.",
+            "prs": [2052]
           },
           {
             "text": "In a Code step, a number, text or an object that you add to an `array<variant>` with `push` or `insert` now keeps its value. Before, a number or an object became null, and text made the whole batch fail.",

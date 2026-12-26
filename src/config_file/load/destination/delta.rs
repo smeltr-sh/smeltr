@@ -72,7 +72,7 @@ pub struct DeltaDestinationDto {
     /// The columns a created table is partitioned by, each a top-level column of the record.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) partition_by: Vec<String>,
-    /// The columns to sort a table by when its rows name no sort order, the most important first.
+    /// The columns to sort a table by when its rows name no sort order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) sort_order: Vec<String>,
     /// With none of its fields set, it takes the host's.

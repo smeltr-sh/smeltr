@@ -124,10 +124,16 @@ fn winners(ins: &[&Column], len: usize) -> Vec<Vec<u64>> {
 }
 
 /// Set the bits of `out` for the rows `c` holds a value in; the rest keep what they were. A constant holds one in
-/// every row. A struct holds one where any leaf or its unclaimed fields do. An unbound column holds none.
+/// every row. A struct holds one where any leaf or its unclaimed fields do, and a variant as `variant::holds_a_value` has
+/// it. An unbound column holds none.
 pub(crate) fn rows_with_a_value(c: &Column, len: usize, out: &mut [u64]) {
     match (c.constant_value(), c.validity()) {
         (Some(_), _) => bits::fill_valid(out, len),
+        (None, Some(v)) if let Ok(variants) = c.variant() => bits::for_each_set(v.bits(), len, |row| {
+            if variant::holds_a_value(variants.get(row)) {
+                bits::set_row(out, row, true);
+            }
+        }),
         (None, Some(v)) => {
             for (o, &b) in out.iter_mut().zip(v.bits()) {
                 *o |= b;
