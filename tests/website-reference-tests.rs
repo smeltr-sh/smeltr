@@ -2315,7 +2315,8 @@ struct SizingPart {
 
 /// The worker sizing table gives each part of a deployment the least and the most `worker::memory` sizes it to, and
 /// names every connector kind that holds memory of its own, so a kind added to the engine is a kind missing here. A
-/// bound written in words, such as one batch, states no size and is not compared.
+/// bound written in words, such as one batch, states no size and is not compared. Neither is one that states two sizes:
+/// the tests of `worker::memory` hold those to the engine.
 #[test]
 fn the_worker_sizing_table_matches_the_engine() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("website/src/lib/worker-sizing.json");
@@ -2332,6 +2333,7 @@ fn the_worker_sizing_table_matches_the_engine() {
     use smeltr::worker as m;
     let engine: std::collections::BTreeMap<&str, (Option<usize>, Option<usize>)> = [
         ("processes", (Some(2 * m::BASELINE_BYTES), None)),
+        ("captures", (Some(m::CAPTURE_RESERVE), None)),
         (
             "transform",
             (Some(m::LEAST_COLUMNAR_BYTES), Some(m::COLUMNAR_BYTES_PER_THREAD)),
@@ -2341,7 +2343,7 @@ fn the_worker_sizing_table_matches_the_engine() {
         ("receiver", (None, None)),
         ("objectRecord", (None, None)),
         ("apiAnswer", (Some(smeltr::io::api::RESERVE as usize), None)),
-        ("sqlResult", (Some(smeltr::io::PAYLOAD_RESERVE as usize), None)),
+        ("sqlResult", (None, None)),
         ("buffer", (None, None)),
         ("senders", (Some(m::SENDER_BYTES), None)),
         ("objectBuffer", (None, None)),

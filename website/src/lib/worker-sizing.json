@@ -8,6 +8,14 @@
       "what": "Its supervisor and the runtime running the deployment: their code, threads and allocator."
     },
     {
+      "id": "captures",
+      "part": "Captures",
+      "least": "64 MiB",
+      "most": "the shared memory for sources",
+      "each": "worker",
+      "what": "Records held for [sample captures](/docs/capture-sample). 64 MiB is reserved for them, even while nobody captures a sample. Captures that need more borrow from the shared memory for sources."
+    },
+    {
       "id": "transform",
       "part": "Columnar budget",
       "least": "64 MiB",
@@ -81,10 +89,10 @@
       "id": "sqlResult",
       "part": "Result",
       "kinds": ["postgres", "mysql"],
-      "least": "64 MiB",
+      "least": "64 MiB, or 74 MiB with mode “By comparing values”",
       "most": "the shared memory for sources",
       "each": "source",
-      "what": "64 MiB is reserved for it. In Incrementing and Updated at, the source holds only part of a result at a time. In Comparing and Every poll, it holds the whole result. If that result is over 64 MiB, it borrows from the shared memory for sources. If it is larger than the worker can hold, the poll fails."
+      "what": "64 MiB is reserved for a result. With mode “By comparing values”, 10 MiB more is reserved to remember what the source has read. With mode “By an incrementing column” or “By updated at”, the source holds only part of a result at a time. With mode “By comparing values” or “Every poll”, it holds the whole result. If that result is over 64 MiB, it borrows from the shared memory for sources. If it is larger than the worker can hold, the poll fails."
     },
     {
       "id": "buffer",
