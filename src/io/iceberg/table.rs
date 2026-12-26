@@ -43,7 +43,7 @@ use super::expiry::{Expiry, gc_enabled};
 use super::manifest::{self, DataFileEntry, FileContent, ManifestFile, Metrics, Status};
 use super::metadata::{
     FIRST_PARTITION_ID, FORMAT_VERSION, FORMAT_VERSIONS, MAIN, NestedField, PartitionField, PartitionSpec, Primitive,
-    ROW_LINEAGE_VERSION, Schema, Snapshot, SnapshotRef, TableMetadata, Transform, Type,
+    ROW_LINEAGE_VERSION, Schema, Snapshot, SnapshotRef, TableMetadata, Transform, Type, describe,
 };
 use super::puffin;
 use super::read::{Files, REQUESTS_AT_ONCE, ReadFailure};
@@ -66,11 +66,11 @@ use crate::io::parquet;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{
     AwsSignIn, CatalogSignIn, Compression, DestinationConfig, IcebergDestinationConfig, IcebergTable, Records,
-    S3Access, Tls,
+    S3Access, Tls, WrittenRecord,
 };
 use crate::io::sort::curve::Day;
 use crate::io::sort::{Asked, SortOrder, log_asked};
-use crate::io::table::{Listed, Maintain, Maintenance, NOT_CREATED, ROW_GROUPS, not_evolved, sweep};
+use crate::io::table::{Listed, Maintain, Maintenance, NOT_CREATED, ROW_GROUPS, log_commented, not_evolved, sweep};
 use crate::io::vended::{self, Credential};
 use crate::io::{IoError, ListedColumns};
 use crate::memory_bank::{MemoryAccount, MemoryGrant};
@@ -132,7 +132,7 @@ pub(crate) fn destination(
             secrets.clone(),
             runtime.clone(),
         );
-        move |table: &str, record: &DataType, listed: &ListedColumns| {
+        move |table: &str, record: &WrittenRecord, listed: &ListedColumns| {
             let mut config = config.clone();
             config.table.name = table.to_string();
             config.listed = listed.clone();
@@ -163,15 +163,16 @@ fn target(
     config: &IcebergDestinationConfig,
     d: &DestinationConfig,
     account: &Arc<crate::memory_bank::MemoryAccount>,
-    record: &DataType,
+    written: &WrittenRecord,
     secrets: &HeldSecrets,
     runtime: &Arc<tokio::runtime::Runtime>,
     signed_in: &Catalog,
 ) -> Result<Target, IoError> {
     let refused = |why: String| IoError::rejected(format!("iceberg table {}: {why}", config.table.name));
+    let record = &written.record;
     let mut catalog = signed_in.another();
     let loaded = load_or_create(&mut catalog, &d.name, config, record)?;
-    evolve(
+    let (target, committer) = evolve(
         &mut catalog,
         &d.name,
         config,
@@ -189,7 +190,9 @@ fn target(
             let committer = IcebergCommitter::new(catalog, d, config, loaded, schema, objects).map_err(refused)?;
             assemble(config, record, committer, store)
         },
-    )
+    )?;
+    committer.lock().describe(&written.schemas);
+    Ok(target)
 }
 
 /// The location of `table`, which the catalog `signed_in` is a client of gave as `loaded`, and the store it is in.
@@ -215,13 +218,13 @@ pub(super) fn opened(
     Ok((location, store))
 }
 
-/// The table `committer` commits to, `record`'s rows written into `store`.
+/// The table `committer` commits to, `record`'s rows written into `store`, and the committer the two share.
 fn assemble(
     config: &IcebergDestinationConfig,
     record: &DataType,
     committer: IcebergCommitter,
     store: Arc<dyn ObjectStore>,
-) -> Result<Target, IoError> {
+) -> Result<(Target, Arc<Mutex<IcebergCommitter>>), IoError> {
     let refused = |why: String| IoError::rejected(format!("iceberg table {}: {why}", config.table.name));
     let settings = WriteSettings::of(&committer.fit.metadata.properties, config);
     let committer = Arc::new(Mutex::new(committer));
@@ -242,7 +245,9 @@ fn assemble(
             format.set_options(options, Some(held.fit.order.clone()));
         }
     });
-    Ok(Target::new(layout, Some(reopen), store, Box::new(committer), settings.file_bytes).asking(ask))
+    let files = Box::new(committer.clone());
+    let target = Target::new(layout, Some(reopen), store, files, settings.file_bytes).asking(ask);
+    Ok((target, committer))
 }
 
 /// Returns how `record`'s rows become files of the table, as it was last read.
@@ -679,8 +684,7 @@ fn evolve<T>(
                 "the catalog accepted the record's columns, but the table it sent back does not have them".into(),
             ));
         }
-        // Ids of schemas the table no longer uses stay taken.
-        evolution.schema.schema_id = table.schemas.iter().map(|s| s.schema_id).max().map_or(0, |id| id + 1);
+        evolution.schema.schema_id = table.next_schema_id();
         let mut planned = loaded.clone();
         planned.metadata.current_schema_id = evolution.schema.schema_id;
         planned.metadata.schemas.push(evolution.schema.clone());
@@ -1200,6 +1204,33 @@ impl IcebergCommitter {
         fit.order = sort::order(&fit.metadata, fit.order.id, &table, &self.config.table.name);
         fit.schema = table;
         Ok(self.file_schema(schema)?)
+    }
+
+    /// Gives each of the table's columns that has no comment the description `schemas` give its field, when `evolve
+    /// schema` lets the destination change the table.
+    fn describe(&mut self, schemas: &[Arc<crate::schema::Schema>]) {
+        let mut schema = self.fit.schema.clone();
+        if !self.config.changes.evolve_schema || !describe(&mut schema.fields, "", schemas) {
+            return;
+        }
+        let current = schema.schema_id;
+        let commented = self.change(|table| {
+            // If another writer has changed the schema since, the comments wait until the table is next opened.
+            (table.current_schema_id == current).then(|| {
+                schema.schema_id = table.next_schema_id();
+                let added = Update::AddSchema {
+                    schema: schema.clone(),
+                    last_column_id: table.last_column_id,
+                };
+                let first = vec![Requirement::CurrentSchemaId(current)];
+                (first, vec![added, Update::SetCurrentSchema(-1)])
+            })
+        });
+        // So that the snapshots of the files written from now on name the schema the table now has.
+        if let (Ok(true), Some(schema)) = (&commented, self.fit.metadata.schema()) {
+            self.fit.schema = schema.clone();
+        }
+        log_commented(&self.subject, &self.config.table.name, commented);
     }
 
     /// Asks the table for the bloom filters and the sort order of `listed`. Both only speed a reader up, so when one
@@ -2976,6 +3007,130 @@ mod tests {
         }
     }
 
+    /// Gives an open table's columns the comments of `schemas`, and returns the names of the events it logs.
+    fn described(table: &mut IcebergCommitter, schemas: &[Arc<crate::schema::Schema>]) -> Vec<String> {
+        let said = crate::logs::said(|| table.describe(schemas));
+        said.into_iter().map(|(_, _, name, _)| name).collect()
+    }
+
+    /// The comment of each of the table's columns that has one, by its path.
+    fn comments_of(fake: &Mutex<Fake>) -> Vec<(String, String)> {
+        fn of(fields: &[NestedField], path: &str, out: &mut Vec<(String, String)>) {
+            for f in fields {
+                let path = parquet::at(path, &f.name);
+                out.extend(f.doc.clone().map(|doc| (path.clone(), doc)));
+                match &f.field_type {
+                    Type::Struct(s) => of(&s.fields, &path, out),
+                    Type::List(l) => {
+                        if let Type::Struct(s) = &*l.element {
+                            of(&s.fields, &path, out)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut out = Vec::new();
+        of(
+            &fake.lock().table.as_ref().unwrap().schema().unwrap().fields,
+            "",
+            &mut out,
+        );
+        out
+    }
+
+    /// Every column without a comment takes its field's description in one commit, nested ones too. A comment the table
+    /// has is kept, one that was cleared is given again at the next opening, and `evolve schema` off gives none.
+    #[test]
+    fn a_tables_columns_take_the_descriptions_of_their_fields_as_comments() {
+        let users = DataType::Array(Box::new(st(&[("name", DataType::Str)])));
+        let record = st(&[
+            ("a", DataType::Str),
+            ("kept", DataType::Str),
+            ("own", DataType::Str),
+            ("source", st(&[("ip", DataType::Str)])),
+            ("users", users),
+        ]);
+        let long = "é".repeat(300);
+        let schemas = [crate::schema::tests::describing(&[
+            ("a", "str", "two\n  lines"),
+            ("kept", "str", "not this"),
+            ("source.ip", "str", &long),
+            ("users", "array<{...}>", "who"),
+            ("users.name", "str", "a name"),
+        ])];
+        for evolve_schema in [true, false] {
+            let fake = Arc::new(Mutex::new(Fake::default()));
+            let url = serve(fake.clone());
+            let store = Arc::new(InMemory::new());
+            let config = IcebergDestinationConfig {
+                changes: TableChanges {
+                    evolve_schema,
+                    ..TableChanges::ALL
+                },
+                ..config(&url, &[])
+            };
+            committer(&url, &config, &record, &store);
+            let doc = |at: usize, doc: &str| {
+                fake.lock().table.as_mut().unwrap().schemas.last_mut().unwrap().fields[at].doc = Some(doc.into())
+            };
+            doc(1, "an analyst's");
+            let mut table = committer(&url, &config, &record, &store);
+            let commits = fake.lock().commits;
+            if !evolve_schema {
+                assert!(described(&mut table, &schemas).is_empty());
+                assert_eq!(comments_of(&fake).len(), 1);
+                assert_eq!(fake.lock().commits, commits);
+                continue;
+            }
+            assert_eq!(described(&mut table, &schemas), ["column_comments_added"]);
+            // Of two bytes each, so a 128th would pass the 255 bytes.
+            let cut = "é".repeat(127);
+            let expected = [
+                ("a", "two lines"),
+                ("kept", "an analyst's"),
+                ("source.ip", &cut),
+                ("users", "who"),
+                ("users.name", "a name"),
+            ]
+            .map(|(path, doc)| (path.to_string(), doc.to_string()));
+            assert_eq!(comments_of(&fake), expected);
+            assert_eq!(fake.lock().commits, commits + 1);
+            assert!(described(&mut table, &schemas).is_empty(), "nothing to add");
+            assert_eq!(fake.lock().commits, commits + 1);
+
+            table.commit(&[file(&table, &[], 1)]).unwrap();
+            let read = fake.lock().table.clone().unwrap();
+            let snapshot = read.current_snapshot().unwrap();
+            assert_eq!(snapshot.schema_id, Some(read.current_schema_id));
+
+            doc(0, "");
+            let mut again = committer(&url, &config, &record, &store);
+            assert_eq!(described(&mut again, &schemas), ["column_comments_added"]);
+            assert_eq!(comments_of(&fake), expected);
+        }
+    }
+
+    /// Records are written whether or not the catalog takes the comments, and a comment lost to a conflict is given in
+    /// the next try.
+    #[test]
+    fn a_table_whose_comments_the_catalog_refuses_is_still_written() {
+        let schemas = [crate::schema::tests::describing(&[("a", "str", "of a")])];
+        for (fault, event) in [
+            (Fault::Denied, "column_comments_not_added"),
+            (Fault::Refused, "column_comments_added"),
+        ] {
+            let fake = Arc::new(Mutex::new(Fake::default()));
+            let url = serve(fake.clone());
+            let store = Arc::new(InMemory::new());
+            let mut table = committer(&url, &config(&url, &[]), &st(&[("a", DataType::Str)]), &store);
+            fake.lock().faults.push(fault);
+            assert_eq!(described(&mut table, &schemas), [event]);
+            table.commit(&[file(&table, &[], 1)]).unwrap();
+            assert_eq!(live_files(&table).len(), 1);
+        }
+    }
+
     /// Asks an open table for `listed`, and returns the names of the events it logs.
     fn asked(table: &mut IcebergCommitter, listed: &ListedColumns) -> Vec<String> {
         let said = crate::logs::said(|| table.ask(listed));
@@ -3242,7 +3397,7 @@ mod tests {
                 &config,
                 &destination(&config),
                 &crate::memory_bank::ample(),
-                &st(&[("a", DataType::Str), ("b", DataType::Str)]),
+                &st(&[("a", DataType::Str), ("b", DataType::Str)]).into(),
                 &secrets,
                 &objects::runtime().unwrap(),
                 &client(&url),

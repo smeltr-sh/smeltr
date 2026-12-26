@@ -58,7 +58,7 @@ use super::parquet::{Columns, FileWriter, Schema, Written};
 use super::sketch::Sketch;
 use super::{BatchCompletion, BatchId, Destination, IoError, OwnedRecord, Rejection, Unsent, compact};
 use crate::core::column::DataType;
-use crate::io::settings::Records;
+use crate::io::settings::{Records, WrittenRecord};
 use crate::plan::config::Payload;
 
 /// Files open per destination, across its encoders. An encoder that has files open and would open one more closes its
@@ -657,7 +657,7 @@ pub struct Tables {
 /// Opens the table with this name for rows of a record type. A table it creates has the bloom filters and the sort order
 /// listed. A rejection refuses the table's rows until the next commit; any other error holds their batch, which egress
 /// hands over again.
-pub type Opener = Box<dyn Fn(&str, &DataType, &ListedColumns) -> Result<Target, IoError> + Send + Sync>;
+pub type Opener = Box<dyn Fn(&str, &WrittenRecord, &ListedColumns) -> Result<Target, IoError> + Send + Sync>;
 
 /// One table the destination writes: how its rows become files, where the files go, and how they are committed.
 pub struct Target {

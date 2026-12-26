@@ -261,6 +261,14 @@ pub fn trino_query(url: &str, sql: &str) -> Result<Vec<Vec<serde_json::Value>>, 
     trino_query_with(url, "", sql)
 }
 
+/// The comment Trino at `url` shows for each column of `table`, by the column's name. Empty for a column without one.
+pub fn trino_comments(url: &str, table: &str) -> std::collections::HashMap<String, String> {
+    let columns = trino_query(url, &format!("SHOW COLUMNS FROM {table}")).unwrap_or_else(|e| panic!("Trino: {e}"));
+    // Each row is a column's name, its type, what else Trino says of it, and its comment.
+    let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_string();
+    columns.iter().map(|c| (text(&c[0]), text(&c[3]))).collect()
+}
+
 /// [`trino_query`] with the session properties `session`, as `name=value` pairs a comma apart.
 pub fn trino_query_with(url: &str, session: &str, sql: &str) -> Result<Vec<Vec<serde_json::Value>>, String> {
     let mut answer: serde_json::Value = ureq::post(format!("{url}/v1/statement"))

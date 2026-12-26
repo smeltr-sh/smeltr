@@ -52,12 +52,13 @@ use crate::io::objects::Location;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{
     Compression, DeltaDestinationConfig, DeltaTable, DestinationConfig, Records, TableChanges, Tls, UnityCatalogTable,
+    WrittenRecord,
 };
 use crate::io::sort::curve::Day;
 use crate::io::sort::{Asked, SortOrder, log_asked};
 use crate::io::table::{
     Kind, Listed, Literal, Maintain, Maintenance, NOT_CREATED, ROW_GROUPS, column_at, column_stats, in_chunk, iso_date,
-    not_evolved, read, url_encode, variant_bounds,
+    log_commented, not_evolved, read, url_encode, variant_bounds,
 };
 use crate::io::vended::vended;
 use crate::io::{IoError, ListedColumns, OwnedRecord, objects, parquet};
@@ -149,7 +150,7 @@ pub(crate) fn destination(
             secrets.clone(),
             runtime.clone(),
         );
-        move |table: &str, record: &DataType, listed: &ListedColumns| {
+        move |table: &str, record: &WrittenRecord, listed: &ListedColumns| {
             let mut config = config.clone();
             config.listed = listed.clone();
             if let Some(unity) = &mut config.table.unity_catalog {
@@ -182,11 +183,12 @@ fn target(
     config: &DeltaDestinationConfig,
     d: &DestinationConfig,
     account: &Arc<crate::memory_bank::MemoryAccount>,
-    record: &DataType,
+    written: &WrittenRecord,
     secrets: &HeldSecrets,
     runtime: &Arc<tokio::runtime::Runtime>,
     signed_in: Option<&UnityCatalog>,
 ) -> Result<Target, IoError> {
+    let record = &written.record;
     let name = config.table.name();
     let refused = |why: String| IoError::rejected(format!("delta table {name}: {why}"));
     let (root, store) = opened(
@@ -220,6 +222,7 @@ fn target(
         }
     });
     let layout = layout(&committer, record, config).map_err(refused)?;
+    committer.lock().describe(&written.schemas);
     let ask: Ask = Box::new({
         let table = committer.clone();
         move |listed, format| {
@@ -626,6 +629,32 @@ impl DeltaCommitter {
         *self = DeltaCommitter::open(log, root, &self.record, &self.config).map_err(|e| e.to_string())?;
         self.list();
         Ok(())
+    }
+
+    /// Gives each of the table's columns that has no comment the description `schemas` give its field, when `evolve
+    /// schema` lets the destination change the table.
+    fn describe(&mut self, schemas: &[Arc<crate::schema::Schema>]) {
+        if !self.config.changes.evolve_schema {
+            return;
+        }
+        let commented = change(&self.log, &mut self.snapshot, "the column comments", |table| {
+            fits(table).map_err(IoError::rejected)?;
+            let mut metadata = table.metadata.clone();
+            let mut schema = StructType::parse(&metadata.schema_string).map_err(IoError::rejected)?;
+            if !schema::describe(&mut schema.fields, "", schemas) {
+                return Ok(Next::Done(()));
+            }
+            metadata.schema_string = schema.to_json();
+            Ok(Next::Commit("CHANGE COLUMN", Box::new(metadata)))
+        });
+        // The change may have read other writers' commits.
+        self.unfit = self.fit().err();
+        let commented = commented.map(|(_, committed)| committed.is_some());
+        log_commented(
+            self.log.subject(),
+            self.config.table.name(),
+            commented.map_err(|e| e.to_string()),
+        );
     }
 
     /// Asks the table for the sort order `columns`, and sorts the files written from now on by the order it then has.
@@ -5206,6 +5235,97 @@ mod tests {
         let columns: Vec<String> = columns.iter().map(|c| c.to_string()).collect();
         let said = crate::logs::said(|| committer.ask(&columns));
         said.into_iter().map(|(_, _, name, _)| name).collect()
+    }
+
+    /// Gives an open table's columns the comments of `schemas`, and returns the names of the events it logs.
+    fn described(committer: &mut DeltaCommitter, schemas: &[Arc<crate::schema::Schema>]) -> Vec<String> {
+        let said = crate::logs::said(|| committer.describe(schemas));
+        said.into_iter().map(|(_, _, name, _)| name).collect()
+    }
+
+    /// Every column without a comment takes its field's description in one commit, nested ones too. A comment the table
+    /// has is kept, an empty one is not, and `evolve schema` off gives none.
+    #[test]
+    fn a_tables_columns_take_the_descriptions_of_their_fields_as_comments() {
+        let users = DataType::Array(Box::new(st(&[("name", DataType::Str)])));
+        let record = st(&[
+            ("a", DataType::Str),
+            ("kept", DataType::Str),
+            ("cleared", DataType::Str),
+            ("own", DataType::Str),
+            ("source", st(&[("ip", DataType::Str)])),
+            ("users", users),
+        ]);
+        let schemas = [crate::schema::tests::describing(&[
+            ("a", "str", "two\n  lines"),
+            ("kept", "str", "not this"),
+            ("cleared", "str", "again"),
+            ("source.ip", "str", "an address"),
+            ("users.name", "str", "a name"),
+        ])];
+        for evolve_schema in [true, false] {
+            let table = table_with(&record, &[], |a| {
+                if let Some(m) = a.get_mut("metaData") {
+                    let mut schema: Value = serde_json::from_str(m["schemaString"].as_str().unwrap()).unwrap();
+                    schema["fields"][1]["metadata"]["comment"] = json!("an analyst's");
+                    schema["fields"][2]["metadata"]["comment"] = json!("");
+                    m["schemaString"] = json!(schema.to_string());
+                }
+            });
+            let config = DeltaDestinationConfig {
+                changes: TableChanges {
+                    evolve_schema,
+                    ..TableChanges::ALL
+                },
+                ..config(&[])
+            };
+            let mut open = table.open_as(&record, &config).unwrap();
+            if !evolve_schema {
+                assert!(described(&mut open, &schemas).is_empty());
+                assert!(table.commit(1).is_none());
+                continue;
+            }
+            assert_eq!(described(&mut open, &schemas), ["column_comments_added"]);
+            assert!(described(&mut open, &schemas).is_empty(), "nothing to add");
+            assert!(table.commit(2).is_none());
+
+            let actions = table.commit(1).unwrap();
+            assert_eq!(action(&actions, "commitInfo")["operation"], "CHANGE COLUMN");
+            let schema = |version| -> Value {
+                let actions = table.commit(version).unwrap();
+                serde_json::from_str(action(&actions, "metaData")["schemaString"].as_str().unwrap()).unwrap()
+            };
+            let mut expected = schema(0);
+            for (at, comment) in [
+                ("/fields/0", "two lines"),
+                ("/fields/2", "again"),
+                ("/fields/4/type/fields/0", "an address"),
+                ("/fields/5/type/elementType/fields/0", "a name"),
+            ] {
+                expected.pointer_mut(at).unwrap()["metadata"]["comment"] = json!(comment);
+            }
+            assert_eq!(schema(1), expected, "nothing else of the schema changes");
+
+            open.commit(&[file(&open, &[], &[], None)]).unwrap();
+            assert_eq!(adds(&table.commit(2).unwrap()).len(), 1, "the table still takes files");
+        }
+    }
+
+    /// Another writer's commit, and an answer that was lost, leave the table with its comments.
+    #[test]
+    fn comments_are_given_past_a_conflict_and_a_lost_answer() {
+        let schemas = [crate::schema::tests::describing(&[("a", "str", "of a")])];
+        for fault in [Fault::Taken, Fault::Dropped, Fault::Lost] {
+            let table = Table::new();
+            let mut committer = table.open(&st(&[("a", DataType::Str)]), &[]).unwrap();
+            match fault {
+                Fault::Taken => table.take_next(&other_writers_commit()),
+                fault => table.arm(fault),
+            }
+            described(&mut committer, &schemas);
+            let schema = StructType::parse(&committer.snapshot.metadata.schema_string).unwrap();
+            assert_eq!(schema.fields[0].metadata["comment"], "of a", "{fault:?}");
+        }
     }
 
     /// The table's configuration as `committer` last read it.

@@ -872,7 +872,7 @@ fn run(s3: &str, trino: Option<&str>, seed: u64, case: &Case) -> Seen {
         ("client-secret".to_string(), 1, "s3cr3t".to_string()),
     ]);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
-    let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record)]);
+    let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record.into())]);
     let uncreated = smeltr::io::build_destination(
         &crate::harness::destination(DestinationKind::Delta(config.clone())),
         &crate::harness::queue_account(),

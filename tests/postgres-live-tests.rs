@@ -1063,7 +1063,7 @@ pub(crate) fn table_destination(
         other_keys: Default::default(),
     };
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "live");
-    let records = Records::from([(RecordOf::Route(0), harness::record(plan))]);
+    let records = Records::from([(RecordOf::Route(0), harness::record(plan).into())]);
     smeltr::io::build_destination(
         &harness::destination(DestinationKind::Postgres(config)),
         &harness::queue_account(),

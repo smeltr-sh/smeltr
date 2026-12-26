@@ -4455,9 +4455,10 @@ fn a_parquet_destination_is_handed_columns_and_no_json() {
     let written =
         smeltr::plan::dictionary::record_type(topology.plan_for(SourceId::new(0), 0).unwrap(), DEFAULT_TAG_FIELD);
     let schema = smeltr::io::parquet::Schema::new(&written).unwrap();
-    topology
-        .records
-        .insert(DestId::new(0), [(smeltr::io::RecordOf::Route(0), written)].into());
+    topology.records.insert(
+        DestId::new(0),
+        [(smeltr::io::RecordOf::Route(0), written.into())].into(),
+    );
     let src = FakeSource::new([record("1", 10, 0), record("x", 11, 0)]);
     let mut w = TickDriver::new(
         SourceId::new(0),
@@ -4519,7 +4520,7 @@ fn an_unmatched_row_reaches_a_parquet_destination_as_its_raw_text() {
     let raw = DataType::Struct(vec![("_raw".into(), DataType::Str)], false);
     topology.records.insert(
         DestId::new(0),
-        [(smeltr::io::RecordOf::Source(SourceId::new(0)), raw)].into(),
+        [(smeltr::io::RecordOf::Source(SourceId::new(0)), raw.into())].into(),
     );
     let src = FakeSource::new([record("a", 10, 0), record("b", 11, 0)]);
     let mut w = TickDriver::new(
@@ -4565,7 +4566,7 @@ fn an_unmatched_record_of_declared_fields_is_written_with_its_source_s_record_ty
     let schema = smeltr::io::parquet::Schema::new(&record).unwrap();
     let of = smeltr::io::RecordOf::Source(SourceId::new(0));
     for dest in [DestId::new(0), DestId::new(1)] {
-        topology.records.insert(dest, [(of, record.clone())].into());
+        topology.records.insert(dest, [(of, record.clone().into())].into());
     }
     topology.payloads.insert(
         DestId::new(1),

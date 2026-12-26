@@ -117,7 +117,7 @@ fn parquet(config: &ObjectsDestinationConfig, records: &Records) -> Fixture {
 fn writing(config: &ObjectsDestinationConfig, record: &DataType) -> Fixture {
     parquet(
         config,
-        &Records::from([(smeltr::io::RecordOf::Route(0), record.clone())]),
+        &Records::from([(smeltr::io::RecordOf::Route(0), record.clone().into())]),
     )
 }
 
@@ -915,8 +915,8 @@ fn parquet_rows(body: &[u8]) -> Vec<String> {
 fn each_routes_rows_make_objects_of_their_own() {
     let (int, float) = (parsing("n: i64;"), parsing("n: f64;"));
     let records = Records::from([
-        (smeltr::io::RecordOf::Route(0), harness::record(&int)),
-        (smeltr::io::RecordOf::Route(1), harness::record(&float)),
+        (smeltr::io::RecordOf::Route(0), harness::record(&int).into()),
+        (smeltr::io::RecordOf::Route(1), harness::record(&float).into()),
     ]);
     let mut f = parquet(
         &config(

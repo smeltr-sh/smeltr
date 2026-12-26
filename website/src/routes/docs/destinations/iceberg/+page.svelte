@@ -86,9 +86,10 @@
     <li>
       <code>evolveSchema</code> adds an optional column for each new field. It also adds the
       <a href="#bloom-filters">bloom filters</a> that your pipelines name, and sets the
-      <a href="#sort-order">sort order</a> of a table that never had one. Turn it off if you approve schema
-      changes separately. With this option off, you must add any missing columns before deploying the
-      route.
+      <a href="#sort-order">sort order</a> of a table that never had one. Columns without a comment
+      get one from the <a href="/docs/schemas#comments">field descriptions in your schemas</a>. Turn
+      this option off if you approve schema changes separately. With this option off, you must add
+      any missing columns before deploying the route.
     </li>
     <li>
       <code>maintainTable</code> expires snapshots, compacts small files and removes orphan files. Turn

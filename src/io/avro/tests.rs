@@ -375,12 +375,12 @@ fn records() -> Records {
         ],
         false,
     );
-    HashMap::from([(RecordOf::Route(0), record)])
+    HashMap::from([(RecordOf::Route(0), record.into())])
 }
 
 /// `json`, a row of `records`' route, in Avro's binary encoding, as transform writes it.
 fn value(json: &str) -> Vec<u8> {
-    let schema = row::RowSchema::of(&records()[&RecordOf::Route(0)], &OtherKeys::default()).unwrap();
+    let schema = row::RowSchema::of(&records()[&RecordOf::Route(0)].record, &OtherKeys::default()).unwrap();
     let variant = crate::format::row_value::variant_of(json);
     schema
         .write(crate::format::row_value::RowValue::Variant(variant.get()), 0)
@@ -442,7 +442,7 @@ fn a_new_key_registers_a_wider_schema_and_one_avro_cannot_name_refuses_its_row()
         ..written_to(&url)
     };
     let open = DataType::Struct(vec![("id".into(), DataType::I64)], true);
-    let records: Records = HashMap::from([(RecordOf::Route(0), open)]);
+    let records: Records = HashMap::from([(RecordOf::Route(0), open.into())]);
     let mut writer = AvroWriter::new(&config, None, &HeldSecrets::default(), Some(&records)).unwrap();
     let row = |json: &str| crate::format::row_value::variant_of(json).get().bytes().to_vec();
     let payloads: Vec<Vec<u8>> = [r#"{"id":1}"#, r#"{"id":2,"k":5}"#, r#"{"id":3}"#]
@@ -506,7 +506,10 @@ fn routes_of_one_record_share_its_schema_and_one_avro_cannot_write_refuses_its_r
     let mut records = records();
     records.insert(RecordOf::Route(1), records[&RecordOf::Route(0)].clone());
     let source = RecordOf::Source(crate::core::id::SourceId::new(0));
-    records.insert(source, DataType::Struct(vec![("a b".into(), DataType::I64)], false));
+    records.insert(
+        source,
+        DataType::Struct(vec![("a b".into(), DataType::I64)], false).into(),
+    );
     let mut writer = AvroWriter::new(&written_to(&url), None, &HeldSecrets::default(), Some(&records)).unwrap();
     for route in [RecordOf::Route(0), RecordOf::Route(1)] {
         assert!(framed(&mut writer, "t", route, &value("{}")).is_ok());

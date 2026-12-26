@@ -373,7 +373,10 @@ fn sharing(config: Config, answers: &[Answer], share: usize) -> Table {
             Writes::Tables(Tables {
                 sort_order,
                 default: "main".into(),
-                records: (0..).zip(ROUTE_RECORDS).map(|(r, t)| (RecordOf::Route(r), t)).collect(),
+                records: (0..)
+                    .zip(ROUTE_RECORDS)
+                    .map(|(r, t)| (RecordOf::Route(r), t.into()))
+                    .collect(),
                 open: Box::new(move |name, record, listed| match name {
                     "main" => Ok(main.lock().take().expect("main opens once")),
                     _ => others(name, record, listed),
@@ -1888,7 +1891,7 @@ fn many_of(
     let asked = opened.clone();
     c.others = Some(Box::new(move |name, record, listed| {
         asked.listed.lock().push((name.to_string(), listed.clone()));
-        asked.asked.lock().push((name.to_string(), record.clone()));
+        asked.asked.lock().push((name.to_string(), record.record.clone()));
         let answers = open(name)?;
         let record = Record::default();
         asked.records.lock().insert(name.to_string(), record.clone());

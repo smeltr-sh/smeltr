@@ -1136,7 +1136,7 @@ fn writer(
 ) -> Result<FileDestination, IoError> {
     let committer = committer(config, d, secrets, record, store, runtime)?;
     let account = crate::memory_bank::MemoryBank::new(1 << 30).open(1 << 30);
-    let table = assemble(config, record, committer, store.clone())?;
+    let (table, _) = assemble(config, record, committer, store.clone())?;
     Ok(FileDestination::new(
         "iceberg",
         "d",
@@ -2470,7 +2470,7 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
             runtime.clone(),
         );
         let (opened, asked) = (opened.clone(), asked.clone());
-        move |table: &str, _: &DataType, listed: &ListedColumns| {
+        move |table: &str, _: &WrittenRecord, listed: &ListedColumns| {
             asked.lock().push(table.to_string());
             let (fake, store) = (opened.lock().entry(table.to_string()))
                 .or_insert_with(|| (Arc::new(Mutex::new(Fake::default())), Arc::new(InMemory::new())))
@@ -2489,13 +2489,14 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
                 ..config.clone()
             };
             let committer = committer(&config, &d, &secrets, &record, &store, &runtime)?;
-            assemble(&config, &record, committer, store)
+            let (table, _) = assemble(&config, &record, committer, store)?;
+            Ok(table)
         }
     };
     let tables = Tables {
         default: config.table.name.clone(),
         sort_order: default_order.clone(),
-        records: Records::from([(RecordOf::Route(0), record.clone())]),
+        records: Records::from([(RecordOf::Route(0), record.clone().into())]),
         open: Box::new(open),
     };
     let account = crate::memory_bank::MemoryBank::new(1 << 30).open(1 << 30);

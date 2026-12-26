@@ -268,8 +268,8 @@ impl Columnar {
         let mut row_formats: HashMap<RecordOf, (&DataType, Vec<Payload>)> = HashMap::new();
         for (dest, routes) in topology.records.iter().filter(|(dest, _)| writes_rows(dest)) {
             let payload = topology.payload(*dest);
-            for (&of, record) in routes {
-                let (_, payloads) = row_formats.entry(of).or_insert((record, Vec::new()));
+            for (&of, written) in routes {
+                let (_, payloads) = row_formats.entry(of).or_insert((&written.record, Vec::new()));
                 if !payloads.contains(&payload) {
                     payloads.push(payload.clone());
                 }
@@ -279,10 +279,11 @@ impl Columnar {
         let rows = (row_formats.into_iter())
             .map(|(of, (record, payloads))| (of, Arc::new(RowSchemas::of(record, &payloads))))
             .collect();
-        for (&of, record) in (topology.records.iter())
+        for (&of, written) in (topology.records.iter())
             .filter(|(dest, _)| !writes_rows(dest))
             .flat_map(|(_, routes)| routes)
         {
+            let record = &written.record;
             // A route has one record type, the pipeline's, and a source one, its own: every destination takes the chunk
             // cut to it. A table destination checks each row against a schema built from its own record (`io::files`),
             // which holds only if that record and the chunk's are the same.

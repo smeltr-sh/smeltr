@@ -434,6 +434,13 @@ pub(crate) fn mapped<'s>(schemas: impl IntoIterator<Item = &'s Schema>) -> crate
     said.into_iter().filter_map(|(path, m)| Some((path, m?))).collect()
 }
 
+/// The description of the field at `path`, from the first of `schemas` that has one. None when none of them has.
+pub(crate) fn description<'s>(schemas: &'s [Arc<Schema>], path: &str) -> Option<&'s str> {
+    (schemas.iter().flat_map(|s| &s.fields))
+        .find(|f| f.path == path && !f.description.trim().is_empty())
+        .map(|f| f.description.as_str())
+}
+
 /// The type every one of `schemas` that names `path` gives it, where they agree and it is one a parse reads text as.
 /// `None` where none names it, or they disagree.
 pub(crate) fn read_as(schemas: &[Arc<Schema>], path: &str) -> Option<DataType> {
@@ -626,7 +633,7 @@ fn same_kind(a: &Misfit, b: &Misfit) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// An Elasticsearch type `named` reads is one the type it reads as may be indexed as, so the two lists cannot
@@ -702,6 +709,29 @@ mod tests {
             fields: rows,
         };
         Arc::new(read(&dto).unwrap())
+    }
+
+    /// A schema of fields, each a path, its type and its description.
+    pub(crate) fn describing(rows: &[(&str, &str, &str)]) -> Arc<Schema> {
+        let rows = rows.iter().map(|(path, ty, description)| SchemaFieldDto {
+            description: description.to_string(),
+            ..row(path, ty, false)
+        });
+        declared("s", "S", rows.collect())
+    }
+
+    /// The first schema that describes a field says what it is; one that only names it does not.
+    #[test]
+    fn a_field_has_the_description_of_the_first_schema_that_gives_one() {
+        let schemas = [
+            describing(&[("a", "str", "first"), ("b", "str", " ")]),
+            describing(&[("a", "str", "second"), ("b", "str", "of b"), ("c", "str", "")]),
+        ];
+        let of = |path| description(&schemas, path);
+        assert_eq!(
+            [of("a"), of("b"), of("c"), of("d")],
+            [Some("first"), Some("of b"), None, None]
+        );
     }
 
     /// A field has a mapping only when every schema that names it maps it alike.

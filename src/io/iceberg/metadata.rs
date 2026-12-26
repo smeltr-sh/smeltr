@@ -5,11 +5,13 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::io::table::Kind;
+use crate::io::parquet::at;
 pub use crate::io::table::Literal;
+use crate::io::table::{Kind, comment};
 
 /// The format version a table is created at when its destination names none.
 pub(crate) const FORMAT_VERSION: u8 = 2;
@@ -67,6 +69,11 @@ impl TableMetadata {
 
     pub fn schema(&self) -> Option<&Schema> {
         self.schemas.iter().find(|s| s.schema_id == self.current_schema_id)
+    }
+
+    /// An id for a new schema. The ids of schemas the table no longer uses stay taken.
+    pub(crate) fn next_schema_id(&self) -> i32 {
+        self.schemas.iter().map(|s| s.schema_id).max().map_or(0, |id| id + 1)
     }
 
     pub fn spec(&self) -> Option<&PartitionSpec> {
@@ -167,7 +174,33 @@ pub enum Type {
     Map(serde_json::Value),
 }
 
+/// Gives each field in `fields`, at any depth, that has no doc the comment `schemas` give its path under `path`. A
+/// list's element has the list's path. Returns whether any field got one.
+pub(crate) fn describe(fields: &mut [NestedField], path: &str, schemas: &[Arc<crate::schema::Schema>]) -> bool {
+    let mut given = false;
+    for field in fields {
+        let path = at(path, &field.name);
+        if field.doc.as_deref().is_none_or(str::is_empty)
+            && let Some(doc) = comment(schemas, &path)
+        {
+            field.doc = Some(doc);
+            given = true;
+        }
+        given |= describe(field.field_type.fields_mut(), &path, schemas);
+    }
+    given
+}
+
 impl Type {
+    /// The fields of a struct, or of a list's structs.
+    fn fields_mut(&mut self) -> &mut [NestedField] {
+        match self {
+            Type::Struct(s) => &mut s.fields,
+            Type::List(l) => l.element.fields_mut(),
+            Type::Primitive(_) | Type::Map(_) => &mut [],
+        }
+    }
+
     /// Returns the columns this type holds directly: a struct's fields, a list's `element`, a map's `key` and `value`.
     /// Each comes with its id, its name and its type.
     pub(crate) fn held(&self) -> Vec<(i32, String, Type)> {
