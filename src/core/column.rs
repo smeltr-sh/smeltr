@@ -29,7 +29,7 @@ pub use validity::Validity;
 use crate::core::{
     bits,
     buffer::{Buffer, BufferPool},
-    variant::{Encoded, EncodedBuf},
+    variant::{self, Encoded, EncodedBuf},
 };
 
 // ---------------------------------------------------------------------------
@@ -487,7 +487,8 @@ impl Column {
         }
     }
 
-    /// Set the bit of each row that holds a value. An object holds one where any of its fields does.
+    /// Set the bit of each row that has a value. An object has one where any of its fields does, and so does an object
+    /// inside a variant.
     pub(crate) fn mark_present(&self, rows: &mut [u64]) {
         match &self.storage {
             Storage::Empty(_) => {}
@@ -499,6 +500,13 @@ impl Column {
                     .map(|(_, f)| f)
                     .chain(unclaimed)
                     .for_each(|f| f.mark_present(rows));
+            }
+            Storage::VarLen { validity, .. } if let Ok(variants) = self.variant() => {
+                bits::for_each_set(validity.bits(), self.len, |row| {
+                    if variant::holds_a_value(variants.get(row)) {
+                        bits::set_row(rows, row, true);
+                    }
+                })
             }
             Storage::Fixed { validity, .. }
             | Storage::Bits { validity, .. }

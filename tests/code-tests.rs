@@ -7300,6 +7300,21 @@ fn an_object_with_no_value_in_it_is_null_wherever_it_is_read() {
     }
 }
 
+/// An object whose only field is an empty object in a variant has no value, so it converts to null, not to an array of
+/// one.
+#[test]
+fn an_object_with_no_value_in_it_converts_to_no_array() {
+    let plan = ok(vec![code(
+        0,
+        &format!("{JSON} o = v[0] as {{a: i64, ...}}; none = isNull(o); list = isNull(o as array<{{a: i64, ...}}>);"),
+    )]);
+    let rows = run(&plan, &[r#"{"v":[{"z":{}}]}"#, r#"{"v":[{"z":{"y":0}}]}"#]);
+    for (row, null) in rows.iter().zip([true, false]) {
+        assert_eq!(row["none"], null, "{row}");
+        assert_eq!(row["list"], null, "{row}");
+    }
+}
+
 /// A spread of an object lays its unclaimed keys over the fields before it, as it lays its leaves.
 #[test]
 fn a_spread_lays_an_objects_unclaimed_keys_over_the_fields_before_it() {

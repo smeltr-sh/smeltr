@@ -9,7 +9,6 @@ use crate::core::bits;
 use crate::core::buffer::BufferPool;
 use crate::core::column::{Column, DataType, Scalar, SealedRows, StrBuilder, VarType};
 use crate::core::ctx::Ctx;
-use crate::core::variant;
 
 /// A Bool column's `(values, validity)` words; an unbound operand reads as all-null (`zero` for both).
 fn bool_words<'a>(c: &'a Column, zero: &'a [u64]) -> (&'a [u64], &'a [u64]) {
@@ -114,46 +113,13 @@ fn winners(ins: &[&Column], len: usize) -> Vec<Vec<u64>> {
         if bits::all_set(&resolved, len) {
             break;
         }
-        rows_with_a_value(c, len, mask);
+        c.mark_present(mask);
         for w in 0..words {
             mask[w] &= !resolved[w];
             resolved[w] |= mask[w];
         }
     }
     takes
-}
-
-/// Set the bits of `out` for the rows `c` holds a value in; the rest keep what they were. A constant holds one in
-/// every row. A struct holds one where any leaf or its unclaimed fields do, and a variant as `variant::holds_a_value` has
-/// it. An unbound column holds none.
-pub(crate) fn rows_with_a_value(c: &Column, len: usize, out: &mut [u64]) {
-    match (c.constant_value(), c.validity()) {
-        (Some(_), _) => bits::fill_valid(out, len),
-        (None, Some(v)) if let Ok(variants) = c.variant() => bits::for_each_set(v.bits(), len, |row| {
-            if variant::holds_a_value(variants.get(row)) {
-                bits::set_row(out, row, true);
-            }
-        }),
-        (None, Some(v)) => {
-            for (o, &b) in out.iter_mut().zip(v.bits()) {
-                *o |= b;
-            }
-            bits::mask_tail(out, len);
-        }
-        (None, None) => {
-            let DataType::Struct(fields, _) = c.data_type() else {
-                return;
-            };
-            for (name, _) in &fields {
-                if let Some(leaf) = c.field(name) {
-                    rows_with_a_value(leaf, len, out);
-                }
-            }
-            if let Some(unclaimed_fields) = c.unclaimed_fields() {
-                rows_with_a_value(unclaimed_fields, len, out);
-            }
-        }
-    }
 }
 
 /// The one row picker: row `i` of a column of `ty` comes from the source whose mask holds `i`, and is null where none
@@ -464,7 +430,7 @@ pub fn is_null(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     {
         let o = out.bool_mut().unwrap();
         let mut held = vec![0u64; bits::words_for(len)];
-        rows_with_a_value(ins[0], len, &mut held);
+        ins[0].mark_present(&mut held);
         bits::not_into(o.values, &held, len);
         o.validity.set_all_valid();
     }
