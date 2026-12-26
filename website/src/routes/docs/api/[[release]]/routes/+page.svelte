@@ -265,6 +265,7 @@
               {:else if op.refusals.includes('401')}401 for missing or unknown credentials. 403 for
                 denied access.{/if}
               {op.refusals.includes('404') ? 'Check resource identifiers on 404.' : ''}
+              {op.refusals.includes('409') ? 'Read the current state before retrying on 409.' : ''}
               {op.refusals.includes('415')
                 ? 'Check the JSON content type on 415 and validation messages on 422.'
                 : ''} <a href="/docs/api/access#errors">Status reference</a>

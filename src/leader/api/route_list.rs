@@ -839,7 +839,7 @@ mod tests {
             let shapes = (operation.shapes)(&mut Types::new());
             operation.refusals(path, &shapes)
         };
-        // Any other number, such as a port, is not a status.
+        // A number that no operation refuses with, such as a port, is not taken for a status.
         let statuses: BTreeSet<u16> = listed.iter().flat_map(refusals).collect();
         let mut unnamed = Vec::new();
         for route in &listed {
