@@ -113,8 +113,9 @@ incoming root is past being reached by then, and is torn down and enrolled
 again.
 
 **A chosen certificate under the root already in force is a renewal.** It is
-served at once, whatever rotation is open. A choice that would change the root
-waits for the open rotation to finish or be abandoned.
+served at once, whatever rotation is open. While a rotation is open, the leader
+refuses a choice that would change the root. The operator makes that choice
+again once the rotation has finished or been abandoned.
 
 ### A certificate ordered over ACME
 
