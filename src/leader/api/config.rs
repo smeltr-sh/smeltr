@@ -27,7 +27,7 @@ use axum::http::request::Parts;
 use axum::response::IntoResponse;
 
 use crate::config_file::{self, DestinationDto, FileConfig, FileSet, PipelineDto, RawBundle, RouteDto, SourceDto};
-use crate::leader::api::route_list::{Methods, Routes, Shaped, Shapes, Types};
+use crate::leader::api::route_list::{Methods, Routes, Shaped, Shapes, Types, refusing};
 use crate::leader::envelope::{ApiError, Envelope, Refusal};
 use crate::leader::store::Actor;
 use crate::leader::tree::TreeFiles;
@@ -48,7 +48,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  the answer is 500. `errors` then names the file, and `config` has what is in \
                  the other files. The leader refuses to save a list whose file cannot be read. \
                  Repair or delete the file first.",
-                get_config,
+                refusing(&[404, 422], get_config),
             ),
         )
         .route(
@@ -62,7 +62,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  /api/areas/{area}`. Set `exceptions` to null to go back to the built-in \
                  answers. `shared` takes no `exceptions`. The save goes through even if it \
                  breaks something, and `errors` then says what is broken.",
-                put_sources_and_routes,
+                refusing(&[404, 409], put_sources_and_routes),
             ),
         )
         .route(
@@ -74,7 +74,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  removed. Start from `config.destinations` in `GET /api/areas/{area}`. The save \
                  goes through even if it breaks something, and `errors` then says what is \
                  broken.",
-                put_destinations,
+                refusing(&[404, 409], put_destinations),
             ),
         )
         .route(
@@ -85,7 +85,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  pattern that the area should have; any omitted patterns will be removed. Start \
                  from `config.grokPatterns` in `GET /api/areas/{area}`. The save goes through \
                  even if it breaks something, and `errors` then says what is broken.",
-                put_grok_patterns,
+                refusing(&[404, 409], put_grok_patterns),
             ),
         )
         .route(
@@ -96,7 +96,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  schema that the area should have, including all its fields; any omitted \
                  schemas will be removed. Start from `config.schemas` in `GET \
                  /api/areas/{area}`.",
-                put_schemas,
+                refusing(&[404, 409], put_schemas),
             ),
         )
         .route(
@@ -108,7 +108,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  `shared`. To list those, use `shared` as the area. If a file cannot be read, \
                  the answer is 500. `errors` then names the file, and the pipelines from the \
                  other files are still listed.",
-                list_pipelines,
+                refusing(&[404, 422], list_pipelines),
             ),
         )
         .route(
@@ -118,14 +118,14 @@ pub(crate) fn routes() -> Routes<AppState> {
                     "Read a pipeline by its ID, and the commit it was read at",
                     "Leave out `branch` to read main. Set `at` to read a specific commit. A 404 with a \
                      commit means that the commit does not have the pipeline.",
-                    get_pipeline,
+                    refusing(&[404, 422], get_pipeline),
                 )
                 .put(
                     "Create or replace a pipeline on a branch",
                     "Send the whole pipeline, with its steps in the form GET returns them. A field you leave \
                      out is removed, so send `folder`, `steps` and `produces` when you rename a pipeline. \
                      The ID in the path wins over the ID in the body.",
-                    put_pipeline,
+                    refusing(&[404, 409], put_pipeline),
                 )
                 .delete(
                     "Delete a pipeline on a branch",
@@ -133,7 +133,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                      routes and pipelines use it, read `GET \
                      /api/areas/{area}/pipelines/{id}/connections` first. The pipeline is deleted \
                      even if something still uses it, and `errors` then says what is broken.",
-                    delete_pipeline,
+                    refusing(&[404, 409, 422], delete_pipeline),
                 ),
         )
         .route(

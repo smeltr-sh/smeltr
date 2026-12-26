@@ -11,10 +11,14 @@
 //! A route's types are read from its handler's signature, so a route's described types cannot differ from its handler's.
 //! Each module of `api` registers its handlers' routes in its `routes`, and `api::listed_routes` gathers them.
 
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Multipart, Path, Query, State};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Multipart, Path, Query, Request, State};
 use axum::handler::Handler;
 use axum::http::{HeaderMap, Method};
-use axum::response::Redirect;
+use axum::middleware::{Next, from_fn};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{MethodFilter, MethodRouter};
 use axum::{Json, Router};
 use schemars::generate::SchemaSettings;
@@ -25,7 +29,7 @@ use serde_json::{Map, Value, json};
 use crate::leader::access::Level;
 use crate::leader::agent;
 use crate::leader::api::policy::{self, Need};
-use crate::leader::envelope::{ApiError, Envelope};
+use crate::leader::envelope::{ApiError, Envelope, Refusal};
 
 /// Where an OpenAPI document holds the types its routes share.
 const COMPONENTS: &str = "/components/schemas";
@@ -155,6 +159,11 @@ impl Shaped for Redirect {
 
 /// A handler whose arguments, `Args`, and answer all say what they add to its route's shapes.
 pub(crate) trait Described<Args> {
+    /// See [`refusing`].
+    fn refuses(&self) -> &'static [u16] {
+        &[]
+    }
+
     fn shapes(types: &mut Types) -> Shapes;
 }
 
@@ -182,6 +191,36 @@ described!(A B C D);
 described!(A B C D E);
 described!(A B C D E F);
 
+/// `handler`, which refuses with `statuses`. Those that its access, its path, its query and its body give are known
+/// without this.
+pub(crate) fn refusing<H>(statuses: &'static [u16], handler: H) -> Refusing<H> {
+    Refusing { statuses, handler }
+}
+
+#[derive(Clone)]
+pub(crate) struct Refusing<H> {
+    statuses: &'static [u16],
+    handler: H,
+}
+
+impl<T, S, H: Handler<T, S>> Handler<T, S> for Refusing<H> {
+    type Future = H::Future;
+
+    fn call(self, request: Request, state: S) -> H::Future {
+        self.handler.call(request, state)
+    }
+}
+
+impl<Args, H: Described<Args>> Described<Args> for Refusing<H> {
+    fn refuses(&self) -> &'static [u16] {
+        self.statuses
+    }
+
+    fn shapes(types: &mut Types) -> Shapes {
+        H::shapes(types)
+    }
+}
+
 /// One route on the list.
 pub(crate) struct Listed {
     path: &'static str,
@@ -196,6 +235,7 @@ impl Listed {
 }
 
 /// What a path does for one HTTP method.
+#[derive(Clone)]
 struct Operation {
     method: Method,
     /// What it does, in one line.
@@ -203,6 +243,38 @@ struct Operation {
     /// What a caller must know to use it, or empty.
     note: &'static str,
     shapes: fn(&mut Types) -> Shapes,
+    /// The status of its answer when nothing is refused.
+    success: u16,
+    /// The statuses it refuses with, beside those of [`Operation::refusals`] that its shapes give.
+    refuses: &'static [u16],
+}
+
+impl Operation {
+    /// Every status it refuses with on `path`, in order. Any operation can also answer 500 or 503, so these are not
+    /// listed.
+    fn refusals(&self, path: &str, shapes: &Shapes) -> BTreeSet<u16> {
+        let mut refusals = BTreeSet::from_iter(self.refuses.iter().copied());
+        if need(&self.method, path) != Need::Public || shapes.own_session {
+            refusals.extend([400, 401, 403]);
+        }
+        if shapes.query.is_some() || path.contains('{') {
+            refusals.insert(400);
+        }
+        if shapes.upload.is_some() {
+            refusals.extend([400, 413]);
+        }
+        if shapes.body.is_some() {
+            refusals.extend([400, 413, 415, 422]);
+        }
+        refusals
+    }
+
+    /// Whether it lists `status`.
+    fn answers(&self, path: &str, status: u16) -> bool {
+        let shapes = (self.shapes)(&mut Types::new());
+        let success = if shapes.redirect { 303 } else { self.success };
+        [success, 500, 503].contains(&status) || self.refusals(path, &shapes).contains(&status)
+    }
 }
 
 /// The methods of one path, as axum's own `MethodRouter`, each with what it does.
@@ -259,6 +331,13 @@ impl<S: Clone + Send + Sync + 'static> Methods<S> {
         self.on(Method::DELETE, summary, note, handler)
     }
 
+    /// The status that the method added before it answers with when nothing is refused, where any other answers 200.
+    pub(crate) fn succeeds(mut self, status: u16) -> Self {
+        let added = self.list.last_mut().expect("a method comes before what it answers");
+        added.success = status;
+        self
+    }
+
     /// Takes a request body of up to `bytes`, for the methods added before it.
     pub(crate) fn up_to(mut self, bytes: usize) -> Self {
         self.router = self.router.layer(DefaultBodyLimit::max(bytes));
@@ -271,12 +350,15 @@ impl<S: Clone + Send + Sync + 'static> Methods<S> {
         T: 'static,
     {
         let filter = MethodFilter::try_from(method.clone()).expect("axum routes this method");
+        let refuses = handler.refuses();
         self.router = self.router.on(filter, handler);
         self.list.push(Operation {
             method,
             summary,
             note,
             shapes: H::shapes,
+            success: 200,
+            refuses,
         });
         self
     }
@@ -297,7 +379,14 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
     }
 
     pub(crate) fn route(mut self, path: &'static str, methods: Methods<S>) -> Self {
-        self.router = self.router.route(path, methods.router);
+        let mut router = methods.router;
+        if cfg!(debug_assertions) {
+            let operations: Arc<[Operation]> = methods.list.clone().into();
+            router = router.route_layer(from_fn(move |request: Request, next: Next| {
+                checked(path, operations.clone(), request, next)
+            }));
+        }
+        self.router = self.router.route(path, router);
         let listed = methods.list.into_iter();
         self.list.extend(listed.map(|operation| Listed { path, operation }));
         self
@@ -307,6 +396,24 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
         self.router = self.router.merge(other.router);
         self.list.extend(other.list);
         self
+    }
+}
+
+/// The answer to `request`, or 500 when its status is not one that its operation lists. Only a build with debug
+/// assertions checks this, so a test fails where the list and the handler differ.
+async fn checked(path: &'static str, operations: Arc<[Operation]>, request: Request, next: Next) -> Response {
+    let method = match request.method() {
+        &Method::HEAD => Method::GET,
+        method => method.clone(),
+    };
+    let answer = next.run(request).await;
+    let status = answer.status().as_u16();
+    match operations.iter().find(|operation| operation.method == method) {
+        Some(operation) if !operation.answers(path, status) => Refusal::internal(format!(
+            "{method} {path} answered {status}, which its entry in the route list does not name"
+        ))
+        .into_response(),
+        _ => answer,
     }
 }
 
@@ -482,7 +589,7 @@ pub(crate) fn openapi(list: &[Listed]) -> Value {
         if let Some(name) = shapes.header {
             parameters.push(json!({ "name": name, "in": "header", "schema": { "type": "string" } }));
         }
-        let answer = shapes.answer.unwrap_or_default();
+        let answer = shapes.answer.clone().unwrap_or_default();
         let answers = |ok: bool| match shapes.content_type {
             Some(content_type) if ok => json!({ content_type: {} }),
             _ => json!({ "application/json": { "schema": enveloped(&answer, &error, ok) } }),
@@ -499,7 +606,8 @@ pub(crate) fn openapi(list: &[Listed]) -> Value {
         let done = match shapes.redirect {
             true => json!({ "303": { "description": "`Location` says where the browser goes next." } }),
             false => {
-                json!({ "2XX": { "description": "Done. `errors` holds any warnings.", "content": answers(true) } })
+                let done = json!({ "description": "Done. `errors` holds any warnings.", "content": answers(true) });
+                json!({ operation.success.to_string(): done })
             }
         };
         let mut described = json!({
@@ -512,6 +620,9 @@ pub(crate) fn openapi(list: &[Listed]) -> Value {
             "parameters": parameters,
             "responses": done,
         });
+        for status in operation.refusals(path, &shapes) {
+            described["responses"][status.to_string()] = json!({ "$ref": "#/components/responses/Refused" });
+        }
         described["responses"]["default"] =
             json!({ "description": "Refused. `errors` says why.", "content": answers(false) });
         let json = shapes.body.map(|body| ("application/json", body));
@@ -538,6 +649,10 @@ pub(crate) fn openapi(list: &[Listed]) -> Value {
         "x-smeltr-types": named_types,
         "components": {
             "schemas": schemas,
+            "responses": { "Refused": {
+                "description": "Refused. `errors` says why.",
+                "content": { "application/json": { "schema": enveloped(&Schema::default(), &error, false) } },
+            } },
             "securitySchemes": {
                 "key": { "type": "http", "scheme": "bearer" },
                 "session": { "type": "apiKey", "in": "cookie", "name": super::gate::SECURE_COOKIE },
@@ -611,6 +726,8 @@ fn access(method: &Method, path: &str, own_session: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    use axum::http::StatusCode;
+
     use super::*;
     use crate::leader::api::listed_routes;
 
@@ -710,9 +827,81 @@ mod tests {
         let login = &paths["/api/auth/login"]["post"];
         assert_eq!(login["x-smeltr-access"], "Public");
         assert_eq!(login["security"], json!([]));
-        assert!(login["responses"]["2XX"].is_object());
+        assert!(login["responses"]["200"].is_object());
         let start = &paths["/api/auth/oidc/start"]["get"]["responses"];
-        assert!(start["303"].is_object() && start["2XX"].is_null(), "{start}");
+        assert!(start["303"].is_object() && start["200"].is_null(), "{start}");
+    }
+
+    /// A script handles the statuses that an operation's text names, so its responses must name them too.
+    #[test]
+    fn a_status_that_a_text_names_is_among_the_responses() {
+        let listed = listed_routes();
+        let refusals = |Listed { path, operation }: &Listed| {
+            let shapes = (operation.shapes)(&mut Types::new());
+            operation.refusals(path, &shapes)
+        };
+        // Any other number, such as a port, is not a status.
+        let statuses: BTreeSet<u16> = listed.iter().flat_map(refusals).collect();
+        let mut unnamed = Vec::new();
+        for route in &listed {
+            let words = route.operation.note.split(|c: char| !c.is_ascii_digit());
+            let named: BTreeSet<u16> = words.filter_map(|word| word.parse().ok()).collect();
+            for status in named
+                .intersection(&statuses)
+                .filter(|status| !refusals(route).contains(status))
+            {
+                unnamed.push(format!("{} {} {status}", route.operation.method, route.path));
+            }
+        }
+        assert!(unnamed.is_empty(), "{unnamed:#?}");
+    }
+
+    #[test]
+    fn an_operation_names_the_statuses_it_answers_with() {
+        let document = openapi(&listed_routes());
+        let statuses = |path: &str, method: &str| {
+            let responses = document["paths"][path][method]["responses"].as_object().unwrap();
+            responses.keys().cloned().collect::<Vec<_>>().join(" ")
+        };
+        // Creating an account can meet a username that is taken. The rest come from its access and its body.
+        assert_eq!(
+            statuses("/api/accounts", "post"),
+            "201 400 401 403 409 413 415 422 default"
+        );
+        assert_eq!(statuses("/api/accounts", "get"), "200 400 401 403 default");
+        assert_eq!(statuses("/api/auth/oidc/start", "get"), "303 default");
+    }
+
+    impl Shaped for StatusCode {}
+
+    async fn answered(status: StatusCode, method: Method) -> StatusCode {
+        let handler = move || async move { status };
+        let methods = Methods::<()>::new().get("Answer", "", refusing(&[404], handler));
+        let mut router = Routes::new().route("/api/health", methods).router;
+        let request = Request::builder().method(method).uri("/api/health");
+        let request = request.body(axum::body::Body::empty()).unwrap();
+        tower_service::Service::call(&mut router, request)
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn a_status_that_the_list_names_is_answered() {
+        for status in [StatusCode::OK, StatusCode::NOT_FOUND, StatusCode::SERVICE_UNAVAILABLE] {
+            assert_eq!(answered(status, Method::GET).await, status);
+        }
+        assert_eq!(answered(StatusCode::OK, Method::HEAD).await, StatusCode::OK);
+        assert_eq!(
+            answered(StatusCode::OK, Method::PUT).await,
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+    }
+
+    #[tokio::test]
+    async fn a_status_that_the_list_does_not_name_is_the_leaders_fault() {
+        let answer = answered(StatusCode::CONFLICT, Method::GET).await;
+        assert_eq!(answer, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     /// `Envelope<serde_json::Value>` compiles, and tells a reader nothing.

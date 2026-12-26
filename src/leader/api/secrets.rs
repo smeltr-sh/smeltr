@@ -1,6 +1,6 @@
 //! Secrets: storing, verifying, pointing a credential at a secret and forgetting a version, and the key that seals them.
 
-use crate::leader::api::route_list::{Methods, Routes};
+use crate::leader::api::route_list::{Methods, Routes, refusing};
 use crate::leader::certificates::{RENEW_NOW, served_entries, served_names};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::secrets::{SecretOut, not_a_certificate, point_secret_references, store_value, users_of};
@@ -44,7 +44,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                      secret or a certificate, the request is refused with 409 while main or a \
                      deployed worker group uses it, or while the leader serves it. The leader's own \
                      certificate, `leader`, can never be deleted.",
-                delete_secret,
+                refusing(&[404, 409], delete_secret),
             ),
         )
         .route(
@@ -56,7 +56,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  `POST /api/secrets/{name}/references`. The leader keeps the 5 newest versions, \
                  or as specified by `SMELTR_LEADER_SECRET_VERSIONS`, and each version that is \
                  still in use.",
-                store_secret_value,
+                refusing(&[409], store_secret_value),
             ),
         )
         .route(
@@ -67,7 +67,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  to another version and deploy that change. The request is refused with 409 \
                  while main or a deployed worker group uses the version, or while the leader \
                  serves it.",
-                forget_secret_version,
+                refusing(&[404, 409], forget_secret_version),
             ),
         )
         .route(
@@ -80,7 +80,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  older version if the encryption key was replaced after that version was \
                  stored. You can check each secret 5 times a minute. After that, the request \
                  is refused with 429.",
-                verify_secret,
+                refusing(&[404, 409, 429], verify_secret),
             ),
         )
         .route(
@@ -91,7 +91,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  does not exist, it is created. `branch` cannot be main. If `commit` is null, \
                  every use already has that version, and nothing was saved. Otherwise, deploy \
                  the change with `POST /api/branches/{name}/deploy`.",
-                point_secret,
+                refusing(&[404, 409], point_secret),
             ),
         )
         .route(
@@ -117,7 +117,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  /api/secrets/{name}/references` and deploy. The request is refused with 409 \
                  unless `state` in `GET /api/settings/encryption-key` is `missing` or \
                  `mismatched`.",
-                regenerate_encryption_key,
+                refusing(&[409], regenerate_encryption_key),
             ),
         )
 }

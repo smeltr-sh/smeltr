@@ -15,7 +15,7 @@ use crate::config_file::{
     self, Credential, FileConfig, FileSet, Objects, Part, PartId, TestSummary, list_tests, sample_path, slugify,
     test_path,
 };
-use crate::leader::api::route_list::{Methods, Routes, Shaped, Shapes, Types};
+use crate::leader::api::route_list::{Methods, Routes, Shaped, Shapes, Types, refusing};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::{AppState, blocking, streamed};
 use crate::startup_config::leader_data_dir;
@@ -35,7 +35,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  objects out, set `leftOut` to a JSON list such as \
                  `[{\"part\":\"test\",\"id\":\"parse-test\"}]`, URL-encoded. Before you import \
                  the zip, preview it with `POST /api/areas/{area}/preview/imports`.",
-                export_pipeline,
+                refusing(&[404, 422], export_pipeline),
             ),
         )
         .route(
@@ -47,7 +47,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  `bytes` is the size of a lookup table's file. `credentials` names each \
                  secret and certificate that the exported sources and destinations use. \
                  Their values are never exported.",
-                export_contents,
+                refusing(&[404, 422], export_contents),
             ),
         )
 }

@@ -1,6 +1,6 @@
 //! Asking one worker to restart or shut down, on its next heartbeat.
 
-use crate::leader::api::route_list::{Methods, Routes};
+use crate::leader::api::route_list::{Methods, Routes, refusing};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::{AppState, accounts, asked_by, heartbeat_window, run_store, store};
 use axum::extract::{Path, State};
@@ -13,7 +13,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "Ask a worker to restart its deployment",
                 "The worker must be online. It restarts on its next heartbeat, so an accepted request \
                  does not mean that it has restarted. Watch `GET /api/workers`.",
-                restart_worker,
+                refusing(&[404, 409], restart_worker),
             ),
         )
         .route(
@@ -23,7 +23,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "The worker must be online. It stops on its next heartbeat, so an accepted request does \
                  not mean that it has stopped. Watch `GET /api/workers`. If a service manager runs the \
                  worker, check whether it starts the worker again.",
-                shutdown_worker,
+                refusing(&[404, 409], shutdown_worker),
             ),
         )
 }

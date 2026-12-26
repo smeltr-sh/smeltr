@@ -17,7 +17,7 @@ use crate::leader::store::Actor;
 
 use crate::leader::api::accounts::{store_call, unprintable};
 use crate::leader::api::gate::Auth;
-use crate::leader::api::route_list::{Methods, Routes};
+use crate::leader::api::route_list::{Methods, Routes, refusing};
 
 pub(crate) fn routes() -> Routes<Auth> {
     Routes::new()
@@ -57,7 +57,7 @@ pub(crate) fn routes() -> Routes<Auth> {
                      allowed. A person who has no other role can no longer sign in.\n\n\
                      If you create the role again, you must give it to `local` and `key` accounts \
                      again. The role `administrator` cannot be deleted.",
-                    delete_role,
+                    refusing(&[404, 409], delete_role),
                 ),
         )
 }
