@@ -446,13 +446,13 @@ pub(super) fn check_read(kind: &SourceKindDto, id: &str, errors: &mut ItemErrors
 /// in one call.
 pub(super) const LOG_ANALYTICS_MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
-/// Every field with no workable default, and every bounded value. About emptiness and range, not reachability: a broker
-/// that is down is a runtime concern, or a restart would depend on everything else being up. Whitespace counts as
-/// empty.
 pub(super) fn blank(v: &str) -> bool {
     v.trim().is_empty()
 }
 
+/// Every field with no workable default, and every bounded value. About emptiness and range, not reachability: a broker
+/// that is down is a runtime concern, or a restart would depend on everything else being up. Whitespace counts as
+/// empty.
 pub(super) fn required_fields(file: &FileConfig, attributed: &mut Vec<ValidationError>) {
     check_receiver_ports(file, attributed);
 
