@@ -677,6 +677,9 @@ struct MergedCluster<'a, K> {
     /// The most memory that reading the cluster could need: that of one file, its footer included.
     most_bytes: usize,
     held: MemoryGrant,
+    /// Whether the merge could plan its memory, and so gave this cluster its part. A merge that could not needs the free
+    /// memory for its files.
+    planned: bool,
     /// The memory of a row group whose fetch started before the merge came to it.
     ahead_held: Option<MemoryGrant>,
 }
@@ -693,7 +696,7 @@ impl<'a, K: Fn(&RecordBatch) -> Result<Option<BooleanArray>, String>> MergedClus
             };
             let decoded = file.batches.decoded_bytes();
             if let Some(batch) = file.next(&reading, &mut |bytes| hold(bytes + decoded))? {
-                if !self.is_ahead() {
+                if self.planned && !self.is_ahead() {
                     self.fetch_ahead(rewrite)?;
                 }
                 return Ok(Some(batch));
@@ -722,8 +725,8 @@ impl<'a, K: Fn(&RecordBatch) -> Result<Option<BooleanArray>, String>> MergedClus
         Ok(())
     }
 
-    /// Opens the file at index `at` among those not yet read to the end, and starts to fetch its first row group. If the
-    /// file cannot be opened, the merge fails here, before it comes to the file.
+    /// Opens the file at index `at` among those not yet read to the end, and starts to fetch its first row group. If
+    /// the file cannot be opened, the merge fails here, before it comes to the file.
     fn open_ahead(&mut self, at: usize, rewrite: &Rewrite<'a>) -> Result<(), String> {
         if let Some((input, kept)) = self.files.get(at) {
             let reading = rewrite.reading(input, kept, MERGED_ROWS);
@@ -876,6 +879,7 @@ impl Rewrite<'_> {
                 live_bytes: 0,
                 most_bytes: 0,
                 held: memory.grant(),
+                planned: false,
                 ahead_held: None,
             };
             for (input, kept) in &cluster.files {
@@ -916,6 +920,7 @@ impl Rewrite<'_> {
             planned.take_more(needed)?;
             for cluster in &mut clusters {
                 cluster.held = planned.split(cluster.most_bytes);
+                cluster.planned = true;
                 // The merge begins with a row group of every cluster, so they are fetched at the same time.
                 cluster.open_ahead(0, self)?;
             }
@@ -2345,8 +2350,8 @@ mod tests {
             let kept = |file: &Input| (copy(file), (|_| Ok(None)) as Kept);
             [&files[..2], &files[2..]].map(|cluster| Ok(cluster.iter().map(kept).collect()))
         };
-        // The rows of each cluster in turn with `bytes` of memory, and how many of its batches were read after the fetch of
-        // a later row group had started.
+        // The rows of each cluster in turn with `bytes` of memory, and how many of its batches were read after the fetch
+        // of a later row group had started. Then the memory the merge planned, and the most that a cluster needs.
         let read = |bytes: usize| {
             let objects = Objects {
                 memory: crate::memory_bank::MemoryBank::new(bytes).open(0),
@@ -2370,7 +2375,11 @@ mod tests {
             let planned = objects.memory.held();
             let (mut rows, mut early) = (Vec::new(), Vec::new());
             for cluster in &mut merge.clusters {
-                assert!(cluster.upcoming.is_some(), "its first row group is on its way");
+                assert_eq!(
+                    cluster.upcoming.is_some(),
+                    planned > 0,
+                    "its first row group is on its way"
+                );
                 early.push(0);
                 while let Some(batch) = cluster.next(&rewrite).unwrap() {
                     if cluster.is_ahead() {
@@ -2386,17 +2395,23 @@ mod tests {
             (
                 arrow_select::concat::concat_batches(&schema, &rows).unwrap(),
                 early,
-                planned + most,
+                planned,
+                most,
             )
         };
-        let (rows, early, enough) = read(1 << 30);
+        let (rows, early, planned, most) = read(1 << 30);
         assert_eq!(rows.num_rows(), 3 * (0..5_000).filter(|i| i % 7 != 0).count());
         // Row groups of 2,000, 2,000 and 1,000 rows are read in 2, 2 and 1 batches. Each row group but a
         // cluster's last is read after the fetch of the next one has started.
         assert_eq!(early, [9, 4]);
-        let (same, early, _) = read(enough);
-        assert_eq!(early, [0, 0], "too little memory is free");
-        assert_eq!(same, rows);
+        for (bytes, why) in [
+            (planned + most, "too little memory is free"),
+            (planned - 1, "the merge has no plan"),
+        ] {
+            let (same, early, ..) = read(bytes);
+            assert_eq!(early, [0, 0], "{why}");
+            assert_eq!(same, rows);
+        }
     }
 
     /// `count` files of `rows` sorted random numbers, of about 8 bytes a row.

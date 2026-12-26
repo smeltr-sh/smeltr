@@ -491,8 +491,8 @@ impl<'a> Batches<'a> {
         self.groups.clone().find(|&at| metadata.row_group(at).num_rows() > 0)
     }
 
-    /// Starts to fetch the next row group, so that the read does not wait for all of it. Returns whether there is one. The
-    /// caller counts its memory until the read comes to it.
+    /// Starts to fetch the next row group, so that the read does not wait for all of it. Returns whether there is one.
+    /// The caller counts its memory until the read comes to it.
     pub(crate) fn fetch_ahead(&mut self) -> bool {
         self.ahead = (self.next_group()).map(|group| self.objects.start_fetch(&self.path, self.ranges(group)));
         self.ahead.is_some()
