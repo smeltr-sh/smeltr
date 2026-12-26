@@ -167,15 +167,33 @@
     start; add cores or workers while CPU stays high under normal load.
   </p>
   <p>
-    Do not add cores or workers only because CPU is high while a worker merges the files of an
-    Iceberg or Delta table that has a sort order. Such a merge also uses the worker's free cores,
-    and gives them up when other work needs them. Add cores if these merges take too long.
-  </p>
-  <p>
     The cores a worker counts are its CPU limit, or the host's cores when it has none. A container
     with a CPU request and no limit counts every core on its node. Set
     <code>worker.runtime.thread_limit</code> to its request, or give it a CPU limit.
   </p>
+
+  <h3 id="maintain-tables">If a worker maintains Iceberg or Delta tables</h3>
+  <p>
+    This applies only if the worker group has an Iceberg or Delta destination with
+    <code>maintainTable</code> on. <code>maintainTable</code> is on by default. Compaction of the
+    destination's tables then adds to what a worker needs. It can keep one core busy. If no core is
+    free, it takes CPU time from the worker's other work. If a table has a sort order, compaction
+    also uses the worker's free cores, and gives them up when other work needs them. It also takes a
+    share of the worker's <a href="#share-memory">memory</a>. You can:
+  </p>
+  <ul>
+    <li>Leave the worker as it is, if its CPU has room for one more busy core.</li>
+    <li>
+      Add cores, if it does not have that room, or if compaction of a table with a sort order takes
+      too long.
+    </li>
+    <li>
+      Set <code>worker.runtime.thread_limit</code> below the worker's cores, to leave some for other programs
+      on its host. Transform then has fewer threads, and compaction of a table with a sort order takes
+      longer.
+    </li>
+    <li>Turn off <code>maintainTable</code>, if another tool maintains the table.</li>
+  </ul>
 
   <h2 id="disk">Disk</h2>
   <p>
