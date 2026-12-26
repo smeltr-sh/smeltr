@@ -48,9 +48,11 @@ pub(crate) fn forget_after(store: &Store) -> Result<Duration, String> {
 }
 
 /// What Admin -> Workers sets. Seconds, as the session deadlines are.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Forgetting {
     #[serde(rename = "ephemeralForgetAfterSeconds", with = "crate::core::time::seconds")]
+    #[schemars(with = "u64")]
     pub(crate) forget_after: Duration,
 }
 

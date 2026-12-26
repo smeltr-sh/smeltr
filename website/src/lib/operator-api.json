@@ -265,77 +265,52 @@
   {
     "group": "admin",
     "method": "GET",
-    "path": "/api/secrets",
-    "summary": "List secret names, versions and references",
-    "access": "Viewer in at least one area",
-    "note": "The response contains metadata only."
+    "path": "/api/secrets"
   },
   {
     "group": "admin",
     "method": "POST",
     "path": "/api/secrets",
-    "summary": "Register a worker-local or leader-stored secret",
-    "access": "Administrator",
     "body": {
       "name": "archive",
       "custody": "worker-local"
-    },
-    "note": "Include value only for leader-stored custody. description is optional.",
-    "schema": "name: string, custody: string, description?: string, value?: string"
+    }
   },
   {
     "group": "admin",
     "method": "DELETE",
-    "path": "/api/secrets/{name}",
-    "summary": "Remove an unused secret",
-    "access": "Administrator",
-    "note": "409 if references still prevent removal."
+    "path": "/api/secrets/{name}"
   },
   {
     "group": "admin",
     "method": "POST",
     "path": "/api/secrets/{name}/references",
-    "summary": "Point credential references at a secret version",
-    "access": "Administrator",
     "body": {
       "version": 2,
       "branch": "rotate"
-    },
-    "note": "Inspect files and groups before deploying the change.",
-    "schema": "version: integer, branch: string"
+    }
   },
   {
     "group": "admin",
     "method": "POST",
     "path": "/api/secrets/{name}/verify",
-    "summary": "Check whether a candidate matches a stored version",
-    "access": "Administrator",
     "body": {
       "version": 2,
       "candidate": "REDACTED"
-    },
-    "note": "A mismatch is a successful check with matches false. Observe throttling.",
-    "schema": "version: integer, candidate: string"
+    }
   },
   {
     "group": "admin",
     "method": "POST",
     "path": "/api/secrets/{name}/versions",
-    "summary": "Store a new version of a leader-held secret",
-    "access": "Administrator",
     "body": {
       "value": "REDACTED"
-    },
-    "note": "Existing references still need to be moved to the new version.",
-    "schema": "value: string"
+    }
   },
   {
     "group": "admin",
     "method": "DELETE",
-    "path": "/api/secrets/{name}/versions/{version}",
-    "summary": "Forget one version of a secret",
-    "access": "Administrator",
-    "note": "Use the numeric version. Check deployed references first."
+    "path": "/api/secrets/{name}/versions/{version}"
   },
   {
     "group": "admin",
@@ -364,16 +339,12 @@
   {
     "group": "admin",
     "method": "GET",
-    "path": "/api/settings/alerts",
-    "summary": "Read alert channels and mail configuration",
-    "access": "Administrator"
+    "path": "/api/settings/alerts"
   },
   {
     "group": "admin",
     "method": "PUT",
     "path": "/api/settings/alerts/channels",
-    "summary": "Replace the complete alert channel list",
-    "access": "Administrator",
     "body": {
       "channels": [
         {
@@ -385,32 +356,24 @@
           }
         }
       ]
-    },
-    "note": "Omitted channels are removed. Each channel may specify groups, conditions, includeMessage, mutedUntil and a secret. Use a test channel before changing the list.",
-    "schema": "channels: array"
+    }
   },
   {
     "group": "admin",
     "method": "PUT",
     "path": "/api/settings/alerts/mail",
-    "summary": "Set the outgoing mail server for alerts",
-    "access": "Administrator",
     "body": {
       "enabled": true,
       "host": "smtp.example.org",
       "port": 587,
       "encryption": "startTls",
       "from": "alerts@example.org"
-    },
-    "note": "Use tls for immediate TLS. Supply username and password when authentication is required.",
-    "schema": "enabled: boolean, host: string, port: integer, encryption: string, from: string, username?: string, password?: string"
+    }
   },
   {
     "group": "admin",
     "method": "POST",
     "path": "/api/settings/alerts/test",
-    "summary": "Send a real test alert to one channel",
-    "access": "Administrator",
     "body": {
       "id": "ops",
       "name": "Ops",
@@ -419,74 +382,51 @@
         "url": "https://hooks.example.org/hook",
         "format": "genericJson"
       }
-    },
-    "note": "This contacts the recipient. Supply secret separately for a channel that requires one.",
-    "schema": "id: string, name: string, kind: object, secret?: string, groups?: string[], includeMessage?: boolean, conditions?: array, mutedUntil?: integer"
+    }
   },
   {
     "group": "admin",
     "method": "GET",
-    "path": "/api/settings/encryption-key",
-    "summary": "Inspect encryption key status and unreadable entries",
-    "access": "Administrator",
-    "note": "Check state, keyId and path before recovery."
+    "path": "/api/settings/encryption-key"
   },
   {
     "group": "admin",
     "method": "POST",
-    "path": "/api/settings/encryption-key/regenerate",
-    "summary": "Regenerate the leader’s encryption key",
-    "access": "Administrator",
-    "note": "Recovery action. Check the current state and back up key material first. A replacement cannot decrypt values sealed only with a lost key."
+    "path": "/api/settings/encryption-key/regenerate"
   },
   {
     "group": "admin",
     "method": "GET",
-    "path": "/api/settings/git-remote",
-    "summary": "Read the Git remote and synchronization settings",
-    "access": "Administrator"
+    "path": "/api/settings/git-remote"
   },
   {
     "group": "admin",
     "method": "PUT",
     "path": "/api/settings/git-remote",
-    "summary": "Configure the Git remote and polling interval",
-    "access": "Administrator",
     "body": {
       "url": "https://git.example.org/config.git",
       "pollSeconds": 60,
       "approvePushes": true
-    },
-    "note": "Optional user and token provide credentials. Review the push policy before enabling.",
-    "schema": "url: string, pollSeconds: integer, approvePushes?: boolean, user?: string, token?: string"
+    }
   },
   {
     "group": "admin",
     "method": "POST",
-    "path": "/api/settings/git-remote/sync",
-    "summary": "Synchronize with the configured Git remote",
-    "access": "Administrator",
-    "note": "Check remote state before repeating a failed synchronization."
+    "path": "/api/settings/git-remote/sync"
   },
   {
     "group": "admin",
     "method": "GET",
-    "path": "/api/settings/log-levels",
-    "summary": "Read log levels and available override targets",
-    "access": "Administrator"
+    "path": "/api/settings/log-levels"
   },
   {
     "group": "admin",
     "method": "PUT",
     "path": "/api/settings/log-levels",
-    "summary": "Replace the default log level and overrides",
-    "access": "Administrator",
     "body": {
       "default": "info",
       "overrides": []
-    },
-    "note": "Read classes, services and labels from the GET response first.",
-    "schema": "default?: string, overrides?: array"
+    }
   },
   {
     "group": "admin",
@@ -633,52 +573,40 @@
   {
     "group": "admin",
     "method": "GET",
-    "path": "/api/settings/updates",
-    "summary": "Read the update-check policy",
-    "access": "Administrator"
+    "path": "/api/settings/updates"
   },
   {
     "group": "admin",
     "method": "PUT",
     "path": "/api/settings/updates",
-    "summary": "Enable or disable automatic update checks",
-    "access": "Administrator",
     "body": {
       "check": true
-    },
-    "schema": "check: boolean"
+    }
   },
   {
     "group": "admin",
     "method": "POST",
     "path": "/api/settings/updates/check",
-    "summary": "Check for a newer release now",
-    "access": "Administrator",
     "result": {
+      "errors": [],
+      "ok": true,
       "settings": {
         "check": true
       }
-    },
-    "note": "Read system information for release details."
+    }
   },
   {
     "group": "admin",
     "method": "GET",
-    "path": "/api/settings/workers",
-    "summary": "Read the retention policy for ephemeral workers",
-    "access": "Administrator"
+    "path": "/api/settings/workers"
   },
   {
     "group": "admin",
     "method": "PUT",
     "path": "/api/settings/workers",
-    "summary": "Set how long silent ephemeral workers stay listed",
-    "access": "Administrator",
     "body": {
       "ephemeralForgetAfterSeconds": 86400
-    },
-    "note": "Shortening this interval can remove old roster entries.",
-    "schema": "ephemeralForgetAfterSeconds: integer"
+    }
   },
   {
     "group": "docs",

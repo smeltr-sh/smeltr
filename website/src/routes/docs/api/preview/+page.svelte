@@ -41,11 +41,13 @@
   <h2 id="rows">Read the rows</h2>
   <p>
     <code>GET /api/captures/&#123;session&#125;/records</code> returns <code>columns</code> and
-    <code>rows</code>. Match each row’s <code>values</code> to column names by position. A missing
+    <code>rows</code>. A column that has a <code>value</code> has that value in every row, and the
+    rows leave it out. A row’s <code>values</code> are for the other columns, in order. A missing
     field appears as null. On the next read, send the number of rows already held as
     <code>after</code>
-    and echo the last <code>order</code>. If the response starts at <code>from</code> zero, replace your
-    local rows to avoid duplicates.
+    and echo the last <code>order</code>. If the response starts at <code>from</code> zero, replace
+    your local rows to avoid duplicates. Match the columns by <code>name</code>, because the
+    columns, and which of them have a <code>value</code>, can differ between answers.
   </p>
   <h2 id="run">Preview a pipeline</h2>
   <p>

@@ -249,7 +249,7 @@ const KEY_ID_LEN: usize = 16;
 // -- the secret catalog -------------------------------------------------
 
 /// A catalog row. Never carries a value, and there is no route that does.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SecretOut {
     pub(crate) name: String,
@@ -262,7 +262,7 @@ pub(crate) struct SecretOut {
     pub(crate) deployed: Vec<(String, i64)>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SecretVersionOut {
     version: i64,

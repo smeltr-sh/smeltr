@@ -14,19 +14,52 @@ use axum::extract::State;
 use std::time::Duration;
 
 pub(crate) fn routes() -> Routes<AppState> {
-    Routes::new().route(
-        "/api/branches/{name}/overwrite",
-        Methods::new().post(
-            "Replace a branch on the Git remote with the leader's",
-            "This discards the commits that only the remote's branch has. Use it if \
-             `push.state` of the branch in `GET /api/branches` is `refused`. Send the \
-             branch's `head` as `tip` and its `push.hostTip` as `hostTip`. If \
-             `push.hostTip` is left out, leave out `hostTip` too. If either branch has \
-             moved since, the request is refused with 409. Read `GET /api/branches` again \
-             before you retry.",
-            overwrite,
-        ),
-    )
+    Routes::new()
+        .route(
+            "/api/branches/{name}/overwrite",
+            Methods::new().post(
+                "Replace a branch on the Git remote with the leader's",
+                "This discards the commits that only the remote's branch has. Use it if \
+                 `push.state` of the branch in `GET /api/branches` is `refused`. Send the \
+                 branch's `head` as `tip` and its `push.hostTip` as `hostTip`. Omit `hostTip` \
+                 if `push.hostTip` is omitted. If either branch has moved since, the request is \
+                 refused with 409. Read `GET /api/branches` again before you retry.",
+                overwrite,
+            ),
+        )
+        .route(
+            "/api/settings/git-remote",
+            Methods::new()
+                .get(
+                    "Read the Git remote and its last sync",
+                    "If `url` is empty, the leader follows no remote. `sync.syncedAt` is when the \
+                     remote last answered, and `sync.failure` says why the last sync failed. The \
+                     answer never has the token. `tokenSet` says whether one is stored.",
+                    get_settings,
+                )
+                .put(
+                    "Set the Git remote that the leader follows",
+                    "The leader fetches the remote's main every `pollSeconds` and deploys what it \
+                     finds. Set `pollSeconds` from 10 to 86400, or to 0 to fetch only when you ask \
+                     for a sync. To disconnect the remote, send an empty `url`.\n\n\
+                     If the remote needs you to sign in, set `user` and `token`. If you leave out \
+                     `token`, the stored one is kept, unless you change `url`. To remove it, send \
+                     an empty `token`.\n\n\
+                     Set `approvePushes` to true to deploy changes on the leader. Each deploy then \
+                     pushes the change to the remote's main. If it is false, merge each change on \
+                     the remote, and the leader follows it.",
+                    put_settings,
+                ),
+        )
+        .route(
+            "/api/settings/git-remote/sync",
+            Methods::new().post(
+                "Fetch from the Git remote now",
+                "The answer comes when the sync has ended. If the sync failed, `sync.failure` \
+                 says why. If no remote is set, the request is refused with 409.",
+                post_sync,
+            ),
+        )
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -100,7 +133,7 @@ pub(crate) async fn overwrite(
     }
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RemoteSettingsDto {
     #[serde(flatten)]
@@ -124,8 +157,8 @@ fn answer(state: &AppState, remote: Result<Option<Remote>, Refusal>) -> Envelope
     Envelope::settings(shown, None)
 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct PutRemoteSettings {
     /// An empty URL disconnects the remote.
     pub(crate) url: String,

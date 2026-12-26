@@ -65,7 +65,8 @@ const BODY_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
 /// Every route the leader serves: the operator and public routes behind `auth`'s gate, the worker routes beside them, and
 /// the GUI for any path that is not an API route. `certificates` is `None` on a leader serving plain HTTP.
 pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certificates::Tls>>) -> Router {
-    let stateful = admin_router()
+    let stateful = listed()
+        .router
         .layer(axum::extract::DefaultBodyLimit::max(PEOPLE_BODY_LIMIT))
         .route_layer(axum::middleware::from_fn_with_state(
             auth.clone(),
@@ -146,6 +147,7 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
 /// The listed routes behind the operator gate.
 fn listed() -> Routes<AppState> {
     let modules = [
+        alerts::routes(),
         branch::routes(),
         capture::routes(),
         config::routes(),
@@ -155,6 +157,7 @@ fn listed() -> Routes<AppState> {
         export::routes(),
         forget::routes(),
         import::routes(),
+        log_levels::routes(),
         logs::routes(),
         lookups::routes(),
         map::routes(),
@@ -164,10 +167,12 @@ fn listed() -> Routes<AppState> {
         query::routes(),
         remote::routes(),
         schema::routes(),
+        secrets::routes(),
         senders::routes(),
         sql::routes(),
         status::routes(),
         test::routes(),
+        updates::routes(),
         worker_groups::routes(),
     ];
     modules.into_iter().fold(Routes::new(), Routes::merge)
@@ -210,50 +215,7 @@ async fn unknown_api(uri: axum::http::Uri) -> axum::response::Response {
     )
 }
 
-/// Operator routes: the listed ones, and those for settings, secrets and the git remote that are not on the list yet.
-/// Unauthenticated on its own; [`compose`] takes this back with whatever gate the caller wrapped around it.
-fn admin_router() -> Router<AppState> {
-    Router::new()
-        .merge(listed().router)
-        .route(
-            "/api/settings/workers",
-            get(forget::get_settings).put(forget::put_settings),
-        )
-        .route(
-            "/api/settings/log-levels",
-            get(log_levels::get_settings).put(log_levels::put_settings),
-        )
-        .route(
-            "/api/settings/updates",
-            get(updates::get_settings).put(updates::put_settings),
-        )
-        .route("/api/settings/updates/check", post(updates::post_check))
-        .route(
-            "/api/settings/git-remote",
-            get(remote::get_settings).put(remote::put_settings),
-        )
-        .route("/api/settings/alerts", get(alerts::get_settings))
-        .route("/api/settings/alerts/mail", put(alerts::put_mail))
-        .route("/api/settings/alerts/channels", put(alerts::put_channels))
-        .route("/api/settings/alerts/test", post(alerts::post_test))
-        .route("/api/settings/git-remote/sync", post(remote::post_sync))
-        .route("/api/secrets", get(secrets::list_secrets).post(secrets::create_secret))
-        .route("/api/secrets/{name}", delete(secrets::delete_secret))
-        .route("/api/secrets/{name}/versions", post(secrets::store_secret_value))
-        .route(
-            "/api/secrets/{name}/versions/{version}",
-            delete(secrets::forget_secret_version),
-        )
-        .route("/api/secrets/{name}/verify", post(secrets::verify_secret))
-        .route("/api/secrets/{name}/references", post(secrets::point_secret))
-        .route("/api/settings/encryption-key", get(secrets::encryption_key))
-        .route(
-            "/api/settings/encryption-key/regenerate",
-            post(secrets::regenerate_encryption_key),
-        )
-}
-
-/// Every leader route. `admin` is [`admin_router`], wrapped in the caller's operator gate and any routes that share it.
+/// Every leader route. `admin` is the listed routes, wrapped in the caller's operator gate and any routes that share it.
 /// Worker and enrollment routes never carry that gate: a worker has no operator secret.
 fn compose(state: AppState, admin: Router<AppState>) -> Router {
     worker::worker_router(state.clone())
@@ -267,7 +229,9 @@ fn compose(state: AppState, admin: Router<AppState>) -> Router {
 pub fn ungated_router(state: AppState) -> Router {
     with_body_layers(compose(
         state.clone(),
-        admin_router().layer(axum::Extension(leader::access::Access::Administrator)),
+        listed()
+            .router
+            .layer(axum::Extension(leader::access::Access::Administrator)),
     ))
 }
 
