@@ -1006,3 +1006,77 @@ test('a session that ends before the branch list opens sends the person to sign 
   await admin.waitForTimeout(SETTLED_MS);
   expect(threw).toEqual([]);
 });
+
+/** Refuses every read of the branch list, as a leader whose config repo is broken does. */
+async function refuseBranchList(page: Page) {
+  await page.route('**/api/branches', (r) =>
+    r.fulfill({
+      status: 500,
+      json: { ok: false, errors: [{ message: 'the config repo could not be read' }] },
+    }),
+  );
+}
+
+test('a branch chosen while the branch list is refused saves nothing, and the save can be tried again', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  await switchBranch(admin, 'main');
+  await addTable(admin, leader, 'colors');
+  await refuseBranchList(admin);
+  const save = admin.getByRole('button', { name: 'Save', exact: true });
+  await save.click();
+  const prompt = admin.getByRole('dialog', { name: 'branch required' });
+  await prompt.getByRole('button', { name: 'Edit on this branch' }).click();
+  await expect(prompt).toBeHidden();
+  await expect(admin.getByText('the config repo could not be read')).toBeVisible();
+  expect(await branchNames(api)).toEqual([]);
+
+  await admin.unroute('**/api/branches');
+  await save.click();
+  await prompt.getByRole('button', { name: 'Edit on this branch' }).click();
+  await expect(branchChip(admin)).toHaveAccessibleName('Branch: admin/lookups');
+  await expect.poll(() => tablesOn(api, 'admin/lookups')).toEqual(['colors']);
+});
+
+test('a refused branch list says why once, on every page that reads it', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  await putTables(api, 'ship-it', [table('colors')]);
+  await api.openChange('ship-it', 'Add the colors table');
+  await switchBranch(admin, 'ship-it');
+  const review = admin.getByRole('group', { name: 'this branch' });
+  await expect(review).toBeVisible();
+  const listed = admin.getByRole('button', { name: /^ship-it .* ahead/ });
+  await branchChip(admin).click();
+  await expect(listed).toBeVisible();
+  await admin.keyboard.press('Escape');
+  await expect(listed).toBeHidden();
+
+  const threw: string[] = [];
+  admin.on('pageerror', (e) => threw.push(e.message));
+  await refuseBranchList(admin);
+  const saysWhyOnce = async () => {
+    const alerts = admin.locator('.error-bar').getByRole('alert');
+    await expect(alerts).toHaveCount(1);
+    await expect(alerts).toContainText('the config repo could not be read');
+  };
+
+  await goto(admin, leader, '#/changes');
+  await saysWhyOnce();
+  await expect(admin.getByText('Loading…')).toBeHidden();
+
+  await goto(admin, leader, '#/changes/review/ship-it');
+  await saysWhyOnce();
+  await expect(admin.getByText('Loading…')).toBeHidden();
+
+  // The review bar and the branch menu keep what they last read.
+  await expect(review).toBeVisible();
+  await branchChip(admin).click();
+  await expect(listed).toBeVisible();
+  await saysWhyOnce();
+  expect(threw).toEqual([]);
+});
