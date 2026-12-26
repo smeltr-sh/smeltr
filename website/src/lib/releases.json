@@ -588,6 +588,10 @@
             "prs": [1918]
           },
           {
+            "text": "In your code and conditions, `isNull`, `== null`, `!= null` and `??` now always treat an object as null if it has no fields or all its fields are null. Before, they treated some of these objects as values, such as `{}` in an array or in a field declared as a `variant`.",
+            "prs": [2052]
+          },
+          {
             "text": "In a Code step, a number, text or an object that you add to an `array<variant>` with `push` or `insert` now keeps its value. Before, a number or an object became null, and text made the whole batch fail.",
             "prs": [2020]
           }
