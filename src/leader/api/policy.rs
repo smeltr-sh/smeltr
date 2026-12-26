@@ -535,8 +535,7 @@ mod tests {
         }
     }
 
-    /// The API reference calls a route public exactly where the gate lets every caller through. A browser's session
-    /// routes are among them, since each checks the session itself.
+    /// The API reference calls a route public exactly where the gate lets every caller through.
     #[test]
     fn the_reference_and_the_gate_agree_on_what_is_public() {
         let reference = include_str!("../../../website/src/lib/operator-api.json");
@@ -550,11 +549,7 @@ mod tests {
             let method = Method::from_bytes(operation["method"].as_str().unwrap().as_bytes()).unwrap();
             let path = operation["path"].as_str().unwrap();
             let open = need(&method, path) == Need::Public;
-            assert_eq!(
-                open,
-                access.starts_with("Public") || access == "Browser session",
-                "{method} {path}: {access}"
-            );
+            assert_eq!(open, access == "Public", "{method} {path}: {access}");
             public += usize::from(open);
         }
         assert!(public >= 2, "only {public} public operations were found");

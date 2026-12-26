@@ -220,9 +220,10 @@ fn too_many(wait: std::time::Duration, what: &str) -> Response {
 fn read<T>(body: Result<Json<T>, JsonRejection>, expected: &str) -> Result<T, Refusal> {
     match body {
         Ok(Json(request)) => Ok(request),
-        Err(JsonRejection::MissingJsonContentType(_)) => Err(Refusal::forbidden("this request is not JSON")),
-        Err(JsonRejection::BytesRejection(e)) => Err(Refusal::new(e.status(), e.body_text())),
-        Err(_) => Err(Refusal::invalid(expected)),
+        Err(e @ (JsonRejection::MissingJsonContentType(_) | JsonRejection::BytesRejection(_))) => {
+            Err(Refusal::new(e.status(), e.body_text()))
+        }
+        Err(e) => Err(Refusal::new(e.status(), expected)),
     }
 }
 
