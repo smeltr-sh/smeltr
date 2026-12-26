@@ -343,3 +343,70 @@ fn nothing_committed_holds_a_merge_conflict() {
         found.join("\n")
     );
 }
+
+/// The anchors GitHub gives the headings of `text`: each lowercase, its punctuation dropped and each space a hyphen,
+/// and a heading that repeats numbered from its second, `-1`. A `#` line inside a code block is no heading.
+fn anchors(text: &str) -> HashSet<String> {
+    let mut found = HashSet::new();
+    let mut fenced = false;
+    for line in text.lines() {
+        fenced ^= line.starts_with("```");
+        if fenced || !line.starts_with('#') {
+            continue;
+        }
+        let anchor: String = line
+            .trim_start_matches('#')
+            .trim()
+            .chars()
+            .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+            .map(|c| if c == ' ' { '-' } else { c.to_ascii_lowercase() })
+            .collect();
+        let repeat = (1..)
+            .map(|n| format!("{anchor}-{n}"))
+            .find(|numbered| !found.contains(numbered));
+        if !found.insert(anchor) {
+            found.extend(repeat);
+        }
+    }
+    found
+}
+
+/// A section that moves to another document leaves its links behind, and a link to a heading that is gone still
+/// opens the file, at its top, so nobody sees that it broke.
+#[test]
+fn every_link_between_documents_resolves() {
+    let root = &repository();
+    let mut files = Vec::new();
+    collect(&root.join("docs"), &["md"], &mut files);
+    files.extend(["README.md", "CLAUDE.md", "CONTRIBUTING.md"].map(|name| root.join(name)));
+
+    let mut broken = Vec::new();
+    for file in &files {
+        let Ok(text) = fs::read_to_string(file) else { continue };
+        for (at, _) in text.match_indices("](") {
+            let link = text[at + 2..].split(')').next().unwrap_or_default();
+            if link.contains("://") || link.starts_with("mailto:") || link.contains(char::is_whitespace) {
+                continue;
+            }
+            let (path, heading) = link.split_once('#').unwrap_or((link, ""));
+            let target = match path {
+                "" => file.clone(),
+                path => file.parent().unwrap_or(root).join(path),
+            };
+            let found = match fs::read_to_string(&target) {
+                Ok(target) => heading.is_empty() || anchors(&target).contains(heading),
+                Err(_) => target.is_dir(),
+            };
+            if !found {
+                let shown = file.strip_prefix(root).unwrap_or(file).display();
+                broken.push(format!("  {shown}  {link}"));
+            }
+        }
+    }
+
+    assert!(
+        broken.is_empty(),
+        "these links name a file or a heading that is not there:\n{}",
+        broken.join("\n")
+    );
+}
