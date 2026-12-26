@@ -2849,6 +2849,18 @@ mod tests {
             .collect();
         assert_eq!((files.len(), ids(&files).len(), rows.len()), (3, 3, 3 * ROWS as usize));
 
+        // The table's columns change places. A merge cannot use the ranges of the old order, so it sorts by the new one.
+        let changed =
+            crate::io::sort::curve::tests::curved(&crate::io::sort::tests::in_turn(&["b", "a"]), "b, a", &days[0]);
+        let old = Group::new(vec![vec![copy(&files[0])], vec![copy(&files[1])]], Onto::Theirs);
+        let object = |file: &Input| Ok((file.path.clone(), file.size));
+        let (order, in_order) = old.order(&changed, &objects, order_of, object).unwrap();
+        assert!(!in_order, "the rows are sorted again");
+        for file in rewrite(&old, (order, in_order)).unwrap().files {
+            let now = file_order(&changed, file.path.as_ref(), || false);
+            assert_eq!(now, FileOrder::Table, "on the new order's ranges");
+        }
+
         // The daily run, which commits what each rewrite made, and is stopped after `stop` of them.
         let daily = |files: &mut Vec<Input>, stop: usize| {
             let listed: Vec<_> = (files.iter().enumerate())
@@ -2874,7 +2886,6 @@ mod tests {
                     if rewrites.get() > stop {
                         return Err("stopped".to_string());
                     }
-                    let object = |file: &Input| Ok((file.path.clone(), file.size));
                     rewrite(group, group.order(&table, &objects, order_of, object)?)
                 },
                 |files, batch| {

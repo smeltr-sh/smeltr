@@ -275,6 +275,10 @@ can fail and need a retry.
 Small files on earlier ranges that are too few to make one file are sorted again
 with the partition's other small files.
 
+When the table's sort order changes to another of two or more columns, clusters
+that are not full on the curve of the old one are merged with each other too.
+That merge sorts their rows by the new order. Full clusters stay on the old one.
+
 New rows of a column that only grows, such as a time, are past the end of the
 table's ranges, so they are all in one range until the ranges change. The other
 columns alone place them on the curve. A time that comes first in the sort order
