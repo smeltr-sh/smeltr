@@ -200,7 +200,7 @@ pub struct IcebergDestinationDto {
     /// The partition spec a created table takes: `host`, `day(ts)`, `bucket(16, id)`, `truncate(4, name)`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) partition_by: Vec<String>,
-    /// The columns to sort a table by when its rows name no sort order, the most important first.
+    /// The columns to sort a table by when its rows name no sort order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) sort_order: Vec<String>,
     /// The format version a created table takes, 2 or 3. Absent is 2.

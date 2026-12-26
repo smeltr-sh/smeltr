@@ -357,7 +357,7 @@
             "prs": [1693]
           },
           {
-            "text": "An Iceberg destination now sorts each file it writes by the table's sort order. This can let a query engine read less when it filters on the first column of the order. Compaction merges sorted files into larger sorted files. Compaction also sorts small files that are not in the table's current sort order. It leaves full-size files that are not in that order as they are until more than 5% of their rows are deleted. To set the order in Trino, use the `sorted_by` table property. Before, the destination ignored the sort order.",
+            "text": "An Iceberg destination now sorts each file it writes by the table's sort order. This can let a query engine read less when it filters on the sort columns. Compaction merges sorted files into larger sorted files. Compaction also sorts small files that are not in the table's current sort order. It leaves full-size files that are not in that order as they are until more than 5% of their rows are deleted. To set the order in Trino, use the `sorted_by` table property. Before, the destination ignored the sort order.",
             "prs": [1737, 1762, 1798]
           },
           {

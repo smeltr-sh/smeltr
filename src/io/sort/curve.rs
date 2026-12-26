@@ -40,8 +40,9 @@ const RANGES: usize = 1 << BITS;
 /// How many values the property keeps of each column's spread.
 const POINTS: usize = 2 * RANGES;
 
-/// An estimate of the most memory that the sketch of one column uses.
-const SKETCH_BYTES: usize = 64 << 10;
+/// An estimate of the most memory that the sketch of one column uses: 700 values, the most that a sketch of the
+/// library's default size keeps, with 4 bytes for each character.
+const SKETCH_BYTES: usize = 700 * (size_of::<Point>() + LONGEST_POINT * 4);
 
 /// The characters that a sketch keeps of a longer text.
 const LONGEST_POINT: usize = 64;
@@ -160,16 +161,37 @@ fn range_of(starts: &[Point], point: &Point) -> usize {
     starts.partition_point(|start| start <= point)
 }
 
-/// Where the ranges of a column start, all but the first, when each has as many of `points`, which are in order.
+/// Where the ranges of a column start, all but the first, when they divide `points`, which are in order, as evenly as
+/// they can. Splits the fullest range that has several values until there are `RANGES`, so a value that many rows share
+/// takes one range and leaves the others to the rest.
 fn starts(points: &[Point]) -> Vec<Point> {
-    points.iter().step_by(POINTS / RANGES).skip(1).cloned().collect()
+    let mut ranges = vec![points];
+    while ranges.len() < RANGES {
+        let middles = ranges.iter().map(|range| middle(range)).enumerate();
+        let divisible = middles.filter_map(|(at, middle)| Some((at, middle?)));
+        let Some((fullest, middle)) = divisible.max_by_key(|(at, _)| ranges[*at].len()) else {
+            break;
+        };
+        let (low, high) = ranges[fullest].split_at(middle);
+        ranges.splice(fullest..=fullest, [low, high]);
+    }
+    ranges[1..].iter().map(|range| range[0].clone()).collect()
 }
 
-/// How many of `points` the fullest of the ranges that start at `starts` has.
+/// The place nearest the middle of `points`, which are in order, where one value ends and the next starts. None when they
+/// are all one value.
+fn middle(points: &[Point]) -> Option<usize> {
+    (1..points.len())
+        .filter(|at| points[at - 1] != points[*at])
+        .min_by_key(|at| at.abs_diff(points.len() / 2))
+}
+
+/// How many of `points`, which are in order, the fullest of the ranges that start at `starts` has. A range that has one
+/// value alone does not count, because no new ranges could divide it.
 fn fullest(starts: &[Point], points: &[Point]) -> usize {
-    let mut held = [0; RANGES];
-    points.iter().for_each(|point| held[range_of(starts, point)] += 1);
-    held.into_iter().max().unwrap_or(0)
+    let ranges = points.chunk_by(|a, b| range_of(starts, a) == range_of(starts, b));
+    let divisible = ranges.filter(|range| range.first() != range.last());
+    divisible.map(<[Point]>::len).max().unwrap_or(0)
 }
 
 /// Appends to `bytes` the place of `cell`, a number of `BITS` bits for each column, on the Hilbert curve: a byte for each of
@@ -253,7 +275,7 @@ impl Spreading {
     }
 
     fn spread(&self) -> Spread {
-        let ranks: Vec<f64> = (0..POINTS).map(|at| (at as f64 + 0.5) / POINTS as f64).collect();
+        let ranks: Vec<f64> = (0..POINTS).map(|at| at as f64 / POINTS as f64).collect();
         let points = |sketch: &KllSketch<Point>| {
             let points = sketch.quantiles(&ranks, SearchCriteria::Inclusive);
             points.expect("ranks between 0 and 1").unwrap_or_default()
@@ -325,6 +347,7 @@ pub(crate) struct Day {
 impl Day {
     /// Counts a file of `bytes`, whose rows are ordered by `order` and whose footer says `footer`. Returns whether each
     /// batch of its rows is still to be counted ([`Day::add`]), because its footer does not have their spread.
+    /// A file whose rewrite fails after this is counted again when it is tried again.
     pub(crate) fn count(&mut self, order: &SortOrder, footer: Option<Footer>, bytes: u64) -> bool {
         if footer.as_ref().is_some_and(|footer| footer.counted) {
             return false;
@@ -377,8 +400,9 @@ impl Day {
         let spread = both.spread();
         let renewed = Ranges::new(&spread);
         let fits = |ranges: &Ranges| {
-            (spread.points.iter().zip(&ranges.starts).zip(&renewed.starts))
-                .all(|((points, present), renewed)| fullest(present, points) <= MOST_DRIFT * fullest(renewed, points))
+            (spread.points.iter().zip(&ranges.starts).zip(&renewed.starts)).all(|((points, present), renewed)| {
+                fullest(present, points) <= MOST_DRIFT * fullest(renewed, points).max(1)
+            })
         };
         Some(json(&Property {
             ranges: stored.map(|stored| stored.ranges).filter(fits).unwrap_or(renewed),
@@ -447,7 +471,8 @@ pub(crate) mod tests {
         spreading.spread()
     }
 
-    /// Calls `check` with each cell of a grid of `columns` columns, in the order of the curve.
+    /// Asserts that the curve passes through each cell of a grid of `columns` columns once, and moves to a
+    /// neighbour each time.
     fn steps_to_neighbours<const BITS: usize>(columns: usize) {
         let mut cells: Vec<(Vec<u8>, Vec<usize>)> = (0..1usize << (BITS * columns))
             .map(|cell| {
@@ -529,7 +554,8 @@ pub(crate) mod tests {
         assert!(on_curve.iter().all(|&read| read < 30), "{on_curve:?}");
     }
 
-    /// A column of a thousand values of each type that a table can sort by, each in the order of its values.
+    /// A column of a thousand values of each type that a table can sort by (`Sorter::new`), each in the order of its values.
+    /// Add each new sortable type here, because `points` must take it.
     fn of_every_type() -> Vec<ArrayRef> {
         let n = || 0..1000i64;
         let ids: Vec<[u8; 16]> = n().map(|v| (v as u128 * 7919).to_be_bytes()).collect();
@@ -580,9 +606,7 @@ pub(crate) mod tests {
             assert_eq!(json(&footer.ranges), json(&order.ranges), "{ty}");
             assert_eq!(footer.spread.rows, 1000, "{ty}");
             let points = points_of(&column);
-            // A boolean has two values, so its fullest range has half the rows.
-            let most = if ty == Arrow::Boolean { 500 } else { 100 };
-            assert!(fullest(&starts(&footer.spread.points[0]), &points) <= most, "{ty}");
+            assert!(fullest(&starts(&footer.spread.points[0]), &points) <= 100, "{ty}");
             let another = in_turn(&["a", "b"]).on_curve(None, "p");
             assert!(Footer::read(&written.metadata, &another).is_none(), "another order");
         }
@@ -751,9 +775,30 @@ pub(crate) mod tests {
         );
         assert_eq!(
             changes(&[(300, &|_| 7), (1000, &|_| 7)]),
-            [false; 2],
-            "new ranges cannot divide one value"
+            [true, false],
+            "a common value gets a range of its own, which new ranges cannot divide"
         );
+        // Two thirds of the rows have one value, and then the values of the rest change.
+        let mostly_53 = |v| if v % 3 < 2 { 53 } else { v };
+        let mostly_53_moved = |v| if v % 3 < 2 { 53 } else { v + 1_000_000 };
+        assert_eq!(
+            changes(&[(1000, &mostly_53), (1000, &mostly_53), (1000, &mostly_53_moved)]),
+            [true, false, true]
+        );
+    }
+
+    #[test]
+    fn a_common_value_takes_one_range_and_the_others_divide_the_rest() {
+        let numbers = |values: &[i64]| values.iter().map(|v| Point::Number(*v)).collect::<Vec<_>>();
+        let even = numbers(&(0..POINTS as i64).collect::<Vec<_>>());
+        let every_other = numbers(&(1..RANGES as i64).map(|at| at * 2).collect::<Vec<_>>());
+        assert_eq!(starts(&even), every_other);
+        // 12 rows below 53, 42 rows of 53, and 10 above.
+        let skewed: Vec<i64> = (0..12).chain([53; 42]).chain(100..110).collect();
+        let distinct: Vec<i64> = (1..12).chain([53]).chain(100..110).collect();
+        assert_eq!(starts(&numbers(&skewed)), numbers(&distinct));
+        assert_eq!(starts(&numbers(&[53; POINTS])), []);
+        assert_eq!(starts(&[]), []);
     }
 
     #[test]

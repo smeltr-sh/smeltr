@@ -41,7 +41,7 @@ use super::source::{needs, supported};
 use super::unity::{Operation, UnityCatalog};
 use crate::core::column::DataType;
 use crate::heartbeat::TableKey;
-use crate::io::compact::LONGEST_NAME;
+use crate::io::compact::longest_name;
 use crate::io::files::{
     Ask, CommitError, Committer, DataFile, FileConfig, FileDestination, FileFormat, Layout, ParquetFormat, Partition,
     Partitioner, Refused, Reopen, Retry, Tables, Target, Writes,
@@ -506,7 +506,10 @@ impl DeltaCommitter {
             columns: self.partitions.clone(),
             in_chunk,
             defaults: self.partition_defaults()?,
-            unpartitioned_key_bytes: self.root.key(&format!("{}.parquet", "0".repeat(LONGEST_NAME))).len(),
+            unpartitioned_key_bytes: self
+                .root
+                .key(&format!("{}.parquet", "0".repeat(longest_name(&self.order))))
+                .len(),
         })
     }
 

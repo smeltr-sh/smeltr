@@ -53,6 +53,10 @@ const ALLOWED: &[(&str, &str)] = &[
     ("src/worker/enroll.rs", "messages to the leader"),
     ("src/worker/report.rs", "messages to the leader"),
     ("src/worker/supervisor.rs", "messages to the leader"),
+    (
+        "src/io/sort/curve.rs",
+        "a file's sort columns, once per file, and a table's ranges, once a day",
+    ),
     ("src/io/client_credentials.rs", "a token, once per expiry"),
     ("src/io/discovery.rs", "an OpenID provider's document, once per sign-in"),
     ("src/io/oauth.rs", "a token, once per expiry"),

@@ -71,8 +71,14 @@ fn name_in_cluster(id: &str, at: usize, ranges: Option<&str>) -> String {
     }
 }
 
-/// The most characters that a name `name_in_cluster` gives has, in a cluster of up to 10,000 files.
-pub(crate) const LONGEST_NAME: usize = 32 + "-9999-".len() + 32;
+/// The most characters that the name of a file has, without its extension, in a table whose sort order is `order`. On a
+/// curve it is that of a file in a cluster of up to 10,000.
+pub(crate) fn longest_name(order: &SortOrder) -> usize {
+    match order.takes_curve() {
+        true => 32 + "-9999-".len() + 32,
+        false => 32,
+    }
+}
 
 /// A new name, without its extension, for a file whose rows alone are in `order`.
 pub(crate) fn name_alone(order: Option<&SortOrder>) -> String {
@@ -2697,6 +2703,16 @@ mod tests {
         (groups.into_iter())
             .map(|group| (group.onto, group.clusters.concat()))
             .collect()
+    }
+
+    #[test]
+    fn only_a_table_on_a_curve_needs_room_for_the_longer_names() {
+        let plain = crate::io::sort::tests::in_turn(&["a"]);
+        assert_eq!(longest_name(&plain), name_alone(Some(&plain)).len());
+        let ranges = objects::object_id();
+        let in_cluster = name_in_cluster(&objects::object_id(), 9999, Some(&ranges));
+        let several = crate::io::sort::tests::in_turn(&["a", "b"]);
+        assert_eq!(longest_name(&several), in_cluster.len());
     }
 
     #[test]

@@ -453,9 +453,9 @@
       in <code>day(time)</code>, because its values can differ within a partition.
     </li>
     <li>
-      With one sort column, to sort full-size files that are not in the current order, rewrite them
-      with your query engine. Compaction leaves them as they are until more than 5% of their rows
-      are deleted.
+      Compaction leaves full-size files that are not in the current order as they are until more
+      than 5% of their rows are deleted. With one sort column, you can sort them by rewriting them
+      with your query engine.
     </li>
   </ul>
   <p>

@@ -55,7 +55,7 @@ use super::transform::{
 };
 use crate::core::column::DataType;
 use crate::heartbeat::TableKey;
-use crate::io::compact::LONGEST_NAME;
+use crate::io::compact::longest_name;
 use crate::io::files::{
     Ask, CommitError, Committer, DataFile, FileConfig, FileDestination, Layout, ParquetFormat, Partition, Refused,
     Reopen, Retry, Tables, Target, Writes, wait_each,
@@ -1019,7 +1019,9 @@ fn property_on(metadata: &TableMetadata, key: &str, default: bool) -> bool {
 
 /// The longest name a data file takes under the table's data location, after any hash: a partition's digest
 /// folder, then the file.
-const LONGEST_DATA_NAME: usize = "partition-".len() + 32 + 1 + LONGEST_NAME + ".parquet".len();
+fn longest_data_name(order: &SortOrder) -> usize {
+    "partition-".len() + 32 + 1 + longest_name(order) + ".parquet".len()
+}
 
 /// The longest name a manifest or manifest list takes under the table's metadata location: a snapshot's list, whose
 /// snapshot id is never negative.
@@ -1433,9 +1435,10 @@ impl Fit {
             partitioned: property_on(&metadata, "write.object-storage.partitioned-paths", true),
         });
         let hash_bytes = hashed.as_ref().map_or(0, |_| "0000/0000/0000/00000000/".len());
+        let order = sort::order(&metadata, sort::default_id(&metadata), &schema, &config.table.name);
         // Every file would be refused by the store, and its write retried until the destination stalls.
         for (place, what, longest) in [
-            (&data, "data", hash_bytes + LONGEST_DATA_NAME),
+            (&data, "data", hash_bytes + longest_data_name(&order)),
             (&meta, "manifest", LONGEST_META_NAME),
         ] {
             if place.key("").len() + 1 + longest > objects::MAX_KEY_BYTES {
@@ -1448,7 +1451,6 @@ impl Fit {
             }
         }
         let metrics = Metrics::of(&metadata.properties, &schema, &config.table.name);
-        let order = sort::order(&metadata, sort::default_id(&metadata), &schema, &config.table.name);
         Ok(Fit {
             objects,
             location,
@@ -2654,13 +2656,14 @@ mod tests {
         let config = config(&url, &[]);
         let mut catalog = client(&url);
         let (loaded, schema) = open(&mut catalog, "d", &config, &st(&[("a", DataType::Str)])).unwrap();
+        let unsorted = SortOrder::default();
         // A location whose key leaves a name exactly the room it needs, or a byte less.
         let at = |property: &str, hashed: bool, short: usize| {
             let mut metadata = loaded.metadata.clone();
             // The key is the bucket's own, after `s3://bucket/`; its name follows a `/`.
             let longest = match property {
-                "write.data.path" if hashed => "0000/0000/0000/00000000/".len() + LONGEST_DATA_NAME,
-                "write.data.path" => LONGEST_DATA_NAME,
+                "write.data.path" if hashed => "0000/0000/0000/00000000/".len() + longest_data_name(&unsorted),
+                "write.data.path" => longest_data_name(&unsorted),
                 _ => LONGEST_META_NAME,
             };
             (metadata.properties).insert("write.object-storage.enabled".into(), hashed.to_string());
