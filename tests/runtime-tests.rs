@@ -1174,7 +1174,7 @@ fn a_records_headers_are_an_object_of_text() {
         )],
     )];
     let r = record("{}", 0, 0).with_headers(&[("trace", b"t1"), ("tenant", b"a"), ("tenant", b"b"), ("bad", b"x\xff")]);
-    let src = FakeSource::new([r, record("{}", 0, 1)]);
+    let src = FakeSource::new([r, record("{}", 0, 1).with_headers(&[])]);
     let mut w = worker(plain_route(), pipelines, &src);
     let dest = FakeDestination::new();
     w.add_destination(target(DestId::new(0), dest.clone()));
