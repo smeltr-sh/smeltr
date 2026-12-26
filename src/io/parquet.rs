@@ -62,7 +62,7 @@ use crate::io::files::{Refused, TAKE_BYTES};
 use crate::io::parquet_variant;
 use crate::io::settings::Compression;
 use crate::io::sketch::{Sketch, Sketching};
-use crate::io::sort::curve::Spreading;
+use crate::io::sort::curve::{Spread, Spreading};
 use crate::io::sort::{SortOrder, Sorter};
 use crate::io::table::uuid_bytes;
 use crate::memory_bank::MemoryAccount;
@@ -1755,10 +1755,11 @@ impl FileWriter {
     }
 
     /// This writer, for compaction: its file keeps the spread of its rows over the columns of `order`, which its rows are
-    /// already sorted by, or are sorted by with [`FileWriter::sorted_by`].
-    pub(crate) fn spread_over(self, order: &SortOrder) -> FileWriter {
+    /// already sorted by, or are sorted by with [`FileWriter::sorted_by`]. `merge` is the spread of all the rows of the
+    /// merge that writes it, when that is known.
+    pub(crate) fn spread_over(self, order: &SortOrder, merge: Option<Spread>) -> FileWriter {
         FileWriter {
-            spreading: Spreading::new(order),
+            spreading: Spreading::in_merge(order, merge),
             compacted: true,
             ..self
         }
@@ -1952,10 +1953,10 @@ impl FileWriter {
     pub(crate) fn finish(mut self) -> (Vec<u8>, Written) {
         let sort_order = self.sort_order().cloned();
         let spreading = self.spreading.take();
-        let compacted = self.compacted;
+        let (rows, compacted) = (self.rows, self.compacted);
         let Open { writer, sink, .. } = self.opened();
         if let Some(spreading) = spreading {
-            writer.append_key_value_metadata(spreading.footer(compacted));
+            writer.append_key_value_metadata(spreading.footer(rows, compacted));
         }
         let metadata = writer.finish().expect("writing to memory");
         writer.sync().expect("writing to memory");

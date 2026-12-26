@@ -32,7 +32,7 @@ use crate::io::files::{self, PART_BYTES, Upload};
 use crate::io::objects::{self, Objects};
 use crate::io::parquet::{FileWriter, variant_group};
 use crate::io::parquet_variant;
-use crate::io::sort::curve::{self, Day, Footer, Ranges};
+use crate::io::sort::curve::{self, Day, Footer, Ranges, Spread};
 use crate::io::sort::{SortOrder, Sorter};
 use crate::io::table::{self, Batches, Maintenance};
 use crate::memory_bank::{MemoryAccount, MemoryGrant};
@@ -881,6 +881,8 @@ struct MergedCluster<'a, K> {
     live_bytes: u64,
     /// The most memory that reading the cluster could need: that of one file, its footer included.
     most_bytes: usize,
+    /// How the cluster's rows are spread, deleted ones too; None when one of its files does not say.
+    spread: Option<Spread>,
     held: MemoryGrant,
 }
 
@@ -915,16 +917,16 @@ impl Rewrite<'_> {
             true => (sorter, None),
             false => (None, sorter),
         };
-        let writer = || match &sorter {
-            Some(sorter) => writer().spread_over(self.order).sorted_by(sorter.clone()),
-            None => writer().spread_over(self.order),
+        let writer = |merge| match &sorter {
+            Some(sorter) => writer().spread_over(self.order, merge).sorted_by(sorter.clone()),
+            None => writer().spread_over(self.order, merge),
         };
         let Merge {
             mut clusters,
             mut file_held,
             short,
         } = match merger {
-            Some(_) => self.open(inputs.by_ref(), &writer())?,
+            Some(_) => self.open(inputs.by_ref(), &writer(None))?,
             None => Merge {
                 clusters: Vec::new(),
                 file_held: self.objects.memory.grant(),
@@ -935,6 +937,8 @@ impl Rewrite<'_> {
         let merged = clusters.iter().map(|cluster| cluster.live_bytes).sum::<u64>();
         let most_files = ((merged + self.run.target / 2) / self.run.target).max(1);
         let file_bytes = merged / most_files;
+        let spread = Spread::sum(self.order, clusters.iter_mut().map(|cluster| cluster.spread.take()))
+            .filter(|_| merger.is_some());
         let mut files: Vec<RewrittenFile> = Vec::new();
         let mut open: Option<NewFile> = None;
         let cluster = merger.as_ref().map(|_| objects::object_id());
@@ -947,7 +951,10 @@ impl Rewrite<'_> {
                 None => {
                     let in_cluster =
                         (cluster.as_ref()).map(|id| name_in_cluster(id, files.len(), self.order.ranges_id()));
-                    self.new_file(writer(), &in_cluster.unwrap_or_else(|| name_alone(Some(self.order))))?
+                    self.new_file(
+                        writer(spread.clone()),
+                        &in_cluster.unwrap_or_else(|| name_alone(Some(self.order))),
+                    )?
                 }
             };
             let row_group_full = file.write(batch, &mut file_held)?;
@@ -1007,7 +1014,7 @@ impl Rewrite<'_> {
                         break;
                     }
                 }
-                (read, writer().is_sorted())
+                (read, writer(None).is_sorted())
             }
         };
         if let Some(file) = open {
@@ -1067,8 +1074,10 @@ impl Rewrite<'_> {
                 live: None,
                 live_bytes: 0,
                 most_bytes: 0,
+                spread: None,
                 held: memory.grant(),
             };
+            let mut spreads = Vec::new();
             for (input, kept) in &cluster.files {
                 let mut footer_held = memory.grant();
                 let hold = &mut |bytes| footer_held.resize(bytes);
@@ -1079,7 +1088,9 @@ impl Rewrite<'_> {
                 // At most the file's size, because no more rows are live than it has.
                 cluster.live_bytes += (u128::from(input.size) * u128::from(live) / u128::from(rows)) as u64;
                 cluster.most_bytes = cluster.most_bytes.max(file.most_bytes());
+                spreads.push(Footer::read(file.footer(), self.order).map(|footer| footer.spread));
             }
+            cluster.spread = Spread::sum(self.order, spreads);
             needed += cluster.most_bytes;
             live_bytes += cluster.live_bytes;
             clusters.push(cluster);
@@ -2776,24 +2787,25 @@ mod tests {
 
     #[test]
     fn files_on_several_ranges_are_sorted_once_by_ranges_of_their_own_and_then_merged_with_every_row_kept() {
+        const ROWS: i64 = 20_000;
         let objects = objects();
         let schema = Arc::new(ArrowSchema::new(vec![longs("a"), longs("b")]));
         let rng = &mut crate::fuzz::Rng::seeded(6);
         let mut rows_from = |from: i64| {
-            let a: ArrayRef = Arc::new((0..5000).map(|_| rng.below(1 << 30) as i64).collect::<Int64Array>());
-            let b: ArrayRef = Arc::new((from..from + 5000).collect::<Int64Array>());
+            let a: ArrayRef = Arc::new((0..ROWS).map(|_| rng.below(1 << 30) as i64).collect::<Int64Array>());
+            let b: ArrayRef = Arc::new((from..from + ROWS).collect::<Int64Array>());
             RecordBatch::try_new(schema.clone(), vec![a, b]).unwrap()
         };
-        let days = [rows_from(0), rows_from(5000), rows_from(10_000)];
+        let days = [rows_from(0), rows_from(ROWS), rows_from(2 * ROWS)];
         let on_ranges_of = |rows: &RecordBatch| {
             let plain = crate::io::sort::tests::in_turn(&["a", "b"]);
             crate::io::sort::curve::tests::curved(&plain, "o", rows)
         };
-        let table = on_ranges_of(&rows_from(50_000));
+        let table = on_ranges_of(&rows_from(10 * ROWS));
         let by = By::Name {
             initial: HashMap::new(),
         };
-        let run = Run::new(50_000, 200_000, Day::default());
+        let run = Run::new(300_000, 1_000_000, Day::default());
         let rewrite = |group: &Group<Input>, (order, in_order): (SortOrder, bool)| {
             let rewrite = Rewrite {
                 objects: &objects,
@@ -2834,7 +2846,7 @@ mod tests {
             .iter()
             .flat_map(|file| rows_of(&objects, file.path.as_ref()))
             .collect();
-        assert_eq!((files.len(), ids(&files).len(), rows.len()), (3, 3, 15_000));
+        assert_eq!((files.len(), ids(&files).len(), rows.len()), (3, 3, 3 * ROWS as usize));
 
         // The daily run, which commits what each rewrite made, and is stopped after `stop` of them.
         let daily = |files: &mut Vec<Input>, stop: usize| {
@@ -2888,6 +2900,13 @@ mod tests {
         assert!(!daily(&mut files, usize::MAX), "they are only merged now");
         let place = |file: &Input| place_in_cluster(file.path.as_ref()).unwrap().cluster.to_string();
         assert!(files.iter().all(|file| place(file) == place(&files[0])), "one cluster");
+        // Each file has a third of the rows, yet all of them have the spread of the whole cluster.
+        for file in &files {
+            let footer = table::footer(&objects, &file.path, file.size, |_| Ok::<_, String>(())).unwrap();
+            let spread = Footer::read(&footer, &table).unwrap().spread;
+            let below = crate::io::sort::curve::tests::share_below(&spread, 1, 3 * ROWS / 2);
+            assert!((below - 0.5).abs() < 0.05, "{below}");
+        }
         let mut kept: Vec<Vec<i64>> = files
             .iter()
             .flat_map(|file| rows_of(&objects, file.path.as_ref()))

@@ -10,14 +10,17 @@
 //! a day it adds that to the spread of the table's newest data, which a property of the table's keeps with the table's
 //! ranges ([`Property`]). When the ranges no longer fit that spread, the table gets new ones.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::Float64Type;
 use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_schema::DataType as Arrow;
+use datasketches::codec::{SketchBytes, SketchSlice};
 use datasketches::common::SearchCriteria;
-use datasketches::kll::KllSketch;
+use datasketches::error::{Error, ErrorKind};
+use datasketches::kll::{KllSketch, KllValue};
 use parquet::file::metadata::{KeyValue, ParquetMetaData};
 use serde::{Deserialize, Serialize};
 
@@ -37,8 +40,10 @@ const BITS: usize = 5;
 /// How many ranges a column's values are divided into.
 const RANGES: usize = 1 << BITS;
 
-/// How many values the property keeps of each column's spread.
-const POINTS: usize = 2 * RANGES;
+/// How many values stand for a column's rows when its sketch makes ranges or is added at another weight. Each value
+/// stands for one part in this many of the rows. So a day's values stay in the table's spread only if the day brings
+/// more than half that share of its bytes.
+const POINTS: usize = 4096;
 
 /// An estimate of the most memory that the sketch of one column uses: 700 values, the most that a sketch of the
 /// library's default size keeps, with 4 bytes for each character.
@@ -54,29 +59,48 @@ const FEWEST_ROWS: u64 = 1000;
 /// fullest new one.
 const MOST_DRIFT: usize = 4;
 
+/// How many points a sketch may add to a range or leave out, by the library's estimate of its error: 1.33% of the rows.
+const SKETCH_ERROR: usize = POINTS / 75;
+
 /// A value of a sort column, as ranges and sketches have it. One column's points compare as its values do.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(untagged)]
-enum Point {
+enum Point<'a> {
     /// Any number or time, by its place among all floats. A column widened from one type of number to another keeps its
     /// points.
     Number(i64),
     /// Text, or bytes as their hexadecimal digits, cut to `LONGEST_POINT` characters.
-    Text(String),
+    Text(Cow<'a, str>),
+}
+
+impl Point<'_> {
+    fn into_owned(self) -> Point<'static> {
+        match self {
+            Point::Number(number) => Point::Number(number),
+            Point::Text(text) => Point::Text(text.into_owned().into()),
+        }
+    }
 }
 
 /// Each of `values` as a point; None for a null.
-fn points(values: &ArrayRef) -> Result<Vec<Option<Point>>, String> {
+fn points(values: &ArrayRef) -> Result<Vec<Option<Point<'_>>>, String> {
     let cast = |values: &ArrayRef, ty| arrow_cast::cast(values, &ty).map_err(|e| e.to_string());
     Ok(match values.data_type() {
         Arrow::Utf8 => (values.as_string::<i32>().iter())
-            .map(|text| Some(Point::Text(text?.chars().take(LONGEST_POINT).collect())))
+            .map(|text| {
+                let text = text?;
+                let end = text
+                    .char_indices()
+                    .nth(LONGEST_POINT)
+                    .map_or(text.len(), |(end, _)| end);
+                Some(Point::Text(text[..end].into()))
+            })
             .collect(),
         Arrow::Binary | Arrow::FixedSizeBinary(_) => (cast(values, Arrow::Binary)?.as_binary::<i32>().iter())
             .map(|bytes| {
                 let bytes = bytes?;
                 let kept = bytes.len().min(LONGEST_POINT / 2);
-                Some(Point::Text(BytesForm::Hex.text(&bytes[..kept])))
+                Some(Point::Text(BytesForm::Hex.text(&bytes[..kept]).into()))
             })
             .collect(),
         ty => {
@@ -98,6 +122,24 @@ fn in_total_order(value: f64) -> i64 {
     if bits < 0 { bits ^ i64::MAX } else { bits }
 }
 
+/// A sketch stores a point as its JSON.
+impl KllValue for Point<'static> {
+    const MIN_SERIALIZED_SIZE: usize = String::MIN_SERIALIZED_SIZE;
+
+    fn serialized_size(point: &Point) -> usize {
+        String::serialized_size(&json(point))
+    }
+
+    fn serialize(point: &Point, bytes: &mut SketchBytes) {
+        <String as KllValue>::serialize(&json(point), bytes);
+    }
+
+    fn deserialize(input: &mut SketchSlice<'_>) -> Result<Point<'static>, Error> {
+        let text = <String as KllValue>::deserialize(input)?;
+        serde_json::from_str(&text).map_err(|e| Error::new(ErrorKind::InvalidData, e.to_string()))
+    }
+}
+
 fn json(value: &impl Serialize) -> String {
     serde_json::to_string(value).expect("numbers and text")
 }
@@ -110,16 +152,17 @@ pub(crate) struct Ranges {
     /// The sort order they were made for, as the table's format names it.
     order: String,
     /// Where each range but the first starts, in every column.
-    starts: Vec<Vec<Point>>,
+    starts: Vec<Vec<Point<'static>>>,
 }
 
 impl Ranges {
-    /// New ranges that each have as many of the rows that `spread` describes.
-    fn new(spread: &Spread) -> Ranges {
+    /// New ranges for `order`, made so that the ranges of a column have shares of its `points` that are as equal as
+    /// possible. The points are in order.
+    fn new(order: &str, points: &[Vec<Point<'static>>]) -> Ranges {
         Ranges {
             id: object_id(),
-            order: spread.order.clone(),
-            starts: spread.points.iter().map(|points| starts(points)).collect(),
+            order: order.to_string(),
+            starts: points.iter().map(|points| starts(points)).collect(),
         }
     }
 
@@ -140,14 +183,23 @@ impl Ranges {
     pub(super) fn places(&self, columns: &[ArrayRef]) -> Result<ArrayRef, String> {
         let ranges = (self.starts.iter().zip(columns))
             .map(|(starts, values)| {
-                let range = |point: Option<Point>| point.map_or(0, |point| range_of(starts, &point));
+                let mut last = 0;
+                let range = |point: Option<Point>| {
+                    last = point.map_or(0, |point| range_near(starts, &point, last));
+                    last
+                };
                 Ok(points(values)?.into_iter().map(range).collect())
             })
             .collect::<Result<Vec<Vec<usize>>, String>>()?;
         let rows = columns.first().map_or(0, |column| column.len());
         let mut bytes = Vec::with_capacity(rows * columns.len() * BITS);
+        let place_bytes = columns.len() * BITS;
         let mut cell = vec![0; columns.len()];
         for row in 0..rows {
+            if row > 0 && ranges.iter().all(|ranges| ranges[row] == ranges[row - 1]) {
+                bytes.extend_from_within(bytes.len() - place_bytes..);
+                continue;
+            }
             (cell.iter_mut().zip(&ranges)).for_each(|(at, ranges)| *at = ranges[row]);
             place::<BITS>(&mut cell, &mut bytes);
         }
@@ -161,10 +213,21 @@ fn range_of(starts: &[Point], point: &Point) -> usize {
     starts.partition_point(|start| start <= point)
 }
 
+/// The [`range_of`] `point`. Looks in the range `near` first, because the rows of a file on the curve are mostly in the
+/// range of the row before.
+fn range_near(starts: &[Point], point: &Point, near: usize) -> usize {
+    let is_past_start = near == 0 || starts[near - 1] <= *point;
+    let is_before_end = starts.get(near).is_none_or(|next| point < next);
+    match is_past_start && is_before_end {
+        true => near,
+        false => range_of(starts, point),
+    }
+}
+
 /// Where the ranges of a column start, all but the first, when they divide `points`, which are in order, as evenly as
 /// they can. Splits the fullest range that has several values until there are `RANGES`, so a value that many rows share
 /// takes one range and leaves the others to the rest.
-fn starts(points: &[Point]) -> Vec<Point> {
+fn starts(points: &[Point<'static>]) -> Vec<Point<'static>> {
     let mut ranges = vec![points];
     while ranges.len() < RANGES {
         let middles = ranges.iter().map(|range| middle(range)).enumerate();
@@ -186,12 +249,15 @@ fn middle(points: &[Point]) -> Option<usize> {
         .min_by_key(|at| at.abs_diff(points.len() / 2))
 }
 
-/// How many of `points`, which are in order, the fullest of the ranges that start at `starts` has. A range that has one
-/// value alone does not count, because no new ranges could divide it.
+/// How many of `points`, which are in order, the fullest of the ranges that start at `starts` has, each without its
+/// commonest value, because no new ranges could divide that.
 fn fullest(starts: &[Point], points: &[Point]) -> usize {
     let ranges = points.chunk_by(|a, b| range_of(starts, a) == range_of(starts, b));
-    let divisible = ranges.filter(|range| range.first() != range.last());
-    divisible.map(<[Point]>::len).max().unwrap_or(0)
+    let without_commonest = ranges.map(|range| {
+        let commonest = range.chunk_by(|a, b| a == b).map(<[Point]>::len).max();
+        range.len() - commonest.unwrap_or(0)
+    });
+    without_commonest.max().unwrap_or(0)
 }
 
 /// Appends to `bytes` the place of `cell`, a number of `BITS` bits for each column, on the Hilbert curve: a byte for each of
@@ -223,79 +289,149 @@ fn place<const BITS: usize>(cell: &mut [usize], bytes: &mut Vec<u8>) {
     }
 }
 
+/// How one column's rows are spread. A null is no value. Its text is the library's own form of a sketch, in base64.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
+struct Sketch(KllSketch<Point<'static>>);
+
+impl From<Sketch> for String {
+    fn from(sketch: Sketch) -> String {
+        BytesForm::Base64.text(&sketch.0.serialize())
+    }
+}
+
+impl TryFrom<String> for Sketch {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Sketch, String> {
+        let mut bytes = Vec::new();
+        if !BytesForm::Base64.read(text.as_bytes(), &mut bytes) {
+            return Err("not base64".to_string());
+        }
+        KllSketch::deserialize(&bytes).map(Sketch).map_err(|e| e.to_string())
+    }
+}
+
+impl Sketch {
+    /// `POINTS` of its values, in order, that divide its rows evenly. None of a column of nulls alone.
+    fn points(&self) -> Vec<Point<'static>> {
+        let ranks: Vec<f64> = (0..POINTS).map(|at| (at as f64 + 0.5) / POINTS as f64).collect();
+        let points = self.0.sorted_view().quantiles(&ranks, SearchCriteria::Inclusive);
+        points.expect("ranks between 0 and 1").unwrap_or_default()
+    }
+}
+
 /// How rows are spread over the columns of a sort order.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Spread {
     /// The sort order, as the table's format names it.
     order: String,
-    /// How many rows these are.
-    rows: u64,
-    /// `POINTS` values of each column, in order, that divide its rows evenly. None of a column of nulls alone.
-    points: Vec<Vec<Point>>,
+    sketches: Vec<Sketch>,
 }
 
 impl Spread {
+    /// Of no rows yet. None when `order` takes no curve.
+    fn new(order: &SortOrder) -> Option<Spread> {
+        order.takes_curve().then(|| Spread {
+            order: order.name.to_string(),
+            sketches: order.keys.iter().map(|_| Sketch::default()).collect(),
+        })
+    }
+
+    /// That of the rows that `spreads` describe together. None when one of them is not known, or `order` takes no curve.
+    pub(crate) fn sum(order: &SortOrder, spreads: impl IntoIterator<Item = Option<Spread>>) -> Option<Spread> {
+        let mut all = Spread::new(order)?;
+        for spread in spreads {
+            all.merge(&spread?);
+        }
+        Some(all)
+    }
+
     fn is_of(&self, order: &SortOrder) -> bool {
-        *self.order == *order.name && self.points.len() == order.keys.len()
+        *self.order == *order.name && self.sketches.len() == order.keys.len()
+    }
+
+    /// How many rows these are.
+    fn rows(&self) -> u64 {
+        let rows = self.sketches.iter().map(|sketch| sketch.0.total_weight());
+        rows.max().unwrap_or(0)
+    }
+
+    /// The [`Sketch::points`] of each column.
+    fn points(&self) -> Vec<Vec<Point<'static>>> {
+        self.sketches.iter().map(Sketch::points).collect()
+    }
+
+    /// Adds the rows that `other` describes.
+    fn merge(&mut self, other: &Spread) {
+        for (sketch, other) in self.sketches.iter_mut().zip(&other.sketches) {
+            sketch.0.merge(&other.0);
+        }
+    }
+
+    /// Adds the rows that `other` describes, as if they were `weight` rows. A sketch cannot change the weight of what it
+    /// has, so this adds values that stand for its rows.
+    fn merge_as(&mut self, other: &Spread, weight: u64) {
+        let rows = u128::from(other.rows().max(1));
+        for (sketch, other) in self.sketches.iter_mut().zip(&other.sketches) {
+            // A null is no value, so a column may have fewer values than there are rows.
+            let weight = u128::from(other.0.total_weight()) * u128::from(weight) / rows;
+            // The weight of the points before one, so that all of them together have exactly `weight`.
+            let before = |at: usize| (weight * at as u128 / POINTS as u128) as u64;
+            for (at, point) in other.points().into_iter().enumerate() {
+                sketch.0.update_with_weight(point, before(at + 1) - before(at));
+            }
+        }
     }
 }
 
-/// Finds how rows are spread over the columns of `order` as they come: a sketch of each column's values. A null is no
-/// value.
+/// Finds how rows are spread over the columns of `order` as they come.
 pub(crate) struct Spreading {
     order: SortOrder,
-    sketches: Vec<KllSketch<Point>>,
+    spread: Spread,
+    /// How the rows of the whole merge that these are part of are spread, when that is known. Then these are not looked
+    /// at, and count as a share of those.
+    merge: Option<Spread>,
 }
 
 impl Spreading {
     /// Of no rows yet. None when `order` takes no curve.
     pub(crate) fn new(order: &SortOrder) -> Option<Spreading> {
-        order.takes_curve().then(|| Spreading {
+        Some(Spreading {
             order: order.clone(),
-            sketches: order.keys.iter().map(|_| KllSketch::default()).collect(),
+            spread: Spread::new(order)?,
+            merge: None,
+        })
+    }
+
+    /// Of no rows yet, of a merge whose rows are all spread as `merge` says.
+    pub(crate) fn in_merge(order: &SortOrder, merge: Option<Spread>) -> Option<Spreading> {
+        Some(Spreading {
+            merge,
+            ..Spreading::new(order)?
         })
     }
 
     pub(crate) fn add(&mut self, batch: &RecordBatch) -> Result<(), String> {
-        for (sketch, values) in self.sketches.iter_mut().zip(self.order.columns(batch)?) {
+        if self.merge.is_some() {
+            return Ok(());
+        }
+        for (sketch, values) in self.spread.sketches.iter_mut().zip(self.order.columns(batch)?) {
             points(&values)?
                 .into_iter()
                 .flatten()
-                .for_each(|point| sketch.update(point));
+                .for_each(|point| sketch.0.update(point.into_owned()));
         }
         Ok(())
     }
 
-    /// Adds rows that `spread` describes, as if they were `weight` rows.
-    fn add_spread(&mut self, spread: &Spread, weight: u64) {
-        for (sketch, points) in self.sketches.iter_mut().zip(&spread.points) {
-            let each = weight.div_ceil(POINTS as u64);
-            (points.iter().cloned()).for_each(|point| sketch.update_with_weight(point, each));
+    /// What the footer of a file of these `rows` rows says of its sort columns.
+    pub(crate) fn footer(mut self, rows: u64, counted: bool) -> KeyValue {
+        if let Some(merge) = &self.merge {
+            self.spread.merge_as(merge, rows);
         }
-    }
-
-    fn spread(&self) -> Spread {
-        let ranks: Vec<f64> = (0..POINTS).map(|at| at as f64 / POINTS as f64).collect();
-        let points = |sketch: &KllSketch<Point>| {
-            let points = sketch.quantiles(&ranks, SearchCriteria::Inclusive);
-            points.expect("ranks between 0 and 1").unwrap_or_default()
-        };
-        Spread {
-            order: self.order.name.to_string(),
-            rows: self
-                .sketches
-                .iter()
-                .map(|sketch| sketch.total_weight())
-                .max()
-                .unwrap_or(0),
-            points: self.sketches.iter().map(points).collect(),
-        }
-    }
-
-    /// What the footer of a file of these rows says of its sort columns.
-    pub(crate) fn footer(self, counted: bool) -> KeyValue {
         let footer = Footer {
-            spread: self.spread(),
+            spread: self.spread,
             ranges: self.order.ranges,
             counted,
         };
@@ -304,15 +440,16 @@ impl Spreading {
 
     /// An estimate of the most memory that it uses.
     pub(crate) fn bytes(&self) -> usize {
-        self.sketches.len() * SKETCH_BYTES
+        self.spread.sketches.len() * SKETCH_BYTES
     }
 }
 
 /// What a file's footer says of its sort columns.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Footer {
-    /// How its rows are spread.
-    spread: Spread,
+    /// How its rows are spread. A file of a merge has its share of the whole merge's, so the files of a cluster add up to
+    /// the spread of the cluster's rows.
+    pub(crate) spread: Spread,
     /// The ranges that put its rows on a curve; None when its columns sort them in turn, or do not sort them.
     pub(crate) ranges: Option<Arc<Ranges>>,
     /// Whether compaction wrote it, so that a [`Day`] has counted its rows.
@@ -331,9 +468,9 @@ impl Footer {
 
 /// New ranges for `order` that fit the files whose footers are `footers` together. None when there are none.
 pub(crate) fn together(footers: &[Footer], order: &SortOrder) -> Option<Ranges> {
-    let mut all = Spreading::new(order).filter(|_| !footers.is_empty())?;
-    (footers.iter()).for_each(|footer| all.add_spread(&footer.spread, footer.spread.rows));
-    Some(Ranges::new(&all.spread()))
+    let mut all = Spread::new(order).filter(|_| !footers.is_empty())?;
+    footers.iter().for_each(|footer| all.merge(&footer.spread));
+    Some(Ranges::new(&order.name, &all.points()))
 }
 
 /// The files that compaction has read for the first time since the table's property was last written.
@@ -360,7 +497,7 @@ impl Day {
         }
         self.bytes += bytes;
         if let (Some(spreading), Some(Footer { spread, .. })) = (&mut self.spreading, &footer) {
-            spreading.add_spread(spread, spread.rows);
+            spreading.spread.merge(spread);
         }
         footer.is_none()
     }
@@ -379,29 +516,31 @@ impl Day {
         daily: bool,
         most_bytes: u64,
     ) -> Option<String> {
-        let spreading = (self.spreading.as_ref()).filter(|spreading| spreading.order.name == order.name)?;
-        let day = spreading.spread();
+        let day = &self.spreading.as_ref()?.spread;
+        if !day.is_of(order) {
+            return None;
+        }
         let stored = stored.and_then(|stored| Property::read(stored, order));
         let is_due = match stored {
             Some(_) => daily,
-            None => day.rows >= FEWEST_ROWS,
+            None => day.rows() >= FEWEST_ROWS,
         };
         if !is_due {
             return None;
         }
         let mut bytes = self.bytes.min(most_bytes);
-        let mut both = Spreading::new(order)?;
-        both.add_spread(&day, bytes);
+        let mut spread = Spread::new(order)?;
+        spread.merge_as(day, bytes);
         if let Some(stored) = &stored {
             let older_bytes = stored.bytes.min(most_bytes - bytes);
-            both.add_spread(&stored.spread, older_bytes);
+            spread.merge_as(&stored.spread, older_bytes);
             bytes += older_bytes;
         }
-        let spread = both.spread();
-        let renewed = Ranges::new(&spread);
+        let points = spread.points();
+        let renewed = Ranges::new(&order.name, &points);
         let fits = |ranges: &Ranges| {
-            (spread.points.iter().zip(&ranges.starts).zip(&renewed.starts)).all(|((points, present), renewed)| {
-                fullest(present, points) <= MOST_DRIFT * fullest(renewed, points).max(1)
+            (points.iter().zip(&ranges.starts).zip(&renewed.starts)).all(|((points, present), renewed)| {
+                fullest(present, points) <= MOST_DRIFT * fullest(renewed, points).max(SKETCH_ERROR)
             })
         };
         Some(json(&Property {
@@ -452,7 +591,7 @@ pub(crate) mod tests {
     pub(crate) fn property_for(order: &SortOrder, rows: &RecordBatch) -> String {
         let spread = spread_of(order, rows);
         json(&Property {
-            ranges: Ranges::new(&spread),
+            ranges: Ranges::new(&order.name, &spread.points()),
             bytes: 1,
             spread,
         })
@@ -465,10 +604,17 @@ pub(crate) mod tests {
         named.on_curve(Some(&property), name)
     }
 
+    /// The share of the rows that `spread` describes whose value in `column` is below `value`.
+    pub(crate) fn share_below(spread: &Spread, column: usize, value: i64) -> f64 {
+        let value = Point::Number(in_total_order(value as f64));
+        let points = &spread.points()[column];
+        points.iter().filter(|point| **point < value).count() as f64 / POINTS as f64
+    }
+
     fn spread_of(order: &SortOrder, rows: &RecordBatch) -> Spread {
         let mut spreading = Spreading::new(order).unwrap();
         spreading.add(rows).unwrap();
-        spreading.spread()
+        spreading.spread
     }
 
     /// Asserts that the curve passes through each cell of a grid of `columns` columns once, and moves to a
@@ -541,6 +687,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_rows_place_is_the_same_whichever_rows_come_before_it() {
+        let rng = &mut Rng::seeded(8);
+        let text = |column: ArrayRef| arrow_cast::cast(&column, &Arrow::Utf8).unwrap();
+        let columns = vec![random(rng, 2000, 50), text(random(rng, 2000, 300))];
+        let rows = batch(columns.clone());
+        let order = curved(&in_turn(&["a", "b"]), "o", &rows);
+        let ranges = order.ranges.as_ref().unwrap();
+        let places = ranges.places(&columns).unwrap();
+        for row in 0..rows.num_rows() {
+            let alone = columns.iter().map(|c| c.slice(row, 1)).collect::<Vec<_>>();
+            assert_eq!(*ranges.places(&alone).unwrap(), *places.slice(row, 1), "row {row}");
+        }
+    }
+
+    #[test]
     fn a_filter_on_any_column_of_a_curve_skips_files_and_on_a_plain_sort_only_the_first_does() {
         let rng = &mut Rng::seeded(1);
         let rows = batch(vec![random(rng, 32_000, 1 << 40), random(rng, 32_000, 1 << 40)]);
@@ -584,7 +745,7 @@ pub(crate) mod tests {
     }
 
     /// The values of a column with no nulls, as points.
-    fn points_of(values: &ArrayRef) -> Vec<Point> {
+    fn points_of(values: &ArrayRef) -> Vec<Point<'_>> {
         points(values).unwrap().into_iter().map(Option::unwrap).collect()
     }
 
@@ -597,16 +758,16 @@ pub(crate) mod tests {
             let sorter = Arc::new(Sorter::new(&order, &rows.schema()).unwrap());
             let codec = crate::io::settings::Compression::None.into();
             let mut writer = FileWriter::of_table(rows.schema(), &codec, &[], None, ROW_GROUPS)
-                .spread_over(&order)
+                .spread_over(&order, None)
                 .sorted_by(sorter);
             writer.write_batch(rows.clone());
             let (_, written) = writer.finish();
             let footer = Footer::read(&written.metadata, &order).unwrap_or_else(|| panic!("no footer for {ty}"));
             assert!(footer.counted);
             assert_eq!(json(&footer.ranges), json(&order.ranges), "{ty}");
-            assert_eq!(footer.spread.rows, 1000, "{ty}");
+            assert_eq!(footer.spread.rows(), 1000, "{ty}");
             let points = points_of(&column);
-            assert!(fullest(&starts(&footer.spread.points[0]), &points) <= 100, "{ty}");
+            assert!(fullest(&starts(&footer.spread.points()[0]), &points) <= 100, "{ty}");
             let another = in_turn(&["a", "b"]).on_curve(None, "p");
             assert!(Footer::read(&written.metadata, &another).is_none(), "another order");
         }
@@ -640,9 +801,9 @@ pub(crate) mod tests {
         let null: ArrayRef = Arc::new(Int64Array::from(vec![None, Some(1)]));
         assert_eq!(points(&null).unwrap()[0], None);
         let long: ArrayRef = Arc::new(StringArray::from(vec!["é".repeat(500)]));
-        assert_eq!(points_of(&long), [Point::Text("é".repeat(LONGEST_POINT))]);
+        assert_eq!(points_of(&long), [Point::Text("é".repeat(LONGEST_POINT).into())]);
         let long: ArrayRef = Arc::new(BinaryArray::from(vec![&[9u8; 500][..]]));
-        assert_eq!(points_of(&long), [Point::Text("09".repeat(LONGEST_POINT / 2))]);
+        assert_eq!(points_of(&long), [Point::Text("09".repeat(LONGEST_POINT / 2).into())]);
     }
 
     #[test]
@@ -656,12 +817,16 @@ pub(crate) mod tests {
         let mut crowded: Property = serde_json::from_str(&text).unwrap();
         crowded.ranges.starts[1].push(Point::Number(1));
         let crowded = json(&crowded);
+        let mut torn: serde_json::Value = serde_json::from_str(&text).unwrap();
+        torn["spread"]["sketches"][0] = "AAAA".into();
+        let torn = torn.to_string();
         for (stored, name) in [
             (None, "o"),
             (Some("{"), "o"),
             (Some(&*text), "p"),
             (Some(&*slash), "o"),
             (Some(&*crowded), "o"),
+            (Some(&*torn), "o"),
         ] {
             assert_eq!(
                 plain.clone().on_curve(stored, name).ranges_id(),
@@ -686,11 +851,13 @@ pub(crate) mod tests {
         day
     }
 
+    const MIB: u64 = 1 << 20;
+
     /// The property of a table sorted by `order` after a daily run that read one file of `rows`, of `bytes`, when it was
-    /// `stored`. It describes at most 1000 bytes.
+    /// `stored`. It describes at most 1000 MiB.
     fn after(stored: Option<&Property>, order: &SortOrder, rows: &RecordBatch, bytes: u64) -> Property {
         let stored = stored.map(json);
-        let property = day(order, rows, bytes).property(stored.as_deref(), order, true, 1000);
+        let property = day(order, rows, bytes).property(stored.as_deref(), order, true, 1000 * MIB);
         serde_json::from_str(&property.unwrap()).unwrap()
     }
 
@@ -711,17 +878,17 @@ pub(crate) mod tests {
             })
         };
         let counts = |day: &Day| {
-            let rows = |spreading: &Spreading| spreading.sketches[1].total_weight();
+            let rows = |spreading: &Spreading| spreading.spread.rows();
             (day.bytes, day.spreading.as_ref().map(rows))
         };
         let mut day = Day::default();
         assert!(!day.count(&order, footer(true), 10), "compaction wrote it");
         assert_eq!(counts(&day), (0, None));
         assert!(!day.count(&order, footer(false), 10));
-        assert_eq!(counts(&day), (10, Some(128)));
+        assert_eq!(counts(&day), (10, Some(100)));
         assert!(day.count(&order, None, 10));
         day.add(&rows).unwrap();
-        assert_eq!(counts(&day), (20, Some(228)));
+        assert_eq!(counts(&day), (20, Some(200)));
         assert!(day.count(&in_turn(&["b", "a"]).on_curve(None, "p"), None, 5));
         assert_eq!(counts(&day), (5, Some(0)), "the table's sort order changed");
     }
@@ -750,12 +917,12 @@ pub(crate) mod tests {
     fn ranges_change_once_the_fullest_holds_four_times_what_the_fullest_new_one_would() {
         let order = in_turn(&["a", "b"]).on_curve(None, "o");
         let rng = &mut Rng::seeded(3);
-        let first = after(None, &order, &rows_with(rng, |v| v), 900);
-        // Whether each of several days in turn, of `bytes` and the `values` of the second column, changes the ranges.
+        let first = after(None, &order, &rows_with(rng, |v| v), 900 * MIB);
+        // Whether each of several days in turn, of so many MiB and the `values` of the second column, changes the ranges.
         let mut changes = |days: &[(u64, &dyn Fn(i64) -> i64)]| {
             let mut property: Property = serde_json::from_str(&json(&first)).unwrap();
             let mut change = |(bytes, values): &(u64, &dyn Fn(i64) -> i64)| {
-                let next = after(Some(&property), &order, &rows_with(rng, values), *bytes);
+                let next = after(Some(&property), &order, &rows_with(rng, values), bytes * MIB);
                 let changed = next.ranges.id != property.ranges.id;
                 property = next;
                 changed
@@ -775,29 +942,75 @@ pub(crate) mod tests {
         );
         assert_eq!(
             changes(&[(300, &|_| 7), (1000, &|_| 7)]),
-            [true, false],
-            "a common value gets a range of its own, which new ranges cannot divide"
+            [false; 2],
+            "a common value, which new ranges cannot divide"
         );
         // Two thirds of the rows have one value, and then the values of the rest change.
         let mostly_53 = |v| if v % 3 < 2 { 53 } else { v };
         let mostly_53_moved = |v| if v % 3 < 2 { 53 } else { v + 1_000_000 };
         assert_eq!(
             changes(&[(1000, &mostly_53), (1000, &mostly_53), (1000, &mostly_53_moved)]),
-            [true, false, true]
+            [false, false, true],
+            "one value becomes common, stays common, and then the rest move"
         );
+    }
+
+    #[test]
+    fn a_time_column_keeps_its_newest_values_however_little_a_day_adds() {
+        let order = in_turn(&["a", "b"]).on_curve(None, "o");
+        let rng = &mut Rng::seeded(6);
+        let mut property = after(None, &order, &rows_with(rng, |v| v), 1000 * MIB);
+        let first = property.ranges.id.clone();
+        let days = 30;
+        for day in 1..=days {
+            let rows = rows_with(rng, |v| day * 5000 + v).slice(0, 500);
+            property = after(Some(&property), &order, &rows, 10 * MIB);
+        }
+        let newest = property.spread.points()[1].last().cloned();
+        let least = Point::Number(in_total_order((days * 5000) as f64 - 25_000.0));
+        assert!(newest > Some(least), "the newest value is of one of the last few days");
+        assert_ne!(
+            property.ranges.id, first,
+            "the last quarter of the rows were in one range"
+        );
+    }
+
+    #[test]
+    fn rows_that_stay_spread_as_they_were_keep_their_ranges() {
+        let order = in_turn(&["a", "b"]).on_curve(None, "o");
+        let rng = &mut Rng::seeded(7);
+        // The share of the rows that one value has, in percent. The rest have one of 1000.
+        for common in [23, 66, 95] {
+            // The common value is near the least of them, and then in the middle.
+            for value in [3, 500] {
+                let mut rows = || {
+                    let mut one = |_| match rng.below(100) < common {
+                        true => value,
+                        false => rng.below(1000) as i64,
+                    };
+                    batch(vec![longs(0..5000), longs((0..5000).map(&mut one).collect::<Vec<_>>())])
+                };
+                let mut property = after(None, &order, &rows(), 1000 * MIB);
+                for bytes in [1000, 143, 143] {
+                    let next = after(Some(&property), &order, &rows(), bytes * MIB);
+                    assert_eq!(next.ranges.id, property.ranges.id, "{value} in {common}%");
+                    property = next;
+                }
+            }
+        }
     }
 
     #[test]
     fn a_common_value_takes_one_range_and_the_others_divide_the_rest() {
         let numbers = |values: &[i64]| values.iter().map(|v| Point::Number(*v)).collect::<Vec<_>>();
-        let even = numbers(&(0..POINTS as i64).collect::<Vec<_>>());
+        let even = numbers(&(0..2 * RANGES as i64).collect::<Vec<_>>());
         let every_other = numbers(&(1..RANGES as i64).map(|at| at * 2).collect::<Vec<_>>());
         assert_eq!(starts(&even), every_other);
         // 12 rows below 53, 42 rows of 53, and 10 above.
         let skewed: Vec<i64> = (0..12).chain([53; 42]).chain(100..110).collect();
         let distinct: Vec<i64> = (1..12).chain([53]).chain(100..110).collect();
         assert_eq!(starts(&numbers(&skewed)), numbers(&distinct));
-        assert_eq!(starts(&numbers(&[53; POINTS])), []);
+        assert_eq!(starts(&numbers(&[53; 64])), []);
         assert_eq!(starts(&[]), []);
     }
 
@@ -806,22 +1019,41 @@ pub(crate) mod tests {
         let order = in_turn(&["a", "b"]).on_curve(None, "o");
         let rng = &mut Rng::seeded(4);
         let (low, high) = (rows_with(rng, |v| v), rows_with(rng, |v| v + 1_000_000));
-        let share_of_high = |property: &Property| {
-            let least = Point::Number(in_total_order(500_000.0));
-            property.spread.points[1].iter().filter(|point| **point > least).count() as f64 / POINTS as f64
-        };
-        let mut property = after(None, &order, &low, 800);
+        let share_of_high = |property: &Property| 1.0 - share_below(&property.spread, 1, 500_000);
+        let mut property = after(None, &order, &low, 800 * MIB);
         for (bytes, described, share) in [(100, 900, 0.11), (500, 1000, 0.56), (5000, 1000, 1.0)] {
-            property = after(Some(&property), &order, &high, bytes);
-            assert_eq!(property.bytes, described);
+            property = after(Some(&property), &order, &high, bytes * MIB);
+            assert_eq!(property.bytes, described * MIB);
             assert!(
                 (share_of_high(&property) - share).abs() < 0.05,
                 "{bytes}: {}",
                 share_of_high(&property)
             );
         }
-        let is_even = |points: &Vec<Point>| points.len() == POINTS && points.is_sorted();
-        assert!(property.spread.points.iter().all(is_even));
+    }
+
+    #[test]
+    fn the_files_of_a_merge_have_shares_of_its_spread_that_add_up_to_it() {
+        let order = in_turn(&["a", "b"]).on_curve(None, "o");
+        let half_null = (0..5000).map(|v| (v % 2 == 0).then_some(v)).collect::<Int64Array>();
+        let rows = batch(vec![longs(0..5000), Arc::new(half_null)]);
+        let whole = Spread::sum(&order, [Some(spread_of(&order, &rows))]).unwrap();
+        let files = [1, 3, 996, 4000].map(|count| {
+            let mut spreading = Spreading::in_merge(&order, Some(whole.clone())).unwrap();
+            spreading.add(&rows.slice(0, count)).unwrap();
+            let entry = spreading.footer(count as u64, true);
+            let footer: Footer = serde_json::from_str(&entry.value.unwrap()).unwrap();
+            assert_eq!(footer.spread.rows(), count as u64);
+            Some(footer.spread)
+        });
+        let sum = Spread::sum(&order, files.clone()).unwrap();
+        for column in [0, 1] {
+            assert!((share_below(&sum, column, 2500) - 0.5).abs() < 0.05);
+        }
+        let values = sum.sketches[1].0.total_weight();
+        assert!((2498..=2500).contains(&values), "a null is no value: {values}");
+        let one_unknown = files.into_iter().chain([None]);
+        assert!(Spread::sum(&order, one_unknown).is_none());
     }
 
     #[test]

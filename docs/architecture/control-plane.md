@@ -222,16 +222,19 @@ flowchart LR
 
 - Each column's values are divided into 32 ranges that have about as many rows
   each. A value that many rows share has a range of its own, and the other
-  values share the rest. A row's place on the curve comes from its range in each column. The
-  curve always steps to a neighbouring range, so rows close together on it have
-  close values in every column. Rows in one place are sorted by each column in
-  turn.
-- A column's spread is 64 of its values, which divide its rows evenly. The
-  writer of a file finds them with a KLL sketch, and keeps them in the file's
-  footer with the ranges that sorted the file.
+  values share the rest. A row's place on the curve comes from its range in each
+  column. The curve always steps to a neighbouring range, so rows close together
+  on it have close values in every column. Rows in one place are sorted by each
+  column in turn.
+- A column's spread is a KLL sketch of its values. Each file's footer has the
+  sketch of each sort column, up to about 20 KB each for numbers and short text,
+  and the ranges that sorted the file. A merge adds up the sketches of the files
+  it reads instead of looking at every row again, so its sketches still count
+  rows that have been deleted. Each file it writes has a share of the sum.
 - The table property `smeltr.sortRanges` has the table's ranges and the spread
   of its newest data, as much as fills one sorted file cluster. Each save
-  replaces the whole property, so it does not grow. Every writer reads the
+  replaces the whole property, so it does not grow. On Iceberg, every commit's
+  metadata file repeats it. Every writer reads the
   ranges from it, so files from different writers can be merged. Ranges made for
   another sort order are ignored.
 - A file on the curve is not in the table's declared order, so it is not marked
@@ -245,8 +248,10 @@ Two rules keep the ranges fitting the data:
    the day's new files to the table's spread, weighted by bytes, so older data
    counts for less each day. The table gets new ranges when, in any column, its
    fullest range has more than 4 times as many rows as the fullest new range
-   would. A range of one value alone does not count, because no new ranges could
-   divide it.
+   would. The commonest value of each range does not count, because no new
+   ranges could divide it. A range is too full only if it has
+   more than about 5% of the rows besides that value, because a sketch is not
+   exact.
 2. **Clusters on earlier ranges are brought together once they can fill a
    cluster.** Files on the same ranges are always merged with each other,
    whether or not the table still uses those ranges. When a partition's clusters
