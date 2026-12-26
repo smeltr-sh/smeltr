@@ -1652,15 +1652,19 @@ fn random_rows_schema(committer: &DeltaCommitter) -> Arc<ArrowSchema> {
     Arc::new(ArrowSchema::new(fields.collect::<Vec<_>>()))
 }
 
-/// A Parquet file of `rows` random rows of `schema`, and its footer.
-fn parquet_file(rng: &mut Rng, schema: &Arc<ArrowSchema>, rows: usize) -> (Vec<u8>, Arc<ParquetMetaData>) {
+/// `rows` random rows of `schema`.
+fn random_rows(rng: &mut Rng, schema: &Arc<ArrowSchema>, rows: usize) -> RecordBatch {
     let columns = (schema.fields().iter())
         .map(|f| array(rng, f.data_type(), f.is_nullable(), rows))
         .collect();
-    let batch = RecordBatch::try_new(schema.clone(), columns).expect("the arrays are of the schema's types");
+    RecordBatch::try_new(schema.clone(), columns).expect("the arrays are of the schema's types")
+}
+
+/// A Parquet file of `batch`, and its footer.
+fn parquet_file(batch: &RecordBatch) -> (Vec<u8>, Arc<ParquetMetaData>) {
     let mut bytes = Vec::new();
-    let mut writer = ArrowWriter::try_new(&mut bytes, schema.clone(), None).unwrap();
-    writer.write(&batch).unwrap();
+    let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), None).unwrap();
+    writer.write(batch).unwrap();
     let footer = Arc::new(writer.close().unwrap());
     (bytes, footer)
 }
@@ -2891,7 +2895,17 @@ impl Run {
                 }
             }
             // The file is put, for compaction to read; its footer is given to the commit or not, by the draw.
-            let (bytes, footer) = parquet_file(&mut self.rng, &random_rows_schema(committer), record_count as usize);
+            let batch = random_rows(&mut self.rng, &random_rows_schema(committer), record_count as usize);
+            // As the file writer does, the values the writer computes follow the record's columns.
+            let (schema, mut columns, _) = batch.into_parts();
+            let mut fields = schema.fields().to_vec();
+            for (c, (_, values)) in computed.iter().zip(&identity) {
+                fields.push(c.field());
+                columns.push(Arc::new(Int64Array::from(values.clone())));
+            }
+            let batch =
+                RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).expect("a value for each row");
+            let (bytes, footer) = parquet_file(&batch);
             let sorted = sorted_file(&bytes, &committer.order);
             let sort_order = sorted.is_some().then(|| committer.order.clone());
             let (bytes, footer) = sorted.unwrap_or((bytes, footer));
@@ -2970,6 +2984,12 @@ impl Run {
                 .iter()
                 .position(|f| f.name == d.name && f.data_type == d.data_type())
         });
+        // The columns another writer may drop. Without column mapping, the table's files keep a dropped column's values
+        // under its name, and a later column of that name reads them. A partition column is never dropped.
+        let maps = matches!(mapping(&snapshot.protocol, &metadata), Ok(Mapping::Name { .. }));
+        let droppable: Vec<usize> = (0..schema.fields.len())
+            .filter(|&i| maps && !metadata.partition_columns.contains(&schema.fields[i].name))
+            .collect();
         let vectors = snapshot.protocol.writes("deletionVectors");
         // A file whose rows took identity values is left out, since adding it again would give those values a second
         // time.
@@ -2984,12 +3004,12 @@ impl Run {
                 let fields = (schema.fields.iter())
                     .map(schema::file_field)
                     .collect::<Result<Vec<_>, _>>()?;
-                let (rows, _) = parquet_file(&mut self.sorts, &Arc::new(ArrowSchema::new(fields)), 40);
-                let ranges = property_for(&order, &rows_of(rows.into()));
+                let rows = random_rows(&mut self.sorts, &Arc::new(ArrowSchema::new(fields)), 40);
+                let ranges = property_for(&order, &rows);
                 metadata.configuration.insert(curve::PROPERTY.into(), ranges);
                 lines.push(json!({"metaData": metadata}));
             }
-            _ if sorts && self.sorts.chance(8) => {
+            _ if sorts && !schema.fields.is_empty() && self.sorts.chance(8) => {
                 reach("other sort order");
                 let columns: Vec<&str> = schema.fields.iter().map(|f| f.physical_name()).collect();
                 let order = match self.sorts.below(6) {
@@ -3160,9 +3180,9 @@ impl Run {
                 metadata.schema_string = schema.to_json();
                 lines.push(json!({"metaData": metadata}));
             }
-            8 if schema.fields.len() > 1 && self.dropped.is_none() => {
+            8 if schema.fields.len() > 1 && !droppable.is_empty() && self.dropped.is_none() => {
                 reach("other drop column");
-                self.dropped = Some(schema.fields.remove(rng.below(schema.fields.len())));
+                self.dropped = Some(schema.fields.remove(*rng.pick(&droppable)));
                 metadata.schema_string = schema.to_json();
                 lines.push(json!({"metaData": metadata}));
             }
@@ -3776,15 +3796,22 @@ impl Run {
             .collect();
         let mut seen: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
         let mut schema = StructType { fields: Vec::new() };
+        let (mut protocol, mut metadata) = (Value::Null, Value::Null);
         for (version, bytes) in &self.history {
             let actions: Vec<Value> = (std::str::from_utf8(bytes).unwrap().lines())
                 .map(|l| serde_json::from_str(l).unwrap())
                 .collect();
             let ours = actions.iter().any(|a| a["commitInfo"]["engineInfo"] == "smeltr");
             let before = schema.clone();
-            if let Some(m) = actions.iter().find_map(|a| a.get("metaData")) {
-                schema = StructType::parse(m["schemaString"].as_str().unwrap())?;
+            for action in &actions {
+                protocol = action.get("protocol").unwrap_or(&protocol).clone();
+                metadata = action.get("metaData").unwrap_or(&metadata).clone();
             }
+            let read = |e: serde_json::Error| format!("commit {version}: {e}");
+            schema = StructType::of(
+                &serde_json::from_value(protocol.clone()).map_err(read)?,
+                &serde_json::from_value(metadata.clone()).map_err(read)?,
+            )?;
             let mark = |schema: &StructType, name: &str| {
                 (schema.fields.iter().find(|f| f.name == name))
                     .and_then(|f| f.metadata.get("delta.identity.highWaterMark")?.as_i64())
@@ -4091,8 +4118,9 @@ impl Run {
                 .filter(|(_, file)| file.add)
                 .map(|(key, file)| (key.split('\0').next().unwrap_or_default(), file.records))
                 .collect();
-            // A checkpoint may leave the statistics out.
-            if statistics_as(replayed) == (false, false) {
+            // A checkpoint may leave the statistics out, or hold only typed ones that `delta_kernel` does not read.
+            let (json, typed) = statistics_as(replayed);
+            if !json && !(typed && read.typed_statistics) {
                 for (path, records) in &mut live {
                     *records = records.filter(|_| read.files.get(*path).is_some_and(Option::is_some));
                 }
