@@ -3,7 +3,6 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -16,7 +15,7 @@ use smeltr::io::settings::IgzipLevel;
 use smeltr::io::settings::{
     Address, DestinationKind, OtlpDestinationConfig, Receiver, ReceiverConfig, SecretRef, SourceKind,
 };
-use smeltr::io::{Destination, OwnedRecord, Source, SourceRecord, build_source, http_post};
+use smeltr::io::{Destination, OwnedRecord, Source, SourceRecord, http_post};
 use smeltr::plan::config::Payload;
 use smeltr::plan::fields::{Signal, SourceMeta};
 
@@ -47,17 +46,7 @@ pub fn receiver(listen: SocketAddr, signal: Signal) -> Box<dyn Source> {
         answer_after_delivery: true,
         connections: Default::default(),
     };
-    let registry = Arc::new(smeltr::metrics::Metrics::new());
-    let subjects = Arc::new(smeltr::metrics::Subjects::default());
-    build_source(
-        &crate::harness::source(SourceKind::Receiver(config)),
-        &registry,
-        &subjects,
-        &secrets,
-        &smeltr::memory_bank::MemoryBank::new(0),
-        &crate::harness::ledgers(),
-    )
-    .expect("opens")
+    crate::harness::opened(crate::harness::source(SourceKind::Receiver(config)), &secrets)
 }
 
 /// POSTs `body`, an OTLP export of `content_type`, to `at`, and answers the status.

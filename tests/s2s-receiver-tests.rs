@@ -18,7 +18,7 @@ use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     HecReceiverConfig, Receiver, ReceiverConfig, S2sReceiverConfig, SecretRef, SourceConfig, SourceKind, Tls,
 };
-use smeltr::io::{GivenBack, Source, SourceRecord, build_source};
+use smeltr::io::{GivenBack, Source, SourceRecord};
 use smeltr::plan::fields::SourceMeta;
 
 const TOKEN: &str = "0d2a5f6c-4b1e-4c3a-9f7d-2e8b6a1c5d40";
@@ -47,20 +47,13 @@ fn receiver(listen: SocketAddr, token: Option<&str>, tls: Option<Tls>, secrets: 
         answer_after_delivery: false,
         connections: Default::default(),
     };
-    let registry = Arc::new(smeltr::metrics::Metrics::new());
-    let subjects = Arc::new(smeltr::metrics::Subjects::default());
-    build_source(
-        &SourceConfig {
+    crate::harness::opened(
+        SourceConfig {
             tls,
             ..crate::harness::source(SourceKind::Receiver(config))
         },
-        &registry,
-        &subjects,
         secrets,
-        &smeltr::memory_bank::MemoryBank::new(0),
-        &crate::harness::ledgers(),
     )
-    .expect("opens")
 }
 
 fn nothing_arrives(source: &mut Box<dyn Source>) {
@@ -591,17 +584,7 @@ fn hec_receiver(listen: SocketAddr, max: usize) -> Box<dyn Source> {
         answer_after_delivery: false,
         connections: Default::default(),
     };
-    let registry = Arc::new(smeltr::metrics::Metrics::new());
-    let subjects = Arc::new(smeltr::metrics::Subjects::default());
-    build_source(
-        &crate::harness::source(SourceKind::Receiver(config)),
-        &registry,
-        &subjects,
-        &secrets,
-        &smeltr::memory_bank::MemoryBank::new(0),
-        &crate::harness::ledgers(),
-    )
-    .expect("opens")
+    crate::harness::opened(crate::harness::source(SourceKind::Receiver(config)), &secrets)
 }
 
 const ACKER: &str = "7c1e9b04-2d6f-4a8e-b3c5-9f0a1d2e3b4c";

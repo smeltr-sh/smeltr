@@ -842,17 +842,7 @@ fn a_mysql_source_from_a_bundle_reads_its_record_and_resumes() {
         assert!(kind.single_worker().is_some(), "{}: one worker reads it", server.name);
         let mut secrets = HeldSecrets::default();
         secrets.set_stored([("mysql-password".to_string(), 1, PASSWORD.to_string())]);
-        let open = || {
-            smeltr::io::build_source(
-                &source,
-                &Arc::new(smeltr::metrics::Metrics::new()),
-                &Arc::new(smeltr::metrics::Subjects::default()),
-                &secrets,
-                &smeltr::memory_bank::MemoryBank::new(0),
-                &crate::harness::ledgers(),
-            )
-            .expect("opens")
-        };
+        let open = || crate::harness::opened(source.clone(), &secrets);
         let read = |source: &mut Box<dyn Source>| {
             let deadline = Instant::now() + Duration::from_secs(30);
             loop {

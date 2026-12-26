@@ -24,7 +24,7 @@ use smeltr::io::settings::{
     Api, ApiMethod, ApiSourceConfig, AppProof, AppSignIn, HttpApiConfig, ListStart, OktaLogsConfig, OktaSignIn,
     SecretRef, Since, SourceConfig, SourceKind, TokenAt,
 };
-use smeltr::io::{BatchId, Source, build_source};
+use smeltr::io::{BatchId, Source};
 
 use crate::harness::check_decoded;
 use crate::harness::fake;
@@ -317,17 +317,8 @@ fn open(
     secrets: &HeldSecrets,
     progress: Option<smeltr::io::Progress>,
 ) -> Result<Box<dyn Source>, String> {
-    let registry = Arc::new(smeltr::metrics::Metrics::new());
-    let subjects = Arc::new(smeltr::metrics::Subjects::default());
-    let mut source = build_source(
-        config,
-        &registry,
-        &subjects,
-        secrets,
-        &smeltr::memory_bank::MemoryBank::new(0),
-        &crate::harness::ledgers(),
-    )
-    .map_err(|e| e.message)?;
+    let mut source =
+        crate::harness::open_source(config, secrets, smeltr::io::receiver::INBOX_BYTES).map_err(|e| e.message)?;
     if let Some(progress) = progress {
         source.resume(progress).map_err(|e| e.message)?;
     }
