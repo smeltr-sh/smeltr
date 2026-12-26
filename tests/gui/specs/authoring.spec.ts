@@ -965,12 +965,17 @@ test('A1: a route card turns at a second destination, takes conditions on its li
   // A second pipeline, wired from its socket's list.
   await card.getByRole('button', { name: 'add a pipeline' }).click();
   await pick(card.getByRole('combobox', { name: 'pipeline' }).last(), 'q');
-  await card
+  const line = card
     .locator('.pipe')
     .last()
-    .getByRole('button', { name: /drag to a destination/ })
-    .click();
+    .getByRole('button', { name: /drag to a destination/ });
+  await line.click();
   await admin.locator('.menu').getByRole('button', { name: 'es-a' }).click();
+
+  // Its line is dragged to es-b. The browser may drag selected text instead.
+  await admin.keyboard.press('ControlOrMeta+a');
+  const to = (await pill(card, 'es-b').boundingBox())!;
+  await drag(admin, line, to.x + to.width / 2, to.y + to.height / 2);
 
   await admin.getByRole('button', { name: 'Save', exact: true }).click();
   await expect
@@ -987,56 +992,9 @@ test('A1: a route card turns at a second destination, takes conditions on its li
     expect.objectContaining({
       source: 'own-metrics',
       pipeline: 'q',
-      deliver: [{ to: ['es-a'] }],
+      deliver: [{ to: ['es-a', 'es-b'] }],
     }),
   ]);
-});
-
-test('A1: a pipeline is wired to a destination by a drag, with the text of the page selected', async ({
-  admin,
-  leader,
-  api,
-}) => {
-  await api.put(`/api/areas/shared/destinations${ON}`, [
-    { id: 'es-a', type: 'elasticsearch', url: 'http://127.0.0.1:9', defaultIndex: 'a' },
-    { id: 'es-b', type: 'elasticsearch', url: 'http://127.0.0.1:9', defaultIndex: 'b' },
-  ]);
-  for (const id of ['p', 'q'])
-    await api.put(`/api/areas/shared/pipelines/${id}${ON}`, { id, name: id, steps: [] });
-  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
-    sources: [{ id: 'own-metrics', type: 'metrics', bucketSeconds: 10 }],
-    routes: [
-      {
-        id: 'both',
-        source: 'own-metrics',
-        condition: '_raw != ""',
-        pipeline: 'p',
-        deliver: [{ to: ['es-a', 'es-b'] }],
-      },
-      { id: 'one', source: 'own-metrics', pipeline: 'q', deliver: [{ to: ['es-a'] }] },
-    ],
-  });
-  await goto(admin, leader, '#/build/routes');
-  await admin
-    .getByRole('button', { name: /^own-metrics\b/ })
-    .first()
-    .click();
-  const card = admin.locator('.flow[data-source="own-metrics"]');
-  await expect.poll(() => pillDests(card)).toEqual(['es-a', 'es-b', 'es-a']);
-
-  // The browser may drag selected text instead of the line.
-  await admin.keyboard.press('ControlOrMeta+a');
-  const to = (await pill(card, 'es-b').boundingBox())!;
-  await drag(
-    admin,
-    card
-      .locator('.pipe')
-      .last()
-      .getByRole('button', { name: /drag to a destination/ }),
-    to.x + to.width / 2,
-    to.y + to.height / 2,
-  );
-  await expect.poll(() => pillDests(card)).toEqual(['es-a', 'es-b', 'es-a', 'es-b']);
 });
 
 // The routes, listed as Sources and Destinations are: a row per source, each pipeline beside its destinations.
