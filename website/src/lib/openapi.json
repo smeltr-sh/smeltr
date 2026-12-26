@@ -29468,10 +29468,6 @@
             "$ref": "#/components/responses/POST_api_agent_conversations",
             "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
-          "404": {
-            "$ref": "#/components/responses/POST_api_agent_conversations",
-            "description": "Something that the request names does not exist. Check its name or ID."
-          },
           "409": {
             "$ref": "#/components/responses/POST_api_agent_conversations",
             "description": "AI agents are off. Turn them on with `PUT /api/settings/agent`."
@@ -29560,11 +29556,11 @@
           },
           "404": {
             "$ref": "#/components/responses/DELETE_api_agent_conversations__id_",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "Your account has no conversation with this ID. Look it up in `GET /api/agent/conversations`."
           },
           "409": {
             "$ref": "#/components/responses/DELETE_api_agent_conversations__id_",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "AI agents are off. Turn them on with `PUT /api/settings/agent`."
           },
           "default": {
             "$ref": "#/components/responses/DELETE_api_agent_conversations__id_"
@@ -29708,7 +29704,7 @@
           },
           "404": {
             "$ref": "#/components/responses/GET_api_agent_conversations__id_",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "Your account has no conversation with this ID. Look it up in `GET /api/agent/conversations`."
           },
           "409": {
             "$ref": "#/components/responses/GET_api_agent_conversations__id_",
@@ -29734,7 +29730,7 @@
     },
     "/api/agent/conversations/{id}/context": {
       "post": {
-        "description": "From now on, the agent does not read what was said before in this conversation. If `summarize` is true, it reads a summary of it instead. You can still read the whole conversation.\n\nThe status of the answer is 202. Send `GET /api/agent/conversations/{id}` until `running` is false. If nothing was said since the agent last forgot or summarized the conversation, the request is refused with 409.",
+        "description": "From now on, the agent does not read what was said before in this conversation. If `summarize` is true, it reads a summary of it instead. You can still read the whole conversation.\n\nThe status of the answer is 202. Send `GET /api/agent/conversations/{id}` until `running` is false.",
         "parameters": [
           {
             "in": "path",
@@ -29804,11 +29800,11 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__context",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "Your account has no conversation with this ID. Look it up in `GET /api/agent/conversations`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__context",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The agent is still answering. Wait until `running` is false in `GET /api/agent/conversations/{id}`, or stop the agent first.\n\nNothing was said since the agent last forgot or summarized the conversation, so there is nothing to forget.\n\nAI agents are off. Turn them on with `PUT /api/settings/agent`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__context",
@@ -29843,7 +29839,7 @@
     },
     "/api/agent/conversations/{id}/messages": {
       "post": {
-        "description": "The status of the answer is 202, and the agent has not answered yet. Send `GET /api/agent/conversations/{id}` until `running` is false. If the agent is still answering your last message, the request is refused with 409.\n\nIf you leave out `model` and `effort`, the agent uses those of its last answer.",
+        "description": "The status of the answer is 202, and the agent has not answered yet. Send `GET /api/agent/conversations/{id}` until `running` is false.\n\nIf you leave out `model` and `effort`, the agent uses those of its last answer.",
         "parameters": [
           {
             "in": "path",
@@ -29942,11 +29938,11 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__messages",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "Your account has no conversation with this ID. Look it up in `GET /api/agent/conversations`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__messages",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The agent is still answering. Wait until `running` is false in `GET /api/agent/conversations/{id}`, or stop the agent first.\n\nAI agents are off. Turn them on with `PUT /api/settings/agent`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__messages",
@@ -30032,11 +30028,11 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__stop",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "Your account has no conversation with this ID. Look it up in `GET /api/agent/conversations`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__stop",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "AI agents are off. Turn them on with `PUT /api/settings/agent`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__stop"
@@ -30059,7 +30055,7 @@
     },
     "/api/agent/models": {
       "get": {
-        "description": "The leader asks the provider for the list. `default` is the model that an administrator set. A new conversation uses it unless you choose another. `efforts` and `contextTokens` are there only if the provider reports them.\n\nIf the provider does not answer, the request is refused with 502.",
+        "description": "The leader asks the provider for the list. `default` is the model that an administrator set. A new conversation uses it unless you choose another. `efforts` and `contextTokens` are there only if the provider reports them.",
         "parameters": [],
         "responses": {
           "200": {
@@ -30116,7 +30112,7 @@
           },
           "502": {
             "$ref": "#/components/responses/GET_api_agent_models",
-            "description": "A service that the leader called did not answer as it should. `errors` says what happened."
+            "description": "The provider did not send the list. Read `errors`. An administrator can check the provider in `GET /api/settings/agent`."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_agent_models"
@@ -30138,7 +30134,7 @@
     },
     "/api/agent/web-page": {
       "get": {
-        "description": "This reads the page at `url` and does not search the web. The page must be on a site that an administrator lists, or on a subdomain of one. If it is not, the request is refused with 403. An administrator can read the list as `sites` in `GET /api/settings/agent`. The leader does not follow a redirect. It refuses the request with 502, and the error names the address to send instead.\n\nAn HTML page comes without scripts, styles, or any attribute but `href`.\n\nA long page comes in parts. If the answer has `next`, send that number as `from` to read on.\n\nIf the leader cannot read the page, the request is refused with 502.",
+        "description": "This reads the page at `url` and does not search the web. The page must be on a site that an administrator lists, or on a subdomain of one. An administrator can read the list as `sites` in `GET /api/settings/agent`. The leader does not follow a redirect.\n\nAn HTML page comes without scripts, styles, or any attribute but `href`.\n\nA long page comes in parts. If the answer has `next`, send that number as `from` to read on.",
         "parameters": [
           {
             "in": "query",
@@ -30212,7 +30208,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_agent_web-page",
-            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
+            "description": "The page is not on a site that agents may read, or `url` is not a valid web address.\n\nThe account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "409": {
             "$ref": "#/components/responses/GET_api_agent_web-page",
@@ -30220,7 +30216,7 @@
           },
           "502": {
             "$ref": "#/components/responses/GET_api_agent_web-page",
-            "description": "A service that the leader called did not answer as it should. `errors` says what happened."
+            "description": "The site redirects to another address. Send the address that `errors` names.\n\nThe leader could not read the page. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_agent_web-page"
@@ -41516,7 +41512,7 @@
           },
           "404": {
             "$ref": "#/components/responses/GET_api_docs_page",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The docs have no page with this `path`, or the page has no such `section`. Look them up in `GET /api/docs`."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_docs_page"
@@ -42917,10 +42913,6 @@
             "$ref": "#/components/responses/PUT_api_me_agent-instructions",
             "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
-          "404": {
-            "$ref": "#/components/responses/PUT_api_me_agent-instructions",
-            "description": "Something that the request names does not exist. Check its name or ID."
-          },
           "409": {
             "$ref": "#/components/responses/PUT_api_me_agent-instructions",
             "description": "AI agents are off. Turn them on with `PUT /api/settings/agent`."
@@ -43119,10 +43111,6 @@
           "403": {
             "$ref": "#/components/responses/PUT_api_me_agent-permissions",
             "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
-          },
-          "404": {
-            "$ref": "#/components/responses/PUT_api_me_agent-permissions",
-            "description": "Something that the request names does not exist. Check its name or ID."
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_me_agent-permissions",
@@ -45489,7 +45477,7 @@
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_settings_agent",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The leader's encryption key is missing or does not match. Check it with `GET /api/settings/encryption-key`."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_settings_agent",

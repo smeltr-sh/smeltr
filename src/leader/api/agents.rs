@@ -22,7 +22,8 @@ use crate::leader::{accounts, blocking, web};
 
 use crate::leader::api::accounts::store_call;
 use crate::leader::api::gate::Auth;
-use crate::leader::api::route_list::{CONFLICT, Methods, NOT_FOUND, Routes, UPSTREAM, refusing};
+use crate::leader::api::route_list::{Methods, Routes, refusing};
+use crate::leader::api::secrets::KEY_IS_BROKEN;
 
 pub(crate) fn routes() -> Routes<Auth> {
     Routes::new()
@@ -48,7 +49,7 @@ pub(crate) fn routes() -> Routes<Auth> {
                      as an administrator. If your account is not an administrator, `administrator` \
                      changes nothing.\n\n\
                      An agent cannot send this request.",
-                    refusing!(put_permissions, 404 => NOT_FOUND, 409 => TURN_AGENTS_ON),
+                    refusing!(put_permissions, 409 => TURN_AGENTS_ON),
                 ),
         )
         .route(
@@ -66,7 +67,7 @@ pub(crate) fn routes() -> Routes<Auth> {
                     "Your agent follows them from your next message on. They can be up to 16 KiB. \
                      To remove them, send an empty string.\n\n\
                      An agent cannot send this request.",
-                    refusing!(put_instructions, 404 => NOT_FOUND, 409 => TURN_AGENTS_ON),
+                    refusing!(put_instructions, 409 => TURN_AGENTS_ON),
                 ),
         )
         .route(
@@ -74,15 +75,17 @@ pub(crate) fn routes() -> Routes<Auth> {
             Methods::new().get(
                 "Read a web page that AI agents may read",
                 "This reads the page at `url` and does not search the web. The page must be on \
-                     a site that an administrator lists, or on a subdomain of one. If it is not, \
-                     the request is refused with 403. An administrator can read the list as `sites` \
-                     in `GET /api/settings/agent`. The leader does not follow a redirect. It \
-                     refuses the request with 502, and the error names the address to send instead.\n\n\
+                     a site that an administrator lists, or on a subdomain of one. An administrator can read the list \
+                     as `sites` in `GET /api/settings/agent`. The leader does not follow a redirect.\n\n\
                      An HTML page comes without scripts, styles, or any attribute but `href`.\n\n\
                      A long page comes in parts. If the answer has `next`, send that number as \
-                     `from` to read on.\n\n\
-                     If the leader cannot read the page, the request is refused with 502.",
-                refusing!(web_page, 409 => TURN_AGENTS_ON, 502 => UPSTREAM),
+                     `from` to read on.",
+                refusing! { web_page,
+                    403 => "The page is not on a site that agents may read, or `url` is not a valid web address.",
+                    409 => TURN_AGENTS_ON,
+                    502 => "The site redirects to another address. Send the address that `errors` names.",
+                    502 => "The leader could not read the page. `errors` says why.",
+                },
             ),
         )
         .route(
@@ -109,7 +112,7 @@ pub(crate) fn routes() -> Routes<Auth> {
                      can read web pages only on the `sites` you list, such as `docs.example.com`, \
                      and on their subdomains. List only sites you trust, because an agent could \
                      send them data it has read. An agent cannot set `instructions` or `sites`.",
-                    refusing!(put_settings, 409 => CONFLICT),
+                    refusing!(put_settings, 409 => KEY_IS_BROKEN),
                 ),
         )
 }
