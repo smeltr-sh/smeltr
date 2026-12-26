@@ -667,6 +667,12 @@
       "result": "i64"
     }
   ],
+  "typeOf": [
+    {
+      "params": "(any)",
+      "result": "str"
+    }
+  ],
   "urlDecode": [
     {
       "params": "(str)",

@@ -60,6 +60,124 @@ fn isnull_length_and_tostring_work_end_to_end() {
     assert_eq!(rows[1]["status_str"], "404");
 }
 
+/// `typeOf` names the type of a value of every type, the same whether the compiler knows the type or only the record
+/// does, and is `null` where the value is null.
+#[test]
+fn typeof_names_every_type_typed_or_variant() {
+    let types = [
+        ("true", "bool"),
+        ("4", "i64"),
+        ("1.5", "f64"),
+        ("\"text\"", "str"),
+        ("\"text\".encode(\"utf8\")", "bytes"),
+        ("\"2026-01-02T03:04:05Z\".parseTime()", "datetime"),
+        ("duration(5, \"s\")", "duration"),
+        ("[1, 2]", "array"),
+        ("[1, \"a\"]", "array"),
+        ("{k: 1}", "object"),
+    ];
+    for (value, name) in types {
+        let plan = compile_ok(vec![
+            code(0, "offset = __source.offset;"),
+            code(
+                1,
+                &format!(
+                    "literal = typeOf({value});
+                     held = {value}; field = held.typeOf();
+                     v: variant = {value}; variant = typeOf(v);
+                     some = offset == 0 ? {value} : null; sometimes = typeOf(some);
+                     w: variant = some; variant_sometimes = typeOf(w);
+                     is_it = typeOf(some) == \"{name}\";"
+                ),
+            ),
+        ]);
+        let rows = Env::new().run_offsets(&plan, &[0, 1]);
+        for key in ["literal", "field", "variant"] {
+            assert_eq!(rows[0][key], name, "{key} of {value}");
+            assert_eq!(rows[1][key], name, "{key} of {value}");
+        }
+        for key in ["sometimes", "variant_sometimes"] {
+            assert_eq!(rows[0][key], name, "{key} of {value}");
+            assert_eq!(rows[1][key], "null", "{key} of {value}");
+        }
+        assert_eq!(rows[0]["is_it"], true, "{value}");
+        assert_eq!(rows[1]["is_it"], false, "{value}");
+    }
+}
+
+/// Each record's own type decides what a `switch` on `typeOf` does with parsed JSON, a member of it and a missing key.
+#[test]
+fn typeof_tells_each_records_shape() {
+    let plan = compile_ok(vec![code(
+        0,
+        r#"
+        Object.assign($, json(_raw));
+        t = typeOf(v);
+        inner = typeOf(v.k);
+        first = typeOf(v[0]);
+        gone = typeOf(missing);
+        whole = typeOf($);
+        nothing = typeOf(null);
+        empty = typeOf([]);
+        switch (typeOf(v)) {
+          case "object": o: {k: i64, ...} = v; got = `object ${o.k}`; break;
+          case "array": a: array<str> = v; got = `array ${a.length()}`; break;
+          case "null": got = "nothing"; break;
+          default: got = "other";
+        }
+        "#,
+    )]);
+    let inputs = [
+        r#"{"v":{"k":7}}"#,
+        r#"{"v":["a","b"]}"#,
+        r#"{"v":"{"}"#,
+        r#"{"v":2.5}"#,
+        r#"{"v":null}"#,
+    ];
+    let rows = Env::new().run_raw(&plan, &inputs);
+    let column = |key: &str| rows.iter().map(|r| r[key].as_str().unwrap()).collect::<Vec<_>>();
+
+    assert_eq!(column("t"), ["object", "array", "str", "f64", "null"]);
+    assert_eq!(column("inner"), ["i64", "null", "null", "null", "null"]);
+    assert_eq!(column("first"), ["null", "str", "null", "null", "null"]);
+    assert_eq!(column("gone"), ["null"; 5]);
+    assert_eq!(column("whole"), ["object"; 5]);
+    assert_eq!(column("nothing"), ["null"; 5]);
+    assert_eq!(column("empty"), ["array"; 5]);
+    assert_eq!(column("got"), ["object 7", "array 2", "other", "other", "nothing"]);
+}
+
+/// JSON's `1` is an `i64` and its `2.0` an `f64`. An object with no value in it is `null`, as `isNull` has it. Both are
+/// so in a field declared a variant, in an undeclared field and in an array.
+#[test]
+fn typeof_tells_numbers_apart_and_reads_an_empty_object_as_null() {
+    let cases = [
+        ("1", "i64"),
+        ("1.5", "f64"),
+        ("2.0", "f64"),
+        ("{}", "null"),
+        (r#"{"k":null}"#, "null"),
+        ("[]", "array"),
+    ];
+    for (declared, place, record) in [
+        ("", "v", r#"{"v":@}"#),
+        ("v: variant;", "v", r#"{"v":@}"#),
+        ("", "v[0]", r#"{"v":[@]}"#),
+    ] {
+        let plan = compile_ok(vec![code(
+            0,
+            &format!("{declared} Object.assign($, json(_raw)); t = typeOf({place}); none = isNull({place});"),
+        )]);
+        let texts = cases.map(|(value, _)| record.replace('@', value));
+        let rows = Env::new().run_raw(&plan, &texts.each_ref().map(String::as_str));
+        for ((value, name), row) in cases.iter().zip(&rows) {
+            let what = format!("{declared} {place} of {value}");
+            assert_eq!(row["t"], *name, "{what}");
+            assert_eq!(row["none"], *name == "null", "{what}");
+        }
+    }
+}
+
 /// A keyword cannot be written as a bare field name, but `$["..."]` names any field, a keyword's spelling included.
 #[test]
 fn a_keyword_is_written_only_as_a_quoted_name() {
