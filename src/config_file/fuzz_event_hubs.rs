@@ -41,6 +41,9 @@ const NAMESPACES: Pool = &[
     (r#""a.servicebus.windows.net,b.servicebus.windows.net""#, true),
     (r#""acme:9093:0""#, true),
     (r#""acme:kafka""#, true),
+    (r#""acme?logs""#, true),
+    (r##""acme#logs""##, true),
+    (r#""acme\\logs""#, true),
 ];
 
 const EVENT_HUBS: Pool = &[

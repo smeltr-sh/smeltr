@@ -78,6 +78,7 @@ const NAMESPACES: &[(&str, Option<&str>)] = &[
     ("https://acme", None),
     ("a,b", None),
     ("acme/x", None),
+    ("acme:kafka", None),
 ];
 const HUBS: &[&str] = &["logs", "metrics", "^logs-.*", "^(", ""];
 const CONSUMER_GROUPS: &[&str] = &["$Default", "g", ""];

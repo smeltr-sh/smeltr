@@ -4835,10 +4835,15 @@ fn an_event_hubs_namespace_names_its_kafka_endpoint() {
 fn an_event_hubs_source_without_its_settings_is_refused() {
     let e = refusal(&event_hubs_config("", ""));
     assert!(e.contains("names no namespace"), "{e}");
-    let e = refusal(&event_hubs_config("sb://acme.servicebus.windows.net/", ""));
-    assert!(e.contains("without a scheme or a path"), "{e}");
-    let e = refusal(&event_hubs_config("me@acme", ""));
-    assert!(e.contains("without a scheme or a path"), "{e}");
+    for namespace in [
+        "sb://acme.servicebus.windows.net/",
+        "me@acme",
+        "acme:kafka",
+        "acme?logs",
+    ] {
+        let e = refusal(&event_hubs_config(namespace, ""));
+        assert!(e.contains("without a scheme or a path"), "{namespace}: {e}");
+    }
     let e = refusal(&event_hubs_config("acme", "").replace(r#"["insights-logs"]"#, "[]"));
     assert!(e.contains("reads no event hubs"), "{e}");
     let e = refusal(&event_hubs_config("acme", "").replace(r#""consumerGroup":"smeltr""#, r#""consumerGroup":" ""#));
@@ -4900,10 +4905,15 @@ fn an_event_hubs_destination_loads_as_a_kafka_destination_signed_in_with_its_con
 fn an_event_hubs_destination_without_its_settings_or_with_a_codec_it_refuses_is_refused() {
     let e = refusal(&event_hubs_destination_config("", ""));
     assert!(e.contains("names no namespace"), "{e}");
-    let e = refusal(&event_hubs_destination_config("sb://acme.servicebus.windows.net/", ""));
-    assert!(e.contains("without a scheme or a path"), "{e}");
-    let e = refusal(&event_hubs_destination_config("me@acme", ""));
-    assert!(e.contains("without a scheme or a path"), "{e}");
+    for namespace in [
+        "sb://acme.servicebus.windows.net/",
+        "me@acme",
+        "acme:kafka",
+        "acme?logs",
+    ] {
+        let e = refusal(&event_hubs_destination_config(namespace, ""));
+        assert!(e.contains("without a scheme or a path"), "{namespace}: {e}");
+    }
     let e = refusal(&event_hubs_destination_config("acme", "").replace(r#""alerts""#, r#"" ""#));
     assert!(e.contains("no default event hub"), "{e}");
     let e = refusal(&event_hubs_destination_config("acme", "").replace("EVENTHUBS_CONNECTION_STRING", " "));
