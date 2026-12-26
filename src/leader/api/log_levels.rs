@@ -1,6 +1,8 @@
 //! The log levels the leader and its workers write at, as an administrator sets them.
 
-use crate::heartbeat::LogLevels;
+use crate::config_file::NoUnknownKeys;
+use crate::heartbeat::{LevelOverride, LogLevels};
+use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::log_levels::refused;
 use crate::leader::store::{Actor, StoredSettings};
@@ -8,14 +10,63 @@ use crate::leader::{AppState, run_store};
 use axum::Json;
 use axum::extract::State;
 
+pub(crate) fn routes() -> Routes<AppState> {
+    Routes::new().route(
+        "/api/settings/log-levels",
+        Methods::new()
+            .get(
+                "Read the log levels of the leader and the workers",
+                "If `default` is left out, each process keeps the level it started with. \
+                 `classes`, `services` and `labels` list what an override can name and the \
+                 levels it can set.",
+                get_settings,
+            )
+            .put(
+                "Set the log levels of the leader and the workers",
+                "This replaces every level and override. Each override sets the `level` of a \
+                 `class`, of one `type` in a `class`, or of a `service`. Choose them from `GET \
+                 /api/settings/log-levels`. The leader uses the new levels at once, and each \
+                 worker from its next heartbeat.",
+                put_settings,
+            ),
+    )
+}
+
 /// The levels, and what they may name.
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LogLevelsAnswer {
     levels: Option<LogLevels>,
     classes: &'static [&'static str],
     services: Vec<&'static str>,
     labels: &'static [&'static str],
+}
+
+/// The levels as a request sends them, where an unknown field is refused. They are a type of their own because
+/// [`LogLevels`] also reaches the workers, whose build can be older and must take a field it does not know.
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PutLogLevels {
+    default: Option<String>,
+    #[serde(default)]
+    overrides: Vec<PutOverride>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+struct PutOverride {
+    #[serde(flatten)]
+    level: LevelOverride,
+    #[serde(flatten)]
+    _unknown: NoUnknownKeys,
+}
+
+impl From<PutLogLevels> for LogLevels {
+    fn from(put: PutLogLevels) -> LogLevels {
+        LogLevels {
+            default: put.default,
+            overrides: put.overrides.into_iter().map(|each| each.level).collect(),
+        }
+    }
 }
 
 fn answer(levels: Result<LogLevels, Refusal>) -> Envelope<LogLevelsAnswer> {
@@ -31,7 +82,7 @@ fn answer(levels: Result<LogLevels, Refusal>) -> Envelope<LogLevelsAnswer> {
 }
 
 /// `GET /api/settings/log-levels`.
-pub(crate) async fn get_settings(State(state): State<AppState>) -> Envelope<LogLevelsAnswer> {
+async fn get_settings(State(state): State<AppState>) -> Envelope<LogLevelsAnswer> {
     answer(run_store(state.store, LogLevels::read).await.map_err(Refusal::from))
 }
 
@@ -42,8 +93,9 @@ pub(crate) async fn get_settings(State(state): State<AppState>) -> Envelope<LogL
 pub(crate) async fn put_settings(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
-    Json(levels): Json<LogLevels>,
+    Json(put): Json<PutLogLevels>,
 ) -> Envelope<LogLevelsAnswer> {
+    let levels = LogLevels::from(put);
     if let Some(why) = refused(&levels) {
         return answer(Err(Refusal::invalid(why)));
     }

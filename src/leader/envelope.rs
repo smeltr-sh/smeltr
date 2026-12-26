@@ -79,7 +79,7 @@ impl<T: Default> Envelope<T> {
 }
 
 /// What a settings page reads and saves: its settings, or none when they could not be read.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 pub struct Settings<T> {
     pub settings: Option<T>,
 }

@@ -1,5 +1,6 @@
 //! Secrets: storing, verifying, pointing a credential at a secret and forgetting a version, and the key that seals them.
 
+use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::certificates::{RENEW_NOW, served_entries, served_names};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::secrets::{SecretOut, not_a_certificate, point_secret_references, store_value, users_of};
@@ -12,12 +13,117 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 
-#[derive(serde::Deserialize)]
+pub(crate) fn routes() -> Routes<AppState> {
+    Routes::new()
+        .route(
+            "/api/secrets",
+            Methods::new()
+                .get(
+                    "List the secrets, their versions and where each is used",
+                    "The answer never has a secret's value. For a `leader-stored` secret, \
+                     `deployed` lists each worker group that runs it, with the version it runs. For \
+                     a `worker-local` secret, `deployed` is always empty. If a version's `usable` \
+                     is false, the leader cannot read its value, and you must store the value again \
+                     as a new version. Certificates are listed in `GET /api/certificates`.",
+                    list_secrets,
+                )
+                .post(
+                    "Create a secret",
+                    "Set `custody` to `leader-stored` to give the leader the value, and send it as \
+                     `value`. Set it to `worker-local` to keep the value in each worker's \
+                     environment, and leave out `value`. You cannot change `custody` later.",
+                    create_secret,
+                ),
+        )
+        .route(
+            "/api/secrets/{name}",
+            Methods::new().delete(
+                "Delete a secret or a certificate",
+                "You cannot undo this. Before you delete a `worker-local` secret, check that \
+                     nothing uses it, because the leader does not check. For a `leader-stored` \
+                     secret or a certificate, the request is refused with 409 while main or a \
+                     deployed worker group uses it, or while the leader serves it. The leader's own \
+                     certificate, `leader`, can never be deleted.",
+                delete_secret,
+            ),
+        )
+        .route(
+            "/api/secrets/{name}/versions",
+            Methods::new().post(
+                "Store a new value for a secret",
+                "Only leader-stored secrets take a value here. The new value is a new version. \
+                 Sources and destinations keep the version they name until you move them with \
+                 `POST /api/secrets/{name}/references`. The leader keeps the 5 newest versions, \
+                 or as specified by `SMELTR_LEADER_SECRET_VERSIONS`, and each version that is \
+                 still in use.",
+                store_secret_value,
+            ),
+        )
+        .route(
+            "/api/secrets/{name}/versions/{version}",
+            Methods::new().delete(
+                "Delete one version of a secret",
+                "Use this after a value has leaked. You cannot undo it. First move every use \
+                 to another version and deploy that change. The request is refused with 409 \
+                 while main or a deployed worker group uses the version, or while the leader \
+                 serves it.",
+                forget_secret_version,
+            ),
+        )
+        .route(
+            "/api/secrets/{name}/verify",
+            Methods::new().post(
+                "Check whether a value is the one that a secret has",
+                "`matches` is also false if the secret does not have that version. You can \
+                 check each secret 5 times a minute. After that, the request is refused with \
+                 429.",
+                verify_secret,
+            ),
+        )
+        .route(
+            "/api/secrets/{name}/references",
+            Methods::new().post(
+                "Move every use of a secret to one version",
+                "This saves the change to `branch` and opens it for review. If the branch \
+                 does not exist, it is created. `branch` cannot be main. If `commit` is null, \
+                 every use already has that version, and nothing was saved. Otherwise, deploy \
+                 the change with `POST /api/branches/{name}/deploy`.",
+                point_secret,
+            ),
+        )
+        .route(
+            "/api/settings/encryption-key",
+            Methods::new().get(
+                "Check the key that encrypts the stored secrets",
+                "`state` is `held` if the key works. It is `absent` if nothing is encrypted \
+                 yet, so there is no key. It is `missing` if the key file is gone, and \
+                 `mismatched` if the key file is not the one that encrypted the secrets.\n\n\
+                 If `state` is `missing` or `mismatched`, put the right key file back at `path` \
+                 and restart the leader. `unopenable` lists each value that the key cannot \
+                 decrypt.",
+                encryption_key,
+            ),
+        )
+        .route(
+            "/api/settings/encryption-key/regenerate",
+            Methods::new().post(
+                "Replace a lost encryption key",
+                "Try to restore the key file from a backup first. After this, re-enter every \
+                 value in `unopenable`, because the new key cannot decrypt them. For secrets, \
+                 this stores a new version; update their references using `POST \
+                 /api/secrets/{name}/references` and deploy. The request is refused with 409 \
+                 unless `state` in `GET /api/settings/encryption-key` is `missing` or \
+                 `mismatched`.",
+                regenerate_encryption_key,
+            ),
+        )
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct CreateSecretRequest {
     name: String,
-    /// `"worker-local"` or `"leader-stored"`.
-    custody: String,
+    custody: store::Custody,
     #[serde(default)]
     description: String,
     /// Required for leader-stored custody, refused for worker-local.
@@ -25,13 +131,13 @@ pub(crate) struct CreateSecretRequest {
     value: Option<String>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SecretValueRequest {
     value: String,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct VerifySecretRequest {
     /// Which version to ask about. An admin checking whether a credential needs rotating usually means the one the
@@ -40,12 +146,12 @@ pub(crate) struct VerifySecretRequest {
     candidate: String,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct VerifySecretResponse {
     matches: bool,
 }
 
-pub(crate) async fn list_secrets(State(state): State<AppState>) -> Result<Envelope<SecretList>, Refusal> {
+async fn list_secrets(State(state): State<AppState>) -> Result<Envelope<SecretList>, Refusal> {
     let data_dir = state.data_dir.clone();
     let entitlements = state.entitlements.clone();
     let running = running_deployments(&state).await;
@@ -70,7 +176,7 @@ pub(crate) async fn list_secrets(State(state): State<AppState>) -> Result<Envelo
     }))
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct SecretList {
     secrets: Vec<SecretOut>,
 }
@@ -81,14 +187,14 @@ pub(crate) async fn create_secret(
     Json(req): Json<CreateSecretRequest>,
 ) -> Envelope {
     let event = accounts::event_for(&asked_by(actor), "secret-create", &req.name, "ok");
-    let Some(custody) = store::Custody::parse(&req.custody) else {
-        return Envelope::refused(Refusal::invalid(format!(
-            "custody {:?} is neither \"worker-local\" nor \"leader-stored\"",
-            req.custody
-        )));
-    };
     let result = run_store(state.store, move |s| {
-        s.create_secret(&req.name, custody, &req.description, req.value.as_deref(), Some(&event))
+        s.create_secret(
+            &req.name,
+            req.custody,
+            &req.description,
+            req.value.as_deref(),
+            Some(&event),
+        )
     })
     .await;
     match result {
@@ -98,7 +204,7 @@ pub(crate) async fn create_secret(
 }
 
 /// Where the secrets encryption key stands, as the Secrets page shows it.
-#[derive(serde::Serialize, Default)]
+#[derive(serde::Serialize, Default, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct EncryptionKeyOut {
     /// `absent`, `held`, `missing` or `mismatched` (`store::KeyState`).
@@ -110,7 +216,7 @@ pub(crate) struct EncryptionKeyOut {
     unopenable: Vec<UnopenableOut>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct UnopenableOut {
     /// `secret`, `certificate` or `setting`.
@@ -159,7 +265,7 @@ impl EncryptionKeyOut {
     }
 }
 
-pub(crate) async fn encryption_key(State(state): State<AppState>) -> Envelope<EncryptionKeyOut> {
+async fn encryption_key(State(state): State<AppState>) -> Envelope<EncryptionKeyOut> {
     run_store(state.store, |s| {
         Ok(EncryptionKeyOut::new(
             s.key_standing()?,
@@ -294,7 +400,7 @@ pub(crate) async fn verify_secret(
     Ok(Envelope::ok(VerifySecretResponse { matches }))
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PointSecretRequest {
     /// Which version every reference should name. Any the leader holds -- naming an older one is how a credential
@@ -304,7 +410,7 @@ pub(crate) struct PointSecretRequest {
     pub(crate) branch: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PointedSecret {
     pub(crate) commit: Option<String>,
