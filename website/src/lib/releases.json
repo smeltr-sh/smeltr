@@ -447,6 +447,10 @@
           {
             "text": "If a receiver must not lose records in a long outage, enable `answerAfterDelivery`. When a destination on a worker needs memory, Smeltr can now free the memory of records waiting for another destination that has stopped taking records or keeps refusing them. The destination that needs it keeps delivering. Before, it could wait until the outage ended. Smeltr reads the freed records again, or their sender sends them again, so some can arrive twice. Records that nothing can send again are lost, such as those from a syslog receiver or a receiver with `answerAfterDelivery` off. Smeltr logs an error and counts them in `smeltr_source_dropped_total`.",
             "prs": [1898]
+          },
+          {
+            "text": "Iceberg and Delta tables can now show what each column means. If the pipeline that writes a table produces a schema, Smeltr adds the schema's field descriptions to the table as column comments. It does this when it opens the table, if evolve schema is on, which is the default. So tables that you already have get comments after the upgrade too. Smeltr never changes a comment that a column already has.",
+            "prs": [2057]
           }
         ]
       },

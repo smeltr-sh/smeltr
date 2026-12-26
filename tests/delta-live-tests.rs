@@ -18,7 +18,7 @@ use smeltr::io::parquet::Columns;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     AccessKey, AwsSignIn, Compression, DeltaDestinationConfig, DeltaTable, DestinationKind, S3Access, SecretRef,
-    TableChanges,
+    TableChanges, WrittenRecord,
 };
 use smeltr::io::{Destination, OwnedRecord};
 use smeltr::plan::compile::Plan;
@@ -43,8 +43,8 @@ fn stored(name: &str) -> SecretRef {
     }
 }
 
-/// A destination writing `plan`'s record to the table at `root` in the bucket at `s3`.
-fn s3_table(s3: &str, root: &str, partition_by: &[&str], plan: &Plan) -> Box<dyn Destination> {
+/// A destination writing `written` to the table at `root` in the bucket at `s3`.
+fn s3_table(s3: &str, root: &str, partition_by: &[&str], written: impl Into<WrittenRecord>) -> Box<dyn Destination> {
     let config = DeltaDestinationConfig {
         other_keys: Default::default(),
         changes: TableChanges::ALL,
@@ -75,7 +75,7 @@ fn s3_table(s3: &str, root: &str, partition_by: &[&str], plan: &Plan) -> Box<dyn
         ("key".to_string(), 1, "test".to_string()),
     ]);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
-    let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), harness::record(plan))]);
+    let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), written.into())]);
     smeltr::io::build_destination(
         &crate::harness::destination(DestinationKind::Delta(config)),
         &crate::harness::queue_account(),
@@ -161,7 +161,7 @@ fn live_rows_are_committed_to_a_delta_log_it_creates() {
             0,
             "host: str; n: i64; Object.assign($, json(_raw));",
         )]);
-        let build = || s3_table(s3, &root, &["host"], &plan);
+        let build = || s3_table(s3, &root, &["host"], harness::record(&plan));
         let mut d = build();
         let rows = |texts: &[&str]| rows(&plan, texts);
         deliver(
@@ -341,7 +341,7 @@ fn write_through_unity(location: String, endpoint: &str, vended: serde_json::Val
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([("client-secret".to_string(), 1, "s3cr3t".to_string())]);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
-    let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record)]);
+    let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record.into())]);
     let mut d = smeltr::io::build_destination(
         &crate::harness::destination(DestinationKind::Delta(config)),
         &crate::harness::queue_account(),
@@ -483,7 +483,7 @@ fn live_rows_naming_unity_catalog_tables_are_each_written_to_their_own() {
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([("client-secret".to_string(), 1, "s3cr3t".to_string())]);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
-    let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record)]);
+    let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record.into())]);
     let d = smeltr::io::build_destination(
         &crate::harness::destination(DestinationKind::Delta(config)),
         &crate::harness::queue_account(),
@@ -550,6 +550,33 @@ fn live_rows_naming_unity_catalog_tables_are_each_written_to_their_own() {
         keys(&s3, &format!("{root}_gone")).is_empty(),
         "nothing of a table Unity Catalog does not hold"
     );
+}
+
+/// Trino shows the descriptions in a pipeline's schemas as the comments of the table's columns.
+#[test]
+fn live_trino_shows_the_descriptions_of_a_tables_fields_as_comments() {
+    let name = "live_trino_shows_the_descriptions_of_a_tables_fields_as_comments";
+    let (Some(trino), Some(s3)) = (live::trino(name), live::seaweedfs(name)) else {
+        return;
+    };
+    live::bucket(&s3, BUCKET);
+    let table = unique("described");
+    let body = r#"host: str; own: str; Object.assign($, json(_raw));"#;
+    let plan = harness::compile_ok(vec![harness::code(0, body)]);
+    let written = harness::described(&plan, &[("host", "The machine's name.")]);
+    let mut d = s3_table(&s3, &table, &[], written);
+    deliver(d.as_mut(), 1, rows(&plan, &[r#"{"host":"a","own":"b"}"#]));
+    let query = |sql: &str| live::trino_query(&trino, sql).unwrap_or_else(|e| panic!("Trino: {e}"));
+    query("CREATE SCHEMA IF NOT EXISTS delta.described");
+    query(&format!(
+        "CALL delta.system.register_table(schema_name => 'described', table_name => '{table}', \
+         table_location => 's3://{BUCKET}/{table}')"
+    ));
+    let comments = live::trino_comments(&trino, &format!("delta.described.{table}"));
+    assert_eq!(comments["host"], "The machine's name.");
+    assert_eq!(comments["own"], "");
+    let counted = query(&format!("SELECT count(*) FROM delta.described.{table}"));
+    assert_eq!(counted[0][0], 1);
 }
 
 /// Another writer's changes, as a source that reads the table meanwhile sends them. Without row tracking, an update
@@ -647,7 +674,7 @@ fn live_twenty_workers_create_a_table_change_it_and_commit_at_once() {
                 )])
             };
             let (narrow, wide) = (plan("n: i64;"), plan("n: i64; host: str;"));
-            let open = |plan: &Plan| s3_table(s3, &root, &[], plan);
+            let open = |plan: &Plan| s3_table(s3, &root, &[], harness::record(plan));
 
             let first = harness::at_once(0..20, |_| open(&narrow));
             let first = harness::at_once(first, |mut d| {
@@ -691,12 +718,12 @@ fn live_twenty_workers_each_add_a_column_at_once() {
             )])
         };
         let first = plan("n: i64;");
-        let mut d = s3_table(s3, &root, &[], &first);
+        let mut d = s3_table(s3, &root, &[], harness::record(&first));
         deliver(d.as_mut(), 1, rows(&first, &[r#"{"n":1}"#]));
 
         let plans: Vec<Plan> = (0..20).map(|i| plan(&format!("n: i64; c{i}: str;"))).collect();
         harness::at_once(plans, |plan| {
-            let d = s3_table(s3, &root, &[], &plan);
+            let d = s3_table(s3, &root, &[], harness::record(&plan));
             d.prepare(&rows(&plan, &[r#"{"n":2}"#])).expect("its column added");
         });
 

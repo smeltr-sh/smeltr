@@ -669,6 +669,32 @@ pub(crate) fn takes_leaf(t: &DataType, own: impl FnOnce(&DataType) -> bool, narr
         && (own(t) || narrow.is_some_and(|to| crate::io::parquet::narrows(t, &to)))
 }
 
+/// The most bytes a column's comment has: AWS Glue takes no more
+/// (https://docs.aws.amazon.com/glue/latest/dg/aws-glue-api-catalog-tables.html).
+const COMMENT_BYTES: usize = 255;
+
+/// The comment for the column at `path`: the description `schemas` give its field, on one line and at most
+/// `COMMENT_BYTES` long. None when they give none.
+pub(crate) fn comment(schemas: &[Arc<crate::schema::Schema>], path: &str) -> Option<String> {
+    let words: Vec<&str> = crate::schema::description(schemas, path)?.split_whitespace().collect();
+    let mut text = words.join(" ");
+    text.truncate(text.floor_char_boundary(COMMENT_BYTES));
+    Some(text)
+}
+
+/// Logs whether `destination` gave `table`'s columns comments. Records are written with or without them.
+pub(crate) fn log_commented(destination: &str, table: &str, commented: Result<bool, String>) {
+    match commented {
+        Ok(true) => {
+            tracing::info!(name: "column_comments_added", target: "destinations", destination, table, "a table's columns without a comment were given the descriptions in the pipeline's schemas")
+        }
+        Ok(false) => {}
+        Err(why) => {
+            tracing::warn!(name: "column_comments_not_added", target: "destinations", destination, table, error = %why, "a table's columns could not be given comments; the destination tries again when it next opens the table")
+        }
+    }
+}
+
 /// Why compile refuses a table destination whose routes writing its default table write different records.
 pub(crate) const MIXED_RECORDS: &str = "the routes writing here write different records, and a table has one schema";
 

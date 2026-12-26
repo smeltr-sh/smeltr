@@ -852,8 +852,9 @@
     <code>autoCreate</code> off, the destination refuses to start until the table exists. With
     <code>evolveSchema</code> off, it never changes the table's columns: it refuses to start while
     the record has a field the table lacks, and under <code>otherKeys</code> <code>each</code> it
-    refuses a row whose key the table has no column for. Each field is written as the Delta type of
-    its
+    refuses a row whose key the table has no column for. With it on, columns without a comment get
+    one from the <a href="/docs/schemas#comments">field descriptions in your schemas</a>. Each field
+    is written as the Delta type of its
     <a href="/docs/code-reference#types">record type</a>:
   </p>
   <div class="table-scroll">

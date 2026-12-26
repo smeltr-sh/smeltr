@@ -12,6 +12,7 @@
     { id: 'otlp', title: 'Make one from an OpenTelemetry signal' },
     { id: 'csv', title: 'Read a CSV of fields' },
     { id: 'produces', title: 'Hold a pipeline to a schema' },
+    { id: 'comments', title: 'Show descriptions in your tables' },
     { id: 'fields', title: "Fill in a schema's fields" },
     { id: 'findings', title: 'Read the findings' },
     { id: 'export', title: 'Export an Elasticsearch mapping' },
@@ -199,6 +200,37 @@
     caption="The pipeline produces Login. Its rows lack activity_id, which Login requires."
   />
 
+  <h2 id="comments">Show descriptions in your tables</h2>
+  <p>
+    Describe a field in a schema, and add the schema to the pipeline that writes the table. Smeltr
+    then makes the description the comment of that column in an Iceberg or Delta table.
+  </p>
+  <ul>
+    <li>
+      Keep <code>evolveSchema</code> on in the destination. With it off, Smeltr adds no comments.
+    </li>
+    <li>
+      To change a comment that a column already has, use your query engine. Smeltr never changes it,
+      even if you edit the description in the schema.
+    </li>
+    <li>
+      To have Smeltr write the new description, clear the comment in your query engine. Smeltr fills
+      it in the next time it opens the table, such as after a worker restarts.
+    </li>
+    <li>
+      To leave a column without a comment, remove its field's description from every schema the
+      pipeline produces. Then clear the comment.
+    </li>
+    <li>
+      If two of the pipeline's schemas describe one field, the column gets the description from the
+      schema listed first in the <strong>Produces</strong> bar.
+    </li>
+    <li>
+      If several pipelines write one table, empty comments get their descriptions from the pipeline
+      that sends the first record after Smeltr opens the table.
+    </li>
+    <li>Smeltr cuts a description to 255 bytes.</li>
+  </ul>
   <h2 id="fields">Fill in a schema's fields</h2>
   <p>
     While you build the pipeline, its name boxes offer the fields of the schemas it produces. Type

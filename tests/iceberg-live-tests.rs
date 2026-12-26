@@ -24,13 +24,14 @@ use smeltr::io::parquet::Columns;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     CatalogSignIn, Compression, DestinationKind, IcebergDestinationConfig, IcebergTable, SecretRef, TableChanges,
+    WrittenRecord,
 };
 use smeltr::io::{Destination, ListedColumns, OwnedRecord};
 use smeltr::plan::compile::Plan;
 
 use live::{POLARIS_BUCKET as BUCKET, Polaris};
 
-/// A destination writing `plan`'s record to `table` of `namespace`, signed in to Polaris as `principal`, a client id and
+/// A destination writing `written` to `table` of `namespace`, signed in to Polaris as `principal`, a client id and
 /// secret. Its files are written with the credentials Polaris vends.
 fn open(
     polaris: &Polaris,
@@ -39,7 +40,7 @@ fn open(
     table: &str,
     partition_by: &[&str],
     format_version: u8,
-    plan: &Plan,
+    written: impl Into<WrittenRecord>,
 ) -> Box<dyn Destination> {
     let (client_id, secret) = principal;
     let config = IcebergDestinationConfig {
@@ -74,7 +75,7 @@ fn open(
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([("secret".to_string(), 1, secret)]);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
-    let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), harness::record(plan))]);
+    let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), written.into())]);
     smeltr::io::build_destination(
         &crate::harness::destination(DestinationKind::Iceberg(config)),
         &crate::harness::queue_account(),
@@ -174,7 +175,15 @@ fn live_rows_are_committed_as_snapshots_of_a_table_it_creates() {
         "host: str; n: i64; Object.assign($, json(_raw));",
     )]);
     let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
-    let mut d = open(&polaris, writer, &namespace, "access", &["host"], 2, &plan);
+    let mut d = open(
+        &polaris,
+        writer,
+        &namespace,
+        "access",
+        &["host"],
+        2,
+        harness::record(&plan),
+    );
     deliver(
         d.as_mut(),
         1,
@@ -242,6 +251,31 @@ fn live_rows_are_committed_as_snapshots_of_a_table_it_creates() {
     assert_eq!(named, keys);
 }
 
+/// Trino shows the descriptions in a pipeline's schemas as the comments of the table's columns.
+#[test]
+fn live_trino_shows_the_descriptions_of_a_tables_fields_as_comments() {
+    let name = "live_trino_shows_the_descriptions_of_a_tables_fields_as_comments";
+    let (Some(polaris), Some(trino)) = (live::polaris(name), live::trino(name)) else {
+        return;
+    };
+    let namespace = harness::unique("smeltr");
+    polaris.make_namespace(std::slice::from_ref(&namespace));
+    let body = r#"host: str; own: str; Object.assign($, json(_raw));"#;
+    let plan = harness::compile_ok(vec![harness::code(0, body)]);
+    let written = harness::described(&plan, &[("host", "The machine's name.")]);
+    let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
+    let mut d = open(&polaris, writer, &namespace, "described", &[], 2, written);
+    deliver(d.as_mut(), 1, rows(&plan, &[r#"{"host":"a","own":"b"}"#]));
+    let comments = live::trino_comments(&trino, &format!("iceberg.\"{namespace}\".described"));
+    assert_eq!(comments["host"], "The machine's name.");
+    assert_eq!(comments["own"], "");
+    let counted = live::trino_query(
+        &trino,
+        &format!("SELECT count(*) FROM iceberg.\"{namespace}\".described"),
+    );
+    assert_eq!(counted.unwrap()[0][0], 1);
+}
+
 /// A table created at format version 3 holds a variant as Iceberg's, which Trino reads, and its rows have row ids.
 #[test]
 fn live_a_table_it_creates_at_format_version_3_holds_a_variant_that_trino_reads() {
@@ -256,7 +290,7 @@ fn live_a_table_it_creates_at_format_version_3_holds_a_variant_that_trino_reads(
         "n: i64; doc: variant; Object.assign($, json(_raw));",
     )]);
     let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
-    let mut d = open(&polaris, writer, &namespace, "v3", &[], 3, &plan);
+    let mut d = open(&polaris, writer, &namespace, "v3", &[], 3, harness::record(&plan));
     let texts = [
         r#"{"n":1,"doc":{"user":"ada","tries":2}}"#,
         r#"{"n":2,"doc":{"user":"bob"}}"#,
@@ -290,7 +324,7 @@ fn live_a_table_carries_the_bloom_filters_its_rows_name() {
         "host: str; source: {ip: str}; Object.assign($, json(_raw));",
     )]);
     let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
-    let mut d = open(&polaris, writer, &namespace, "searched", &[], 2, &plan);
+    let mut d = open(&polaris, writer, &namespace, "searched", &[], 2, harness::record(&plan));
     let mut batch = |batch: u64, filters: &[&str], text: &str| {
         let mut rows = rows(&plan, &[text]);
         rows[0].listed = Some(Arc::new(ListedColumns {
@@ -361,7 +395,7 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
         "n: i64; ratio: f64; day: datetime; at: datetime; Object.assign($, json(_raw));",
     )]);
     let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
-    let d = open(&polaris, writer, &namespace, "narrow", &[], 2, &plan);
+    let d = open(&polaris, writer, &namespace, "narrow", &[], 2, harness::record(&plan));
 
     let texts = [
         r#"{"n":7,"ratio":0.1,"day":"2026-10-30T23:59:59Z","at":"2026-10-30T01:02:03.000004Z"}"#,
@@ -463,7 +497,7 @@ fn live_a_table_it_may_not_create_is_written_once_it_may() {
     let plan = harness::compile_ok(vec![harness::code(0, "n: i64; Object.assign($, json(_raw));")]);
     let [create, others @ ..] = live::POLARIS_WRITER;
     let writer = polaris.principal(&namespace, &others);
-    let d = open(&polaris, writer, &namespace, "t", &[], 2, &plan);
+    let d = open(&polaris, writer, &namespace, "t", &[], 2, harness::record(&plan));
 
     let rows = rows(&plan, &[r#"{"n":1}"#]);
     let refused = harness::fake::hand_over(&*d, 1, &rows).expect("answered");
@@ -521,7 +555,7 @@ fn live_each_commit_counts_its_distinct_values_where_trino_reads_and_adds_to_the
         "host: str; n: i64; Object.assign($, json(_raw));",
     )]);
     let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
-    let mut d = open(&polaris, writer, &namespace, "counted", &[], 2, &plan);
+    let mut d = open(&polaris, writer, &namespace, "counted", &[], 2, harness::record(&plan));
     let table = format!("iceberg.\"{namespace}\".counted");
 
     let first = [
@@ -567,7 +601,15 @@ fn live_statistics_trino_recomputes_between_two_commits_are_counted_by_the_next(
     polaris.make_namespace(std::slice::from_ref(&namespace));
     let plan = harness::compile_ok(vec![harness::code(0, "n: i64; Object.assign($, json(_raw));")]);
     let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
-    let mut d = open(&polaris, writer, &namespace, "recounted", &[], 2, &plan);
+    let mut d = open(
+        &polaris,
+        writer,
+        &namespace,
+        "recounted",
+        &[],
+        2,
+        harness::record(&plan),
+    );
     let table = format!("iceberg.\"{namespace}\".recounted");
     let count = || distinct(&trino, &table, &["n"]);
 
@@ -614,7 +656,15 @@ fn live_statistics_trino_recomputes_while_the_destination_commits_join_the_count
         "host: str; n: i64; Object.assign($, json(_raw));",
     )]);
     let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
-    let mut d = open(&polaris, writer, &namespace, "recomputed", &[], 2, &plan);
+    let mut d = open(
+        &polaris,
+        writer,
+        &namespace,
+        "recomputed",
+        &[],
+        2,
+        harness::record(&plan),
+    );
     let table = format!("iceberg.\"{namespace}\".recomputed");
     let row = |n: u64| format!(r#"{{"host":"smeltr","n":{n}}}"#);
     let mut batch = 0..;
@@ -684,7 +734,15 @@ fn live_a_table_trino_gave_a_sort_order_is_written_and_compacted_in_it() {
             "host: str; n: i64; Object.assign($, json(_raw));",
         )]);
         let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
-        let mut d = open(&polaris, writer, &namespace, "in_order", &[], format_version, &plan);
+        let mut d = open(
+            &polaris,
+            writer,
+            &namespace,
+            "in_order",
+            &[],
+            format_version,
+            harness::record(&plan),
+        );
         // Rows by host, each of `n` or null, in no order.
         let mut held: Vec<(String, Option<i64>)> = Vec::new();
         for batch in 0..4i64 {
@@ -887,7 +945,17 @@ fn live_twenty_workers_create_a_table_change_it_and_commit_at_once() {
         )])
     };
     let (narrow, wide) = (plan("n: i64;"), plan("n: i64; host: str;"));
-    let open = |plan: &Plan| open(&polaris, writer.clone(), &namespace, "shared", &[], 2, plan);
+    let open = |plan: &Plan| {
+        open(
+            &polaris,
+            writer.clone(),
+            &namespace,
+            "shared",
+            &[],
+            2,
+            harness::record(plan),
+        )
+    };
 
     let first = harness::at_once(0..20, |_| open(&narrow));
     let first = harness::at_once(first, |mut d| {
@@ -924,7 +992,17 @@ fn live_twenty_workers_each_add_a_column_at_once() {
             &format!("{fields} Object.assign($, json(_raw));"),
         )])
     };
-    let open = |plan: &Plan| open(&polaris, writer.clone(), &namespace, "columns", &[], 2, plan);
+    let open = |plan: &Plan| {
+        open(
+            &polaris,
+            writer.clone(),
+            &namespace,
+            "columns",
+            &[],
+            2,
+            harness::record(plan),
+        )
+    };
     let first = plan("n: i64;");
     deliver(open(&first).as_mut(), 1, rows(&first, &[r#"{"n":1}"#]));
 
@@ -979,7 +1057,15 @@ fn live_a_table_gets_the_sort_order_its_rows_name() {
     let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
     // Each table's batches, with the order each names, and how many files are then of the table's order.
     for (table, first) in [("created", &["source.ip", "host"][..]), ("given", &[])] {
-        let mut d = open(&polaris, writer.clone(), &namespace, table, &[], 2, &plan);
+        let mut d = open(
+            &polaris,
+            writer.clone(),
+            &namespace,
+            table,
+            &[],
+            2,
+            harness::record(&plan),
+        );
         deliver(d.as_mut(), 1, listing(first, &["c", "a", "b"]));
         deliver(d.as_mut(), 2, listing(&["source.ip", "host"], &["f", "d", "e"]));
 

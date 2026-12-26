@@ -802,7 +802,7 @@ fn seed(
     })
     .collect();
     batch.reclaim(&mut env.pool);
-    let records = std::collections::HashMap::from([(smeltr::io::RecordOf::Route(0), harness::record(&plan))]);
+    let records = std::collections::HashMap::from([(smeltr::io::RecordOf::Route(0), harness::record(&plan).into())]);
     let secrets = secrets();
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
     let mut d = smeltr::io::build_destination(

@@ -404,7 +404,8 @@ fn format(
     // Records of one record type share its files.
     let mut types: Vec<&DataType> = Vec::new();
     let mut part_of = HashMap::new();
-    for (&of, record) in records.into_iter().flatten() {
+    for (&of, written) in records.into_iter().flatten() {
+        let record = &written.record;
         let at = types.iter().position(|t| *t == record).unwrap_or_else(|| {
             types.push(record);
             types.len() - 1

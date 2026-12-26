@@ -943,7 +943,8 @@ impl AvroWriter {
             widenings: HashMap::new(),
             ids: HashMap::new(),
         };
-        for (&of, record) in records.into_iter().flatten() {
+        for (&of, written) in records.into_iter().flatten() {
+            let record = &written.record;
             if config.other_keys == OtherKeys::Each {
                 let widening = Widening::new(record, schema_of_widened);
                 let route_widening = RouteWidening {

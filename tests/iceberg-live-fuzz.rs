@@ -678,7 +678,8 @@ fn run(polaris: &Polaris, principal: &(String, String), trino: &str, seed: u64, 
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
     let build = |config: &IcebergDestinationConfig, columns: &[(&str, &str)]| {
         let plan = plan(columns);
-        let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), harness::record(&plan))]);
+        let records =
+            smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), harness::record(&plan).into())]);
         let destination = smeltr::io::build_destination(
             &crate::harness::destination(DestinationKind::Iceberg(config.clone())),
             &crate::harness::queue_account(),

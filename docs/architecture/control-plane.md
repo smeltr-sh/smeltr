@@ -189,6 +189,15 @@ query for a time range can skip the other files. The order decides only which
 files are merged together. A wrong write time can make a query slower, but never
 changes a row.
 
+With `evolve schema` on, smeltr gives the columns of an Iceberg or Delta table
+their comments. When a destination opens a table, each column without a comment,
+nested ones too, takes the description of its field. Of the schemas the route's
+pipeline produces, the first with a description for the field gives it. It is
+cut to one line of 255 bytes, the most AWS Glue takes. Smeltr never changes a
+comment a column has. A comment that someone clears is given again the next time
+a destination opens the table. If a table refuses the comments, records are
+still written.
+
 An Iceberg or Delta table can have a sort order. A destination's `sortOrder` is
 the default for every table it writes. A pipeline can name another, or set an
 empty list for none. Smeltr sets the order on a table it creates. With `evolve
