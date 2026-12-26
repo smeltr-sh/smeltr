@@ -14,8 +14,9 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
+use crate::config_file::NoUnknownKeys;
 use crate::leader::access::{Access, Role, given_by};
-use crate::leader::envelope::Envelope;
+use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::store::{
     AccountChange, AccountError, Actor, AuthSource, NewLocalUser, Store, StoreError, StoredSettings, UserRecord,
 };
@@ -24,6 +25,30 @@ use crate::leader::{accounts, blocking, sessions};
 use crate::leader::api;
 use crate::leader::api::gate::{AccessDto, Auth, refuse, store_unavailable_because};
 use crate::leader::api::key_accounts::KeyDto;
+use crate::leader::api::route_list::{Methods, Routes};
+
+pub(crate) fn routes() -> Routes<Auth> {
+    Routes::new().route(
+        "/api/settings/sessions",
+        Methods::new()
+            .get(
+                "Read how long a session lasts",
+                "A session ends after `idleSeconds` without activity, and after \
+                     `absoluteSeconds` in any case. `minSeconds` and `maxSeconds` are the limits \
+                     for both.",
+                get_session_settings,
+            )
+            .put(
+                "Set how long a session lasts",
+                "A session ends after `idleSeconds` without activity, and after \
+                     `absoluteSeconds` in any case. Set both between the `minSeconds` and \
+                     `maxSeconds` of `GET /api/settings/sessions`. `idleSeconds` cannot be longer \
+                     than `absoluteSeconds`. The new times also apply to sessions that are already \
+                     open. These times do not apply to an account's key.",
+                put_session_settings,
+            ),
+    )
+}
 
 /// An account as the roster shows it. No verifier, no password state beyond whether one must be changed, and
 /// never a key or its hash.
@@ -480,14 +505,14 @@ pub(crate) mod fuzz;
 
 /// The Sessions tab of Admin -> System. Seconds on the wire, because a unit in the value is a second thing to
 /// parse; the form converts to the minutes and hours a person thinks in.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct SessionSettingsDto {
+struct SessionSettingsDto {
     #[serde(flatten)]
-    pub lifetimes: sessions::Lifetimes,
+    lifetimes: sessions::Lifetimes,
     /// What the form may offer, so the bounds live in one place rather than being restated in the GUI and drifting.
-    pub min_seconds: u64,
-    pub max_seconds: u64,
+    min_seconds: u64,
+    max_seconds: u64,
 }
 
 impl From<sessions::Lifetimes> for SessionSettingsDto {
@@ -501,20 +526,26 @@ impl From<sessions::Lifetimes> for SessionSettingsDto {
 }
 
 /// `GET /api/settings/sessions`: the deadlines in force.
-pub async fn get_session_settings(State(auth): State<Auth>) -> Response {
-    Envelope::ok(SessionSettingsDto::from(auth.sessions.lifetimes())).into_response()
+async fn get_session_settings(State(auth): State<Auth>) -> Envelope<SessionSettingsDto> {
+    Envelope::ok(auth.sessions.lifetimes().into())
+}
+
+/// The lifetimes as a request sends them, where an unknown field is refused.
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct PutSessionSettings {
+    #[serde(flatten)]
+    lifetimes: sessions::Lifetimes,
+    #[serde(flatten)]
+    _unknown: NoUnknownKeys,
 }
 
 /// `PUT /api/settings/sessions`.
-pub async fn put_session_settings(
+async fn put_session_settings(
     State(auth): State<Auth>,
     actor: axum::Extension<Actor>,
-    Json(request): Json<sessions::Lifetimes>,
-) -> Response {
-    let lifetimes = match sessions::Lifetimes::new(request.idle, request.absolute) {
-        Ok(lifetimes) => lifetimes,
-        Err(e) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, &e),
-    };
+    Json(PutSessionSettings { lifetimes, .. }): Json<PutSessionSettings>,
+) -> Result<Envelope<SessionSettingsDto>, Refusal> {
+    let lifetimes = sessions::Lifetimes::new(lifetimes.idle, lifetimes.absolute).map_err(Refusal::invalid)?;
 
     // One writer at a time, across the durable write and the in-memory install together. SQLite serializes the
     // two commits on its own, but the tasks awaiting them can resume in the other order -- so the leader would
@@ -535,11 +566,11 @@ pub async fn put_session_settings(
         ),
     );
     let store = auth.store.clone();
-    if let Err(e) = blocking(move || store.put_settings(&[lifetimes.entry()], Some(&event))).await {
-        return refuse(StatusCode::SERVICE_UNAVAILABLE, &e.to_string());
-    }
+    blocking(move || store.put_settings(&[lifetimes.entry()], Some(&event)))
+        .await
+        .map_err(|e| Refusal::unavailable(e.to_string()))?;
     auth.sessions.set_lifetimes(lifetimes);
-    Envelope::ok(SessionSettingsDto::from(lifetimes)).into_response()
+    Ok(Envelope::ok(lifetimes.into()))
 }
 
 #[cfg(test)]

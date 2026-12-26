@@ -231,36 +231,26 @@
   {
     "group": "admin",
     "method": "GET",
-    "path": "/api/certificates",
-    "summary": "List available certificates and their uses",
-    "access": "Viewer in at least one area"
+    "path": "/api/certificates"
   },
   {
     "group": "admin",
     "method": "POST",
     "path": "/api/certificates",
-    "summary": "Register a supplied certificate or issue one locally",
-    "access": "Administrator",
     "body": {
       "kind": "issued",
       "name": "collector",
       "names": ["collector.example.org"]
-    },
-    "note": "For kind supplied, replace names with certificate and privateKey PEM strings. For issued certificates, names lists DNS names and IP addresses.",
-    "schema": "kind: string, name: string, names: array, description?: string, validityDays?: integer, keyType?: string"
+    }
   },
   {
     "group": "admin",
     "method": "PUT",
     "path": "/api/certificates/{name}",
-    "summary": "Replace a named certificate and its private key",
-    "access": "Administrator",
     "body": {
       "certificate": "CERTIFICATE_PEM",
       "privateKey": "KEY_PEM"
-    },
-    "note": "Send the PEM chain with the matching private key. description is optional.",
-    "schema": "certificate: string, privateKey: string, description?: string"
+    }
   },
   {
     "group": "admin",
@@ -315,16 +305,12 @@
   {
     "group": "admin",
     "method": "GET",
-    "path": "/api/settings/agent",
-    "summary": "Read the agent provider and model settings",
-    "access": "Administrator"
+    "path": "/api/settings/agent"
   },
   {
     "group": "admin",
     "method": "PUT",
     "path": "/api/settings/agent",
-    "summary": "Configure the agent provider and default model",
-    "access": "Administrator",
     "body": {
       "enabled": true,
       "provider": "anthropic",
@@ -332,9 +318,7 @@
       "model": "claude-opus-5-5",
       "apiKey": "REDACTED",
       "sites": ["docs.example.com"]
-    },
-    "note": "Send apiKey the first time you turn agents on, and when you change the provider or endpoint. Otherwise omit it to keep the stored key. Omit keepDays, contextTokens, instructions or sites to keep the stored value. The instructions field, at most 16 KiB, is what every person's agent follows. The sites field lists the sites whose pages agents may read, such as docs.example.com. An agent cannot send either field. When agents are on and the endpoint reports the model's context size, the leader saves that size in place of contextTokens.",
-    "schema": "enabled: boolean, provider: string, endpoint: string, model: string, apiKey?: string, keepDays?: integer, contextTokens?: integer, instructions?: string, sites?: string[]"
+    }
   },
   {
     "group": "admin",
@@ -431,144 +415,100 @@
   {
     "group": "admin",
     "method": "GET",
-    "path": "/api/settings/oidc",
-    "summary": "Read single sign-on configuration",
-    "access": "Administrator"
+    "path": "/api/settings/oidc"
   },
   {
     "group": "admin",
     "method": "PUT",
     "path": "/api/settings/oidc",
-    "summary": "Configure the OpenID Connect provider",
-    "access": "Administrator",
     "body": {
       "enabled": true,
       "issuer": "https://id.example.org",
       "clientId": "smeltr",
       "clientSecret": "REDACTED"
-    },
-    "note": "Send clientSecret the first time you enable single sign-on, and when you change the issuer or client ID. Otherwise omit it to keep the stored secret. Omit groupsClaim to keep the stored value. Send it empty to go back to the default, \"groups\". Keep a working local administrator while testing.",
-    "schema": "enabled: boolean, issuer: string, clientId: string, clientSecret?: string, groupsClaim?: string"
+    }
   },
   {
     "group": "admin",
     "method": "GET",
-    "path": "/api/settings/sessions",
-    "summary": "Read session lifetimes and their limits",
-    "access": "Administrator"
+    "path": "/api/settings/sessions"
   },
   {
     "group": "admin",
     "method": "PUT",
     "path": "/api/settings/sessions",
-    "summary": "Set the idle and absolute session timeouts",
-    "access": "Administrator",
     "body": {
       "idleSeconds": 1800,
       "absoluteSeconds": 28800
-    },
-    "note": "Use the minSeconds and maxSeconds returned by GET.",
-    "schema": "idleSeconds: integer, absoluteSeconds: integer"
+    }
   },
   {
     "group": "admin",
     "method": "GET",
-    "path": "/api/settings/tls",
-    "summary": "Inspect the served TLS certificate and trust rotation",
-    "access": "Administrator",
-    "note": "Behind a TLS proxy the leader may report false."
+    "path": "/api/settings/tls"
   },
   {
     "group": "admin",
     "method": "PUT",
     "path": "/api/settings/tls",
-    "summary": "Switch the leader to a registered certificate",
-    "access": "Administrator",
     "body": {
       "certificate": "leader"
-    },
-    "note": "Use a certificate name from the certificate list. Verify client trust before switching.",
-    "schema": "certificate: string"
+    }
   },
   {
     "group": "admin",
     "method": "GET",
-    "path": "/api/settings/tls/acme",
-    "summary": "Read automatic certificate ordering settings",
-    "access": "Administrator"
+    "path": "/api/settings/tls/acme"
   },
   {
     "group": "admin",
     "method": "PUT",
     "path": "/api/settings/tls/acme",
-    "summary": "Configure ACME certificate issuance",
-    "access": "Administrator",
     "body": {
       "enabled": true,
       "directory": "https://ca.example.org/directory",
       "names": ["leader.example.com"],
       "challenge": "http-01"
-    },
-    "note": "Challenges include http-01, tls-alpn-01 and dns-01. Configure DNS credentials only for DNS validation.",
-    "schema": "enabled: boolean, directory: string, names?: array, challenge: string, contact?: string, authority?: string, eabKeyId?: string, eabHmac?: string, dnsProvider?: string, keyType?: string, cloudflareToken?: string"
+    }
   },
   {
     "group": "admin",
     "method": "POST",
-    "path": "/api/settings/tls/acme/order",
-    "summary": "Request a certificate from the configured authority",
-    "access": "Administrator",
-    "note": "Check the ordering state before starting another request."
+    "path": "/api/settings/tls/acme/order"
   },
   {
     "group": "admin",
     "method": "POST",
     "path": "/api/settings/tls/rotation",
-    "summary": "Start rotating the leader’s certificate authority",
-    "access": "Administrator",
     "body": {
       "waitHours": 24,
       "authorityValidityDays": 365
-    },
-    "note": "Optional keyType selects the new key algorithm. Check worker trust before cutover.",
-    "schema": "waitHours: integer, authorityValidityDays?: integer, keyType?: string"
+    }
   },
   {
     "group": "admin",
     "method": "DELETE",
     "path": "/api/settings/tls/rotation",
-    "summary": "Cancel the pending authority rotation",
-    "access": "Administrator",
     "body": {
       "incoming": "FINGERPRINT"
-    },
-    "note": "Use the incoming authority identifier from TLS status.",
-    "schema": "incoming: string"
+    }
   },
   {
     "group": "admin",
     "method": "POST",
     "path": "/api/settings/tls/rotation/cutover",
-    "summary": "Cut over to the incoming authority immediately",
-    "access": "Administrator",
     "body": {
       "incoming": "FINGERPRINT"
-    },
-    "note": "Workers that do not trust the incoming authority can lose connectivity.",
-    "schema": "incoming: string"
+    }
   },
   {
     "group": "admin",
     "method": "PUT",
     "path": "/api/settings/tls/rotation/deadline",
-    "summary": "Move the pending rotation deadline",
-    "access": "Administrator",
     "body": {
       "incoming": "FINGERPRINT",
       "deadlineMillis": 1767398400000
-    },
-    "note": "Use an absolute Unix timestamp in milliseconds.",
-    "schema": "incoming: string, deadlineMillis: integer"
+    }
   },
   {
     "group": "admin",

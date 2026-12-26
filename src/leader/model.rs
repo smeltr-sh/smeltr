@@ -80,7 +80,7 @@ fn compact_at(context: u64) -> u64 {
 }
 
 /// Which API an endpoint speaks.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub enum Provider {
     /// The Anthropic Messages API.
     #[default]
@@ -96,7 +96,7 @@ pub enum Provider {
 }
 
 /// What an administrator set under Admin › System › AI agents.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     pub enabled: bool,

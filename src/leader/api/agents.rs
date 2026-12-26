@@ -23,6 +23,37 @@ use crate::leader::{accounts, blocking, web};
 
 use crate::leader::api::accounts::store_call;
 use crate::leader::api::gate::{Auth, refuse};
+use crate::leader::api::route_list::{Methods, Routes};
+
+pub(crate) fn routes() -> Routes<Auth> {
+    Routes::new().route(
+        "/api/settings/agent",
+        Methods::new()
+            .get(
+                "Read the AI agent settings",
+                "The answer has no API key. `apiKeySet` says whether one is stored.",
+                get_settings,
+            )
+            .put(
+                "Set the model and the rules for AI agents",
+                "What an agent reads is sent to `endpoint`, so make sure that you may send your \
+                     data there. While `enabled` is true, the leader asks the endpoint for a short \
+                     answer before it saves, and refuses settings that do not work.\n\n\
+                     If you leave out `apiKey`, the stored one is kept, unless you change \
+                     `provider` or `endpoint`. To remove it, send an empty `apiKey`. If you leave \
+                     out `keepDays`, `contextTokens`, `instructions` or `sites`, the stored value \
+                     is kept. If you send `sites`, it replaces the whole list.\n\n\
+                     A conversation is deleted `keepDays` after its last message. `contextTokens` \
+                     is how much the model can read at once. While `enabled` is true, if Anthropic \
+                     reports that number, the leader stores it instead of yours.\n\n\
+                     Every person's agent follows `instructions`. They can be up to 16 KiB. Agents \
+                     can read web pages only on the `sites` you list, such as `docs.example.com`, \
+                     and on their subdomains. List only sites you trust, because an agent could \
+                     send them data it has read. An agent cannot set `instructions` or `sites`.",
+                put_settings,
+            ),
+    )
+}
 
 /// Why an agent is refused a change to what it may do: only a person sets that.
 const OWN_PERMISSIONS: &str = "an agent cannot change its own permissions";
@@ -214,20 +245,20 @@ pub async fn web_page(
 
 // -- settings -----------------------------------------------------------------
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct SettingsDto {
+struct SettingsDto {
     #[serde(flatten)]
     settings: Settings,
     /// Whether an API key is stored. The key itself is never sent back.
     api_key_set: bool,
 }
 
-pub type AgentSettings = envelope::Settings<SettingsDto>;
+type AgentSettings = envelope::Settings<SettingsDto>;
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PutSettings {
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PutSettings {
     enabled: bool,
     provider: Provider,
     endpoint: String,
@@ -270,7 +301,7 @@ async fn answer(auth: &Auth, refused: Option<Refusal>) -> Envelope<AgentSettings
 }
 
 /// `GET /api/settings/agent`.
-pub async fn get_settings(State(auth): State<Auth>) -> Envelope<AgentSettings> {
+async fn get_settings(State(auth): State<Auth>) -> Envelope<AgentSettings> {
     answer(&auth, None).await
 }
 
@@ -279,20 +310,20 @@ pub async fn get_settings(State(auth): State<Auth>) -> Envelope<AgentSettings> {
 ///
 /// Turning AI agents on asks the endpoint for a short answer first, so a key, model or URL that cannot work is
 /// refused here rather than when an agent first thinks.
-pub async fn put_settings(
+async fn put_settings(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
     by_agent: Option<Extension<ByAgent>>,
     Json(request): Json<PutSettings>,
-) -> Response {
+) -> Result<Envelope<AgentSettings>, Refusal> {
     if by_agent.is_some() && request.instructions.is_some() {
-        return refuse(StatusCode::FORBIDDEN, NO_AGENT_INSTRUCTS);
+        return Err(Refusal::forbidden(NO_AGENT_INSTRUCTS));
     }
     if by_agent.is_some() && request.sites.is_some() {
-        return refuse(StatusCode::FORBIDDEN, NO_AGENT_LISTS);
+        return Err(Refusal::forbidden(NO_AGENT_LISTS));
     }
     let refused = write(&auth, &actor, request).await.err();
-    answer(&auth, refused).await.into_response()
+    Ok(answer(&auth, refused).await)
 }
 
 async fn write(auth: &Auth, actor: &Actor, request: PutSettings) -> Result<(), Refusal> {

@@ -74,9 +74,8 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
         ));
     let routes = compose(state.clone(), stateful);
 
-    // Account administration needs `State<Auth>` of its own, so it is here rather than on the route list. It must be
-    // inside the gate, so the `route_layer` below covers it.
-    let people = Router::new()
+    let people = listed_with_auth()
+        .router
         .route(
             "/api/accounts",
             get(accounts::list_accounts).post(accounts::create_account),
@@ -99,15 +98,6 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
         )
         .route("/api/roles", get(roles::list_roles))
         .route("/api/roles/{name}", put(roles::put_role).delete(roles::delete_role))
-        .route(
-            "/api/settings/sessions",
-            get(accounts::get_session_settings).put(accounts::put_session_settings),
-        )
-        .route("/api/settings/oidc", get(oidc::get_settings).put(oidc::put_settings))
-        .route(
-            "/api/settings/agent",
-            get(agents::get_settings).put(agents::put_settings),
-        )
         .route("/api/agent/models", get(chat::models))
         .route("/api/agent/web-page", get(agents::web_page))
         .route("/api/agent/conversations", get(chat::list).post(chat::start))
@@ -178,9 +168,17 @@ fn listed() -> Routes<AppState> {
     modules.into_iter().fold(Routes::new(), Routes::merge)
 }
 
+/// The listed routes behind the operator gate whose handlers take [`gate::Auth`].
+fn listed_with_auth() -> Routes<gate::Auth> {
+    accounts::routes().merge(agents::routes()).merge(oidc::routes())
+}
+
 /// Every route on the route list.
 pub(crate) fn listed_routes() -> Vec<route_list::Listed> {
     let mut list = listed().list;
+    list.extend(listed_with_auth().list);
+    list.extend(certificates::routes().list);
+    list.extend(acme::routes().list);
     list.extend(status::public_routes().list);
     list
 }

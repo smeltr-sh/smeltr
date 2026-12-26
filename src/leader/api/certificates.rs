@@ -9,17 +9,14 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
 
 use crate::core::time::now_millis;
-use crate::leader::certificates::{CertificateRequest, NewCertificate};
+use crate::leader::api::gate::Auth;
+use crate::leader::api::route_list::{Methods, Routes};
+use crate::leader::certificates::{self, CertificateList, CertificateRequest, NewCertificate};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::store::Actor;
 use crate::leader::{accounts, acme, blocking, tls};
-
-use crate::leader::api::gate::{Auth, refuse};
 
 /// The live TLS material: where it lives, what is serving it, and what a certificate written here must carry.
 pub struct Tls {
@@ -57,16 +54,8 @@ pub fn router(auth: Auth, tls: Option<Arc<Tls>>, leader: crate::leader::AppState
         tls,
         leader,
     };
-    axum::Router::new()
-        .route("/api/settings/tls", get(show).put(install))
-        .route("/api/certificates", get(list).post(create))
-        .route("/api/certificates/{name}", put(replace))
-        .route(
-            "/api/settings/tls/rotation",
-            post(begin_rotation).delete(abandon_rotation),
-        )
-        .route("/api/settings/tls/rotation/cutover", post(cut_over))
-        .route("/api/settings/tls/rotation/deadline", put(move_deadline))
+    routes()
+        .router
         .route_layer(axum::middleware::from_fn_with_state(
             auth,
             crate::leader::api::gate::require_principal,
@@ -74,7 +63,136 @@ pub fn router(auth: Auth, tls: Option<Arc<Tls>>, leader: crate::leader::AppState
         .with_state(state)
 }
 
-#[derive(serde::Serialize)]
+pub(crate) fn routes() -> Routes<Certificates> {
+    Routes::new()
+        .route(
+            "/api/settings/tls",
+            Methods::new()
+                .get(
+                    "Read the certificate that the leader serves",
+                    "`authority` is what a worker needs to verify the leader, and `served` is the \
+                     certificate that the leader serves. `source` is `own` for the certificate \
+                     `leader`, `acme` for one the leader ordered, or `upload` for any other. \
+                     `unserved` says why the leader cannot serve the certificate you chose. \
+                     `rotation` is there while the leader moves to another authority, and its \
+                     `workers` says which workers hold that authority.\n\n\
+                     If `servingTls` is false, the leader serves plain HTTP and has no certificate \
+                     to show.",
+                    show,
+                )
+                .put(
+                    "Choose the certificate that the leader serves",
+                    "In `certificate`, send the name of a certificate from `GET /api/certificates`. \
+                     To go back to the one the leader issues itself, send `leader`. For a private \
+                     authority, the certificate's chain must end with its root. The certificate \
+                     must cover at least one of the `names` in `GET /api/settings/tls`, and also \
+                     `workerName` if there is one. If you send the request to one of those `names`, \
+                     the certificate must cover that name too.\n\n\
+                     A certificate from the same authority is served at once. One from another \
+                     authority starts a rotation, and the answer shows it in `rotation`. The leader \
+                     then serves the new certificate as soon as every worker holds that authority, \
+                     or at `rotation.deadlineMillis`. A worker that does not hold the authority by \
+                     then can no longer verify the leader, and must enroll again.",
+                    install,
+                ),
+        )
+        .route(
+            "/api/settings/tls/rotation",
+            Methods::new()
+                .post(
+                    "Start to rotate the leader's authority",
+                    "Before you start, plan for the workers that are offline. A worker that does \
+                     not hold the new authority when the rotation ends can no longer verify the \
+                     leader, and must enroll again. The workers in `rotation.notFollowing` never \
+                     take an authority from the leader, so give them the new one yourself.\n\n\
+                     The leader makes a new authority and gives it to the workers. It signs with \
+                     the new authority as soon as every worker holds it, and at the latest after \
+                     `waitHours`, from 1 to 336. The new authority is valid for \
+                     `authorityValidityDays`, from 1 to 36500. If you leave that out, \
+                     `leader.tls.ca_validity` decides.\n\n\
+                     If the leader serves a certificate other than `leader`, or a rotation is \
+                     already running, the request is refused with 409.",
+                    begin_rotation,
+                )
+                .delete(
+                    "Abandon the rotation of the leader's authority",
+                    "The leader keeps the authority and the certificate it has. Send the \
+                     `fingerprint` of `rotation.incoming` in `GET /api/settings/tls` as `incoming`. \
+                     If the leader is not rotating to that authority, the request is refused with \
+                     409.",
+                    abandon_rotation,
+                ),
+        )
+        .route(
+            "/api/settings/tls/rotation/cutover",
+            Methods::new().post(
+                "Finish the rotation without waiting for the workers",
+                "First check `rotation.workers` in `GET /api/settings/tls`. A worker with \
+                     `holdsIncoming` false can no longer verify the leader after this, and must \
+                     enroll again. The workers in `rotation.notFollowing` never take an authority \
+                     from the leader, so give them the new one yourself. Enrollment codes that name \
+                     the old authority stop working.\n\n\
+                     Send the `fingerprint` of `rotation.incoming` as `incoming`.",
+                cut_over,
+            ),
+        )
+        .route(
+            "/api/settings/tls/rotation/deadline",
+            Methods::new().put(
+                "Change when the rotation ends",
+                "At `deadlineMillis`, the leader switches to the new authority, even if some \
+                     workers do not hold it. Those workers can then no longer verify the leader, \
+                     and must enroll again. The time is in milliseconds since 1970. It must be in \
+                     the future, and no later than `rotation.latestDeadlineMillis` in `GET \
+                     /api/settings/tls`. Send the `fingerprint` of `rotation.incoming` as \
+                     `incoming`.",
+                move_deadline,
+            ),
+        )
+        .route(
+            "/api/certificates",
+            Methods::new()
+                .get(
+                    "List the certificates",
+                    "The answer has no private key. `chain` describes the newest version. \
+                     `forServers`, `forClients`, `forKafka` and `forSigning` say what the \
+                     certificate can be used for. `served` says whether the leader serves it or is \
+                     rotating to it. `kept` is there if the leader renews the certificate itself: \
+                     `issued` for one it issues, or `acme` for one it orders.",
+                    list,
+                )
+                .post(
+                    "Add a certificate, or have the leader issue one",
+                    "To add your own, set `kind` to `supplied`. Send the certificate's chain and \
+                     its unencrypted private key, both as PEM. For a private authority, end the \
+                     chain with its root.\n\n\
+                     To have the leader issue one from its own authority, set `kind` to `issued`. \
+                     Set `names` to the DNS names and IP addresses it is for. The leader renews it. \
+                     Each version is valid for `validityDays`, or until the leader's authority \
+                     expires if that is sooner. If you leave out `validityDays`, it is 365. If the \
+                     leader does not serve TLS, it cannot issue a certificate, and the request is \
+                     refused with 409.",
+                    create,
+                ),
+        )
+        .route(
+            "/api/certificates/{name}",
+            Methods::new().put(
+                "Replace a certificate with a new version",
+                "Send the chain and its unencrypted private key, both as PEM. A worker that \
+                     uses the certificate takes the new version from its next heartbeat. If the \
+                     leader serves the certificate, it also serves the new version. If that version \
+                     is from another authority, this starts a rotation, as in `PUT \
+                     /api/settings/tls`.\n\n\
+                     The request is refused with 409 if the new version cannot do something the old \
+                     one can, such as serving TLS. It is also refused for a certificate that the \
+                     leader renews itself.",
+                replace,
+            ),
+        )
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct CertificatesDto {
     /// Whether this leader terminates TLS itself. False behind a proxy, where the certificate a browser checked
@@ -104,7 +222,7 @@ struct CertificatesDto {
 }
 
 /// An open rotation, as the page shows it.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct RotationDto {
     /// The authority being moved to, which every worker must hold before this leader signs under it.
@@ -126,7 +244,7 @@ struct RotationDto {
     workers: Vec<RotationWorkerDto>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct RotationWorkerDto {
     id: String,
@@ -192,22 +310,17 @@ async fn read(tls: Option<&Arc<Tls>>) -> Result<CertificatesDto, String> {
 }
 
 /// What this leader is serving TLS with, or why there is nothing here to act on.
-fn serving(state: &Certificates) -> Result<Arc<Tls>, Box<Response>> {
-    serving_tls(state.tls.as_ref())
-}
-
-pub(crate) fn serving_tls(tls: Option<&Arc<Tls>>) -> Result<Arc<Tls>, Box<Response>> {
+pub(crate) fn serving_tls(tls: Option<&Arc<Tls>>) -> Result<Arc<Tls>, Refusal> {
     tls.cloned().ok_or_else(|| {
-        Box::new(refuse(
-            StatusCode::CONFLICT,
+        Refusal::conflict(
             "this leader does not serve TLS itself, so it holds no certificate to change. Whatever terminates TLS \
              in front of it is where its certificate lives.",
-        ))
+        )
     })
 }
 
 /// `GET /api/settings/tls`: what is in force, read off the files rather than remembered.
-async fn show(State(state): State<Certificates>) -> Response {
+async fn show(State(state): State<Certificates>) -> Result<Envelope<CertificatesDto>, Refusal> {
     // Before reading, so a rotation whose deadline has passed is over by the time this answers rather than one
     // refresh later. Cheap where nothing is rotating, which is almost always.
     if let Some(serving) = &state.tls {
@@ -217,11 +330,11 @@ async fn show(State(state): State<Certificates>) -> Response {
 }
 
 /// What is in force, as every route here answers with.
-async fn answer(state: &Certificates) -> Response {
-    match read(state.tls.as_ref()).await {
-        Ok(dto) => Envelope::ok(dto).into_response(),
-        Err(e) => refuse(StatusCode::SERVICE_UNAVAILABLE, &e),
-    }
+async fn answer(state: &Certificates) -> Result<Envelope<CertificatesDto>, Refusal> {
+    read(state.tls.as_ref())
+        .await
+        .map(Envelope::ok)
+        .map_err(Refusal::unavailable)
 }
 
 /// The names this upload must serve, whatever else it carries.
@@ -252,8 +365,8 @@ pub(crate) fn must_serve(serving: &Tls, headers: &axum::http::HeaderMap) -> Vec<
     required
 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct InstallRequest {
     /// The name of the certificate in the list to serve. Its chain ends with its root where the platform does not
     /// hold that root.
@@ -266,18 +379,13 @@ async fn install(
     actor: axum::Extension<Actor>,
     headers: axum::http::HeaderMap,
     Json(request): Json<InstallRequest>,
-) -> Response {
-    let serving = match serving(&state) {
-        Ok(serving) => serving,
-        Err(response) => return *response,
-    };
+) -> Result<Envelope<CertificatesDto>, Refusal> {
+    let serving = serving_tls(state.tls.as_ref())?;
     // Held across the whole of it. Two administrators choosing at once would otherwise interleave their checks and
     // writes, and record one certificate against the other's choice.
     let _ordered = state.auth.settings_writes.lock().await;
-    match serve_newest(&state, &actor, &serving, &headers, &request.certificate).await {
-        Ok(()) => answer(&state).await,
-        Err(refusal) => refusal.into_response(),
-    }
+    serve_newest(&state, &actor, &serving, &headers, &request.certificate).await?;
+    answer(&state).await
 }
 
 /// A certificate that has passed everything serving it requires.
@@ -338,11 +446,10 @@ async fn serve_newest(
     let unavailable = |e: String| Refusal::unavailable(e);
     let store = state.auth.store.clone();
     let wanted = name.to_string();
-    let (version, certificate, key) =
-        blocking(move || crate::leader::certificates::newest_certificate(store.as_ref(), &wanted))
-            .await
-            .map_err(|e| unavailable(e.to_string()))?
-            .ok_or_else(|| Refusal::not_found(format!("there is no certificate named {name:?}")))?;
+    let (version, certificate, key) = blocking(move || certificates::newest_certificate(store.as_ref(), &wanted))
+        .await
+        .map_err(|e| unavailable(e.to_string()))?
+        .ok_or_else(|| Refusal::not_found(format!("there is no certificate named {name:?}")))?;
     let Checked {
         ca,
         required,
@@ -405,14 +512,14 @@ pub async fn keep_renewed(auth: Auth, serving: Arc<Tls>, leader: crate::leader::
 async fn renew_issued(state: &Certificates, serving: &Arc<Tls>) {
     let _ordered = state.auth.settings_writes.lock().await;
     let now_ms = now_millis();
-    let tried = match crate::leader::certificates::renew_issued(&state.leader, now_ms).await {
+    let tried = match certificates::renew_issued(&state.leader, now_ms).await {
         Ok(tried) => tried,
         Err(e) => {
             tracing::warn!(name: "renewal_failed", target: "certificates", error = %e, "could not read the certificates to renew");
             return;
         }
     };
-    let served = crate::leader::certificates::served_names(&serving.dir).unwrap_or_else(|e| {
+    let served = certificates::served_names(&serving.dir).unwrap_or_else(|e| {
         tracing::warn!(name: "served_list_unreadable", target: "heartbeats", error = %e, "which certificates the socket serves could not be read, so a renewed one is not put on it until the next pass");
         Default::default()
     });
@@ -446,10 +553,8 @@ async fn renew_issued(state: &Certificates, serving: &Arc<Tls>) {
 }
 
 /// `GET /api/certificates`: the certificates in the list.
-async fn list(State(state): State<Certificates>) -> Response {
-    crate::leader::certificates::list_certificates(State(state.leader))
-        .await
-        .into_response()
+async fn list(State(state): State<Certificates>) -> Result<Envelope<CertificateList>, Refusal> {
+    certificates::list_certificates(State(state.leader)).await
 }
 
 /// `POST /api/certificates`: a certificate supplied with its key, or one this leader issues.
@@ -457,10 +562,8 @@ async fn create(
     State(state): State<Certificates>,
     actor: axum::Extension<Actor>,
     request: Json<NewCertificate>,
-) -> Response {
-    crate::leader::certificates::create_certificate(State(state.leader), Some(actor), request)
-        .await
-        .into_response()
+) -> Envelope {
+    certificates::create_certificate(State(state.leader), Some(actor), request).await
 }
 
 /// `PUT /api/certificates/{name}`: a new version of a certificate in the list. Where the leader serves it, the new
@@ -471,9 +574,9 @@ async fn replace(
     headers: axum::http::HeaderMap,
     Path(name): Path<String>,
     Json(request): Json<CertificateRequest>,
-) -> Response {
+) -> Result<Envelope, Refusal> {
     let store = |request| {
-        crate::leader::certificates::replace_certificate(
+        certificates::replace_certificate(
             State(state.leader.clone()),
             Some(actor.clone()),
             Path(name.clone()),
@@ -481,25 +584,20 @@ async fn replace(
         )
     };
     let Some(serving) = state.tls.clone() else {
-        return store(request).await.into_response();
+        return Ok(store(request).await);
     };
     let _ordered = state.auth.settings_writes.lock().await;
-    match crate::leader::certificates::served_names(&serving.dir) {
+    match certificates::served_names(&serving.dir) {
         Ok(served) if served.contains(&name) => {}
-        Ok(_) => return store(request).await.into_response(),
-        Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, &e),
+        Ok(_) => return Ok(store(request).await),
+        Err(e) => return Err(Refusal::unavailable(e)),
     }
-    if let Err(refusal) = checked(&serving, &headers, &request.certificate, &request.private_key) {
-        return refusal.into_response();
-    }
+    checked(&serving, &headers, &request.certificate, &request.private_key)?;
     let stored = store(request).await;
-    if !stored.succeeded() {
-        return stored.into_response();
+    if stored.succeeded() {
+        serve_newest(&state, &actor, &serving, &headers, &name).await?;
     }
-    if let Err(refusal) = serve_newest(&state, &actor, &serving, &headers, &name).await {
-        return refusal.into_response();
-    }
-    stored.into_response()
+    Ok(stored)
 }
 
 /// Says who made a certificate change, before it is made.
@@ -509,8 +607,8 @@ pub(crate) async fn record(auth: &Auth, actor: &Actor, what: &str, subject: &str
 
 /// How long an operator is willing to wait for the fleet, in hours, before this leader signs under the incoming
 /// authority anyway.
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RotateRequest {
     wait_hours: i64,
     /// The incoming authority's lifetime in whole days. It is explicit here:
@@ -534,49 +632,32 @@ const MAX_AUTHORITY_VALIDITY_DAYS: i64 = 100 * 365;
 ///
 /// Nothing a client sees changes here. The certificate this leader serves keeps its authority until the fleet has
 /// had the new one long enough, which is what the wait is.
-/// A refusal answered with the status that says whether asking again could change it.
-fn refused(why: tls::Refused) -> Response {
-    Refusal::from(why).into_response()
-}
-
 async fn begin_rotation(
     State(state): State<Certificates>,
     actor: axum::Extension<Actor>,
     Json(req): Json<RotateRequest>,
-) -> Response {
-    let serving = match serving(&state) {
-        Ok(serving) => serving,
-        Err(response) => return *response,
-    };
+) -> Result<Envelope<CertificatesDto>, Refusal> {
+    let serving = serving_tls(state.tls.as_ref())?;
     let _ordered = state.auth.settings_writes.lock().await;
     if !(1..=MOST_WAIT_HOURS).contains(&req.wait_hours) {
-        return refuse(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            &format!(
-                "a rotation waits between an hour and {} days for the fleet.",
-                MOST_WAIT_HOURS / 24
-            ),
-        );
+        return Err(Refusal::invalid(format!(
+            "a rotation waits between an hour and {} days for the fleet.",
+            MOST_WAIT_HOURS / 24
+        )));
     }
     if matches!(
         req.authority_validity_days,
         Some(days) if !(MIN_AUTHORITY_VALIDITY_DAYS..=MAX_AUTHORITY_VALIDITY_DAYS).contains(&days)
     ) {
-        return refuse(
-            StatusCode::UNPROCESSABLE_ENTITY,
+        return Err(Refusal::invalid(
             "an incoming authority must be valid for between one day and one hundred years.",
-        );
+        ));
     }
     // What `begin_rotation` refuses for, asked before a row is written saying it happened. That call re-asks it
     // under the lock that makes the answer binding; this is only about not recording a rotation that never began.
     // Asked through the same function rather than restated here, because a copy of the list drifted once already.
-    if let Err(e) = tls::rotation_may_begin(&serving.dir, tls::Installs::NextKey) {
-        return refused(e);
-    }
-    let current = match root_in_force(&serving.dir) {
-        Ok(root) => root,
-        Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, &e),
-    };
+    tls::rotation_may_begin(&serving.dir, tls::Installs::NextKey)?;
+    let current = root_in_force(&serving.dir).map_err(Refusal::unavailable)?;
     record(&state.auth, &actor, "authority-rotation-begun", &current).await;
     let now_ms = now_millis();
     let deadline = now_ms + req.wait_hours * 60 * 60 * 1000;
@@ -586,12 +667,10 @@ async fn begin_rotation(
         .authority_validity_days
         .map(|days| std::time::Duration::from_secs(days as u64 * 24 * 60 * 60))
         .unwrap_or(serving.validity);
-    match tls::begin_rotation(&serving.dir, authority_validity, req.key_type, deadline, now_ms) {
-        // The socket is untouched: what is served has not moved, and the file that did is the one `/api/worker/authority`
-        // and the heartbeat read afresh.
-        Ok(_) => answer(&state).await,
-        Err(e) => refused(e),
-    }
+    // The socket is untouched: what is served has not moved, and the file that did is the one `/api/worker/authority`
+    // and the heartbeat read afresh.
+    tls::begin_rotation(&serving.dir, authority_validity, req.key_type, deadline, now_ms)?;
+    answer(&state).await
 }
 
 /// `POST /api/settings/tls/rotation/cutover`: sign under the incoming authority now.
@@ -602,24 +681,16 @@ async fn cut_over(
     State(state): State<Certificates>,
     actor: axum::Extension<Actor>,
     Json(req): Json<RotationNamed>,
-) -> Response {
-    let serving = match serving(&state) {
-        Ok(serving) => serving,
-        Err(response) => return *response,
-    };
+) -> Result<Envelope<CertificatesDto>, Refusal> {
+    let serving = serving_tls(state.tls.as_ref())?;
     let _ordered = state.auth.settings_writes.lock().await;
     // Every way `tls::cut_over` refuses, asked before the row saying it happened is written. A press from a page
     // showing another rotation, or a late one against an incoming root with no life left, is a refusal. A log that
     // recorded it as a cutover would be the one account of what this leader did that says the opposite.
-    if let Err(e) =
-        tls::rotation_named(&serving.dir, &req.incoming).and_then(|_| tls::cut_over_is_possible(&serving.dir))
-    {
-        return refused(e);
-    }
+    tls::rotation_named(&serving.dir, &req.incoming)?;
+    tls::cut_over_is_possible(&serving.dir)?;
     record(&state.auth, &actor, "authority-cut-over", &req.incoming).await;
-    if let Err(e) = tls::cut_over(&serving.dir, &req.incoming, serving.names.clone(), serving.validity) {
-        return refuse(StatusCode::CONFLICT, &e);
-    }
+    tls::cut_over(&serving.dir, &req.incoming, serving.names.clone(), serving.validity).map_err(Refusal::conflict)?;
     // The same withdrawal the deadline performs, through the same function: an enrollment code naming the root just
     // retired brings nobody in, and which of the two paths reached the cutover is not something it should depend on.
     crate::leader::enrollment_codes::withdraw_off_authority(&serving.leader, &actor).await;
@@ -627,13 +698,14 @@ async fn cut_over(
 }
 
 /// The rotation a request acts on, by its incoming root's fingerprint: the one the page showed when it was pressed.
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct RotationNamed {
     incoming: String,
 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DeadlineRequest {
     /// As in [`RotationNamed`].
     incoming: String,
@@ -645,20 +717,13 @@ async fn move_deadline(
     State(state): State<Certificates>,
     actor: axum::Extension<Actor>,
     Json(req): Json<DeadlineRequest>,
-) -> Response {
-    let serving = match serving(&state) {
-        Ok(serving) => serving,
-        Err(response) => return *response,
-    };
+) -> Result<Envelope<CertificatesDto>, Refusal> {
+    let serving = serving_tls(state.tls.as_ref())?;
     let _ordered = state.auth.settings_writes.lock().await;
     let now_ms = now_millis();
-    if let Err(e) = tls::deadline_may_move(&serving.dir, &req.incoming, req.deadline_millis, now_ms) {
-        return refused(e);
-    }
+    tls::deadline_may_move(&serving.dir, &req.incoming, req.deadline_millis, now_ms)?;
     record(&state.auth, &actor, "authority-cutover-moved", &req.incoming).await;
-    if let Err(e) = tls::set_deadline(&serving.dir, &req.incoming, req.deadline_millis, now_ms) {
-        return refused(e);
-    }
+    tls::set_deadline(&serving.dir, &req.incoming, req.deadline_millis, now_ms)?;
     answer(&state).await
 }
 
@@ -667,39 +732,26 @@ async fn abandon_rotation(
     State(state): State<Certificates>,
     actor: axum::Extension<Actor>,
     Json(req): Json<RotationNamed>,
-) -> Response {
-    let serving = match serving(&state) {
-        Ok(serving) => serving,
-        Err(response) => return *response,
-    };
+) -> Result<Envelope<CertificatesDto>, Refusal> {
+    let serving = serving_tls(state.tls.as_ref())?;
     let _ordered = state.auth.settings_writes.lock().await;
-    let rotation = match tls::rotation_named(&serving.dir, &req.incoming) {
-        Ok(rotation) => rotation,
-        Err(e) => return refused(e),
-    };
+    let rotation = tls::rotation_named(&serving.dir, &req.incoming)?;
     // Past the promotion there is nothing to go back to, and `abandon_rotation` says so. Asked before the row is
     // written, so a refused request does not leave the log claiming a rotation was abandoned.
-    match tls::cut_over_began(&serving.dir) {
-        Ok(true) => {
-            return refuse(
-                StatusCode::CONFLICT,
-                "this leader already signs under the authority it was rotating to, so the rotation cannot be \
-                 abandoned. Cut it over to finish it.",
-            );
-        }
-        Ok(false) => {}
-        Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, &e),
+    if tls::cut_over_began(&serving.dir).map_err(Refusal::unavailable)? {
+        return Err(Refusal::conflict(
+            "this leader already signs under the authority it was rotating to, so the rotation cannot be \
+             abandoned. Cut it over to finish it.",
+        ));
     }
     let ordered = acme::incoming(&rotation) == acme::Source::Acme;
     record(&state.auth, &actor, "authority-rotation-abandoned", &rotation.incoming).await;
     // Named, because `settings_writes` orders these handlers against each other and not against the cutover a
     // heartbeat's deadline runs. Between the check above and here, that cutover can finish this very rotation --
     // and an abandonment reported for it would be its security event describing the opposite of what happened.
-    if let Err(e) = tls::abandon_rotation(&serving.dir, &req.incoming) {
-        return refused(e);
-    }
-    if ordered && let Err(e) = acme::abandoned(&serving.dir) {
-        return refuse(StatusCode::SERVICE_UNAVAILABLE, &e);
+    tls::abandon_rotation(&serving.dir, &req.incoming)?;
+    if ordered {
+        acme::abandoned(&serving.dir).map_err(Refusal::unavailable)?;
     }
     answer(&state).await
 }
@@ -764,10 +816,9 @@ mod renewal_tests {
 
     /// The fingerprint of the newest version of the leader's own entry.
     fn own_newest(state: &Certificates) -> String {
-        let (_, chain, _) =
-            crate::leader::certificates::newest_certificate(state.leader.store.as_ref(), tls::OWN_ENTRY)
-                .unwrap()
-                .expect("the leader's own");
+        let (_, chain, _) = certificates::newest_certificate(state.leader.store.as_ref(), tls::OWN_ENTRY)
+            .unwrap()
+            .expect("the leader's own");
         tls::describe(chain.as_bytes(), "the certificate").unwrap().fingerprint
     }
 
