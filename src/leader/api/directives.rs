@@ -1,9 +1,14 @@
 //! Asking one worker to restart or shut down, on its next heartbeat.
 
-use crate::leader::api::route_list::{CONFLICT, Methods, NOT_FOUND, Routes, refusing};
+use crate::leader::api::route_list::{Methods, Routes, refusing};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::{AppState, accounts, asked_by, heartbeat_window, run_store, store};
 use axum::extract::{Path, State};
+
+pub(crate) const NO_WORKER: &str = "There is no worker with this ID. Look it up in `GET /api/workers`.";
+const NOT_ONLINE: &str = "The worker is not online, or there is no worker with this ID. Check `GET /api/workers`.";
+const IS_REVOKED: &str = "The worker is revoked, so it cannot take a request from the leader. Stop it where it runs. \
+                          To replace it, enroll a new worker.";
 
 pub(crate) fn routes() -> Routes<AppState> {
     Routes::new()
@@ -13,7 +18,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "Ask a worker to restart its deployment",
                 "The worker must be online. It restarts on its next heartbeat, so an accepted request \
                  does not mean that it has restarted. Watch `GET /api/workers`.",
-                refusing!(restart_worker, 404 => NOT_FOUND, 409 => CONFLICT),
+                refusing!(restart_worker, 404 => NO_WORKER, 409 => NOT_ONLINE, 409 => IS_REVOKED),
             ),
         )
         .route(
@@ -23,7 +28,12 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "The worker must be online. It stops on its next heartbeat, so an accepted request does \
                  not mean that it has stopped. Watch `GET /api/workers`. If a service manager runs the \
                  worker, check whether it starts the worker again.",
-                refusing!(shutdown_worker, 404 => NOT_FOUND, 409 => CONFLICT),
+                refusing! { shutdown_worker,
+                    404 => NO_WORKER,
+                    409 => NOT_ONLINE,
+                    409 => IS_REVOKED,
+                    409 => "The worker runs inside the leader. It stops when the leader stops.",
+                },
             ),
         )
 }
