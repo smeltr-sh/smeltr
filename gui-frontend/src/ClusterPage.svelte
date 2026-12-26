@@ -1099,10 +1099,10 @@
           <details class="detail-section fold threads">
             <summary><h3>Thread breakdown ({runningThreads(selectedWorker.threads)})</h3></summary>
             <div class="fold-body">
-              {#each selectedWorker.threads.filter((t) => t.kind !== 'worker') as thread}<div
+              {#each selectedWorker.threads.filter((t) => t.kind && t.kind !== 'worker') as thread}<div
                   class="thread-line"
                 >
-                  <span>{thread.kind ?? 'thread'}</span><b class="mono">{thread.threadId}</b>
+                  <span>{thread.kind}</span><b class="mono">{thread.threadId}</b>
                 </div>{:else}<p class="empty">No threads reporting.</p>{/each}
             </div>
           </details>
