@@ -1,7 +1,6 @@
 //! End-to-end tests for `xml()`: `_raw` XML documents in, serialized JSON out through `plan::output::run_to_json`.
 
 use serde_json::{Value, json};
-use smeltr::core::batch::Batch;
 use smeltr::core::error::ExceptionKind;
 
 use crate::harness;
@@ -17,19 +16,11 @@ const EVENTS: [&str; 2] = [
 fn run(code_text: &str, lines: &[&str]) -> (Vec<Value>, Vec<ExceptionKind>) {
     let plan = compile_ok(vec![code(0, code_text)]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, lines.len(), 0);
-    seed_raw(&mut env, &mut b, lines);
-    let rows = env.run(&plan, &mut b);
-    let docs = rows
-        .iter()
-        .map(|r| {
-            let mut doc = parsed(r);
-            doc.as_object_mut().expect("a record").remove("_raw");
-            doc
-        })
-        .collect();
+    let mut docs = env.run_raw(&plan, lines);
+    for doc in &mut docs {
+        doc.as_object_mut().expect("a record").remove("_raw");
+    }
     let kinds = env.errors.entries().iter().map(|a| a.kind.clone()).collect();
-    b.reclaim(&mut env.pool);
     (docs, kinds)
 }
 
@@ -270,12 +261,6 @@ fn a_step_declaring_an_array_of_objects_takes_a_lone_element() {
         step,
     ]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_raw(&mut env, &mut b, &["{\"a\": 1}"]);
-    let rows = env.run(&plan, &mut b);
-    assert_eq!(
-        parsed(&rows[0])["t"],
-        json!([{"at": "2024-03-15T07:30:00.000000Z", "n": "1"}])
-    );
-    b.reclaim(&mut env.pool);
+    let rows = env.run_raw(&plan, &["{\"a\": 1}"]);
+    assert_eq!(rows[0]["t"], json!([{"at": "2024-03-15T07:30:00.000000Z", "n": "1"}]));
 }

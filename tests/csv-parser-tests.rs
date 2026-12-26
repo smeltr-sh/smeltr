@@ -85,10 +85,8 @@ fn a_guarded_parser_leaves_a_masked_row_alone() {
         }"#,
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 5, 0);
-    seed_raw(
-        &mut env,
-        &mut b,
+    let rows = env.run_raw(
+        &plan,
         &[
             "traffic,42",
             "threat,\"unterminated",
@@ -97,21 +95,20 @@ fn a_guarded_parser_leaves_a_masked_row_alone() {
             "traffic,text",
         ],
     );
-    let rows = env.run(&plan, &mut b);
-    assert_eq!(parsed(&rows[0])["amt"], serde_json::json!(42));
-    assert_eq!(parsed(&rows[1])["amt"], serde_json::json!(-1), "masked: kept its seed");
+    assert_eq!(rows[0]["amt"], serde_json::json!(42));
+    assert_eq!(rows[1]["amt"], serde_json::json!(-1), "masked: kept its seed");
     assert_eq!(
-        parsed(&rows[2])["amt"],
+        rows[2]["amt"],
         serde_json::json!(7),
         "selected and cut off: keeps what it read"
     );
     assert_eq!(
-        parsed(&rows[3])["amt"],
+        rows[3]["amt"],
         serde_json::json!(-1),
         "masked: its type was never checked"
     );
     assert_eq!(
-        parsed(&rows[4])["amt"],
+        rows[4]["amt"],
         serde_json::json!(-1),
         "selected and not a number: kept its seed"
     );
@@ -133,7 +130,6 @@ fn a_guarded_parser_leaves_a_masked_row_alone() {
         vec![4],
         "only the selected row with text for a number is a field failure"
     );
-    b.reclaim(&mut env.pool);
 }
 
 /// A guarded parser that declares nothing has no blend after it, so nothing after the parse reads the guard. The
@@ -154,12 +150,9 @@ fn a_guarded_parser_with_no_field_still_holds_its_guard() {
         }"#,
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 2, 0);
-    seed_raw(&mut env, &mut b, &["a,1", "b,2"]);
-    let rows = env.run(&plan, &mut b);
-    assert_eq!(parsed(&rows[0])["z"], serde_json::json!(1));
-    assert_eq!(parsed(&rows[1])["z"], serde_json::Value::Null, "masked: never assigned");
-    b.reclaim(&mut env.pool);
+    let rows = env.run_raw(&plan, &["a,1", "b,2"]);
+    assert_eq!(rows[0]["z"], serde_json::json!(1));
+    assert_eq!(rows[1]["z"], serde_json::Value::Null, "masked: never assigned");
 }
 
 /// Two `Parser` steps, each under its own (mutually exclusive) guard, declaring the same field name: the second
@@ -185,16 +178,13 @@ fn two_guarded_parsers_on_the_same_field_compose() {
         },
     ]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 3, 0);
-    seed_raw(&mut env, &mut b, &["a,100", "b,200", "c,300"]);
-    let rows = env.run(&plan, &mut b);
-    assert_eq!(parsed(&rows[0])["amt"], serde_json::json!(100));
-    assert_eq!(parsed(&rows[1])["amt"], serde_json::json!(200));
+    let rows = env.run_raw(&plan, &["a,100", "b,200", "c,300"]);
+    assert_eq!(rows[0]["amt"], serde_json::json!(100));
+    assert_eq!(rows[1]["amt"], serde_json::json!(200));
     assert!(
-        parsed(&rows[2]).get("amt").is_none(),
+        rows[2].get("amt").is_none(),
         "neither guard selected this row, so `amt` was never bound and is omitted"
     );
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -204,15 +194,11 @@ fn headers_name_columns_positionally() {
         r#"id: i64; name: str; status: i64; Object.assign($, csv(_raw, ["id", "name", "status"]));"#,
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_raw(&mut env, &mut b, &["1,alice,200"]);
-
-    let rows = env.run(&plan, &mut b);
+    let rows = env.run_raw(&plan, &["1,alice,200"]);
     assert_eq!(
-        parsed(&rows[0]),
+        rows[0],
         parsed(br#"{"_raw":"1,alice,200","id":1,"name":"alice","status":200}"#)
     );
-    b.reclaim(&mut env.pool);
 }
 
 /// A record carries no header row, so a column past the table has nothing to name it and is dropped. Keeping one is a
@@ -221,12 +207,8 @@ fn headers_name_columns_positionally() {
 fn columns_beyond_the_table_are_dropped() {
     let plan = compile_ok(vec![code(0, r#"a: i64; Object.assign($, csv(_raw, ["a"]));"#)]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_raw(&mut env, &mut b, &["1,2,3"]);
-
-    let rows = env.run(&plan, &mut b);
-    assert_eq!(parsed(&rows[0]), parsed(br#"{"_raw":"1,2,3","a":1}"#));
-    b.reclaim(&mut env.pool);
+    let rows = env.run_raw(&plan, &["1,2,3"]);
+    assert_eq!(rows[0], parsed(br#"{"_raw":"1,2,3","a":1}"#));
 }
 
 /// A `None` header is what `"skip"` compiles to: it holds its place, so the columns after it stay aligned, and makes
@@ -238,12 +220,8 @@ fn a_skipped_column_holds_its_place_and_makes_no_field() {
         r#"status: i64; Object.assign($, csv(_raw, ["status", null, null]));"#,
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_raw(&mut env, &mut b, &["200,true,web01"]);
-
-    let rows = env.run(&plan, &mut b);
-    assert_eq!(parsed(&rows[0]), parsed(br#"{"_raw":"200,true,web01","status":200}"#));
-    b.reclaim(&mut env.pool);
+    let rows = env.run_raw(&plan, &["200,true,web01"]);
+    assert_eq!(rows[0], parsed(br#"{"_raw":"200,true,web01","status":200}"#));
 }
 
 #[test]
@@ -253,15 +231,11 @@ fn a_quoted_field_can_contain_the_delimiter() {
         r#"a: str; b: str; Object.assign($, csv(_raw, ["a", "b"]));"#,
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_raw(&mut env, &mut b, &[r#""hello, world",done"#]);
-
-    let rows = env.run(&plan, &mut b);
+    let rows = env.run_raw(&plan, &[r#""hello, world",done"#]);
     assert_eq!(
-        parsed(&rows[0]),
+        rows[0],
         parsed(br#"{"_raw":"\"hello, world\",done","a":"hello, world","b":"done"}"#)
     );
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -271,12 +245,9 @@ fn a_declared_field_that_does_not_coerce_fails_only_that_field() {
         r#"status: i64; Object.assign($, csv(_raw, ["status"]));"#,
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_raw(&mut env, &mut b, &["not-a-number"]);
-
-    let rows = env.run(&plan, &mut b);
+    let rows = env.run_raw(&plan, &["not-a-number"]);
     assert_eq!(
-        parsed(&rows[0]),
+        rows[0],
         parsed(br#"{"_raw":"not-a-number"}"#),
         "mismatched type -> null, not a crash"
     );
@@ -288,56 +259,37 @@ fn a_declared_field_that_does_not_coerce_fails_only_that_field() {
         "{:?}",
         env.errors.entries()
     );
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
 fn a_declared_str_field_accepts_a_quoted_numeric_looking_value() {
     let plan = compile_ok(vec![code(0, r#"zip: str; Object.assign($, csv(_raw, ["zip"]));"#)]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_raw(&mut env, &mut b, &[r#""00501""#]);
-
-    let rows = env.run(&plan, &mut b);
-    assert_eq!(parsed(&rows[0]), parsed(br#"{"_raw":"\"00501\"","zip":"00501"}"#));
-    b.reclaim(&mut env.pool);
+    let rows = env.run_raw(&plan, &[r#""00501""#]);
+    assert_eq!(rows[0], parsed(br#"{"_raw":"\"00501\"","zip":"00501"}"#));
 }
 
 #[test]
 fn doubled_quotes_decode_to_one_literal_quote() {
     let plan = compile_ok(vec![code(0, r#"msg: str; Object.assign($, csv(_raw, ["msg"]));"#)]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_raw(&mut env, &mut b, &[r#""say ""hi""""#]);
-
-    let rows = env.run(&plan, &mut b);
-    assert_eq!(
-        parsed(&rows[0]),
-        parsed(br#"{"_raw":"\"say \"\"hi\"\"\"","msg":"say \"hi\""}"#)
-    );
-    b.reclaim(&mut env.pool);
+    let rows = env.run_raw(&plan, &[r#""say ""hi""""#]);
+    assert_eq!(rows[0], parsed(br#"{"_raw":"\"say \"\"hi\"\"\"","msg":"say \"hi\""}"#));
 }
 
 #[test]
 fn an_unterminated_quote_keeps_what_it_read_and_is_a_parse_failure_for_that_row_only() {
     let plan = compile_ok(vec![code(0, r#"a: str; Object.assign($, csv(_raw, ["a"]));"#)]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 2, 0);
-    seed_raw(&mut env, &mut b, &[r#""unterminated"#, "ok"]);
-
-    let rows = env.run(&plan, &mut b);
-    assert_eq!(
-        parsed(&rows[0]),
-        parsed(br#"{"_raw":"\"unterminated","a":"unterminated"}"#)
-    );
-    assert_eq!(parsed(&rows[1]), parsed(br#"{"_raw":"ok","a":"ok"}"#));
+    let rows = env.run_raw(&plan, &[r#""unterminated"#, "ok"]);
+    assert_eq!(rows[0], parsed(br#"{"_raw":"\"unterminated","a":"unterminated"}"#));
+    assert_eq!(rows[1], parsed(br#"{"_raw":"ok","a":"ok"}"#));
     assert!(
         env.errors
             .entries()
             .iter()
             .any(|a| a.row == 0 && matches!(a.kind, ExceptionKind::Unparsable)),
     );
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -347,12 +299,8 @@ fn tab_delimiter() {
         r#"a: i64; b: i64; Object.assign($, csv(_raw, ["a", "b"], {delimiter: "\t"}));"#,
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_raw(&mut env, &mut b, &["1\t2"]);
-
-    let rows = env.run(&plan, &mut b);
-    assert_eq!(parsed(&rows[0]), parsed(br#"{"_raw":"1\t2","a":1,"b":2}"#));
-    b.reclaim(&mut env.pool);
+    let rows = env.run_raw(&plan, &["1\t2"]);
+    assert_eq!(rows[0], parsed(br#"{"_raw":"1\t2","a":1,"b":2}"#));
 }
 
 /// A declared numeric field is trimmed before coercion; a declared `Str`
@@ -364,13 +312,10 @@ fn a_declared_numeric_field_tolerates_surrounding_whitespace() {
         r#"status: i64; name: str; Object.assign($, csv(_raw, ["status", "name"]));"#,
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_raw(&mut env, &mut b, &["  200  , spaced  "]);
-    let rows = env.run(&plan, &mut b);
-    let got = parsed(&rows[0]);
+    let rows = env.run_raw(&plan, &["  200  , spaced  "]);
+    let got = &rows[0];
     assert_eq!(got["status"], serde_json::json!(200));
     assert_eq!(got["name"], serde_json::json!(" spaced  "));
-    b.reclaim(&mut env.pool);
 }
 
 /// The datetime sugar is not JSON-specific: CSV stages every value through `Str`, the same text a JSON-declared field
@@ -389,15 +334,12 @@ fn a_declared_datetime_column_becomes_a_real_datetime() {
     ] {
         let plan = compile_ok(vec![code(0, body)]);
         let mut env = Env::new();
-        let mut b = Batch::new(&plan.slot_layout, 1, 0);
-        seed_raw(&mut env, &mut b, &[text]);
-        let rows = env.run(&plan, &mut b);
+        let rows = env.run_raw(&plan, &[text]);
         assert_eq!(
-            parsed(&rows[0])["back"],
+            rows[0]["back"],
             serde_json::json!(1_700_000_000_000i64),
             "{body} over {text:?}"
         );
-        b.reclaim(&mut env.pool);
     }
 }
 
@@ -417,23 +359,20 @@ fn a_blank_cell_under_a_typed_column_is_null_and_clean() {
         "  ,  ,  ,  ,  ",
         "7,1.5,true,1700000000000,x",
     ];
-    let mut b = Batch::new(&plan.slot_layout, lines.len(), 0);
-    seed_raw(&mut env, &mut b, &lines);
-    let rows = env.run(&plan, &mut b);
+    let rows = env.run_raw(&plan, &lines);
     for (row, want_s) in [(0, ""), (1, ""), (2, "  ")] {
-        let doc = parsed(&rows[row]);
+        let doc = &rows[row];
         for f in ["i", "f", "b", "ts"] {
             assert_eq!(doc[f], serde_json::Value::Null, "row {row} `{f}`: {doc}");
         }
         assert_eq!(doc["s"], serde_json::json!(want_s), "row {row}: {doc}");
     }
-    let doc = parsed(&rows[3]);
+    let doc = &rows[3];
     assert_eq!(doc["i"], serde_json::json!(7));
     assert_eq!(doc["f"], serde_json::json!(1.5));
     assert_eq!(doc["b"], serde_json::json!(true));
     assert_eq!(doc["s"], serde_json::json!("x"));
     assert!(env.errors.entries().is_empty(), "{:?}", env.errors.entries());
-    b.reclaim(&mut env.pool);
 }
 
 /// The tally does not count a blank under a typed column as present: a column of numbers with some empty cells
@@ -469,14 +408,8 @@ fn a_declared_field_no_header_names_is_null() {
         r#"status: i64; hsot: str; Object.assign($, csv(_raw, ["status", "host"]));"#,
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_raw(&mut env, &mut b, &["200,web01"]);
-    let rows = env.run(&plan, &mut b);
-    assert_eq!(
-        parsed(&rows[0]),
-        parsed(br#"{"_raw":"200,web01","status":200,"host":"web01"}"#)
-    );
-    b.reclaim(&mut env.pool);
+    let rows = env.run_raw(&plan, &["200,web01"]);
+    assert_eq!(rows[0], parsed(br#"{"_raw":"200,web01","status":200,"host":"web01"}"#));
 }
 
 /// An empty column table names nothing, so a declared field is null on every row.
@@ -484,11 +417,8 @@ fn a_declared_field_no_header_names_is_null() {
 fn a_declared_name_is_null_when_the_column_table_is_empty() {
     let plan = compile_ok(vec![code(0, r#"status: i64; Object.assign($, csv(_raw, []));"#)]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_raw(&mut env, &mut b, &["200"]);
-    let rows = env.run(&plan, &mut b);
-    assert_eq!(parsed(&rows[0]), parsed(br#"{"_raw":"200"}"#));
-    b.reclaim(&mut env.pool);
+    let rows = env.run_raw(&plan, &["200"]);
+    assert_eq!(rows[0], parsed(br#"{"_raw":"200"}"#));
 }
 
 /// A column routes by name, so two columns of one name write one field and the rightmost wins. That holds when the other
@@ -540,12 +470,8 @@ fn a_csv_step_keeps_its_dialect_options() {
     };
     let plan = compile_ok(vec![func(0, step)]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_raw(&mut env, &mut b, &[r"'x\'y'   z"]);
-
-    let rows = env.run(&plan, &mut b);
-    assert_eq!(parsed(&rows[0]), parsed(br#"{"_raw":"'x\\'y'   z","a":"x'y","b":"z"}"#));
-    b.reclaim(&mut env.pool);
+    let rows = env.run_raw(&plan, &[r"'x\'y'   z"]);
+    assert_eq!(rows[0], parsed(br#"{"_raw":"'x\\'y'   z","a":"x'y","b":"z"}"#));
 }
 
 /// A step that rebuilds its input leaves each skipped column empty and keeps every other byte, quotes and all, so
@@ -570,19 +496,12 @@ fn a_rebuilding_step_leaves_each_skipped_column_empty() {
     };
     let plan = compile_ok(vec![func(0, step)]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 2, 0);
-    seed_raw(&mut env, &mut b, &[r#"200,"a,b","web 01",x"#, "500,,db,"]);
-
-    let rows = env.run(&plan, &mut b);
+    let rows = env.run_raw(&plan, &[r#"200,"a,b","web 01",x"#, "500,,db,"]);
     assert_eq!(
-        parsed(&rows[0]),
+        rows[0],
         parsed(br#"{"_raw":"200,,\"web 01\",","status":"200","host":"web 01"}"#)
     );
-    assert_eq!(
-        parsed(&rows[1]),
-        parsed(br#"{"_raw":"500,,db,","status":"500","host":"db"}"#)
-    );
-    b.reclaim(&mut env.pool);
+    assert_eq!(rows[1], parsed(br#"{"_raw":"500,,db,","status":"500","host":"db"}"#));
 }
 
 /// With nothing skipped there is nothing to leave out, and the line is the line it read.
@@ -601,12 +520,8 @@ fn a_rebuilding_step_that_skips_nothing_keeps_the_line() {
     };
     let plan = compile_ok(vec![func(0, step)]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_raw(&mut env, &mut b, &[r#" "x" ,y"#]);
-
-    let rows = env.run(&plan, &mut b);
-    assert_eq!(parsed(&rows[0]), parsed(br#"{"_raw":" \"x\" ,y","a":" \"x\" "}"#));
-    b.reclaim(&mut env.pool);
+    let rows = env.run_raw(&plan, &[r#" "x" ,y"#]);
+    assert_eq!(rows[0], parsed(br#"{"_raw":" \"x\" ,y","a":" \"x\" "}"#));
 }
 
 /// Under `trim` a quote after spaces still opens a quoted column, so the rebuilt line leaves empty the column the
@@ -627,12 +542,8 @@ fn a_rebuilding_trimmed_step_leaves_a_quoted_column_empty_whole() {
     };
     let plan = compile_ok(vec![func(0, step)]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_raw(&mut env, &mut b, &[r#"1, "x,y", 3"#]);
-
-    let rows = env.run(&plan, &mut b);
-    assert_eq!(parsed(&rows[0]), parsed(br#"{"_raw":"1,, 3","a":"1","c":"3"}"#));
-    b.reclaim(&mut env.pool);
+    let rows = env.run_raw(&plan, &[r#"1, "x,y", 3"#]);
+    assert_eq!(rows[0], parsed(br#"{"_raw":"1,, 3","a":"1","c":"3"}"#));
 }
 
 /// `csvRebuild` is a function code may call: a squeezed run of delimiters is one, so the column it blanks is the
@@ -644,11 +555,7 @@ fn csv_rebuild_blanks_what_csv_skips() {
         r#"_raw = csvRebuild(_raw, ["a", null, "c"], " ", "\"", "", true, false);"#,
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 2, 0);
-    seed_raw(&mut env, &mut b, &["1   2  3", r#"1 "2 3"#]);
-
-    let rows = env.run(&plan, &mut b);
-    assert_eq!(parsed(&rows[0]), parsed(br#"{"_raw":"1     3"}"#));
-    assert_eq!(parsed(&rows[1]), parsed(br#"{"_raw":"1 \"2 3"}"#));
-    b.reclaim(&mut env.pool);
+    let rows = env.run_raw(&plan, &["1   2  3", r#"1 "2 3"#]);
+    assert_eq!(rows[0], parsed(br#"{"_raw":"1     3"}"#));
+    assert_eq!(rows[1], parsed(br#"{"_raw":"1 \"2 3"}"#));
 }
