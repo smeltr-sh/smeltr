@@ -1078,5 +1078,20 @@ test('a refused branch list says why once, on every page that reads it', async (
   await branchChip(admin).click();
   await expect(listed).toBeVisible();
   await saysWhyOnce();
+
+  // Opened before any list was read, the menu says nothing about what is saved on the branch.
+  await admin.reload();
+  await branchChip(admin).click();
+  await saysWhyOnce();
+  await expect(admin.getByRole('button', { name: 'ship-it', exact: true })).toBeVisible();
   expect(threw).toEqual([]);
+
+  // Once a list without the branch is read, the menu says that nothing is saved on it.
+  await admin.unroute('**/api/branches');
+  await api.call('DELETE', '/api/branches/ship-it');
+  await admin.keyboard.press('Escape');
+  await branchChip(admin).click();
+  await expect(
+    admin.getByRole('button', { name: /^ship-it nothing saved on it yet/ }),
+  ).toBeVisible();
 });
