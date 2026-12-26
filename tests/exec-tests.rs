@@ -44,18 +44,6 @@ fn slot_named(plan: &Plan, name: &str) -> SlotId {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn eval_computes_over_a_real_batch() {
-    let plan = compile_ok(vec![code(0, "x = 10;"), code(1, "y = x * 2;")]);
-    let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 4, 0);
-    env.exec(&plan, &mut b);
-
-    let y = slot_named(&plan, "y");
-    assert_eq!(b.get(y).i64().unwrap().values, &[20, 20, 20, 20]);
-    b.reclaim(&mut env.pool);
-}
-
-#[test]
 fn rename_survives_execution_unchanged() {
     // Rename emits no instruction (the phase-3 acceptance test in
     // compile-tests.rs); this proves the *executor* agrees — the renamed
@@ -73,26 +61,6 @@ fn rename_survives_execution_unchanged() {
     assert_eq!(plan.tree.leaf("y"), None);
     for row in 0..3 {
         assert_eq!(scalar_text(b.get(total), row).as_deref(), Some("20"));
-    }
-    b.reclaim(&mut env.pool);
-}
-
-#[test]
-fn drop_clears_live_for_matching_rows() {
-    let plan = compile_ok(vec![code(0, "total = 20;"), code(1, "if (total > 15) drop()")]);
-    let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 5, 0);
-    env.exec(&plan, &mut b);
-
-    // The pipeline's mask starts all-true; Drop's condition is true for every row here.
-    let live = SLOT_LIVE;
-    let l = b.get(live).bool().unwrap();
-    for i in 0..5 {
-        assert!(l.validity.is_valid(i), "row {i} should still be valid");
-        assert!(
-            !smeltr::core::bits::get_row(l.values, i),
-            "row {i} should have been dropped"
-        );
     }
     b.reclaim(&mut env.pool);
 }

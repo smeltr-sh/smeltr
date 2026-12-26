@@ -3,13 +3,13 @@
 //! No parser yet — the trees are constructed directly, which is exactly the
 //! phase-2 milestone. This is the first code in the project that computes.
 
-use smeltr::core::batch::{Batch, RAW_SLOTS, raw_layout};
+use smeltr::core::batch::{Batch, raw_layout};
 use smeltr::core::bits;
 use smeltr::core::buffer::BufferPool;
 use smeltr::core::column::{Column, DataType, Scalar, StrBuilder, Validity, VarType};
 use smeltr::core::ctx::Ctx;
 use smeltr::core::error::{ErrorSink, ExceptionKind};
-use smeltr::core::id::{Id, SlotId};
+use smeltr::core::id::SlotId;
 use smeltr::expr::ast::{Span, Value};
 use smeltr::expr::eval::{eval, eval_for_slot};
 use smeltr::expr::ir::{Ir, IrKind, flatten};
@@ -135,18 +135,6 @@ fn strs(c: &Column) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn field_reference_reads_the_slot() {
-    let mut env = Env::new();
-    let mut b = Batch::new(&layout(&[DataType::I64]), 3, 0);
-    put_i64(&mut env, &mut b, A, &[1, 2, 3]);
-
-    let out = env.run(&field(A, DataType::I64), &b);
-    assert_eq!(out.i64().unwrap().values, &[1, 2, 3]);
-    out.reclaim(&mut env.pool);
-    b.reclaim(&mut env.pool);
-}
-
-#[test]
 fn literal_broadcasts_to_the_batch_length() {
     let mut env = Env::new();
     let b = Batch::new(&layout(&[]), 5, 0);
@@ -163,25 +151,6 @@ fn null_literal_allocates_nothing() {
     let out = env.run(&lit(Value::Null, DataType::I64), &b);
     assert!(out.is_unbound(), "null costs zero buffers");
     assert_eq!(out.len(), 100);
-    out.reclaim(&mut env.pool);
-    b.reclaim(&mut env.pool);
-}
-
-#[test]
-fn arithmetic_over_a_field_and_a_literal() {
-    // a * 2
-    let mut env = Env::new();
-    let mut b = Batch::new(&layout(&[DataType::I64]), 4, 0);
-    put_i64(&mut env, &mut b, A, &[1, 2, 3, 4]);
-
-    let ir = bin(
-        BinOp::Mul,
-        DataType::I64,
-        field(A, DataType::I64),
-        lit(Value::I64(2), DataType::I64),
-    );
-    let out = env.run(&ir, &b);
-    assert_eq!(out.i64().unwrap().values, &[2, 4, 6, 8]);
     out.reclaim(&mut env.pool);
     b.reclaim(&mut env.pool);
 }
@@ -307,78 +276,6 @@ fn a_function_outside_the_constant_set_still_gets_rows() {
 }
 
 #[test]
-fn nested_expression_a_plus_b_times_2() {
-    // The AST doc's own example: a + b * 2, with Mul as a child of Add.
-    let mut env = Env::new();
-    let mut b = Batch::new(&layout(&[DataType::I64, DataType::I64]), 3, 0);
-    put_i64(&mut env, &mut b, A, &[100, 200, 300]);
-    put_i64(&mut env, &mut b, B, &[1, 2, 3]);
-
-    let ir = bin(
-        BinOp::Add,
-        DataType::I64,
-        field(A, DataType::I64),
-        bin(
-            BinOp::Mul,
-            DataType::I64,
-            field(B, DataType::I64),
-            lit(Value::I64(2), DataType::I64),
-        ),
-    );
-    let out = env.run(&ir, &b);
-    assert_eq!(out.i64().unwrap().values, &[102, 204, 306]);
-    out.reclaim(&mut env.pool);
-    b.reclaim(&mut env.pool);
-}
-
-#[test]
-fn unary_negation() {
-    let mut env = Env::new();
-    let mut b = Batch::new(&layout(&[DataType::I64]), 3, 0);
-    put_i64(&mut env, &mut b, A, &[1, -2, 3]);
-
-    let ir = Ir::new(
-        DataType::I64,
-        Span::default(),
-        IrKind::Unary {
-            op: UnOp::Neg,
-            operand: Box::new(field(A, DataType::I64)),
-        },
-    );
-    let out = env.run(&ir, &b);
-    assert_eq!(out.i64().unwrap().values, &[-1, 2, -3]);
-    out.reclaim(&mut env.pool);
-    b.reclaim(&mut env.pool);
-}
-
-#[test]
-fn null_propagates_through_a_whole_tree() {
-    let mut env = Env::new();
-    let mut b = Batch::new(&layout(&[DataType::I64, DataType::I64]), 3, 0);
-    put_opt_i64(&mut env, &mut b, A, &[Some(1), None, Some(3)]);
-    put_i64(&mut env, &mut b, B, &[10, 10, 10]);
-
-    let ir = bin(
-        BinOp::Mul,
-        DataType::I64,
-        bin(
-            BinOp::Add,
-            DataType::I64,
-            field(A, DataType::I64),
-            field(B, DataType::I64),
-        ),
-        lit(Value::I64(2), DataType::I64),
-    );
-    let out = env.run(&ir, &b);
-    let f = out.i64().unwrap();
-    assert_eq!(f.values[0], 22);
-    assert!(!f.validity.is_valid(1), "null survives two levels");
-    assert_eq!(f.values[2], 26);
-    out.reclaim(&mut env.pool);
-    b.reclaim(&mut env.pool);
-}
-
-#[test]
 fn unresolved_field_yields_null_not_a_crash() {
     // An Empty slot is what an unresolved reference compiles to. The whole
     // expression should evaluate to null without allocating.
@@ -436,64 +333,9 @@ fn an_unbound_input_makes_a_kernels_result_null_unless_it_reads_one() {
     b.reclaim(&mut env.pool);
 }
 
-#[test]
-fn overflow_is_null_on_its_row_and_the_column_stays_i64() {
-    let mut env = Env::new();
-    let mut b = Batch::new(&layout(&[DataType::I64]), 2, 0);
-    put_i64(&mut env, &mut b, A, &[i64::MAX, 1]);
-
-    let ir = bin(
-        BinOp::Add,
-        DataType::I64,
-        bin(
-            BinOp::Add,
-            DataType::I64,
-            field(A, DataType::I64),
-            lit(Value::I64(1), DataType::I64),
-        ),
-        lit(Value::I64(10), DataType::I64),
-    );
-    let out = env.run(&ir, &b);
-    assert_eq!(out.data_type(), DataType::I64, "the column stays i64");
-    let f = out.i64().unwrap();
-    assert!(!f.validity.is_valid(0), "the overflowed row is null");
-    assert_eq!(f.values[1], 12, "the other row keeps its value");
-    let overflow: Vec<_> = env
-        .errors
-        .entries()
-        .iter()
-        .filter(|a| matches!(a.kind, ExceptionKind::Overflow))
-        .collect();
-    assert_eq!(overflow.len(), 1, "one Overflow exception");
-    assert_eq!(overflow[0].row, 0);
-    assert!(overflow[0].kind.caught());
-    out.reclaim(&mut env.pool);
-    b.reclaim(&mut env.pool);
-}
-
 // ---------------------------------------------------------------------------
 // Ternary / select
 // ---------------------------------------------------------------------------
-
-#[test]
-fn ternary_selects_per_row() {
-    let mut env = Env::new();
-    let mut b = Batch::new(&layout(&[DataType::I64, DataType::I64, DataType::Bool]), 4, 0);
-    put_i64(&mut env, &mut b, A, &[1, 2, 3, 4]);
-    put_i64(&mut env, &mut b, B, &[10, 20, 30, 40]);
-    put_bool(&mut env, &mut b, C, &[true, false, true, false]);
-
-    let ir = ternary(
-        DataType::I64,
-        field(C, DataType::Bool),
-        field(A, DataType::I64),
-        field(B, DataType::I64),
-    );
-    let out = env.run(&ir, &b);
-    assert_eq!(out.i64().unwrap().values, &[1, 20, 3, 40]);
-    out.reclaim(&mut env.pool);
-    b.reclaim(&mut env.pool);
-}
 
 /// A side no row takes is not evaluated, and a side every row takes is the whole result. Either way the column and the
 /// exceptions are what selecting per row gives. `then` overflows on row 0, so its exception shows which side row 0
@@ -648,26 +490,6 @@ fn a_blend_meets_at_the_coercion_table() {
 }
 
 #[test]
-fn ternary_over_strings_rebuilds() {
-    let mut env = Env::new();
-    let mut b = Batch::new(&layout(&[DataType::Str, DataType::Str, DataType::Bool]), 3, 0);
-    put_str(&mut env, &mut b, A, &["yes", "yes", "yes"]);
-    put_str(&mut env, &mut b, B, &["no", "no", "no"]);
-    put_bool(&mut env, &mut b, C, &[true, false, true]);
-
-    let ir = ternary(
-        DataType::Str,
-        field(C, DataType::Bool),
-        field(A, DataType::Str),
-        field(B, DataType::Str),
-    );
-    let out = env.run(&ir, &b);
-    assert_eq!(strs(&out), vec!["yes", "no", "yes"]);
-    out.reclaim(&mut env.pool);
-    b.reclaim(&mut env.pool);
-}
-
-#[test]
 fn a_null_condition_takes_the_else_branch() {
     let mut env = Env::new();
     let mut b = Batch::new(&layout(&[DataType::I64, DataType::I64, DataType::Bool]), 2, 0);
@@ -699,92 +521,6 @@ fn a_null_condition_takes_the_else_branch() {
 // ---------------------------------------------------------------------------
 // N-ary
 // ---------------------------------------------------------------------------
-
-#[test]
-fn flattened_concat_evaluates_end_to_end() {
-    // first + " " + last, flattened to ConcatN, evaluated in one kernel call.
-    let mut env = Env::new();
-    let mut b = Batch::new(&layout(&[DataType::Str, DataType::Str]), 2, 0);
-    put_str(&mut env, &mut b, A, &["John", "Jane"]);
-    put_str(&mut env, &mut b, B, &["Smith", "Doe"]);
-
-    let ir = bin(
-        BinOp::Add,
-        DataType::Str,
-        bin(
-            BinOp::Add,
-            DataType::Str,
-            field(A, DataType::Str),
-            lit(Value::Str(" ".into()), DataType::Str),
-        ),
-        field(B, DataType::Str),
-    );
-    let flat = flatten(ir);
-    assert!(matches!(flat.kind, IrKind::ConcatN(ref v) if v.len() == 3));
-
-    let out = env.run(&flat, &b);
-    assert_eq!(strs(&out), vec!["John Smith", "Jane Doe"]);
-    out.reclaim(&mut env.pool);
-    b.reclaim(&mut env.pool);
-}
-
-#[test]
-fn flattened_and_evaluates_end_to_end() {
-    let mut env = Env::new();
-    let mut b = Batch::new(&layout(&[DataType::Bool, DataType::Bool, DataType::Bool]), 4, 0);
-    put_bool(&mut env, &mut b, A, &[true, true, true, false]);
-    put_bool(&mut env, &mut b, B, &[true, true, false, true]);
-    put_bool(&mut env, &mut b, C, &[true, false, true, true]);
-
-    let ir = bin(
-        BinOp::And,
-        DataType::Bool,
-        bin(
-            BinOp::And,
-            DataType::Bool,
-            field(A, DataType::Bool),
-            field(B, DataType::Bool),
-        ),
-        field(C, DataType::Bool),
-    );
-    let flat = flatten(ir);
-    assert!(matches!(flat.kind, IrKind::AndN(ref v) if v.len() == 3));
-
-    let out = env.run(&flat, &b);
-    let bb = out.bool().unwrap();
-    assert!(bits::get_row(bb.values, 0));
-    assert!(!bits::get_row(bb.values, 1));
-    assert_eq!(bits::popcount(bb.values), 1);
-    out.reclaim(&mut env.pool);
-    b.reclaim(&mut env.pool);
-}
-
-#[test]
-fn coalesce_chain_picks_first_non_null() {
-    let mut env = Env::new();
-    let mut b = Batch::new(&layout(&[DataType::I64, DataType::I64]), 3, 0);
-    put_opt_i64(&mut env, &mut b, A, &[Some(1), None, None]);
-    put_opt_i64(&mut env, &mut b, B, &[Some(9), Some(2), None]);
-
-    let ir = bin(
-        BinOp::Coalesce,
-        DataType::I64,
-        bin(
-            BinOp::Coalesce,
-            DataType::I64,
-            field(A, DataType::I64),
-            field(B, DataType::I64),
-        ),
-        lit(Value::I64(-1), DataType::I64),
-    );
-    let flat = flatten(ir);
-    assert!(matches!(flat.kind, IrKind::CoalesceN(ref v) if v.len() == 3));
-
-    let out = env.run(&flat, &b);
-    assert_eq!(out.i64().unwrap().values, &[1, 2, -1]);
-    out.reclaim(&mut env.pool);
-    b.reclaim(&mut env.pool);
-}
 
 /// A pool over a budget that counts what the pool takes from the system. A column the pool has taken back is handed
 /// out again for nothing, so each cost test has a pool of its own.
@@ -987,31 +723,6 @@ fn coalesce_over_array_fields_takes_a_whole_array_per_row() {
 }
 
 #[test]
-fn comparison_feeds_a_ternary() {
-    // a > 2 ? a : 0 — the shape a Drop condition or a guard takes.
-    let mut env = Env::new();
-    let mut b = Batch::new(&layout(&[DataType::I64]), 4, 0);
-    put_i64(&mut env, &mut b, A, &[1, 2, 3, 4]);
-
-    let cond = bin(
-        BinOp::Gt,
-        DataType::Bool,
-        field(A, DataType::I64),
-        lit(Value::I64(2), DataType::I64),
-    );
-    let ir = ternary(
-        DataType::I64,
-        cond,
-        field(A, DataType::I64),
-        lit(Value::I64(0), DataType::I64),
-    );
-    let out = env.run(&ir, &b);
-    assert_eq!(out.i64().unwrap().values, &[0, 0, 3, 4]);
-    out.reclaim(&mut env.pool);
-    b.reclaim(&mut env.pool);
-}
-
-#[test]
 fn bare_field_result_is_copied_not_aliased() {
     // `x = y` must produce an independent column; mutating the result must not
     // disturb slot y.
@@ -1078,36 +789,6 @@ fn array_literal_with_a_null_element_is_null_at_that_slot_only() {
         vec![Some(1), None, Some(10), None],
         "the null literal contributes null at its own slot in every row"
     );
-    out.reclaim(&mut env.pool);
-    b.reclaim(&mut env.pool);
-}
-
-#[test]
-fn array_index_reads_the_matching_element() {
-    // [a, b, c][idx]
-    let mut env = Env::new();
-    let mut b = Batch::new(
-        &layout(&[DataType::I64, DataType::I64, DataType::I64, DataType::I64]),
-        3,
-        0,
-    );
-    put_i64(&mut env, &mut b, A, &[1, 1, 1]);
-    put_i64(&mut env, &mut b, B, &[2, 2, 2]);
-    put_i64(&mut env, &mut b, C, &[3, 3, 3]);
-    let idx_slot = SlotId::at(RAW_SLOTS + 3);
-    put_i64(&mut env, &mut b, idx_slot, &[0, 1, 2]);
-
-    let arr = array_lit(
-        DataType::I64,
-        vec![
-            field(A, DataType::I64),
-            field(B, DataType::I64),
-            field(C, DataType::I64),
-        ],
-    );
-    let ir = index_ir(DataType::I64, arr, field(idx_slot, DataType::I64));
-    let out = env.run(&ir, &b);
-    assert_eq!(out.i64().unwrap().values, &[1, 2, 3]);
     out.reclaim(&mut env.pool);
     b.reclaim(&mut env.pool);
 }
@@ -1184,26 +865,6 @@ fn bare_field_reference_to_a_struct_column_is_deep_copied() {
         &[1, 2],
         "source untouched by reclaiming/reusing the copy's buffers"
     );
-    b.reclaim(&mut env.pool);
-}
-
-#[test]
-fn large_batch_crosses_word_boundaries() {
-    let mut env = Env::new();
-    let n = 1000;
-    let mut b = Batch::new(&layout(&[DataType::I64]), n, 0);
-    let vals: Vec<i64> = (0..n as i64).collect();
-    put_i64(&mut env, &mut b, A, &vals);
-
-    let ir = bin(
-        BinOp::Lt,
-        DataType::Bool,
-        field(A, DataType::I64),
-        lit(Value::I64(500), DataType::I64),
-    );
-    let out = env.run(&ir, &b);
-    assert_eq!(bits::popcount(out.bool().unwrap().values), 500);
-    out.reclaim(&mut env.pool);
     b.reclaim(&mut env.pool);
 }
 

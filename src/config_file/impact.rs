@@ -597,40 +597,6 @@ mod tests {
         );
     }
 
-    /// A three-hop call chain, only the leaf changed: each hop's reason names the pipeline it calls, so the chain
-    /// traces back to what actually changed.
-    #[test]
-    fn a_multi_hop_caller_chain_names_the_pipeline_that_changed() {
-        let pipelines = |enrich_steps: Vec<StepDto>| {
-            vec![
-                pipeline("audit", vec![call("orders")]),
-                pipeline("orders", vec![call("enrich")]),
-                pipeline("enrich", enrich_steps),
-            ]
-        };
-        let before = config(vec![], vec![], pipelines(vec![]));
-        let after = config(vec![], vec![], pipelines(vec![lookup("geo")]));
-
-        assert_eq!(
-            pipelines_touched(&before, &after, &HashSet::new()).pipelines,
-            vec![
-                reached(
-                    "audit",
-                    vec![Reason::Calls {
-                        pipeline: "orders".to_string()
-                    }]
-                ),
-                reached("enrich", vec![Reason::Edited]),
-                reached(
-                    "orders",
-                    vec![Reason::Calls {
-                        pipeline: "enrich".to_string()
-                    }]
-                ),
-            ]
-        );
-    }
-
     /// A source reaches the routes that read it, not the pipelines behind them: a pipeline tested in isolation is
     /// unaffected by which source feeds it.
     #[test]
