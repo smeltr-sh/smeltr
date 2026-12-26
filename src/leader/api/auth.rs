@@ -457,7 +457,7 @@ const NO_MATCH: &str = "no enabled account has this username and password";
 const NOTHING_HELD: &str = "your account has no permissions -- ask an administrator to give it a role";
 
 /// The same refusal, as the log gives it to an administrator.
-const NO_AREA: &str = "no role gives access to any area";
+pub(crate) const NO_AREA: &str = "no role gives access to any area";
 
 /// `DELETE /api/auth/session`: end this session.
 ///
