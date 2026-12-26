@@ -1,7 +1,8 @@
 //! A sender that misbehaves at the transport, on this host, as `tests/live/socket-sender/send.py` does from a
 //! container: it writes a connection's bytes in pieces with pauses between them, speaks plain TCP to TLS or presents
 //! a certificate of any kind, ends by a hang-up, a reset or a half-close, holds connections idle or stalled, and
-//! storms. It knows nothing of what it sends, but where told to it reads HTTP answers, one for each request.
+//! storms. It can also leave its side open for the receiver to close. It knows nothing of what it sends, but where told
+//! to it reads HTTP answers, one for each request.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
@@ -109,7 +110,7 @@ pub struct Sent {
     pub written: usize,
     /// The status of each answer it read, in order.
     pub statuses: Vec<u16>,
-    /// Why the receiver did not hang up once the sender had, where it did not.
+    /// Why the receiver did not hang up once the sender was done, where it did not.
     pub left_open: Option<String>,
 }
 
