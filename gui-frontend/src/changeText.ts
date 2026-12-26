@@ -1,7 +1,7 @@
 // The words a change is opened with.
 //
 // A change's title becomes `main`'s commit subject and its description the
-// body (`git.rs`, `deploy_change`), so both are read off what actually
+// body (`git/deploys.rs`, `deploy_change`), so both are read off what actually
 // differs rather than asked for. The comparison is structural: every word
 // names a field, an id, a pipeline's name or a value that is really there,
 // and nothing is inferred. A pipeline is said by its name, wherever it
