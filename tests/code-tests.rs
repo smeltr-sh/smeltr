@@ -7259,6 +7259,47 @@ fn an_empty_object_claims_its_name() {
     assert_eq!(fields(&rows[0]), json!({}));
 }
 
+/// An object no field of which holds a value is null wherever it is read: a field declared a variant or left
+/// undeclared, a member, and an element of an array. One that holds a value at any depth, or an empty array, is not.
+#[test]
+fn an_object_with_no_value_in_it_is_null_wherever_it_is_read() {
+    let objects = [
+        (r#"{}"#, true),
+        (r#"{"k":null}"#, true),
+        (r#"{"k":{"j":{}}}"#, true),
+        (r#"{"k":{"j":0}}"#, false),
+        (r#"{"k":[]}"#, false),
+        ("null", true),
+        ("[]", false),
+        ("\"\"", false),
+    ];
+    for (place, record) in [
+        ("v", "{\"v\":@}"),
+        ("v.in", "{\"v\":{\"in\":@,\"z\":1}}"),
+        ("v[1]", "{\"v\":[1,@]}"),
+    ] {
+        for declared in ["", "v: variant;"] {
+            let plan = ok(vec![code(
+                0,
+                &format!(
+                    "{declared} {JSON} none = isNull({place}); eq = {place} == null; ne = {place} != null;
+                     other = isNull({place} ?? \"other\") ? \"null\" : \"value\"; took = ({place} ?? \"other\") as str;"
+                ),
+            )]);
+            let texts: Vec<String> = objects.iter().map(|(o, _)| record.replace('@', o)).collect();
+            let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+            for ((object, null), row) in objects.iter().zip(run(&plan, &texts)) {
+                let what = format!("{declared} {place} of {object}: {row}");
+                assert_eq!(row["none"], *null, "{what}");
+                assert_eq!(row["eq"], *null, "{what}");
+                assert_eq!(row["ne"], !null, "{what}");
+                assert_eq!(row["other"], "value", "{what}");
+                assert_eq!(row["took"] == "other", *null, "{what}");
+            }
+        }
+    }
+}
+
 /// A spread of an object lays its unclaimed keys over the fields before it, as it lays its leaves.
 #[test]
 fn a_spread_lays_an_objects_unclaimed_keys_over_the_fields_before_it() {
