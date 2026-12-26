@@ -4,8 +4,8 @@ A system of the [design document](../smeltr-design.md).
 
 Seven things go wrong, kept separate because the right response differs. Each
 names who decides, what stops, and what bounds memory while it is stopped.
-Three of them the runtime waits out or works around on its own. The other four
-are exceptions: each has a kind, every kind is answered from one list of five
+Three of them the runtime waits out or works around on its own, until one
+record alone is too large. The other four are exceptions: each has a kind, every kind is answered from one list of five
 answers, and a record takes the strongest answer of its kinds.
 
 ```mermaid
@@ -42,7 +42,8 @@ answers for. Each has a kind, and each kind belongs to one category:
   was replaced, or an encoding was guessed.
 - **delivery**: the kinds no pipeline answers on its own record:
   - `Unmatched`, a record no route took or no delivery rule of its route took;
-  - `Unprocessable`, a record no pipeline could finish;
+  - `Unprocessable`, a record no pipeline could finish, or one too large alone
+    for its destination;
   - `Refused`, a record a destination refused.
 
 A `try` catches every category but encoding and delivery
@@ -98,9 +99,10 @@ steps and nothing else.
 
 ## The tag
 
-A record with an exception not ignored gets the tag field, whatever its
-answer. Under drop and block it is not sent, so the tag reaches a destination
-only on a tagged or delivered record.
+A record its pipeline marked with an exception not ignored gets the tag field,
+whatever its answer. The delivery kinds set no tag. Under drop and block the
+record is not sent, so the tag reaches a destination only on a tagged or
+delivered record.
 
 The tag says where the record failed and why:
 
@@ -182,14 +184,14 @@ deliver its way back to health. What releases it depends on what blocked:
 
 | what blocked | what releases it |
 |---|---|
-| unmatched records | a new config: the same records meet the same routes, so it is decided before any pipeline runs |
+| unmatched records | a new config: the same records meet the same routes and delivery rules. When no route takes a record, that is decided before any pipeline runs |
 | failed or unprocessable records | a new config: the same records fail the same way |
 | refused records | the destination taking them. The fix for a refusal is usually the destination's own, and nothing tells the worker it is done, so the refused records are sent again until they are delivered |
 | records it cannot deliver anywhere, with none refused or held | the destination taking records again |
-| a block that kept nothing | an empty poll, once nothing is outstanding |
 
 A blocked source reports which of these holds it, so its warning says what
-will release it.
+will release it. A block that kept nothing releases on an empty poll, once
+nothing is outstanding.
 
 ## What is counted
 
@@ -198,7 +200,8 @@ must not round into "sent":
 
 - a record that matched no route;
 - a record its pipeline failed and dropped;
-- a record no pipeline could process;
+- a record no pipeline could process, where it was dropped or was too large
+  for the memory budget;
 - a record whose pipeline ran and whose every delivery rule then declined it;
 - a record dropped after a destination refused it.
 
