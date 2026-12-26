@@ -7315,6 +7315,43 @@ fn an_object_with_no_value_in_it_converts_to_no_array() {
     }
 }
 
+/// `keys` and `entries` leave out a field whose value is an object with no value in it, whether the type names the field
+/// or not.
+#[test]
+fn keys_and_entries_leave_out_an_object_with_no_value_in_it() {
+    for ty in [
+        "{f: variant, g: variant}",
+        "{...}",
+        "{f: {k: variant}, g: {k: variant}}",
+    ] {
+        let plan = ok(vec![code(
+            0,
+            &format!("{JSON} o = v[0] as {ty}; k = o.keys(); e = o.entries();"),
+        )]);
+        let docs = [
+            r#"{"v":[{"f":{},"g":{"k":1}}]}"#,
+            r#"{"v":[{"f":{"k":{}},"g":{"k":1}}]}"#,
+            r#"{"v":[{"f":{"k":0},"g":{"k":1}}]}"#,
+            r#"{"v":[{"f":{}}]}"#,
+        ];
+        let rows = run(&plan, &docs);
+        let g = json!({"key": "g", "value": {"k": 1}});
+        for row in &rows[..2] {
+            assert_eq!(row["k"], json!(["g"]), "{ty}: {row}");
+            assert_eq!(row["e"], json!([g]), "{ty}: {row}");
+        }
+        assert_eq!(rows[2]["k"], json!(["f", "g"]), "{ty}: {}", rows[2]);
+        assert_eq!(
+            rows[2]["e"],
+            json!([{"key": "f", "value": {"k": 0}}, g]),
+            "{ty}: {}",
+            rows[2]
+        );
+        assert_eq!(rows[3]["k"], json!([]), "{ty}: {}", rows[3]);
+        assert_eq!(rows[3]["e"], json!([]), "{ty}: {}", rows[3]);
+    }
+}
+
 /// A spread of an object lays its unclaimed keys over the fields before it, as it lays its leaves.
 #[test]
 fn a_spread_lays_an_objects_unclaimed_keys_over_the_fields_before_it() {
