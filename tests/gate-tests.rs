@@ -1098,6 +1098,22 @@ fn a_connector_names_only_a_certificate_the_list_holds() {
     assert_eq!(saved["ok"], true, "{saved}");
 }
 
+/// A script that mistypes a secret's name or version is told so, and not that its value is wrong.
+#[test]
+fn a_secret_that_does_not_exist_is_not_verified() {
+    let leader = start("verify-missing");
+    let op = operator(&leader);
+    let secret = serde_json::json!({ "name": "token", "custody": "leader-stored", "value": "hunter2" });
+    let (_, created) = leader.post_as(&op, "/api/secrets", secret);
+    assert_eq!(created["ok"], true, "{created}");
+    for (name, version, expected) in [("token", 1, 200), ("token", 2, 404), ("tokn", 1, 404)] {
+        let body = serde_json::json!({ "version": version, "candidate": "hunter2" });
+        let (status, answer) = leader.post_as(&op, &format!("/api/secrets/{name}/verify"), body);
+        assert_eq!(status, expected, "{name} {version}: {answer}");
+        assert_eq!(answer["ok"], expected == 200, "{name} {version}: {answer}");
+    }
+}
+
 /// A certificate is uploaded to the list, kept out of the secrets, replaced by a new version and deleted. A key that
 /// is not the certificate's is refused before anything is stored.
 #[test]
