@@ -355,7 +355,8 @@ pub(crate) async fn delete_secret(
 }
 
 /// Whether a candidate is the stored value -- what tells an admin a credential still needs rotating without showing
-/// it to them. Every attempt is logged whatever the answer, and the rate is bounded (see [`VerifyLimiter`]).
+/// it to them. Every check of a version the leader holds is logged, whatever the answer. The rate is bounded (see
+/// [`VerifyLimiter`]).
 pub(crate) async fn verify_secret(
     State(state): State<AppState>,
     actor: Option<axum::Extension<store::Actor>>,

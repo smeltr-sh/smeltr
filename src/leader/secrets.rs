@@ -741,7 +741,7 @@ mod catalog_tests {
     use crate::leader::api::secrets::{
         PointSecretRequest, PointedSecret, delete_secret, forget_secret_version, point_secret,
     };
-    use crate::leader::envelope::Envelope;
+    use crate::leader::envelope::{Envelope, ErrorKind};
     use crate::leader::secrets_delivery_tests::{deploy_bundle, destinations, state};
     use crate::leader::store::Custody;
     use crate::leader::{AppState, git, store};
@@ -1030,7 +1030,8 @@ mod catalog_tests {
 
         let gone = delete_secret(State(state.clone()), None, Path("unrelated".to_string())).await;
         assert!(gone.succeeded(), "nothing names it: {:?}", gone.errors);
-        assert!(state.store.verify_secret("unrelated", 1, "swordfish").is_err());
+        let missing = state.store.verify_secret("unrelated", 1, "swordfish").unwrap_err();
+        assert_eq!(missing.kind, ErrorKind::NotFound);
     }
 
     /// Every delete, forget and store asks one question of the same answer: the deployed commit's versions, and
