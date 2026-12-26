@@ -3885,6 +3885,10 @@ struct ProviderState {
     refresh_tokens: Mutex<std::collections::HashSet<String>>,
     /// Set once the person's session here has ended: no refresh is taken after.
     grants_withdrawn: std::sync::atomic::AtomicBool,
+    /// The id of the key it says it signs with. Its key set holds only `k1`.
+    signs_with: Mutex<&'static str>,
+    /// Set when the key set cannot be read.
+    keys_unreadable: std::sync::atomic::AtomicBool,
 }
 
 /// An OpenID provider in this process: discovery, its key, an authorize endpoint that signs in [`Person`] at once,
@@ -3919,6 +3923,8 @@ impl Provider {
             codes: Mutex::new(std::collections::HashMap::new()),
             refresh_tokens: Mutex::new(std::collections::HashSet::new()),
             grants_withdrawn: std::sync::atomic::AtomicBool::new(false),
+            signs_with: Mutex::new("k1"),
+            keys_unreadable: std::sync::atomic::AtomicBool::new(false),
         });
         let app = axum::Router::new()
             .route("/.well-known/openid-configuration", get(discovery))
@@ -3943,6 +3949,11 @@ impl Provider {
     fn withdraws_grants(&self) {
         (self.state.grants_withdrawn).store(true, std::sync::atomic::Ordering::SeqCst);
     }
+
+    /// From now on, answer no request for the keys.
+    fn hides_its_keys(&self) {
+        (self.state.keys_unreadable).store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 async fn discovery(axum::extract::State(p): axum::extract::State<Arc<ProviderState>>) -> axum::Json<serde_json::Value> {
@@ -3957,14 +3968,19 @@ async fn discovery(axum::extract::State(p): axum::extract::State<Arc<ProviderSta
     }))
 }
 
-async fn jwks(axum::extract::State(p): axum::extract::State<Arc<ProviderState>>) -> axum::Json<serde_json::Value> {
+async fn jwks(axum::extract::State(p): axum::extract::State<Arc<ProviderState>>) -> axum::response::Response {
     use aws_lc_rs::signature::KeyPair;
+    use axum::response::IntoResponse;
+    if p.keys_unreadable.load(std::sync::atomic::Ordering::SeqCst) {
+        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     // An uncompressed point: 0x04, then x, then y.
     let point = p.key.public_key().as_ref().to_vec();
     axum::Json(serde_json::json!({ "keys": [{
         "kty": "EC", "crv": "P-256", "kid": "k1", "use": "sig", "alg": "ES256",
         "x": b64url(&point[1..33]), "y": b64url(&point[33..65]),
     }]}))
+    .into_response()
 }
 
 async fn authorize(
@@ -4044,7 +4060,8 @@ fn tokens_for(p: &ProviderState, nonce: Option<&str>) -> serde_json::Value {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let header = b64url(br#"{"alg":"ES256","kid":"k1","typ":"JWT"}"#);
+    let header = serde_json::json!({ "alg": "ES256", "kid": *p.signs_with.lock(), "typ": "JWT" });
+    let header = b64url(header.to_string().as_bytes());
     let mut claims = serde_json::json!({
         "iss": p.issuer, "sub": person.subject, "aud": CLIENT_ID, "iat": now, "exp": now + 300,
         "name": person.name, "email": person.email, "email_verified": true, "groups": person.groups,
@@ -4306,6 +4323,27 @@ fn a_provider_sign_in_ends_in_a_session_like_a_password_one() {
 
     // And a password still signs in, whatever the provider does.
     leader.sign_in("admin", SETTLED_PASSWORD);
+}
+
+/// A token signed with a key the provider does not publish is refused. When the keys cannot be read, the leader
+/// cannot check the token, so it blames the provider and does not refuse the person.
+#[test]
+fn a_token_is_refused_for_its_key_only_when_the_keys_can_be_read() {
+    let leader = start("oidc-unread-key");
+    let op = operator(&leader);
+    let provider = Provider::start(ada());
+    configure_oidc(&leader, &op, &provider, "smeltr-admins");
+    *provider.state.signs_with.lock() = "k2";
+    assert_eq!(oidc_sign_in(&leader), ("/?oidc=refused".to_string(), None));
+    let lines = leader.logged(&op.session, "accounts", "sign_in_refused", |lines| lines.len() == 1);
+    assert_eq!(
+        lines[0]["reason"],
+        "the ID token was refused: it was signed with a key the provider does not publish"
+    );
+
+    provider.hides_its_keys();
+    assert_eq!(oidc_sign_in(&leader), ("/?oidc=provider".to_string(), None));
+    leader.said_eventually("accounts provider", "the OIDC provider's keys could not be read");
 }
 
 /// A sign-in the store cannot record is turned away, and the failure is logged under `accounts`, with the other sign-in lines.

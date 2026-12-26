@@ -277,16 +277,17 @@ impl Oidc {
         }
         let jwks = oidc::fetch_jwks(&known.client, &known.provider.jwks_uri)
             .await
-            .map_err(Unverified::KeysUnavailable)?;
+            .map_err(|why| {
+                tracing::warn!(name: "provider", target: "accounts", issuer = %known.issuer, error = %why, "the OIDC provider's keys could not be read");
+                Unverified::KeysUnavailable
+            })?;
         let checked = oidc::verify_id_token(token, &jwks, expect, groups_claim);
         if let Some(held) = self.cache().known.as_mut().filter(|k| k.issuer == known.issuer) {
             held.jwks = jwks;
         }
         checked.map_err(|refusal| {
             Unverified::Refused(match refusal {
-                oidc::Refusal::UnknownKey => {
-                    "the ID token was signed with a key the provider does not publish".to_string()
-                }
+                oidc::Refusal::UnknownKey => "it was signed with a key the provider does not publish".to_string(),
                 oidc::Refusal::Invalid(why) => why,
             })
         })
@@ -298,15 +299,7 @@ enum Unverified {
     /// The token is not one to believe.
     Refused(String),
     /// It names a key the provider's set could not be read for, so nothing is known of the token.
-    KeysUnavailable(String),
-}
-
-impl std::fmt::Display for Unverified {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Unverified::Refused(why) | Unverified::KeysUnavailable(why) => f.write_str(why),
-        }
-    }
+    KeysUnavailable,
 }
 
 /// Discovery for `issuer`, and the keys it names.
@@ -603,7 +596,10 @@ pub(crate) async fn callback(
         .await
     {
         Ok(claims) => claims,
-        Err(e) => return refused(&settings.issuer, None, &format!("the ID token was refused: {e}")).await,
+        Err(Unverified::Refused(why)) => {
+            return refused(&settings.issuer, None, &format!("the ID token was refused: {why}")).await;
+        }
+        Err(Unverified::KeysUnavailable) => return back_to_gui(&auth, Ended::Provider, Some(state)),
     };
     let store = auth.store.clone();
     let roles = match blocking(move || store.list_roles()).await {
@@ -786,8 +782,7 @@ async fn refreshed_one(
         Err(Unverified::Refused(why)) => {
             return end_session(auth, &d, &format!("its refreshed ID token was refused: {why}")).await;
         }
-        Err(Unverified::KeysUnavailable(why)) => {
-            tracing::warn!(name: "provider", target: "accounts", issuer = %settings.issuer, error = %why, "the OIDC provider's keys could not be read");
+        Err(Unverified::KeysUnavailable) => {
             // Renewed rather than retried, so a refresh token the provider rotated is the one spent next time.
             return auth.sessions.renewed(&d.key, refreshed.refresh_token, Instant::now());
         }
