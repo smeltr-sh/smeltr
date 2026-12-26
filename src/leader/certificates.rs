@@ -10,7 +10,7 @@ use super::secrets::{SecretOut, SecretVersionOut, is_certificate, store_value};
 use super::store::{Issued, Kept, Store, StoreError};
 use super::{AppState, accounts, asked_by, blocking, run_store, store, tls, warnings};
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct CertificateOut {
     name: String,
@@ -35,26 +35,19 @@ struct CertificateOut {
     kept: Option<&'static str>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CertificateRequest {
-    /// The new certificate's name. Ignored when replacing one, which the path names.
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    description: String,
     /// PEM: the certificate, then any intermediates, then optionally the root.
     pub certificate: String,
     /// PEM, unencrypted.
     pub private_key: String,
 }
 
-impl CertificateRequest {
-    /// Whether the certificate reads as one and the key is its key.
-    fn check(&self) -> Result<(), String> {
-        tls::describe_each(self.certificate.as_bytes(), "the certificate")?;
-        tls::is_pair(self.certificate.as_bytes(), self.private_key.as_bytes())
-    }
+/// Whether `certificate` reads as one and `private_key` is its key.
+fn check_pair(certificate: &str, private_key: &str) -> Result<(), String> {
+    tls::describe_each(certificate.as_bytes(), "the certificate")?;
+    tls::is_pair(certificate.as_bytes(), private_key.as_bytes())
 }
 
 /// The newest version of the certificate `name` and its chain, `None` where it is no certificate.
@@ -141,16 +134,16 @@ pub async fn list_certificates(State(state): State<AppState>) -> Result<Envelope
     .map_err(Refusal::from)
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct CertificateList {
     certificates: Vec<CertificateOut>,
 }
 
 /// What `POST /api/certificates` lists: a certificate supplied with its key, or one this leader's authority issues.
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum NewCertificate {
-    Supplied(CertificateRequest),
+    Supplied(SupplyRequest),
     Issued(IssueRequest),
 }
 
@@ -166,9 +159,20 @@ pub async fn create_certificate(
     }
 }
 
-async fn add_supplied(state: AppState, actor: &store::Actor, req: CertificateRequest) -> Envelope {
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SupplyRequest {
+    name: String,
+    #[serde(default)]
+    description: String,
+    /// As in [`CertificateRequest`], like the key.
+    certificate: String,
+    private_key: String,
+}
+
+async fn add_supplied(state: AppState, actor: &store::Actor, req: SupplyRequest) -> Envelope {
     let event = accounts::event_for(actor, "certificate-create", &req.name, "ok");
-    if let Err(e) = req.check() {
+    if let Err(e) = check_pair(&req.certificate, &req.private_key) {
         return Envelope::refused(Refusal::invalid(e));
     }
     match run_store(state.store, move |s| {
@@ -187,7 +191,7 @@ async fn add_supplied(state: AppState, actor: &store::Actor, req: CertificateReq
     }
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct IssueRequest {
     name: String,
@@ -213,7 +217,9 @@ async fn issue_certificate(state: AppState, actor: &store::Actor, req: IssueRequ
         .filter(|n| !n.is_empty())
         .collect();
     if names.is_empty() {
-        return Envelope::refused(Refusal::invalid("Issued for needs at least one DNS name or IP address"));
+        return Envelope::refused(Refusal::invalid(
+            "An issued certificate needs at least one DNS name or IP address",
+        ));
     }
     if req.validity_days < 1 {
         return Envelope::refused(Refusal::invalid("a certificate must be valid for at least a day"));
@@ -346,7 +352,7 @@ async fn kept_as(state: &AppState, name: &str) -> Result<Option<Kept>, StoreErro
 }
 
 /// Stores a new version of a certificate. The route is in `api::certificates`, which also serves the new version when
-/// the leader serves that certificate; a worker gets it on its next deploy.
+/// the leader serves that certificate; a worker gets it from its next heartbeat.
 ///
 /// `actor` is optional for the reason [`create_certificate`]'s is: a router composed without the gate.
 pub async fn replace_certificate(
@@ -355,7 +361,7 @@ pub async fn replace_certificate(
     Path(name): Path<String>,
     Json(req): Json<CertificateRequest>,
 ) -> Envelope {
-    if let Err(e) = req.check() {
+    if let Err(e) = check_pair(&req.certificate, &req.private_key) {
         return Envelope::refused(Refusal::invalid(e));
     }
     let how = match kept_as(&state, &name).await {
@@ -668,8 +674,6 @@ mod certificate_list_tests {
             None,
             Path("acme".to_string()),
             Json(CertificateRequest {
-                name: String::new(),
-                description: String::new(),
                 certificate: chain,
                 private_key: key,
             }),
@@ -685,14 +689,21 @@ mod certificate_list_tests {
         );
     }
 
+    fn supplied(name: &str, pair: CertificateRequest) -> NewCertificate {
+        NewCertificate::Supplied(SupplyRequest {
+            name: name.to_string(),
+            description: String::new(),
+            certificate: pair.certificate,
+            private_key: pair.private_key,
+        })
+    }
+
     /// A self-signed certificate and its key, its Extended Key Usage naming `purposes` where any are given.
     fn for_purposes(purposes: Vec<rcgen::ExtendedKeyUsagePurpose>) -> CertificateRequest {
         let key = rcgen::KeyPair::generate().unwrap();
         let mut params = rcgen::CertificateParams::new(vec!["receiver.example.com".to_string()]).unwrap();
         params.extended_key_usages = purposes;
         CertificateRequest {
-            name: "acme".to_string(),
-            description: String::new(),
             certificate: params.self_signed(&key).unwrap().pem(),
             private_key: key.serialize_pem(),
         }
@@ -709,12 +720,10 @@ mod certificate_list_tests {
             params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
             params.key_usages = usages;
             let request = CertificateRequest {
-                name: name.to_string(),
-                description: String::new(),
                 certificate: params.self_signed(&key).unwrap().pem(),
                 private_key: key.serialize_pem(),
             };
-            let out = create_certificate(State(state.clone()), None, Json(NewCertificate::Supplied(request))).await;
+            let out = create_certificate(State(state.clone()), None, Json(supplied(name, request))).await;
             assert!(out.succeeded(), "{:?}", out.errors);
         }
         let signs = listed(&state, "signs").await;
@@ -737,14 +746,12 @@ mod certificate_list_tests {
             params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::CodeSigning];
             params.key_usages = usages;
             CertificateRequest {
-                name: "acme".to_string(),
-                description: String::new(),
                 certificate: params.self_signed(&key).unwrap().pem(),
                 private_key: key.serialize_pem(),
             }
         };
         let first = only_signing(vec![DigitalSignature]);
-        let created = create_certificate(State(state.clone()), None, Json(NewCertificate::Supplied(first))).await;
+        let created = create_certificate(State(state.clone()), None, Json(supplied("acme", first))).await;
         assert!(created.succeeded(), "{:?}", created.errors);
         let replace = |req| replace_certificate(State(state.clone()), None, Path("acme".to_string()), Json(req));
         let refused = replace(only_signing(vec![KeyEncipherment])).await;
@@ -763,6 +770,7 @@ mod certificate_list_tests {
         assert!(matches!(parse(issued), Ok(NewCertificate::Issued(r)) if r.validity_days == 365));
         assert!(parse(json!({"kind": "issued", "name": "a", "names": [], "privateKey": "k"})).is_err());
         assert!(parse(json!({"name": "a", "certificate": "c", "privateKey": "k"})).is_err());
+        assert!(parse(json!({"kind": "supplied", "certificate": "c", "privateKey": "k"})).is_err());
     }
 
     /// A connector naming a certificate may present it from any side it is usable from, so a new version keeps every
@@ -775,7 +783,7 @@ mod certificate_list_tests {
             create_certificate(
                 State(state.clone()),
                 None,
-                Json(NewCertificate::Supplied(for_purposes(vec![ServerAuth])))
+                Json(supplied("acme", for_purposes(vec![ServerAuth])))
             )
             .await
             .succeeded()

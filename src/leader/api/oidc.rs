@@ -42,6 +42,32 @@ use crate::leader::{accounts, blocking};
 use crate::leader::api::accounts::unprintable;
 use crate::leader::api::auth::bounded;
 use crate::leader::api::gate::{Auth, store_unavailable_because};
+use crate::leader::api::route_list::{Methods, Routes};
+
+pub(crate) fn routes() -> Routes<Auth> {
+    Routes::new().route(
+        "/api/settings/oidc",
+        Methods::new()
+            .get(
+                "Read the OpenID sign-in settings",
+                "Register `redirectUri` with your provider. The answer has no client secret. \
+                     `clientSecretSet` says whether one is stored.",
+                get_settings,
+            )
+            .put(
+                "Set sign-in through an OpenID provider",
+                "Keep a local administrator who can sign in, in case the provider fails. While \
+                     `enabled` is true, the leader reads the provider at `issuer` before it saves, \
+                     and refuses the request if it cannot. It does not check `clientId` or \
+                     `clientSecret`, so sign in once to test them.\n\n\
+                     If you leave out `clientSecret`, the stored one is kept, unless you change \
+                     `issuer` or `clientId`. To remove it, send an empty `clientSecret`. \
+                     `groupsClaim` names the claim that holds a person's groups. If you leave it \
+                     out, the stored one is kept. To go back to `groups`, send it empty.",
+                put_settings,
+            ),
+    )
+}
 
 pub(crate) const SECRET_KEY: &str = crate::leader::oidc::CLIENT_SECRET_KEY;
 
@@ -70,7 +96,7 @@ const PROVIDER_LIFE: Duration = Duration::from_secs(60 * 60);
 const FAILURE_LIFE: Duration = Duration::from_secs(10);
 
 /// The provider this leader is configured for.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct Settings {
     pub enabled: bool,
@@ -878,7 +904,7 @@ fn fit_login(claims: &oidc::Claims) -> Option<String> {
 
 // -- settings -----------------------------------------------------------------
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SettingsDto {
     #[serde(flatten)]
@@ -891,8 +917,8 @@ pub(crate) struct SettingsDto {
 
 pub(crate) type OidcSettings = envelope::Settings<SettingsDto>;
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct PutSettings {
     enabled: bool,
     issuer: String,
@@ -916,7 +942,7 @@ async fn answer(auth: &Auth, refused: Option<Refusal>) -> Envelope<OidcSettings>
 }
 
 /// `GET /api/settings/oidc`.
-pub(crate) async fn get_settings(State(auth): State<Auth>) -> Envelope<OidcSettings> {
+async fn get_settings(State(auth): State<Auth>) -> Envelope<OidcSettings> {
     answer(&auth, None).await
 }
 
@@ -928,7 +954,7 @@ const MOST_TEXT: usize = 256;
 ///
 /// Turning sign-in on reads the provider and its keys first, so a setting that cannot work is refused here rather
 /// than at the next person's sign-in.
-pub(crate) async fn put_settings(
+async fn put_settings(
     State(auth): State<Auth>,
     axum::Extension(actor): axum::Extension<Actor>,
     Json(request): Json<PutSettings>,
