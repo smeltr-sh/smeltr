@@ -38,9 +38,9 @@
       here = null;
       return;
     }
-    const res = await listBranches();
+    const { branches } = await listBranches();
     if (mine !== loads) return;
-    here = res.ok ? (res.branches.find((b) => b.name === branch) ?? null) : null;
+    here = branches.find((b) => b.name === branch) ?? null;
   }
 
   $effect(() => {
