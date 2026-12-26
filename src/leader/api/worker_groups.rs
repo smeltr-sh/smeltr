@@ -29,7 +29,7 @@ use crate::leader::envelope::{Empty, Envelope, Refusal};
 use crate::leader::api::config::{BaseCommit, BranchQuery, NO_GROUP, Save, UNNAMED_BRANCH, Writing};
 
 const BRANCH_MOVED: &str = "The branch moved after you read it. Check your change against the branch as it is now. \
-                            Then send the `commit` that `GET /api/worker-groups` answers for the same `branch` as \
+                            Then read `GET /api/worker-groups` with the same `branch`, and send its `commit` as \
                             `x-smeltr-base-commit`.";
 
 pub(crate) fn routes() -> Routes<AppState> {
