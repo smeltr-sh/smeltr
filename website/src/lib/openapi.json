@@ -3614,6 +3614,28 @@
         ],
         "type": "object"
       },
+      "AnswerHeading": {
+        "properties": {
+          "heading": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "level": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "level",
+          "heading"
+        ],
+        "type": "object"
+      },
       "AnswerHecTokenDto": {
         "additionalProperties": false,
         "properties": {
@@ -3662,6 +3684,33 @@
           "by",
           "since",
           "rolledBack"
+        ],
+        "type": "object"
+      },
+      "AnswerHit": {
+        "properties": {
+          "heading": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "section": {
+            "type": "string"
+          },
+          "snippet": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "title",
+          "section",
+          "heading",
+          "snippet"
         ],
         "type": "object"
       },
@@ -4616,6 +4665,28 @@
         "required": [
           "id",
           "name"
+        ],
+        "type": "object"
+      },
+      "AnswerListedPage": {
+        "properties": {
+          "headings": {
+            "items": {
+              "$ref": "#/components/schemas/AnswerHeading"
+            },
+            "type": "array"
+          },
+          "path": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "title",
+          "headings"
         ],
         "type": "object"
       },
@@ -9501,6 +9572,32 @@
           "leader"
         ],
         "type": "string"
+      },
+      "AnswerSection2": {
+        "properties": {
+          "heading": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "level": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "level",
+          "heading",
+          "text"
+        ],
+        "type": "object"
       },
       "AnswerSectionDto": {
         "properties": {
@@ -35130,6 +35227,276 @@
         "x-smeltr-access": "Administrator",
         "x-smeltr-body": "{\n  \"certificate\": string,\n  \"privateKey\": string\n}",
         "x-smeltr-query": null
+      }
+    },
+    "/api/docs": {
+      "get": {
+        "description": "These are the docs of the release that the leader runs.\n\nTo search, send `q`. `hits` has the sections that contain every word of `q`. The best match comes first, and there are at most 20. To read a section, send its `path` and `section` to `GET /api/docs/page`. If `section` is empty, leave it out.\n\nWithout `q`, `pages` has every page and its headings.",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "hits": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerHit"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "pages": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerListedPage"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "hits": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerHit"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "pages": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerListedPage"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [],
+        "summary": "Search the docs, or list their pages",
+        "x-smeltr-access": "Public",
+        "x-smeltr-body": null,
+        "x-smeltr-query": "q?: string"
+      }
+    },
+    "/api/docs/page": {
+      "get": {
+        "description": "Send the `path` of a page from `GET /api/docs`, such as `/docs/api`. `text` is the opening of the page, and `headings` has an `id` for each heading.\n\nTo read what is under a heading, send its `id` as `section`. To read the whole page at once, send `whole` as true. The answer then has `sections`, and each has its own `text`.",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "section",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "whole",
+            "required": false,
+            "schema": {
+              "default": false,
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "headings": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerHeading"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "path": {
+                      "type": "string"
+                    },
+                    "sections": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerSection2"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "text": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "title": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "path"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "headings": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerHeading"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "path": {
+                      "type": "string"
+                    },
+                    "sections": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerSection2"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "text": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "title": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [],
+        "summary": "Read a page of the docs",
+        "x-smeltr-access": "Public",
+        "x-smeltr-body": null,
+        "x-smeltr-query": "path: string, section?: string, whole?: boolean = false"
       }
     },
     "/api/enrollment-codes": {

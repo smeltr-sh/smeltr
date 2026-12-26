@@ -13,16 +13,14 @@ const paths = openapi.paths as unknown as Record<string, Record<string, Operatio
 /** The types that request bodies name, each written as a JSON object. */
 export const types: Record<string, string> = openapi['x-smeltr-types'];
 
-/** What an operation does, who may call it and the fields it takes, or undefined for one not on the route list. */
+/** What an operation does, who may call it and the fields it takes. */
 export function listed(method: string, path: string) {
-  const operation = paths[path]?.[method.toLowerCase()];
-  return (
-    operation && {
-      summary: operation.summary,
-      note: operation.description,
-      access: operation['x-smeltr-access'],
-      queryFields: operation['x-smeltr-query'],
-      schema: operation['x-smeltr-body'],
-    }
-  );
+  const operation = paths[path][method.toLowerCase()];
+  return {
+    summary: operation.summary,
+    note: operation.description,
+    access: operation['x-smeltr-access'],
+    queryFields: operation['x-smeltr-query'],
+    schema: operation['x-smeltr-body'],
+  };
 }

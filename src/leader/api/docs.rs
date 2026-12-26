@@ -2,29 +2,67 @@
 //! may read them, signed in or not.
 
 use axum::extract::Query;
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::leader::docs;
-use crate::leader::envelope::Envelope;
+use crate::leader::envelope::{Envelope, Refusal};
 
-use crate::leader::api::gate::refuse;
+use crate::leader::api::gate::Auth;
+use crate::leader::api::route_list::{Methods, Routes};
 
-#[derive(Deserialize)]
-pub struct ListQuery {
+pub(crate) fn routes() -> Routes<Auth> {
+    Routes::new()
+        .route(
+            "/api/docs",
+            Methods::new().get(
+                "Search the docs, or list their pages",
+                "These are the docs of the release that the leader runs.\n\n\
+                     To search, send `q`. `hits` has the sections that contain every word of `q`. \
+                     The best match comes first, and there are at most 20. To read a section, send \
+                     its `path` and `section` to `GET /api/docs/page`. If `section` is empty, leave \
+                     it out.\n\n\
+                     Without `q`, `pages` has every page and its headings.",
+                list,
+            ),
+        )
+        .route(
+            "/api/docs/page",
+            Methods::new().get(
+                "Read a page of the docs",
+                "Send the `path` of a page from `GET /api/docs`, such as `/docs/api`. `text` is \
+                     the opening of the page, and `headings` has an `id` for each heading.\n\n\
+                     To read what is under a heading, send its `id` as `section`. To read the whole \
+                     page at once, send `whole` as true. The answer then has `sections`, and each \
+                     has its own `text`.",
+                page,
+            ),
+        )
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ListQuery {
     q: Option<String>,
 }
 
-#[derive(Serialize)]
-struct Listed {
+/// Every page, or the sections a search matched.
+#[derive(Serialize, JsonSchema)]
+struct Found {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pages: Option<Vec<ListedPage>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hits: Option<Vec<docs::Hit>>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct ListedPage {
     path: &'static str,
     title: &'static str,
     headings: Vec<Heading>,
 }
 
-#[derive(Serialize)]
-struct Heading {
+#[derive(Serialize, JsonSchema)]
+pub struct Heading {
     id: &'static str,
     level: u8,
     heading: &'static str,
@@ -32,20 +70,26 @@ struct Heading {
 
 /// `GET /api/docs`: every page with its headings as `pages`, or with `q` the sections that hold every word of it as
 /// `hits`.
-pub(crate) async fn list(Query(query): Query<ListQuery>) -> Response {
+async fn list(Query(query): Query<ListQuery>) -> Envelope<Found> {
     if let Some(q) = query.q {
-        return Envelope::ok(serde_json::json!({ "hits": docs::docs().search(&q) })).into_response();
+        return Envelope::ok(Found {
+            hits: Some(docs::docs().search(&q)),
+            pages: None,
+        });
     }
-    let pages: Vec<Listed> = docs::docs()
+    let pages = docs::docs()
         .pages()
         .iter()
-        .map(|page| Listed {
+        .map(|page| ListedPage {
             path: &page.path,
             title: &page.title,
             headings: headings(page),
         })
         .collect();
-    Envelope::ok(serde_json::json!({ "pages": pages })).into_response()
+    Envelope::ok(Found {
+        pages: Some(pages),
+        hits: None,
+    })
 }
 
 /// A page's headings, each with the id `section` takes.
@@ -60,7 +104,7 @@ fn headings(page: &'static docs::Page) -> Vec<Heading> {
         .collect()
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 pub struct PageQuery {
     path: String,
     section: Option<String>,
@@ -69,10 +113,16 @@ pub struct PageQuery {
     whole: bool,
 }
 
-#[derive(Serialize)]
-struct Read {
+/// Every section of a page, or the text of a part of it.
+#[derive(Default, Serialize, JsonSchema)]
+pub struct Read {
     path: String,
-    text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sections: Option<&'static [docs::Section]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
     /// Without a section: the page's headings, each read by its id.
     #[serde(skip_serializing_if = "Option::is_none")]
     headings: Option<Vec<Heading>>,
@@ -80,23 +130,23 @@ struct Read {
 
 /// `GET /api/docs/page`: one page's opening and its headings, or with `section` one heading's text and what is under
 /// it, or with `whole` every section of the page.
-pub async fn page(Query(query): Query<PageQuery>) -> Response {
-    if query.whole
-        && let Some(page) = docs::docs().page(&query.path)
-    {
-        return Envelope::ok(page).into_response();
+pub async fn page(Query(query): Query<PageQuery>) -> Result<Envelope<Read>, Refusal> {
+    let PageQuery { path, section, whole } = query;
+    let none = || Refusal::not_found("no such page or section");
+    let page = docs::docs().page(&path).ok_or_else(none)?;
+    if whole {
+        return Ok(Envelope::ok(Read {
+            path,
+            title: Some(&page.title),
+            sections: Some(&page.sections),
+            ..Read::default()
+        }));
     }
-    let Some(text) = docs::docs().read(&query.path, query.section.as_deref()) else {
-        return refuse(StatusCode::NOT_FOUND, "no such page or section");
-    };
-    let headings = query
-        .section
-        .is_none()
-        .then(|| docs::docs().page(&query.path).map(headings).unwrap_or_default());
-    Envelope::ok(Read {
-        path: query.path,
-        text,
-        headings,
-    })
-    .into_response()
+    let text = docs::docs().read(&path, section.as_deref()).ok_or_else(none)?;
+    Ok(Envelope::ok(Read {
+        path,
+        text: Some(text),
+        headings: section.is_none().then(|| headings(page)),
+        ..Read::default()
+    }))
 }

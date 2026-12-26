@@ -1,28 +1,5 @@
-//! The leader's routes under `/api/`, as its sources register them, and those that need no session. Shared by the agent
-//! catalog's test, which holds the catalog to them, and `gate-tests`, which holds the gate to them.
-
-/// Routes that do not refuse a caller with no session: the public ones, and what workers and enrollment use.
-pub const SESSIONLESS: &[(&str, &str)] = &[
-    ("GET", "/api/auth/session"),
-    ("POST", "/api/auth/login"),
-    ("DELETE", "/api/auth/session"),
-    ("POST", "/api/auth/session/activity"),
-    ("PUT", "/api/auth/password"),
-    ("GET", "/api/auth/oidc"),
-    ("GET", "/api/auth/oidc/start"),
-    ("GET", "/api/auth/oidc/callback"),
-    ("GET", "/api/docs"),
-    ("GET", "/api/health"),
-    ("GET", "/api/docs/page"),
-    ("POST", "/api/worker/heartbeat"),
-    ("POST", "/api/worker/capture-report"),
-    ("GET", "/api/worker/lookup-store/{oid}"),
-    ("GET", "/api/worker/ledger"),
-    ("POST", "/api/worker/enroll"),
-    ("GET", "/api/worker/authority"),
-    ("GET", "/api/worker/repo/{*path}"),
-    ("POST", "/api/worker/repo/{*path}"),
-];
+//! The leader's routes under `/api/`, as its sources register them. Shared by the route list's test, which holds the list
+//! to them, and `gate-tests`, which holds the gate to them.
 
 /// Every `(method, path)` the sources under `src/` register under `/api/`, read from the sources: axum lists no
 /// routes of a router.

@@ -312,14 +312,37 @@ const OPERATOR_ROUTES: &[&str] = &[
     "/api/settings/oidc",
 ];
 
-/// The property the whole slice exists for: every route the leader registers, but those [`routes::SESSIONLESS`] names,
+/// Routes that do not refuse a caller with no session: the public ones, and what workers and enrollment use.
+const SESSIONLESS: &[(&str, &str)] = &[
+    ("GET", "/api/auth/session"),
+    ("POST", "/api/auth/login"),
+    ("DELETE", "/api/auth/session"),
+    ("POST", "/api/auth/session/activity"),
+    ("PUT", "/api/auth/password"),
+    ("GET", "/api/auth/oidc"),
+    ("GET", "/api/auth/oidc/start"),
+    ("GET", "/api/auth/oidc/callback"),
+    ("GET", "/api/docs"),
+    ("GET", "/api/health"),
+    ("GET", "/api/docs/page"),
+    ("POST", "/api/worker/heartbeat"),
+    ("POST", "/api/worker/capture-report"),
+    ("GET", "/api/worker/lookup-store/{oid}"),
+    ("GET", "/api/worker/ledger"),
+    ("POST", "/api/worker/enroll"),
+    ("GET", "/api/worker/authority"),
+    ("GET", "/api/worker/repo/{*path}"),
+    ("POST", "/api/worker/repo/{*path}"),
+];
+
+/// The property the whole slice exists for: every route the leader registers, but those [`SESSIONLESS`] names,
 /// refuses a caller with no session, whatever its method.
 #[test]
 fn every_operator_route_refuses_an_anonymous_caller() {
     let leader = start("anonymous");
     let registered = routes::registered();
     let open: Vec<_> = (registered.iter())
-        .filter(|(m, p)| !routes::SESSIONLESS.contains(&(m.as_str(), p.as_str())))
+        .filter(|(m, p)| !SESSIONLESS.contains(&(m.as_str(), p.as_str())))
         .filter_map(|(method, path)| {
             // A sample value for each parameter: the gate answers before any handler reads one.
             let path: String = (path.split('/'))

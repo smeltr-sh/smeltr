@@ -126,7 +126,8 @@ grows without bound takes `limit` and a cursor.
 Each route under `/api/`, outside `/api/worker/`, is one entry on the route
 list: its method and path, what it does, and its handler. The router, the AI
 agent's catalog and the website's API reference are all made from that entry.
-The catalog leaves out the public routes and the uploads. What the route takes
+The catalog leaves out the uploads, and what is not the agent's to call, such
+as signing in. What the route takes
 and answers is read from its handler's types, and who may call it from the
 gate's table. A test calls every listed route on a running leader and checks
 what it takes and answers against that description.
