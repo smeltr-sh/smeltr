@@ -142,7 +142,11 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "Close a change without deploying it",
                 "The branch keeps its changes. To open the change again, send \
                  `POST /api/branches/{name}/open`.",
-                refusing!(close_change, 404 => NO_BRANCH, 409 => NOT_OPEN, 409 => CHANGE_MOVED),
+                refusing! { close_change,
+                    404 => NO_BRANCH,
+                    409 => "The branch is not open for review, so there is nothing to close.",
+                    409 => CHANGE_MOVED,
+                },
             ),
         )
         .route(
@@ -226,8 +230,8 @@ pub(crate) fn routes() -> Routes<AppState> {
                     409 => "The branch is behind main. Merge main into it with `POST \
                         /api/branches/{name}/bring-current`.",
                     409 => "The branch does not change anything on main, so there is nothing to deploy.",
-                    409 => "The branch, main or the deployed commit moved while the leader handled the request. Read \
-                        `GET /api/branches` again before you retry.",
+                    409 => "The branch moved while the leader handled the request. Read `GET /api/branches` again \
+                        before you retry.",
                     409 => "The leader follows a Git remote, and `approvePushes` in `GET /api/branches` is false. \
                         Merge the change on the remote instead.",
                     409 => "Main on the Git remote is not at the leader's commit. Send `POST \
@@ -283,8 +287,6 @@ pub(crate) fn routes() -> Routes<AppState> {
                     409 => HAS_PROBLEMS,
                     409 => "The commit is already deployed. There is nothing to do.",
                     409 => "The commit is not on main. Send one from `GET /api/main/history`.",
-                    409 => "Another deployment finished while the leader handled the request. Read `GET \
-                        /api/main/history` again before you retry.",
                 },
             ),
         )
