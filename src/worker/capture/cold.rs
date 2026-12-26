@@ -224,7 +224,7 @@ fn drive<S: crate::io::Source + ?Sized>(
     source.keep_headers(true);
 
     // A deployment that starts reading the source serves the session from then on.
-    while cold.open() && !cold.served() {
+    while cold.open() && !cold.captures.served(&cold.admitted.invitation) {
         // A capture never commits what it samples, and the source is dropped after it, so its polls share one id.
         let records = match source.poll_batch(
             0,
@@ -509,10 +509,6 @@ struct Cold<'a> {
 impl Cold<'_> {
     fn open(&self) -> bool {
         self.captures.open(self.admitted)
-    }
-
-    fn served(&self) -> bool {
-        self.captures.served(self.admitted)
     }
 
     fn offer(&self, records: &[SourceRecord], meta: &SourceMeta, decoded: &DecodedBatch) {

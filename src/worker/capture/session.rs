@@ -672,10 +672,9 @@ impl Captures {
         self.deployed.lock().sources.iter().any(|s| s == source)
     }
 
-    /// Whether `admitted` needs no reader of its own: it names no source, so it was admitted finished, or a
-    /// deployment reading its source serves it, as one does any session that does not read its source itself.
-    pub(crate) fn served(&self, admitted: &Admitted) -> bool {
-        let invitation = &admitted.invitation;
+    /// Whether `invitation` needs no reader of its own. That is so when it names no source, or when a deployment reading
+    /// its source serves it. A deployment serves any session that does not read its source itself.
+    pub(crate) fn served(&self, invitation: &CaptureInvitation) -> bool {
         invitation.source.is_none() || invitation.tapped().is_some_and(|source| self.is_deployed(&source.id))
     }
 
