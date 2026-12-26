@@ -51,6 +51,10 @@ const SKETCH_BYTES: usize = 700 * (size_of::<Point>() + LONGEST_POINT);
 /// The bytes that a sketch keeps of a longer text.
 const LONGEST_POINT: usize = 64;
 
+/// The fewest of a column's values that a sample has ([`Spreading::add`]). A column with at least twice as many is
+/// sampled.
+const SAMPLE: usize = 8192;
+
 /// The fewest rows that a table's first ranges are made from.
 const FEWEST_ROWS: u64 = 1000;
 
@@ -400,15 +404,38 @@ impl Spreading {
         })
     }
 
-    pub(crate) fn add(&mut self, batch: &RecordBatch) -> Result<(), String> {
+    /// Adds the rows of `batches`. When they have many values of a column, only a sample of those goes into its sketch: the
+    /// values are divided into groups of one size, and one picked at random from each stands for its group. A pick at a
+    /// fixed place could follow a pattern that repeats in the rows.
+    pub(crate) fn add(&mut self, batches: &[RecordBatch]) -> Result<(), String> {
         if self.merge.is_some() {
             return Ok(());
         }
-        for (sketch, values) in self.spread.sketches.iter_mut().zip(self.order.columns(batch)?) {
-            points(&values)?
-                .into_iter()
-                .flatten()
-                .for_each(|point| sketch.0.update(point.into_owned()));
+        let batches = (batches.iter())
+            .map(|batch| self.order.columns(batch))
+            .collect::<Result<Vec<_>, _>>()?;
+        for (column, sketch) in self.spread.sketches.iter_mut().enumerate() {
+            let batches = batches.iter().map(|columns| &columns[column]);
+            let count: usize = (batches.clone()).map(|values| values.len() - values.null_count()).sum();
+            // A power of two, because merging a sketch with itself doubles its weight.
+            let group = 1 << (count / SAMPLE).max(1).ilog2();
+            let random = crate::crypto::random_bytes(count.div_ceil(group) * size_of::<u32>());
+            let mut picks = (random.as_chunks().0.iter().enumerate())
+                .map(|(at, random)| at * group + u32::from_ne_bytes(*random) as usize % group)
+                .peekable();
+            let mut sample = Sketch::default();
+            let mut places = 0..;
+            for values in batches {
+                for (point, place) in points(values)?.into_iter().flatten().zip(places.by_ref()) {
+                    if picks.next_if_eq(&place).is_some() {
+                        sample.0.update(point.into_owned());
+                    }
+                }
+            }
+            for _ in 0..group.ilog2() {
+                sample.0.merge(&sample.0.clone());
+            }
+            sketch.0.merge(&sample.0);
         }
         Ok(())
     }
@@ -486,7 +513,9 @@ impl Day {
 
     /// Adds the rows of `batch`, of a file that [`Day::count`] did not find the spread of.
     pub(crate) fn add(&mut self, batch: &RecordBatch) -> Result<(), String> {
-        self.spreading.as_mut().map_or(Ok(()), |spreading| spreading.add(batch))
+        self.spreading
+            .as_mut()
+            .map_or(Ok(()), |spreading| spreading.add(std::slice::from_ref(batch)))
     }
 
     /// What the property becomes, when it is `stored` and the table's sort order is `order`. None to leave it: until the
@@ -594,8 +623,45 @@ pub(crate) mod tests {
 
     fn spread_of(order: &SortOrder, rows: &RecordBatch) -> Spread {
         let mut spreading = Spreading::new(order, None).unwrap();
-        spreading.add(rows).unwrap();
+        spreading.add(std::slice::from_ref(rows)).unwrap();
         spreading.spread
+    }
+
+    /// The rows come in batches that end in the middle of a group. The hosts take turns, and there are as many
+    /// hosts as a group has rows, so a pick at a fixed place in each group would find a single host.
+    #[test]
+    fn a_sample_stands_for_every_row() {
+        const ROWS: i64 = 200_000;
+        const RARE: i64 = 1000;
+        let hosts = 1 << (ROWS as usize / SAMPLE).ilog2();
+        let rows = |rows: std::ops::Range<i64>| {
+            let host = Int64Array::from_iter_values(rows.clone().map(|row| row % hosts));
+            let rare = Int64Array::from_iter(rows.map(|row| (row % RARE == 0).then_some(row)));
+            RecordBatch::try_from_iter([("host", Arc::new(host) as ArrayRef), ("rare", Arc::new(rare))]).unwrap()
+        };
+        let batches: Vec<RecordBatch> = (0..ROWS)
+            .step_by(777)
+            .map(|at| rows(at..(at + 777).min(ROWS)))
+            .collect();
+        let mut spreading = Spreading::new(&in_turn(&["host", "rare"]), None).unwrap();
+        spreading.add(&batches).unwrap();
+        let spread = spreading.spread;
+
+        assert_eq!(spread.rows(), ROWS as u64);
+        for host in 1..hosts {
+            let (share, below) = (share_below(&spread, 0, host), host as f64 / hosts as f64);
+            assert!(
+                (share - below).abs() < 0.05,
+                "{share} of the rows are below host {host}, not {below}"
+            );
+        }
+        let rare = &spread.sketches[1].0;
+        assert_eq!(
+            rare.total_weight(),
+            (ROWS / RARE) as u64,
+            "a column with few values keeps them all"
+        );
+        assert_eq!(rare.num_retained(), (ROWS / RARE) as usize);
     }
 
     /// Asserts that the curve passes through each cell of a grid of `columns` columns once, and moves to a
@@ -1042,7 +1108,7 @@ pub(crate) mod tests {
         let whole = Spread::sum(&order, [Some(spread_of(&order, &rows))]).unwrap();
         let files = [1, 3, 996, 4000].map(|count| {
             let mut spreading = Spreading::new(&order, Some(whole.clone())).unwrap();
-            spreading.add(&rows.slice(0, count)).unwrap();
+            spreading.add(&[rows.slice(0, count)]).unwrap();
             let entry = spreading.footer(count as u64, true);
             let footer: Footer = serde_json::from_str(&entry.value.unwrap()).unwrap();
             assert_eq!(footer.spread.rows(), count as u64);
