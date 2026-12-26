@@ -319,8 +319,6 @@ test('a move the leader cannot preview says why in place of its rows', async ({
           status: 409,
           json: {
             ok: false,
-            rows: [],
-            exceptions: [],
             errors: [{ message: 'the branch moved on since this page read it' }],
           },
         })
@@ -427,4 +425,16 @@ test('a sign-out the leader does not answer signs out, and leaves no error behin
   await signInThroughGui(admin, leader.username, ADMIN_PASSWORD);
   await expect(admin.getByRole('button', { name: /^signed in as / })).toBeVisible();
   await expect(errorBar(admin)).toBeHidden();
+});
+
+test('a test run the leader refuses says why on the Tests page', async ({ admin, leader }) => {
+  await admin.route('**/api/areas/shared/tests/run*', (r) =>
+    r.fulfill({
+      status: 404,
+      json: { ok: false, errors: [{ message: 'there is no branch "work"' }] },
+    }),
+  );
+
+  await goto(admin, leader, '#/build/tests');
+  await expect(admin.getByText('there is no branch "work"')).toBeVisible();
 });

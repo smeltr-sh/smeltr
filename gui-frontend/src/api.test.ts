@@ -463,7 +463,7 @@ describe('a listing', () => {
   });
 
   it('that some files did not read into keeps what did', async () => {
-    answering(200, { ...refusal, pipelines: [{ id: 'p' }] });
+    answering(500, { ...refusal, pipelines: [{ id: 'p' }] });
     expect((await listPipelines()).pipelines).toEqual([{ id: 'p' }]);
   });
 });

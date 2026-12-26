@@ -124,7 +124,7 @@
     try {
       const res = await runTests({});
       if (!res.ok) runError = errorText(res.errors ?? []);
-      results = Object.fromEntries(res.results.map((r) => [r.id, r]));
+      results = res.ok ? Object.fromEntries(res.results.map((r) => [r.id, r])) : {};
     } catch (e) {
       runError = unreported(e);
     }

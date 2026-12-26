@@ -1757,7 +1757,7 @@ export async function pipelineAt(
  * runs the two merged. Null in `shared/` itself, which draws on nothing, and when it cannot be read. */
 export async function sharedConfig(): Promise<FileConfigDto | null> {
   if (currentScope() === SHARED_SCOPE) return null;
-  return (await configAt(currentBranch(), SHARED_SCOPE)).config;
+  return (await configAt(currentBranch(), SHARED_SCOPE)).config ?? null;
 }
 
 /** The sources a sample of this scope may stand for, by id: its own, then those of `shared/`. With them, this scope's

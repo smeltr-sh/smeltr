@@ -77,7 +77,7 @@ pub(crate) struct UnreadableFile {
 #[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct Unreadable {
     files: Vec<UnreadableFile>,
-    /// The commit this was read at, which a write of a listed file sends back. Absent when the read failed.
+    /// The commit this was read at, which a write of a listed file sends back.
     #[serde(skip_serializing_if = "Option::is_none")]
     commit: Option<String>,
 }
@@ -157,7 +157,7 @@ pub(crate) struct FileBody {
 pub(crate) struct File {
     path: String,
     text: String,
-    /// The commit `text` was read at, which the write sends back. Absent when the read failed.
+    /// The commit `text` was read at, which the write sends back.
     #[serde(skip_serializing_if = "Option::is_none")]
     commit: Option<String>,
 }
