@@ -252,8 +252,10 @@ is not free, it waits for each part as it comes to it.
 
 A merge encodes its files on other threads while it goes on merging, on cores
 that the worker leaves free. It adds these threads one at a time, and gives them
-up one at a time when no core is free. Without a free core, or without memory
-for the rows that wait, it encodes on its own thread.
+up one at a time when no core is free. A file destination that is behind can
+take a free core first, because a merge waits to see that the core stays free.
+Without a free core, or without memory for the rows that wait, it encodes on its
+own thread.
 
 The fewer clusters a merge has memory for, the more often a row is rewritten
 before its cluster is full. When a merge leaves clusters out for lack of memory

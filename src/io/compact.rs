@@ -2073,11 +2073,15 @@ mod tests {
         }
     }
 
+    fn bytes_of(objects: &Objects, key: &str) -> bytes::Bytes {
+        (objects.runtime)
+            .block_on(async { objects.store.get(&Path::from(key)).await?.bytes().await })
+            .unwrap()
+    }
+
     /// The rows of the file at `key`, a value of each of its columns.
     fn rows_of(objects: &Objects, key: &str) -> Vec<Vec<i64>> {
-        let bytes = (objects.runtime)
-            .block_on(async { objects.store.get(&Path::from(key)).await?.bytes().await })
-            .unwrap();
+        let bytes = bytes_of(objects, key);
         let read = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
         let mut rows = Vec::new();
         for batch in read.build().unwrap() {
@@ -2533,6 +2537,24 @@ mod tests {
         assert_eq!(sizes.len(), 2);
         assert!(sizes[0].abs_diff(sizes[1]) < sizes[0] / 4, "{sizes:?}");
         assert_eq!(objects.memory.held(), 0);
+    }
+
+    #[test]
+    fn a_merge_writes_the_same_files_when_a_core_is_free_to_encode_them() {
+        let objects = objects();
+        let inputs = sorted_numbers(&objects, 20, 10_000);
+        let bytes: u64 = inputs.iter().map(|input| input.size).sum();
+        let merged = || -> Vec<_> {
+            let (written, _) = merge_of(&objects, &inputs, bytes * 30 / 100);
+            (written.files.iter())
+                .map(|file| bytes_of(&objects, &file.key))
+                .collect()
+        };
+        let alone = merged();
+        assert_eq!(alone.len(), 3);
+        crate::resources::tests::free_a_core();
+        assert!(merged() == alone);
+        assert!(!crate::resources::tests::core_is_free(), "the merge took the core");
     }
 
     #[test]

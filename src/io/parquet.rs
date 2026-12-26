@@ -1424,7 +1424,8 @@ pub(crate) struct FileWriter {
     sketching: Sketching,
 }
 
-/// An open file while another thread encodes a block of rows into it ([`FileWriter::write_beside`]).
+/// An open file while another thread encodes a block of rows into it ([`FileWriter::write_beside`]). If the writer is
+/// dropped meanwhile, as when a merge fails, that thread ends once it has encoded the block.
 struct Away {
     thread: std::thread::JoinHandle<Box<Open>>,
     /// The block's size in Arrow.
@@ -1732,10 +1733,12 @@ impl Open {
             }
         }
         let mut left: Vec<_> = self.schema.fields().iter().zip(&mut self.columns).enumerate().collect();
-        // Taken from the end, so the largest column is encoded first and is less likely to be still running when the
-        // others are done.
-        left.sort_by_key(|(_, (_, writers))| encoded_bytes(writers));
-        let left = Mutex::new(left);
+        if more > 0 {
+            // Taken from the end, so the largest column is encoded first and is less likely to be still running when the
+            // others are done.
+            left.sort_by_cached_key(|(_, (_, writers))| encoded_bytes(writers));
+        }
+        let (left, span) = (Mutex::new(left), tracing::Span::current());
         let encode = || {
             while let Some((at, (field, writers))) = { left.lock().pop() } {
                 for batch in &batches {
@@ -1748,7 +1751,7 @@ impl Open {
         };
         std::thread::scope(|threads| {
             for _ in 0..more {
-                threads.spawn(encode);
+                (encoder_thread().spawn_scoped(threads, || span.in_scope(encode))).expect("a thread");
             }
             encode();
         });
@@ -1782,6 +1785,12 @@ impl Open {
             codecs: self.codec_bytes,
         }
     }
+}
+
+/// A thread that encodes a block of rows. Its panic reaches the thread that writes the file, so it does not end the
+/// process as a panic of a [`crate::sync::spawn`] thread does.
+fn encoder_thread() -> std::thread::Builder {
+    std::thread::Builder::new().name("smeltr-block-encoder".into())
 }
 
 /// The bytes that the writers of a column have encoded, with an estimate of what is not yet in a page.
@@ -1947,8 +1956,8 @@ impl FileWriter {
 
     /// Appends `batch` as [`FileWriter::write_batch`] does, and encodes on `threads` other threads while the caller
     /// goes on. The rows wait until they make a block, and a block waits for the one before it, so the file keeps at
-    /// most [`FileWriter::blocks_bytes`] of rows in memory for this. A file that sorts its rows encodes them when its
-    /// row group ends, on the caller's thread.
+    /// most [`FileWriter::blocks_bytes`] of rows, plus one batch for each block, in memory for this. A file
+    /// that sorts its rows encodes them when its row group ends, on the caller's thread.
     pub(crate) fn write_beside(&mut self, batch: RecordBatch, threads: usize) {
         self.sketching.update(&batch);
         self.rows += batch.num_rows() as u64;
@@ -1986,10 +1995,12 @@ impl FileWriter {
         self.encoded = open.encoded();
         let held = std::mem::take(&mut self.held);
         let bytes = std::mem::take(&mut self.held_bytes);
-        let thread = std::thread::spawn(move || {
-            open.write(held, more);
+        let span = tracing::Span::current();
+        let encode = move || {
+            span.in_scope(|| open.write(held, more));
             open
-        });
+        };
+        let thread = encoder_thread().spawn(encode).expect("a thread");
         self.away = Some(Away { thread, bytes });
     }
 
@@ -2006,8 +2017,8 @@ impl FileWriter {
         }
     }
 
-    /// The most bytes that [`FileWriter::write_beside`] keeps in memory as rows: the block being encoded, and the one
-    /// that fills meanwhile.
+    /// The most bytes that [`FileWriter::write_beside`] keeps in memory as rows, not counting the one batch by which
+    /// each block can pass its half: the block being encoded, and the one that fills meanwhile.
     pub(crate) fn blocks_bytes(&self) -> usize {
         2 * BLOCK_BYTES.min(self.opening.row_groups.bytes / 32)
     }
@@ -5073,7 +5084,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_file_encoded_on_other_threads_has_the_bytes_of_one_encoded_on_its_own() {
+    fn a_file_has_the_bytes_that_arrows_writer_gives_it_whatever_threads_encode_it() {
         const ROWS: usize = 1_000;
         let number = Field::new("n", Arrow::Int64, true);
         let pair = Fields::from(vec![number.clone(), Field::new("text", Arrow::Utf8, true)]);
@@ -5102,7 +5113,8 @@ pub(crate) mod tests {
         let properties = properties(Compression::Zstd(1), None)
             .set_bloom_filter_enabled(true)
             .build();
-        // The file, with how many threads each batch had to encode on, and its row groups.
+        // The file, with how many threads each batch had to encode on. Then how many batches came while a block was being
+        // encoded, the batches that ended a row group, and how the variant is shredded.
         let written = |threads: &dyn Fn(usize) -> usize| {
             let row_groups = RowGroups {
                 bytes: 300_000,
@@ -5110,7 +5122,7 @@ pub(crate) mod tests {
             };
             let shredding = Shredding { rows: 100, columns: 10 };
             let mut writer = FileWriter::of_table(schema.clone(), &properties, &[], Some(shredding), row_groups);
-            let (mut bytes, mut away) = (Vec::new(), 0);
+            let (mut bytes, mut away, mut ends) = (Vec::new(), 0, Vec::new());
             for (at, batch) in batches.iter().enumerate() {
                 let batch_bytes = batch.get_array_memory_size();
                 writer.write_beside(batch.clone(), threads(at));
@@ -5120,17 +5132,33 @@ pub(crate) mod tests {
                 }
                 if writer.is_full(|writer| writer.row_group_room() == 0) {
                     bytes.extend(writer.take_row_group());
+                    ends.push(at);
                 }
             }
-            let (tail, written) = writer.finish();
-            bytes.extend(tail);
-            (bytes, written.metadata.num_row_groups(), away)
+            let shapes = writer.opened().shapes.clone();
+            bytes.extend(writer.finish().0);
+            (bytes, away, ends, shapes)
         };
-        let (alone, row_groups, away) = written(&|_| 0);
-        assert!(row_groups > 2, "{row_groups}");
+        let (alone, away, ends, shapes) = written(&|_| 0);
+        assert!(ends.len() > 2, "{ends:?}");
         assert_eq!(away, 0);
+
+        let first = shredded(batches[0].clone(), &shapes);
+        let options = ArrowWriterOptions::new().with_properties(properties.clone());
+        let mut arrow = ArrowWriter::try_new_with_options(Vec::new(), first.schema(), options).unwrap();
+        for (at, batch) in batches.iter().enumerate() {
+            arrow.write(&shredded(batch.clone(), &shapes)).unwrap();
+            if ends.contains(&at) {
+                arrow.flush().unwrap();
+            }
+        }
+        assert!(
+            arrow.into_inner().unwrap() == alone,
+            "Arrow's own writer makes another file"
+        );
+
         for threads in [&|_| 1, &|_| 3, &|at| at % 3] as [&dyn Fn(usize) -> usize; 3] {
-            let (beside, _, away) = written(threads);
+            let (beside, away, ..) = written(threads);
             assert!(away > 0, "no block was encoded on another thread");
             assert!(
                 beside == alone,
