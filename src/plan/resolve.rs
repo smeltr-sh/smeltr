@@ -1408,8 +1408,8 @@ fn intern_regex_arg(func: &str, arg: &Expr, res: &mut ResourceBuilder) -> Result
 /// variable-length list builder.
 ///
 /// The items meet as a ternary's branches do: `i64` beside `f64` as `f64`, two objects field by field, `null` as the
-/// other's type. An item may itself be an array or an object, so `[[1]]` is `array<array<i64>>`. `[]` has no item to
-/// take a type from: it is `array<null>`.
+/// other's type, and types that do not meet as a variant. An item may itself be an array or an object, so `[[1]]` is
+/// `array<array<i64>>`. `[]` has no item to take a type from: it is `array<null>`.
 fn resolve_array(
     items: &[Expr],
     span: Span,
@@ -1420,7 +1420,7 @@ fn resolve_array(
     let mut elem_ty = DataType::Null;
     for it in items {
         let ir = resolve(it, syms, res)?;
-        elem_ty = unify_element_types(elem_ty, ir.ty.clone(), it.span)?;
+        elem_ty = elem_ty.unify(&ir.ty).unwrap_or(DataType::Variant);
         elem_irs.push(ir);
     }
     let elem_irs = elem_irs
@@ -1429,20 +1429,6 @@ fn resolve_array(
         .collect::<Result<Vec<Ir>, CompileError>>()?;
     let result_ty = DataType::Array(Box::new(elem_ty));
     Ok(Ir::new(result_ty, span, IrKind::Array(elem_irs)))
-}
-
-/// Fold element types by `DataType::unify`, as two ternary branches meet.
-fn unify_element_types(acc: DataType, next: DataType, span: Span) -> Result<DataType, CompileError> {
-    acc.unify(&next).ok_or_else(|| {
-        CompileError::new(
-            None,
-            format!(
-                "array elements must all have the same type; found {} and {} at {span:?}",
-                acc.spell(),
-                next.spell()
-            ),
-        )
-    })
 }
 
 /// An object literal as a value: the object its entries lay down (`binding::part`), as a name bound to it would be,
@@ -2527,8 +2513,7 @@ mod tests {
         assert_eq!(lower("[[1], [2.5]]", &mut t).unwrap().ty, arr(arr(DataType::F64)));
         let s = DataType::Struct(vec![("a".into(), arr(DataType::I64))], false);
         assert_eq!(lower("[{a: [1]}]", &mut t).unwrap().ty, arr(s));
-        let e = lower("[[1], [\"x\"]]", &mut t).unwrap_err();
-        assert!(e.message.contains("same type"), "{}", e.message);
+        assert_eq!(lower("[[1], [\"x\"]]", &mut t).unwrap().ty, arr(DataType::Variant));
     }
 
     // ------------------------------------------------------------------

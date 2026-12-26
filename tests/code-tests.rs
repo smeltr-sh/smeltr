@@ -5946,7 +5946,8 @@ fn a_later_parsers_declared_name_replaces_the_paths_declared_under_it() {
     assert!(e.contains("a value or an object on every row"), "{e}");
 }
 
-/// An array literal with a variant in it is an array of variants, each item as the record holds it.
+/// An array literal with a variant in it, or items whose types do not meet, is an array of variants: each item keeps
+/// its value.
 #[test]
 fn an_array_literal_takes_variants() {
     let doc = r#"{"v":"text","o":{"q":1},"none":null}"#;
@@ -5954,6 +5955,9 @@ fn an_array_literal_takes_variants() {
         ("[$.v]", json!(["text"])),
         ("[$.v, $.o, $.none]", json!(["text", {"q": 1}, null])),
         ("[1, $.v]", json!([1, "text"])),
+        ("[1, \"a\", null, 2.5]", json!([1, "a", null, 2.5])),
+        ("[{k: 1}, {k: \"a\"}]", json!([{"k": 1}, {"k": "a"}])),
+        ("[[1], [\"a\"]]", json!([[1], ["a"]])),
         ("[$.v, {k: 1.5}, null]", json!(["text", {"k": 1.5}, null])),
         ("[[$.v], [2]]", json!([["text"], [2]])),
         ("[$.v] + [$.o]", json!(["text", {"q": 1}])),
@@ -6065,6 +6069,7 @@ fn a_variant_put_in_a_typed_array_is_refused() {
     for body in [
         "a = push(a, $.v);",
         "a = [$.v];",
+        "a = [\"s\", 1];",
         "a = [\"s\"]; a[0] = $.v;",
         "for (let x of [1, 2]) { a = push(a, $.v); }",
     ] {
