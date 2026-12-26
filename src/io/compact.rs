@@ -658,6 +658,8 @@ pub(crate) struct Rewrite<'a> {
     pub(crate) target: u64,
     /// The size of a sorted file cluster ([`cluster_bytes`]).
     pub(crate) cluster_bytes: u64,
+    /// The most parts of one file to upload at once, as the destination sets it for the files it writes.
+    pub(crate) parts_in_flight: usize,
     /// The destination, as its lines name it.
     pub(crate) subject: &'a str,
 }
@@ -888,15 +890,10 @@ impl Rewrite<'_> {
             Some((folder, _)) => format!("{folder}/{name}.parquet"),
             None => format!("{name}.parquet"),
         };
-        let upload = Upload::new(
-            objects.store.clone(),
-            objects.runtime.clone(),
-            objects.stall_after,
-            1,
-            Default::default(),
-            self.subject,
-            &key,
-        )?;
+        // No more parts than one row group makes, which is what the upload has room for (`Rewrite::open`).
+        let row_group = writer.row_group_room().min(most_of_row_group(&objects.memory));
+        let parts = self.parts_in_flight.min(row_group / PART_BYTES).max(1);
+        let upload = objects.upload(&key, parts, self.subject)?;
         Ok(NewFile {
             objects,
             key,
@@ -1661,6 +1658,7 @@ mod tests {
             in_order: false,
             target: TARGET,
             cluster_bytes: u64::MAX,
+            parts_in_flight: 4,
             subject: "lake",
         }
         .write(inputs.iter().map(|input| Ok(vec![(copy(input), kept)])), writer, Ok)
@@ -1880,6 +1878,7 @@ mod tests {
             in_order: false,
             target: TARGET,
             cluster_bytes: u64::MAX,
+            parts_in_flight: 4,
             subject: "lake",
         }
         .write(all(&inputs), writer, Ok)
@@ -2113,6 +2112,7 @@ mod tests {
                 in_order: false,
                 target: TARGET,
                 cluster_bytes: u64::MAX,
+                parts_in_flight: 4,
                 subject: "lake",
             };
             let kept = move |batch: &RecordBatch| Ok(Some(BooleanArray::from(vec![kept; batch.num_rows()])));
@@ -2141,6 +2141,53 @@ mod tests {
     }
 
     #[test]
+    fn a_rewrite_uploads_as_many_parts_at_once_as_the_destination_sets_and_a_row_group_makes() {
+        use crate::io::delta::fake_store::FakeStore;
+        // Random bytes do not compress, so the files are as large as the bytes.
+        let mut random = vec![0; 80 << 20];
+        aws_lc_rs::rand::fill(&mut random).unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new("v", Arrow::Binary, false)]));
+        let values = arrow_array::BinaryArray::from_iter_values(random.chunks(64 << 10));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(values)]).unwrap();
+        let most_at_once = |parts_in_flight, row_group: usize| {
+            let store = Arc::new(FakeStore::default());
+            let objects = Objects {
+                store: store.clone(),
+                ..objects()
+            };
+            let input = put(&objects, "t/a.parquet", &batch);
+            let rewrite = Rewrite {
+                objects: &objects,
+                beside: &input.path,
+                schema: &schema,
+                by: &By::Name {
+                    initial: HashMap::new(),
+                },
+                order: &SortOrder::default(),
+                in_order: false,
+                target: TARGET,
+                cluster_bytes: u64::MAX,
+                parts_in_flight,
+                subject: "lake",
+            };
+            let codec = &crate::io::settings::Compression::None.into();
+            let row_groups = RowGroups {
+                bytes: row_group,
+                uncompressed: false,
+            };
+            let writer = || FileWriter::of_table(schema.clone(), codec, &[], None, row_groups);
+            let written = one(rewrite.write(all(std::slice::from_ref(&input)), writer, Ok).unwrap());
+            assert_eq!(written.rows, batch.num_rows() as u64);
+            store.uploading.lock().1
+        };
+        assert_eq!(most_at_once(1, 5 * PART_BYTES), 1);
+        assert_eq!(most_at_once(4, 5 * PART_BYTES), 4);
+        // The upload has room for one row group.
+        assert_eq!(most_at_once(64, 3 * PART_BYTES), 3);
+        assert_eq!(most_at_once(64, PART_BYTES / 2), 1);
+    }
+
+    #[test]
     fn a_worker_with_little_memory_sorts_into_smaller_files() {
         let rows = 1 << 20;
         let schema = Arc::new(ArrowSchema::new(vec![longs("v")]));
@@ -2165,6 +2212,7 @@ mod tests {
                 in_order: false,
                 target: TARGET,
                 cluster_bytes: u64::MAX,
+                parts_in_flight: 4,
                 subject: "lake",
             };
             let codec = &crate::io::settings::Compression::Snappy.into();
@@ -2198,6 +2246,7 @@ mod tests {
                 in_order: true,
                 target: TARGET,
                 cluster_bytes: u64::MAX,
+                parts_in_flight: 4,
                 subject: "lake",
             };
             let writer = || {
@@ -2289,6 +2338,7 @@ mod tests {
             in_order: true,
             target,
             cluster_bytes: cluster_bytes(sorted_file_cluster_bytes, target),
+            parts_in_flight: 4,
             subject: "lake",
         };
         let codec = crate::io::settings::Compression::Snappy.into();
@@ -2431,6 +2481,7 @@ mod tests {
                 in_order: true,
                 target: 1 << 20,
                 cluster_bytes: u64::MAX,
+                parts_in_flight: 4,
                 subject: "lake",
             };
             let codec = crate::io::settings::Compression::Snappy.into();
@@ -2547,6 +2598,7 @@ mod tests {
                 in_order: true,
                 target: 1 << 20,
                 cluster_bytes: u64::MAX,
+                parts_in_flight: 4,
                 subject: "lake",
             };
             let inputs = (clusters.iter()).map(|cluster| Ok(cluster.iter().map(kept).collect()));
@@ -2603,6 +2655,7 @@ mod tests {
             in_order: true,
             target: TARGET,
             cluster_bytes: u64::MAX,
+            parts_in_flight: 4,
             subject: "lake",
         };
         let codec = crate::io::settings::Compression::Snappy.into();
@@ -2687,6 +2740,7 @@ mod tests {
                 in_order: true,
                 target: BANK as u64,
                 cluster_bytes: u64::MAX,
+                parts_in_flight: 4,
                 subject: "lake",
             };
             let codec = crate::io::settings::Compression::Snappy.into();
@@ -2756,6 +2810,7 @@ mod tests {
                 in_order: true,
                 target: TARGET,
                 cluster_bytes: u64::MAX,
+                parts_in_flight: 4,
                 subject: "lake",
             };
             let row_groups = RowGroups {
@@ -2909,6 +2964,7 @@ mod tests {
             in_order: false,
             target: TARGET,
             cluster_bytes: u64::MAX,
+            parts_in_flight: 4,
             subject: "lake",
         };
         let written = one(rewrite.write(all(&inputs), writer, Ok).unwrap());
@@ -2941,6 +2997,7 @@ mod tests {
             in_order: false,
             target: TARGET,
             cluster_bytes: u64::MAX,
+            parts_in_flight: 4,
             subject: "lake",
         };
         let codec = &crate::io::settings::Compression::None.into();
@@ -2986,6 +3043,7 @@ mod tests {
             in_order: false,
             target: TARGET,
             cluster_bytes: u64::MAX,
+            parts_in_flight: 4,
             subject: "lake",
         }
         .write(all(&inputs), writer, Ok) else {

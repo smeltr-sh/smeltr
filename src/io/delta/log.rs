@@ -220,15 +220,7 @@ impl Log {
     pub(crate) fn upload(&self, name: &str) -> Result<Upload, String> {
         let path = self.path(name)?;
         // One part uploads while the next is made.
-        Upload::new(
-            self.objects.store.clone(),
-            self.objects.runtime.clone(),
-            self.objects.stall_after,
-            1,
-            Default::default(),
-            &self.subject,
-            path.as_ref(),
-        )
+        self.objects.upload(path.as_ref(), 1, &self.subject)
     }
 
     pub(crate) fn delete(&self, name: &str) -> Result<(), String> {

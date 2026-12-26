@@ -48,7 +48,7 @@ use super::avro::container::AvroFormat;
 use super::csv::CsvFormat;
 use super::files::{
     CommitError, Committer, DataFile, FileConfig, FileDestination, FileFormat, Layout, ParquetFormat, Partition,
-    Partitioner, Target, UNKNOWN_RECORD, Writes,
+    Partitioner, Target, UNKNOWN_RECORD, Upload, Writes,
 };
 use super::http::percent_encode;
 use super::lines::LineFormat;
@@ -141,6 +141,20 @@ impl Objects {
     pub(crate) fn fetch(&self, path: &Path, ranges: &[std::ops::Range<u64>]) -> Result<Vec<Bytes>, String> {
         super::files::wait(&self.runtime, self.stall_after, self.store.get_ranges(path, ranges))
             .map_err(|e| format!("reading {path}: {e}"))
+    }
+
+    /// An upload of the object `name`, up to `parts_in_flight` parts of it at once. `subject` is the destination, as its
+    /// log lines name it.
+    pub(crate) fn upload(&self, name: &str, parts_in_flight: usize, subject: &str) -> Result<Upload, String> {
+        Upload::new(
+            self.store.clone(),
+            self.runtime.clone(),
+            self.stall_after,
+            parts_in_flight,
+            Attributes::new(),
+            subject,
+            name,
+        )
     }
 
     /// Deletes the object at `path`; an object already gone is not an error.

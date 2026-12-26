@@ -131,6 +131,7 @@ impl IcebergMaintainer {
             in_order: group.iter().flatten().all(|file| fit.sorted(file)),
             target,
             cluster_bytes,
+            parts_in_flight: self.config.in_flight,
             subject: &self.subject,
         };
         rewrite.write(inputs, writer, |file| {
