@@ -1352,20 +1352,19 @@ const deploy: Move = {
 /** Whether the map, which draws the branch's routes, draws `source`. */
 const mapped = (w: World, source: string) => w.editing.routes.some((r) => r.source === source);
 
-/** The routes the fleet runs that carry rows to the sink, from a source the map draws: from a metrics source, which
- * makes rows of its own, unlike a receiver nothing sends to, into an Elasticsearch destination, which every one the
- * moves add writes. Every route of a source takes its rows, so one to any other destination, which may take none, stops
- * the source. */
-const flowing = (w: World) => {
-  const routes = w.deploys[w.running].config.routes.filter((r) => r.to !== null);
-  const toSink = (r: (typeof routes)[number]) => /^(dst|ds)-/.test(r.to ?? '');
-  return routes.filter(
-    (r) =>
-      r.source.startsWith('src-') &&
-      mapped(w, r.source) &&
-      routes.every((other) => other.source !== r.source || toSink(other)),
+/** Whether the rows of `source` keep moving. Every route takes them, so a route to nothing, or to a destination that may
+ * take none, can stop the source. Each Elasticsearch destination the moves add takes them. */
+const moving = (w: World, source: string) =>
+  w.deploys[w.running].config.routes.every(
+    (r) => r.source !== source || /^(dst|ds)-/.test(r.to ?? ''),
   );
-};
+
+/** The routes the fleet runs that carry rows to the sink, from a source the map draws: from a metrics source, which
+ * makes rows of its own, unlike a receiver nothing sends to. */
+const flowing = (w: World) =>
+  w.deploys[w.running].config.routes.filter(
+    (r) => r.source.startsWith('src-') && mapped(w, r.source) && moving(w, r.source),
+  );
 
 const rowsArrive: Move = {
   name: 'rows-arrive',
@@ -3053,6 +3052,7 @@ const capturable = (w: World) =>
   w.deploys[w.running].config.routes.filter(
     (r) =>
       r.source.startsWith('src-') &&
+      moving(w, r.source) &&
       w.editing.sources.includes(r.source) &&
       w.editing.pipelines.includes(r.pipeline),
   );
