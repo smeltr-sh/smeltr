@@ -127,6 +127,10 @@
             "prs": [1734]
           },
           {
+            "text": "Log filters and routes that match the message of a refused sign-in through single sign-on, or read `provider_error` or `error` from its `sign_in_refused` line: use the `reason` field instead. Every refused sign-in through single sign-on now logs `an OIDC sign-in was refused`, and `reason` says why, for example `no role gives access to any area`. A sign-in through single sign-on to a disabled account now logs this line too, so it shows in Refused sign-ins. Before, it did not show there.",
+            "prs": [2005]
+          },
+          {
             "text": "Alerts and log filters on `commit_refused`: before you upgrade, make them match `source_error` and `stalled` too. An invalid setting, an error in a pipeline, a missing secret, or an unusable certificate now logs a warning. The worker still logs `commit_refused` for a configuration that does not load.",
             "prs": [1799, 1919]
           },
