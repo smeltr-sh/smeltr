@@ -3,7 +3,7 @@
 use crate::core::time::now_millis;
 use crate::heartbeat::SenderFields;
 use crate::leader::AppState;
-use crate::leader::api::route_list::{Methods, Routes};
+use crate::leader::api::route_list::{Methods, Routes, refusing};
 use crate::leader::envelope::{Empty, Envelope, Refusal};
 use crate::leader::marks::{ADDED_FIELDS, LISTED_FIELDS, Marking, Marks, Reset, SourceFields, Was};
 use crate::leader::senders::Sender;
@@ -52,7 +52,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  `normal`, and not from the time of one marked `outage`. Either mark \
                  makes the warning informational and replaces an earlier mark. If no \
                  warning of the past year began at that time, the answer is 404.",
-                mark,
+                refusing(&[404], mark),
             ),
         )
         .route(
@@ -66,7 +66,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  sets how many in a row must be below normal before a warning comes: 1 \
                  at `fast`, 3 at `sensitive`, 4 at `balanced` and 6 at `quiet`. A \
                  faster preset also warns on more dips. `off` never warns.",
-                put_preset,
+                refusing(&[404], put_preset),
             ),
         )
         .route(
@@ -76,7 +76,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "The area is the source's worker group. You cannot undo a reset. Do it \
                  only after a lasting change in how much the source reads. The source \
                  gives no below-normal warnings for the next 7 days.",
-                reset_history,
+                refusing(&[404], reset_history),
             ),
         )
         .route(
@@ -89,7 +89,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  To stop watching new fields, send `locked` with the fields to keep \
                  watching. To watch new fields, leave `locked` out. Workers follow the \
                  change from their next heartbeat.",
-                put_sender_fields,
+                refusing(&[404], put_sender_fields),
             ),
         )
         .route(
@@ -125,7 +125,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  from the time of one marked `outage`. The source's warning about \
                  senders below normal becomes informational once every sender still \
                  below normal is marked.",
-                mark_sender,
+                refusing(&[404], mark_sender),
             ),
         )
 }

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use crate::config_file;
 use crate::leader::api;
 use crate::leader::api::map::{group_bundles, visible_groups};
-use crate::leader::api::route_list::{Methods, Routes};
+use crate::leader::api::route_list::{Methods, Routes, refusing};
 use crate::leader::envelope::{ApiError, Envelope, Refusal};
 use crate::leader::{AppState, blocking};
 
@@ -19,7 +19,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  the pipelines that call it directly. A pipeline that no other pipeline calls \
                  is not in `callers`. If a file cannot be read, the answer is 500, and `errors` \
                  names the file.",
-                pipeline_callers,
+                refusing(&[404], pipeline_callers),
             ),
         )
         .route(
@@ -32,7 +32,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  worker groups that run the object. For an object in `shared`, the answer \
                  covers every group you can view. If both lists are empty, check the ID. Non-existent \
                  IDs also return empty lists.",
-                get_connections,
+                refusing(&[404], get_connections),
             ),
         )
 }

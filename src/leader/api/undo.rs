@@ -8,7 +8,7 @@ use axum::extract::Extension;
 use crate::config_file;
 use crate::leader::api::config::{Addressed, Reading, Save, Touches, Writing};
 use crate::leader::api::files::{does_not_load, refuse_removing_manifest};
-use crate::leader::api::route_list::{Methods, Routes};
+use crate::leader::api::route_list::{Methods, Routes, refusing};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::store::Actor;
 use crate::leader::{AppState, blocking, git};
@@ -25,7 +25,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  test, a lookup file or a file that cannot be read, send only `path`, \
                  its path in the area, such as `samples/example.json`. If nothing \
                  changed, the answer is 409.",
-            undo,
+            refusing(&[404, 409], undo),
         ),
     )
 }

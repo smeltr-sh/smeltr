@@ -14,7 +14,7 @@ use crate::config_file;
 use crate::leader::api::config::{
     Addressed, BranchQuery, ConfigQuery, Reading, Save, Writing, open_for_read, read_status,
 };
-use crate::leader::api::route_list::{Methods, Routes};
+use crate::leader::api::route_list::{Methods, Routes, refusing};
 use crate::leader::envelope::{ApiError, Envelope, Refusal};
 use crate::leader::store::Actor;
 use crate::leader::{AppState, blocking, git};
@@ -31,7 +31,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  last saved, in seconds since the Unix epoch. `captured` is when its records \
                  were captured or pasted. If a file cannot be read, the answer is 500. `errors` \
                  then names the file, and the samples from the other files are still listed.",
-                list_samples,
+                refusing(&[404], list_samples),
             ),
         )
         .route(
@@ -44,7 +44,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                      `columns`. A column with a `value` has that value in every row, and \
                      the rows leave it out. A 404 with a commit means that the commit does \
                      not have the sample.",
-                    get_sample,
+                    refusing(&[404, 422], get_sample),
                 )
                 .put(
                     "Create or replace a sample on a branch",
@@ -53,13 +53,13 @@ pub(crate) fn routes() -> Routes<AppState> {
                      them. A sample has from 1 to 1000 records. The ID in the path wins \
                      over the ID in the body. A test of the sample fails when the number \
                      of records changes.",
-                    put_sample,
+                    refusing(&[404, 409], put_sample),
                 )
                 .delete(
                     "Delete a sample on a branch",
                     "Name a work branch in `branch`. Main cannot be edited directly. The sample's \
                      tests cannot run without it. Delete them as well, as they will otherwise remain.",
-                    delete_sample,
+                    refusing(&[404, 409, 422], delete_sample),
                 ),
         )
 }

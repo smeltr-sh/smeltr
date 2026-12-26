@@ -14,7 +14,7 @@ use crate::config_file::{
     self, Credential, FileConfig, FileSet, Keep, Listed, LookupSourceDto, Objects, Part, PartId, SecretRefDto,
     describe, read_sample, read_test,
 };
-use crate::leader::api::route_list::{Methods, Routes, Shaped, Shapes, Types};
+use crate::leader::api::route_list::{Methods, Routes, Shaped, Shapes, Types, refusing};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::store::Actor;
 use crate::leader::tree::TreeFiles;
@@ -40,7 +40,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                      and certificate to match with one of this leader's. Decide on each \
                      `taken` object and each credential, then send \
                      `POST /api/areas/{area}/imports`.",
-                    preview_import,
+                    refusing(&[404, 409, 422], preview_import),
                 )
                 .up_to(largest),
         )
@@ -59,7 +59,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                      name in the zip to a name on this leader. `leftOut` lists objects not to \
                      import, each with a `part` and an `id`. A request that misses a decision is \
                      refused with 409.",
-                    import,
+                    refusing(&[404, 409, 422], import),
                 )
                 .up_to(largest),
         )

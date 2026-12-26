@@ -7,13 +7,14 @@ type Operation = {
   'x-smeltr-access': string;
   'x-smeltr-query': string | null;
   'x-smeltr-body': string | null;
+  responses: Record<string, object>;
 };
 const paths = openapi.paths as unknown as Record<string, Record<string, Operation>>;
 
 /** The types that request bodies name, each written as a JSON object. */
 export const types: Record<string, string> = openapi['x-smeltr-types'];
 
-/** What an operation does, who may call it and the fields it takes. */
+/** What an operation does, who may call it, the fields it takes and the statuses it refuses with. */
 export function listed(method: string, path: string) {
   const operation = paths[path]?.[method.toLowerCase()];
   if (!operation) throw Error(`Not on the leader's route list: ${method} ${path}`);
@@ -23,5 +24,6 @@ export function listed(method: string, path: string) {
     access: operation['x-smeltr-access'],
     queryFields: operation['x-smeltr-query'],
     schema: operation['x-smeltr-body'],
+    refusals: Object.keys(operation.responses).filter((status) => /^[45]/.test(status)),
   };
 }

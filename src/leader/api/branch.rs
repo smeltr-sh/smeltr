@@ -14,7 +14,7 @@ use axum::http::StatusCode;
 
 use crate::config_file;
 use crate::leader::access::{Access, Level};
-use crate::leader::api::route_list::{Methods, Routes};
+use crate::leader::api::route_list::{Methods, Routes, refusing};
 use crate::leader::git::Diff;
 use crate::leader::store::Actor;
 use crate::leader::{AppState, accounts, blocking, git, tree};
@@ -37,7 +37,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                     "Create a work branch from main",
                     "Send the returned `head` as the base commit of your first save. A name that is already \
                      taken is refused with 409.",
-                    create_branch,
+                    refusing(&[409], create_branch),
                 ),
         )
         .route(
@@ -49,7 +49,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                      stays as it is. To remove the description, send an empty `description`. \
                      When the change deploys, its commit on main has the change's title and \
                      description.",
-                    retitle_change,
+                    refusing(&[404, 409], retitle_change),
                 )
                 .delete(
                     "Delete a branch and discard its changes",
@@ -57,7 +57,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                      `POST /api/branches/{name}/close` instead. If the leader follows a Git remote, \
                      the branch is deleted there too, unless the remote's branch has commits that \
                      the leader did not push. Main cannot be deleted.",
-                    delete_branch,
+                    refusing(&[404, 409, 422], delete_branch),
                 ),
         )
         .route(
@@ -67,7 +67,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "The branch is compared with the commit it left main at, so what has landed on \
                  main since then is not shown. Set `path` to read one file. In `files`, a \
                  `status` of `A` means added, `M` means modified and `D` means deleted.",
-                branch_diff,
+                refusing(&[404], branch_diff),
             ),
         )
         .route(
@@ -78,7 +78,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  is the ID of the step where the problem is. If `breaks` is false, the pipeline \
                  only lacks fields that the schema recommends, and `recommended` lists them. If \
                  a worker group's configuration does not load, none of its problems are listed.",
-                schema_findings,
+                refusing(&[404], schema_findings),
             ),
         )
         .route(
@@ -95,7 +95,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  `conflicts`. In `picks`, add one entry for each item in `conflicts.conflicts`, \
                  with its `path`, and its `id` if it has one. Set `side` to `main` to keep \
                  main's version, or to `work` to keep the branch's.",
-                bring_current,
+                refusing(&[404, 409], bring_current),
             ),
         )
         .route(
@@ -106,7 +106,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  deploy it. When the change deploys, its commit on main has this title and \
                  description. If the branch has no saves, or is already open, the request is \
                  refused with 409. A closed change can be opened again.",
-                open_change,
+                refusing(&[404, 409], open_change),
             ),
         )
         .route(
@@ -116,7 +116,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "The branch keeps its changes. To open the change again, send \
                  `POST /api/branches/{name}/open`. If the change is not open, the request is \
                  refused with 409.",
-                close_change,
+                refusing(&[404, 409], close_change),
             ),
         )
         .route(
@@ -130,7 +130,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  `outdated` is true, the file that the thread is about has changed since the \
                  thread started. If the branch was never opened for review, the request is \
                  refused with 409.",
-                change_timeline,
+                refusing(&[404, 409], change_timeline),
             ),
         )
         .route(
@@ -146,7 +146,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  out `anchor` and set `replyTo` to the ID of the comment that started the \
                  thread. Read the ID of the new comment from \
                  `GET /api/branches/{name}/timeline`.",
-                comment_on_change,
+                refusing(&[404, 409], comment_on_change),
             ),
         )
         .route(
@@ -157,7 +157,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  `GET /api/branches/{name}/timeline`. Send `resolved` as true to resolve the \
                  thread, or as false to reopen it. If the thread is already in that state, the \
                  request is refused with 409.",
-                resolve_thread,
+                refusing(&[404, 409], resolve_thread),
             ),
         )
         .route(
@@ -167,7 +167,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "This does not deploy the change. A change can deploy without an approval, and \
                  even after someone requests changes. The change must be open for review. If \
                  you set `verdict` to `request-changes`, say in `body` what to change.",
-                review_change,
+                refusing(&[404, 409], review_change),
             ),
         )
         .route(
@@ -185,7 +185,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  until you deploy main's newest commit with `POST /api/main/deploy`. If the \
                  leader follows a Git remote and `approvePushes` in `GET /api/branches` is \
                  false, the request is refused. Merge the change on the remote instead.",
-                deploy_change,
+                refusing(&[404, 409], deploy_change),
             ),
         )
         .route(
@@ -210,7 +210,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  the commit to return to as `to`. Set `path` to get the `diff` of one file. \
                  `files` still lists every file that differs. In `files`, a `status` of `A` \
                  means added, `M` means modified and `D` means deleted.",
-                commit_diff,
+                refusing(&[404, 422], commit_diff),
             ),
         )
         .route(
@@ -228,7 +228,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  `problems`, and nothing is deployed. In `problems`, `why` says what is wrong \
                  in a worker group, and `effect` says what its workers will do if you deploy. \
                  To deploy anyway, send `confirm` as true.",
-                deploy_commit,
+                refusing(&[404, 409], deploy_commit),
             ),
         )
 }

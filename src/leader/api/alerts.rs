@@ -5,7 +5,7 @@ use crate::leader::alerts::{
     Alerts, Channel, Failing, Format, Kind, MAIL_PASSWORD_KEY, check_channel, check_mail, secret_key, tidy,
 };
 use crate::leader::alerts::{Mail, Tested, test};
-use crate::leader::api::route_list::{Methods, Routes};
+use crate::leader::api::route_list::{Methods, Routes, refusing};
 use crate::leader::envelope::{Envelope, Refusal, Settings};
 use crate::leader::store::{Actor, SecretSave, Store, StoreError, StoredSettings};
 use crate::leader::warnings::{Condition, Section};
@@ -36,7 +36,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  If you leave out `password`, the stored one is kept, unless you change `host`. \
                  To remove it, send an empty `password`. While `enabled` is false, the leader \
                  sends no email.",
-                put_mail,
+                refusing(&[409], put_mail),
             ),
         )
         .route(
@@ -53,7 +53,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                      `secret` is the value of the header that `secretHeader` names, or the routing \
                      key of a PagerDuty channel. If you leave it out, the stored one is kept, \
                      unless you change `url`. To remove it, send an empty `secret`.",
-                put_channels,
+                refusing(&[409], put_channels),
             ),
         )
         .route(

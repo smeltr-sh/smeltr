@@ -2978,7 +2978,10 @@ impl Contract {
         let content = "content/application~1json/schema";
         let takes = (body.as_ref()).map(|body| self.fits(&format!("{operation}/requestBody/{content}"), body));
         let (status, answer) = with_headers(leader, headers, method, path, body);
-        let outcome = if (200..300).contains(&status) { "2XX" } else { "default" };
+        let outcome = match status {
+            200..300 => status.to_string(),
+            _ => "default".to_string(),
+        };
         if let Err(why) = self.fits(&format!("{operation}/responses/{outcome}/{content}"), &answer) {
             panic!("{method} {path} answered {status} {answer}, which is not what the document says: {why}");
         }
@@ -3106,8 +3109,11 @@ fn the_openapi_file_is_what_a_leader_answers() {
     for (route, methods) in contract.document["paths"].as_object().unwrap() {
         for (method, operation) in methods.as_object().unwrap() {
             let place = format!("/paths/{}/{method}", route.replace('/', "~1"));
-            let answer = &operation["responses"]["2XX"]["content"];
-            if contract.called.contains(&place) || answer["application/json"].is_null() {
+            let responses = operation["responses"].as_object().unwrap();
+            let success = responses.iter().find(|(status, _)| status.starts_with('2'));
+            // A redirect has no success with a body.
+            let Some((status, answer)) = success else { continue };
+            if contract.called.contains(&place) || answer["content"]["application/json"].is_null() {
                 continue;
             }
             let name = format!("{} {route}", method.to_uppercase());
@@ -3115,7 +3121,7 @@ fn the_openapi_file_is_what_a_leader_answers() {
             let by_hand = reference_operation(&method.to_uppercase(), route);
             let example = examples.get(&name).unwrap_or(&by_hand["result"]);
             let fits = contract.fits(
-                &format!("{place}/responses/2XX/content/application~1json/schema"),
+                &format!("{place}/responses/{status}/content/application~1json/schema"),
                 example,
             );
             assert_eq!(fits, Ok(()), "{name}: {example}");

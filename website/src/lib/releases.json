@@ -466,8 +466,8 @@
             "prs": [1702]
           },
           {
-            "text": "To write a script that calls the leader's API, start with the new API pages in the docs. In the API reference, choose your release to see every request it supports. For each request, the reference shows the access it needs and an example.",
-            "prs": [1703, 1760]
+            "text": "To write a script that calls the leader's API, start with the new API pages in the docs. In the API reference, choose your release to see every request it supports. For each request, the reference shows an example, the access it needs and the status codes it can be refused with.",
+            "prs": [1703, 1760, 2058]
           },
           {
             "text": "Anyone who can reach your leader can now read its docs without signing in. To read them from a script or an AI tool, call `GET /api/docs` and `GET /api/docs/page` on your leader. Before, both needed a signed-in account or an API key.",
