@@ -965,12 +965,17 @@ test('A1: a route card turns at a second destination, takes conditions on its li
   // A second pipeline, wired from its socket's list.
   await card.getByRole('button', { name: 'add a pipeline' }).click();
   await pick(card.getByRole('combobox', { name: 'pipeline' }).last(), 'q');
-  await card
+  const line = card
     .locator('.pipe')
     .last()
-    .getByRole('button', { name: /drag to a destination/ })
-    .click();
+    .getByRole('button', { name: /drag to a destination/ });
+  await line.click();
   await admin.locator('.menu').getByRole('button', { name: 'es-a' }).click();
+
+  // Its line is dragged to es-b. The browser may drag selected text instead.
+  await admin.keyboard.press('ControlOrMeta+a');
+  const to = (await pill(card, 'es-b').boundingBox())!;
+  await drag(admin, line, to.x + to.width / 2, to.y + to.height / 2);
 
   await admin.getByRole('button', { name: 'Save', exact: true }).click();
   await expect
@@ -987,7 +992,7 @@ test('A1: a route card turns at a second destination, takes conditions on its li
     expect.objectContaining({
       source: 'own-metrics',
       pipeline: 'q',
-      deliver: [{ to: ['es-a'] }],
+      deliver: [{ to: ['es-a', 'es-b'] }],
     }),
   ]);
 });
