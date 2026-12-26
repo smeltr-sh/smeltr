@@ -4,6 +4,7 @@ import { mount, tick, unmount } from 'svelte';
 import PipelineEditor from './PipelineEditor.svelte';
 import { setBranch, setScope, SHARED_SCOPE, type ApiError, type PipelineDto } from './api';
 import { dropAll, hold, listHeld } from './edits';
+import { editorAnswer } from './editorAnswers';
 import { mintPipelineId } from './ids';
 import { load, signedOut } from './session';
 import { bareError, errors } from './errors.svelte';
@@ -33,15 +34,7 @@ beforeEach(async () => {
     vi.fn(async (input: string, init?: RequestInit) => {
       const url = new URL(input, 'http://localhost');
       let answer: unknown;
-      // The editor offers saving only to who may save here (`access.ts`).
-      if (url.pathname === '/api/auth/session') {
-        answer = {
-          authenticated: true,
-          administrator: true,
-          mustChangePassword: false,
-          access: { administrator: true, areas: {} },
-        };
-      } else if (url.pathname === `/api/areas/${SHARED_SCOPE}` && sharedConfig) {
+      if (url.pathname === `/api/areas/${SHARED_SCOPE}` && sharedConfig) {
         answer = { ok: true, config: sharedConfig, errors: [] };
       } else if (/^\/api\/areas\/[^/]+$/.test(url.pathname)) {
         answer = {
@@ -49,23 +42,7 @@ beforeEach(async () => {
           config: { pipelines: [...pipelines.values()], lookupTables: [] },
           errors: [],
         };
-      } else if (url.pathname === '/api/worker-groups') {
-        answer = { ok: true, groups: [], errors: [] };
-      } else if (/^\/api\/areas\/[^/]+\/samples$/.test(url.pathname)) {
-        answer = { ok: true, samples: [], errors: [] };
-      } else if (url.pathname.endsWith('/connections')) {
-        answer = {
-          ok: true,
-          errors: [],
-          upstream: [],
-          downstream: [],
-          groups: [],
-          drawnIn: [],
-          iceberg: false,
-          delta: false,
-          partitionedBy: {},
-        };
-      } else if (/^\/api\/areas\/[^/]+\/pipelines\//.test(url.pathname)) {
+      } else if (/^\/api\/areas\/[^/]+\/pipelines\/[^/]+$/.test(url.pathname)) {
         const id = decodeURIComponent(url.pathname.split('/pipelines/')[1]);
         if (init?.method === 'PUT' && refuse) {
           answer = { ok: false, errors: refuse(id) };
@@ -79,7 +56,9 @@ beforeEach(async () => {
           answer = { ok: true, pipeline: pipelines.get(id), errors: [] };
         }
       } else {
-        throw new Error(`unexpected request: ${url.pathname}`);
+        // The editor offers saving only to who may save here (`access.ts`).
+        answer = editorAnswer(url.pathname, { administrator: true, areas: {} });
+        if (!answer) throw new Error(`unexpected request: ${url.pathname}`);
       }
       return new Response(JSON.stringify(answer), { status: 200 });
     }),
