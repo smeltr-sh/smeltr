@@ -420,8 +420,9 @@ pub(crate) struct Replacement<F, A> {
 /// Rewrites `groups` ([`Run::rewrites`]), and commits the groups rewritten each time their new files add up to `target`
 /// bytes, so a table of many partitions takes few commits. `rewrite` takes as many of a group's first clusters as it
 /// can, and rewrites them. `commit` commits replacements and gives how many of them it committed. Both are given
-/// `table`. Gives how many replacements were committed. Warns once of the most memory that a merge ran short of. When a
-/// group fails, tries every other group, then gives the first failure as Err.
+/// `table`. Gives how many replacements were committed. Warns once of the largest memory shortfall of any merge, and
+/// once if a lack of memory ended a row group early. When a group fails, tries every other group, then gives the first
+/// failure as Err.
 pub(crate) fn run<T, F, A>(
     table: &mut T,
     groups: Vec<Group<F>>,
@@ -433,7 +434,7 @@ pub(crate) fn run<T, F, A>(
     let mut batch = Vec::new();
     let mut bytes = 0;
     let mut done = Vec::new();
-    let mut short = None;
+    let (mut short, mut ended_early) = (None, false);
     for mut group in groups {
         while !group.clusters.is_empty() {
             match rewrite(table, &group) {
@@ -442,6 +443,7 @@ pub(crate) fn run<T, F, A>(
                     let replaced = std::mem::replace(&mut group.clusters, left);
                     bytes += written.bytes;
                     short = short.max(written.short);
+                    ended_early |= written.ended_early;
                     batch.push(Replacement {
                         replaced: replaced.into_iter().flatten().collect(),
                         files: written.files,
@@ -472,6 +474,12 @@ pub(crate) fn run<T, F, A>(
         tracing::warn!(
             name: "maintenance_memory_short", target: "destinations",
             "Give this worker more memory for table maintenance. Merging {ROOMY_MERGE} of this table's sorted file clusters at once can take {needs}, and table maintenance on this worker has {has}. Until then, compaction rewrites the table's rows more often."
+        );
+    }
+    if ended_early {
+        tracing::warn!(
+            name: "maintenance_row_groups_cut", target: "destinations",
+            "Give this worker more memory for table maintenance. Compaction of this table ran short of memory while it wrote a file, so it ended a row group early. Queries can take longer to read a file with many small row groups."
         );
     }
     done.into_iter().sum()
@@ -825,6 +833,8 @@ pub(crate) struct Rewritten<A> {
     pub(crate) inputs: usize,
     /// The memory it ran short of, if it is a merge that did ([`Merge::short`]).
     pub(crate) short: Option<ShortMemory>,
+    /// Whether memory ran out and ended a row group early.
+    pub(crate) ended_early: bool,
 }
 
 /// Too little memory for a merge to read `ROOMY_MERGE` clusters like its own at once.
@@ -1032,8 +1042,19 @@ impl Rewrite<'_> {
                 false => 0,
             };
             let row_group_full = file.write(batch, threads, most_in_progress)?;
-            let held = file_held.bytes().max(file.holds());
-            files.resize(&mut file_held, held)?;
+            let mut hold = |file: &OpenFile<_>| {
+                let held = file_held.bytes().max(file.holds());
+                files.resize(&mut file_held, held)
+            };
+            if let Err(short) = hold(&file) {
+                if file.encoder.writer.is_sorted() {
+                    return Err(short);
+                }
+                // The dictionaries of many columns can grow past the memory planned for the file.
+                files::upload_taken(&mut file)?;
+                hold(&file)?;
+                files.ended_early = true;
+            }
             // The rows may take more bytes than in the inputs, so the last file of the split has a limit too.
             let most = match (files.done.len() as u64) + 1 < most_files {
                 true => file_bytes,
@@ -1120,6 +1141,7 @@ impl Rewrite<'_> {
             bytes,
             inputs,
             short,
+            ended_early: files.ended_early,
         })
     }
 
@@ -1259,6 +1281,8 @@ impl Rewrite<'_> {
 /// The files a rewrite has filled.
 #[derive(Default)]
 struct Files {
+    /// Whether memory ran out and ended a row group early.
+    ended_early: bool,
     done: Vec<DataFile>,
     /// Those that other threads finish. Each thread holds its file's memory until it ends.
     finishing: Vec<JoinHandle<Result<DataFile, String>>>,
@@ -1683,6 +1707,7 @@ mod tests {
                     bytes: 40,
                     inputs: group.clusters.len().min(most),
                     short: None,
+                    ended_early: false,
                 }),
             },
             |commits, batch| {
@@ -1712,6 +1737,7 @@ mod tests {
                 bytes: 40,
                 inputs: group.clusters.len().min(2),
                 short: None,
+                ended_early: false,
             })
         };
         let commit = |taken: &mut Vec<Vec<&str>>, batch: Vec<Replacement<&'static str, ()>>| {
@@ -3459,6 +3485,31 @@ mod tests {
     }
 
     #[test]
+    fn a_run_warns_once_when_memory_ended_row_groups_early() {
+        let warnings = |ended_early: &[bool]| {
+            let group = |&early| Group::new(vec![vec![early], vec![early]], Onto::Table);
+            let rewrite = |_: &mut _, group: &Group<bool>| {
+                Ok(Rewritten {
+                    files: vec![()],
+                    bytes: 40,
+                    inputs: group.clusters.len(),
+                    short: None,
+                    ended_early: group.clusters[0][0],
+                })
+            };
+            let groups = ended_early.iter().map(group).collect();
+            let ran = || {
+                run(&mut (), groups, 100, |_| false, rewrite, |_, batch| Ok(batch.len())).unwrap();
+            };
+            (crate::logs::said(ran).iter())
+                .filter(|(.., name, _)| name == "maintenance_row_groups_cut")
+                .count()
+        };
+        assert_eq!(warnings(&[false, false]), 0);
+        assert_eq!(warnings(&[true, false, true]), 1);
+    }
+
+    #[test]
     fn a_run_warns_once_of_the_most_memory_a_merge_ran_short_of() {
         let warned = |needs: &[Option<usize>]| -> Vec<String> {
             let ran = || {
@@ -3474,6 +3525,7 @@ mod tests {
                         bytes: 40,
                         inputs: group.clusters.len(),
                         short: needs.map(|needs| ShortMemory { needs, has: 5 << 20 }),
+                        ended_early: false,
                     })
                 };
                 let table = &mut (&mut needs as &mut dyn Iterator<Item = Option<usize>>);
@@ -3714,6 +3766,54 @@ mod tests {
         let (taken, held) = merged(&inputs, &objects, 5, BANK - (two + 2 * four) / 3);
         assert_eq!(taken, 3);
         assert!(two < held && held < four, "the merge took its whole need first");
+    }
+
+    #[test]
+    fn a_merge_whose_dictionaries_fill_its_memory_ends_the_row_group_and_goes_on() {
+        const ROWS: usize = 60_000;
+        let objects = Objects {
+            memory: crate::memory_bank::MemoryBank::new(88 << 20).open(0),
+            ..objects()
+        };
+        let fields: Vec<Field> = (0..25).map(|c| longs(&format!("c{c}"))).collect();
+        let schema = Arc::new(ArrowSchema::new(fields));
+        let mut rng = crate::fuzz::Rng::seeded(1);
+        // Every value is new to its column's dictionary.
+        let mut column = |c: usize| {
+            let mut values: Vec<i64> = (0..ROWS).map(|_| rng.next_u64() as i64).collect();
+            if c == 0 {
+                values.sort();
+            }
+            Arc::new(Int64Array::from(values)) as ArrayRef
+        };
+        let file = RecordBatch::try_new(schema.clone(), (0..25).map(&mut column).collect()).unwrap();
+        let inputs = [0, 1].map(|at| put(&objects, &format!("t/{at}.parquet"), &file));
+        let order = crate::io::sort::tests::ascending(1, &["c0"]);
+        let rewrite = Rewrite {
+            objects: &objects,
+            beside: &inputs[0].path,
+            schema: &schema,
+            by: &By::Name {
+                initial: HashMap::new(),
+            },
+            order: &order,
+            in_order: true,
+            run: &Run::new(TARGET, u64::MAX, Day::default()),
+            parts_in_flight: 4,
+            subject: "lake",
+        };
+        let options = crate::io::settings::Compression::Snappy.into();
+        let writer = || FileWriter::of_table(schema.clone(), &options, &[], None, table::ROW_GROUPS);
+
+        let rewritten = rewrite.write(all(&inputs), writer, Ok).unwrap();
+
+        assert!(rewritten.ended_early);
+        let written = one(rewritten);
+        assert_eq!(written.record_count, 2 * ROWS as u64);
+        let bytes = bytes_of(&objects, &written.path);
+        let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
+        assert!(reader.metadata().num_row_groups() > 1);
+        assert_eq!(objects.memory.held(), 0);
     }
 
     #[test]
