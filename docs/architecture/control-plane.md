@@ -37,7 +37,8 @@ changes over captured data and shows the fleet. It holds:
 - a git repository;
 - a small store for what is not configuration (worker credentials, grants,
   sealed secrets);
-- an in-memory registry assembled from heartbeats;
+- a registry assembled from heartbeats, held in memory and mirrored to
+  `registry.db`, so a restart keeps what workers last said;
 - the GUI.
 
 **One leader owns a data directory.** A second leader started on it is refused.
@@ -177,8 +178,11 @@ store holds what is deployed rather than all that ever was. A source that comes
 back afterwards, by a new deploy or a rollback, starts afresh, and one that
 keeps what it reads reads it all again.
 
-While one of those bundles has a source whose settings are refused, the leader
-forgets no source's progress, because it does not know where that source reads.
+While the leader cannot tell where every source reads, it forgets no source's
+progress. It cannot tell when either of these holds:
+
+- One of those bundles has a source whose settings are refused.
+- A bundle that a worker runs cannot be read.
 
 A Delta or Iceberg table deleted and created again at the same place is a new
 table, and its source starts afresh.
@@ -363,8 +367,9 @@ silent, is one no worker can report about itself.
 ### The catalog
 
 The catalog is fixed: each entry names a subject, the fact it reads and the
-sentence that says what to do. A warning is derived on every heartbeat, never
-stored, and clears when its fact stops. Most entries read the facts workers
+sentence that says what to do. A warning is derived each time the warnings are
+read, and once every heartbeat interval on the leader's own timer. It is never
+stored, and it clears when its fact stops. Most entries read the facts workers
 report. The rest read what the fleet is running, since a certificate in the
 deployed bundle runs out on a date no heartbeat mentions.
 
