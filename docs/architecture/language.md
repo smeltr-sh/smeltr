@@ -578,8 +578,9 @@ declared. A field a spread lays over another meets it as a ternary's branches
 do. A path read under it has the leaf's type. A `variant` is a value whose
 shape only the record knows: a blend or a member of a variant. It holds a
 value of any type, a `datetime`, a `duration` and `bytes` among them. A
-variant is assigned, renamed, copied, spread, encoded and tested for null,
-and a path read under it is a variant too.
+variant is assigned, renamed, copied, spread, put in an array by `push` or
+`insert`, encoded and tested for null, and a path read under it is a variant too.
+An `array<variant>` takes a value of any type and keeps it as a variant.
 Every other use is a compile error that names the type to give it,
 `name: type = name`, which converts it by the table above. Neither exists where the data has
 no object: a path read under a scalar is a compile error, since the type has

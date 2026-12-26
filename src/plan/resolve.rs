@@ -625,7 +625,7 @@ fn resolve_node(e: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> 
                 }
                 let t = binop_result(*op, &l.ty, &r.ty).map_err(|err| CompileError::new(None, err))?;
                 let (lt, rt) = (l.ty.clone(), r.ty.clone());
-                let (l, r) = (widen_number(l, &rt, e.span)?, widen_number(r, &lt, e.span)?);
+                let (l, r) = (widen_operand(l, &rt, e.span)?, widen_operand(r, &lt, e.span)?);
                 Ir::new(
                     t,
                     e.span,
@@ -1023,12 +1023,14 @@ fn resolve_call(
             arg_kinds.push(Arg::Pattern);
         } else {
             let ir = resolve(a, syms, res)?;
-            refuse_variant(&ir, a, syms)?;
             arg_kinds.push(Arg::Ty(ir.ty.clone()));
             arg_irs.push(ir);
         }
     }
     let Some(result_ty) = func.result_type(&arg_kinds) else {
+        for (ir, a) in arg_irs.iter().zip(arg_exprs.iter()) {
+            refuse_variant(ir, a, syms)?;
+        }
         return Err(CompileError::new(None, call_type_error(func, name, &arg_kinds)));
     };
     if func == StdFunc::ParseUserAgent {
@@ -1168,8 +1170,7 @@ fn coerce_read(ir: Ir, to: &DataType, time: Option<&TimeSource>, span: Span) -> 
 /// `ir` widened to `ty` where its type meets `ty` as the narrower: the `i64` side of a blend, an `i64` element
 /// beside an `f64`, an argument the result widened. A null reads as any type as it is.
 pub(crate) fn widen_to(ir: Ir, ty: &DataType, span: Span) -> Result<Ir, CompileError> {
-    // A blend into a variant keeps each side as it is; the select holds them.
-    if ir.ty == *ty || ir.ty == DataType::Null || *ty == DataType::Variant || !fits(&ir.ty, ty) {
+    if ir.ty == *ty || ir.ty == DataType::Null || !fits(&ir.ty, ty) {
         return Ok(ir);
     }
     coerce_ir(ir, ty, span)
@@ -2114,17 +2115,16 @@ fn widens(from: &DataType, to: &DataType) -> bool {
     }
 }
 
-/// `ir` widened where it holds an `i64` that `to` holds as an `f64`; otherwise `ir`. A run-time kernel never meets an
-/// `i64` beside an `f64`.
-fn widen_number(ir: Ir, to: &DataType, span: Span) -> Result<Ir, CompileError> {
-    if !widens(&ir.ty, to) {
-        return Ok(ir);
+/// `ir` widened to the type that it and `other` meet at, or unchanged if they meet at none. A run-time kernel never
+/// meets an `i64` beside an `f64`, or two arrays that store their elements differently.
+fn widen_operand(ir: Ir, other: &DataType, span: Span) -> Result<Ir, CompileError> {
+    match ir.ty.unify(other) {
+        Some(met) => widen_to(ir, &met, span),
+        None => Ok(ir),
     }
-    let to = ir.ty.unify(to).unwrap_or_else(|| to.clone());
-    coerce_ir(ir, &to, span)
 }
 
-/// A binary operator's type, its operands widened as `widen_number` widens them.
+/// A binary operator's type, its operands widened as `widen_operand` widens them.
 pub fn binop_result(op: BinOp, a: &DataType, b: &DataType) -> Result<DataType, String> {
     // `??` treats a null operand as the subject of the test, not a hole, and reads a variant's presence. Its sides
     // meet as a ternary's branches do, and a pair that does not meet is a variant.
@@ -2928,7 +2928,7 @@ mod tests {
     }
 
     /// The widening is in the IR: the `i64` side of a blend is coerced to `f64`, and a blend of types that do not
-    /// meet is a variant with both sides as they are.
+    /// meet is a variant, as is each side.
     #[test]
     fn a_blend_widens_its_i64_side_in_the_ir() {
         let mut t = with_fields(&[
@@ -2955,7 +2955,7 @@ mod tests {
         let IrKind::Ternary { then, else_, .. } = &ir.kind else {
             panic!("{ir:?}")
         };
-        assert!(then.ty == DataType::Str && else_.ty == DataType::I64, "{ir:?}");
+        assert!(then.ty == DataType::Variant && else_.ty == DataType::Variant, "{ir:?}");
         let ir = lower("[n, f]", &mut t).unwrap();
         let IrKind::Array(items) = &ir.kind else {
             panic!("{ir:?}")

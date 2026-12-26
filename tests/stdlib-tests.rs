@@ -1105,12 +1105,7 @@ fn repeat_of_invalid_bytes_produces_valid_text() {
 #[test]
 fn an_array_of_structs_is_refused_by_the_array_functions() {
     let parser = || code(0, "pairs: array<{k: str}>; Object.assign($, json(_raw));");
-    for expr in [
-        "slice(pairs, 0, 1)",
-        "concat(pairs, pairs)",
-        "join(pairs, \",\")",
-        "includes(pairs, 1)",
-    ] {
+    for expr in ["slice(pairs, 0, 1)", "join(pairs, \",\")", "includes(pairs, 1)"] {
         let errs = compile_err(vec![parser(), code(1, &format!("bad = {expr};"))]);
         assert!(
             errs.iter().any(|e| e.to_string().contains("array of scalars")),

@@ -24,8 +24,8 @@ use crate::ops::{
     webops,
 };
 
-/// What a parameter accepts. `null` fits every pattern; `Variant` fits none. An `I64` fits where an `F64` does, and
-/// `plan::resolve` widens it.
+/// What a parameter accepts. `null` fits every pattern; `Variant` fits `Element` alone. An `I64` fits where an
+/// `F64` does, and `plan::resolve` widens it.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum Param {
     /// Anything, nested types included.
@@ -45,12 +45,12 @@ pub enum Param {
     Duration,
     /// `Str`, `Bytes` or any `Array`: what has a length.
     Sized,
-    /// An `Array` whose elements are scalars ([`is_pushable_scalar`]) -- what a kernel can build element-wise.
+    /// An `Array` whose elements are scalars: any but a variant, an array or an object.
     /// `length` takes any array, through `Sized`.
     Array,
     /// Any `Array`: what `arrayops::insert_at` builds into, which nests as deep as the element type.
     List,
-    /// A value a `List` may hold: any but a variant.
+    /// A value an array can have as an element. A search refuses a variant ([`Ret::ForElement`]).
     Element,
     /// `I64`, `F64`, `Bool`, `Str`, `Bytes`, `DateTime` or `Duration`: what `toString` renders.
     Printable,
@@ -75,7 +75,7 @@ impl Param {
         };
         let d = match t {
             DataType::Null => return true,
-            DataType::Variant => return false,
+            DataType::Variant => return self == Param::Element,
             d => d,
         };
         match self {
@@ -90,7 +90,9 @@ impl Param {
             Param::DateTime => *d == DataType::DateTime,
             Param::Duration => *d == DataType::Duration,
             Param::Sized => matches!(d, DataType::Str | DataType::Bytes | DataType::Array(_)),
-            Param::Array => matches!(d, DataType::Array(e) if is_pushable_scalar(e)),
+            Param::Array => {
+                matches!(d, DataType::Array(e) if !matches!(**e, DataType::Variant | DataType::Array(_) | DataType::Struct(..)))
+            }
             Param::List => matches!(d, DataType::Array(_)),
             Param::Element => true,
             Param::Printable => matches!(
@@ -181,16 +183,14 @@ pub(crate) fn object_type(fields: &[(&str, Field)]) -> DataType {
 
 impl Ret {
     fn resolve(&self, args: &[Arg]) -> Option<DataType> {
-        // `None` for a variant argument, which no parameter accepts.
         let ty = |i: usize| match &args[i] {
-            Arg::Ty(DataType::Variant) => None,
-            Arg::Ty(t) => Some(t.clone()),
-            Arg::Pattern => Some(DataType::Null),
+            Arg::Ty(t) => t.clone(),
+            Arg::Pattern => DataType::Null,
         };
         Some(match self {
             Ret::Fixed(t) => t.clone(),
             Ret::ArrayOf(t) => DataType::Array(Box::new(t.clone())),
-            Ret::Same(i) => ty(*i)?,
+            Ret::Same(i) => ty(*i),
             Ret::NumericJoin => {
                 let all = |t: DataType| {
                     args.iter().all(|a| match a {
@@ -208,17 +208,17 @@ impl Ret {
             // Every value is an element of the same array, so the tail has to agree with itself as well as with the
             // array: `push(xs, "a", 1)` has no common element type, but `push(xs, 1, 1.5)` is an array of numbers.
             Ret::Pushed(first) => {
-                let mut elem = match ty(0)? {
+                let mut elem = match ty(0) {
                     DataType::Array(e) => *e,
                     DataType::Null => DataType::Null,
                     _ => return None,
                 };
                 for i in *first..args.len() {
-                    elem = elem.unify(&ty(i)?)?;
+                    elem = elem.unify(&ty(i))?;
                 }
                 DataType::Array(Box::new(elem))
             }
-            Ret::Element(i) => match ty(*i)? {
+            Ret::Element(i) => match ty(*i) {
                 DataType::Array(elem) => *elem,
                 DataType::Null => DataType::Null,
                 _ => return None,
@@ -226,7 +226,9 @@ impl Ret {
             // The value must be one the array's elements meet: the same type, or an `i64` beside an `f64`, which
             // the kernel compares by value.
             Ret::ForElement(t) => match (ty(0), ty(1)) {
-                (Some(DataType::Array(elem)), Some(v)) if elem.unify(&v).is_none() => {
+                // A search compares its value, which a variant does not allow.
+                (_, DataType::Variant) => return None,
+                (DataType::Array(elem), v) if elem.unify(&v).is_none() => {
                     return None;
                 }
                 _ => t.clone(),
@@ -235,7 +237,7 @@ impl Ret {
             Ret::SameArray => {
                 let mut elem = DataType::Null;
                 for i in 0..args.len() {
-                    match ty(i)? {
+                    match ty(i) {
                         DataType::Null => {}
                         DataType::Array(a) => elem = elem.unify(&a)?,
                         _ => return None,
@@ -472,7 +474,7 @@ stdfuncs! {
     Remove      "remove"      = some(arrayops::array_remove);  [Array, I64] => (same 0);
     Resize      "resize"      = some(arrayops::array_resize);  [Array, I64] => (same 0);
     Join        "join"        = some(arrayops::array_join);    [Array, Str] => (Str);
-    Concat      "concat"      = some(concat_any);              [Array, Array] => (same_array), [Bytes, Bytes] => (Bytes);
+    Concat      "concat"      = some(concat_any);              [List, List] => (same_array), [Bytes, Bytes] => (Bytes);
     Match       "match"       = None;                          [Str, Pattern] => (array Str);
     Test        "test"        = None;                          [Str, Pattern] => (Bool);
     ReplaceFirst "replaceFirst" = None;                        [Str, Pattern, Str] => (Str);
@@ -601,21 +603,6 @@ impl StdFunc {
         }
         self.row_for(args).and_then(|row| row.ret.resolve(args))
     }
-}
-
-/// The element types an `Array` built at runtime may hold. `null` is one: an element may hold nothing.
-pub(crate) fn is_pushable_scalar(t: &DataType) -> bool {
-    matches!(
-        t,
-        DataType::Null
-            | DataType::Bool
-            | DataType::I64
-            | DataType::F64
-            | DataType::DateTime
-            | DataType::Duration
-            | DataType::Str
-            | DataType::Bytes
-    )
 }
 
 /// `length` dispatches on the runtime type: `Array` or text. So do `slice`, `at`, `includes` and `indexOf`, which JS
@@ -795,7 +782,6 @@ mod typing {
                     "{func:?} accepted {bad:?}"
                 );
             }
-            assert_eq!(StdFunc::Concat.result_type(&[k(bad.clone()), k(bad.clone())]), None);
             assert_eq!(StdFunc::Join.result_type(&[k(bad.clone()), k(DataType::Str)]), None);
             // `length` reads offsets only, so it still answers for any array.
             assert_eq!(StdFunc::Length.result_type(&[k(bad)]), known(DataType::I64));

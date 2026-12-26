@@ -53,7 +53,7 @@
   ],
   "concat": [
     {
-      "params": "(array of scalars, array of scalars, ...)",
+      "params": "(array, array, ...)",
       "result": "the array's type"
     },
     {
