@@ -117,7 +117,7 @@ A key only the record knows is a path too.
   takes. A closed object refuses the write.
 - A loop that writes by key has its target bound before the loop. For a name
   that nothing binds, or binds to null, that is an open object with nothing in
-  it. For an open object, it is also its unclaimed fields. So each trip adds to
+  it. An open object has its unclaimed fields bound too. So each trip adds to
   the last's.
 
 ## One plan per source metadata and pipeline
@@ -158,8 +158,8 @@ returns them with its records:
 - a value nothing reads: a local's, and a field's written again or deleted
   before anything reads it. A copy shares its value, so the name given is the
   last one to let it go;
-- a name that an `if`, a loop or a `try` is the first to write, read inside it
-  before anything there writes it. The read is null;
+- a name that an `if` or a `try` is the first to write, read before its own
+  branch writes it. The read is null;
 - statements after `drop()`, `return`, `throw`, `break` or `continue` in one
   block;
 - a condition that holds on every record or on none: `true`, `false`, or a
@@ -185,5 +185,5 @@ The [config plane](config-plane.md) hands the compiler a resolved topology with
 pipeline calls already inlined. The [language](language.md) says what each
 statement means. The compiler hands the [runtime stages](runtime-stages.md)
 one plan per source metadata and pipeline, its row barriers named and its name
-tree with it. The
-leader runs the same compiler over a branch to preview and to test.
+tree with it. The leader runs the same compiler over a branch to preview and to
+test.
