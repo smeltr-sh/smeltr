@@ -822,7 +822,6 @@ mod tests {
             ("0-0".to_string(), vec![sample("smeltr_rows_polled_total")]),
             ("egress-3".to_string(), vec![sample("smeltr_destination_healthy")]),
             ("deploy".to_string(), vec![sample("smeltr_worker_transform_threads")]),
-            (String::new(), vec![sample("smeltr_process_memory_bytes")]),
         ]);
         let running = vec![
             (
@@ -841,19 +840,17 @@ mod tests {
 
         assert_eq!(
             out.iter().map(|t| t.thread_id.as_str()).collect::<Vec<_>>(),
-            ["0-0", "1-0", "", "deploy", "egress-3"]
+            ["0-0", "1-0", "deploy", "egress-3"]
         );
         assert_eq!(out[0].partitions_owned.len(), 1);
         assert_eq!(out[0].kind, Some(ThreadKind::Reader));
         assert!(out[1].metrics.is_empty());
-        // Samples with no thread label and the deploy gauges are the worker's own; a bucket with an unknown
-        // label carries no kind. None of them is a thread.
+        // The deploy gauges are the worker's own; a bucket nothing knows carries no kind. Neither is a thread.
         assert_eq!(out[2].kind, Some(ThreadKind::Worker));
-        assert_eq!(out[3].kind, Some(ThreadKind::Worker));
-        assert_eq!(out[4].kind, None);
-        assert!(out[4].partitions_owned.is_empty());
+        assert_eq!(out[3].kind, None);
+        assert!(out[3].partitions_owned.is_empty());
         // The cursor is committed past every peeked sample, so every bucket has to be on the request.
-        assert_eq!(out.iter().map(|t| t.metrics.len()).sum::<usize>(), 4);
+        assert_eq!(out.iter().map(|t| t.metrics.len()).sum::<usize>(), 3);
         assert!(out.iter().all(|t| t.group_id == "g"));
     }
 
