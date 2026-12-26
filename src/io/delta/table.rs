@@ -4006,6 +4006,43 @@ mod tests {
         assert_eq!(memory.held(), 0, "a run gives back all it held");
     }
 
+    #[test]
+    fn a_file_that_the_caretaker_merges_while_its_writer_drops_its_deleted_rows_is_replaced_once() {
+        for caretaker_first in [true, false] {
+            let table = Table::new();
+            let open = || table.open(&st(&[("a", DataType::Str)]), &[]).unwrap();
+            let (writer, mut caretaker) = (open(), open());
+            caretaker.writer = lowest_writer();
+            let mut old = add(&writer, &written(&table, &writer, &["w", "x", "y"]), 0).unwrap();
+            old["deletionVector"] = deletion_vector(&table, &[0]);
+            let new = add(&caretaker, &written(&table, &caretaker, &["z"]), now_millis()).unwrap();
+            table.put(1, &[json!({"add": old}), json!({"add": new})]);
+            caretaker.advance().unwrap();
+            checkpoint::write(&caretaker.log, &caretaker.snapshot, Compression::Snappy).unwrap();
+
+            // Both read the table before either commits.
+            let mut runs = [&caretaker, &writer].map(|committer| {
+                let maintainer = maintainer(committer);
+                let fit = maintainer.read().unwrap();
+                (maintainer, fit)
+            });
+            if !caretaker_first {
+                runs.reverse();
+            }
+            let rewritten = runs.map(|(mut maintainer, mut fit)| maintainer.compact(&mut fit, Maintenance::Daily));
+
+            assert_eq!(rewritten, [Ok(1), Ok(0)], "caretaker first: {caretaker_first}");
+            let actions = table.commit(2).unwrap();
+            let (expected, removed): (&[&str], _) = match caretaker_first {
+                true => (&["x", "y", "z"], 2),
+                false => (&["x", "y"], 1),
+            };
+            assert_eq!(texts_of(&table, adds(&actions)[0], "a"), expected);
+            assert_eq!(actions.iter().filter(|a| a.get("remove").is_some()).count(), removed);
+            assert_eq!(table.commit(3), None);
+        }
+    }
+
     /// The deletion vector that deletes the rows at `deleted`, in a file of its own: a version, then the vector's size, its
     /// magic number and bitmap, and a checksum.
     fn deletion_vector(table: &Table, deleted: &[u64]) -> Value {
