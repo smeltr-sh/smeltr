@@ -97,7 +97,7 @@ pub(crate) struct Supervisor {
     /// What the leader lists, and the invitations waiting for the deployer. With a runtime running, the runtime
     /// decides -- it is what knows which sources it reads, and a second consumer opened here against one would be
     /// two on one source -- except for a session this process still holds, which stays here. While the runtime stops, a
-    /// new capture that the deployment does not serve is served here.
+    /// new capture that the deployment does not serve is served here, if its source connects out.
     invitations: Mutex<Invitations>,
     /// Capture reports waiting for the leader.
     outbox: Mutex<super::outbox::Outbox>,
@@ -1008,9 +1008,12 @@ impl Supervisor {
         for invitation in invited {
             match invitation {
                 // Served here while the deployer waits for the runtime to stop. A capture that an earlier answer from the
-                // leader listed is left alone, because that runtime may be filling it.
+                // leader listed is left alone, because that runtime may be filling it. A source that does not connect
+                // out waits for the next runtime: a receiver needs its port, and a metrics or logs source reads the
+                // runtime itself.
                 crate::heartbeat::Invited::Readable(invitation)
                     if stopping
+                        && invitation.source.as_ref().is_some_and(|s| s.kind.connects_out())
                         && !self.captures.served(&invitation)
                         && !listed_before.contains(&invitation.session) =>
                 {
@@ -3229,17 +3232,24 @@ mod tests {
 
     /// While a runtime stops, the deployer takes nothing from the queue. A new capture that reads its source itself, or
     /// whose source is not deployed, is still served at once. One that taps the deployment waits for the next runtime.
-    /// So does one listed before the stop, which the stopping runtime may be filling.
+    /// So does one listed before the stop, which the stopping runtime may be filling. So does a capture of a receiver, a
+    /// metrics source or a logs source.
     #[test]
     fn a_capture_the_deployment_does_not_serve_is_served_while_the_runtime_stops() {
         let supervisor = supervisor_for(temp_dir("invitation-stopping"));
         supervisor.captures.set_deployed(&deployed(&["orders"]));
-        let undeployed = || {
+        let of = |source: &crate::config_file::SourceDto| {
             crate::heartbeat::Invited::Readable(Box::new(crate::heartbeat::CaptureInvitation {
-                source: Some(kafka_source("payments")),
-                ..capture_invitation("undeployed")
+                source: Some(source.clone()),
+                ..capture_invitation(&source.id)
             }))
         };
+        let undeployed = [
+            kafka_source("kafka"),
+            serde_json::from_str(r#"{"id":"receiver","type":"httpReceiver","port":8080}"#).unwrap(),
+            serde_json::from_str(r#"{"id":"metrics","type":"metrics","bucketSeconds":5}"#).unwrap(),
+            serde_json::from_str(r#"{"id":"logs","type":"logs"}"#).unwrap(),
+        ];
         let reads_itself = |session: &str| {
             crate::heartbeat::Invited::Readable(Box::new(crate::heartbeat::CaptureInvitation {
                 start: Some(crate::config_file::StartPositionDto::Earliest {}),
@@ -3250,18 +3260,15 @@ mod tests {
 
         supervisor.phase("stopping");
         for _ in 0..2 {
-            supervisor.follow_captures(vec![
-                reads_itself("before"),
-                invited("taps"),
-                reads_itself("new"),
-                undeployed(),
-            ]);
+            let mut listed = vec![reads_itself("before"), invited("taps"), reads_itself("new")];
+            listed.extend(undeployed.iter().map(of));
+            supervisor.follow_captures(listed);
         }
 
-        for new in ["new", "undeployed"] {
+        for new in ["new", "kafka"] {
             assert!(supervisor.captures.holds(new), "{new} waited for the stop");
         }
-        for waiting in ["before", "taps"] {
+        for waiting in ["before", "taps", "receiver", "metrics", "logs"] {
             assert!(!supervisor.captures.holds(waiting), "{waiting} was served here");
         }
     }

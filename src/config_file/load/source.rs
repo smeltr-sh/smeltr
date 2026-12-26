@@ -198,6 +198,12 @@ impl SourceKindDto {
         self.spec().receiver_transport()
     }
 
+    /// Whether it reads another system. A receiver does not, nor does a metrics or logs source, which reads the process
+    /// it runs in.
+    pub(crate) fn connects_out(&self) -> bool {
+        !matches!(self, Self::Metrics(_) | Self::Logs(_)) && self.receiver_port().is_none()
+    }
+
     /// What records from this kind carry, the same answer `io::settings::SourceConfig::meta` gives once a source is
     /// loaded. Stated here too because a capture filter compiles against a source the author has only written down:
     /// nothing has loaded it, so there is no `SourceConfig` to ask.
