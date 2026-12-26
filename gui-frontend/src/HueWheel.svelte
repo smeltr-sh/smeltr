@@ -27,7 +27,6 @@
   ).join(', ');
 
   let wheel: HTMLDivElement | undefined = $state();
-  let dragging = $state(false);
 
   /** The angle of a point about the wheel's center, with 0 at the top and
    * running clockwise -- the way `conic-gradient` lays the colors out, so
@@ -55,13 +54,10 @@
     onpointerdown={(e) => {
       // Selected text under the press would start a drag of its own, which cancels this one.
       getSelection()?.removeAllRanges();
-      dragging = true;
       (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
       angleAt(e);
     }}
-    onpointermove={(e) => dragging && angleAt(e)}
-    onpointerup={() => (dragging = false)}
-    onpointercancel={() => (dragging = false)}
+    onpointermove={(e) => e.currentTarget.hasPointerCapture(e.pointerId) && angleAt(e)}
   >
     {#each TAKEN as t (t.hue)}
       <span

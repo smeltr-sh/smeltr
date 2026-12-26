@@ -1353,5 +1353,7 @@ test("a group's color follows a drag on the wheel, with the text of the page sel
   await expect(wheel).toHaveAttribute('aria-valuenow', '90');
   await admin.mouse.move(middle.x, middle.y + 30, { steps: 5 });
   await admin.mouse.up();
+  // Once let go, the hand stays where it is.
+  await admin.mouse.move(middle.x - 30, middle.y, { steps: 5 });
   await expect(wheel).toHaveAttribute('aria-valuenow', '180');
 });
