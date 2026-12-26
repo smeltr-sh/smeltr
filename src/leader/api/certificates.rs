@@ -64,9 +64,12 @@ pub fn router(auth: Auth, tls: Option<Arc<Tls>>, leader: crate::leader::AppState
         .with_state(state)
 }
 
-const NO_TLS: &str = "The leader does not serve TLS, so its certificate is wherever TLS ends in front of it.";
+pub(crate) const NO_TLS: &str =
+    "The leader does not serve TLS. Change the certificate where TLS ends, in front of the leader.";
 const ALREADY_ROTATING: &str =
     "A rotation is already running. Finish or abandon it first. `rotation` in `GET /api/settings/tls` shows it.";
+const SERVES_ANOTHER: &str =
+    "The leader serves a certificate other than `leader`. Choose `leader` with `PUT /api/settings/tls` first.";
 const NOT_THIS_ROTATION: &str =
     "The leader is not rotating to the authority in `incoming`. Read `rotation` in `GET /api/settings/tls` again.";
 
@@ -124,8 +127,7 @@ pub(crate) fn routes() -> Routes<Certificates> {
                     refusing! { begin_rotation,
                         409 => NO_TLS,
                         409 => ALREADY_ROTATING,
-                        409 => "If the leader serves a certificate other than `leader`, choose `leader` with `PUT \
-                            /api/settings/tls` first.",
+                        409 => SERVES_ANOTHER,
                     },
                 )
                 .delete(
@@ -135,7 +137,7 @@ pub(crate) fn routes() -> Routes<Certificates> {
                     refusing! { abandon_rotation,
                         409 => NO_TLS,
                         409 => NOT_THIS_ROTATION,
-                        409 => "If the leader already uses the new authority, finish the rotation with `POST \
+                        409 => "The leader already uses the new authority. Finish the rotation with `POST \
                             /api/settings/tls/rotation/cutover` instead.",
                     },
                 ),
@@ -153,8 +155,9 @@ pub(crate) fn routes() -> Routes<Certificates> {
                 refusing! { cut_over,
                     409 => NO_TLS,
                     409 => NOT_THIS_ROTATION,
-                    409 => "If `errors` says that the new authority or certificate cannot be used, abandon the \
-                        rotation and start another.",
+                    409 => SERVES_ANOTHER,
+                    409 => "The new authority or certificate cannot be used. `errors` says why. Abandon the rotation \
+                        and start another.",
                 },
             ),
         )
@@ -171,7 +174,7 @@ pub(crate) fn routes() -> Routes<Certificates> {
                 refusing! { move_deadline,
                     409 => NO_TLS,
                     409 => NOT_THIS_ROTATION,
-                    409 => "The time must be in the future, and no later than `rotation.latestDeadlineMillis`.",
+                    409 => "The time is not in the future, or is later than `rotation.latestDeadlineMillis`.",
                 },
             ),
         )
@@ -200,7 +203,8 @@ pub(crate) fn routes() -> Routes<Certificates> {
                         409 => "The name is taken by another certificate or a secret. Choose another name, or \
                             replace the certificate with `PUT /api/certificates/{name}`.",
                         409 => KEY_IS_BROKEN,
-                        409 => "If the leader does not serve TLS, it cannot issue a certificate.",
+                        409 => "`kind` is `issued`, but the leader does not serve TLS, so it cannot issue one. \
+                            Add your own.",
                     },
                 ),
         )
@@ -218,8 +222,8 @@ pub(crate) fn routes() -> Routes<Certificates> {
                     409 => "The leader renews this certificate itself, or the new version cannot do something the \
                         old one can, such as serving TLS. Add yours under another name.",
                     409 => KEY_IS_BROKEN,
-                    409 => "If the leader serves this certificate and a rotation is running, finish or abandon it \
-                        before you send a version from another authority.",
+                    409 => "The leader serves this certificate, the new version is from another authority, and a \
+                        rotation is running. Finish or abandon the rotation first.",
                 },
             ),
         )

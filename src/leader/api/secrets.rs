@@ -54,8 +54,9 @@ pub(crate) fn routes() -> Routes<AppState> {
                     404 => "There is no secret or certificate with this name. Look it up in `GET /api/secrets` or \
                         `GET /api/certificates`.",
                     409 => "Main or a deployed worker group uses it. Remove each use and deploy that change first.",
-                    409 => "If the leader serves the certificate, choose another with `PUT /api/settings/tls` \
-                        first. The certificate `leader` can never be deleted.",
+                    409 => "The leader serves this certificate or is rotating to it. Choose another with `PUT \
+                        /api/settings/tls` first.",
+                    409 => "The certificate `leader` can never be deleted.",
                 },
             ),
         )
@@ -85,8 +86,9 @@ pub(crate) fn routes() -> Routes<AppState> {
                     404 => "The secret has no such version. Look up its versions in `GET /api/secrets`.",
                     409 => "Main or a deployed worker group uses this version. Move each use with `POST \
                         /api/secrets/{name}/references` and deploy that change first.",
-                    409 => "If the leader serves this version of a certificate, choose another certificate with \
-                        `PUT /api/settings/tls` first. The newest version of `leader` can never be deleted.",
+                    409 => "The leader serves this version of the certificate or is rotating to it. Choose another \
+                        certificate with `PUT /api/settings/tls` first.",
+                    409 => "The newest version of `leader` can never be deleted.",
                 },
             ),
         )

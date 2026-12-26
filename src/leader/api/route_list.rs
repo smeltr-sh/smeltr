@@ -191,19 +191,18 @@ described!(A B C D);
 described!(A B C D E);
 described!(A B C D E F);
 
-/// A status that an operation refuses with, and its cause with what to do about it.
+/// A status that an operation refuses with, its cause and what to do about it.
 pub(crate) type Cause = (u16, &'static str);
 
 pub(crate) const NOT_FOUND: &str = "Something that the request names does not exist. Check its name or ID.";
 pub(crate) const CONFLICT: &str =
-    "What the request changes is not in a state that allows it. Read its current state before you retry.";
-pub(crate) const INVALID: &str = "The leader cannot take a value in the request. `errors` says which.";
-pub(crate) const THROTTLED: &str = "There were too many of these requests. Wait before you retry.";
+    "The request does not fit the current state of what it changes. Read that state before you retry.";
+pub(crate) const INVALID: &str = "The leader does not accept a value in the request. `errors` says which.";
 pub(crate) const UPSTREAM: &str =
     "A service that the leader called did not answer as it should. `errors` says what happened.";
 
-/// A handler, and each status that it refuses with, with why and what to do. One status can have several causes. Leave
-/// out what [`Operation::refusals`] adds.
+/// A handler, and each status that it refuses with. Each status comes with why and what to do. One status can have
+/// several causes. Leave out what [`Operation::refusals`] adds.
 macro_rules! refusing {
     ($handler:expr, $($status:literal => $why:expr),+ $(,)?) => {
         $crate::leader::api::route_list::Refusing {
@@ -273,20 +272,29 @@ impl Operation {
     /// can answer them.
     fn refusals(&self, path: &str, shapes: &Shapes) -> BTreeMap<u16, Vec<&'static str>> {
         let mut causes = self.refuses.to_vec();
+        let gated = need(&self.method, path) != Need::Public;
         if shapes.own_session {
-            causes.extend([
-                (401, "There is no session, or it has ended. Sign in again."),
-                (
-                    403,
-                    "Send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`.",
-                ),
-            ]);
-        } else if need(&self.method, path) != Need::Public {
+            causes.push((401, "There is no session, or it has ended. Sign in again."));
+        } else if gated {
             causes.extend([
                 (400, "The request has both a key and a session. Send only one."),
-                (401, "The leader does not know the key, or the session has ended. Send a valid key, or sign in again."),
-                (403, "The account needs a role with more access, or its key was revoked or has expired. With a session, send `Origin` and `x-smeltr-csrf` too."),
+                (
+                    401,
+                    "The request has no key or session that the leader knows, or the session has ended. Send a valid \
+                     key, or sign in again.",
+                ),
+                (
+                    403,
+                    "The account needs a role with more access, the key was revoked or has expired, or the key's \
+                     account is disabled. `errors` says why.",
+                ),
             ]);
+        }
+        if shapes.own_session || gated && !self.method.is_safe() {
+            causes.push((
+                403,
+                "With a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`.",
+            ));
         }
         if shapes.query.is_some() || path.contains('{') {
             causes.push((400, "The leader cannot read a value in the path or the query."));
@@ -306,12 +314,15 @@ impl Operation {
                 ),
                 (
                     422,
-                    "A field is missing, is unknown or has a value that the leader cannot take. `errors` says which.",
+                    "A field is missing or unknown, or the leader does not accept its value. `errors` says which.",
                 ),
             ]);
         }
         if shapes.upload.is_some() || shapes.body.is_some() {
-            causes.push((413, "The body is larger than the leader accepts."));
+            causes.push((
+                413,
+                "The body is larger than the leader accepts. Send less in one request.",
+            ));
         }
         let mut refusals: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for (status, cause) in causes {
