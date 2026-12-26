@@ -457,8 +457,8 @@ pipeline does not compile. One with no type written takes its value's, as a
 Rust, and so is each branch's of a final `if`/`else`:
 `function f(x: i64): i64 { if (x < 0) { 0 } else { x * 2 } }`.
 A function takes a name of its own, never a built-in's, such as `drop`, `json` or `length`. `null` has every type,
-inside an array or an object too, and an `i64` widens to `f64`. Nothing else
-converts: a plain write of an `f64` to an `i64` name is a compile error, and
+inside an array or an object too. An `i64` widens to `f64`, and any value to a
+`variant`. Nothing else converts: a plain write of an `f64` to an `i64` name is a compile error, and
 `x = 2.5 as i64` is the write that converts. An object has an
 object type that names each of its fields and takes each one's type, and a
 field it lacks is null. A closed object has an open type too, and an open
