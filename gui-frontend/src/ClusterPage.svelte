@@ -1099,10 +1099,10 @@
           <details class="detail-section fold threads">
             <summary><h3>Thread breakdown ({runningThreads(selectedWorker.threads)})</h3></summary>
             <div class="fold-body">
-              {#each selectedWorker.threads.filter((t) => t.kind !== 'worker') as thread}<div
+              {#each selectedWorker.threads.filter((t) => t.kind && t.kind !== 'worker') as thread}<div
                   class="thread-line"
                 >
-                  <span>{thread.kind ?? 'thread'}</span><b class="mono">{thread.threadId}</b>
+                  <span>{thread.kind}</span><b class="mono">{thread.threadId}</b>
                 </div>{:else}<p class="empty">No threads reporting.</p>{/each}
             </div>
           </details>
@@ -1762,8 +1762,7 @@
   }
   /* A note or an empty state is a sentence someone reads, so it is ink. */
   .note,
-  .empty,
-  .sentence {
+  .empty {
     color: var(--ink);
   }
 
@@ -1788,26 +1787,10 @@
   }
   .note,
   .empty,
-  .sentence,
   .rate {
     margin: 0.35rem 0 0;
     font-size: var(--text-note);
     line-height: 1.45;
-  }
-  .error,
-  .warning {
-    margin: 0 0 1rem;
-    font-size: var(--text-body);
-  }
-  .warning {
-    color: var(--warn);
-  }
-  .live-controls,
-  .worker-controls {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 0.5rem;
   }
   .panel {
     border: 1px solid var(--border);
@@ -1821,103 +1804,6 @@
     justify-content: space-between;
     gap: 1rem;
     flex-wrap: wrap;
-  }
-  .counts {
-    color: var(--dim);
-    font-family: var(--mono);
-    font-size: var(--text-note);
-    white-space: nowrap;
-  }
-  .warning-list {
-    margin-top: 0.8rem;
-    border-top: 1px solid var(--border);
-  }
-  .warn-row {
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr) auto;
-    gap: 0.75rem;
-    align-items: start;
-    padding: 0.7rem 0;
-    border-bottom: 1px solid var(--border);
-  }
-  .warn-row:last-child {
-    border-bottom: 0;
-    padding-bottom: 0;
-  }
-  .sev,
-  .status {
-    display: inline-block;
-    border: 1px solid currentColor;
-    border-radius: var(--radius);
-    padding: 0.12rem 0.4rem;
-    font-size: var(--text-micro);
-    font-weight: 600;
-    white-space: nowrap;
-  }
-  .sev-failed,
-  .status-revoked {
-    color: var(--error);
-  }
-  .sev-warning,
-  .status-stale {
-    color: var(--warn);
-  }
-  .status-online {
-    color: var(--added);
-  }
-  .status-silent {
-    color: var(--dim);
-  }
-  .names {
-    display: flex;
-    gap: 0.5rem;
-    align-items: baseline;
-    flex-wrap: wrap;
-    font-size: var(--text-label);
-  }
-  .condition {
-    font-weight: 600;
-  }
-  .age {
-    font-size: var(--text-micro);
-    white-space: nowrap;
-  }
-  .summary-grid {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 0.8rem;
-  }
-  .metric-card {
-    min-width: 0;
-    padding: 1rem;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-card);
-    background: var(--panel);
-  }
-  .metric-label {
-    color: var(--dim);
-    font-size: var(--text-label);
-    font-weight: 600;
-  }
-  .metric-value {
-    margin: 0.45rem 0 0;
-    font-family: var(--font-display);
-    font-size: 1.8rem;
-    font-variant-numeric: tabular-nums;
-    line-height: 1;
-  }
-  .metric-value span {
-    color: var(--dim);
-    font-family: var(--font-body);
-    font-size: var(--text-note);
-    font-weight: 400;
-  }
-  .metric-note {
-    min-height: 2.5em;
-    margin: 0.45rem 0 0;
-    color: var(--dim);
-    font-size: var(--text-micro);
-    line-height: 1.35;
   }
   .table-wrap {
     margin-top: 0.8rem;
@@ -1979,15 +1865,6 @@
     color: var(--removed);
     font-weight: 600;
   }
-  .chip {
-    display: inline-block;
-    margin: 0.1rem 0.2rem 0.1rem 0;
-    padding: 0.1rem 0.35rem;
-    border: 1px solid var(--border);
-    border-radius: 999px;
-    font-family: var(--mono);
-    font-size: var(--text-micro);
-  }
   .lower-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2017,9 +1894,6 @@
       border-left: 0;
       border-top: 1px solid var(--border);
     }
-    .summary-grid {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
   }
   @container status (max-width: 32rem) {
     .matrix-tools {
@@ -2034,20 +1908,8 @@
     .worker-row > :nth-child(4) {
       display: none;
     }
-    .summary-grid,
     .lower-grid {
       grid-template-columns: 1fr;
-    }
-    .live-controls,
-    .worker-controls {
-      width: 100%;
-    }
-    .worker-search {
-      flex: 1 1 12rem;
-    }
-    .warn-row {
-      grid-template-columns: 1fr;
-      gap: 0.3rem;
     }
   }
 </style>

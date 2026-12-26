@@ -192,7 +192,7 @@ pub(crate) async fn sweep(state: &AppState, now_ms: i64) {
 /// Which workers are gone, as of `now_ms`: the ephemeral, unrevoked workers of `credentials` silent longer than
 /// `forget_after`, and the workers `snapshot` holds rows for that `credentials` does not name, silent as long.
 ///
-/// A worker's silence is its freshest row's age. One never heard from has been silent since it enrolled. Neither
+/// A worker's silence is the age of its rows. One never heard from has been silent since it enrolled. Neither
 /// counts for longer than `up_for`, which is how long this leader has been there to hear.
 fn gone(
     credentials: &[WorkerCredentialRecord],
@@ -204,14 +204,10 @@ fn gone(
     let forget_after_ms = millis(forget_after);
     let up_ms = i64::try_from(up_for.as_millis()).unwrap_or(i64::MAX);
     let silent_too_long = |silent_ms: i64| silent_ms.min(up_ms) > forget_after_ms;
-    let mut silent_for: HashMap<&str, i64> = HashMap::new();
-    for thread in snapshot {
-        let ago = thread.last_seen_millis_ago as i64;
-        silent_for
-            .entry(thread.worker_id.as_str())
-            .and_modify(|held| *held = (*held).min(ago))
-            .or_insert(ago);
-    }
+    let silent_for: HashMap<&str, i64> = snapshot
+        .iter()
+        .map(|thread| (thread.worker_id.as_str(), thread.last_seen_millis_ago as i64))
+        .collect();
 
     let rostered: Vec<String> = credentials
         .iter()
@@ -278,22 +274,19 @@ mod tests {
     /// A leader up long enough to have heard every silence these tests describe.
     const UP_A_DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
-    /// Gone is ephemeral, unrevoked and silent past the setting, where silent is the freshest row's age. A
-    /// permanent worker is missed rather than forgotten, and a revoked one is kept so it stays out.
+    /// Gone is ephemeral, unrevoked and silent past the setting. A permanent worker is missed rather than forgotten,
+    /// and a revoked one is kept so it stays out.
     #[test]
     fn only_an_ephemeral_worker_silent_past_the_setting_is_gone() {
         let credentials = [
             worker("pod-gone", WorkerKind::Ephemeral, false, 0),
             worker("pod-quiet-briefly", WorkerKind::Ephemeral, false, 0),
-            worker("pod-with-one-fresh-thread", WorkerKind::Ephemeral, false, 0),
             worker("vm-gone", WorkerKind::Permanent, false, 0),
             worker("pod-revoked", WorkerKind::Ephemeral, true, 0),
         ];
         let snapshot = [
             row("pod-gone", "t0", ELEVEN_MINUTES),
             row("pod-quiet-briefly", "t0", 60_000),
-            row("pod-with-one-fresh-thread", "old", ELEVEN_MINUTES),
-            row("pod-with-one-fresh-thread", "t0", 1_000),
             row("vm-gone", "t0", ELEVEN_MINUTES),
             row("pod-revoked", "t0", ELEVEN_MINUTES),
         ];

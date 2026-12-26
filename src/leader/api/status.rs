@@ -95,7 +95,7 @@ pub(crate) struct Health {
 
 /// `GET /api/health`: whether this leader is up and reads its store, for a load balancer or a Kubernetes probe. Anyone
 /// may ask.
-async fn health(State(auth): State<gate::Auth>) -> Result<Envelope<Health>, Response> {
+async fn health(State(auth): State<gate::Auth>) -> Result<Envelope<Health>, Refusal> {
     match run_store(auth.store, |s| s.any_user_exists()).await {
         Ok(_) => Ok(Envelope::ok(Health {
             version: crate::version::RELEASE.unwrap_or(crate::version::VERSION),
@@ -373,8 +373,7 @@ async fn worker_list(state: &AppState, access: &access::Access) -> Result<Worker
             }
             threads.sort_by(|a, b| a.report.thread_id.cmp(&b.report.thread_id));
             let revoked = credential.as_ref().is_some_and(|c| c.revoked);
-            let freshest = threads.iter().min_by_key(|t| t.last_seen_millis_ago);
-            let status = registry::WorkerStatus::of(revoked, freshest, heartbeat_window());
+            let status = registry::WorkerStatus::of(revoked, threads.first(), heartbeat_window());
             Some(WorkerOut {
                 accepts: if status == registry::WorkerStatus::Online {
                     state.directives.accepts(&worker_id)

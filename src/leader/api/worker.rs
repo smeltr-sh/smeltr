@@ -19,8 +19,8 @@ use axum::routing::{get, post};
 /// the worker's own answer, since one that refused a commit keeps running the one before it and says so here.
 ///
 /// The body's `worker_id` has to be the one the token was issued to. A token identifies exactly one worker, so a
-/// heartbeat claiming another is refused rather than recorded: the registry is keyed by `(worker_id, thread_id)` and
-/// never evicts, so accepting a claim would let one credential invent unbounded workers, and report freshness for a
+/// heartbeat claiming another is refused rather than recorded: the registry keeps every worker's latest
+/// heartbeat, so accepting a claim would let one credential invent unbounded workers, and report freshness for a
 /// worker that is revoked or gone.
 pub(crate) async fn heartbeat(
     State(state): State<AppState>,

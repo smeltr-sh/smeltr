@@ -1331,3 +1331,29 @@ test('a person asks their agent, sees what it asked the leader, and deletes the 
     await model.stop();
   }
 });
+
+test("a group's color follows a drag on the wheel, with the text of the page selected", async ({
+  admin,
+  leader,
+}) => {
+  await goto(admin, leader, '#/admin');
+  await admin.getByRole('link', { name: 'Worker groups' }).click();
+  await admin
+    .getByRole('row', { name: /^Shared/ })
+    .getByRole('button', { name: /°$/ })
+    .click();
+  const wheel = admin.getByRole('slider', { name: 'Shared hue' });
+  const box = (await wheel.boundingBox())!;
+  const middle = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+
+  // The browser may drag selected text instead of the wheel's hand.
+  await admin.keyboard.press('ControlOrMeta+a');
+  await admin.mouse.move(middle.x + 30, middle.y);
+  await admin.mouse.down();
+  await expect(wheel).toHaveAttribute('aria-valuenow', '90');
+  await admin.mouse.move(middle.x, middle.y + 30, { steps: 5 });
+  await admin.mouse.up();
+  // Once let go, the hand stays where it is.
+  await admin.mouse.move(middle.x - 30, middle.y, { steps: 5 });
+  await expect(wheel).toHaveAttribute('aria-valuenow', '180');
+});

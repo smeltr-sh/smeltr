@@ -3563,8 +3563,8 @@ export type MetricSampleDto = { metric: string; labels: [string, string][]; valu
  * others cannot influence, so a worker's thread count is three numbers.
  * `worker` is the process itself, not a thread: a worker with nothing
  * deployed reports it alone, so it learns a directive, and a deployed one
- * reports its deployment-wide gauges under it. `null` is a worker older
- * than the pool, whose report is a thread. */
+ * reports its deployment-wide gauges under it. `null` is no thread either:
+ * the report has samples that name none of the worker's running threads. */
 export type ThreadKind = 'reader' | 'transform' | 'egress' | 'worker';
 
 /** What a worker process is spending against what it is allowed to run in, as reported on its

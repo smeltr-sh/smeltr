@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use axum::Router;
-use axum::routing::{delete, get, patch, post, put};
+use axum::routing::{get, post, put};
 
 use crate::leader::api::route_list::Routes;
 use crate::leader::{self, AppState};
@@ -77,18 +77,6 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
     let people = listed_with_auth()
         .router
         .route(
-            "/api/accounts",
-            get(accounts::list_accounts).post(accounts::create_account),
-        )
-        .route(
-            "/api/accounts/{id}",
-            patch(accounts::patch_account).delete(accounts::delete_account),
-        )
-        .route("/api/accounts/{id}/reset-password", post(accounts::reset_password))
-        .route("/api/accounts/{id}/revoke-sessions", post(accounts::revoke_sessions))
-        .route("/api/accounts/{id}/keys", post(key_accounts::create_key))
-        .route("/api/accounts/{id}/keys/{key}", delete(key_accounts::revoke_key))
-        .route(
             "/api/me/agent-permissions",
             get(agents::get_permissions).put(agents::put_permissions),
         )
@@ -96,8 +84,6 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
             "/api/me/agent-instructions",
             get(agents::get_instructions).put(agents::put_instructions),
         )
-        .route("/api/roles", get(roles::list_roles))
-        .route("/api/roles/{name}", put(roles::put_role).delete(roles::delete_role))
         .route("/api/agent/models", get(chat::models))
         .route("/api/agent/web-page", get(agents::web_page))
         .route("/api/agent/conversations", get(chat::list).post(chat::start))
@@ -170,7 +156,14 @@ fn listed() -> Routes<AppState> {
 
 /// The listed routes behind the operator gate whose handlers take [`gate::Auth`].
 fn listed_with_auth() -> Routes<gate::Auth> {
-    accounts::routes().merge(agents::routes()).merge(oidc::routes())
+    let modules = [
+        accounts::routes(),
+        agents::routes(),
+        key_accounts::routes(),
+        oidc::routes(),
+        roles::routes(),
+    ];
+    modules.into_iter().fold(Routes::new(), Routes::merge)
 }
 
 /// Every route on the route list.

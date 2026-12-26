@@ -1,7 +1,7 @@
 //! The registry's own database (`RegistryStore`): one file, one connection, separate from `leader.db`
 //! (`store::Store`) because a per-heartbeat write must never queue behind an operator's config save.
 //! Two tables with opposite write patterns share this file without sharing a table (design brief for this work):
-//! `latest_state`, one row per (worker, thread) upserted every beat and bounded by fleet size; and `series_points`,
+//! `latest_state`, one row per (worker, thread), replaced by every beat and bounded by fleet size; and `series_points`,
 //! append-only counters and gauges aggregated on arrival into fixed buckets, keyed by subject rather than by the
 //! thread that reported them (E2/E6 ask about a source or a destination, not a thread -- per-thread detail is a
 //! health question `latest_state` already answers), or by worker for a sample about the worker itself. A point names its series by id; `series` holds each series'
@@ -701,29 +701,13 @@ fn like_escape(text: &str) -> String {
     text.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
 }
 
-const UPSERT_LATEST: &str = "INSERT INTO latest_state
+const INSERT_LATEST: &str = "INSERT OR REPLACE INTO latest_state
      (worker_id, thread_id, report_json, stop_after_unreachable_secs, commit_sha, smeltr_version,
       supervising_json, authority_expires_ms, stopped_at_ms, last_seen_ms, release)
- VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
- ON CONFLICT(worker_id, thread_id) DO UPDATE SET
-     report_json = excluded.report_json,
-     stop_after_unreachable_secs = excluded.stop_after_unreachable_secs,
-     commit_sha = excluded.commit_sha,
-     smeltr_version = excluded.smeltr_version,
-     release = excluded.release,
-     supervising_json = excluded.supervising_json,
-     authority_expires_ms = excluded.authority_expires_ms,
-     stopped_at_ms = excluded.stopped_at_ms,
-     last_seen_ms = excluded.last_seen_ms";
+ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)";
 
 /// Every row one worker has.
 const FORGET_WORKER_ROWS: &str = "DELETE FROM latest_state WHERE worker_id = ?1";
-
-/// What a heartbeat says about the worker rather than the thread, onto every row that worker already has.
-const REFRESH_WORKER_FACTS: &str = "UPDATE latest_state
-    SET stop_after_unreachable_secs = ?2, commit_sha = ?3, smeltr_version = ?4, authority_expires_ms = ?5,
-        supervising_json = ?6, stopped_at_ms = ?7, release = ?8
-  WHERE worker_id = ?1";
 
 /// Fold a counter's delta into whatever the bucket already holds: two samples landing in one bucket sum.
 const UPSERT_COUNTER: &str = "INSERT INTO series_points (series_id, tier, bucket_ms, value) VALUES (?1,?2,?3,?4)
@@ -935,13 +919,16 @@ impl RegistryStore {
 
     // -- latest state --------------------------------------------------------
 
-    /// Every thread's last report, unordered.
+    /// Every thread in each worker's latest heartbeat, unordered.
     pub(crate) fn load_latest_state(&self) -> Result<Vec<LatestState>, StoreError> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT worker_id, thread_id, report_json, stop_after_unreachable_secs, commit_sha, smeltr_version,
                     supervising_json, authority_expires_ms, stopped_at_ms, last_seen_ms, release
-             FROM latest_state",
+             FROM latest_state
+             -- A leader up to 1.5.0 also kept the rows of threads that a worker no longer ran.
+             WHERE last_seen_ms = (SELECT max(last_seen_ms) FROM latest_state AS own
+                                   WHERE own.worker_id = latest_state.worker_id)",
         )?;
         let rows = stmt
             .query_map([], |r| {
@@ -1146,28 +1133,11 @@ impl RegistryStore {
                 Some(seq) => claim_window(&tx, beat.worker_id, beat.window.boot_id, seq)?,
                 None => true,
             };
-            // Cached on the connection, not compiled per beat: the same three statements run for every heartbeat
-            // this leader will ever take.
-            if beat.stopped_at_ms.is_some() {
-                // A stopping heartbeat's rows are every row its worker keeps, so the rest go.
-                tx.prepare_cached(FORGET_WORKER_ROWS)?
-                    .execute(params![beat.worker_id])?;
-            } else {
-                // Onto every row this worker already has, before its own are written: a heartbeat carrying no
-                // thread still said what the process behind them holds, and these are the only rows that can say
-                // it.
-                tx.prepare_cached(REFRESH_WORKER_FACTS)?.execute(params![
-                    beat.worker_id,
-                    beat.stop_after_unreachable_secs.map(|v| v as i64),
-                    beat.commit,
-                    beat.smeltr_version,
-                    beat.authority_expires_millis,
-                    beat.supervising_json,
-                    beat.stopped_at_ms,
-                    beat.release
-                ])?;
-            }
-            let mut latest = tx.prepare_cached(UPSERT_LATEST)?;
+            // Cached on the connection, not compiled per beat: the same statements run for every heartbeat this
+            // leader will ever take.
+            tx.prepare_cached(FORGET_WORKER_ROWS)?
+                .execute(params![beat.worker_id])?;
+            let mut latest = tx.prepare_cached(INSERT_LATEST)?;
             for thread in beat.threads {
                 latest.execute(params![
                     beat.worker_id,
@@ -4660,6 +4630,31 @@ mod tests {
         );
     }
 
+    /// A leader up to 1.5.0 kept the rows of threads that a worker no longer ran, and a worker silent since before the
+    /// upgrade sends no heartbeat to replace them.
+    #[test]
+    fn a_removed_threads_row_from_an_older_leader_is_not_loaded() {
+        let store = memory_store();
+        record_latest(&store, "reader-0", "last", None, None, None, 2);
+        store
+            .conn
+            .lock()
+            .execute(
+                "INSERT INTO latest_state (worker_id, thread_id, report_json, last_seen_ms)
+                 VALUES ('w1', 'reader-1', 'removed', 1), ('w2', 'reader-1', 'other', 1)",
+                [],
+            )
+            .unwrap();
+        let mut loaded: Vec<String> = store
+            .load_latest_state()
+            .unwrap()
+            .into_iter()
+            .map(|row| row.report_json)
+            .collect();
+        loaded.sort();
+        assert_eq!(loaded, ["last", "other"]);
+    }
+
     #[test]
     fn recording_latest_state_again_for_the_same_thread_replaces_it() {
         let store = memory_store();
@@ -4669,10 +4664,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].report_json, "new");
         assert_eq!(rows[0].stop_after_unreachable_secs, None);
-        assert_eq!(
-            rows[0].commit, None,
-            "every column the upsert writes, not only the report"
-        );
+        assert_eq!(rows[0].commit, None, "every column of the row, not only the report");
         assert_eq!(rows[0].last_seen_ms, 2);
     }
 

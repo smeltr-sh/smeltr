@@ -2,81 +2,54 @@
   {
     "group": "access",
     "method": "GET",
-    "path": "/api/accounts",
-    "summary": "List accounts, roles and key metadata",
-    "access": "Administrator",
-    "note": "The list excludes credential values."
+    "path": "/api/accounts"
   },
   {
     "group": "access",
     "method": "POST",
     "path": "/api/accounts",
-    "summary": "Create a local user or a key account",
-    "access": "Administrator",
     "body": {
       "authSource": "key",
       "displayName": "Reporter",
       "roles": []
-    },
-    "note": "201. For authSource local, also supply username. Save the returned temporaryPassword securely.",
-    "schema": "authSource: string, displayName: string, roles?: array"
+    }
   },
   {
     "group": "access",
     "method": "PATCH",
     "path": "/api/accounts/{id}",
-    "summary": "Change an account’s name, roles or enabled state",
-    "access": "Administrator",
     "body": {
       "displayName": "Daily report"
-    },
-    "note": "Send one or more fields to change. If one change is refused, none is saved. enabled is Boolean and roles replaces the role name array.",
-    "schema": "displayName?: string, enabled?: boolean, roles?: string[]"
+    }
   },
   {
     "group": "access",
     "method": "DELETE",
-    "path": "/api/accounts/{id}",
-    "summary": "Delete an account",
-    "access": "Administrator",
-    "note": "Check ownership and active jobs before removal."
+    "path": "/api/accounts/{id}"
   },
   {
     "group": "access",
     "method": "POST",
     "path": "/api/accounts/{id}/keys",
-    "summary": "Issue a Bearer key for an enabled key account",
-    "access": "Administrator",
     "body": {
       "label": "Report",
       "expiresInDays": 30
-    },
-    "note": "201. Both fields are optional. Set expiresInDays to the number of days the key works, 1 or more. If you omit it, the key expires after 90 days. Set it to null for a key that never expires. Copy key once.",
-    "schema": "label?: string, expiresInDays?: integer|null"
+    }
   },
   {
     "group": "access",
     "method": "DELETE",
-    "path": "/api/accounts/{id}/keys/{key}",
-    "summary": "Revoke one API key",
-    "access": "Administrator",
-    "note": "Use the key ID in the path. Never put the credential in the URL."
+    "path": "/api/accounts/{id}/keys/{key}"
   },
   {
     "group": "access",
     "method": "POST",
-    "path": "/api/accounts/{id}/reset-password",
-    "summary": "Reset a local password and issue a temporary one",
-    "access": "Administrator",
-    "note": "Deliver the temporary password privately."
+    "path": "/api/accounts/{id}/reset-password"
   },
   {
     "group": "access",
     "method": "POST",
-    "path": "/api/accounts/{id}/revoke-sessions",
-    "summary": "End the account’s browser sessions",
-    "access": "Administrator",
-    "note": "Use the key revocation operation for scripts."
+    "path": "/api/accounts/{id}/revoke-sessions"
   },
   {
     "group": "access",
@@ -201,32 +174,23 @@
   {
     "group": "access",
     "method": "GET",
-    "path": "/api/roles",
-    "summary": "List built-in and custom roles",
-    "access": "Administrator"
+    "path": "/api/roles"
   },
   {
     "group": "access",
     "method": "PUT",
     "path": "/api/roles/{name}",
-    "summary": "Create or replace a named role",
-    "access": "Administrator",
     "body": {
       "groups": [],
       "areas": {
         "shared": "viewer"
       }
-    },
-    "note": "groups contains provider group names. Map area IDs to viewer, editor or deployer.",
-    "schema": "groups?: array, areas?: object"
+    }
   },
   {
     "group": "access",
     "method": "DELETE",
-    "path": "/api/roles/{name}",
-    "summary": "Delete a custom role",
-    "access": "Administrator",
-    "note": "Check account assignments before deleting the role."
+    "path": "/api/roles/{name}"
   },
   {
     "group": "admin",
