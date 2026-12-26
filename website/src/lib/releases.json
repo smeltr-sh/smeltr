@@ -1797,7 +1797,7 @@
       },
       {
         "title": "A smaller image with no known CVEs",
-        "text": "The image is built on Wolfi and holds only glibc beside smeltr: no shell, git, curl or OpenSSL. All of smeltr's cryptography, Kafka's included, goes through AWS-LC's FIPS module.",
+        "text": "The image is built on Wolfi and holds only glibc beside smeltr: no shell, git, curl or OpenSSL. Smeltr's TLS uses AWS-LC's FIPS module.",
         "href": "/docs/release-extras"
       }
     ],
