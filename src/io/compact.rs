@@ -25,11 +25,10 @@ use arrow_schema::{DataType as Arrow, Field, Schema as ArrowSchema};
 use object_store::ObjectStoreExt;
 use object_store::path::Path;
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
-use parquet::file::metadata::ParquetMetaData;
 use roaring::RoaringTreemap;
 use tokio_util::bytes::Bytes;
 
-use crate::io::files::{self, PART_BYTES, Upload};
+use crate::io::files::{self, DataFile, OpenFile, PART_BYTES, ParquetEncoder, Partition};
 use crate::io::objects::{self, Objects};
 use crate::io::parquet::{FileWriter, variant_group};
 use crate::io::parquet_variant;
@@ -837,16 +836,6 @@ pub(crate) struct ShortMemory {
     has: usize,
 }
 
-/// A file a rewrite wrote: its key, size, rows and Parquet metadata.
-pub(crate) struct RewrittenFile {
-    pub(crate) key: String,
-    pub(crate) size: u64,
-    pub(crate) rows: u64,
-    /// The table's sort order that its rows are in; None when they are in none.
-    pub(crate) order: Option<SortOrder>,
-    pub(crate) metadata: ParquetMetaData,
-}
-
 /// The rows a merge reads of each input at a time. The fewer the rows, the less memory an input takes, and the more
 /// often the merge looks at every input for the next rows.
 const MERGED_ROWS: usize = 1024;
@@ -982,7 +971,7 @@ impl Rewrite<'_> {
         &self,
         mut inputs: impl ExactSizeIterator<Item = Result<Cluster<(Input, K)>, String>>,
         writer: impl Fn() -> FileWriter,
-        added: impl Fn(RewrittenFile) -> Result<A, String>,
+        added: impl Fn(DataFile) -> Result<A, String>,
     ) -> Result<Rewritten<A>, String> {
         let sorter = self.order.applied().map(|_| Sorter::new(self.order, self.schema));
         let sorter = sorter.transpose()?.map(Arc::new);
@@ -1016,7 +1005,8 @@ impl Rewrite<'_> {
         let spread = Spread::sum(self.order, clusters.iter_mut().map(|cluster| cluster.spread.take()))
             .filter(|_| merger.is_some());
         let files = RefCell::new(Files::default());
-        let mut open: Option<NewFile> = None;
+        let most_in_progress = most_of_row_group(&self.objects.memory);
+        let mut open = None;
         let mut threads = SpareThreads::default();
         let cluster = merger.as_ref().map(|_| objects::object_id());
         let mut write = |batch: RecordBatch| -> Result<(), String> {
@@ -1032,15 +1022,16 @@ impl Rewrite<'_> {
                     self.new_file(
                         writer(spread.clone()),
                         &in_cluster.unwrap_or_else(|| name_alone(Some(self.order))),
+                        most_in_progress,
                     )?
                 }
             };
-            let threads = match file.writer.is_sorted() {
+            let threads = match file.encoder.writer.is_sorted() {
                 true => threads.count(files.finishing.len() + 1),
                 false if beside => threads.count(batch.num_columns()),
                 false => 0,
             };
-            let row_group_full = file.write(batch, threads)?;
+            let row_group_full = file.write(batch, threads, most_in_progress)?;
             let held = file_held.bytes().max(file.holds());
             files.resize(&mut file_held, held)?;
             // The rows may take more bytes than in the inputs, so the last file of the split has a limit too.
@@ -1048,16 +1039,19 @@ impl Rewrite<'_> {
                 true => file_bytes,
                 false => 2 * self.run.target,
             };
-            let full = match file.writer.is_sorted() {
+            let full = match file.encoder.writer.is_sorted() {
                 true => row_group_full,
-                false => file.writer.is_full(|writer| writer.bytes_written() as u64 >= most),
+                false => file
+                    .encoder
+                    .writer
+                    .is_full(|writer| writer.bytes_written() as u64 >= most),
             };
             if !full {
                 open = Some(file);
                 return Ok(());
             }
             files.take_finished(false)?;
-            let next = (file.writer.is_sorted() && files.finishing.len() < threads)
+            let next = (file.encoder.writer.is_sorted() && files.finishing.len() < threads)
                 .then(|| self.objects.memory.try_take(file_held.bytes()));
             match next {
                 Some(Ok(Some(next))) => {
@@ -1107,17 +1101,17 @@ impl Rewrite<'_> {
         if !sorted && self.order.ranges.is_some() {
             for file in &mut files.done {
                 let key = self.key(&name_alone(None));
-                let (from, to) = (Path::from(file.key.as_str()), Path::from(key.as_str()));
+                let (from, to) = (Path::from(file.path.as_str()), Path::from(key.as_str()));
                 let copied = self.objects.store.copy(&from, &to);
                 files::wait(&self.objects.runtime, self.objects.stall_after, copied)?;
-                file.key = key;
+                file.path = key;
             }
         }
         let order = Some(self.order).filter(|order| sorted && order.applied().is_some());
-        let bytes = files.done.iter().map(|file| file.size).sum();
+        let bytes = files.done.iter().map(|file| file.size_bytes).sum();
         let written = files.done.into_iter().map(|file| {
-            added(RewrittenFile {
-                order: order.cloned(),
+            added(DataFile {
+                sort_order: order.cloned(),
                 ..file
             })
         });
@@ -1231,20 +1225,31 @@ impl Rewrite<'_> {
         }
     }
 
-    /// Starts a new file named `name`, written through `writer`.
-    fn new_file(&self, writer: FileWriter, name: &str) -> Result<NewFile, String> {
-        let key = self.key(name);
+    /// Starts a new file named `name`, written through `writer`. Its row groups end at `most_in_progress` bytes or
+    /// sooner.
+    fn new_file(
+        &self,
+        writer: FileWriter,
+        name: &str,
+        most_in_progress: usize,
+    ) -> Result<OpenFile<ParquetEncoder>, String> {
+        let path = self.key(name);
         // No more parts than one row group makes, which is what the upload has room for (`Rewrite::open`).
-        let most_in_progress = most_of_row_group(&self.objects.memory);
         let row_group = writer.row_group_room().min(most_in_progress);
         let parts = self.parts_in_flight.min(row_group / PART_BYTES).max(1);
-        let upload = self.objects.upload(&key, parts, self.subject)?;
-        Ok(NewFile {
-            most_in_progress,
-            key,
+        let upload = self.objects.upload(&path, parts, self.subject)?;
+        let encoder = Box::new(ParquetEncoder {
             writer,
+            // Only a destination reads it, to size its buffer.
+            most_codec_bytes: Arc::default(),
+        });
+        Ok(OpenFile {
+            encoder,
             upload,
-            size: 0,
+            path,
+            // Left empty here. Delta and Iceberg each fill in the partition of the files that the new one replaces.
+            partition: Partition::default(),
+            uploaded: 0,
         })
     }
 
@@ -1262,23 +1267,12 @@ impl Rewrite<'_> {
     }
 }
 
-/// A file a rewrite is writing.
-struct NewFile {
-    /// The most bytes of its row group in progress ([`most_of_row_group`]).
-    most_in_progress: usize,
-    key: String,
-    writer: FileWriter,
-    upload: Upload,
-    /// The bytes given to `upload` so far.
-    size: usize,
-}
-
 /// The files a rewrite has filled.
 #[derive(Default)]
 struct Files {
-    done: Vec<RewrittenFile>,
+    done: Vec<DataFile>,
     /// Those that other threads finish. Each thread holds its file's memory until it ends.
-    finishing: Vec<JoinHandle<Result<RewrittenFile, String>>>,
+    finishing: Vec<JoinHandle<Result<DataFile, String>>>,
 }
 
 impl Files {
@@ -1299,44 +1293,36 @@ impl Files {
     }
 }
 
-impl NewFile {
-    /// Writes `batch`. Returns whether it filled the row group in progress. That row group then ends here, except when the
-    /// writer sorts its rows: then the caller must end the whole file.
-    fn write(&mut self, batch: RecordBatch, threads: usize) -> Result<bool, String> {
-        let most = self.most_in_progress;
-        self.writer.check_shreds(&batch)?;
-        self.writer.write_beside(batch, threads);
-        let full = (self.writer).is_full(|writer| writer.row_group_room() == 0 || writer.in_progress_bytes() >= most);
-        if full && !self.writer.is_sorted() {
-            let group = self.writer.take_row_group();
-            self.size += group.len();
-            self.upload.write(group)?;
+impl OpenFile<ParquetEncoder> {
+    /// Writes `batch`. Returns whether it filled the row group in progress, which is full at `most_in_progress` bytes,
+    /// or at the writer's own limit if that is lower. A full row group ends here, except when the writer sorts its rows:
+    /// then the caller must end the whole file.
+    fn write(&mut self, batch: RecordBatch, threads: usize, most_in_progress: usize) -> Result<bool, String> {
+        let writer = &mut self.encoder.writer;
+        writer.check_shreds(&batch)?;
+        writer.write_beside(batch, threads);
+        let full =
+            writer.is_full(|writer| writer.row_group_room() == 0 || writer.in_progress_bytes() >= most_in_progress);
+        if full && !writer.is_sorted() {
+            files::upload_taken(self)?;
         }
         Ok(full)
     }
 
     /// The memory it holds.
     fn holds(&self) -> usize {
-        let in_progress = self.writer.in_progress_bytes();
+        let writer = &self.encoder.writer;
+        let in_progress = writer.in_progress_bytes();
         // Rows stay in memory until their sorted copy is written.
-        let copy = if self.writer.is_sorted() { in_progress } else { 0 };
-        in_progress + copy + self.writer.codec_bytes() + self.upload.pending()
+        let copy = if writer.is_sorted() { in_progress } else { 0 };
+        in_progress + copy + writer.codec_bytes() + self.upload.pending()
     }
 
-    /// Ends the file.
-    fn finish(mut self) -> Result<RewrittenFile, String> {
-        let rows = self.writer.rows();
-        let (tail, written) = self.writer.finish();
-        self.size += tail.len();
-        self.upload.write(tail)?;
-        self.upload.finish()?;
-        Ok(RewrittenFile {
-            key: self.key,
-            size: self.size as u64,
-            rows,
-            order: None,
-            metadata: written.metadata,
-        })
+    /// Ends the file and its upload. The file is in the store once this returns.
+    fn finish(self) -> Result<DataFile, String> {
+        let (file, upload) = files::seal(self)?;
+        upload.finish()?;
+        Ok(file)
     }
 }
 
@@ -1773,9 +1759,9 @@ mod tests {
     }
 
     /// The one file `rewritten` wrote.
-    fn one(rewritten: Rewritten<RewrittenFile>) -> RewrittenFile {
-        let [file] = <[RewrittenFile; 1]>::try_from(rewritten.files).ok().expect("one file");
-        assert_eq!(rewritten.bytes, file.size);
+    fn one(rewritten: Rewritten<DataFile>) -> DataFile {
+        let [file] = <[DataFile; 1]>::try_from(rewritten.files).expect("one file");
+        assert_eq!(rewritten.bytes, file.size_bytes);
         file
     }
 
@@ -2058,19 +2044,19 @@ mod tests {
         }
         .write(inputs.iter().map(|input| Ok(vec![(copy(input), kept)])), writer, Ok)
         .unwrap());
-        assert_eq!(written.rows, 4);
+        assert_eq!(written.record_count, 4);
         let bytes = objects
             .runtime
             .block_on(async {
                 objects
                     .store
-                    .get(&Path::from(written.key.as_str()))
+                    .get(&Path::from(written.path.as_str()))
                     .await?
                     .bytes()
                     .await
             })
             .unwrap();
-        assert_eq!(written.size, bytes.len() as u64);
+        assert_eq!(written.size_bytes, bytes.len() as u64);
         let read: Vec<RecordBatch> = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes)
             .unwrap()
             .build()
@@ -2284,7 +2270,7 @@ mod tests {
             .block_on(async {
                 objects
                     .store
-                    .get(&Path::from(written.key.as_str()))
+                    .get(&Path::from(written.path.as_str()))
                     .await?
                     .bytes()
                     .await
@@ -2526,10 +2512,10 @@ mod tests {
         assert_eq!((written.files.len(), written.inputs), (2, 3));
         let mut found = Vec::new();
         for file in &written.files {
-            let rows = rows_of(&objects, &file.key);
-            assert!(file.order.is_some() && rows.is_sorted_by_key(|row| row[0]));
-            assert_eq!(file.rows, rows.len() as u64);
-            assert_eq!(file.metadata.num_row_groups(), 1);
+            let rows = rows_of(&objects, &file.path);
+            assert!(file.sort_order.is_some() && rows.is_sorted_by_key(|row| row[0]));
+            assert_eq!(file.record_count, rows.len() as u64);
+            assert_eq!(file.metadata.as_ref().unwrap().num_row_groups(), 1);
             found.extend(rows);
         }
         found.sort();
@@ -2579,7 +2565,7 @@ mod tests {
             };
             let writer = || FileWriter::of_table(schema.clone(), codec, &[], None, row_groups);
             let written = one(rewrite.write(all(std::slice::from_ref(&input)), writer, Ok).unwrap());
-            assert_eq!(written.rows, batch.num_rows() as u64);
+            assert_eq!(written.record_count, batch.num_rows() as u64);
             store.uploading.lock().1
         };
         assert_eq!(most_at_once(1, 5 * PART_BYTES), 1);
@@ -2644,7 +2630,7 @@ mod tests {
             let written = rewrite.write(read, writer, Ok)?;
             assert_eq!(objects.memory.held(), 0);
             let mut files: Vec<bytes::Bytes> = (written.files.iter())
-                .map(|file| bytes_of(&objects, &file.key))
+                .map(|file| bytes_of(&objects, &file.path))
                 .collect();
             files.sort();
             let most_at_once = store.uploading.lock().1;
@@ -2715,7 +2701,7 @@ mod tests {
                 .write(all(std::slice::from_ref(&input)), writer, Ok)
                 .unwrap()
                 .files;
-            assert_eq!(written.iter().map(|file| file.rows).sum::<u64>(), rows as u64);
+            assert_eq!(written.iter().map(|file| file.record_count).sum::<u64>(), rows as u64);
             written.len()
         };
         // 8 MiB of rows, and as much again as the file holds them in Parquet.
@@ -2752,7 +2738,7 @@ mod tests {
                 )
             };
             let written = one(rewrite.write(all(inputs), writer, Ok).unwrap());
-            (rows_of(&objects, &written.key), written.order.is_some())
+            (rows_of(&objects, &written.path), written.sort_order.is_some())
         };
         let mut inputs = sorted_files(&objects, &schema, 5_000);
         let (mut appended, sorted) = rewritten(&inputs, &SortOrder::default());
@@ -2871,11 +2857,7 @@ mod tests {
     }
 
     /// The merge of `inputs` into files of about `target` bytes, and how many of the inputs were opened.
-    fn try_merge_of(
-        objects: &Objects,
-        inputs: &[Input],
-        target: u64,
-    ) -> Result<(Rewritten<RewrittenFile>, usize), String> {
+    fn try_merge_of(objects: &Objects, inputs: &[Input], target: u64) -> Result<(Rewritten<DataFile>, usize), String> {
         try_cluster_of(objects, inputs, target, None)
     }
 
@@ -2885,7 +2867,7 @@ mod tests {
         inputs: &[Input],
         target: u64,
         sorted_file_cluster_bytes: Option<usize>,
-    ) -> Result<(Rewritten<RewrittenFile>, usize), String> {
+    ) -> Result<(Rewritten<DataFile>, usize), String> {
         try_rewrite_of(objects, inputs, target, sorted_file_cluster_bytes, true)
     }
 
@@ -2896,7 +2878,7 @@ mod tests {
         target: u64,
         sorted_file_cluster_bytes: Option<usize>,
         merges: bool,
-    ) -> Result<(Rewritten<RewrittenFile>, usize), String> {
+    ) -> Result<(Rewritten<DataFile>, usize), String> {
         let schema = Arc::new(ArrowSchema::new(vec![longs("v")]));
         let order = if merges { by_v() } else { SortOrder::default() };
         let rewrite = Rewrite {
@@ -2923,8 +2905,28 @@ mod tests {
         Ok((written, opened))
     }
 
-    fn merge_of(objects: &Objects, inputs: &[Input], target: u64) -> (Rewritten<RewrittenFile>, usize) {
+    fn merge_of(objects: &Objects, inputs: &[Input], target: u64) -> (Rewritten<DataFile>, usize) {
         try_merge_of(objects, inputs, target).unwrap()
+    }
+
+    #[test]
+    fn a_file_uploaded_in_parts_is_given_as_the_store_has_it() {
+        let objects = objects();
+        let inputs = sorted_numbers(&objects, 2, 700_000);
+        for merges in [true, false] {
+            let (written, _) = try_rewrite_of(&objects, &inputs, TARGET, None, merges).unwrap();
+            let [file] = &written.files[..] else {
+                panic!("{} files", written.files.len());
+            };
+            let bytes = bytes_of(&objects, &file.path);
+            assert!(bytes.len() > PART_BYTES);
+            assert_eq!(file.size_bytes, bytes.len() as u64);
+            assert_eq!(file.record_count, rows_of(&objects, &file.path).len() as u64);
+            let metadata = file.metadata.as_ref().unwrap();
+            assert_eq!(metadata.file_metadata().num_rows() as u64, file.record_count);
+            assert_eq!(file.sort_order.is_some(), merges);
+        }
+        assert_eq!(objects.memory.held(), 0);
     }
 
     #[test]
@@ -2940,11 +2942,15 @@ mod tests {
             assert_eq!((written.files.len(), written.inputs), (files, 20), "{percent}%");
             let even = bytes / files as u64;
             for file in &written.files {
-                assert!(file.order.is_some());
-                assert!(file.size.abs_diff(even) < even / 4, "{} of {even}", file.size);
+                assert!(file.sort_order.is_some());
+                assert!(
+                    file.size_bytes.abs_diff(even) < even / 4,
+                    "{} of {even}",
+                    file.size_bytes
+                );
             }
             let rows: Vec<_> = (written.files.iter())
-                .flat_map(|file| rows_of(&objects, &file.key))
+                .flat_map(|file| rows_of(&objects, &file.path))
                 .collect();
             assert_eq!(rows.len(), 200_000);
             assert!(rows.is_sorted(), "each file's rows come after those of the file before");
@@ -2955,7 +2961,7 @@ mod tests {
             input.deleted.extend((0..10_000).step_by(2));
         }
         let (written, _) = merge_of(&objects, &inputs, bytes / 4);
-        let sizes: Vec<u64> = written.files.iter().map(|file| file.size).collect();
+        let sizes: Vec<u64> = written.files.iter().map(|file| file.size_bytes).collect();
         assert_eq!(sizes.len(), 2);
         assert!(sizes[0].abs_diff(sizes[1]) < sizes[0] / 4, "{sizes:?}");
         assert_eq!(objects.memory.held(), 0);
@@ -2969,7 +2975,7 @@ mod tests {
         let merged = || -> Vec<_> {
             let (written, _) = merge_of(&objects, &inputs, bytes * 30 / 100);
             (written.files.iter())
-                .map(|file| bytes_of(&objects, &file.key))
+                .map(|file| bytes_of(&objects, &file.path))
                 .collect()
         };
         let alone = merged();
@@ -2989,8 +2995,8 @@ mod tests {
         inputs.push(put(&objects, "t/unsorted.parquet", &unsorted));
         let (written, _) = merge_of(&objects, &inputs, 60_000);
         assert!(written.files.len() > 1);
-        assert!(written.files.iter().all(|file| file.order.is_none()));
-        assert_eq!(written.files.iter().map(|file| file.rows).sum::<u64>(), 40_000);
+        assert!(written.files.iter().all(|file| file.sort_order.is_none()));
+        assert_eq!(written.files.iter().map(|file| file.record_count).sum::<u64>(), 40_000);
     }
 
     /// Sorts files onto a curve, merges them, then merges one whose name is wrong.
@@ -3026,13 +3032,13 @@ mod tests {
             let writer = || FileWriter::of_table(schema.clone(), &codec, &[], None, table::ROW_GROUPS);
             rewrite.write(all(inputs), writer, Ok).unwrap().files
         };
-        let input = |file: &RewrittenFile| Input {
-            path: Path::from(file.key.as_str()),
-            size: file.size,
+        let input = |file: &DataFile| Input {
+            path: Path::from(file.path.as_str()),
+            size: file.size_bytes,
             deleted: RoaringTreemap::new(),
             inherited: Vec::new(),
         };
-        let on_curve = |file: &RewrittenFile| file_order(&order, &file.key, || false) == FileOrder::Table;
+        let on_curve = |file: &DataFile| file_order(&order, &file.path, || false) == FileOrder::Table;
 
         let mut inputs = Vec::new();
         for at in 0..3 {
@@ -3043,22 +3049,29 @@ mod tests {
         }
         let merged = rewritten(&inputs, true);
         assert!(merged.len() > 1 && merged.iter().all(on_curve));
-        let places: Vec<_> = merged.iter().map(|file| place_in_cluster(&file.key).unwrap()).collect();
+        let places: Vec<_> = merged
+            .iter()
+            .map(|file| place_in_cluster(&file.path).unwrap())
+            .collect();
         assert!(
             places
                 .iter()
                 .enumerate()
                 .all(|(at, place)| place.at == at && place.cluster == places[0].cluster)
         );
-        let mut rows: Vec<Vec<i64>> = merged.iter().flat_map(|file| rows_of(&objects, &file.key)).collect();
+        let mut rows: Vec<Vec<i64>> = merged.iter().flat_map(|file| rows_of(&objects, &file.path)).collect();
         assert_eq!(rows.len(), 30_000);
 
         let wrong = random(10_000);
         inputs.push(put(&objects, "t/wrong.parquet", &wrong));
         let out_of_order = rewritten(&inputs, true);
-        assert!(out_of_order.iter().all(|file| !on_curve(file) && file.order.is_none()));
+        assert!(
+            out_of_order
+                .iter()
+                .all(|file| !on_curve(file) && file.sort_order.is_none())
+        );
         let mut kept: Vec<Vec<i64>> = (out_of_order.iter())
-            .flat_map(|file| rows_of(&objects, &file.key))
+            .flat_map(|file| rows_of(&objects, &file.path))
             .collect();
         let column = |at: usize| wrong.column(at).as_primitive::<Int64Type>().values();
         rows.extend(column(0).iter().zip(column(1)).map(|(a, b)| vec![*a, *b]));
@@ -3201,8 +3214,8 @@ mod tests {
             });
             rewrite.write(inputs, writer, |file| {
                 Ok(Input {
-                    path: Path::from(file.key.as_str()),
-                    size: file.size,
+                    path: Path::from(file.path.as_str()),
+                    size: file.size_bytes,
                     deleted: RoaringTreemap::new(),
                     inherited: Vec::new(),
                 })
@@ -3357,21 +3370,21 @@ mod tests {
         let mut inputs = sorted_numbers(&ample, 2, 200_000);
         let (cluster, _) = merge_of(&ample, &inputs, inputs[0].size / 4);
         assert!(cluster.files.len() >= 8);
-        let files = |names: &[RewrittenFile]| -> Vec<(Input, Kept)> {
+        let files = |names: &[DataFile]| -> Vec<(Input, Kept)> {
             (names.iter())
                 .map(|file| Input {
-                    path: Path::from(file.key.as_str()),
-                    size: file.size,
+                    path: Path::from(file.path.as_str()),
+                    size: file.size_bytes,
                     deleted: RoaringTreemap::new(),
                     inherited: Vec::new(),
                 })
                 .map(|input| (input, (|_| Ok(None)) as Kept))
                 .collect()
         };
-        let places = |files: &[RewrittenFile]| -> Vec<usize> {
-            let id = place_in_cluster(&files[0].key).unwrap().cluster;
-            let place = |file: &RewrittenFile| {
-                place_in_cluster(&file.key)
+        let places = |files: &[DataFile]| -> Vec<usize> {
+            let id = place_in_cluster(&files[0].path).unwrap().cluster;
+            let place = |file: &DataFile| {
+                place_in_cluster(&file.path)
                     .filter(|place| place.cluster == id)
                     .unwrap()
                     .at
@@ -3381,7 +3394,7 @@ mod tests {
         assert_eq!(places(&cluster.files), (0..cluster.files.len()).collect::<Vec<_>>());
 
         /// Merges `clusters`, and gives what it wrote and the memory it held as it began to write.
-        fn merged(objects: &Objects, clusters: Vec<Cluster<(Input, Kept)>>) -> (Rewritten<RewrittenFile>, usize) {
+        fn merged(objects: &Objects, clusters: Vec<Cluster<(Input, Kept)>>) -> (Rewritten<DataFile>, usize) {
             let schema = Arc::new(ArrowSchema::new(vec![longs("v")]));
             let order = crate::io::sort::tests::ascending(1, &["v"]);
             let rewrite = Rewrite {
@@ -3419,23 +3432,23 @@ mod tests {
         let alone = || vec![(copy(&inputs[2]), (|_| Ok(None)) as Kept)];
         let (written, as_one) = merged(&bounded, vec![files(&cluster.files), alone()]);
         assert_eq!(written.inputs, 2);
-        assert!(written.files.len() > 1 && written.files.iter().all(|file| file.order.is_some()));
+        assert!(written.files.len() > 1 && written.files.iter().all(|file| file.sort_order.is_some()));
         assert_eq!(places(&written.files), (0..written.files.len()).collect::<Vec<_>>());
-        assert_eq!(written.files.iter().map(|file| file.rows).sum::<u64>(), 401_000);
+        assert_eq!(written.files.iter().map(|file| file.record_count).sum::<u64>(), 401_000);
         let apart = files(&cluster.files)
             .into_iter()
             .map(|file| vec![file])
             .chain([alone()]);
         let (_, each) = merged(&bounded, apart.collect());
-        let file = cluster.files[0].size as usize;
+        let file = cluster.files[0].size_bytes as usize;
         assert!(as_one + (cluster.files.len() - 2) * file < each, "{as_one} and {each}");
 
         // Files that are no cluster, given as one: every row is kept, and no new file is said to be sorted.
         let mut wrong = files(&cluster.files);
         wrong.reverse();
         let (written, _) = merged(&bounded, vec![wrong, alone()]);
-        assert_eq!(written.files.iter().map(|file| file.rows).sum::<u64>(), 401_000);
-        assert!(written.files.iter().all(|file| file.order.is_none()));
+        assert_eq!(written.files.iter().map(|file| file.record_count).sum::<u64>(), 401_000);
+        assert!(written.files.iter().all(|file| file.sort_order.is_none()));
     }
 
     #[test]
@@ -3594,7 +3607,10 @@ mod tests {
         };
         let written = merged(&|| {}).unwrap();
         assert_eq!((written.inputs, written.short), (2, None));
-        assert_eq!(written.files.iter().map(|file| file.rows).sum::<u64>(), FILES as u64);
+        assert_eq!(
+            written.files.iter().map(|file| file.record_count).sum::<u64>(),
+            FILES as u64
+        );
         let gone = merged(&|| {
             let _ = objects.runtime.block_on(objects.store.delete(&file.path));
         });
@@ -3627,10 +3643,13 @@ mod tests {
         assert!(inputs.iter().map(|input| input.size).sum::<u64>() < target);
         for merges in [true, false] {
             let (written, _) = try_rewrite_of(&objects, &inputs, target, None, merges).unwrap();
-            assert_eq!(written.files.iter().map(|file| file.rows).sum::<u64>(), 4_000_000);
+            assert_eq!(
+                written.files.iter().map(|file| file.record_count).sum::<u64>(),
+                4_000_000
+            );
             assert!(written.bytes > 6 * target, "merges: {merges}: {} bytes", written.bytes);
             // A file ends with the row group that fills it, of about 1 MiB.
-            let largest = written.files.iter().map(|file| file.size).max().unwrap();
+            let largest = written.files.iter().map(|file| file.size_bytes).max().unwrap();
             assert!(largest < 2 * target + (2 << 20), "merges: {merges}: {largest} bytes");
         }
     }
@@ -3734,8 +3753,8 @@ mod tests {
             let written = rewrite.write(all(&inputs), writer, Ok).unwrap();
             let merged = written.inputs;
             let file = one(written);
-            assert!(file.order.is_some());
-            assert_eq!(file.rows, merged as u64 * (160 << 10));
+            assert!(file.sort_order.is_some());
+            assert_eq!(file.record_count, merged as u64 * (160 << 10));
             merged
         }
         let (zstd, snappy) = (Compression::Zstd(3), Compression::Snappy);
@@ -3881,8 +3900,8 @@ mod tests {
             subject: "lake",
         };
         let written = one(rewrite.write(all(&inputs), writer, Ok).unwrap());
-        assert_eq!(written.rows, 4 * (48 << 10));
-        assert!(written.metadata.num_row_groups() > 1);
+        assert_eq!(written.record_count, 4 * (48 << 10));
+        assert!(written.metadata.unwrap().num_row_groups() > 1);
     }
 
     /// Another writer may store a time as a timestamp that the library that shreds cannot read.
@@ -3917,7 +3936,7 @@ mod tests {
             let writer = || FileWriter::of_table(schema.clone(), codec, &[], shredding, ROW_GROUPS);
             rewrite.write(all(&inputs), writer, Ok)
         };
-        assert_eq!(one(written(None).unwrap()).rows, 2);
+        assert_eq!(one(written(None).unwrap()).record_count, 2);
         let shredding = crate::io::parquet::Shredding { rows: 1, columns: 10 };
         let error = written(Some(shredding))
             .err()
