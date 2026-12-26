@@ -1110,6 +1110,8 @@ pub fn last_changed(
     Ok(placed)
 }
 
+// -- branches here and on the host ----------------------------------------
+
 /// What the leader knows of each branch on the remote it follows, under this prefix: `main` as last fetched, and every
 /// other branch as last pushed (`leader::remote`). Hidden from workers.
 const HOST_REFS: &str = "refs/remotes/origin/";
@@ -1263,7 +1265,7 @@ mod tests {
                     dirs.push(path);
                 } else if path.extension().is_some_and(|x| x == "rs") {
                     let source = std::fs::read_to_string(&path).unwrap();
-                    calls += source[..source.find("#[cfg(test)]").unwrap_or(source.len())]
+                    calls += source[..source.rfind("\n#[cfg(test)]").unwrap_or(source.len())]
                         .matches(call)
                         .count();
                 }
@@ -1670,8 +1672,6 @@ mod tests {
         .unwrap();
         assert_eq!(read[0], None, "and does not hold the other's save");
     }
-
-    // -- reading branches and history -------------------------------------
 
     /// `bring_current` where no conflict is expected.
     fn brought_current(data: &Path, branch: &str) -> Result<BroughtCurrent, GitError> {
