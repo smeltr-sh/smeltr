@@ -39,7 +39,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                      includes only the groups you can view. To save on a branch, list \
                      that branch first, and send its `commit` as the base commit. \
                      `sharedHue` is the map color of the shared area.",
-                    refusing(&[404], list_worker_groups),
+                    refusing(&[404, 422], list_worker_groups),
                 )
                 .post(
                     "Create a worker group on a branch",

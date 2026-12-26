@@ -2978,11 +2978,16 @@ impl Contract {
         let content = "content/application~1json/schema";
         let takes = (body.as_ref()).map(|body| self.fits(&format!("{operation}/requestBody/{content}"), body));
         let (status, answer) = with_headers(leader, headers, method, path, body);
-        let outcome = match status {
-            200..300 => status.to_string(),
-            _ => "default".to_string(),
+        let response = format!("{operation}/responses/{status}");
+        let listed = self.document.pointer(&response);
+        let listed =
+            listed.unwrap_or_else(|| panic!("{method} {path} answered {status}, which is not listed: {answer}"));
+        // Every refusal of an operation is one component.
+        let response = match listed["$ref"].as_str() {
+            Some(component) => component.trim_start_matches('#').to_string(),
+            None => response,
         };
-        if let Err(why) = self.fits(&format!("{operation}/responses/{outcome}/{content}"), &answer) {
+        if let Err(why) = self.fits(&format!("{response}/{content}"), &answer) {
             panic!("{method} {path} answered {status} {answer}, which is not what the document says: {why}");
         }
         if let Some(takes) = takes {
@@ -3180,6 +3185,77 @@ fn what_does_not_exist_answers_404() {
         let why = answer["errors"][0]["message"].as_str().unwrap();
         assert!(why.contains(commit) || why.contains("gone"), "{method} {path}: {why}");
     }
+}
+
+/// A read of a branch that no branch can be named is refused, and every operation answers such a branch, and an area
+/// that no worker group can be named, as the API reference's OpenAPI file lists. In the build that tests run, a status
+/// that the file does not list is a 500.
+#[test]
+fn an_impossible_branch_or_area_is_answered_as_listed() {
+    let leader = start("impossible-names");
+    let op = operator(&leader);
+    let account = serde_json::json!({ "displayName": "runs", "roles": ["administrator"] });
+    let (key, _) = key_for(&leader, &op, &key_account(&leader, &op, account));
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("website/src/lib/openapi.json");
+    let document: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    let mut wrong = Vec::new();
+    let mut refused_reads = 0;
+    for (route, methods) in document["paths"].as_object().unwrap() {
+        for (method, operation) in methods.as_object().unwrap() {
+            let method = method.to_uppercase();
+            let parameters = operation["parameters"].as_array().unwrap();
+            let example = reference_operation(&method, route);
+            let needed = |field: &&str| {
+                let name = field.split('=').next();
+                (parameters.iter()).any(|p| p["name"].as_str() == name && p["required"] == true)
+            };
+            let query = (example["query"].as_str().unwrap_or_default().split('&'))
+                .filter(needed)
+                .collect::<Vec<_>>()
+                .join("&");
+            let filled = |area: &str, name: &str| {
+                (route.replace("{area}", area).replace("{name}", name))
+                    .replace("{section}", "sources")
+                    .replace(['{', '}'], "")
+            };
+            let (mut branches, mut areas) = (Vec::new(), Vec::new());
+            if parameters.iter().any(|p| p["name"] == "branch") {
+                branches.push(format!("{}?{query}&branch=my%20branch", filled("default", "name")));
+            }
+            if route.starts_with("/api/branches/{name}") {
+                branches.push(format!("{}?{query}", filled("default", "my%20branch")));
+            }
+            if route.contains("{area}") {
+                areas.push(format!("{}?{query}", filled("my%20area", "name")));
+            }
+            for path in branches.iter().chain(&areas) {
+                let body = Some(example["body"].clone()).filter(|body| !body.is_null());
+                let (status, answer) = with_key(&leader, &key, &method, path, body);
+                let refused_read = method == "GET" && branches.contains(path);
+                refused_reads += usize::from(refused_read);
+                if status == 500 || refused_read && status != 422 {
+                    wrong.push(format!("{method} {path}: {status} {}", answer["errors"][0]["message"]));
+                }
+            }
+        }
+    }
+    assert!(refused_reads > 13, "only {refused_reads} reads take a branch");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A secret's name is taken once, and only a secret that exists takes a new value.
+#[test]
+fn a_secret_that_is_taken_or_unknown_is_refused() {
+    let leader = start("taken-secret");
+    let op = operator(&leader);
+    let secret = || serde_json::json!({ "name": "token", "custody": "worker-local" });
+    let (status, answer) = leader.post_as(&op, "/api/secrets", secret());
+    assert_eq!(status, 200, "{answer}");
+    let (status, answer) = leader.post_as(&op, "/api/secrets", secret());
+    assert_eq!(status, 409, "{answer}");
+    let value = serde_json::json!({ "value": "x" });
+    let (status, answer) = leader.post_as(&op, "/api/secrets/gone/versions", value);
+    assert_eq!(status, 404, "{answer}");
 }
 
 /// Every JSON request the API reference's OpenAPI file describes is refused if it has a field the leader does not know,

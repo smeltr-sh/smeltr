@@ -44,7 +44,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                      `pipelines/broken.json`. For a file under `shared/`, `area` is `shared`, even \
                      if a worker group's list names it. Any other file is refused with 404. Leave \
                      out `branch` to read main. To repair the file, use PUT on the same path.",
-                    refusing(&[404], get_file),
+                    refusing(&[404, 422], get_file),
                 )
                 .put(
                     "Repair a configuration file that cannot be read",

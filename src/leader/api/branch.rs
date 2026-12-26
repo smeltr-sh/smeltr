@@ -67,7 +67,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "The branch is compared with the commit it left main at, so what has landed on \
                  main since then is not shown. Set `path` to read one file. In `files`, a \
                  `status` of `A` means added, `M` means modified and `D` means deleted.",
-                refusing(&[404], branch_diff),
+                refusing(&[404, 422], branch_diff),
             ),
         )
         .route(
@@ -78,7 +78,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  is the ID of the step where the problem is. If `breaks` is false, the pipeline \
                  only lacks fields that the schema recommends, and `recommended` lists them. If \
                  a worker group's configuration does not load, none of its problems are listed.",
-                refusing(&[404], schema_findings),
+                refusing(&[404, 422], schema_findings),
             ),
         )
         .route(
@@ -130,7 +130,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  `outdated` is true, the file that the thread is about has changed since the \
                  thread started. If the branch was never opened for review, the request is \
                  refused with 409.",
-                refusing(&[404, 409], change_timeline),
+                refusing(&[404, 409, 422], change_timeline),
             ),
         )
         .route(

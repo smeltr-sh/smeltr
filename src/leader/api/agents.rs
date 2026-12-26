@@ -85,7 +85,7 @@ pub(crate) fn routes() -> Routes<Auth> {
                      `from` to read on.\n\n\
                      If AI agents are turned off, the request is refused with 409. If the leader \
                      cannot read the page, it is refused with 502.",
-                refusing(&[409, 422, 502], web_page),
+                refusing(&[409, 502], web_page),
             ),
         )
         .route(

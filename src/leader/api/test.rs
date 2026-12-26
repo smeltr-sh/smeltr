@@ -37,7 +37,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  whether it passes. To run the tests, send `POST /api/areas/{area}/test-runs`. \
                  If a file cannot be read, the answer is 500. `errors` then names the file, and \
                  the tests from the other files are still listed.",
-                refusing(&[404], list_tests),
+                refusing(&[404, 422], list_tests),
             ),
         )
         .route(
@@ -92,7 +92,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  `POST /api/branches/{name}/test-runs`. If a file cannot be read, the answer is \
                  500. `errors` then names the file, and the tests from the other files are \
                  still listed.",
-                refusing(&[404], list_change_tests),
+                refusing(&[404, 422], list_change_tests),
             ),
         )
         .route(

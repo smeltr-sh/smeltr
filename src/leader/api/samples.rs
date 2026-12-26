@@ -31,7 +31,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  last saved, in seconds since the Unix epoch. `captured` is when its records \
                  were captured or pasted. If a file cannot be read, the answer is 500. `errors` \
                  then names the file, and the samples from the other files are still listed.",
-                refusing(&[404], list_samples),
+                refusing(&[404, 422], list_samples),
             ),
         )
         .route(

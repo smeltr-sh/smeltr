@@ -32,7 +32,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                     "Set `custody` to `leader-stored` to give the leader the value, and send it as \
                      `value`. Set it to `worker-local` to keep the value in each worker's \
                      environment, and leave out `value`. You cannot change `custody` later.",
-                    create_secret,
+                    refusing(&[409], create_secret),
                 ),
         )
         .route(
@@ -56,7 +56,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  `POST /api/secrets/{name}/references`. The leader keeps the 5 newest versions, \
                  or as specified by `SMELTR_LEADER_SECRET_VERSIONS`, and each version that is \
                  still in use.",
-                refusing(&[409], store_secret_value),
+                refusing(&[404, 409], store_secret_value),
             ),
         )
         .route(

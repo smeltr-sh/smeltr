@@ -570,6 +570,7 @@ fn choices(schema: &Value) -> Option<Vec<String>> {
 pub(crate) fn openapi(list: &[Listed]) -> Value {
     let mut types = Types::new();
     let mut paths = Map::new();
+    let mut refusals = Map::new();
     let error = types.answers.subschema_for::<ApiError>();
     for Listed { path, operation } in list {
         let shapes = (operation.shapes)(&mut types);
@@ -619,11 +620,15 @@ pub(crate) fn openapi(list: &[Listed]) -> Value {
             "parameters": parameters,
             "responses": done,
         });
-        for status in operation.refusals(path, &shapes) {
-            described["responses"][status.to_string()] = json!({ "$ref": "#/components/responses/Refused" });
+        let refusal = format!("{}{}", operation.method, named_path.replace(['/', '{', '}'], "_"));
+        let statuses = operation.refusals(path, &shapes);
+        for status in (statuses.iter().map(u16::to_string)).chain(["default".to_string()]) {
+            described["responses"][status] = json!({ "$ref": format!("#/components/responses/{refusal}") });
         }
-        described["responses"]["default"] =
-            json!({ "description": "Refused. `errors` says why.", "content": answers(false) });
+        refusals.insert(
+            refusal,
+            json!({ "description": "Refused. `errors` says why.", "content": answers(false) }),
+        );
         let json = shapes.body.map(|body| ("application/json", body));
         if let Some((content_type, body)) =
             json.or(shapes.upload.map(|parts| ("multipart/form-data", parts.to_value())))
@@ -648,10 +653,7 @@ pub(crate) fn openapi(list: &[Listed]) -> Value {
         "x-smeltr-types": named_types,
         "components": {
             "schemas": schemas,
-            "responses": { "Refused": {
-                "description": "Refused. `errors` says why.",
-                "content": { "application/json": { "schema": enveloped(&Schema::default(), &error, false) } },
-            } },
+            "responses": refusals,
             "securitySchemes": {
                 "key": { "type": "http", "scheme": "bearer" },
                 "session": { "type": "apiKey", "in": "cookie", "name": super::gate::SECURE_COOKIE },
@@ -869,6 +871,13 @@ mod tests {
         );
         assert_eq!(statuses("/api/accounts", "get"), "200 400 401 403 default");
         assert_eq!(statuses("/api/auth/oidc/start", "get"), "303 default");
+        // A save that conflicts says where, in a field of its own.
+        let save = &document["paths"]["/api/areas/{area}/pipelines/{id}"]["put"]["responses"]["409"]["$ref"];
+        let refusal = document
+            .pointer(save.as_str().unwrap().trim_start_matches('#'))
+            .unwrap();
+        let fields = &refusal["content"]["application/json"]["schema"]["properties"];
+        assert!(fields["conflict"].is_object(), "{refusal}");
     }
 
     impl Shaped for StatusCode {}
