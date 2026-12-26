@@ -2896,7 +2896,7 @@ impl Run {
             }
             // The file is put, for compaction to read; its footer is given to the commit or not, by the draw.
             let batch = random_rows(&mut self.rng, &random_rows_schema(committer), record_count as usize);
-            // As the file writer does, the values the writer computes follow the record's columns.
+            // As in the file writer's files, the values the writer computes come after the record's columns.
             let (schema, mut columns, _) = batch.into_parts();
             let mut fields = schema.fields().to_vec();
             for (c, (_, values)) in computed.iter().zip(&identity) {
@@ -4118,7 +4118,7 @@ impl Run {
                 .filter(|(_, file)| file.add)
                 .map(|(key, file)| (key.split('\0').next().unwrap_or_default(), file.records))
                 .collect();
-            // A checkpoint may leave the statistics out, or hold only typed ones that `delta_kernel` does not read.
+            // A checkpoint may leave the statistics out, or have only typed ones that `delta_kernel` does not read.
             let (json, typed) = statistics_as(replayed);
             if !json && !(typed && read.typed_statistics) {
                 for (path, records) in &mut live {

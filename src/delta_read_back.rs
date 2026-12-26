@@ -28,7 +28,7 @@ pub(crate) struct ReadBack {
     pub(crate) schema: Value,
     /// Each live file's path, and the row count its statistics give.
     pub(crate) files: BTreeMap<String, Option<i64>>,
-    /// Whether it read a checkpoint's typed statistics where the checkpoint holds them. It reads none of a table that
+    /// Whether it read a checkpoint's typed statistics, where the checkpoint has them. It reads none for a table that
     /// indexes no column (https://github.com/delta-io/delta-kernel-rs/issues/4630).
     pub(crate) typed_statistics: bool,
     /// Each row as its columns' JSON.
@@ -53,7 +53,7 @@ pub(crate) fn read(objects: &BTreeMap<String, Bytes>, root: &str, version: i64) 
         .at_version(version)
         .build(engine.as_ref())
         .map_err(|e| format!("snapshot: {e}"))?;
-    // Asked for JSON statistics alone, it reads none from a checkpoint that holds them only typed.
+    // Asked for JSON statistics alone, it reads none from a checkpoint that has only typed ones.
     let scan =
         (snapshot.clone().scan_builder().with_stats(StatsOptions::all()).build()).map_err(|e| format!("scan: {e}"))?;
     let mut files: Vec<ScanFile> = Vec::new();
