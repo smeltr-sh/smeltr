@@ -492,15 +492,6 @@ pub enum Refusal {
     Invalid(String),
 }
 
-impl std::fmt::Display for Refusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Refusal::UnknownKey => f.write_str("the ID token is signed by a key the provider does not publish"),
-            Refusal::Invalid(why) => write!(f, "the ID token is not valid: {why}"),
-        }
-    }
-}
-
 /// The signature algorithms an ID token may be signed with. `none` and the HMAC family are absent: HMAC would make
 /// the client secret a signing key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -926,7 +917,10 @@ mod tests {
         for alg in ["none", "HS256", "EdDSA"] {
             let token = token(json!({"alg": alg, "kid": "ec-1"}), &claims());
             let refused = verify_id_token(&token, &jwks(), &expect(), "groups").unwrap_err();
-            assert!(refused.to_string().contains("not allowed"), "{alg}: {refused}");
+            assert!(
+                matches!(&refused, Refusal::Invalid(why) if why.contains("not allowed")),
+                "{alg}: {refused:?}"
+            );
         }
         let unsigned = format!("{}.{}.", part(&json!({"alg": "none"})), part(&claims()));
         assert!(verify_id_token(&unsigned, &jwks(), &expect(), "groups").is_err());

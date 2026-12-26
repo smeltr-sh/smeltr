@@ -19,6 +19,7 @@ import { DELTA_BUCKET, DELTA_LOCATION, FakeS3, ICEBERG_BUCKETS, ORDERS_FIELDS } 
 import { pasted, recordsOf } from '../samples';
 import { openRowMenu } from '../moves/admin';
 import { drag } from '../moves/docs';
+import { saveAndWait } from '../moves/save';
 import { openSettings, pill, pillDests, routeFrom, showExceptions } from '../moves/routes';
 import { REPO } from '../demo';
 import { onScreen } from '../onscreen';
@@ -58,13 +59,6 @@ async function newDestination(page: Page, leader: Leader, kind: string): Promise
   const dialog = page.getByRole('dialog');
   await dialog.getByRole('button', { name: kind, exact: true }).click();
   return dialog;
-}
-
-/** Saves what the page is editing, and waits until nothing on it is unsaved. */
-async function saveAndWait(page: Page) {
-  await page.getByRole('button', { name: 'Save', exact: true }).click();
-  // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
-  await expect(page.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
 }
 
 // A1, a sample that no longer loads -- written in a shape this build does not read -- is not lost from view.
