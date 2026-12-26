@@ -78,9 +78,8 @@
     that a query that filters on any one of them can skip files. A pipeline that sets <code
       >__destination.sortOrder</code
     >
-    uses its own columns instead. Smeltr sets this order when it creates a table. If evolve schema
-    is on, it also sets it on a Delta table that has none, or on an Iceberg table that never had
-    one.
+    uses its own columns instead. Smeltr sets this order when it creates a table. If evolve schema is
+    on, it also sets it on a Delta table that has none, or on an Iceberg table that never had one.
     {#if inS3Tables === undefined}
       <ul>
         <li>
