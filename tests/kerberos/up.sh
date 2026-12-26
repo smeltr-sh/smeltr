@@ -54,8 +54,10 @@ cat > "$KRB5_CONFIG" <<EOF
     dns_lookup_kdc = false
     rdns = false
     # The service principal names $HOST exactly; a resolver that canonicalizes
-    # it to something else must not change what the client asks for.
+    # it to something else must not change what the client asks for. Nor may
+    # the machine's DNS search domain, which krb5 adds to a name with no dot.
     dns_canonicalize_hostname = false
+    qualify_shortname = ""
     # The KDC is on loopback with no UDP fragmentation to worry about, and
     # TCP gives a clearer failure than a silent UDP timeout.
     udp_preference_limit = 1
