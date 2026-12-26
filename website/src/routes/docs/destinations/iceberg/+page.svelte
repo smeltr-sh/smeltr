@@ -454,7 +454,9 @@
     </li>
     <li>
       Compaction leaves full-size files that are not in the current order as they are until more
-      than 5% of their rows are deleted. With one sort column, you can sort them by rewriting them
+      than 5% of their rows are deleted. If you change a sort order of two or more columns to
+      another one of two or more, compaction also sorts the full-size files of each sorted file
+      cluster that it merges. With one sort column, you can sort full-size files by rewriting them
       with your query engine.
     </li>
   </ul>
