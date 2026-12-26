@@ -1437,7 +1437,7 @@ mod tests {
     fn held_rows_take_the_total_first() {
         let held_rows = || held_report("s1", "w2", "refused");
         let other_rows = || progress_report("s1", "w1", &["a", "b"]);
-        for reports in [[held_rows(), other_rows()], [other_rows(), held_rows()]] {
+        for (first, reports) in [("w2", [held_rows(), other_rows()]), ("w1", [other_rows(), held_rows()])] {
             let captures = opened(
                 CaptureRequest {
                     max_matches: Some(2),
@@ -1451,13 +1451,17 @@ mod tests {
             }
 
             for report in reports {
-                assert!(!captures.status("s1").unwrap().done, "a worker has not reported");
+                assert!(
+                    !captures.status("s1").unwrap().done,
+                    "{first} first: a worker has not reported"
+                );
                 captures.record(report);
             }
-            assert!(captures.status("s1").unwrap().done);
+            assert!(captures.status("s1").unwrap().done, "{first} first");
             assert_eq!(
                 held(&captures.batches("s1").unwrap()),
-                vec![("w2", "refused"), ("w1", "a")]
+                vec![("w2", "refused"), ("w1", "a")],
+                "{first} first"
             );
         }
     }
