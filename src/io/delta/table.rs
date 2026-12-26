@@ -3905,9 +3905,11 @@ mod tests {
             ..table.log().objects().clone()
         };
         maintainer.log = Log::new(objects, "tbl");
+        let memory = crate::memory_bank::ample();
+        // The checksum files are written now, so the next create is the compaction's commit.
+        maintainer.maintain(Maintenance::EveryMinute, &memory);
         table.take_next(&[json!({"commitInfo": {}})]);
 
-        let memory = crate::memory_bank::ample();
         let said = crate::logs::said(|| maintainer.maintain(Maintenance::Daily, &memory));
 
         let error = "commit did not land within 1ns: other writer commits interrupted the write 1 time";

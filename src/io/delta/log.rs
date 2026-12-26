@@ -933,7 +933,7 @@ pub(crate) fn each_sidecar(log: &Log, mut each: impl FnMut(Sidecar) -> Result<()
     Ok(())
 }
 
-/// What reading a checkpoint or a commit gathers.
+/// What the actions of a checkpoint or a commit add up to.
 #[derive(Default)]
 pub(super) struct State {
     protocol: Option<Protocol>,
