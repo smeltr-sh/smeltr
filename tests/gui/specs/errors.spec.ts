@@ -456,3 +456,44 @@ for (const [page, read, empty] of [
     await expect(admin.getByText('Loading…')).toBeHidden();
     await expect(admin.getByText(empty)).toBeHidden();
   });
+
+test('workers stay listed when the enrollment codes are refused', async ({
+  admin,
+  api,
+  fleet,
+  leader,
+}) => {
+  await fleet.startWorker(leader, api, 'default', 'w-stays');
+  await expect.poll(async () => (await api.get('/api/workers')).workers).toHaveLength(1);
+  await admin.route('**/api/enrollment-codes', (r) =>
+    r.fulfill({
+      status: 500,
+      json: { ok: false, errors: [{ message: 'the store could not be read' }] },
+    }),
+  );
+
+  await goto(admin, leader, '#/admin');
+  await expect(errorBar(admin)).toContainText('the store could not be read');
+  await expect(admin.getByRole('row').filter({ hasText: 'w-stays' })).toBeVisible();
+});
+
+test("a change's Tests tab says why its tests could not be listed", async ({
+  admin,
+  api,
+  leader,
+}) => {
+  await api.put('/api/areas/shared/lookups?branch=work', [
+    { id: 'colors', type: 'inline', headers: ['key', 'value'], rows: [['red', '1']] },
+  ]);
+  await api.openChange('work', 'Add the colors table');
+  await admin.route('**/api/branches/work/tests', (r) =>
+    r.fulfill({
+      status: 500,
+      json: { ok: false, errors: [{ message: 'the store could not be read' }] },
+    }),
+  );
+
+  await goto(admin, leader, '#/changes/review/work');
+  await admin.getByRole('tab', { name: /^Tests/ }).click();
+  await expect(admin.locator('.card-body')).toContainText('the store could not be read');
+});

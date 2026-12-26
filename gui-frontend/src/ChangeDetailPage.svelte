@@ -21,6 +21,7 @@
     listTests,
     branchSchemaFindings,
     runTests,
+    errorMessage,
     errorText,
     scopedKey,
     SAVED_EVENT,
@@ -261,7 +262,7 @@
       testResults = runRes.results;
       testSummaryByKey = new Map(listRes.tests.map((t) => [scopedKey(t.area, t.id), t]));
     } catch (e) {
-      testsError = unreported(e);
+      testsError = errorMessage(e);
     } finally {
       testsLoading = false;
     }

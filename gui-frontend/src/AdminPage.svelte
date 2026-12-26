@@ -95,12 +95,11 @@
     loading = true;
     loadFailed = false;
     try {
-      const [roster, outstanding, settings] = await Promise.all([
-        readRoster(),
+      const [, outstanding, settings] = await Promise.all([
+        readRoster().then(adoptRoster),
         listEnrollmentCodes(),
         getWorkerSettings(),
       ]);
-      adoptRoster(roster);
       codes = outstanding.codes;
       if (settings.settings) forgetForm.adopt(settings.settings);
     } catch (e) {
@@ -690,6 +689,8 @@
       <InlineError message={workerError} />
       {#if loading}
         <p>Loading…</p>
+      {:else if loadFailed && workerRows.length === 0}
+        <!-- The error bar says why. -->
       {:else if workerRows.length === 0}
         <p>No worker has ever enrolled.</p>
       {:else}
