@@ -722,7 +722,8 @@ impl<'a, K: Fn(&RecordBatch) -> Result<Option<BooleanArray>, String>> MergedClus
         Ok(())
     }
 
-    /// Opens the file at index `at` among those not yet read to the end, and starts to fetch its first row group.
+    /// Opens the file at index `at` among those not yet read to the end, and starts to fetch its first row group. If the
+    /// file cannot be opened, the merge fails here, before it comes to the file.
     fn open_ahead(&mut self, at: usize, rewrite: &Rewrite<'a>) -> Result<(), String> {
         if let Some((input, kept)) = self.files.get(at) {
             let reading = rewrite.reading(input, kept, MERGED_ROWS);
