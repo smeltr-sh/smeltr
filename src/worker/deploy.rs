@@ -731,28 +731,15 @@ pub(crate) fn deploy(
     for d in &destinations {
         ceilings.extend(memory::reserve_parts(d, fit.batch_bytes));
     }
-    // The reserves are counted above, each its destination's.
-    if fit.egress > 0 {
-        ceilings.push(memory::Part::worker(
-            "destination shared memory",
-            "destination shared memory",
-            fit.egress,
-        ));
-    }
-    if maintenance_bytes > 0 {
-        ceilings.push(memory::Part::worker(
-            "table maintenance",
-            "table maintenance",
-            maintenance_bytes,
-        ));
-    }
-    // The reserves are counted above, each its source's.
-    if fit.sources > 0 {
-        ceilings.push(memory::Part::worker(
-            "source shared memory",
-            "source shared memory",
-            fit.sources,
-        ));
+    // What sources and destinations share is counted without their reserves, which are counted above.
+    for (part, bytes) in [
+        ("destination shared memory", fit.egress),
+        ("table maintenance", maintenance_bytes),
+        ("source shared memory", fit.sources),
+    ] {
+        if bytes > 0 {
+            ceilings.push(memory::Part::worker(part, part, bytes));
+        }
     }
     registry_gauge(
         registry,
