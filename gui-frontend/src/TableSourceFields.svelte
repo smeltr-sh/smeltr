@@ -105,7 +105,8 @@
   <Field field="rewrittenFiles" label="rewritten files">
     {#snippet help()}
       {#if source.type === 'delta'}
-        This setting applies only when row tracking is off for the table.
+        This setting applies only when row tracking is off for the table and the commit has no
+        change data files.
       {:else}
         This setting applies only when the table's format version is below 3.
       {/if}
@@ -121,8 +122,8 @@
           it are missed.
         </li>
       </ul>
-      {#if source.type === 'delta'}When row tracking is on{:else}From format version 3{/if}, the
-      source sends only the rows that the commit changed or added.
+      {#if source.type === 'delta'}When row tracking is on or the commit has change data files{:else}Starting
+        with format version 3{/if}, the source sends only the rows that the commit changed or added.
     {/snippet}
     <select
       bind:value={

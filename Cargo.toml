@@ -220,7 +220,8 @@ aws-lc-rs = { version = "1.20", features = ["fips"] }
 # password is not. The PHC string it writes carries its own parameters, so a stored
 # hash stays verifiable after the work factor moves.
 argon2 = "0.6.0"
-# `md5`, a built-in function: a record's fingerprint, never a security check. AWS-LC's Rust API offers no MD5.
+# MD5, for the `md5` built-in function and the checksum in a Delta table's `_last_checkpoint`, never for a security
+# check. AWS-LC's Rust API offers no MD5.
 md-5 = "0.11.0"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["registry", "std"] }

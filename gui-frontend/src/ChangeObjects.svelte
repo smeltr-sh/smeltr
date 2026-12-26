@@ -9,6 +9,7 @@
   import StateMark from './StateMark.svelte';
   import InlineError from './InlineError.svelte';
   import { reported } from './errors.svelte';
+  import { Latest } from './latest.svelte';
   import {
     SHARED_SCOPE,
     commitDiff,
@@ -145,9 +146,7 @@
   let scopes = $derived([...new Set(branch.touches.map(scopeOf))].sort());
 
   let changes = $state<ObjectChange[]>([]);
-  let loading = $state(true);
-  let loadFailed = $state(false);
-  let loads = 0;
+  const load = new Latest();
 
   async function sideAt(scope: string, at: string) {
     const res = await configAt(branch.name, scope, at);
@@ -233,46 +232,41 @@
     );
   }
 
-  async function loadObjects(from: string, to: string) {
-    const mine = ++loads;
-    loading = true;
-    loadFailed = false;
-    try {
-      const [sides, changed] = await Promise.all([
-        Promise.all(
-          scopes.map(async (scope) => {
-            const [before, after, shared] = await Promise.all([
-              sideAt(scope, from),
-              sideAt(scope, to),
-              sharedOf(scope, from, to),
-            ]);
-            return { scope, before, after, shared };
-          }),
-        ),
-        filesChanged(from, to),
-      ]);
-      const pairs = await Promise.all(
-        sides.map(async (p) => ({
-          ...p,
-          manifest: changed.get(`${prefixOf(p.scope)}system.json`),
-          files: await filesOf(p.scope, changed, from, to),
-          lookups: lookupsOf(p.scope, changed),
-          unreadable: {
-            before: await unreadableOf(p.scope, from),
-            after: await unreadableOf(p.scope, to),
-          },
-        })),
-      );
-      if (mine !== loads) return;
-      changes = objectChanges(pairs);
-      if (span.whole) onobjects(changes);
-    } catch (e) {
-      if (mine !== loads) return;
-      loadFailed = true;
-      reported(e);
-    } finally {
-      if (mine === loads) loading = false;
-    }
+  function loadObjects(from: string, to: string) {
+    return load.ask(
+      async () => {
+        const [sides, changed] = await Promise.all([
+          Promise.all(
+            scopes.map(async (scope) => {
+              const [before, after, shared] = await Promise.all([
+                sideAt(scope, from),
+                sideAt(scope, to),
+                sharedOf(scope, from, to),
+              ]);
+              return { scope, before, after, shared };
+            }),
+          ),
+          filesChanged(from, to),
+        ]);
+        return Promise.all(
+          sides.map(async (p) => ({
+            ...p,
+            manifest: changed.get(`${prefixOf(p.scope)}system.json`),
+            files: await filesOf(p.scope, changed, from, to),
+            lookups: lookupsOf(p.scope, changed),
+            unreadable: {
+              before: await unreadableOf(p.scope, from),
+              after: await unreadableOf(p.scope, to),
+            },
+          })),
+        );
+      },
+      (pairs) => {
+        changes = objectChanges(pairs);
+        if (span.whole) onobjects(changes);
+      },
+      reported,
+    );
   }
 
   $effect(() => {
@@ -443,7 +437,7 @@
     await ontimeline();
   }
 
-  let away = $derived(view === 'objects' && !loading ? elsewhere(threads, changes) : []);
+  let away = $derived(view === 'objects' && !load.running ? elsewhere(threads, changes) : []);
 </script>
 
 {#snippet commentButton(c: SectionChange, name: string, step?: string)}
@@ -692,7 +686,7 @@
       ]}
       bind:value={view}
     />
-    {#if view === 'objects' && !loading && !loadFailed}
+    {#if view === 'objects' && !load.running && !load.error}
       <span class="dim note">{count(changes.length, 'object')}</span>
     {/if}
     <select class="saves" aria-label="Saves" bind:value={range}>
@@ -730,10 +724,10 @@
       {threads}
       onchanged={ontimeline}
     />
-  {:else if loadFailed}
-    <!-- The error bar says why. -->
-  {:else if loading}
+  {:else if load.running}
     <p class="dim">Loading&hellip;</p>
+  {:else if load.error}
+    <!-- The error bar says why. -->
   {:else if changes.length === 0}
     <p class="dim">No objects changed.</p>
   {:else}

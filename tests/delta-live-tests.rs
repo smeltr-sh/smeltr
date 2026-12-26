@@ -554,7 +554,7 @@ fn live_rows_naming_unity_catalog_tables_are_each_written_to_their_own() {
 
 /// Another writer's changes, as a source that reads the table meanwhile sends them. Without row tracking, an update
 /// that rewrites a file sends its other rows again, or with `skip` nothing; one that marks rows deleted sends the new
-/// rows only. A delete and a compaction send nothing.
+/// rows only, and so does one that writes change data files. A delete and a compaction send nothing.
 #[test]
 fn live_a_source_sends_what_trino_changes_in_a_table() {
     use crate::harness::table_source;
@@ -569,17 +569,23 @@ fn live_a_source_sends_what_trino_changes_in_a_table() {
     // Trino stores it in milliseconds with no zone. The same in microseconds since the epoch.
     const AT: &str = "timestamp '2026-01-05 09:30:00.250 UTC'";
     const AT_MICROS: i64 = 1_767_605_400_250_000;
-    for (vectors, mapping, rewritten, updated) in [
-        (true, "name", "read", vec![2]),
-        (false, "none", "read", vec![1, 2, 3]),
-        (false, "id", "skip", vec![]),
+    for (vectors, mapping, change_data, rewritten, updated) in [
+        (true, "name", false, "read", vec![2]),
+        (false, "none", false, "read", vec![1, 2, 3]),
+        (false, "id", false, "skip", vec![]),
+        (false, "none", true, "read", vec![2]),
+        (false, "id", true, "skip", vec![2]),
     ] {
-        let case = format!("deletion vectors {vectors}, column mapping {mapping}, rewritten files {rewritten}");
+        let case = format!(
+            "deletion vectors {vectors}, column mapping {mapping}, change data feed {change_data}, rewritten files \
+             {rewritten}"
+        );
         let table = unique("changed");
         query(&format!(
             "CREATE TABLE delta.source.{table} (id bigint, host varchar, n integer, at timestamp(3) with time zone) WITH (\
              location = 's3://{BUCKET}/{table}', partitioned_by = ARRAY['host'], \
-             deletion_vectors_enabled = {vectors}, column_mapping_mode = '{mapping}', checkpoint_interval = 1)"
+             deletion_vectors_enabled = {vectors}, column_mapping_mode = '{mapping}', \
+             change_data_feed_enabled = {change_data}, checkpoint_interval = 1)"
         ));
         query(&format!(
             "INSERT INTO delta.source.{table} VALUES (1, 'a', 10, {AT}), (2, 'a', 20, {AT}), (3, 'a', 30, {AT}), \
