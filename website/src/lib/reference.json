@@ -350,7 +350,7 @@
         "`!`, `&&` and `||` read null as false and always return a boolean. For example, `!null` is `true`, `true && null` is `false`, and `false || null` is `false`. Non-null operands must be booleans; numbers and strings are not converted to true or false.",
         "`??` tests null and nothing else, so `0` and `\"\"` pass through: `\"\" ?? \"fallback\"` is `\"\"`. It binds looser than `&&` and `||`, so `a ?? b && c` is `a ?? (b && c)`.",
         "Every branch must compile. Branches whose types do not meet, such as a `str` and an `i64`, give a `variant`.",
-        "A `variant`, a value read from an open object `{...}` or made from one, has a type only per row. `== null`, `!= null`, `isNull` and `??` compile on it, and so does a read by a `str` or `i64` key, as `v.k`, `v[k]` or `v[0]`. A read gives a `variant`, null where the row's value holds nothing; a negative index counts from the end. You can put a `variant` in a name, an object or an array, or pass it to a function you write, unless a type you declared there does not allow it. Any other operator or condition needs a type first, as in `n: i64 = v`. So does a built-in function that reads the value, such as `length`. A ternary whose branches are a `variant` and another type is a `variant`: each row keeps the value of the branch it took.",
+        "A `variant`, a value read from an open object `{...}` or made from one, has a type only per row. `== null`, `!= null`, `isNull`, `typeOf` and `??` compile on it, and so does a read by a `str` or `i64` key, as `v.k`, `v[k]` or `v[0]`. A read gives a `variant`, null where the row's value holds nothing; a negative index counts from the end. You can put a `variant` in a name, an object or an array, or pass it to a function you write, unless a type you declared there does not allow it. Any other operator or condition needs a type first, as in `n: i64 = v`. So does a built-in function that reads the value, such as `length`. A ternary whose branches are a `variant` and another type is a `variant`: each row keeps the value of the branch it took.",
         "Null and an empty array are different. A conditional array value that selects null stays null: `== null` is true and `??` uses its fallback. The length of a null array is null; `length([])` is `0`."
       ],
       "functions": [
@@ -381,6 +381,39 @@
           ],
           "notes": [
             "A declared field a record lacks reads as null, so `isNull(user.id)` is how you test for absence."
+          ]
+        },
+        {
+          "name": "typeOf",
+          "signature": "value.typeOf()",
+          "summary": "The name of the value's type: `\"bool\"`, `\"i64\"`, `\"f64\"`, `\"str\"`, `\"bytes\"`, `\"datetime\"`, `\"duration\"`, `\"array\"`, `\"object\"` or `\"null\"`.",
+          "examples": [
+            {
+              "given": ["p = json(\"{\\\"port\\\": 443}\")"],
+              "expr": "p.port.typeOf()",
+              "result": "\"i64\""
+            },
+            {
+              "given": ["p = json(\"{\\\"port\\\": 443}\")"],
+              "expr": "p.host.typeOf()",
+              "note": "a missing field is null",
+              "result": "\"null\""
+            },
+            {
+              "expr": "[1, 2].typeOf()",
+              "note": "an array is `\"array\"`, whatever its elements are",
+              "result": "\"array\""
+            },
+            {
+              "expr": "typeOf(\"smeltr\")",
+              "note": "the same call, written as a function",
+              "result": "\"str\""
+            }
+          ],
+          "notes": [
+            "Use `typeOf` to handle each type a `variant` can have. To use the value, first convert it to that type: `if (typeOf(v) == \"array\") { items: array<str> = v; }`.",
+            "A whole number and a fraction have different types, so check for both `\"i64\"` and `\"f64\"` to handle every number.",
+            "An object is null if it has no fields or all its fields are null, so `typeOf` gives `\"null\"` for it."
           ]
         },
         {

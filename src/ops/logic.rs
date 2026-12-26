@@ -9,6 +9,7 @@ use crate::core::bits;
 use crate::core::buffer::BufferPool;
 use crate::core::column::{Column, DataType, Scalar, SealedRows, StrBuilder, VarType};
 use crate::core::ctx::Ctx;
+use crate::core::variant;
 
 /// A Bool column's `(values, validity)` words; an unbound operand reads as all-null (`zero` for both).
 fn bool_words<'a>(c: &'a Column, zero: &'a [u64]) -> (&'a [u64], &'a [u64]) {
@@ -462,6 +463,30 @@ pub fn is_null(ctx: &mut Ctx, ins: &[&Column]) -> Column {
         o.validity.set_all_valid();
     }
     out
+}
+
+/// `typeOf(x)`: the name of each row's type, which a variant's value carries and any other column's type gives. `null` on
+/// a null row, so it is never null itself.
+pub fn type_of(ctx: &mut Ctx, ins: &[&Column]) -> Column {
+    let (col, len) = (ins[0], ins[0].len());
+    let mut held = vec![0u64; bits::words_for(len)];
+    rows_with_a_value(col, len, &mut held);
+    let column_type = match col.data_type() {
+        DataType::Array(_) => "array".to_string(),
+        DataType::Struct(..) => "object".to_string(),
+        ty => ty.to_string(),
+    };
+    let variants = col.variant().ok();
+    let mut b = StrBuilder::new(ctx.pool, VarType::Str, len);
+    b.reserve(ctx.pool, len * "datetime".len());
+    for row in 0..len {
+        b.push_text(match &variants {
+            _ if !bits::get_row(&held, row) => "null",
+            Some(v) => variant::read(v.get(row)).type_name(),
+            None => &column_type,
+        });
+    }
+    b.finish()
 }
 
 #[cfg(test)]

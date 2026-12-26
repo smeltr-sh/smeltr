@@ -585,11 +585,17 @@ of any type, a `datetime`, a `duration` and `bytes` among them, and a value of
 any other type widens to a variant wherever a variant goes: in a name, a
 parameter, a key or an `array<variant>`. A variant is assigned, renamed,
 copied, spread, put in an array, given to a function that does not read it,
-returned from a function, encoded and tested for null, and a path read under it
-is a variant too. Every other use is a compile error that names the type to
-give it, `name: type = name`, which converts it by the table above. Neither a
-struct nor a variant exists where the data has no object: a path read under a
-scalar is a compile error, since the type has no such path.
+returned from a function, encoded, tested for null and given to `typeOf`, and a
+path read under it is a variant too. Every other use is a compile error that
+names the type to give it, `name: type = name`, which converts it by the table
+above. Neither a struct nor a variant exists where the data has no object: a
+path read under a scalar is a compile error, since the type has no such path.
+
+`typeOf(x)` takes a value of any type and gives the name of its type as a
+`str`: `bool`, `i64`, `f64`, `str`, `bytes`, `datetime`, `duration`, `array`,
+`object` or `null`. For a variant, it is the type of the value each record
+holds. It is never null itself: a null value, a missing field and an object with
+no value in it each give the text `null`.
 
 ## An object is closed or open
 

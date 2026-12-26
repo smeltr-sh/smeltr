@@ -7,9 +7,9 @@
 //! patterns fit the arguments.
 //!
 //! Calls null-propagate the way operators do: a null argument fits any parameter and types as if it were that
-//! parameter, and a call whose every argument is null is itself null. A variant
-//! argument fits none: `isNull` alone reads one, and `plan::resolve` handles it ahead of the table. `null_safe` names
-//! the functions that answer on null -- `isNull` tests it, `push` keeps it as a position -- and keep their result type.
+//! parameter, and a call whose every argument is null is itself null. A variant argument fits only a parameter that
+//! takes any type. `null_safe` names the functions that answer on null -- `isNull` tests it, `typeOf` names it, `push`
+//! keeps it as a position -- and keep their result type.
 //!
 //! A parameter is declared by kind. `Pattern` is a regex literal, interned at compile time and read off the IR by
 //! `expr::eval`; it never travels as a column, so a row with one has no kernel. A row with no parameters (`now`)
@@ -24,11 +24,11 @@ use crate::ops::{
     webops,
 };
 
-/// What a parameter accepts. `null` fits every pattern; `Variant` fits `Element` alone. An `I64` fits where an
+/// What a parameter accepts. `null` fits every pattern; `Variant` fits `Any` and `Element` alone. An `I64` fits where an
 /// `F64` does, and `plan::resolve` widens it.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum Param {
-    /// Anything, nested types included.
+    /// Anything, nested types and a variant included.
     Any,
     /// `Str` or `Bytes`: what a kernel reads as bytes, whatever they mean.
     Data,
@@ -75,7 +75,7 @@ impl Param {
         };
         let d = match t {
             DataType::Null => return true,
-            DataType::Variant => return self == Param::Element,
+            DataType::Variant => return matches!(self, Param::Any | Param::Element),
             d => d,
         };
         match self {
@@ -404,12 +404,13 @@ fn some(k: OpKernel) -> Option<OpKernel> {
 }
 
 stdfuncs! {
-    null_safe: [IsNull, Push, Insert];
+    null_safe: [IsNull, TypeOf, Push, Insert];
     // `communityId` reads an unbound port: only TCP, UDP and SCTP need one.
-    reads_unbound: [IsNull, Push, Insert, CommunityId];
+    reads_unbound: [IsNull, TypeOf, Push, Insert, CommunityId];
     variadic: [Push, Insert, Concat, Min, Max, InCidr];
 
     IsNull      "isNull"      = some(logic::is_null);          [Any] => (Bool);
+    TypeOf      "typeOf"      = some(logic::type_of);          [Any] => (Str);
     Length      "length"      = some(length_any);              [Sized] => (I64);
     ToString    "toString"    = some(|c, i| convert::convert_or_refuse(c, i, convert::to_string));   [Printable] => (Str), [Bytes, Str] => (Str);
     Decode      "decode"      = some(|c, i| convert::convert_or_refuse(c, i, convert::decode));      [Bytes, Str] => (Str);
@@ -532,8 +533,8 @@ impl StdFunc {
     pub(crate) fn takes_constant_at(self, i: usize) -> bool {
         use StdFunc::*;
         match self {
-            Min | Max | Clamp | Concat | Idiv | IsNull | CommunityId | Decode | Encode | FormatTime | ReadInt
-            | ReadFloat | ReadBytes | WriteInt | WriteFloat | ParseFloat | ParseDuration => true,
+            Min | Max | Clamp | Concat | Idiv | IsNull | TypeOf | CommunityId | Decode | Encode | FormatTime
+            | ReadInt | ReadFloat | ReadBytes | WriteInt | WriteFloat | ParseFloat | ParseDuration => true,
             StartsWith | EndsWith | Split | Join | Repeat | At | Insert | Remove | Resize | Duration | CountIn
             | ParseInt | CidrNetwork | ToString | ParseBytes => i == 1,
             Slice | PadStart | PadEnd | ParseTime | Includes | IndexOf | LastIndexOf => i == 1 || i == 2,
