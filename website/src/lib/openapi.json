@@ -29804,7 +29804,7 @@
           },
           "409": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__context",
-            "description": "The agent is still answering. Wait until `running` is false in `GET /api/agent/conversations/{id}`, or stop the agent with `POST /api/agent/conversations/{id}/stop`.\n\nNothing was said since the agent last forgot or summarized the conversation, so there is nothing to forget.\n\nAI agents are off. Turn them on with `PUT /api/settings/agent`."
+            "description": "The agent is still answering. Wait until `running` is false in `GET /api/agent/conversations/{id}`. To make it end sooner, stop the agent with `POST /api/agent/conversations/{id}/stop`.\n\nNothing was said since the agent last forgot or summarized the conversation, so there is nothing to forget.\n\nAI agents are off. Turn them on with `PUT /api/settings/agent`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__context",
@@ -29942,7 +29942,7 @@
           },
           "409": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__messages",
-            "description": "The agent is still answering. Wait until `running` is false in `GET /api/agent/conversations/{id}`, or stop the agent with `POST /api/agent/conversations/{id}/stop`.\n\nAI agents are off. Turn them on with `PUT /api/settings/agent`."
+            "description": "The agent is still answering. Wait until `running` is false in `GET /api/agent/conversations/{id}`. To make it end sooner, stop the agent with `POST /api/agent/conversations/{id}/stop`.\n\nAI agents are off. Turn them on with `PUT /api/settings/agent`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__messages",
