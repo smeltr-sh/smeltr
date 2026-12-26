@@ -428,7 +428,7 @@ test('a sign-out the leader does not answer signs out, and leaves no error behin
 });
 
 test('a test run the leader refuses says why on the Tests page', async ({ admin, leader }) => {
-  await admin.route('**/api/areas/shared/tests/run*', (r) =>
+  await admin.route('**/api/areas/shared/test-runs*', (r) =>
     r.fulfill({
       status: 404,
       json: { ok: false, errors: [{ message: 'there is no branch "work"' }] },
@@ -438,3 +438,21 @@ test('a test run the leader refuses says why on the Tests page', async ({ admin,
   await goto(admin, leader, '#/build/tests');
   await expect(admin.getByText('there is no branch "work"')).toBeVisible();
 });
+
+for (const [page, read, empty] of [
+  ['#/build/tests', '**/api/areas/shared/tests?*', 'No tests locked yet'],
+  ['#/admin/enrollment', '**/api/enrollment-codes', 'No enrollment code is waiting'],
+])
+  test(`a list the leader refuses is not shown as empty on ${page}`, async ({ admin, leader }) => {
+    await admin.route(read, (r) =>
+      r.fulfill({
+        status: 500,
+        json: { ok: false, errors: [{ message: 'the store could not be read' }] },
+      }),
+    );
+
+    await goto(admin, leader, page);
+    await expect(errorBar(admin)).toContainText('the store could not be read');
+    await expect(admin.getByText('Loading…')).toBeHidden();
+    await expect(admin.getByText(empty)).toBeHidden();
+  });

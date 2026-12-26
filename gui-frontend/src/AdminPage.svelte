@@ -80,6 +80,7 @@
   let workerRows: WorkerRow[] = $state([]);
   let codes = $state<EnrollmentCodeDto[]>([]);
   let loading = $state(true);
+  let loadFailed = $state(false);
 
   /** The groups, the workers and their threads: what a worker's state is drawn from. */
   const readRoster = () => Promise.all([listWorkerGroups(true), listWorkers()]);
@@ -92,6 +93,7 @@
 
   async function load() {
     loading = true;
+    loadFailed = false;
     try {
       const [roster, outstanding, settings] = await Promise.all([
         readRoster(),
@@ -102,6 +104,7 @@
       codes = outstanding.codes;
       if (settings.settings) forgetForm.adopt(settings.settings);
     } catch (e) {
+      loadFailed = true;
       reported(e);
     } finally {
       loading = false;
@@ -900,6 +903,8 @@
     <section>
       {#if loading}
         <p>Loading…</p>
+      {:else if loadFailed}
+        <!-- The error bar says why. -->
       {:else if codes.length === 0}
         <p>No enrollment code is waiting to be used, and none has brought a worker in.</p>
       {:else}
