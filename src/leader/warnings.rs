@@ -551,8 +551,8 @@ pub(super) fn stale_after_ms(heartbeat_interval: Duration) -> i64 {
     millis(heartbeat_interval * STALE_AFTER_INTERVALS)
 }
 
-/// Whether `thread`'s row is current. The registry keeps a thread's last row after the thread is gone, so a row that
-/// no heartbeat has refreshed in the last `stale_after` milliseconds says nothing about now.
+/// Whether `thread`'s row is current. The registry keeps a silent worker's last rows, so a row that no heartbeat has
+/// replaced in the last `stale_after` milliseconds says nothing about now.
 fn is_current(thread: &ThreadHealth, stale_after: i64) -> bool {
     thread.last_seen_millis_ago as i64 <= stale_after
 }
@@ -600,12 +600,7 @@ fn authority_expiring(snapshot: &[ThreadHealth], credentials: &[WorkerCredential
         .collect();
 
     let notice = millis(AUTHORITY_NOTICE);
-    // The freshest row of each worker, not the soonest expiry it ever reported. The registry never evicts, so a
-    // thread a deployment removed keeps its last row forever, with the authority the worker held before it was
-    // given a new one. Taking the soonest expiry lets that retired row outvote every live one, and the warning it
-    // raises can never be cleared by the worker it names. A worker whose freshest row names no expiry says nothing
-    // about the authority it holds.
-    let soonest: BTreeMap<&str, (i64, Option<String>)> = freshest_per_worker(snapshot)
+    let soonest: BTreeMap<&str, (i64, Option<String>)> = row_per_worker(snapshot)
         .into_iter()
         .filter(|(worker_id, _)| !revoked.contains(worker_id))
         .filter_map(|(worker_id, t)| {
@@ -1098,7 +1093,7 @@ fn source_texts<'a>(
 /// other: a reader whose block keeps records, or an egress thread that keeps rows its destination refused, by a report
 /// no older than `within`. A capture waits for each to report before its total ends it.
 ///
-/// The registry keeps a thread's last report after the thread is gone, so an older one says nothing of now.
+/// The registry keeps a silent worker's last reports, so an old report says nothing about now.
 ///
 /// A source blocked on a destination holds nothing a capture of the source sees: its rows wait at the destination.
 pub fn holding_for_capture(
@@ -1149,11 +1144,9 @@ fn failing_sources(snapshot: &[ThreadHealth], stale_after: i64) -> HashMap<(Stri
 /// text facts above, this gauge is reported every heartbeat whether healthy or not, so the set is built from its
 /// value rather than its mere presence -- a destination that has recovered reports 1.0 and simply leaves the set.
 ///
-/// Threads past `stale_after` are excluded, the same bound [`running_deployments`] applies: the registry never
-/// evicts a thread's row, so a worker that redeploys without this destination, moves groups, or simply stops --
-/// distinct from `worker_silent`, which is about the *worker* -- leaves its last-reported 0.0 behind forever.
-/// Without this, that frozen row would keep raising the warning and keep its fact-clock entry alive past the last
-/// heartbeat that could possibly still mean it.
+/// Threads past `stale_after` are excluded, the same bound [`running_deployments`] applies: the registry keeps a
+/// silent worker's last rows, and a 0.0 in one would keep raising the warning, and keep its fact-clock entry alive,
+/// past the last heartbeat that could still mean it.
 ///
 /// `report.kind` must still say `Egress`: unlike the text facts above, this gauge lives in the metrics registry,
 /// and `worker::report::thread_reports` carries a registry's owed samples forward under their last thread id even once
@@ -1271,9 +1264,9 @@ fn spread_clause(reporting: usize, running: usize) -> String {
 }
 
 /// Every worker heartbeating for a group the deployed commit holds no subtree for, keyed by worker id, with the group
-/// that worker's freshest row reports.
+/// that worker reports.
 fn groups_not_deployed(snapshot: &[ThreadHealth], deployed_groups: &HashSet<String>) -> HashMap<String, String> {
-    freshest_per_worker(snapshot)
+    row_per_worker(snapshot)
         .into_iter()
         .filter(|(_, t)| !deployed_groups.contains(&t.report.group_id))
         .map(|(worker_id, t)| (worker_id.to_string(), t.report.group_id.clone()))
@@ -1340,15 +1333,11 @@ fn fails_tests_key(scope: &str, test: &str) -> FactKey {
     FactKey::new(Fact::TestFailing, scoped_subject(scope, test))
 }
 
-/// The fact of each worker not running the commit its supervisor named, read from that worker's freshest row. It
-/// holds from the first beat that names the commit, so its warning is dated from when the deployment started, and is
-/// raised only once the deployment started [`NOT_DEPLOYING_AFTER_MS`] ago.
-///
-/// The registry keeps the last row for every thread id a worker has ever reported, and a deployment that removes
-/// a thread leaves its row behind saying whatever was true when it stopped reporting. Reading every row would let
-/// one of those keep this fact alive after the worker itself had caught up, so only the newest speaks.
+/// The fact of each worker not running the commit its supervisor named. It holds from the first beat that names the
+/// commit, so its warning is dated from when the deployment started, and is raised only once the deployment started
+/// [`NOT_DEPLOYING_AFTER_MS`] ago.
 pub(crate) fn not_deploying_facts(snapshot: &[ThreadHealth]) -> impl Iterator<Item = FactKey> + '_ {
-    freshest_per_worker(snapshot)
+    row_per_worker(snapshot)
         .into_iter()
         .filter(|(_, t)| t.stopped_at_millis.is_none())
         .filter_map(|(worker_id, t)| {
@@ -1369,21 +1358,9 @@ pub(crate) fn not_deploying_key(worker_id: &str, desired: &str) -> FactKey {
     )
 }
 
-/// One row per worker: the one from its most recent heartbeat. Every thread of a worker reports in the same
-/// request, so the smallest age is that request, and rows older than it belong to threads that have gone.
-fn freshest_per_worker(snapshot: &[ThreadHealth]) -> BTreeMap<&str, &ThreadHealth> {
-    let mut newest: BTreeMap<&str, &ThreadHealth> = BTreeMap::new();
-    for t in snapshot {
-        newest
-            .entry(t.worker_id.as_str())
-            .and_modify(|held| {
-                if t.last_seen_millis_ago < held.last_seen_millis_ago {
-                    *held = t;
-                }
-            })
-            .or_insert(t);
-    }
-    newest
+/// One row of each worker. What a heartbeat says of the worker itself is on every row it leaves, so any of them does.
+fn row_per_worker(snapshot: &[ThreadHealth]) -> BTreeMap<&str, &ThreadHealth> {
+    snapshot.iter().map(|t| (t.worker_id.as_str(), t)).collect()
 }
 
 /// Every worker whose last heartbeat names a build the leader's is not compatible with (`version::compatible`). The
@@ -1394,7 +1371,7 @@ fn workers_on_another_build(
     leader_commit: &str,
     leader_release: Option<&str>,
 ) -> Vec<Warning> {
-    freshest_per_worker(snapshot)
+    row_per_worker(snapshot)
         .into_iter()
         .filter(|(_, t)| t.stopped_at_millis.is_none())
         .filter(|(_, t)| {
@@ -1425,7 +1402,7 @@ fn workers_on_another_release(
     let Some(leader_release) = leader_release else {
         return Vec::new();
     };
-    freshest_per_worker(snapshot)
+    row_per_worker(snapshot)
         .into_iter()
         .filter(|(_, t)| t.stopped_at_millis.is_none())
         .filter_map(|(worker_id, t)| {
@@ -1455,7 +1432,7 @@ const MEMORY_HIGH_PERCENT: u64 = 90;
 /// reading too old to act on -- [`worker_silent`] says what is wrong with that one.
 fn workers_memory_high(snapshot: &[ThreadHealth], heartbeat_interval: Duration) -> Vec<Warning> {
     let stale_after = stale_after_ms(heartbeat_interval);
-    freshest_per_worker(snapshot)
+    row_per_worker(snapshot)
         .into_iter()
         .filter(|(_, t)| t.stopped_at_millis.is_none() && is_current(t, stale_after))
         .filter_map(|(worker_id, t)| {
@@ -1504,7 +1481,7 @@ fn worker_silent(
         .map(|c| c.worker_id.as_str())
         .collect();
 
-    freshest_per_worker(snapshot)
+    row_per_worker(snapshot)
         .into_iter()
         .filter(|(worker_id, t)| {
             WorkerStatus::of(
@@ -2543,7 +2520,7 @@ fn fold_logged_details(out: &mut [Warning], logged: &[Logged]) {
 ///
 /// This is what tells a worker that refused a commit from one that is simply up to date. Before a worker said what
 /// it was looking for, the two read identically.
-/// One worker's side of the mismatch, read from its freshest row.
+/// One worker's side of the mismatch, read from its latest heartbeat.
 struct BehindTarget<'a> {
     desired: &'a str,
     /// What it is running instead, which is nothing at all for a worker whose first deployment never ran.
@@ -2557,10 +2534,7 @@ fn worker_not_deploying_its_target(
     starts: &HashMap<FactKey, i64>,
     now_ms: i64,
 ) -> Vec<Warning> {
-    // The group comes from the same row the rest of this does. A worker keeps its rows for every thread id it has
-    // ever reported, so one that restarted into another group still has rows naming the old one, and reading the
-    // group from all of them would file the failure under whichever the snapshot happened to hold last.
-    let behind: BTreeMap<&str, BehindTarget<'_>> = freshest_per_worker(snapshot)
+    let behind: BTreeMap<&str, BehindTarget<'_>> = row_per_worker(snapshot)
         .into_iter()
         .filter(|(_, t)| t.stopped_at_millis.is_none())
         .filter_map(|(worker_id, t)| {
@@ -3533,6 +3507,8 @@ mod tests {
 
     use super::*;
     use crate::heartbeat::{MetricSampleDto, ThreadHeartbeat, ThreadKind};
+    use crate::leader::registry::{Registry, WorkerFacts};
+    use crate::leader::series::Window;
 
     const NOW: i64 = 1_000_000_000;
 
@@ -4439,45 +4415,6 @@ mod tests {
         assert!(said[0].message.contains("has expired"), "{}", said[0].message);
     }
 
-    /// The registry never evicts, so a thread a deployment removed keeps reporting the authority that worker held
-    /// before it was re-provisioned. A warning drawn from it could never be cleared.
-    #[test]
-    fn a_retired_thread_does_not_outvote_what_a_worker_says_now() {
-        let stale = ThreadHealth {
-            authority_expires_millis: Some(NOW + DAY),
-            last_seen_millis_ago: 900_000,
-            ..thread_health("w1", "retired", 900_000, vec![])
-        };
-        let live = ThreadHealth {
-            authority_expires_millis: Some(NOW + 400 * DAY),
-            last_seen_millis_ago: 200,
-            ..thread_health("w1", "running", 200, vec![])
-        };
-        assert!(
-            authority_expiring(&[stale, live], &[], NOW).is_empty(),
-            "the retired thread's old authority raised a warning the worker cannot clear"
-        );
-    }
-
-    /// The same retired thread against a worker that now reports no authority at all -- one moved onto plain HTTP,
-    /// or behind a proxy. Its live silence is the most recent thing it has said, and has to win.
-    #[test]
-    fn a_retired_thread_does_not_outvote_a_worker_that_now_reports_none() {
-        let stale = ThreadHealth {
-            authority_expires_millis: Some(NOW + DAY),
-            last_seen_millis_ago: 900_000,
-            ..thread_health("w1", "retired", 900_000, vec![])
-        };
-        let live = ThreadHealth {
-            last_seen_millis_ago: 200,
-            ..thread_health("w1", "running", 200, vec![])
-        };
-        assert!(
-            authority_expiring(&[stale, live], &[], NOW).is_empty(),
-            "a retired thread's old authority raised a warning the worker no longer reports on"
-        );
-    }
-
     /// A decommissioned worker can never heartbeat again, so nothing would ever clear this.
     #[test]
     fn a_revoked_worker_is_not_told_to_update_its_authority() {
@@ -4616,6 +4553,35 @@ mod tests {
                 high: 5000.0,
             },
         )
+    }
+
+    /// Threads are numbered by position, so a deploy that removes one of two sources leaves the other to `reader-0`.
+    /// The row that `reader-1` left must not count as a silent worker, because that hides the source's
+    /// warning.
+    #[test]
+    fn a_source_moved_to_another_thread_still_warns_below_its_normal() {
+        let dir = std::env::temp_dir().join(format!("smeltr-moved-source-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("registry.db");
+        let beat = |threads: &[(&str, &str)], at: i64| {
+            let reports = threads
+                .iter()
+                .map(|(thread_id, source)| thread_health("w1", thread_id, 0, vec![rows_metric(source)]).report)
+                .collect();
+            let registry = Registry::open(&path).unwrap();
+            registry
+                .record_heartbeat("w1", reports, WorkerFacts::default(), Window::default(), at)
+                .unwrap();
+            registry.snapshot()
+        };
+        let now = now_millis();
+        beat(&[("reader-0", "removed"), ("reader-1", "orders")], now - 60_000);
+        let snapshot = beat(&[("reader-0", "orders")], now);
+
+        let raised = outside(&[reading_of("orders", 10.0)], &snapshot);
+        let conditions: Vec<Condition> = raised.into_iter().map(|(condition, _)| condition).collect();
+        assert_eq!(conditions, [Condition::SourceRowsBelow]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// `rows` in the last 30 minutes, and in each of the readings before it, against `band`.
@@ -5943,9 +5909,9 @@ mod tests {
         );
     }
 
-    /// Each status from the worker's freshest thread, revoked before all of them.
+    /// Each status that a row of the worker gives. Revoked wins over all of them.
     #[test]
-    fn a_worker_stands_where_its_freshest_thread_puts_it() {
+    fn a_worker_stands_where_its_latest_heartbeat_puts_it() {
         let status = |revoked, t: Option<&ThreadHealth>| WorkerStatus::of(revoked, t, INTERVAL * STALE_AFTER_INTERVALS);
         let fresh = thread_health("w1", "t0", 500, vec![]);
         let quiet = thread_health("w1", "t0", stale_after_ms(INTERVAL) as u64 + 1, vec![]);
@@ -6485,10 +6451,9 @@ mod tests {
         );
     }
 
-    /// The registry never evicts: a thread that stops heartbeating (moved groups, redeployed without this
-    /// destination, or simply stopped) leaves its last-reported 0.0 behind forever. Past `stale_after` that row is
-    /// not this worker's current say, the same bound `running_deployments` applies -- without it, a warning would
-    /// outlive every worker that could ever clear it.
+    /// The registry keeps a silent worker's last rows, with any 0.0 in them. Past `stale_after` they say nothing about
+    /// now, the same bound `running_deployments` applies. Without it, a warning would outlive every worker that could
+    /// ever clear it.
     #[test]
     fn a_stale_threads_reported_unhealthy_destination_does_not_raise() {
         let stale_ago = stale_after_ms(INTERVAL) as u64 + 1;
@@ -6508,24 +6473,20 @@ mod tests {
         );
     }
 
-    /// A deploy that removes a blocked source stops its reader, and the worker's later heartbeats no longer list
-    /// that thread, but the registry keeps the reader's last row. Past `stale_after` that row says nothing about now,
-    /// so it raises no source warning and starts no fact clock.
+    /// The registry keeps a silent worker's last rows. Past `stale_after` they say nothing about now, so they raise no
+    /// source warning and start no fact clock.
     #[test]
-    fn a_gone_readers_blocked_or_unreachable_source_does_not_raise() {
+    fn a_silent_workers_blocked_or_unreachable_source_does_not_raise() {
         let stale_ago = stale_after_ms(INTERVAL) as u64 + 1;
-        let snapshot = vec![
-            thread_health("w1", "egress-1", 0, vec![]),
-            thread_health(
-                "w1",
-                "reader-orders",
-                stale_ago,
-                vec![
-                    blocked_metric("orders", "held"),
-                    unreachable_metric("orders", "refused"),
-                ],
-            ),
-        ];
+        let snapshot = vec![thread_health(
+            "w1",
+            "reader-orders",
+            stale_ago,
+            vec![
+                blocked_metric("orders", "held"),
+                unreachable_metric("orders", "refused"),
+            ],
+        )];
         assert!(
             !derive(&snapshot, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed())
                 .iter()
@@ -7106,14 +7067,6 @@ mod tests {
         assert!(w.message.contains("\"g\""), "{}", w.message);
     }
 
-    /// One worker restarted from group `a` into group `b`: its old thread's row, older, still names `a`. Returns
-    /// two snapshots, with its rows in each order, since a snapshot promises no order.
-    fn moved_from_a_to_b() -> [Vec<ThreadHealth>; 2] {
-        let old = || thread_health_in("a", "w1", "t-old", 20_000, vec![]);
-        let new = || thread_health_in("b", "w1", "t-new", 10_000, vec![]);
-        [vec![old(), new()], vec![new(), old()]]
-    }
-
     fn deployed_at(groups: &[&str]) -> HashMap<String, String> {
         groups.iter().map(|g| (g.to_string(), "config".to_string())).collect()
     }
@@ -7123,50 +7076,34 @@ mod tests {
     }
 
     #[test]
-    fn worker_silent_names_the_group_of_the_workers_freshest_row() {
-        for snapshot in moved_from_a_to_b() {
-            let warnings = derive(
-                &snapshot,
-                &[],
-                &HashMap::new(),
-                NOW,
-                INTERVAL,
-                None,
-                &deployed_at(&["a", "b"]),
-            );
-            let silent = of(&warnings, Condition::WorkerSilent);
-            assert_eq!(silent.len(), 1);
-            assert_eq!(silent[0].group.as_deref(), Some("b"));
-        }
+    fn worker_silent_names_the_workers_group() {
+        let quiet = [thread_health_in("b", "w1", "t0", 10_000, vec![])];
+        let warnings = derive(
+            &quiet,
+            &[],
+            &HashMap::new(),
+            NOW,
+            INTERVAL,
+            None,
+            &deployed_at(&["a", "b"]),
+        );
+        let silent = of(&warnings, Condition::WorkerSilent);
+        assert_eq!(silent.len(), 1);
+        assert_eq!(silent[0].group.as_deref(), Some("b"));
     }
 
     #[test]
-    fn group_not_deployed_judges_a_worker_by_the_group_of_its_freshest_row() {
-        for snapshot in moved_from_a_to_b() {
-            let only_b = derive(
-                &snapshot,
-                &[],
-                &HashMap::new(),
-                NOW,
-                INTERVAL,
-                None,
-                &deployed_at(&["b"]),
-            );
-            assert!(of(&only_b, Condition::GroupNotDeployed).is_empty());
-
-            let only_a = derive(
-                &snapshot,
-                &[],
-                &HashMap::new(),
-                NOW,
-                INTERVAL,
-                None,
-                &deployed_at(&["a"]),
-            );
-            let not_deployed = of(&only_a, Condition::GroupNotDeployed);
-            assert_eq!(not_deployed.len(), 1);
-            assert_eq!(not_deployed[0].group.as_deref(), Some("b"));
-        }
+    fn group_not_deployed_judges_a_worker_by_the_group_it_reports() {
+        let in_b = [thread_health_in("b", "w1", "t0", 0, vec![])];
+        let raised = |groups: &[&str]| {
+            let warnings = derive(&in_b, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed_at(groups));
+            of(&warnings, Condition::GroupNotDeployed)
+                .into_iter()
+                .map(|w| w.group.clone())
+                .collect::<Vec<_>>()
+        };
+        assert!(raised(&["b"]).is_empty());
+        assert_eq!(raised(&["a"]), [Some("b".to_string())]);
     }
 
     #[test]
