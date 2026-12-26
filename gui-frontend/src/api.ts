@@ -859,7 +859,10 @@ export interface TableRead {
   fields: SqlField[];
   /** Where it starts the first time it runs, a time being when rows were committed. Absent is `earliest`. */
   start?: StartPosition;
-  /** What it sends of a commit that replaces files, when the table does not track rows. Absent is `read`. */
+  /**
+   * What it sends of a commit that replaces files, when neither row tracking nor change data files tell which rows
+   * changed. Absent is `read`.
+   */
   rewrittenFiles?: 'read' | 'skip';
   /** Absent is 60. */
   pollIntervalSecs?: number;
@@ -1528,7 +1531,7 @@ async function branchFor(what: string): Promise<string> {
   const who = me.username ?? me.providerLogin?.split('@')[0] ?? '';
   let taken: string[] = [];
   try {
-    taken = (await listBranches()).branches?.map((b) => b.name) ?? [];
+    taken = (await listBranches()).branches.map((b) => b.name);
   } catch {
     // Offered as it is; answering with a branch that exists already takes the ordinary switch.
   }
@@ -3560,8 +3563,8 @@ export type MetricSampleDto = { metric: string; labels: [string, string][]; valu
  * others cannot influence, so a worker's thread count is three numbers.
  * `worker` is the process itself, not a thread: a worker with nothing
  * deployed reports it alone, so it learns a directive, and a deployed one
- * reports its deployment-wide gauges under it. `null` is a worker older
- * than the pool, whose report is a thread. */
+ * reports its deployment-wide gauges under it. `null` is no thread either:
+ * the report has samples that name none of the worker's running threads. */
 export type ThreadKind = 'reader' | 'transform' | 'egress' | 'worker';
 
 /** What a worker process is spending against what it is allowed to run in, as reported on its
@@ -5253,8 +5256,6 @@ export type PushDto = {
 };
 
 export interface ListBranchesResult {
-  ok: boolean;
-  errors: ApiError[];
   branches: BranchDto[];
   /** The remote's URL, present only while one is set. Review and merge then happen on the host, unless
    * `approvePushes`. */
@@ -5266,7 +5267,7 @@ export interface ListBranchesResult {
 /** Every branch but `main`, which is what deploys move rather than work in
  * flight. */
 export function listBranches(): Promise<ListBranchesResult> {
-  return apiJson('/api/branches');
+  return readJson('/api/branches');
 }
 
 /** What every branch, change and deploy call answers. `head` is where the ref

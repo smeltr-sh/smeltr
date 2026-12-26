@@ -304,7 +304,7 @@ pub struct SourceDto {
     pub kind: SourceKindDto,
 }
 
-/// Refuses, as it is read, any key of a source, destination, sample or preview request that none of its fields name.
+/// Refuses, as it is read, any key of a source, destination, sample or request that none of its fields name.
 /// `deny_unknown_fields` cannot refuse them on a type that flattens another into it, so this takes what the
 /// flattening leaves over. Each struct holds it as its last flattened field: serde fills flattened fields in order,
 /// and a flattened field after it would find its keys already taken. A flattened block must not flatten another:

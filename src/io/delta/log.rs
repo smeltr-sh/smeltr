@@ -466,10 +466,10 @@ impl FileAction {
     }
 }
 
-/// A live data file, as its add action has it.
+/// A live data file as its add action has it, or a change data file as its cdc action has it.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Live {
+pub struct Live {
     pub(crate) path: String,
     #[serde(default)]
     pub(crate) partition_values: BTreeMap<String, Option<String>>,
@@ -517,6 +517,8 @@ pub enum Action {
     CheckpointMetadata(CheckpointMetadata),
     File(FileAction),
     CommitInfo(CommitInfo),
+    /// A change data file: the rows its commit changed.
+    Changes(Live),
     /// An action this writer does not read.
     Other,
 }
@@ -543,6 +545,7 @@ impl Action {
             add: Option<Box<RawValue>>,
             remove: Option<Box<RawValue>>,
             commit_info: Option<CommitInfo>,
+            cdc: Option<Live>,
         }
         let line: Line = serde_json::from_str(line).map_err(|e| format!("a line of the log: {e}"))?;
         Ok(if let Some(p) = line.protocol {
@@ -563,6 +566,8 @@ impl Action {
             Action::File(FileAction::parse(false, remove)?)
         } else if let Some(c) = line.commit_info {
             Action::CommitInfo(c)
+        } else if let Some(cdc) = line.cdc {
+            Action::Changes(cdc)
         } else {
             Action::Other
         })
@@ -705,9 +710,11 @@ pub(crate) fn reconciled(log: &Log, first: i64, last: i64) -> Result<(Vec<u8>, M
                 Action::Txn(t) => ("txn", t.app_id),
                 Action::Domain(d) => ("domainMetadata", d.domain),
                 Action::File(f) => ("file", f.key),
-                Action::Sidecar(_) | Action::CheckpointMetadata(_) | Action::CommitInfo(_) | Action::Other => {
-                    return Ok(());
-                }
+                Action::Sidecar(_)
+                | Action::CheckpointMetadata(_)
+                | Action::CommitInfo(_)
+                | Action::Changes(_)
+                | Action::Other => return Ok(()),
             };
             // Twice the line: the map holds it, and then the bytes returned.
             held.take_more(replaces.1.len() + 2 * line.len())?;
@@ -982,7 +989,7 @@ impl State {
             }
             Action::CheckpointMetadata(_) => self.sidecars = true,
             Action::CommitInfo(c) => self.in_commit_timestamp = c.in_commit_timestamp,
-            Action::File(_) | Action::Other => {}
+            Action::File(_) | Action::Changes(_) | Action::Other => {}
         }
     }
 }
@@ -1367,7 +1374,7 @@ mod tests {
             matches!(Action::parse(&info.to_string()).unwrap(), Action::CommitInfo(c) if c.in_commit_timestamp == Some(7))
         );
         let cdc = json!({"cdc": {"path": "c", "size": 1, "dataChange": false}});
-        assert!(matches!(Action::parse(&cdc.to_string()).unwrap(), Action::Other));
+        assert!(matches!(Action::parse(&cdc.to_string()).unwrap(), Action::Changes(_)));
         assert!(Action::parse("not json").is_err());
     }
 

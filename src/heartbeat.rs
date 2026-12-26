@@ -1000,7 +1000,7 @@ pub struct SenderFields {
 }
 
 /// The levels lines are kept at (`crate::logs::levels`), each a label of [`crate::logs::LEVEL_LABELS`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LogLevels {
     /// Every line no override names. Absent is the process's startup level.
@@ -1011,7 +1011,7 @@ pub(crate) struct LogLevels {
 }
 
 /// The level the lines one override names are kept at. It names a class and a type, a class, or a service.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LevelOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]

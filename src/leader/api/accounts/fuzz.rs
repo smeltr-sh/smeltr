@@ -21,7 +21,7 @@ use crate::leader::store::Store;
 use crate::leader::store::{Actor, NewApiKey, NewLocalUser, OidcSignIn};
 use crate::leader::{accounts, auth as tokens};
 use axum::Router;
-use axum::routing::{delete, get, patch, post, put};
+use axum::routing::{get, put};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -317,25 +317,9 @@ fn routes(auth: Auth) -> Router {
     Router::new()
         .route("/api/areas/{area}", get(reached))
         .route("/api/areas/{area}/sources-and-routes", put(reached))
-        .route(
-            "/api/accounts",
-            get(api::accounts::list_accounts).post(api::accounts::create_account),
-        )
-        .route(
-            "/api/accounts/{id}",
-            patch(api::accounts::patch_account).delete(api::accounts::delete_account),
-        )
-        .route("/api/accounts/{id}/reset-password", post(api::accounts::reset_password))
-        .route(
-            "/api/accounts/{id}/revoke-sessions",
-            post(api::accounts::revoke_sessions),
-        )
-        .route("/api/accounts/{id}/keys", post(api::key_accounts::create_key))
-        .route("/api/accounts/{id}/keys/{key}", delete(api::key_accounts::revoke_key))
-        .route(
-            "/api/roles/{name}",
-            put(api::roles::put_role).delete(api::roles::delete_role),
-        )
+        .merge(api::accounts::routes().router)
+        .merge(api::key_accounts::routes().router)
+        .merge(api::roles::routes().router)
         .with_state(auth.clone())
         .route_layer(axum::middleware::from_fn_with_state(auth, gate::require_principal))
 }

@@ -74,7 +74,7 @@ const CUTOVER_MARGIN: Duration = Duration::from_secs(10 * 60);
 const BACKDATE: Duration = Duration::from_secs(60 * 60);
 
 /// The type of a key this leader makes: for a certificate it issues, for its authority, or for an order over ACME.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum KeyType {
     #[default]
@@ -1024,7 +1024,7 @@ pub struct Rotation {
 }
 
 /// What cutting over puts in force. The overlap before it, and the recovery around it, do not depend on this.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Installs {
     /// `ca-next-key.pem`, promoted to `ca-key.pem`: another authority of this leader's own.

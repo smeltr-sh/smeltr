@@ -9,9 +9,6 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::State;
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
 
 use crate::core::time::now_millis;
 use crate::leader::envelope::{Envelope, Refusal};
@@ -20,7 +17,8 @@ use crate::leader::{accounts, acme, acme_dns, blocking, tls};
 
 use crate::leader::api;
 use crate::leader::api::certificates::Tls;
-use crate::leader::api::gate::{Auth, refuse};
+use crate::leader::api::gate::Auth;
+use crate::leader::api::route_list::{Methods, Routes};
 
 /// The one order a leader runs at a time, and the step it is on. An order runs on its own, past the request that
 /// began it: a page reads where it is from the settings it reads anyway.
@@ -41,9 +39,8 @@ pub(crate) fn router(auth: Auth, tls: Option<Arc<Tls>>) -> axum::Router {
         auth: auth.clone(),
         tls,
     };
-    axum::Router::new()
-        .route("/api/settings/tls/acme", get(show).put(put_settings))
-        .route("/api/settings/tls/acme/order", post(order))
+    routes()
+        .router
         .route_layer(axum::middleware::from_fn_with_state(
             auth,
             crate::leader::api::gate::require_principal,
@@ -51,8 +48,57 @@ pub(crate) fn router(auth: Auth, tls: Option<Arc<Tls>>) -> axum::Router {
         .with_state(state)
 }
 
+pub(crate) fn routes() -> Routes<Acme> {
+    Routes::new()
+        .route(
+            "/api/settings/tls/acme",
+            Methods::new()
+                .get(
+                    "Read the ACME settings and the last order",
+                    "`ordering` is there while an order runs, and says which step it is on. \
+                     `lastError` says why the last order failed. The certificate it orders is \
+                     listed as `acme` in `GET /api/certificates`. The answer has no HMAC key and no \
+                     API token. `eabHmacSet` and `cloudflareTokenSet` say whether one is stored.",
+                    show,
+                )
+                .put(
+                    "Set how the leader orders a certificate over ACME",
+                    "This saves the settings and orders nothing. To order now, use `POST \
+                     /api/settings/tls/acme/order`. While `enabled` is true, the leader renews the \
+                     certificate it ordered.\n\n\
+                     `directory` is the authority's directory URL. `challenge` is how the authority \
+                     checks each of the `names`. For `tls-alpn-01`, port 443 of each name must \
+                     reach the leader. For `http-01`, port 80 of each name must reach the leader. \
+                     For `dns-01`, nothing has to reach the leader, but `cloudflareToken` must be \
+                     an API token that can edit the DNS zones of the names. `keyType` cannot be \
+                     `mldsa87`.\n\n\
+                     Set `authority` to the root of a private authority, as PEM. Set `eabKeyId` and \
+                     `eabHmac` if the authority gave them to you. If you leave out `eabHmac`, the \
+                     stored one is kept, unless you change `directory` or `eabKeyId`. If you leave \
+                     out `cloudflareToken`, the stored one is kept. To remove either, send it \
+                     empty. If you leave out `dnsProvider`, the stored one is kept. Every other \
+                     optional field that you leave out goes back to its default, so `names` becomes \
+                     empty.",
+                    put_settings,
+                ),
+        )
+        .route(
+            "/api/settings/tls/acme/order",
+            Methods::new().post(
+                "Order a certificate over ACME now",
+                "The answer comes when the order has begun. To follow it, read `ordering` in \
+                     `GET /api/settings/tls/acme` until it is null, then check `lastError`. The \
+                     leader serves the certificate once it has it. If the certificate is from \
+                     another authority, that starts a rotation, as in `PUT /api/settings/tls`.\n\n\
+                     The request is refused with 409 if ACME is off or if an order is already \
+                     running.",
+                order,
+            ),
+        )
+}
+
 /// The settings, and what the last order left.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct AcmeDto {
     #[serde(flatten)]
@@ -74,7 +120,7 @@ struct AcmeDto {
     ordering: Option<OrderingDto>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct OrderingDto {
     step: acme::Step,
@@ -115,20 +161,17 @@ async fn read(state: &Acme) -> Result<AcmeDto, String> {
     })
 }
 
-async fn answer(state: &Acme) -> Response {
-    match read(state).await {
-        Ok(dto) => Envelope::ok(dto).into_response(),
-        Err(e) => refuse(StatusCode::SERVICE_UNAVAILABLE, &e),
-    }
+async fn answer(state: &Acme) -> Result<Envelope<AcmeDto>, Refusal> {
+    read(state).await.map(Envelope::ok).map_err(Refusal::unavailable)
 }
 
 /// `GET /api/settings/tls/acme`.
-async fn show(State(state): State<Acme>) -> Response {
+async fn show(State(state): State<Acme>) -> Result<Envelope<AcmeDto>, Refusal> {
     answer(&state).await
 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PutSettings {
     enabled: bool,
     directory: String,
@@ -162,11 +205,9 @@ async fn put_settings(
     State(state): State<Acme>,
     actor: axum::Extension<Actor>,
     Json(request): Json<PutSettings>,
-) -> Response {
-    match write(&state, &actor, request).await {
-        Ok(()) => answer(&state).await,
-        Err(refused) => refused.into_response(),
-    }
+) -> Result<Envelope<AcmeDto>, Refusal> {
+    write(&state, &actor, request).await?;
+    answer(&state).await
 }
 
 async fn write(state: &Acme, actor: &Actor, request: PutSettings) -> Result<(), Refusal> {
@@ -278,29 +319,24 @@ async fn write(state: &Acme, actor: &Actor, request: PutSettings) -> Result<(), 
 ///
 /// What a renewal does on its own, begun while somebody watches: the failure an authority answers with is theirs
 /// to read, as the last error the settings carry.
-async fn order(State(state): State<Acme>, actor: axum::Extension<Actor>, headers: axum::http::HeaderMap) -> Response {
-    let serving = match api::certificates::serving_tls(state.tls.as_ref()) {
-        Ok(serving) => serving.clone(),
-        Err(response) => return *response,
-    };
-    let settings = match settings(&state.auth).await {
-        Ok(settings) => settings,
-        Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, &e),
-    };
+async fn order(
+    State(state): State<Acme>,
+    actor: axum::Extension<Actor>,
+    headers: axum::http::HeaderMap,
+) -> Result<Envelope<AcmeDto>, Refusal> {
+    let serving = api::certificates::serving_tls(state.tls.as_ref())?;
+    let settings = settings(&state.auth).await.map_err(Refusal::unavailable)?;
     if !settings.enabled {
-        return refuse(StatusCode::CONFLICT, "ACME is turned off. Turn it on before ordering.");
+        return Err(Refusal::conflict("ACME is turned off. Turn it on before ordering."));
     }
-    if let Err(e) = acme::orderable(&settings.directory, &settings.names) {
-        return refuse(StatusCode::UNPROCESSABLE_ENTITY, &e);
-    }
+    acme::orderable(&settings.directory, &settings.names).map_err(Refusal::invalid)?;
     let Ok(one) = serving.ordering.one.clone().try_lock_owned() else {
-        return refuse(StatusCode::CONFLICT, ALREADY_ORDERING);
+        return Err(Refusal::conflict(ALREADY_ORDERING));
     };
     let required = api::certificates::must_serve(&serving, &headers);
     // Said before the answer, so the page it goes to shows the order running.
     serving.ordering.progress.set(acme::Step::Account);
     let auth = state.auth.clone();
-    let serving = serving.clone();
     tokio::spawn(async move {
         let _one = one;
         let _ = run(&auth, &serving, &settings, &actor, &required, true).await;

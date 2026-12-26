@@ -371,37 +371,21 @@ fn queued_destinations(live: &Live<'_>) -> BTreeSet<(String, String)> {
         .collect()
 }
 
-/// Each running worker's group: the group of its freshest row. A worker restarted into another group keeps its old
-/// threads' rows under the old one, and is not that group's any more.
-fn current_groups<'a>(live: &Live<'a>) -> BTreeMap<&'a str, &'a str> {
-    let mut freshest: BTreeMap<&str, (u64, &str)> = BTreeMap::new();
-    for t in live.snapshot.iter().filter(|t| t.stopped_at_millis.is_none()) {
-        let row = (t.last_seen_millis_ago, t.report.group_id.as_str());
-        freshest
-            .entry(t.worker_id.as_str())
-            .and_modify(|held| *held = (*held).min(row))
-            .or_insert(row);
-    }
-    freshest
-        .into_iter()
-        .map(|(worker, (_, group))| (worker, group))
-        .collect()
-}
-
 fn queue_summary(group: &str, id: &str, live: &Live<'_>) -> QueueSummary {
-    let current = current_groups(live);
-    let fills: Vec<_> = stats::queue_fills(group, id, live)
-        .into_iter()
-        .filter(|q| current.get(q.worker.as_str()) == Some(&group))
-        .collect();
+    let fills = stats::queue_fills(group, id, live);
     let fresh: Vec<f64> = fills.iter().filter(|q| !q.stale).map(stats::share).collect();
-    let workers = current.values().filter(|g| **g == group).count();
+    let running: BTreeSet<&str> = live
+        .snapshot
+        .iter()
+        .filter(|t| t.stopped_at_millis.is_none() && t.report.group_id == group)
+        .map(|t| t.worker_id.as_str())
+        .collect();
     QueueSummary {
         busiest: fresh.iter().copied().reduce(f64::max),
         near_capacity: fresh.iter().filter(|s| **s >= NEAR_CAPACITY).count() as u32,
         fresh: fresh.len() as u32,
         stale: (fills.len() - fresh.len()) as u32,
-        workers: workers as u32,
+        workers: running.len() as u32,
     }
 }
 
@@ -449,7 +433,7 @@ mod tests {
             report: crate::heartbeat::ThreadHeartbeat {
                 thread_id: format!("egress-{destination}"),
                 group_id: "g".to_string(),
-                kind: None,
+                kind: Some(crate::heartbeat::ThreadKind::Egress),
                 partitions_owned: vec![],
                 metrics: vec![
                     at(stats::DESTINATION_QUEUE_BYTES_METRIC, bytes),
@@ -642,15 +626,12 @@ mod tests {
         );
     }
 
-    /// A worker restarted into another group leaves its old threads' rows behind; the old group neither counts it
-    /// nor reads its queue.
+    /// A group neither counts another group's worker nor reads its queue.
     #[test]
-    fn a_worker_moved_to_another_group_counts_only_there() {
-        let mut left = holding("w-moved", "es-prod", 90.0, 100.0, 5_000);
-        left.report.thread_id = "egress-old".to_string();
-        let mut now_in = holding("w-moved", "es-prod", 10.0, 100.0, 0);
-        now_in.report.group_id = "h".to_string();
-        let fleet = [holding("w-stays", "es-prod", 20.0, 100.0, 0), left, now_in];
+    fn a_worker_counts_only_in_its_own_group() {
+        let mut elsewhere = holding("w-elsewhere", "es-prod", 90.0, 100.0, 0);
+        elsewhere.report.group_id = "h".to_string();
+        let fleet = [holding("w1", "es-prod", 20.0, 100.0, 0), elsewhere];
 
         let answer = build(&[], None, no_assignments(), live(&fleet), now_millis());
         let in_g = answer

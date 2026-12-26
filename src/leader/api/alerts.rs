@@ -1,9 +1,11 @@
 //! Where the leader sends warnings, and a test message to see that one arrives.
 
+use crate::config_file::NoUnknownKeys;
 use crate::leader::alerts::{
     Alerts, Channel, Failing, Format, Kind, MAIL_PASSWORD_KEY, check_channel, check_mail, secret_key, tidy,
 };
 use crate::leader::alerts::{Mail, Tested, test};
+use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::envelope::{Envelope, Refusal, Settings};
 use crate::leader::store::{Actor, SecretSave, Store, StoreError, StoredSettings};
 use crate::leader::warnings::{Condition, Section};
@@ -13,8 +15,62 @@ use axum::extract::State;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
+pub(crate) fn routes() -> Routes<AppState> {
+    Routes::new()
+        .route(
+            "/api/settings/alerts",
+            Methods::new().get(
+                "List the alert channels and the mail server they use",
+                "The answer has no password and no secret. `passwordSet` and `secretSet` say \
+                 whether one is stored. A channel has `failing` only while alerts to it fail. \
+                 `sections` lists every condition that a channel can take.",
+                get_settings,
+            ),
+        )
+        .route(
+            "/api/settings/alerts/mail",
+            Methods::new().put(
+                "Set the mail server that email channels use",
+                "Set `encryption` to `startTls`, usually on port 587, or to `tls`, usually on \
+                 port 465. If the server needs you to sign in, set `username` and `password`. \
+                 If you leave out `password`, the stored one is kept, unless you change `host`. \
+                 To remove it, send an empty `password`. While `enabled` is false, the leader \
+                 sends no email.",
+                put_mail,
+            ),
+        )
+        .route(
+            "/api/settings/alerts/channels",
+            Methods::new().put(
+                "Replace every alert channel",
+                "This removes each channel that you leave out. Start from the channels in `GET \
+                     /api/settings/alerts`. Send each `id` as it is, and leave out `secretSet` and \
+                     `failing`. For a new channel, send an empty `id`.\n\n\
+                     Leave out `groups` to take the alerts of every worker group and of the leader. \
+                     `conditions` lists what the channel takes, from the `sections` of the same \
+                     answer. A channel without `conditions` takes nothing. `mutedUntil` is in \
+                     milliseconds since 1970, and the channel is sent nothing before then.\n\n\
+                     `secret` is the value of the header that `secretHeader` names, or the routing \
+                     key of a PagerDuty channel. If you leave it out, the stored one is kept, \
+                     unless you change `url`. To remove it, send an empty `secret`.",
+                put_channels,
+            ),
+        )
+        .route(
+            "/api/settings/alerts/test",
+            Methods::new().post(
+                "Send a test alert to one channel",
+                "This sends a real message. The channel does not have to be saved, and this \
+                 does not save it. If you leave out `secret`, the leader uses the one stored \
+                 for the channel's `id`, unless you change `url`. If the test cannot be sent, \
+                 the request is refused with 422 and the reason.",
+                post_test,
+            ),
+        )
+}
+
 /// The mail server as the page reads it. The password itself is never sent back.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct MailDto {
     #[serde(flatten)]
@@ -23,7 +79,7 @@ struct MailDto {
 }
 
 /// A channel as the page reads it: its secret only as whether one is stored, and its last failure while it fails.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct ChannelDto {
     #[serde(flatten)]
@@ -33,7 +89,7 @@ struct ChannelDto {
     failing: Option<Failing>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AlertSettingsDto {
     /// `None` until a mail server is saved.
@@ -43,7 +99,7 @@ pub(crate) struct AlertSettingsDto {
     sections: Vec<SectionDto>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SectionDto {
     section: Section,
@@ -92,7 +148,7 @@ fn answer(read: Result<AlertSettingsDto, Refusal>) -> Envelope<Settings<AlertSet
 }
 
 /// `GET /api/settings/alerts`.
-pub(crate) async fn get_settings(State(state): State<AppState>) -> Envelope<Settings<AlertSettingsDto>> {
+async fn get_settings(State(state): State<AppState>) -> Envelope<Settings<AlertSettingsDto>> {
     let alerts = state.alerts.clone();
     answer(
         run_store(state.store.clone(), move |s| read_settings(s, &alerts))
@@ -102,7 +158,7 @@ pub(crate) async fn get_settings(State(state): State<AppState>) -> Envelope<Sett
 }
 
 /// `PUT /api/settings/alerts/mail`'s body: the mail server, and its password when it changes.
-#[derive(Deserialize)]
+#[derive(Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PutMail {
     #[serde(flatten)]
@@ -110,11 +166,13 @@ pub(crate) struct PutMail {
     /// Absent keeps the stored one, empty forgets it.
     #[serde(default)]
     password: Option<String>,
+    #[serde(flatten)]
+    _unknown: NoUnknownKeys,
 }
 
 /// `PUT /api/settings/alerts/mail`. Recorded with who set it, in the transaction that sets it. The password is
 /// sealed, and is for the server it was saved with: another host forgets it unless a new one is given.
-pub(crate) async fn put_mail(
+async fn put_mail(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Json(request): Json<PutMail>,
@@ -149,7 +207,7 @@ pub(crate) async fn put_mail(
 }
 
 /// One channel as the page saves it: the channel, and its secret when that changes.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PutChannel {
     #[serde(flatten)]
@@ -158,9 +216,12 @@ pub(crate) struct PutChannel {
     /// forgets it.
     #[serde(default)]
     secret: Option<String>,
+    #[serde(flatten)]
+    _unknown: NoUnknownKeys,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PutChannels {
     channels: Vec<PutChannel>,
 }
@@ -169,7 +230,7 @@ pub(crate) struct PutChannels {
 /// them all. Recorded with who saved it, in the transaction that saves it. A webhook's secret is sealed, and is for
 /// the URL it was saved with: another URL forgets it unless a new one is given. A channel left out is removed, with
 /// its secret and what it was told.
-pub(crate) async fn put_channels(
+async fn put_channels(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Json(request): Json<PutChannels>,
@@ -247,7 +308,7 @@ pub(crate) async fn put_channels(
 
 /// `POST /api/settings/alerts/test`: send one test to the channel as the page holds it, saved or not. A secret not
 /// sent is the one stored for the channel. PagerDuty is sent a test incident and its resolution at once.
-pub(crate) async fn post_test(
+async fn post_test(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Json(request): Json<PutChannel>,

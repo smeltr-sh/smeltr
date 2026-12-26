@@ -32,11 +32,28 @@ pub(crate) fn routes() -> Routes<AppState> {
                 revoke_worker,
             ),
         )
+        .route(
+            "/api/settings/workers",
+            Methods::new()
+                .get(
+                    "Read how long a silent ephemeral worker stays in the list",
+                    "`minSeconds` and `maxSeconds` are the limits of what you can set.",
+                    get_settings,
+                )
+                .put(
+                    "Set how long a silent ephemeral worker stays in the list",
+                    "The leader removes an ephemeral worker that sends no heartbeat for this \
+                     long. Choose a time longer than a worker takes to restart, because a removed \
+                     worker must enroll again. Time while the leader is down does not count. \
+                     Permanent and revoked workers stay until you remove them.",
+                    put_settings,
+                ),
+        )
 }
 
 /// `GET` and `PUT /api/settings/workers`: how long an ephemeral worker may be silent before it is forgotten, the
 /// bounds the form may offer, and the default it marks a change from. Seconds on the wire.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WorkerSettingsDto {
     #[serde(flatten)]
@@ -57,7 +74,7 @@ fn answer(forget_after: Result<Duration, Refusal>) -> Envelope<Settings<WorkerSe
 }
 
 /// `GET /api/settings/workers`.
-pub(crate) async fn get_settings(State(state): State<AppState>) -> Envelope<Settings<WorkerSettingsDto>> {
+async fn get_settings(State(state): State<AppState>) -> Envelope<Settings<WorkerSettingsDto>> {
     // A stored setting the bounds no longer allow is the form's to correct.
     let read = run_store(state.store, |s| Ok(forget_after(s).map_err(Refusal::invalid))).await;
     answer(read.unwrap_or_else(|e| Err(e.into())))
@@ -66,7 +83,7 @@ pub(crate) async fn get_settings(State(state): State<AppState>) -> Envelope<Sett
 /// `PUT /api/settings/workers`. Recorded with who set it, in the transaction that sets it.
 ///
 /// `actor` is optional for the reason [`crate::leader::api::enrollment_codes::mint`]'s is: a router composed without a gate.
-pub(crate) async fn put_settings(
+async fn put_settings(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Json(request): Json<Forgetting>,

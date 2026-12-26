@@ -51,14 +51,6 @@ function label(sample: MetricSampleDto, name: string): string | undefined {
   return sample.labels.find(([k]) => k === name)?.[1];
 }
 
-/** The threads of the worker's latest heartbeat, which all arrive in one request and so share an
- * age. The registry keeps a retired thread's row, and its last gauges with it, so a stopped
- * deployment's parts would otherwise outlive it. */
-function current(threads: ThreadHealth[]): ThreadHealth[] {
-  const freshest = Math.min(...threads.map((t) => t.lastSeenMillisAgo));
-  return threads.filter((t) => t.lastSeenMillisAgo === freshest);
-}
-
 /** The latest value of `metric` whose `labelName` is `labelValue`, or with no such label asked,
  * the latest value at all. */
 function latest(
@@ -93,11 +85,10 @@ function rank(p: MemoryPart): [number, string, number] {
 /** Each part of the worker's memory against its max, from that worker's own threads; `null` from
  * a worker that states no parts. */
 export function workerMemory(threads: ThreadHealth[]): WorkerMemory | null {
-  const fresh = current(threads);
-  const stating = fresh.find((t) => t.metrics.some((m) => m.metric === PART_METRIC));
+  const stating = threads.find((t) => t.metrics.some((m) => m.metric === PART_METRIC));
   if (!stating) return null;
 
-  const columnarPeak = fresh
+  const columnarPeak = threads
     .filter((t) => t.kind === 'transform')
     .flatMap((t) => t.metrics)
     .filter((m) => m.metric === 'smeltr_memory_peak_bytes')
@@ -118,24 +109,24 @@ export function workerMemory(threads: ThreadHealth[]): WorkerMemory | null {
       let currentBytes: number | null = null;
       let peak = false;
       if (owner?.kind === 'destination' && (part === 'buffer' || part === 'reserve')) {
-        currentBytes = latest(fresh, 'smeltr_destination_queue_bytes', 'destination', owner.id);
+        currentBytes = latest(threads, 'smeltr_destination_queue_bytes', 'destination', owner.id);
       } else if (owner?.kind === 'destination' && part === 'open files') {
-        currentBytes = latest(fresh, 'smeltr_destination_open_bytes', 'destination', owner.id);
+        currentBytes = latest(threads, 'smeltr_destination_open_bytes', 'destination', owner.id);
       } else if (owner?.kind === 'source' && part !== 'kafka client') {
         // Each source states one part of its own, and that part is what it holds.
-        currentBytes = latest(fresh, 'smeltr_source_held_bytes', 'source', owner.id);
+        currentBytes = latest(threads, 'smeltr_source_held_bytes', 'source', owner.id);
       } else if (owner === null && part === 'lanes') {
-        currentBytes = total(fresh, 'smeltr_source_lane_bytes');
+        currentBytes = total(threads, 'smeltr_source_lane_bytes');
       } else if (owner === null && part === 'supervisor') {
         // The supervisor holds no buffers, so its whole process is its part. The runtime's whole process holds every
         // other part too, so it measures the runtime as a whole, not its own part.
-        currentBytes = latest(fresh, 'smeltr_process_memory_bytes', 'process', 'supervisor');
+        currentBytes = latest(threads, 'smeltr_process_memory_bytes', 'process', 'supervisor');
       } else if (owner === null && part === 'destination shared memory') {
-        currentBytes = latest(fresh, 'smeltr_destination_shared_memory_bytes');
+        currentBytes = latest(threads, 'smeltr_destination_shared_memory_bytes');
       } else if (owner === null && part === 'source shared memory') {
-        currentBytes = latest(fresh, 'smeltr_source_shared_memory_bytes');
+        currentBytes = latest(threads, 'smeltr_source_shared_memory_bytes');
       } else if (owner === null && part === 'table maintenance') {
-        currentBytes = latest(fresh, 'smeltr_table_maintenance_memory_bytes');
+        currentBytes = latest(threads, 'smeltr_table_maintenance_memory_bytes');
       } else if (owner === null && part === 'columnar') {
         currentBytes = columnarPeak;
         peak = currentBytes !== null;
@@ -158,7 +149,7 @@ export function workerMemory(threads: ThreadHealth[]): WorkerMemory | null {
         part: 'runtime',
         owner: null,
         maxBytes: max(inRuntime),
-        currentBytes: latest(fresh, 'smeltr_process_memory_bytes', 'process', 'runtime'),
+        currentBytes: latest(threads, 'smeltr_process_memory_bytes', 'process', 'runtime'),
         peak: false,
       },
       parts: inRuntime,

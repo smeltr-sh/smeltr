@@ -73,13 +73,13 @@ impl<T> Envelope<T> {
 
 impl<T: Default> Envelope<T> {
     pub fn refused(refusal: impl Into<Refusal>) -> Self {
-        let Refusal { status, errors } = refusal.into();
+        let Refusal { status, errors, .. } = refusal.into();
         Envelope::with(T::default(), status, errors)
     }
 }
 
 /// What a settings page reads and saves: its settings, or none when they could not be read.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 pub struct Settings<T> {
     pub settings: Option<T>,
 }
@@ -101,7 +101,7 @@ impl<T> Envelope<Settings<T>> {
             Err(refusal) => return Envelope::refused(refusal),
         };
         match refused {
-            Some(Refusal { status, errors }) => Envelope::with(body, status, errors),
+            Some(Refusal { status, errors, .. }) => Envelope::with(body, status, errors),
             None => Envelope::ok(body),
         }
     }
@@ -228,6 +228,8 @@ fn log_refused_at(method: &str, path: &str, status: StatusCode, error: &str, now
 pub struct Refusal {
     pub status: StatusCode,
     pub errors: Vec<ApiError>,
+    /// What the log says went wrong, when the answer must not say it.
+    pub logged: Option<String>,
 }
 
 impl Refusal {
@@ -240,7 +242,11 @@ impl Refusal {
             !status.is_success() && !errors.is_empty(),
             "a refusal fails and says why"
         );
-        Refusal { status, errors }
+        Refusal {
+            status,
+            errors,
+            logged: None,
+        }
     }
 
     /// 400: the request could not be read.
@@ -295,8 +301,13 @@ impl std::fmt::Display for Refusal {
 }
 
 impl IntoResponse for Refusal {
-    fn into_response(self) -> Response {
-        Envelope::<Empty>::refused(self).into_response()
+    fn into_response(mut self) -> Response {
+        let logged = self.logged.take();
+        let mut response = Envelope::<Empty>::refused(self).into_response();
+        if let Some(reason) = logged {
+            response.extensions_mut().insert(Reason(reason));
+        }
+        response
     }
 }
 
@@ -475,6 +486,19 @@ mod tests {
         assert_eq!(
             refused.extensions().get::<Reason>().map(|s| s.0.as_str()),
             Some("the name exists")
+        );
+        let kept_back = Refusal {
+            logged: Some("store.db is locked".into()),
+            ..Refusal::unavailable("the account store is unavailable")
+        };
+        assert_eq!(kept_back.message(), "the account store is unavailable");
+        assert_eq!(
+            kept_back
+                .into_response()
+                .extensions()
+                .get::<Reason>()
+                .map(|s| s.0.as_str()),
+            Some("store.db is locked")
         );
         let fine = Envelope::ok(Empty).into_response();
         assert!(fine.extensions().get::<Reason>().is_none());

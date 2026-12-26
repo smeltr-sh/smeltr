@@ -2,8 +2,8 @@
 //! write serves the in-memory maps directly, so a lookup never waits on disk. `Registry::default` keeps nothing
 //! beyond that, rebuilt from the next round of heartbeats like before. `Registry::open` additionally mirrors writes
 //! into its own database (`series::RegistryStore`) and loads it back at construction, so a restart no longer loses
-//! what a heartbeat already said -- the two durable shapes: `latest_state`, one row per (worker, thread) upserted
-//! every beat; and the series, `report.metrics` aggregated by subject into fixed buckets, rolled up and expired
+//! what a heartbeat already said -- the two durable shapes: `latest_state`, one row per (worker, thread) replaced
+//! by every beat; and the series, `report.metrics` aggregated by subject into fixed buckets, rolled up and expired
 //! (`series::Tier`).
 //!
 //! [`Registry`] also times the warning catalog (`leader::warnings`, design doc, Control plane): a fact read fresh
@@ -141,10 +141,10 @@ pub enum WorkerStatus {
 }
 
 impl WorkerStatus {
-    /// Revoked beats everything; then `freshest`, the thread of the worker's most recent heartbeat, decides, silent
-    /// once it is older than `silent_after`.
-    pub(crate) fn of(revoked: bool, freshest: Option<&ThreadHealth>, silent_after: Duration) -> WorkerStatus {
-        match freshest {
+    /// Revoked beats everything. Otherwise `thread` decides, which is any row of the worker's latest heartbeat. The
+    /// worker is silent once that row is older than `silent_after`.
+    pub(crate) fn of(revoked: bool, thread: Option<&ThreadHealth>, silent_after: Duration) -> WorkerStatus {
+        match thread {
             _ if revoked => WorkerStatus::Revoked,
             None => WorkerStatus::NeverHeartbeated,
             Some(t) if t.stopped_at_millis.is_some() => WorkerStatus::Stopped,
@@ -359,9 +359,9 @@ impl Registry {
     /// the durable mirror is written in one transaction -- a half-written heartbeat is a claim about a window that
     /// never held. `worker.stopped_at_ms` is set by a heartbeat saying the worker is stopping, and by no other.
     ///
-    /// A stopping heartbeat is the worker's last word, sent once its threads have ended. Its rows become exactly
-    /// the reports it carried about the worker itself: what its threads last said is history, and history owns no
-    /// partition and blocks no source. What those threads counted still reaches the series.
+    /// The leader keeps only what each worker's latest heartbeat reported. Of a stopping heartbeat, the worker's last
+    /// word, it keeps only the reports about the worker itself: the threads have ended, so they own no partition and
+    /// block no source. What those threads counted still reaches the series.
     ///
     /// `window` is what the beat gathered beside its samples, and which window of the worker's life both are: a
     /// window already recorded adds neither again (`RegistryStore::record_heartbeat`).
@@ -390,18 +390,7 @@ impl Registry {
         };
         let mut threads = self.threads();
         let last_seen = Instant::now();
-        if stopping {
-            threads.retain(|(w, _), _| w != worker_id);
-        }
-        // What a worker says about itself rides on every one of its rows, and a heartbeat carrying no thread at
-        // all still said it. Without this a worker with nothing deployed can never correct what its rows claim
-        // about the authority it holds, and a warning drawn from the value it has replaced stands forever.
-        //
-        // `last_seen` is not touched here: liveness is the thread's own, and a thread that stopped reporting is
-        // not alive because the process behind it is.
-        for (_, state) in threads.iter_mut().filter(|((w, _), _)| w == worker_id) {
-            state.worker = worker.clone();
-        }
+        threads.retain(|(w, _), _| w != worker_id);
         for report in reports
             .into_iter()
             .filter(|report| !stopping || about_the_worker(report))
@@ -1179,38 +1168,13 @@ mod tests {
     #[test]
     fn snapshot_holds_one_entry_per_worker_thread_pair() {
         let r = Registry::default();
-        r.record_heartbeat(
-            "w1",
-            vec![report("t0", "pool")],
-            WorkerFacts::default(),
-            Window::default(),
-            0,
-        )
-        .unwrap();
-        r.record_heartbeat(
-            "w1",
-            vec![report("t1", "pool")],
-            WorkerFacts::default(),
-            Window::default(),
-            0,
-        )
-        .unwrap();
-        r.record_heartbeat(
-            "w2",
-            vec![report("t0", "pool")],
-            WorkerFacts::default(),
-            Window::default(),
-            0,
-        )
-        .unwrap();
-        r.record_heartbeat(
-            "w1",
-            vec![report("t0", "prod")],
-            WorkerFacts::default(),
-            Window::default(),
-            0,
-        )
-        .unwrap();
+        let beat = |worker_id: &str, threads: Vec<ThreadHeartbeat>| {
+            r.record_heartbeat(worker_id, threads, WorkerFacts::default(), Window::default(), 0)
+                .unwrap();
+        };
+        beat("w1", vec![report("t0", "pool"), report("t1", "pool")]);
+        beat("w2", vec![report("t0", "pool")]);
+        beat("w1", vec![report("t0", "prod"), report("t1", "prod")]);
         let snapshot = r.snapshot();
         assert_eq!(snapshot.len(), 3);
         let w1t0 = snapshot
@@ -1688,62 +1652,70 @@ mod tests {
         cleanup_registry_db(&path);
     }
 
-    /// A worker with nothing deployed heartbeats with no threads at all. What it says about itself still has to
-    /// land, or its rows go on claiming the authority it held before it was given a new one.
+    /// The leader keeps only what a worker's latest heartbeat reported, in memory and on disk. A worker with nothing
+    /// deployed reports only about itself. Without this, the rows of its removed threads would go on claiming
+    /// partitions, and showing the authority it had before it was given a new one.
     #[test]
-    fn a_heartbeat_carrying_no_thread_still_says_what_the_worker_holds() {
-        let path = temp_registry_path("idle-worker-facts");
+    fn a_heartbeat_replaces_every_row_of_its_worker_and_no_other() {
+        let path = temp_registry_path("replaced-rows");
         let started_at = now_millis();
         let r = Registry::open(&path).unwrap();
-        r.record_heartbeat(
-            "w1",
-            vec![report("t0", "pool")],
-            WorkerFacts {
-                commit: Some("c0ffee".to_string()),
-                authority_expires_millis: Some(started_at + 1000),
-                ..Default::default()
-            },
-            Window::default(),
-            started_at,
-        )
-        .unwrap();
-
-        // Its deployment stopped, and it took a new authority. Its supervisor is meanwhile trying to deploy a
-        // commit it has not got running -- which is the state the worker has no thread left to report through.
-        let supervising = crate::heartbeat::Supervising {
-            desired_commit: Some("beef".to_string()),
-            phase: Some("starting".to_string()),
+        let beat = |worker_id: &str, threads: Vec<ThreadHeartbeat>, facts: WorkerFacts, at: i64| {
+            r.record_heartbeat(worker_id, threads, facts, Window::default(), at)
+                .unwrap();
+        };
+        let reading = || {
+            vec![ThreadHeartbeat {
+                partitions_owned: vec![crate::heartbeat::PartitionRef {
+                    topic: "orders".to_string(),
+                    partition: 0,
+                }],
+                ..report("reader-0", "pool")
+            }]
+        };
+        let deployed = || WorkerFacts {
+            commit: Some("c0ffee".to_string()),
+            authority_expires_millis: Some(started_at + 1000),
             ..Default::default()
         };
-        r.record_heartbeat(
-            "w1",
-            vec![],
-            WorkerFacts {
-                supervising: Some(supervising),
-                authority_expires_millis: Some(started_at + 9000),
-                ..Default::default()
-            },
-            Window::default(),
-            started_at + 1,
-        )
-        .unwrap();
+        beat("w1", reading(), deployed(), started_at);
+        beat("w2", reading(), deployed(), started_at);
 
-        let snapshot = r.snapshot();
-        assert_eq!(snapshot.len(), 1, "the thread's row is still there to carry it");
-        assert_eq!(
-            snapshot[0].authority_expires_millis,
-            Some(started_at + 9000),
-            "an idle worker could not correct what its rows claim it holds"
-        );
-        assert_eq!(snapshot[0].commit, None, "nor what it is running");
-        assert_eq!(
-            snapshot[0]
-                .supervising
-                .as_ref()
-                .and_then(|s| s.desired_commit.as_deref()),
-            Some("beef"),
-            "nor what it is trying to deploy, which is what says it is behind rather than idle"
-        );
+        // Its deployment stopped, and it took a new authority. Its supervisor is meanwhile trying to deploy a
+        // commit it has not got running.
+        let itself = ThreadHeartbeat {
+            kind: Some(ThreadKind::Worker),
+            ..report("w1-bootstrap", "pool")
+        };
+        let idle = WorkerFacts {
+            supervising: Some(crate::heartbeat::Supervising {
+                desired_commit: Some("beef".to_string()),
+                phase: Some("starting".to_string()),
+                ..Default::default()
+            }),
+            authority_expires_millis: Some(started_at + 9000),
+            ..Default::default()
+        };
+        beat("w1", vec![itself], idle, started_at + 1);
+
+        let holds = |r: &Registry| {
+            let mut snapshot = r.snapshot();
+            snapshot.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
+            let ids: Vec<&str> = snapshot.iter().map(|t| t.report.thread_id.as_str()).collect();
+            assert_eq!(ids, ["w1-bootstrap", "reader-0"]);
+            let (w1, w2) = (&snapshot[0], &snapshot[1]);
+            assert_eq!(w1.authority_expires_millis, Some(started_at + 9000));
+            assert_eq!(w1.commit, None);
+            assert_eq!(
+                w1.supervising.as_ref().and_then(|s| s.desired_commit.as_deref()),
+                Some("beef")
+            );
+            assert_eq!(w2.worker_id, "w2");
+            assert_eq!(w2.report.partitions_owned.len(), 1);
+            assert_eq!(w2.commit.as_deref(), Some("c0ffee"));
+        };
+        holds(&r);
+        holds(&Registry::open(&path).unwrap());
         cleanup_registry_db(&path);
     }
 

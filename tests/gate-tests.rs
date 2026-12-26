@@ -2918,8 +2918,8 @@ impl Contract {
         let content = "content/application~1json/schema";
         let takes = (body.as_ref()).map(|body| self.fits(&format!("{operation}/requestBody/{content}"), body));
         let (status, answer) = with_headers(leader, headers, method, path, body);
-        let refused = if status == 200 { "200" } else { "default" };
-        if let Err(why) = self.fits(&format!("{operation}/responses/{refused}/{content}"), &answer) {
+        let outcome = if (200..300).contains(&status) { "2XX" } else { "default" };
+        if let Err(why) = self.fits(&format!("{operation}/responses/{outcome}/{content}"), &answer) {
             panic!("{method} {path} answered {status} {answer}, which is not what the document says: {why}");
         }
         if let Some(takes) = takes {
@@ -3046,14 +3046,16 @@ fn the_openapi_file_is_what_a_leader_answers() {
     for (route, methods) in contract.document["paths"].as_object().unwrap() {
         for (method, operation) in methods.as_object().unwrap() {
             let place = format!("/paths/{}/{method}", route.replace('/', "~1"));
-            let answer = &operation["responses"]["200"]["content"];
+            let answer = &operation["responses"]["2XX"]["content"];
             if contract.called.contains(&place) || answer["application/json"].is_null() {
                 continue;
             }
             let name = format!("{} {route}", method.to_uppercase());
-            let example = examples.get(&name).unwrap_or_else(|| panic!("{name} has no example"));
+            // One that a test's leader cannot answer has its example beside its request.
+            let by_hand = reference_operation(&method.to_uppercase(), route);
+            let example = examples.get(&name).unwrap_or(&by_hand["result"]);
             let fits = contract.fits(
-                &format!("{place}/responses/200/content/application~1json/schema"),
+                &format!("{place}/responses/2XX/content/application~1json/schema"),
                 example,
             );
             assert_eq!(fits, Ok(()), "{name}: {example}");
@@ -3116,6 +3118,22 @@ fn a_request_with_an_unknown_field_is_refused() {
         }
     }
     assert!(taken_anyway.is_empty(), "{taken_anyway:#?}");
+
+    // The same inside an object that the request holds.
+    let kind = serde_json::json!({ "type": "email", "to": ["ops@example.org"], "notAField": true });
+    let channel = serde_json::json!({ "id": "", "name": "Ops", "kind": kind });
+    let level = serde_json::json!({ "class": "sources", "level": "debug", "notAField": true });
+    for (path, body) in [
+        (
+            "/api/settings/alerts/channels",
+            serde_json::json!({ "channels": [channel] }),
+        ),
+        ("/api/settings/log-levels", serde_json::json!({ "overrides": [level] })),
+    ] {
+        let (status, answer) = with_key(&leader, &key, "PUT", path, Some(body));
+        assert_eq!(status, 422, "{path}: {answer}");
+        assert!(refused(&answer["errors"][0]["message"]), "{path}: {answer}");
+    }
 }
 
 /// A change to how a source is judged is refused for a source or a worker group the fleet does not run, so a wrong name
@@ -3650,6 +3668,18 @@ fn a_local_account_that_holds_no_area_has_no_session() {
     // The reason is for whoever knows the password.
     let (status, body) = sign_in("not the password at all");
     assert_eq!(status, 401, "{body}");
+    // The log tells an administrator which was which.
+    let refused = leader.logged(&op.session, "accounts", "sign_in_refused", |lines| lines.len() == 2);
+    for reason in [
+        "no role gives access to any area",
+        "no enabled account has this username and password",
+    ] {
+        assert_eq!(
+            refused.iter().filter(|line| line["reason"] == reason).count(),
+            1,
+            "{refused:?}"
+        );
+    }
 
     given(serde_json::json!(["administrator"]));
     assert_eq!(sign_in(CHOSEN_PASSWORD).0, 200);

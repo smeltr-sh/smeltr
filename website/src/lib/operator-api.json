@@ -2,81 +2,54 @@
   {
     "group": "access",
     "method": "GET",
-    "path": "/api/accounts",
-    "summary": "List accounts, roles and key metadata",
-    "access": "Administrator",
-    "note": "The list excludes credential values."
+    "path": "/api/accounts"
   },
   {
     "group": "access",
     "method": "POST",
     "path": "/api/accounts",
-    "summary": "Create a local user or a key account",
-    "access": "Administrator",
     "body": {
       "authSource": "key",
       "displayName": "Reporter",
       "roles": []
-    },
-    "note": "201. For authSource local, also supply username. Save the returned temporaryPassword securely.",
-    "schema": "authSource: string, displayName: string, roles?: array"
+    }
   },
   {
     "group": "access",
     "method": "PATCH",
     "path": "/api/accounts/{id}",
-    "summary": "Change an account’s name, roles or enabled state",
-    "access": "Administrator",
     "body": {
       "displayName": "Daily report"
-    },
-    "note": "Send one or more fields to change. If one change is refused, none is saved. enabled is Boolean and roles replaces the role name array.",
-    "schema": "displayName?: string, enabled?: boolean, roles?: string[]"
+    }
   },
   {
     "group": "access",
     "method": "DELETE",
-    "path": "/api/accounts/{id}",
-    "summary": "Delete an account",
-    "access": "Administrator",
-    "note": "Check ownership and active jobs before removal."
+    "path": "/api/accounts/{id}"
   },
   {
     "group": "access",
     "method": "POST",
     "path": "/api/accounts/{id}/keys",
-    "summary": "Issue a Bearer key for an enabled key account",
-    "access": "Administrator",
     "body": {
       "label": "Report",
       "expiresInDays": 30
-    },
-    "note": "201. Both fields are optional. Set expiresInDays to the number of days the key works, 1 or more. If you omit it, the key expires after 90 days. Set it to null for a key that never expires. Copy key once.",
-    "schema": "label?: string, expiresInDays?: integer|null"
+    }
   },
   {
     "group": "access",
     "method": "DELETE",
-    "path": "/api/accounts/{id}/keys/{key}",
-    "summary": "Revoke one API key",
-    "access": "Administrator",
-    "note": "Use the key ID in the path. Never put the credential in the URL."
+    "path": "/api/accounts/{id}/keys/{key}"
   },
   {
     "group": "access",
     "method": "POST",
-    "path": "/api/accounts/{id}/reset-password",
-    "summary": "Reset a local password and issue a temporary one",
-    "access": "Administrator",
-    "note": "Deliver the temporary password privately."
+    "path": "/api/accounts/{id}/reset-password"
   },
   {
     "group": "access",
     "method": "POST",
-    "path": "/api/accounts/{id}/revoke-sessions",
-    "summary": "End the account’s browser sessions",
-    "access": "Administrator",
-    "note": "Use the key revocation operation for scripts."
+    "path": "/api/accounts/{id}/revoke-sessions"
   },
   {
     "group": "access",
@@ -201,155 +174,107 @@
   {
     "group": "access",
     "method": "GET",
-    "path": "/api/roles",
-    "summary": "List built-in and custom roles",
-    "access": "Administrator"
+    "path": "/api/roles"
   },
   {
     "group": "access",
     "method": "PUT",
     "path": "/api/roles/{name}",
-    "summary": "Create or replace a named role",
-    "access": "Administrator",
     "body": {
       "groups": [],
       "areas": {
         "shared": "viewer"
       }
-    },
-    "note": "groups contains provider group names. Map area IDs to viewer, editor or deployer.",
-    "schema": "groups?: array, areas?: object"
+    }
   },
   {
     "group": "access",
     "method": "DELETE",
-    "path": "/api/roles/{name}",
-    "summary": "Delete a custom role",
-    "access": "Administrator",
-    "note": "Check account assignments before deleting the role."
+    "path": "/api/roles/{name}"
   },
   {
     "group": "admin",
     "method": "GET",
-    "path": "/api/certificates",
-    "summary": "List available certificates and their uses",
-    "access": "Viewer in at least one area"
+    "path": "/api/certificates"
   },
   {
     "group": "admin",
     "method": "POST",
     "path": "/api/certificates",
-    "summary": "Register a supplied certificate or issue one locally",
-    "access": "Administrator",
     "body": {
       "kind": "issued",
       "name": "collector",
       "names": ["collector.example.org"]
-    },
-    "note": "For kind supplied, replace names with certificate and privateKey PEM strings. For issued certificates, names lists DNS names and IP addresses.",
-    "schema": "kind: string, name: string, names: array, description?: string, validityDays?: integer, keyType?: string"
+    }
   },
   {
     "group": "admin",
     "method": "PUT",
     "path": "/api/certificates/{name}",
-    "summary": "Replace a named certificate and its private key",
-    "access": "Administrator",
     "body": {
       "certificate": "CERTIFICATE_PEM",
       "privateKey": "KEY_PEM"
-    },
-    "note": "Send the PEM chain with the matching private key. description is optional.",
-    "schema": "certificate: string, privateKey: string, description?: string"
+    }
   },
   {
     "group": "admin",
     "method": "GET",
-    "path": "/api/secrets",
-    "summary": "List secret names, versions and references",
-    "access": "Viewer in at least one area",
-    "note": "The response contains metadata only."
+    "path": "/api/secrets"
   },
   {
     "group": "admin",
     "method": "POST",
     "path": "/api/secrets",
-    "summary": "Register a worker-local or leader-stored secret",
-    "access": "Administrator",
     "body": {
       "name": "archive",
       "custody": "worker-local"
-    },
-    "note": "Include value only for leader-stored custody. description is optional.",
-    "schema": "name: string, custody: string, description?: string, value?: string"
+    }
   },
   {
     "group": "admin",
     "method": "DELETE",
-    "path": "/api/secrets/{name}",
-    "summary": "Remove an unused secret",
-    "access": "Administrator",
-    "note": "409 if references still prevent removal."
+    "path": "/api/secrets/{name}"
   },
   {
     "group": "admin",
     "method": "POST",
     "path": "/api/secrets/{name}/references",
-    "summary": "Point credential references at a secret version",
-    "access": "Administrator",
     "body": {
       "version": 2,
       "branch": "rotate"
-    },
-    "note": "Inspect files and groups before deploying the change.",
-    "schema": "version: integer, branch: string"
+    }
   },
   {
     "group": "admin",
     "method": "POST",
     "path": "/api/secrets/{name}/verify",
-    "summary": "Check whether a candidate matches a stored version",
-    "access": "Administrator",
     "body": {
       "version": 2,
       "candidate": "REDACTED"
-    },
-    "note": "A mismatch is a successful check with matches false. Observe throttling.",
-    "schema": "version: integer, candidate: string"
+    }
   },
   {
     "group": "admin",
     "method": "POST",
     "path": "/api/secrets/{name}/versions",
-    "summary": "Store a new version of a leader-held secret",
-    "access": "Administrator",
     "body": {
       "value": "REDACTED"
-    },
-    "note": "Existing references still need to be moved to the new version.",
-    "schema": "value: string"
+    }
   },
   {
     "group": "admin",
     "method": "DELETE",
-    "path": "/api/secrets/{name}/versions/{version}",
-    "summary": "Forget one version of a secret",
-    "access": "Administrator",
-    "note": "Use the numeric version. Check deployed references first."
+    "path": "/api/secrets/{name}/versions/{version}"
   },
   {
     "group": "admin",
     "method": "GET",
-    "path": "/api/settings/agent",
-    "summary": "Read the agent provider and model settings",
-    "access": "Administrator"
+    "path": "/api/settings/agent"
   },
   {
     "group": "admin",
     "method": "PUT",
     "path": "/api/settings/agent",
-    "summary": "Configure the agent provider and default model",
-    "access": "Administrator",
     "body": {
       "enabled": true,
       "provider": "anthropic",
@@ -357,23 +282,17 @@
       "model": "claude-opus-5-5",
       "apiKey": "REDACTED",
       "sites": ["docs.example.com"]
-    },
-    "note": "Send apiKey the first time you turn agents on, and when you change the provider or endpoint. Otherwise omit it to keep the stored key. Omit keepDays, contextTokens, instructions or sites to keep the stored value. The instructions field, at most 16 KiB, is what every person's agent follows. The sites field lists the sites whose pages agents may read, such as docs.example.com. An agent cannot send either field. When agents are on and the endpoint reports the model's context size, the leader saves that size in place of contextTokens.",
-    "schema": "enabled: boolean, provider: string, endpoint: string, model: string, apiKey?: string, keepDays?: integer, contextTokens?: integer, instructions?: string, sites?: string[]"
+    }
   },
   {
     "group": "admin",
     "method": "GET",
-    "path": "/api/settings/alerts",
-    "summary": "Read alert channels and mail configuration",
-    "access": "Administrator"
+    "path": "/api/settings/alerts"
   },
   {
     "group": "admin",
     "method": "PUT",
     "path": "/api/settings/alerts/channels",
-    "summary": "Replace the complete alert channel list",
-    "access": "Administrator",
     "body": {
       "channels": [
         {
@@ -385,32 +304,24 @@
           }
         }
       ]
-    },
-    "note": "Omitted channels are removed. Each channel may specify groups, conditions, includeMessage, mutedUntil and a secret. Use a test channel before changing the list.",
-    "schema": "channels: array"
+    }
   },
   {
     "group": "admin",
     "method": "PUT",
     "path": "/api/settings/alerts/mail",
-    "summary": "Set the outgoing mail server for alerts",
-    "access": "Administrator",
     "body": {
       "enabled": true,
       "host": "smtp.example.org",
       "port": 587,
       "encryption": "startTls",
       "from": "alerts@example.org"
-    },
-    "note": "Use tls for immediate TLS. Supply username and password when authentication is required.",
-    "schema": "enabled: boolean, host: string, port: integer, encryption: string, from: string, username?: string, password?: string"
+    }
   },
   {
     "group": "admin",
     "method": "POST",
     "path": "/api/settings/alerts/test",
-    "summary": "Send a real test alert to one channel",
-    "access": "Administrator",
     "body": {
       "id": "ops",
       "name": "Ops",
@@ -419,266 +330,187 @@
         "url": "https://hooks.example.org/hook",
         "format": "genericJson"
       }
-    },
-    "note": "This contacts the recipient. Supply secret separately for a channel that requires one.",
-    "schema": "id: string, name: string, kind: object, secret?: string, groups?: string[], includeMessage?: boolean, conditions?: array, mutedUntil?: integer"
+    }
   },
   {
     "group": "admin",
     "method": "GET",
-    "path": "/api/settings/encryption-key",
-    "summary": "Inspect encryption key status and unreadable entries",
-    "access": "Administrator",
-    "note": "Check state, keyId and path before recovery."
+    "path": "/api/settings/encryption-key"
   },
   {
     "group": "admin",
     "method": "POST",
-    "path": "/api/settings/encryption-key/regenerate",
-    "summary": "Regenerate the leader’s encryption key",
-    "access": "Administrator",
-    "note": "Recovery action. Check the current state and back up key material first. A replacement cannot decrypt values sealed only with a lost key."
+    "path": "/api/settings/encryption-key/regenerate"
   },
   {
     "group": "admin",
     "method": "GET",
-    "path": "/api/settings/git-remote",
-    "summary": "Read the Git remote and synchronization settings",
-    "access": "Administrator"
+    "path": "/api/settings/git-remote"
   },
   {
     "group": "admin",
     "method": "PUT",
     "path": "/api/settings/git-remote",
-    "summary": "Configure the Git remote and polling interval",
-    "access": "Administrator",
     "body": {
       "url": "https://git.example.org/config.git",
       "pollSeconds": 60,
       "approvePushes": true
-    },
-    "note": "Optional user and token provide credentials. Review the push policy before enabling.",
-    "schema": "url: string, pollSeconds: integer, approvePushes?: boolean, user?: string, token?: string"
+    }
   },
   {
     "group": "admin",
     "method": "POST",
-    "path": "/api/settings/git-remote/sync",
-    "summary": "Synchronize with the configured Git remote",
-    "access": "Administrator",
-    "note": "Check remote state before repeating a failed synchronization."
+    "path": "/api/settings/git-remote/sync"
   },
   {
     "group": "admin",
     "method": "GET",
-    "path": "/api/settings/log-levels",
-    "summary": "Read log levels and available override targets",
-    "access": "Administrator"
+    "path": "/api/settings/log-levels"
   },
   {
     "group": "admin",
     "method": "PUT",
     "path": "/api/settings/log-levels",
-    "summary": "Replace the default log level and overrides",
-    "access": "Administrator",
     "body": {
       "default": "info",
       "overrides": []
-    },
-    "note": "Read classes, services and labels from the GET response first.",
-    "schema": "default?: string, overrides?: array"
+    }
   },
   {
     "group": "admin",
     "method": "GET",
-    "path": "/api/settings/oidc",
-    "summary": "Read single sign-on configuration",
-    "access": "Administrator"
+    "path": "/api/settings/oidc"
   },
   {
     "group": "admin",
     "method": "PUT",
     "path": "/api/settings/oidc",
-    "summary": "Configure the OpenID Connect provider",
-    "access": "Administrator",
     "body": {
       "enabled": true,
       "issuer": "https://id.example.org",
       "clientId": "smeltr",
       "clientSecret": "REDACTED"
-    },
-    "note": "Send clientSecret the first time you enable single sign-on, and when you change the issuer or client ID. Otherwise omit it to keep the stored secret. Omit groupsClaim to keep the stored value. Send it empty to go back to the default, \"groups\". Keep a working local administrator while testing.",
-    "schema": "enabled: boolean, issuer: string, clientId: string, clientSecret?: string, groupsClaim?: string"
+    }
   },
   {
     "group": "admin",
     "method": "GET",
-    "path": "/api/settings/sessions",
-    "summary": "Read session lifetimes and their limits",
-    "access": "Administrator"
+    "path": "/api/settings/sessions"
   },
   {
     "group": "admin",
     "method": "PUT",
     "path": "/api/settings/sessions",
-    "summary": "Set the idle and absolute session timeouts",
-    "access": "Administrator",
     "body": {
       "idleSeconds": 1800,
       "absoluteSeconds": 28800
-    },
-    "note": "Use the minSeconds and maxSeconds returned by GET.",
-    "schema": "idleSeconds: integer, absoluteSeconds: integer"
+    }
   },
   {
     "group": "admin",
     "method": "GET",
-    "path": "/api/settings/tls",
-    "summary": "Inspect the served TLS certificate and trust rotation",
-    "access": "Administrator",
-    "note": "Behind a TLS proxy the leader may report false."
+    "path": "/api/settings/tls"
   },
   {
     "group": "admin",
     "method": "PUT",
     "path": "/api/settings/tls",
-    "summary": "Switch the leader to a registered certificate",
-    "access": "Administrator",
     "body": {
       "certificate": "leader"
-    },
-    "note": "Use a certificate name from the certificate list. Verify client trust before switching.",
-    "schema": "certificate: string"
+    }
   },
   {
     "group": "admin",
     "method": "GET",
-    "path": "/api/settings/tls/acme",
-    "summary": "Read automatic certificate ordering settings",
-    "access": "Administrator"
+    "path": "/api/settings/tls/acme"
   },
   {
     "group": "admin",
     "method": "PUT",
     "path": "/api/settings/tls/acme",
-    "summary": "Configure ACME certificate issuance",
-    "access": "Administrator",
     "body": {
       "enabled": true,
       "directory": "https://ca.example.org/directory",
       "names": ["leader.example.com"],
       "challenge": "http-01"
-    },
-    "note": "Challenges include http-01, tls-alpn-01 and dns-01. Configure DNS credentials only for DNS validation.",
-    "schema": "enabled: boolean, directory: string, names?: array, challenge: string, contact?: string, authority?: string, eabKeyId?: string, eabHmac?: string, dnsProvider?: string, keyType?: string, cloudflareToken?: string"
+    }
   },
   {
     "group": "admin",
     "method": "POST",
-    "path": "/api/settings/tls/acme/order",
-    "summary": "Request a certificate from the configured authority",
-    "access": "Administrator",
-    "note": "Check the ordering state before starting another request."
+    "path": "/api/settings/tls/acme/order"
   },
   {
     "group": "admin",
     "method": "POST",
     "path": "/api/settings/tls/rotation",
-    "summary": "Start rotating the leader’s certificate authority",
-    "access": "Administrator",
     "body": {
       "waitHours": 24,
       "authorityValidityDays": 365
-    },
-    "note": "Optional keyType selects the new key algorithm. Check worker trust before cutover.",
-    "schema": "waitHours: integer, authorityValidityDays?: integer, keyType?: string"
+    }
   },
   {
     "group": "admin",
     "method": "DELETE",
     "path": "/api/settings/tls/rotation",
-    "summary": "Cancel the pending authority rotation",
-    "access": "Administrator",
     "body": {
       "incoming": "FINGERPRINT"
-    },
-    "note": "Use the incoming authority identifier from TLS status.",
-    "schema": "incoming: string"
+    }
   },
   {
     "group": "admin",
     "method": "POST",
     "path": "/api/settings/tls/rotation/cutover",
-    "summary": "Cut over to the incoming authority immediately",
-    "access": "Administrator",
     "body": {
       "incoming": "FINGERPRINT"
-    },
-    "note": "Workers that do not trust the incoming authority can lose connectivity.",
-    "schema": "incoming: string"
+    }
   },
   {
     "group": "admin",
     "method": "PUT",
     "path": "/api/settings/tls/rotation/deadline",
-    "summary": "Move the pending rotation deadline",
-    "access": "Administrator",
     "body": {
       "incoming": "FINGERPRINT",
       "deadlineMillis": 1767398400000
-    },
-    "note": "Use an absolute Unix timestamp in milliseconds.",
-    "schema": "incoming: string, deadlineMillis: integer"
+    }
   },
   {
     "group": "admin",
     "method": "GET",
-    "path": "/api/settings/updates",
-    "summary": "Read the update-check policy",
-    "access": "Administrator"
+    "path": "/api/settings/updates"
   },
   {
     "group": "admin",
     "method": "PUT",
     "path": "/api/settings/updates",
-    "summary": "Enable or disable automatic update checks",
-    "access": "Administrator",
     "body": {
       "check": true
-    },
-    "schema": "check: boolean"
+    }
   },
   {
     "group": "admin",
     "method": "POST",
     "path": "/api/settings/updates/check",
-    "summary": "Check for a newer release now",
-    "access": "Administrator",
     "result": {
+      "errors": [],
+      "ok": true,
       "settings": {
         "check": true
       }
-    },
-    "note": "Read system information for release details."
+    }
   },
   {
     "group": "admin",
     "method": "GET",
-    "path": "/api/settings/workers",
-    "summary": "Read the retention policy for ephemeral workers",
-    "access": "Administrator"
+    "path": "/api/settings/workers"
   },
   {
     "group": "admin",
     "method": "PUT",
     "path": "/api/settings/workers",
-    "summary": "Set how long silent ephemeral workers stay listed",
-    "access": "Administrator",
     "body": {
       "ephemeralForgetAfterSeconds": 86400
-    },
-    "note": "Shortening this interval can remove old roster entries.",
-    "schema": "ephemeralForgetAfterSeconds: integer"
+    }
   },
   {
     "group": "docs",

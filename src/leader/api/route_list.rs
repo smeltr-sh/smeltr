@@ -14,7 +14,7 @@
 
 use axum::extract::{DefaultBodyLimit, Extension, Multipart, Path, Query, State};
 use axum::handler::Handler;
-use axum::http::Method;
+use axum::http::{HeaderMap, Method};
 use axum::routing::{MethodFilter, MethodRouter};
 use axum::{Json, Router};
 use schemars::generate::SchemaSettings;
@@ -88,6 +88,7 @@ impl<T> Shaped for State<T> {}
 impl<T> Shaped for Extension<T> {}
 impl<T> Shaped for Option<Extension<T>> {}
 impl<T> Shaped for Path<T> {}
+impl Shaped for HeaderMap {}
 
 impl<T: JsonSchema> Shaped for Query<T> {
     fn shape(types: &mut Types, shapes: &mut Shapes) {
@@ -492,7 +493,7 @@ pub(crate) fn openapi(list: &[Listed]) -> Value {
             "security": security,
             "parameters": parameters,
             "responses": {
-                "200": { "description": "Done. `errors` holds any warnings.", "content": answers(true) },
+                "2XX": { "description": "Done. `errors` holds any warnings.", "content": answers(true) },
                 "default": { "description": "Refused. `errors` says why.", "content": answers(false) },
             },
         });

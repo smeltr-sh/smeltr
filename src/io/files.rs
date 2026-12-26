@@ -1845,19 +1845,24 @@ fn seal(file: OpenFile) -> Result<(DataFile, Upload), String> {
 /// `CONFLICT_WAIT_MAX`, so the writers that collided try again at different times.
 pub(crate) struct Retry {
     deadline: Instant,
+    stall_after: Duration,
     backoff: Duration,
+    failed: u32,
 }
 
 impl Retry {
     pub(crate) fn new(first_attempt: Instant, stall_after: Duration) -> Retry {
         Retry {
             deadline: first_attempt + stall_after,
+            stall_after,
             backoff: BACKOFF_MIN,
+            failed: 0,
         }
     }
 
     /// How long to wait before the next attempt, or `None` to give up.
     pub(crate) fn next(&mut self, error: &CommitError, now: Instant) -> Option<Duration> {
+        self.failed += 1;
         if now >= self.deadline {
             return None;
         }
@@ -1869,6 +1874,13 @@ impl Retry {
             CommitError::Transient(_) | CommitError::Unknown(_) => Some(wait),
             CommitError::Unfit(_) => None,
         }
+    }
+
+    /// The error of a commit given up on, when every attempt was a `Conflict`.
+    pub(crate) fn conflicted(&self) -> String {
+        let (within, failed) = (self.stall_after, self.failed);
+        let times = if failed == 1 { "time" } else { "times" };
+        format!("commit did not land within {within:?}: other writer commits interrupted the write {failed} {times}")
     }
 }
 
@@ -2081,7 +2093,7 @@ pub(crate) fn wait<T, E: std::fmt::Display>(
 
 /// Runs `calls` side by side on `runtime`, each failing when it has not answered within `after`. The answers are in
 /// the calls' order.
-fn wait_each<T, E: std::fmt::Display, F: Future<Output = Result<T, E>>>(
+pub(crate) fn wait_each<T, E: std::fmt::Display, F: Future<Output = Result<T, E>>>(
     runtime: &tokio::runtime::Runtime,
     after: Duration,
     calls: impl IntoIterator<Item = F>,
