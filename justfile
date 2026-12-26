@@ -644,8 +644,11 @@ check-live: check-all live-tests
 [env("S2S_FORWARDER_TEST_IMAGE", "splunk/universalforwarder:10.6.0.5@sha256:944fd52a8da3cb5709532a8d8e349732fdccaf6e09c165d1877be7c41f1c88e3")]
 [env("SMELTR_LIVE_TESTS", "required")]
 [env("SMELTR_NO_GUI", "1")]
-live-tests: live-up
+live-tests: need-docker
     #!/usr/bin/env bash
+    # Built before the services start: compiling the crate's unit tests takes about 9 GB, and a runner has 16 GB for
+    # that and every service.
+    cargo test --lib --no-run && cargo test --test integration --no-run && just live-up || exit 1
     # Every line runs, whichever failed before it, so one failure hides no other; the recipe fails at the end.
     failed=()
     t() { "$@" || failed+=("$*"); }
