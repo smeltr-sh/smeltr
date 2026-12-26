@@ -546,7 +546,9 @@ pub(crate) mod tests {
     use crate::io::delta::fake_store::FakeStore;
     use crate::io::object_source::ObjectSource;
     use crate::io::objects;
-    use crate::io::table_source::tests::{DEADLINE, POLL, at_commit, found, keep, lapsing, read, replaced, stopped};
+    use crate::io::table_source::tests::{
+        DEADLINE, POLL, Turns, at_commit, found, keep, lapsing, read, replaced, stopped,
+    };
     use crate::io::{Progress, Source};
 
     /// A Delta table in memory, whose log and files a test writes.
@@ -1457,8 +1459,9 @@ pub(crate) mod tests {
     struct Data {
         add: Value,
         rows: Vec<Row>,
-        /// The positions its deletion vector names.
+        /// The positions its deletion vector names, and that vector's file.
         deleted: BTreeSet<u64>,
+        vector: Option<String>,
     }
 
     impl Data {
@@ -1589,6 +1592,7 @@ pub(crate) mod tests {
                     add,
                     rows: rows.iter().map(|(row, _)| *row).collect(),
                     deleted: BTreeSet::new(),
+                    vector: None,
                 });
             }
             written
@@ -1621,6 +1625,7 @@ pub(crate) mod tests {
         fn take(&mut self, at: usize) -> Data {
             let file = self.files.swap_remove(at);
             self.unused.push(path_of(&file.add));
+            self.unused.extend(file.vector.clone());
             file
         }
 
@@ -1651,6 +1656,7 @@ pub(crate) mod tests {
             let positions: Vec<u64> = file.deleted.iter().copied().collect();
             let removed = remove(&file.add);
             file.add = self.lake.deleting(&file.add, &name, &positions);
+            self.unused.extend(file.vector.replace(name));
             let mut actions = vec![removed, file.add.clone()];
             let mut changes = Vec::new();
             if updates {
@@ -1807,10 +1813,11 @@ pub(crate) mod tests {
             rewritten_files: table.rewritten_files,
             ..config(StartPosition::Earliest)
         };
-        let (mut worker, mut progress, mut first) = (None, Progress::default(), true);
-        for _ in 0..24 {
+        let (mut turns, mut first) = (Turns::default(), true);
+        for step in 0..=24 {
             let at = rng.index(table.files.len());
-            match (rng.below(12), at) {
+            // The last step is a read, so the source sends what every step before it changed.
+            match (if step == 24 { 9 } else { rng.below(12) }, at) {
                 (0 | 1, _) => table.append(&mut rng),
                 (2, Some(at)) => table.mark(&mut rng, at, false),
                 (3, Some(at)) => table.mark(&mut rng, at, true),
@@ -1825,26 +1832,13 @@ pub(crate) mod tests {
                             .map(|(_, row)| row.id)
                             .collect();
                     }
-                    let source = worker.get_or_insert_with(|| {
-                        let mut source = table.lake.source(config.clone());
-                        source.resume(progress.clone()).unwrap();
-                        source
-                    });
-                    let mut expected = std::mem::take(&mut table.expected);
-                    let sent = read(source, expected.len());
-                    expected.sort_unstable();
-                    if sent != expected {
-                        return Err(format!(
-                            "sent {sent:?} where the commits hold {expected:?}, after {:?}",
-                            table.reached
-                        ));
-                    }
-                    keep(&mut progress, source.take_progress());
+                    (turns.read(|| table.lake.source(config.clone()), &mut table.expected))
+                        .map_err(|why| format!("{why}, after {:?}", table.reached))?;
                     if rng.chance(3) {
                         table.clean();
                     }
                     if rng.chance(2) {
-                        worker = None;
+                        turns.worker = None;
                         table.reached.push("another worker".to_string());
                     }
                 }
