@@ -12,9 +12,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use smeltr::io::line_breaker::LineBreaker;
@@ -22,9 +22,9 @@ use smeltr::io::settings::{ConnectionLimits, HecReceiverConfig, Receiver};
 use smeltr::io::{Source, SourceRecord};
 use smeltr::plan::fields::SourceMeta;
 
-use crate::harness::docker::{Container, Hook, Scratch, container_logs, share};
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::port;
+use crate::harness::real_sender::{self, Launch, Panics, RealSender};
 use crate::harness::receiver::{self, Answer, Pki, Presents, Request, Tls};
 use crate::harness::wait_for;
 
@@ -1247,8 +1247,8 @@ struct Told {
     request_bytes: Option<usize>,
 }
 
-/// The collector's configuration: tail `app.log`, and export to `at` as `told` says, over TLS when `tls` is not None.
-fn collector_config(at: SocketAddr, token: &str, tls: Tls, told: &Told) -> String {
+/// The collector in `image`, told to tail `app.log`, and export to `at` as `told` says, over TLS when `tls` is not None.
+fn collector(image: &str, at: SocketAddr, token: &str, tls: Tls, told: &Told) -> Launch {
     let scheme = if tls == Tls::None { "http" } else { "https" };
     // The exporter sends to its endpoint as given, so raw events go to the raw endpoint.
     let path = if told.raw {
@@ -1283,17 +1283,17 @@ fn collector_config(at: SocketAddr, token: &str, tls: Tls, told: &Told) -> Strin
             "    tls: {ca_file: /smeltr/ca.pem, cert_file: /smeltr/sender.pem, key_file: /smeltr/sender-key.pem}\n",
         ),
     }
-    format!(
+    let config = format!(
         "receivers:\n  filelog:\n    include: [/smeltr/app.log]\n    start_at: beginning\nexporters:\n  splunk_hec:\n\
          {exporter}service:\n  telemetry:\n    metrics: {{level: none}}\n  pipelines:\n    logs:\n      receivers: \
          [filelog]\n      exporters: [splunk_hec]\n"
-    )
+    );
+    Launch::collector(image, config)
 }
 
-/// Fluent Bit's configuration: tail `app.log`, read each line as JSON where it sends envelopes raw, and send to `at`
+/// Fluent Bit in `image`, told to tail `app.log`, read each line as JSON where it sends envelopes raw, and send to `at`
 /// as `told` says, over TLS when `tls` is not None.
-fn fluent_bit_config(at: SocketAddr, token: &str, tls: Tls, told: &Told) -> String {
-    let parser = if told.raw { "    Parser json\n" } else { "" };
+fn fluent_bit(image: &str, at: SocketAddr, token: &str, tls: Tls, told: &Told) -> Launch {
     let mut output = format!(
         "[OUTPUT]\n    Name splunk\n    Match *\n    Host localhost\n    Port {}\n    Splunk_Token {token}\n    \
          Splunk_Send_Raw {}\n    Retry_Limit 10\n",
@@ -1319,16 +1319,7 @@ fn fluent_bit_config(at: SocketAddr, token: &str, tls: Tls, told: &Told) -> Stri
     if let Some(channel) = &told.channel {
         output.push_str(&format!("    Channel {channel}\n"));
     }
-    if tls != Tls::None {
-        output.push_str("    TLS On\n    TLS.Verify On\n    TLS.CA_File /smeltr/ca.pem\n    TLS.Vhost localhost\n");
-    }
-    if tls.checks_sender() {
-        output.push_str("    TLS.Crt_File /smeltr/sender.pem\n    TLS.Key_File /smeltr/sender-key.pem\n");
-    }
-    format!(
-        "[SERVICE]\n    Flush 1\n    Grace 1\n    Log_Level info\n    Parsers_File /fluent-bit/etc/parsers.conf\n\
-         [INPUT]\n    Name tail\n    Path /smeltr/app.log\n    Read_from_Head On\n{parser}{output}"
-    )
+    Launch::fluent_bit(image, if told.raw { "    Parser json\n" } else { "" }, &output, tls)
 }
 
 /// A real OpenTelemetry Collector or Fluent Bit tails a file of random lines and sends them to receivers of random
@@ -1338,20 +1329,12 @@ fn fluent_bit_config(at: SocketAddr, token: &str, tls: Tls, told: &Told) -> Stri
 #[test]
 fn live_senders_deliver_every_line_once_under_random_configurations() {
     const TEST: &str = "live_senders_deliver_every_line_once_under_random_configurations";
-    let (Some(collector), Some(fluent_bit)) = (crate::live::otel_collector(TEST), crate::live::fluent_bit(TEST)) else {
+    let (Some(collector_image), Some(fluent_bit_image)) =
+        (crate::live::otel_collector(TEST), crate::live::fluent_bit(TEST))
+    else {
         return;
     };
-    // A panic on any thread but the test's own is the receiver's: its handlers run on the runtime's threads, where a
-    // panic drops a connection and fails no test by itself.
-    let panicked = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let seen = panicked.clone();
-    let test_thread = std::thread::current().id();
-    let _hook = Hook::set(Box::new(move |info| {
-        if std::thread::current().id() != test_thread {
-            seen.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        eprintln!("{info}");
-    }));
+    let panics = Panics::watch();
     crate::certs::install_provider();
     let pki = Pki::new();
     let ipv6 = receiver::ipv6();
@@ -1376,18 +1359,14 @@ fn live_senders_deliver_every_line_once_under_random_configurations() {
 
     fuzz::run(1..25, |seed| {
         // A panic is the seed's own receiver's only while one seed runs.
-        panicked.store(false, std::sync::atomic::Ordering::Relaxed);
+        panics.forget();
         let mut rng = Rng::seeded(seed);
         let sender = match seed % 2 {
             0 => Sender::Collector,
             _ => Sender::FluentBit,
         };
         let mut settings = random_settings(&mut rng, ipv6);
-        // A sender reaches the receiver over IPv4, on the host's network, by the name its certificate is for.
-        settings.connect = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), settings.connect.port());
-        if !settings.listen.ip().is_unspecified() {
-            settings.listen = settings.connect;
-        }
+        real_sender::reach_over_ipv4(&mut settings.listen, &mut settings.connect);
         settings.max_request_bytes = *rng.pick(&[1 << 20, 8 << 20]);
         // Only Fluent Bit names a channel, so only its token may acknowledge.
         let acknowledges = sender == Sender::FluentBit && rng.chance(2);
@@ -1430,9 +1409,6 @@ fn live_senders_deliver_every_line_once_under_random_configurations() {
         );
         let mut source = open(&settings, &pki, ConnectionLimits::default(), true);
 
-        let scratch = Scratch(std::env::temp_dir().join(format!("smeltr-hec-fuzz-{}-{seed}", std::process::id())));
-        let dir = &scratch.0;
-        std::fs::create_dir_all(dir).unwrap();
         let n = 1 + rng.below(300);
         // Each line names itself; Fluent Bit reads a raw line as the envelope it sends.
         let lines: Vec<String> = (0..n)
@@ -1453,98 +1429,39 @@ fn live_senders_deliver_every_line_once_under_random_configurations() {
             }
             envelope
         };
-        let file: String = match (sender, told.raw) {
+        let log = match (sender, told.raw) {
             (Sender::FluentBit, true) => lines.iter().map(|l| format!("{}\n", envelope(l))).collect(),
-            _ => lines.iter().map(|l| format!("{l}\n")).collect(),
+            _ => real_sender::log_of(&lines),
         };
-        std::fs::write(dir.join("app.log"), file).unwrap();
-        std::fs::write(dir.join("ca.pem"), &pki.authority.pem).unwrap();
-        std::fs::write(dir.join("sender.pem"), &pki.sender.certificate).unwrap();
-        std::fs::write(dir.join("sender-key.pem"), &pki.sender.key).unwrap();
-        let (image, config, args): (&str, _, Vec<&str>) = match sender {
-            Sender::Collector => (
-                &collector,
-                (
-                    "config.yaml",
-                    collector_config(settings.connect, &token, settings.tls, &told),
-                ),
-                vec!["--config", "/smeltr/config.yaml"],
-            ),
-            Sender::FluentBit => (
-                &fluent_bit,
-                (
-                    "fluent-bit.conf",
-                    fluent_bit_config(settings.connect, &token, settings.tls, &told),
-                ),
-                vec!["/fluent-bit/bin/fluent-bit", "-c", "/smeltr/fluent-bit.conf"],
-            ),
+        let launch = match sender {
+            Sender::FluentBit => fluent_bit(&fluent_bit_image, settings.connect, &token, settings.tls, &told),
+            Sender::Collector => collector(&collector_image, settings.connect, &token, settings.tls, &told),
         };
-        std::fs::write(dir.join(config.0), &config.1).unwrap();
-        share(dir);
-        let name = format!("smeltr-hec-fuzz-{}-{seed}", std::process::id());
-        let started = std::process::Command::new("docker")
-            .args(["run", "-d", "--rm", "--network", "host", "--name", &name, "-v"])
-            .arg(format!("{}:/smeltr:ro", dir.display()))
-            .arg(image)
-            .args(&args)
-            .output()
-            .expect("docker runs");
-        if !started.status.success() {
-            return Err(format!("docker run: {}", String::from_utf8_lossy(&started.stderr)));
-        }
-        let container = Container(name);
-
-        let meta = SourceMeta::HEC_RECEIVER;
-        let mut arrived: BTreeMap<String, usize> = BTreeMap::new();
-        let deadline = Instant::now() + Duration::from_secs(90);
-        let take = |batch: &[SourceRecord]| {
-            for (record, object) in batch.iter().zip(meta.objects(batch, Some("hec"))) {
-                if std::env::var("SMELTR_HEC_FUZZ_SHOW").is_ok() {
-                    eprintln!("{:?} {object:?}", String::from_utf8_lossy(record.bytes().unwrap()));
-                }
-                let line = check_live_record(sender, &told, record, &object, &lines)
-                    .map_err(|why| format!("{what}: {why}: {object:?}"))?;
-                *arrived.entry(line).or_default() += 1;
-            }
-            if panicked.load(std::sync::atomic::Ordering::Relaxed) {
-                return Err(format!("{what}: the receiver panicked"));
-            }
-            Ok(arrived.len() == n)
+        let real = RealSender::start(&format!("hec-fuzz-{seed}"), &pki, &log, &launch)?;
+        let show = std::env::var("SMELTR_HEC_FUZZ_SHOW").is_ok();
+        let read = |batch: &[SourceRecord]| {
+            (batch.iter().zip(SourceMeta::HEC_RECEIVER.objects(batch, Some("hec"))))
+                .map(|(record, object)| {
+                    if show {
+                        eprintln!("{:?} {object:?}", String::from_utf8_lossy(record.bytes().unwrap()));
+                    }
+                    check_live_record(sender, &told, record, &object).map_err(|why| format!("{why}: {object:?}"))
+                })
+                .collect()
         };
-        // Once every line is in, a little longer, for any sent again.
-        if !receiver::drain(
-            &mut source,
-            Duration::from_millis(200),
-            Duration::from_secs(3),
-            deadline,
-            take,
-        )? {
-            return Err(format!(
-                "{what}: {} of {n} lines arrived\n{}",
-                arrived.len(),
-                container_logs(&container.0)
-            ));
-        }
-        if let Some((line, times)) = arrived.iter().find(|(_, times)| **times > 1) {
-            return Err(format!("{what}: {line:?} arrived {times} times"));
-        }
-        let logs = container_logs(&container.0);
-        let failed = ["Exporting failed", "\terror\t", "[error]", "[ warn]"];
-        if failed.iter().any(|f| logs.contains(f)) {
-            return Err(format!("{what}: the sender logged a failure:\n{logs}"));
-        }
-        Ok(())
+        (real.delivers_each_once(&lines, &mut source, &panics, read))
+            .and_then(|()| real.logged_none_of(&["Exporting failed", "\terror\t", "[error]", "[ warn]"]))
+            .map_err(|why| format!("{what}: {why}"))
     });
     cov.assert_complete();
 }
 
-/// The line `record` carries, of those the sender tailed, or why it is not one filed as the sender was told.
+/// The line `record` carries, or why it is not one filed as the sender was told.
 fn check_live_record(
     sender: Sender,
     told: &Told,
     record: &SourceRecord,
     object: &serde_json::Map<String, Value>,
-    lines: &[String],
 ) -> Result<String, String> {
     let raw = String::from_utf8_lossy(record.bytes().unwrap()).to_string();
     // Fluent Bit sends a tailed line as a record holding it under `log`; a raw line, read as JSON, is the envelope.
@@ -1555,9 +1472,6 @@ fn check_live_record(
         }
         _ => raw,
     };
-    if !lines.contains(&line) {
-        return Err(format!("{line:?} is no line the sender tailed"));
-    }
     let filed = |key: &str| object.get(key).and_then(Value::as_str);
     for (key, told) in [
         ("host", told.host),

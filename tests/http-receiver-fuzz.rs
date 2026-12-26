@@ -9,11 +9,10 @@
 //! answer and which records it must give. A deterministic PRNG over a seed range, from `harness::fuzz`: a failure names
 //! its seed, and the fuzzer checks that its seeds reached every option it knows.
 
-use std::collections::BTreeMap;
 use std::io::Write;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::Value;
 use smeltr::format::encoding::Encoding;
@@ -23,9 +22,9 @@ use smeltr::io::{Source, SourceRecord};
 use smeltr::plan::fields::SourceMeta;
 
 use crate::harness::check_decoded;
-use crate::harness::docker::{Container, Hook, Scratch, container_logs, share};
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::port;
+use crate::harness::real_sender::{self, Launch, Panics, RealSender};
 use crate::harness::receiver::{self, Answer, Pki, Presents, Request, Tls};
 
 /// One receiver's settings, as an operator could save them.
@@ -777,9 +776,9 @@ struct Told {
     gzip: bool,
 }
 
-/// Fluent Bit's configuration: tail `app.log`, and send to `at`'s `path` as `told` says, presenting `token` where it
+/// Fluent Bit in `image`, told to tail `app.log`, and send to `at`'s `path` as `told` says, presenting `token` where it
 /// has one, over TLS when `tls` is not None.
-fn fluent_bit_config(at: SocketAddr, path: &str, token: Option<&str>, tls: Tls, told: &Told) -> String {
+fn fluent_bit(image: &str, at: SocketAddr, path: &str, token: Option<&str>, tls: Tls, told: &Told) -> Launch {
     let mut output = format!(
         "[OUTPUT]\n    Name http\n    Match *\n    Host localhost\n    Port {}\n    URI {path}\n    Format {}\n    \
          Retry_Limit 10\n",
@@ -792,16 +791,7 @@ fn fluent_bit_config(at: SocketAddr, path: &str, token: Option<&str>, tls: Tls, 
     if told.gzip {
         output.push_str("    Compress gzip\n");
     }
-    if tls != Tls::None {
-        output.push_str("    TLS On\n    TLS.Verify On\n    TLS.CA_File /smeltr/ca.pem\n    TLS.Vhost localhost\n");
-    }
-    if tls.checks_sender() {
-        output.push_str("    TLS.Crt_File /smeltr/sender.pem\n    TLS.Key_File /smeltr/sender-key.pem\n");
-    }
-    format!(
-        "[SERVICE]\n    Flush 1\n    Grace 1\n    Log_Level info\n[INPUT]\n    Name tail\n    Path /smeltr/app.log\n    \
-         Read_from_Head On\n{output}"
-    )
+    Launch::fluent_bit(image, "", &output, tls)
 }
 
 /// The lines a record carries: each JSON value in it, an array's elements each, holds one under `log`.
@@ -830,18 +820,10 @@ fn lines_of(record: &[u8]) -> Result<Vec<String>, String> {
 #[test]
 fn live_fluent_bit_delivers_every_line_once_under_random_configurations() {
     const TEST: &str = "live_fluent_bit_delivers_every_line_once_under_random_configurations";
-    let Some(fluent_bit) = crate::live::fluent_bit(TEST) else {
+    let Some(image) = crate::live::fluent_bit(TEST) else {
         return;
     };
-    // A panic on the receiver's threads drops a connection and fails no test by itself.
-    let panicked = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let seen = panicked.clone();
-    let _hook = Hook::set(Box::new(move |info| {
-        if std::thread::current().name() == Some("smeltr-receiver") {
-            seen.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        eprintln!("{info}");
-    }));
+    let panics = Panics::watch();
     crate::certs::install_provider();
     let pki = Pki::new();
     let ipv6 = receiver::ipv6();
@@ -864,14 +846,10 @@ fn live_fluent_bit_delivers_every_line_once_under_random_configurations() {
 
     fuzz::run(1..22, |seed| {
         // A panic is the seed's own receiver's only while one seed runs.
-        panicked.store(false, std::sync::atomic::Ordering::Relaxed);
+        panics.forget();
         let mut rng = Rng::seeded(seed);
         let mut settings = random_settings(&mut rng, ipv6);
-        // A sender reaches the receiver over IPv4, on the host's network, by the name its certificate is for.
-        settings.connect = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), settings.connect.port());
-        if !settings.listen.ip().is_unspecified() {
-            settings.listen = settings.connect;
-        }
+        real_sender::reach_over_ipv4(&mut settings.listen, &mut settings.connect);
         settings.max_request_bytes = *rng.pick(&[1 << 20, 8 << 20]);
         // Each pair, under each way of serving TLS, within twenty-one seeds.
         let (format, records) = pairs[seed as usize % pairs.len()];
@@ -899,76 +877,29 @@ fn live_fluent_bit_delivers_every_line_once_under_random_configurations() {
         );
         let (mut source, meta) = open(&settings, &pki, ConnectionLimits::default(), true);
 
-        let scratch = Scratch(std::env::temp_dir().join(format!("smeltr-http-fuzz-{}-{seed}", std::process::id())));
-        let dir = &scratch.0;
-        std::fs::create_dir_all(dir).unwrap();
-        let n = 1 + rng.below(300);
-        // Each line names itself.
-        let lines: Vec<String> = (0..n)
-            .map(|i| format!("line {seed}-{i} {} été \"q\" \\", "x".repeat(rng.below(200))))
-            .collect();
-        let file: String = lines.iter().map(|l| format!("{l}\n")).collect();
-        std::fs::write(dir.join("app.log"), file).unwrap();
-        std::fs::write(dir.join("ca.pem"), &pki.authority.pem).unwrap();
-        std::fs::write(dir.join("sender.pem"), &pki.sender.certificate).unwrap();
-        std::fs::write(dir.join("sender-key.pem"), &pki.sender.key).unwrap();
-        let config = fluent_bit_config(settings.connect, settings.path.1, token.as_deref(), settings.tls, &told);
-        std::fs::write(dir.join("fluent-bit.conf"), config).unwrap();
-        share(dir);
-        let name = format!("smeltr-http-fuzz-{}-{seed}", std::process::id());
-        let started = std::process::Command::new("docker")
-            .args(["run", "-d", "--network", "host", "--name", &name, "-v"])
-            .arg(format!("{}:/smeltr:ro", dir.display()))
-            .arg(&fluent_bit)
-            .args(["/fluent-bit/bin/fluent-bit", "-c", "/smeltr/fluent-bit.conf"])
-            .output()
-            .expect("docker runs");
-        // A run that fails may still have created its container.
-        let container = Container(name);
-        if !started.status.success() {
-            return Err(format!("docker run: {}", String::from_utf8_lossy(&started.stderr)));
-        }
-
+        let lines = real_sender::random_lines(&mut rng, seed, 300);
+        let launch = fluent_bit(
+            &image,
+            settings.connect,
+            settings.path.1,
+            token.as_deref(),
+            settings.tls,
+            &told,
+        );
+        let log = real_sender::log_of(&lines);
+        let sender = RealSender::start(&format!("http-fuzz-{seed}"), &pki, &log, &launch)?;
         let remote = settings.connect.ip().to_string();
-        let mut arrived: BTreeMap<String, usize> = BTreeMap::new();
-        let deadline = Instant::now() + Duration::from_secs(90);
-        let take = |batch: &[SourceRecord]| {
-            check_decoded(batch, &meta, settings.encoding).map_err(|why| format!("{what}: {why}"))?;
-            for record in read_back(batch, &remote).map_err(|why| format!("{what}: {why}"))? {
-                for line in lines_of(&record).map_err(|why| format!("{what}: {why}"))? {
-                    if !lines.contains(&line) {
-                        return Err(format!("{what}: {line:?} is no line Fluent Bit tailed"));
-                    }
-                    *arrived.entry(line).or_default() += 1;
-                }
+        let read = |batch: &[SourceRecord]| {
+            check_decoded(batch, &meta, settings.encoding)?;
+            let mut lines = Vec::new();
+            for record in read_back(batch, &remote)? {
+                lines.extend(lines_of(&record)?);
             }
-            if panicked.load(std::sync::atomic::Ordering::Relaxed) {
-                return Err(format!("{what}: the receiver panicked"));
-            }
-            Ok(arrived.len() == n)
+            Ok(lines)
         };
-        // Once every line is in, a little longer, for any sent again.
-        if !receiver::drain(
-            &mut source,
-            Duration::from_millis(200),
-            Duration::from_secs(3),
-            deadline,
-            take,
-        )? {
-            return Err(format!(
-                "{what}: {} of {n} lines arrived\n{}",
-                arrived.len(),
-                container_logs(&container.0)
-            ));
-        }
-        if let Some((line, times)) = arrived.iter().find(|(_, times)| **times > 1) {
-            return Err(format!("{what}: {line:?} arrived {times} times"));
-        }
-        let logs = container_logs(&container.0);
-        if logs.contains("[error]") || logs.contains("[ warn]") {
-            return Err(format!("{what}: Fluent Bit logged a failure:\n{logs}"));
-        }
-        Ok(())
+        (sender.delivers_each_once(&lines, &mut source, &panics, read))
+            .and_then(|()| sender.logged_none_of(&["[error]", "[ warn]"]))
+            .map_err(|why| format!("{what}: {why}"))
     });
     cov.assert_complete();
 }

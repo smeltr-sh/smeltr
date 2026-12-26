@@ -74,9 +74,12 @@ pub(crate) fn routes() -> Routes<AppState> {
             "/api/secrets/{name}/verify",
             Methods::new().post(
                 "Check whether a value is the one that a secret has",
-                "`matches` is also false if the secret does not have that version. You can \
-                 check each secret 5 times a minute. After that, the request is refused with \
-                 429.",
+                "`matches` is also false if the leader cannot decrypt that version. For the \
+                 newest version, check whether `unopenable` in `GET \
+                 /api/settings/encryption-key` lists the secret. The leader cannot decrypt an \
+                 older version if the encryption key was replaced after that version was \
+                 stored. You can check each secret 5 times a minute. After that, the request \
+                 is refused with 429.",
                 verify_secret,
             ),
         )
@@ -341,7 +344,8 @@ pub(crate) async fn delete_secret(
 }
 
 /// Whether a candidate is the stored value -- what tells an admin a credential still needs rotating without showing
-/// it to them. Every attempt is logged whatever the answer, and the rate is bounded (see [`VerifyLimiter`]).
+/// it to them. Every check of a version the leader holds is logged, whatever the answer. The rate is bounded (see
+/// [`VerifyLimiter`]).
 pub(crate) async fn verify_secret(
     State(state): State<AppState>,
     actor: Option<axum::Extension<store::Actor>>,

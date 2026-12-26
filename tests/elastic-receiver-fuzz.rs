@@ -11,20 +11,20 @@
 //! answer and which records it must give. A deterministic PRNG over a seed range, from `harness::fuzz`: a failure names
 //! its seed, and the fuzzer checks that its seeds reached every option it knows.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io::Write;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::Value;
 use smeltr::io::settings::{ConnectionLimits, Receiver};
 use smeltr::io::{Source, SourceRecord};
 use smeltr::plan::fields::SourceMeta;
 
-use crate::harness::docker::{Container, Hook, Scratch, container_logs, share};
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::port;
+use crate::harness::real_sender::{self, Launch, Panics, RealSender};
 use crate::harness::receiver::{self, Answer, Pki, Presents, Request, Tls};
 
 /// One receiver's settings, as an operator could save them.
@@ -1187,9 +1187,9 @@ struct Told {
     mapping: Option<&'static str>,
 }
 
-/// Filebeat's configuration: tail `app.log`, and send to `at` as `told` says, presenting `token`, over TLS when `tls`
-/// is not None.
-fn filebeat_config(at: SocketAddr, token: &str, tls: Tls, told: &Told) -> String {
+/// Filebeat in `image`, told to tail `app.log`, and send to `at` as `told` says, presenting `token`, over TLS when
+/// `tls` is not None.
+fn filebeat(image: &str, at: SocketAddr, token: &str, tls: Tls, told: &Told) -> Launch {
     let scheme = if tls == Tls::None { "http" } else { "https" };
     let mut output = format!(
         "  hosts: [\"{scheme}://localhost:{}\"]\n  compression_level: {}\n  backoff.init: 100ms\n  backoff.max: 1s\n",
@@ -1217,16 +1217,24 @@ fn filebeat_config(at: SocketAddr, token: &str, tls: Tls, told: &Told) -> String
         output.push_str("  ssl.certificate: /smeltr/sender.pem\n  ssl.key: /smeltr/sender-key.pem\n");
     }
     // A receiver has no templates or lifecycle policies to set up, and an index of its own names a template.
-    format!(
+    let config = format!(
         "filebeat.inputs:\n  - type: filestream\n    id: app\n    paths: [/smeltr/app.log]\noutput.elasticsearch:\n\
          {output}setup.template.enabled: false\nsetup.template.name: fuzz\nsetup.template.pattern: \"fuzz-*\"\n\
          setup.ilm.enabled: false\n"
-    )
+    );
+    let filebeat = [image, "-e", "--strict.perms=false", "-c", "/smeltr/filebeat.yml"];
+    Launch {
+        config: Some(("filebeat.yml", config)),
+        // Filebeat reads only files its own user owns, unless it runs as root.
+        run: (["--user", "root"].iter().chain(&filebeat))
+            .map(|arg| arg.to_string())
+            .collect(),
+    }
 }
 
-/// Fluent Bit's configuration: tail `app.log`, and send to `at` as `told` says, presenting `token`, over TLS when `tls`
-/// is not None.
-fn fluent_bit_config(at: SocketAddr, token: &str, tls: Tls, told: &Told) -> String {
+/// Fluent Bit in `image`, told to tail `app.log`, and send to `at` as `told` says, presenting `token`, over TLS when
+/// `tls` is not None.
+fn fluent_bit(image: &str, at: SocketAddr, token: &str, tls: Tls, told: &Told) -> Launch {
     let mut output = format!(
         "[OUTPUT]\n    Name es\n    Match *\n    Host localhost\n    Port {}\n    Suppress_Type_Name On\n    \
          Retry_Limit 10\n    Write_Operation {}\n",
@@ -1251,21 +1259,12 @@ fn fluent_bit_config(at: SocketAddr, token: &str, tls: Tls, told: &Told) -> Stri
     if told.gzip {
         output.push_str("    Compress gzip\n");
     }
-    if tls != Tls::None {
-        output.push_str("    TLS On\n    TLS.Verify On\n    TLS.CA_File /smeltr/ca.pem\n    TLS.Vhost localhost\n");
-    }
-    if tls.checks_sender() {
-        output.push_str("    TLS.Crt_File /smeltr/sender.pem\n    TLS.Key_File /smeltr/sender-key.pem\n");
-    }
-    format!(
-        "[SERVICE]\n    Flush 1\n    Grace 1\n    Log_Level info\n[INPUT]\n    Name tail\n    Path /smeltr/app.log\n    \
-         Read_from_Head On\n{output}"
-    )
+    Launch::fluent_bit(image, "", &output, tls)
 }
 
-/// The collector's configuration: tail `app.log`, and export to `at` as `told` says, presenting `token`, over TLS when
-/// `tls` is not None.
-fn collector_config(at: SocketAddr, token: &str, tls: Tls, told: &Told) -> String {
+/// The collector in `image`, told to tail `app.log`, and export to `at` as `told` says, presenting `token`, over TLS
+/// when `tls` is not None.
+fn collector(image: &str, at: SocketAddr, token: &str, tls: Tls, told: &Told) -> Launch {
     use base64::Engine;
     let scheme = if tls == Tls::None { "http" } else { "https" };
     let mut exporter = format!(
@@ -1299,11 +1298,12 @@ fn collector_config(at: SocketAddr, token: &str, tls: Tls, told: &Told) -> Strin
             "    tls: {ca_file: /smeltr/ca.pem, cert_file: /smeltr/sender.pem, key_file: /smeltr/sender-key.pem}\n",
         ),
     }
-    format!(
+    let config = format!(
         "receivers:\n  filelog:\n    include: [/smeltr/app.log]\n    start_at: beginning\nexporters:\n  \
          elasticsearch:\n{exporter}service:\n  telemetry:\n    metrics: {{level: none}}\n  pipelines:\n    logs:\n      \
          receivers: [filelog]\n      exporters: [elasticsearch]\n"
-    )
+    );
+    Launch::collector(image, config)
 }
 
 /// Whether `value` holds `line` as a string anywhere within it.
@@ -1361,22 +1361,14 @@ fn check_live_record(
 #[test]
 fn live_senders_deliver_every_line_once_under_random_configurations() {
     const TEST: &str = "live_senders_deliver_every_line_once_under_random_configurations";
-    let (Some(filebeat), Some(fluent_bit), Some(collector)) = (
+    let (Some(filebeat_image), Some(fluent_bit_image), Some(collector_image)) = (
         crate::live::filebeat(TEST),
         crate::live::fluent_bit(TEST),
         crate::live::otel_collector(TEST),
     ) else {
         return;
     };
-    // A panic on the receiver's threads drops a connection and fails no test by itself.
-    let panicked = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let seen = panicked.clone();
-    let _hook = Hook::set(Box::new(move |info| {
-        if std::thread::current().name() == Some("smeltr-receiver") {
-            seen.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        eprintln!("{info}");
-    }));
+    let panics = Panics::watch();
     crate::certs::install_provider();
     let pki = Pki::new();
     let ipv6 = receiver::ipv6();
@@ -1410,15 +1402,11 @@ fn live_senders_deliver_every_line_once_under_random_configurations() {
 
     fuzz::run(1..31, |seed| {
         // A panic is the seed's own receiver's only while one seed runs.
-        panicked.store(false, std::sync::atomic::Ordering::Relaxed);
+        panics.forget();
         let mut rng = Rng::seeded(seed);
         let sender = senders[seed as usize % senders.len()];
         let mut settings = random_settings(&mut rng, ipv6);
-        // A sender reaches the receiver over IPv4, on the host's network, by the name its certificate is for.
-        settings.connect = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), settings.connect.port());
-        if !settings.listen.ip().is_unspecified() {
-            settings.listen = settings.connect;
-        }
+        real_sender::reach_over_ipv4(&mut settings.listen, &mut settings.connect);
         settings.max_request_bytes = *rng.pick(&[1 << 20, 8 << 20]);
         // Each sender under each way of serving TLS, and under authorities alone once, within thirty seeds.
         settings.tls = [Tls::None, Tls::Served, Tls::Vouched][(seed as usize / senders.len()) % 3];
@@ -1477,115 +1465,38 @@ fn live_senders_deliver_every_line_once_under_random_configurations() {
         );
         let mut source = open(&settings, &pki, ConnectionLimits::default(), true);
 
-        let scratch = Scratch(std::env::temp_dir().join(format!("smeltr-es-fuzz-{}-{seed}", std::process::id())));
-        let dir = &scratch.0;
-        std::fs::create_dir_all(dir).unwrap();
-        let n = 1 + rng.below(300);
-        // Each line names itself, and ends in no space, which the collector trims.
-        let lines: Vec<String> = (0..n)
-            .map(|i| format!("line {seed}-{i} {} été \"q\" \\", "x".repeat(rng.below(200))))
-            .collect();
-        let file: String = lines.iter().map(|l| format!("{l}\n")).collect();
-        std::fs::write(dir.join("app.log"), file).unwrap();
-        std::fs::write(dir.join("ca.pem"), &pki.authority.pem).unwrap();
-        std::fs::write(dir.join("sender.pem"), &pki.sender.certificate).unwrap();
-        std::fs::write(dir.join("sender-key.pem"), &pki.sender.key).unwrap();
-        let (image, config, args): (&str, _, Vec<&str>) = match sender {
-            Sender::Filebeat => (
-                &filebeat,
-                (
-                    "filebeat.yml",
-                    filebeat_config(settings.connect, &token, settings.tls, &told),
-                ),
-                vec!["-e", "--strict.perms=false", "-c", "/smeltr/filebeat.yml"],
-            ),
-            Sender::FluentBit => (
-                &fluent_bit,
-                (
-                    "fluent-bit.conf",
-                    fluent_bit_config(settings.connect, &token, settings.tls, &told),
-                ),
-                vec!["/fluent-bit/bin/fluent-bit", "-c", "/smeltr/fluent-bit.conf"],
-            ),
-            Sender::Collector => (
-                &collector,
-                (
-                    "config.yaml",
-                    collector_config(settings.connect, &token, settings.tls, &told),
-                ),
-                vec!["--config", "/smeltr/config.yaml"],
-            ),
+        let lines = real_sender::random_lines(&mut rng, seed, 300);
+        let launch = match sender {
+            Sender::Filebeat => filebeat(&filebeat_image, settings.connect, &token, settings.tls, &told),
+            Sender::FluentBit => fluent_bit(&fluent_bit_image, settings.connect, &token, settings.tls, &told),
+            Sender::Collector => collector(&collector_image, settings.connect, &token, settings.tls, &told),
         };
-        std::fs::write(dir.join(config.0), &config.1).unwrap();
-        share(dir);
-        let name = format!("smeltr-es-fuzz-{}-{seed}", std::process::id());
-        // Filebeat reads only files its own user owns, unless it runs as root.
-        let user: &[&str] = if sender == Sender::Filebeat {
-            &["--user", "root"]
-        } else {
-            &[]
-        };
-        let started = std::process::Command::new("docker")
-            .args(["run", "-d", "--network", "host", "--name", &name])
-            .args(user)
-            .arg("-v")
-            .arg(format!("{}:/smeltr:ro", dir.display()))
-            .arg(image)
-            .args(&args)
-            .output()
-            .expect("docker runs");
-        // A run that fails may still have created its container.
-        let container = Container(name);
-        if !started.status.success() {
-            return Err(format!("docker run: {}", String::from_utf8_lossy(&started.stderr)));
-        }
-
-        let meta = SourceMeta::ELASTIC_RECEIVER;
-        let mut arrived: BTreeMap<String, usize> = BTreeMap::new();
-        let deadline = Instant::now() + Duration::from_secs(90);
-        let take = |batch: &[SourceRecord]| {
-            for (record, object) in batch.iter().zip(meta.objects(batch, Some("es"))) {
-                if std::env::var("SMELTR_ES_FUZZ_SHOW").is_ok() {
+        let log = real_sender::log_of(&lines);
+        let real = RealSender::start(&format!("es-fuzz-{seed}"), &pki, &log, &launch)?;
+        let show = std::env::var("SMELTR_ES_FUZZ_SHOW").is_ok();
+        let read = |batch: &[SourceRecord]| {
+            (batch
+                .iter()
+                .zip(SourceMeta::ELASTIC_RECEIVER.objects(batch, Some("es"))))
+            .map(|(record, object)| {
+                if show {
                     eprintln!("{:?} {object:?}", String::from_utf8_lossy(record.bytes().unwrap()));
                 }
-                let line = check_live_record(sender, &told, record, &object, &lines)
-                    .map_err(|why| format!("{what}: {why}: {object:?}"))?;
-                *arrived.entry(line).or_default() += 1;
-            }
-            if panicked.load(std::sync::atomic::Ordering::Relaxed) {
-                return Err(format!("{what}: the receiver panicked"));
-            }
-            Ok(arrived.len() == n)
+                check_live_record(sender, &told, record, &object, &lines).map_err(|why| format!("{why}: {object:?}"))
+            })
+            .collect()
         };
-        // Once every line is in, a little longer, for any sent again.
-        if !receiver::drain(
-            &mut source,
-            Duration::from_millis(200),
-            Duration::from_secs(3),
-            deadline,
-            take,
-        )? {
-            return Err(format!(
-                "{what}: {} of {n} lines arrived\n{}",
-                arrived.len(),
-                container_logs(&container.0)
-            ));
-        }
-        if let Some((line, times)) = arrived.iter().find(|(_, times)| **times > 1) {
-            return Err(format!("{what}: {line:?} arrived {times} times"));
-        }
-        let logs = container_logs(&container.0);
-        let failed = [
-            r#""log.level":"error""#,
-            "Exporting failed",
-            "\terror\t",
-            "[error]",
-            "[ warn]",
-        ];
-        if failed.iter().any(|f| logs.contains(f)) {
-            return Err(format!("{what}: the sender logged a failure:\n{logs}"));
-        }
-        Ok(())
+        (real.delivers_each_once(&lines, &mut source, &panics, read))
+            .and_then(|()| {
+                real.logged_none_of(&[
+                    r#""log.level":"error""#,
+                    "Exporting failed",
+                    "\terror\t",
+                    "[error]",
+                    "[ warn]",
+                ])
+            })
+            .map_err(|why| format!("{what}: {why}"))
     });
     cov.assert_complete();
 }

@@ -229,8 +229,8 @@ pub enum Op {
     Loop(Loop),
     /// A `for` whose trips do not depend on one another, vectorized.
     ArrayFold(ArrayFold),
-    /// Replace the batch's live rows with one row per element of `array`. `clear` names the user-visible slots
-    /// released instead of duplicated (`keep_parent_fields: false`).
+    /// Replace the batch's live rows with one row per element of `array`. `clear` names the slots released instead of
+    /// duplicated: `array`, the parent fields the unroll does not keep, and any slot nothing reads after it.
     Unroll {
         array: SlotId,
         clear: Vec<SlotId>,
@@ -3871,17 +3871,16 @@ impl Compiler<'_> {
             .iter()
             .cloned()
             .partition(|(p, _)| keep_parent_fields || tree::is_internal(p.name()));
+        let mut clear: Vec<SlotId> = leaving.iter().map(|(_, s)| *s).chain([array_slot]).collect();
+        clear.sort();
+        clear.dedup();
         // A name the unroll keeps takes a slot of its own where it shares one the unroll empties: the array
         // it consumes, or a parent field it clears.
         for (place, slot) in &kept {
-            let emptied = *slot == array_slot || leaving.iter().any(|(_, s)| s == slot);
-            if emptied && *place != Place::Leaf(field.to_string()) {
+            if clear.contains(slot) && *place != Place::Leaf(field.to_string()) {
                 self.unshare(place, id);
             }
         }
-        let mut clear: Vec<SlotId> = leaving.iter().map(|(_, s)| *s).collect();
-        clear.sort();
-        clear.dedup();
         // A slot past the prefix that no name holds is dead, so no row copies it: a staging slot a parse wrote, a
         // temporary.
         let held: HashSet<SlotId> = places.iter().map(|(_, s)| *s).collect();
@@ -5532,20 +5531,36 @@ mod tests {
         );
     }
 
+    /// The slot `plan`'s unroll writes, the array it consumes, and the slots it releases.
+    fn unroll_of(plan: &Plan) -> (SlotId, SlotId, &[SlotId]) {
+        plan.instrs
+            .iter()
+            .find_map(|i| match &i.op {
+                Op::Unroll { array, clear } => Some((i.out, *array, clear.as_slice())),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    /// An unroll releases the array it consumes. It does so even when the source fills the array and the unroll keeps the
+    /// parent fields. Nothing else would release it, and each new row would have a copy of the whole array.
+    #[test]
+    fn an_unroll_releases_the_array_it_consumes() {
+        let metrics = SourceMeta::otlp(crate::plan::fields::Signal::Metrics);
+        for keep in [false, true] {
+            let plan = compile(&code_pipeline(&format!("unroll(bucketCounts, {keep})")), &metrics).unwrap();
+            let (_, array, clear) = unroll_of(&plan);
+            assert!(clear.contains(&array), "keeping parent fields {keep}: {clear:?}");
+        }
+    }
+
     /// An unroll copies what it keeps to every row it makes, so a local nothing reads after it is released, not
     /// copied; one read after it stays.
     #[test]
     fn an_unroll_releases_a_local_nothing_reads_after_it() {
         let body = r#"a = [1, 2]; let big = duration(5, "s"); let g = sha512("x"); unroll(a, false); w = g;"#;
         let plan = compile(&code_pipeline(body), &SourceMeta::KAFKA).unwrap();
-        let (out, clear) = plan
-            .instrs
-            .iter()
-            .find_map(|i| match &i.op {
-                Op::Unroll { clear, .. } => Some((i.out, clear)),
-                _ => None,
-            })
-            .unwrap();
+        let (out, _, clear) = unroll_of(&plan);
         let below = |ty: &DataType| {
             (plan.slot_layout.ids())
                 .filter(|&s| s < out && plan.slot_layout[s] == *ty)
@@ -5565,14 +5580,7 @@ mod tests {
     fn an_unroll_keeps_the_payload_a_step_reads_after_it() {
         let body = r#"a = [1, 2]; unroll(a, false); n = length(__source.bytes);"#;
         let plan = compile(&code_pipeline(body), &SourceMeta::KAFKA).unwrap();
-        let clear = plan
-            .instrs
-            .iter()
-            .find_map(|i| match &i.op {
-                Op::Unroll { clear, .. } => Some(clear),
-                _ => None,
-            })
-            .unwrap();
+        let (_, _, clear) = unroll_of(&plan);
         let payload = plan.tree.leaf(crate::plan::fields::SOURCE_BYTES).unwrap();
         assert!(!clear.contains(&payload), "{clear:?}");
     }
