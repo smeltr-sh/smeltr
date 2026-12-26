@@ -792,6 +792,41 @@ test('a list of conversations that answers late leaves the one just started open
   }
 });
 
+test('beneath the docs on a narrow window, the agent panel answers and says why a button is off', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  const model = await FakeModel.start();
+  try {
+    await agentsOn(api, model);
+    await admin.setViewportSize({ width: 800, height: 1000 });
+    await goto(admin, leader, '#/admin/secrets');
+    await admin.reload();
+    await admin.getByRole('button', { name: 'Agent panel', exact: true }).click();
+    await admin.getByRole('button', { name: 'Docs', exact: true }).click();
+    await expect(admin.getByRole('button', { name: /^Branch: / })).toBeHidden();
+    const agent = admin.getByRole('complementary', { name: 'Agent' });
+    const box = agent.getByRole('textbox', { name: 'Message' });
+    model.answer([say('Three are deployed.')]);
+    await box.fill('Which sources are deployed?');
+    await box.press('Enter');
+    await expect(agent.getByText('Three are deployed.')).toBeVisible();
+
+    const answer = model.hold(1);
+    await box.fill('And destinations?');
+    await box.press('Enter');
+    await agent.getByRole('button', { name: /^Context / }).click();
+    const summarize = agent.getByRole('button', { name: 'Summarize now' });
+    await expect(summarize).toBeDisabled();
+    await summarize.hover();
+    await expect(admin.locator('#why-disabled')).toBeVisible();
+    answer();
+  } finally {
+    await model.stop();
+  }
+});
+
 test('the agent panel drags taller within limits, and keeps its height', async ({
   admin,
   api,

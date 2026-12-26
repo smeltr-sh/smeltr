@@ -280,8 +280,8 @@
     }
 
     /* What the docs panel covers takes no focus. The agent panel sits below the docs panel, uncovered, so it keeps
-       focus. */
-    :global(:has(> .docs-panel) > :not(.docs-panel, [aria-label='Agent'])) {
+       focus. A popover is not hidden either, since it shows over both panels. */
+    :global(:has(> .docs-panel) > :not(.docs-panel, [popover], [aria-label='Agent'])) {
       visibility: hidden;
     }
 

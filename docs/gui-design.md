@@ -567,7 +567,8 @@ with. They match its build, and reading them needs no internet access.
   under it. The agent searches over `/api/docs`, since the index is read by
   JavaScript that only a browser runs.
 - The panel shows no images. Each page links to its copy on the website.
-- On a narrow window the panel covers the page.
+- On a narrow window the panel covers the page, and nothing it covers takes the
+  focus.
 
 ## Connections
 
