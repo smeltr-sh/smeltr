@@ -156,6 +156,7 @@ impl IcebergMaintainer {
             order: &order,
             in_order,
             run,
+            parts_in_flight: self.config.in_flight,
             subject: &self.subject,
         };
         rewrite.write(inputs, writer, |file| {

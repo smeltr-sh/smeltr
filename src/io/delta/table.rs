@@ -3908,9 +3908,8 @@ mod tests {
         }
         checkpoint::write(&committer.log, &committer.snapshot, Compression::Snappy).unwrap();
         let mut maintainer = maintainer(&committer);
-        // Over by the first try's end. The store in memory answers at once, so no request runs out of time.
         let objects = objects::Objects {
-            stall_after: Duration::from_nanos(1),
+            stall_after: Duration::from_secs(1),
             ..table.log().objects().clone()
         };
         maintainer.log = Log::new(objects, "tbl");
@@ -3918,11 +3917,14 @@ mod tests {
         // The checksum files are written now, so the next create is the compaction's commit.
         maintainer.maintain(Maintenance::EveryMinute, &memory);
         table.take_next(&[json!({"commitInfo": {}})]);
+        *table.store.faults.lock() = vec![Fault::Taken; 10_000].into();
 
         let said = crate::logs::said(|| maintainer.maintain(Maintenance::Daily, &memory));
 
-        let error = "commit did not land within 1ns: other writer commits interrupted the write 1 time";
-        let told = |fields: &[(String, String)]| fields.contains(&("error".to_string(), error.to_string()));
+        let taken = 10_000 - table.store.faults.lock().len();
+        assert!(taken > 1, "{taken}");
+        let error = format!("commit did not land within 1s: other writer commits interrupted the write {taken} times");
+        let told = |fields: &[(String, String)]| fields.contains(&("error".to_string(), error.clone()));
         assert!(
             (said.iter()).any(|(_, _, name, fields)| name == "files_not_compacted" && told(fields)),
             "{said:?}"

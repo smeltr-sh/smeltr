@@ -31,7 +31,7 @@ use crate::core::variant;
 use crate::format::bytes_text::BytesForm;
 use crate::heartbeat::TableKey;
 use crate::io::iceberg::manifest::truncate_string;
-use crate::io::objects::{Objects, fetched_bytes};
+use crate::io::objects::{Fetching, Objects, fetched_bytes};
 use crate::io::parquet::{OTHER_KEYS, RowGroups};
 use crate::io::parquet_variant;
 use crate::memory_bank::MemoryAccount;
@@ -373,6 +373,8 @@ pub(crate) struct Batches<'a> {
     groups: Range<usize>,
     /// The rows fetched and not yet read.
     rows: Option<ParquetRecordBatchReader>,
+    /// The next row group, when its fetch has started ([`Batches::fetch_ahead`]).
+    ahead: Option<Fetching>,
     /// What the read holds besides a batch.
     held: usize,
 }
@@ -415,6 +417,7 @@ impl<'a> Batches<'a> {
             rows_per_batch,
             groups: 0..footer.num_row_groups(),
             rows: None,
+            ahead: None,
             held: 0,
         })
     }
@@ -479,12 +482,43 @@ impl<'a> Batches<'a> {
             }
             // Let go before the next row group is fetched.
             self.rows = None;
-            let metadata = self.metadata.metadata();
-            let Some(group) = self.groups.find(|&at| metadata.row_group(at).num_rows() > 0) else {
+            let Some(group) = self.next_group() else {
                 return Ok(None);
             };
+            self.groups.start = group + 1;
             self.rows = Some(self.fetch(group, hold)?);
         }
+    }
+
+    /// The first row group not yet read that has a row.
+    fn next_group(&self) -> Option<usize> {
+        let metadata = self.metadata.metadata();
+        self.groups.clone().find(|&at| metadata.row_group(at).num_rows() > 0)
+    }
+
+    /// Starts to fetch the next row group, so that the read does not wait for all of it. Returns whether there is one.
+    /// The caller counts its memory until the read comes to it.
+    pub(crate) fn fetch_ahead(&mut self) -> bool {
+        self.ahead = (self.next_group()).map(|group| self.objects.start_fetch(&self.path, self.ranges(group)));
+        self.ahead.is_some()
+    }
+
+    /// Whether [`Batches::fetch_ahead`] fetched a row group that the read has not come to.
+    pub(crate) fn is_ahead(&self) -> bool {
+        self.ahead.is_some()
+    }
+
+    /// The byte ranges in the file of the columns that are read from row group `at`.
+    fn ranges(&self, at: usize) -> Vec<Range<u64>> {
+        let metadata = self.metadata.metadata();
+        let (group, descr) = (metadata.row_group(at), metadata.file_metadata().schema_descr());
+        (0..group.num_columns())
+            .filter(|&c| self.picked.contains(&descr.get_column_root_idx(c)))
+            .map(|c| {
+                let (start, length) = group.column(c).byte_range();
+                start..start + length
+            })
+            .collect()
     }
 
     /// Fetches row group `at`.
@@ -494,17 +528,12 @@ impl<'a> Batches<'a> {
         hold: &mut impl FnMut(usize) -> Result<(), E>,
     ) -> Result<ParquetRecordBatchReader, E> {
         let metadata = self.metadata.metadata();
-        let (group, descr) = (metadata.row_group(at), metadata.file_metadata().schema_descr());
-        let ranges: Vec<Range<u64>> = (0..group.num_columns())
-            .filter(|&c| self.picked.contains(&descr.get_column_root_idx(c)))
-            .map(|c| {
-                let (start, length) = group.column(c).byte_range();
-                start..start + length
-            })
-            .collect();
+        let (ranges, descr) = (self.ranges(at), metadata.file_metadata().schema_descr());
         self.held = fetched_bytes(&ranges).saturating_add(metadata.memory_size());
         hold(self.held)?;
-        let pieces = self.objects.fetch(&self.path, &ranges)?;
+        let ahead = self.ahead.take();
+        let fetching = ahead.unwrap_or_else(|| self.objects.start_fetch(&self.path, ranges.clone()));
+        let pieces = self.objects.fetched(&self.path, fetching)?;
         let fetched = Fetched {
             len: self.size,
             pieces: ranges.iter().map(|r| r.start).zip(pieces).collect(),

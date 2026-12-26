@@ -873,6 +873,8 @@ pub(crate) struct Rewrite<'a> {
     /// Whether every input is in `order` already, so that they are merged and not sorted.
     pub(crate) in_order: bool,
     pub(crate) run: &'a Run,
+    /// The most parts of one file to upload at once, as the destination sets it for the files it writes.
+    pub(crate) parts_in_flight: usize,
     /// The destination, as its lines name it.
     pub(crate) subject: &'a str,
 }
@@ -883,6 +885,8 @@ struct MergedCluster<'a, K> {
     files: VecDeque<(Input, K)>,
     /// The first of `files`, once its reading starts.
     live: Option<Live<'a>>,
+    /// The file to read next, when its first row group's fetch has started.
+    upcoming: Option<Live<'a>>,
     /// The size of the files without their deleted rows, were every row of a file of one size.
     live_bytes: u64,
     /// The most memory that reading the cluster could need: that of one file, its footer included.
@@ -890,6 +894,65 @@ struct MergedCluster<'a, K> {
     /// How the cluster's rows are spread, deleted ones too; None when one of its files does not say.
     spread: Option<Spread>,
     held: MemoryGrant,
+    /// Whether the merge could plan its memory, and so gave this cluster its part. A merge that could not needs the free
+    /// memory for its files.
+    planned: bool,
+    /// The memory of a row group whose fetch started before the merge came to it.
+    ahead_held: Option<MemoryGrant>,
+}
+
+impl<'a, K: Fn(&RecordBatch) -> Result<Option<BooleanArray>, String>> MergedCluster<'a, K> {
+    /// The next live rows, or None after the cluster's last.
+    fn next(&mut self, rewrite: &Rewrite<'a>) -> Result<Option<RecordBatch>, String> {
+        while let Some((input, kept)) = self.files.front() {
+            let reading = rewrite.reading(input, kept, MERGED_ROWS);
+            let mut hold = |bytes: usize| self.held.resize(bytes.max(self.held.bytes()));
+            let file = match self.live.take().or_else(|| self.upcoming.take()) {
+                Some(file) => self.live.insert(file),
+                None => self.live.insert(reading.open(rewrite.objects, &mut hold)?),
+            };
+            let decoded = file.batches.decoded_bytes();
+            if let Some(batch) = file.next(&reading, &mut |bytes| hold(bytes + decoded))? {
+                if self.planned && !self.is_ahead() {
+                    self.fetch_ahead(rewrite)?;
+                }
+                return Ok(Some(batch));
+            }
+            self.live = None;
+            self.files.pop_front();
+        }
+        Ok(None)
+    }
+
+    /// Whether the merge has started to fetch the row group after the one it reads.
+    fn is_ahead(&self) -> bool {
+        self.upcoming.is_some() || self.live.as_ref().is_some_and(|file| file.batches.is_ahead())
+    }
+
+    /// Starts to fetch the row group after the one the merge reads, if memory is free for it.
+    fn fetch_ahead(&mut self, rewrite: &Rewrite<'a>) -> Result<(), String> {
+        self.ahead_held = None;
+        // As much again stays free, for what the merge uses beyond its plan.
+        if let Ok(Some(mut free)) = rewrite.objects.memory.try_take(2 * self.most_bytes) {
+            if !self.live.as_mut().is_some_and(|file| file.batches.fetch_ahead()) {
+                self.open_ahead(1, rewrite)?;
+            }
+            self.ahead_held = self.is_ahead().then(|| free.split(self.most_bytes));
+        }
+        Ok(())
+    }
+
+    /// Opens the file at index `at` among those not yet read to the end, and starts to fetch its first row group. If
+    /// the file cannot be opened, the merge fails here, before it comes to the file.
+    fn open_ahead(&mut self, at: usize, rewrite: &Rewrite<'a>) -> Result<(), String> {
+        if let Some((input, kept)) = self.files.get(at) {
+            let reading = rewrite.reading(input, kept, MERGED_ROWS);
+            let mut file = reading.open(rewrite.objects, &mut |_| Ok::<_, String>(()))?;
+            file.batches.fetch_ahead();
+            self.upcoming = Some(file);
+        }
+        Ok(())
+    }
 }
 
 /// The inputs that a merge takes.
@@ -982,25 +1045,7 @@ impl Rewrite<'_> {
         let (inputs, sorted) = match &merger {
             Some(sorter) => {
                 let inputs = clusters.len();
-                let next = |at: usize| {
-                    let MergedCluster { files, live, held, .. } = &mut clusters[at];
-                    while let Some((input, kept)) = files.front() {
-                        let reading = self.reading(input, kept, MERGED_ROWS);
-                        let mut hold = |bytes: usize| held.resize(bytes.max(held.bytes()));
-                        let file = match live {
-                            Some(file) => file,
-                            None => live.insert(reading.open(self.objects, &mut hold)?),
-                        };
-                        let decoded = file.batches.decoded_bytes();
-                        if let Some(batch) = file.next(&reading, &mut |bytes| hold(bytes + decoded))? {
-                            return Ok(Some(batch));
-                        }
-                        *live = None;
-                        files.pop_front();
-                    }
-                    Ok(None)
-                };
-                (inputs, sorter.merge(inputs, next, &mut write)?)
+                (inputs, sorter.merge(inputs, |at| clusters[at].next(self), &mut write)?)
             }
             None => {
                 let (mut read, mut read_bytes) = (0, 0);
@@ -1075,10 +1120,13 @@ impl Rewrite<'_> {
             let mut cluster = MergedCluster {
                 files: files?.into(),
                 live: None,
+                upcoming: None,
                 live_bytes: 0,
                 most_bytes: 0,
                 spread: Spread::new(self.order),
                 held: memory.grant(),
+                planned: false,
+                ahead_held: None,
             };
             for (input, kept) in &cluster.files {
                 let mut footer_held = memory.grant();
@@ -1124,6 +1172,9 @@ impl Rewrite<'_> {
             planned.take_more(needed)?;
             for cluster in &mut clusters {
                 cluster.held = planned.split(cluster.most_bytes);
+                cluster.planned = true;
+                // The merge begins with a row group of every cluster, so they are fetched at the same time.
+                cluster.open_ahead(0, self)?;
             }
         }
         Ok(Merge {
@@ -1145,15 +1196,10 @@ impl Rewrite<'_> {
     fn new_file(&self, writer: FileWriter, name: &str) -> Result<NewFile<'_>, String> {
         let objects = self.objects;
         let key = self.key(name);
-        let upload = Upload::new(
-            objects.store.clone(),
-            objects.runtime.clone(),
-            objects.stall_after,
-            1,
-            Default::default(),
-            self.subject,
-            &key,
-        )?;
+        // No more parts than one row group makes, which is what the upload has room for (`Rewrite::open`).
+        let row_group = writer.row_group_room().min(most_of_row_group(&objects.memory));
+        let parts = self.parts_in_flight.min(row_group / PART_BYTES).max(1);
+        let upload = objects.upload(&key, parts, self.subject)?;
         Ok(NewFile {
             objects,
             key,
@@ -1938,6 +1984,7 @@ mod tests {
             order: &SortOrder::default(),
             in_order: false,
             run: &Run::new(TARGET, u64::MAX, Day::default()),
+            parts_in_flight: 4,
             subject: "lake",
         }
         .write(inputs.iter().map(|input| Ok(vec![(copy(input), kept)])), writer, Ok)
@@ -2159,6 +2206,7 @@ mod tests {
             order: &SortOrder::default(),
             in_order: false,
             run: &Run::new(TARGET, u64::MAX, Day::default()),
+            parts_in_flight: 4,
             subject: "lake",
         }
         .write(all(&inputs), writer, Ok)
@@ -2391,6 +2439,7 @@ mod tests {
                 order: &order,
                 in_order: false,
                 run: &Run::new(TARGET, u64::MAX, Day::default()),
+                parts_in_flight: 4,
                 subject: "lake",
             };
             let kept = move |batch: &RecordBatch| Ok(Some(BooleanArray::from(vec![kept; batch.num_rows()])));
@@ -2419,6 +2468,55 @@ mod tests {
     }
 
     #[test]
+    fn a_rewrite_uploads_as_many_parts_at_once_as_the_destination_sets_and_a_row_group_makes() {
+        use crate::io::delta::fake_store::FakeStore;
+        // Random bytes do not compress, so the files are as large as the bytes.
+        let mut random = vec![0; 80 << 20];
+        aws_lc_rs::rand::fill(&mut random).unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new("v", Arrow::Binary, false)]));
+        let values = arrow_array::BinaryArray::from_iter_values(random.chunks(64 << 10));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(values)]).unwrap();
+        let most_at_once = |parts_in_flight, row_group: usize| {
+            // One call of `Upload::write` starts as many parts as may upload at once, in far less than this.
+            let mut store = FakeStore::default();
+            store.part_takes = std::time::Duration::from_millis(50);
+            let store = Arc::new(store);
+            let objects = Objects {
+                store: store.clone(),
+                ..objects()
+            };
+            let input = put(&objects, "t/a.parquet", &batch);
+            let rewrite = Rewrite {
+                objects: &objects,
+                beside: &input.path,
+                schema: &schema,
+                by: &By::Name {
+                    initial: HashMap::new(),
+                },
+                order: &SortOrder::default(),
+                in_order: false,
+                run: &Run::new(TARGET, u64::MAX, Day::default()),
+                parts_in_flight,
+                subject: "lake",
+            };
+            let codec = &crate::io::settings::Compression::None.into();
+            let row_groups = RowGroups {
+                bytes: row_group,
+                uncompressed: false,
+            };
+            let writer = || FileWriter::of_table(schema.clone(), codec, &[], None, row_groups);
+            let written = one(rewrite.write(all(std::slice::from_ref(&input)), writer, Ok).unwrap());
+            assert_eq!(written.rows, batch.num_rows() as u64);
+            store.uploading.lock().1
+        };
+        assert_eq!(most_at_once(1, 5 * PART_BYTES), 1);
+        assert_eq!(most_at_once(4, 5 * PART_BYTES), 4);
+        // The upload has room for one row group.
+        assert_eq!(most_at_once(64, 3 * PART_BYTES), 3);
+        assert_eq!(most_at_once(64, PART_BYTES / 2), 1);
+    }
+
+    #[test]
     fn a_worker_with_little_memory_sorts_into_smaller_files() {
         let rows = 1 << 20;
         let schema = Arc::new(ArrowSchema::new(vec![longs("v")]));
@@ -2442,6 +2540,7 @@ mod tests {
                 order: &order,
                 in_order: false,
                 run: &Run::new(TARGET, u64::MAX, Day::default()),
+                parts_in_flight: 4,
                 subject: "lake",
             };
             let codec = &crate::io::settings::Compression::Snappy.into();
@@ -2474,6 +2573,7 @@ mod tests {
                 order,
                 in_order: true,
                 run: &Run::new(TARGET, u64::MAX, Day::default()),
+                parts_in_flight: 4,
                 subject: "lake",
             };
             let writer = || {
@@ -2506,6 +2606,86 @@ mod tests {
         let (merged, sorted) = rewritten(&inputs, &order);
         assert!(!sorted, "a file is said to be sorted only when it is");
         assert_eq!(merged.len(), (0..5_000).filter(|i| i % 7 != 0).count() + 2);
+    }
+
+    /// A merge of a cluster of two files, each of three row groups, and of a file alone.
+    #[test]
+    fn a_merge_fetches_row_groups_early_when_memory_is_free_and_gives_the_same_rows_when_it_is_not() {
+        let ample = objects();
+        let schema = Arc::new(ArrowSchema::new(vec![longs("v"), longs("row_id")]));
+        let order = crate::io::sort::tests::ascending(1, &["v"]);
+        let files = sorted_files(&ample, &schema, 5_000);
+        let codec = &crate::io::settings::Compression::Snappy.into();
+        let row_groups = RowGroups {
+            bytes: 1 << 20,
+            uncompressed: false,
+        };
+        let writer = || FileWriter::of_table(schema.clone(), codec, &[], None, row_groups);
+        let clusters = || {
+            let kept = |file: &Input| (copy(file), (|_| Ok(None)) as Kept);
+            [&files[..2], &files[2..]].map(|cluster| Ok(cluster.iter().map(kept).collect()))
+        };
+        // The rows of each cluster in turn with `bytes` of memory, and how many of its batches were read after the fetch
+        // of a later row group had started. Then the memory the merge planned, and the most that a cluster needs.
+        let read = |bytes: usize| {
+            let objects = Objects {
+                memory: crate::memory_bank::MemoryBank::new(bytes).open(0),
+                ..ample.clone()
+            };
+            let rewrite = Rewrite {
+                objects: &objects,
+                beside: &files[0].path,
+                schema: &schema,
+                by: &By::Name {
+                    initial: HashMap::new(),
+                },
+                order: &order,
+                in_order: true,
+                run: &Run::new(TARGET, u64::MAX, Day::default()),
+                parts_in_flight: 4,
+                subject: "lake",
+            };
+            let mut merge = rewrite.open(clusters().into_iter(), &writer()).unwrap();
+            let planned = objects.memory.held();
+            let (mut rows, mut early) = (Vec::new(), Vec::new());
+            for cluster in &mut merge.clusters {
+                assert_eq!(
+                    cluster.upcoming.is_some(),
+                    planned > 0,
+                    "its first row group is on its way"
+                );
+                early.push(0);
+                while let Some(batch) = cluster.next(&rewrite).unwrap() {
+                    if cluster.is_ahead() {
+                        *early.last_mut().unwrap() += 1;
+                        assert!(objects.memory.held() >= planned + cluster.most_bytes);
+                    }
+                    rows.push(batch);
+                }
+            }
+            let most = merge.clusters[0].most_bytes;
+            drop(merge);
+            assert_eq!(objects.memory.held(), 0);
+            (
+                arrow_select::concat::concat_batches(&schema, &rows).unwrap(),
+                early,
+                planned,
+                most,
+            )
+        };
+        let (rows, early, planned, most) = read(1 << 30);
+        assert_eq!(rows.num_rows(), 3 * (0..5_000).filter(|i| i % 7 != 0).count());
+        // Row groups of 2,000, 2,000 and 1,000 rows are read in 2, 2 and 1 batches. Each row group but a
+        // cluster's last is read after the fetch of the next one has started.
+        assert_eq!(early, [9, 4]);
+        for (bytes, why) in [
+            (planned + most, "too little memory is free"),
+            (planned - 1, "the merge has no plan"),
+        ] {
+            let (same, early, ..) = read(bytes);
+            assert_eq!(early, [0, 0], "{why}");
+            assert_eq!(same, rows);
+        }
     }
 
     /// `count` files of `rows` sorted random numbers, of about 8 bytes a row.
@@ -2561,6 +2741,7 @@ mod tests {
             order: &order,
             in_order: true,
             run: &Run::new(target, cluster_bytes(sorted_file_cluster_bytes, target), Day::default()),
+            parts_in_flight: 4,
             subject: "lake",
         };
         let codec = crate::io::settings::Compression::Snappy.into();
@@ -2652,6 +2833,7 @@ mod tests {
                 order: &order,
                 in_order,
                 run: &run,
+                parts_in_flight: 4,
                 subject: "lake",
             };
             let codec = crate::io::settings::Compression::Snappy.into();
@@ -2820,6 +3002,7 @@ mod tests {
                 order: &order,
                 in_order,
                 run: &run,
+                parts_in_flight: 4,
                 subject: "lake",
             };
             let codec = crate::io::settings::Compression::Snappy.into();
@@ -3025,6 +3208,7 @@ mod tests {
                 order: &order,
                 in_order: true,
                 run: &Run::new(1 << 20, u64::MAX, Day::default()),
+                parts_in_flight: 4,
                 subject: "lake",
             };
             let codec = crate::io::settings::Compression::Snappy.into();
@@ -3143,6 +3327,7 @@ mod tests {
                 order: &order,
                 in_order: true,
                 run: &Run::new(1 << 20, u64::MAX, Day::default()),
+                parts_in_flight: 4,
                 subject: "lake",
             };
             let inputs = (clusters.iter()).map(|cluster| Ok(cluster.iter().map(kept).collect()));
@@ -3198,6 +3383,7 @@ mod tests {
             order: &crate::io::sort::tests::ascending(1, &["c0"]),
             in_order: true,
             run: &Run::new(TARGET, u64::MAX, Day::default()),
+            parts_in_flight: 4,
             subject: "lake",
         };
         let codec = crate::io::settings::Compression::Snappy.into();
@@ -3281,6 +3467,7 @@ mod tests {
                 order: &order,
                 in_order: true,
                 run: &Run::new(BANK as u64, u64::MAX, Day::default()),
+                parts_in_flight: 4,
                 subject: "lake",
             };
             let codec = crate::io::settings::Compression::Snappy.into();
@@ -3349,6 +3536,7 @@ mod tests {
                 order: &order,
                 in_order: true,
                 run: &Run::new(TARGET, u64::MAX, Day::default()),
+                parts_in_flight: 4,
                 subject: "lake",
             };
             let row_groups = RowGroups {
@@ -3503,6 +3691,7 @@ mod tests {
             order: &SortOrder::default(),
             in_order: false,
             run: &Run::new(TARGET, u64::MAX, Day::default()),
+            parts_in_flight: 4,
             subject: "lake",
         };
         let written = one(rewrite.write(all(&inputs), writer, Ok).unwrap());
@@ -3534,6 +3723,7 @@ mod tests {
             order: &SortOrder::default(),
             in_order: false,
             run: &Run::new(TARGET, u64::MAX, Day::default()),
+            parts_in_flight: 4,
             subject: "lake",
         };
         let codec = &crate::io::settings::Compression::None.into();
@@ -3578,6 +3768,7 @@ mod tests {
             order: &SortOrder::default(),
             in_order: false,
             run: &Run::new(TARGET, u64::MAX, Day::default()),
+            parts_in_flight: 4,
             subject: "lake",
         }
         .write(all(&inputs), writer, Ok) else {
