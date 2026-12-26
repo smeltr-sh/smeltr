@@ -208,7 +208,7 @@ pub enum Said {
 }
 
 /// The page a person was on when they said something, which tells what "this" means.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct Page {
     /// The page's breadcrumb labels, outermost first.
     pub(crate) trail: Vec<String>,
@@ -306,7 +306,7 @@ pub struct Usage {
 }
 
 /// How hard a model works at an answer: how long it thinks before it answers. Unset, the provider's default.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Effort {
     Low,
@@ -908,9 +908,9 @@ pub async fn context_of(endpoint: &Endpoint) -> Option<u64> {
 }
 
 /// A model `endpoint`'s key reaches. Only Anthropic says how much it holds and which efforts it takes.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct Listed {
+pub struct ListedModel {
     pub id: String,
     pub(crate) name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -923,7 +923,7 @@ pub struct Listed {
 const MODEL_PAGES: usize = 10;
 
 /// The models `endpoint`'s key reaches, in the order the provider lists them, which for Anthropic is newest first.
-pub async fn models(endpoint: &Endpoint) -> Result<Vec<Listed>, String> {
+pub async fn models(endpoint: &Endpoint) -> Result<Vec<ListedModel>, String> {
     let mut models = Vec::new();
     match endpoint.provider {
         Provider::Anthropic => {
@@ -957,10 +957,10 @@ pub async fn models(endpoint: &Endpoint) -> Result<Vec<Listed>, String> {
 
 /// One model as a provider's list writes it: Anthropic's `display_name`, `max_input_tokens` and
 /// `capabilities.effort`, or OpenAI's bare `id`.
-fn listed(model: &Value) -> Listed {
+fn listed(model: &Value) -> ListedModel {
     let id = model["id"].as_str().unwrap_or_default().to_string();
     let effort = &model["capabilities"]["effort"];
-    Listed {
+    ListedModel {
         name: model["display_name"].as_str().unwrap_or(&id).to_string(),
         context_tokens: model["max_input_tokens"].as_u64().filter(|t| CONTEXT_RANGE.contains(t)),
         efforts: (effort["supported"] == true).then(|| {
@@ -1764,13 +1764,13 @@ mod tests {
         assert_eq!(
             listed,
             vec![
-                Listed {
+                ListedModel {
                     id: "claude-opus-5-5".to_string(),
                     name: "Claude Opus 5.5".to_string(),
                     context_tokens: Some(1_000_000),
                     efforts: Some(vec![Effort::Low, Effort::Medium, Effort::High, Effort::Max]),
                 },
-                Listed {
+                ListedModel {
                     id: "claude-haiku-4-5".to_string(),
                     name: "Claude Haiku 4.5".to_string(),
                     context_tokens: None,
@@ -1791,7 +1791,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let gpt = vec![Listed {
+        let gpt = vec![ListedModel {
             id: "gpt-5.5".to_string(),
             name: "gpt-5.5".to_string(),
             context_tokens: None,

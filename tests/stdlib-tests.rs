@@ -10,7 +10,6 @@
 use smeltr::core::batch::Batch;
 use smeltr::plan::fields::SourceMeta;
 
-use smeltr::core::column::{Column, DataType};
 use smeltr::plan::compile::compile;
 use smeltr::plan::config::{CompileError, PipelineConfig, Step};
 
@@ -28,14 +27,6 @@ fn compile_err(body: Vec<Step>) -> Vec<CompileError> {
         produces: Vec::new(),
     };
     compile(&p, &SourceMeta::KAFKA).expect_err("expected a compile error")
-}
-
-/// Stands in for varying per-row input the same way `pipeline-integration-
-/// tests.rs` does — no `Parser` step needed for these expressions.
-fn seed_offset(env: &mut Env, batch: &mut Batch, vals: &[i64]) {
-    let mut c = Column::alloc(&mut env.pool, &DataType::I64, vals.len());
-    c.i64_mut().unwrap().values.copy_from_slice(vals);
-    batch.put(slot_of(SourceMeta::KAFKA, "__source.offset"), c, &mut env.pool);
 }
 
 // ---------------------------------------------------------------------------
@@ -57,10 +48,7 @@ fn isnull_length_and_tostring_work_end_to_end() {
         ),
     ]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 2, 0);
-    seed_offset(&mut env, &mut b, &[200, 404]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[200, 404]);
     assert_eq!(rows[0]["label"], "ok case");
     assert_eq!(rows[0]["label_is_null"], false);
     assert_eq!(rows[0]["always_null_is_null"], true);
@@ -70,7 +58,6 @@ fn isnull_length_and_tostring_work_end_to_end() {
     assert_eq!(rows[1]["label"], "error case");
     assert_eq!(rows[1]["label_len"], 10);
     assert_eq!(rows[1]["status_str"], "404");
-    b.reclaim(&mut env.pool);
 }
 
 /// A keyword cannot be written as a bare field name, but `$["..."]` names any field, a keyword's spelling included.
@@ -89,15 +76,12 @@ fn a_keyword_is_written_only_as_a_quoted_name() {
         let plan = compile(&quoted, &SourceMeta::KAFKA)
             .unwrap_or_else(|e| panic!("`$[\"{word}\"] = \"x\";` does not compile: {e:?}"));
         let mut env = Env::new();
-        let mut b = Batch::new(&plan.slot_layout, 1, 0);
-        seed_offset(&mut env, &mut b, &[200]);
-        let rows = env.run_json(&plan, &mut b);
+        let rows = env.run_offsets(&plan, &[200]);
         assert_eq!(rows[0][word], "x", "`$[\"{word}\"] = \"x\";` does not write the field");
         assert_eq!(
             rows[0]["copy"], "x",
             "`$[\"{word}\"]` does not read back what was written"
         );
-        b.reclaim(&mut env.pool);
     }
 }
 
@@ -116,14 +100,10 @@ fn a_method_is_called_on_true_false_and_null() {
         ),
     ]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[200]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[200]);
     assert_eq!(rows[0]["yes"], "true");
     assert_eq!(rows[0]["no"], "false");
     assert_eq!(rows[0]["none"], true);
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -143,10 +123,7 @@ fn parseint_parsefloat_and_round_work_end_to_end() {
         "#,
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[0]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[0]);
     assert_eq!(rows[0]["good_int"], 42);
     assert_eq!(rows[0]["hex"], 31);
     assert_eq!(rows[0]["bare_hex"], 255);
@@ -156,7 +133,6 @@ fn parseint_parsefloat_and_round_work_end_to_end() {
     assert!(rows[0].get("bad_float").is_none(), "not a number: null");
     assert!(rows[0].get("infinite_float").is_none(), "outside f64: null");
     assert_eq!(rows[0]["rounded"], 3);
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -177,10 +153,7 @@ fn ip_functions_work_end_to_end() {
         "#,
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[0]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[0]);
     assert_eq!(rows[0]["is_ip"], true);
     assert_eq!(rows[0]["not_ip"], false);
     assert_eq!(rows[0]["version"], 6);
@@ -191,7 +164,6 @@ fn ip_functions_work_end_to_end() {
     assert_eq!(rows[0]["in_none"], false);
     assert!(rows[0].get("bad_block").is_none(), "a block that does not parse: null");
     assert_eq!(rows[0]["network"], "10.1.2.0/24");
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -204,12 +176,8 @@ fn regex_match_is_case_insensitive_with_the_i_flag() {
         "#,
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[0]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[0]);
     assert_eq!(rows[0]["matched"], true);
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -246,10 +214,7 @@ fn string_methods_work_end_to_end() {
         ),
     ]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 2, 0);
-    seed_offset(&mut env, &mut b, &[200, 404]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[200, 404]);
     assert_eq!(rows[0]["trimmed"], "ok case");
     assert_eq!(rows[0]["upper"], "OK CASE");
     assert_eq!(rows[0]["lower"], "ok case");
@@ -264,7 +229,6 @@ fn string_methods_work_end_to_end() {
     assert_eq!(rows[1]["has_error"], true);
     assert_eq!(rows[1]["starts_ok"], false);
     assert_eq!(rows[1]["ends_case"], true);
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -278,13 +242,9 @@ fn slice_supports_negative_indices_end_to_end() {
         "#,
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[0]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[0]);
     assert_eq!(rows[0]["last_word"], "world");
     assert_eq!(rows[0]["first_word"], "hello");
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -309,12 +269,8 @@ fn parse_time_with_explicit_format_end_to_end() {
         "#,
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[0]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[0]);
     assert_eq!(rows[0]["ts"], "2000-10-10T20:55:36.000000Z");
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -328,13 +284,9 @@ fn parsed_times_support_datetime_arithmetic_end_to_end() {
         "#,
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[0]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[0]);
     // `Duration` serializes as its microsecond count.
     assert_eq!(rows[0]["elapsed"], 5_000_000i64);
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -350,17 +302,13 @@ fn parse_time_auto_detect_handles_a_variety_of_common_shapes_end_to_end() {
         "#,
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[0]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[0]);
     let expected = "2026-08-25T15:30:00.000000Z";
     assert_eq!(rows[0]["iso"], expected);
     assert_eq!(rows[0]["space"], expected);
     assert_eq!(rows[0]["us_slash"], expected);
     assert_eq!(rows[0]["written"], expected);
     assert_eq!(rows[0]["rfc2822"], expected);
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -379,10 +327,7 @@ fn math_stdlib_works_end_to_end() {
         ),
     ]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 2, 0);
-    seed_offset(&mut env, &mut b, &[200, 500]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[200, 500]);
     assert_eq!(rows[0]["delta"], 50);
     assert_eq!(rows[0]["clamped_low"], 250);
     assert_eq!(rows[0]["clamped_high"], 200);
@@ -392,7 +337,6 @@ fn math_stdlib_works_end_to_end() {
     assert_eq!(rows[1]["delta"], 250);
     assert_eq!(rows[1]["clamped_low"], 500);
     assert_eq!(rows[1]["clamped_high"], 250);
-    b.reclaim(&mut env.pool);
 }
 
 /// The result's number type follows the arguments, not the winner: the first document decides an Elasticsearch
@@ -410,17 +354,13 @@ fn min_max_widen_to_f64_end_to_end_on_a_mixed_pair() {
         ",
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[0]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[0]);
     assert_eq!(rows[0]["lo"], 1.0);
     assert_eq!(rows[0]["hi"], 1.5);
     assert_eq!(rows[0]["top"], 2.0);
     for field in ["lo", "top"] {
         assert!(rows[0][field].is_f64(), "{field}: {}", rows[0]);
     }
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -454,10 +394,7 @@ fn datetime_parts_work_end_to_end() {
         "#,
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[0]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[0]);
     assert_eq!(rows[0]["y"], 2026);
     assert_eq!(rows[0]["mo"], 8);
     assert_eq!(rows[0]["d"], 25);
@@ -474,7 +411,6 @@ fn datetime_parts_work_end_to_end() {
         rows[0].get("bad_day").is_none(),
         "February 30th is unparseable, not March 2nd"
     );
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -488,14 +424,10 @@ fn array_length_works_end_to_end() {
         "#,
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[0]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[0]);
     assert_eq!(rows[0]["via_func"], 3);
     assert_eq!(rows[0]["via_method"], 3);
     assert_eq!(rows[0]["empty_ish"], 1);
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -512,15 +444,11 @@ fn method_call_syntax_matches_free_function_syntax_on_a_bare_field() {
         ),
     ]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 2, 0);
-    seed_offset(&mut env, &mut b, &[200, 404]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[200, 404]);
     assert_eq!(rows[0]["via_method"], rows[0]["via_func"]);
     assert_eq!(rows[0]["via_method"], "OK CASE");
     assert_eq!(rows[1]["via_method"], rows[1]["via_func"]);
     assert_eq!(rows[1]["via_method"], "ERROR CASE");
-    b.reclaim(&mut env.pool);
 }
 
 /// `now()` has no argument to take a row count from; it reads the batch's from `Ctx`, and so does its instant, so every
@@ -537,10 +465,7 @@ fn now_and_method_form_match_work_end_to_end() {
         "#,
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 3, 0);
-    seed_offset(&mut env, &mut b, &[1, 2, 3]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[1, 2, 3]);
     let stamp = rows[0]["stamp"].as_str().expect("a DateTime renders as ISO 8601 text");
     assert!(stamp.ends_with('Z') && stamp.contains('T'), "{stamp}");
     assert_eq!(rows[1]["stamp"], stamp, "one instant per batch");
@@ -551,7 +476,6 @@ fn now_and_method_form_match_work_end_to_end() {
         rows[0].get("miss").is_none(),
         "no match is null, and null fields are omitted"
     );
-    b.reclaim(&mut env.pool);
 }
 
 /// `match` is JS's: the whole match and its groups, or null; `test` is the yes/no; `split` takes a regex or a
@@ -575,10 +499,7 @@ fn regex_family_follows_javascript_end_to_end() {
         "#,
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[0]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[0]);
     assert_eq!(rows[0]["groups"], serde_json::json!(["user=alice id=7", "alice", "7"]));
     assert_eq!(rows[0]["first_group"], "alice");
     assert!(
@@ -593,7 +514,6 @@ fn regex_family_follows_javascript_end_to_end() {
     assert_eq!(rows[0]["swapped"], "09/2026");
     assert_eq!(rows[0]["wrapped"], "a[b]c");
     assert_eq!(rows[0]["suffixed"], "12px");
-    b.reclaim(&mut env.pool);
 }
 
 /// No flag chooses an overload any more: `g` is gone, and `replaceFirst`/`replaceAll` say which they are. A flag the
@@ -638,10 +558,7 @@ fn syslog_timestamps_parse_with_an_inferred_year() {
         ),
     ]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[0]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[0]);
     assert_eq!(rows[0]["explicit_y"], 2026);
     assert_eq!(
         rows[0]["rolled_y"], 2026,
@@ -656,7 +573,6 @@ fn syslog_timestamps_parse_with_an_inferred_year() {
         (0..=1).contains(&gap),
         "this year, or last year if it is early January: {gap}"
     );
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -677,10 +593,7 @@ fn the_string_additions_work_end_to_end() {
         "#,
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[0]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[0]);
     assert_eq!(rows[0]["ts"], "x ");
     assert_eq!(rows[0]["te"], "  x");
     assert_eq!(rows[0]["ps"], "005");
@@ -691,7 +604,6 @@ fn the_string_additions_work_end_to_end() {
     assert_eq!(rows[0]["li"], 3);
     assert_eq!(rows[0]["at_last"], "o");
     assert!(rows[0].get("at_oob").is_none(), "out of range is null");
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -721,10 +633,7 @@ fn the_number_and_time_additions_work_end_to_end() {
         ),
     ]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[0]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[0]);
     assert_eq!(rows[0]["tr"], -2);
     assert_eq!(rows[0]["sg"], -1);
     assert_eq!(rows[0]["ms"], 123);
@@ -734,7 +643,6 @@ fn the_number_and_time_additions_work_end_to_end() {
     assert_eq!(rows[0]["fs"], "1970-01-01T00:00:01.000000Z");
     assert_eq!(rows[0]["total_min"], 1.5);
     assert_eq!(rows[0]["later"], "2026-08-25T12:30:46.623000Z");
-    b.reclaim(&mut env.pool);
 }
 
 /// The JS `Array` surface, polymorphic with the string forms where the name is shared, as `length` already was.
@@ -766,10 +674,7 @@ fn the_array_functions_work_end_to_end() {
         ),
     ]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[0]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[0]);
     assert_eq!(rows[0]["tail"], serde_json::json!([20, 30]));
     assert_eq!(rows[0]["middle"], serde_json::json!([20]));
     assert_eq!(rows[0]["last"], 30);
@@ -781,7 +686,6 @@ fn the_array_functions_work_end_to_end() {
     assert_eq!(rows[0]["both"], serde_json::json!(["a", "b", "c"]));
     assert_eq!(rows[0]["still_str"], true);
     assert_eq!(rows[0]["still_slice"], "bc");
-    b.reclaim(&mut env.pool);
 }
 
 /// `includes` and `indexOf` search the same way, so this cannot come apart.
@@ -800,12 +704,9 @@ fn includes_agrees_with_index_of() {
             &format!("has = includes({text}, {needle}); pos = indexOf({text}, {needle});"),
         )]);
         let mut env = Env::new();
-        let mut b = Batch::new(&plan.slot_layout, 1, 0);
-        seed_offset(&mut env, &mut b, &[0]);
-        let rows = env.run_json(&plan, &mut b);
+        let rows = env.run_offsets(&plan, &[0]);
         let pos = rows[0]["pos"].as_i64().unwrap();
         assert_eq!(rows[0]["has"], pos >= 0, "includes({text}, {needle}) against pos {pos}");
-        b.reclaim(&mut env.pool);
     }
 }
 
@@ -868,9 +769,7 @@ fn a_search_from_a_position_reads_as_javascript_reads_it() {
             &format!("v = {value}; first = v.indexOf({args}); last = v.lastIndexOf({args}); has = v.includes({args});"),
         )]);
         let mut env = Env::new();
-        let mut b = Batch::new(&plan.slot_layout, 1, 0);
-        seed_offset(&mut env, &mut b, &[0]);
-        let rows = env.run_json(&plan, &mut b);
+        let rows = env.run_offsets(&plan, &[0]);
         let got = (
             rows[0]["first"].as_i64(),
             rows[0]["last"].as_i64(),
@@ -881,7 +780,6 @@ fn a_search_from_a_position_reads_as_javascript_reads_it() {
             (Some(first), Some(last), Some(has)),
             "{value} searched for {search} from {from:?}"
         );
-        b.reclaim(&mut env.pool);
     }
 }
 
@@ -893,13 +791,10 @@ fn a_null_starting_position_is_a_null_answer() {
         "let p = parseInt(\"x\"); a = \"abc\".indexOf(\"b\", p); b = [1, 2].includes(2, p); c = [1, 2].lastIndexOf(2, p);",
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[0]);
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[0]);
     for f in ["a", "b", "c"] {
         assert!(rows[0].get(f).is_none(), "{f}: {}", rows[0]);
     }
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -925,14 +820,10 @@ fn a_null_index_or_count_is_a_null_row_not_a_panic() {
         "#,
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[0]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[0]);
     for field in ["sliced", "sliced_end", "element", "padded", "repeated", "text_sliced"] {
         assert!(rows[0].get(field).is_none(), "{field} should be null: {}", rows[0]);
     }
-    b.reclaim(&mut env.pool);
 }
 
 /// A count is a per-row number, so one row must not be able to ask for more
@@ -950,15 +841,11 @@ fn a_result_too_large_to_build_is_null() {
         "#,
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[0]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[0]);
     for field in ["pad_huge", "pad_max", "repeat_huge"] {
         assert!(rows[0].get(field).is_none(), "{field} should be null: {}", rows[0]);
     }
     assert_eq!(rows[0]["pad_ok"], "007", "the ordinary case still pads");
-    b.reclaim(&mut env.pool);
 }
 
 /// A unit is a literal in almost every use, so one that will never convert is refused when the pipeline compiles
@@ -994,10 +881,7 @@ fn a_unit_computed_per_row_is_still_a_runtime_null() {
         "#,
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[0]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[0]);
     assert!(
         rows[0].get("span").is_none(),
         "an unknown unit at runtime is null: {}",
@@ -1007,7 +891,6 @@ fn a_unit_computed_per_row_is_still_a_runtime_null() {
         rows[0]["good"], 604_800_000_000i64,
         "a week is seven days, in microseconds"
     );
-    b.reclaim(&mut env.pool);
 }
 
 /// A duration holds microseconds and is written as that count, so the whole `i64` range renders exactly. What is
@@ -1026,10 +909,7 @@ fn an_epoch_overflows_seconds_before_it_overflows_millis() {
         ",
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[0]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[0]);
     assert!(
         rows[0].get("as_seconds").is_none(),
         "1e13 seconds is past the microsecond range: {}",
@@ -1039,7 +919,6 @@ fn an_epoch_overflows_seconds_before_it_overflows_millis() {
         rows[0]["as_millis"], "2286-11-20T17:46:40.000000Z",
         "the same count as milliseconds is an ordinary date"
     );
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -1058,10 +937,7 @@ fn a_duration_past_the_microsecond_range_is_null() {
         "#,
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[0]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[0]);
     for field in ["too_big", "too_big_float", "too_big_by_one", "too_big_negative"] {
         assert!(rows[0].get(field).is_none(), "{field} should be null: {}", rows[0]);
     }
@@ -1075,7 +951,6 @@ fn a_duration_past_the_microsecond_range_is_null() {
         rows[0]["total_largest"], 9223372036854775.0,
         "the largest span still answers"
     );
-    b.reclaim(&mut env.pool);
 }
 
 /// `repeat` writes a `Str`, and a `Str` column is valid UTF-8 by invariant, so
@@ -1135,19 +1010,8 @@ fn an_array_of_structs_is_refused_by_the_array_functions() {
     // `length` reads offsets only, so it still answers.
     let plan = compile_ok(vec![parser(), code(1, "n = length(pairs);")]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    {
-        use smeltr::core::batch::SLOT_RAW;
-        use smeltr::core::column::{StrBuilder, VarType};
-        let doc = br#"{"pairs":[{"k":"a"},{"k":"b"}]}"#;
-        let mut raw = StrBuilder::new(&mut env.pool, VarType::Bytes, 1);
-        raw.reserve(&mut env.pool, doc.len());
-        raw.push(doc);
-        b.put(SLOT_RAW, raw.finish(), &mut env.pool);
-    }
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_raw(&plan, &[r#"{"pairs":[{"k":"a"},{"k":"b"}]}"#]);
     assert_eq!(rows[0]["n"], 2);
-    b.reclaim(&mut env.pool);
 }
 
 /// A `null` argument meets `i64` as `i64`, so `min`, `max`, `clamp` and `idiv` over it and integers are `i64`, null on
@@ -1164,13 +1028,10 @@ fn a_null_argument_beside_integers_gives_an_i64() {
         "#,
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[0]);
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[0]);
     for (field, want) in [("lo", 3), ("hi", 4), ("within", 5), ("divided", 6)] {
         assert_eq!(rows[0][field], want, "{field}: {}", rows[0]);
     }
-    b.reclaim(&mut env.pool);
 }
 
 /// `clamp` names its bounds, where `max(lo, min(v, hi))` makes a reader work out which is which. An inverted range is
@@ -1191,10 +1052,7 @@ fn clamp_pulls_a_value_into_its_bounds_and_is_null_when_they_invert() {
         "#,
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[0]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[0]);
     assert_eq!(rows[0]["above"], 100, "above the range clamps to `hi`");
     assert_eq!(rows[0]["below"], 0, "below it clamps to `lo`");
     assert_eq!(rows[0]["inside"], 64, "inside it is itself");
@@ -1206,7 +1064,6 @@ fn clamp_pulls_a_value_into_its_bounds_and_is_null_when_they_invert() {
     for field in ["inverted", "null_bound"] {
         assert!(rows[0].get(field).is_none(), "{field} should be null: {}", rows[0]);
     }
-    b.reclaim(&mut env.pool);
 }
 
 /// `xs[i]` is `at(xs, i)`, so the two cannot disagree about a negative index or a miss.
@@ -1226,10 +1083,7 @@ fn bracket_indexing_is_at_including_from_the_end() {
         "#,
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[0]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[0]);
     assert_eq!(rows[0]["last"], "c", "-1 is the last element");
     assert_eq!(rows[0]["first_from_end"], "a", "-3 reaches the first of three");
     assert_eq!(rows[0]["first"], "a");
@@ -1239,7 +1093,6 @@ fn bracket_indexing_is_at_including_from_the_end() {
     for field in ["past_the_front", "past_the_end"] {
         assert!(rows[0].get(field).is_none(), "{field} should be null: {}", rows[0]);
     }
-    b.reclaim(&mut env.pool);
 }
 
 /// `x[i]` and `at(x, i)` are one resolution, so every receiver either works in both spellings or fails in both with
@@ -1312,10 +1165,7 @@ fn push_concat_min_and_max_take_any_number_of_arguments() {
         "#,
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[0]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[0]);
     assert_eq!(rows[0]["pushed"], serde_json::json!(["a", "b", "c", "d", "e"]));
     assert_eq!(rows[0]["pushed_one"], serde_json::json!(["a", "b", "c"]));
     assert_eq!(rows[0]["joined"], serde_json::json!(["a", "b", "c", "d", "e", "f"]));
@@ -1334,7 +1184,6 @@ fn push_concat_min_and_max_take_any_number_of_arguments() {
         "a literal null is a position, and does not pick the builder from its pinned type"
     );
     assert_eq!(rows[0]["insert_literal_null"], serde_json::json!(["a", null, "b"]));
-    b.reclaim(&mut env.pool);
 }
 
 /// A variadic function has a minimum arity, not a set of them, and its tail has to agree with itself.
@@ -1370,14 +1219,10 @@ fn plus_joins_two_arrays_and_refuses_a_scalar() {
         "#,
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[0]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[0]);
     assert_eq!(rows[0]["pair"], serde_json::json!(["a", "b", "c", "d"]));
     assert_eq!(rows[0]["chain"], serde_json::json!(["a", "b", "c", "d"]));
     assert_eq!(rows[0]["same_as_concat"], serde_json::json!(["a", "b"]));
-    b.reclaim(&mut env.pool);
 
     for expr in [
         "split(\"a,b\", \",\") + \"c\"",
@@ -1415,10 +1260,7 @@ fn remove_takes_out_the_element_at_a_position_that_counts_from_either_end() {
         code(1, "empty: array<str> = remove([], 0);"),
     ]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[0]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[0]);
     assert_eq!(rows[0]["middle"], serde_json::json!(["a", "c"]));
     assert_eq!(rows[0]["front"], serde_json::json!(["b", "c"]));
     assert_eq!(rows[0]["last"], serde_json::json!(["a", "b"]));
@@ -1434,16 +1276,17 @@ fn remove_takes_out_the_element_at_a_position_that_counts_from_either_end() {
     for name in ["null_index", "null_array"] {
         assert!(rows[0].get(name).is_none(), "{name}: {}", rows[0]);
     }
-    b.reclaim(&mut env.pool);
 
     // The index varies per row: each row drops its own element.
     let plan = compile_ok(vec![code(
         0,
         r#"out = remove(split("a,b,c", ","), __source.offset - 1);"#,
     )]);
-    let mut b = Batch::new(&plan.slot_layout, 5, 0);
-    seed_offset(&mut env, &mut b, &[0, 1, 2, 3, 4]);
-    let out: Vec<_> = env.run_json(&plan, &mut b).iter().map(|r| r["out"].clone()).collect();
+    let out: Vec<_> = env
+        .run_offsets(&plan, &[0, 1, 2, 3, 4])
+        .iter()
+        .map(|r| r["out"].clone())
+        .collect();
     assert_eq!(
         out,
         [
@@ -1454,7 +1297,6 @@ fn remove_takes_out_the_element_at_a_position_that_counts_from_either_end() {
             serde_json::json!(["a", "b", "c"]),
         ]
     );
-    b.reclaim(&mut env.pool);
 
     let errs = compile_err(vec![code(0, r#"bad = remove(split("a", ","), "0");"#)]);
     assert!(
@@ -1484,9 +1326,7 @@ fn resize_gives_an_array_exactly_its_size() {
         code(1, "from_nothing: array<str> = resize([], 2);"),
     ]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[0]);
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[0]);
     assert_eq!(rows[0]["shrink"], serde_json::json!(["a", "b"]));
     assert_eq!(rows[0]["grow"], serde_json::json!(["a", "b", null, null]));
     assert_eq!(rows[0]["zero"], serde_json::json!([]));
@@ -1495,13 +1335,14 @@ fn resize_gives_an_array_exactly_its_size() {
     for name in ["negative", "null_size", "null_array"] {
         assert!(rows[0].get(name).is_none(), "{name}: {}", rows[0]);
     }
-    b.reclaim(&mut env.pool);
 
     // The size varies per row.
     let plan = compile_ok(vec![code(0, r#"out = resize(split("a,b", ","), __source.offset);"#)]);
-    let mut b = Batch::new(&plan.slot_layout, 4, 0);
-    seed_offset(&mut env, &mut b, &[0, 1, 2, 3]);
-    let out: Vec<_> = env.run_json(&plan, &mut b).iter().map(|r| r["out"].clone()).collect();
+    let out: Vec<_> = env
+        .run_offsets(&plan, &[0, 1, 2, 3])
+        .iter()
+        .map(|r| r["out"].clone())
+        .collect();
     assert_eq!(
         out,
         [
@@ -1511,7 +1352,6 @@ fn resize_gives_an_array_exactly_its_size() {
             serde_json::json!(["a", "b", null]),
         ]
     );
-    b.reclaim(&mut env.pool);
 
     let plan = compile_ok(vec![code(0, "huge: array<i64> = resize([], 5000000000);")]);
     let mut b = Batch::new(&plan.slot_layout, 1, 0);
@@ -1543,10 +1383,7 @@ fn insert_puts_values_at_a_position_that_counts_from_either_end() {
         "#,
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[0]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[0]);
     assert_eq!(rows[0]["middle"], serde_json::json!(["a", "b", "c", "d", "e"]));
     assert_eq!(rows[0]["front"], serde_json::json!(["z", "a", "b", "c"]));
     assert_eq!(
@@ -1580,7 +1417,6 @@ fn insert_puts_values_at_a_position_that_counts_from_either_end() {
         serde_json::json!(["a", "b", "z"]),
         "`push` is this kernel with the split at the end"
     );
-    b.reclaim(&mut env.pool);
 
     for (expr, wanted) in [
         ("insert(split(\"a\", \",\"), 1)", "takes 3 or more arguments"),
@@ -1609,16 +1445,13 @@ fn web_functions_return_objects_end_to_end() {
         ),
     ]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 2, 0);
-    seed_raw(
-        &mut env,
-        &mut b,
+    let rows = env.run_raw(
+        &plan,
         &[
             r#"{"u": "http://user:pw@www.example.com:8080/a/b.php?q=%20x#frag", "host": "www.foo.example.co.uk"}"#,
             r#"{"u": "not a url", "host": "nope.invalidtld"}"#,
         ],
     );
-    let rows = env.run_json(&plan, &mut b);
     assert_eq!(
         rows[0]["url"],
         serde_json::json!({
@@ -1655,7 +1488,6 @@ fn web_functions_return_objects_end_to_end() {
         "a host with no known suffix is null: {}",
         rows[1]
     );
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -1684,9 +1516,7 @@ fn hash_and_text_functions_work_end_to_end() {
         "#,
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[0]);
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[0]);
     assert_eq!(
         rows[0]["sha"],
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
@@ -1715,7 +1545,6 @@ fn hash_and_text_functions_work_end_to_end() {
     assert_eq!(rows[0]["user"]["username"], "alice");
     assert!(rows[0]["user"].get("password").is_none());
     assert_eq!(rows[0]["linux"], serde_json::json!({"name": "Linux", "full": "Linux"}));
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -1725,17 +1554,11 @@ fn parse_user_agent_names_browser_os_and_device() {
         code(1, "agent = parseUserAgent(ua); browser = agent.name;"),
     ]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 3, 0);
-    seed_raw(
-        &mut env,
-        &mut b,
-        &[
+    let rows = env.run_raw(&plan, &[
             r#"{"ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.6099.109 Safari/537.36"}"#,
             r#"{"ua": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.1 Mobile/15E148 Safari/604.1"}"#,
             r#"{"ua": "nothing anyone knows"}"#,
-        ],
-    );
-    let rows = env.run_json(&plan, &mut b);
+        ]);
     assert_eq!(
         rows[0]["agent"],
         serde_json::json!({
@@ -1753,5 +1576,4 @@ fn parse_user_agent_names_browser_os_and_device() {
         serde_json::json!({"name": "Other", "device": {"name": "Other"}})
     );
     assert_eq!(rows[0]["browser"], "Chrome");
-    b.reclaim(&mut env.pool);
 }

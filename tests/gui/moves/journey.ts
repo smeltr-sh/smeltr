@@ -3901,10 +3901,7 @@ const refusedSignIn: Move = {
     await openAdmin(page, 'Accounts');
     await page.getByRole('link', { name: 'Roles', exact: true }).click();
     await page.getByRole('button', { name: 'Refused sign-ins' }).click();
-    const row = page
-      .getByRole('row')
-      .filter({ hasText: 'an OIDC sign-in is in no group that has a role' })
-      .first();
+    const row = page.getByRole('row').filter({ hasText: 'an OIDC sign-in was refused' }).first();
     // The leader's own logs reach the page on its next pass, so the page is read again until they do.
     await expect(async () => {
       await page.reload();

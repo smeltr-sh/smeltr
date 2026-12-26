@@ -1024,6 +1024,10 @@ test('a branch chosen while the branch list is refused saves nothing, and the sa
 }) => {
   await switchBranch(admin, 'main');
   await addTable(admin, leader, 'colors');
+  const read = admin.waitForResponse('**/api/branches');
+  await branchChip(admin).click();
+  await read;
+  await admin.keyboard.press('Escape');
   await refuseBranchList(admin);
   const save = admin.getByRole('button', { name: 'Save', exact: true });
   await save.click();
@@ -1038,6 +1042,11 @@ test('a branch chosen while the branch list is refused saves nothing, and the sa
   await prompt.getByRole('button', { name: 'Edit on this branch' }).click();
   await expect(branchChip(admin)).toHaveAccessibleName('Branch: admin/lookups');
   await expect.poll(() => tablesOn(api, 'admin/lookups')).toEqual(['colors']);
+
+  // The menu last read the list before the branch was in it.
+  await refuseBranchList(admin);
+  await branchChip(admin).click();
+  await expect(admin.getByRole('button', { name: 'admin/lookups', exact: true })).toBeVisible();
 });
 
 test('a refused branch list says why once, on every page that reads it', async ({
@@ -1078,5 +1087,20 @@ test('a refused branch list says why once, on every page that reads it', async (
   await branchChip(admin).click();
   await expect(listed).toBeVisible();
   await saysWhyOnce();
+
+  // Opened before any list was read, the menu says nothing about what is saved on the branch.
+  await admin.reload();
+  await branchChip(admin).click();
+  await saysWhyOnce();
+  await expect(admin.getByRole('button', { name: 'ship-it', exact: true })).toBeVisible();
   expect(threw).toEqual([]);
+
+  // Once a list without the branch is read, the menu says that nothing is saved on it.
+  await admin.unroute('**/api/branches');
+  await api.call('DELETE', '/api/branches/ship-it');
+  await admin.keyboard.press('Escape');
+  await branchChip(admin).click();
+  await expect(
+    admin.getByRole('button', { name: /^ship-it nothing saved on it yet/ }),
+  ).toBeVisible();
 });

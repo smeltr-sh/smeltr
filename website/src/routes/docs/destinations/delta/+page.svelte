@@ -204,8 +204,7 @@
   </p>
   <p>
     Smeltr writes a checkpoint every 100 commits by default. Set
-    <code>delta.checkpointInterval</code> on the table to change this interval. Smeltr writes
-    checkpoints and compacted commits even when <code>maintainTable</code> is off.
+    <code>delta.checkpointInterval</code> on the table to change this interval.
   </p>
   <p>
     To have Smeltr write V2 checkpoints, set <code>delta.checkpointPolicy</code> to <code>v2</code>
@@ -222,6 +221,14 @@
       It also writes a compacted commit for every 10 commits since the last checkpoint. This is a
       <code>.compacted.json</code> file in <code>_delta_log/</code>. A reader that supports
       compacted commits can then open the table from fewer files.
+    </li>
+    <li>
+      It also writes a version checksum file for the last checkpoint's version and each version
+      after it. This is a <code>.crc</code> file in <code>_delta_log/</code>. It holds the number of
+      data files in that version and their total size. A reader that supports version checksum files
+      can use it to check that it read the log correctly. If another tool's commit leaves the
+      assigned worker unable to count the table's files, it writes no more version checksum files
+      until the next checkpoint.
     </li>
     <li>Every hour, it checks for old log entries to delete and small files to compact.</li>
     <li>Once a day, it also checks for orphan files and unused sidecar files to delete.</li>

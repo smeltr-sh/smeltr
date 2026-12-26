@@ -4,13 +4,12 @@
 //! ```mermaid
 //! flowchart LR
 //!   L["route list<br/>(path, method, what it does, handler)"] --> R[the leader's router]
-//!   L --> A["the AI agent's catalog,<br/>without the public routes and the uploads"]
+//!   L --> A["the AI agent's catalog,<br/>without what is not the agent's to call"]
 //!   L --> O["website/src/lib/openapi.json"] --> W[the website's API reference]
 //! ```
 //!
 //! A route's types are read from its handler's signature, so a route's described types cannot differ from its handler's.
-//! Each module of `api` registers its handlers' routes in its `routes`, and `api::listed_routes` gathers them. Routes not
-//! on the list are registered in `api::router` and described in `api::agent_catalog`.
+//! Each module of `api` registers its handlers' routes in its `routes`, and `api::listed_routes` gathers them.
 
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Multipart, Path, Query, State};
 use axum::handler::Handler;
@@ -189,7 +188,6 @@ pub(crate) struct Listed {
     operation: Operation,
 }
 
-#[cfg(test)]
 impl Listed {
     /// Whether this is `method` on `path`.
     pub(crate) fn is(&self, method: &str, path: &str) -> bool {
@@ -312,15 +310,12 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
     }
 }
 
-/// `list` as the AI agent's catalog has a route, without the public ones, which are not the agent's to call, and the
-/// uploads, which it cannot send. The text is leaked: the catalog is built once and lives as long as the process.
+/// `list` as routes of the AI agent's catalog, without the uploads, which it cannot send. The text is leaked: the
+/// catalog is built once and lives as long as the process.
 pub(crate) fn for_agent(list: &[Listed]) -> Vec<agent::Route> {
     let mut types = Types::new();
     let mut described = Vec::new();
     for Listed { path, operation } in list {
-        if need(&operation.method, path) == Need::Public {
-            continue;
-        }
         let shapes = (operation.shapes)(&mut types);
         if shapes.upload.is_some() {
             continue;

@@ -142,8 +142,8 @@ pub enum Maintenance {
     /// Expires what the table's retention lets go. It rewrites a partition's small files once they add up to the
     /// table's target file size.
     Hourly,
-    /// Writes a Delta table's checkpoint once one is due, and writes its compacted commits, as the other two variants
-    /// also do.
+    /// Writes a Delta table's checkpoint once one is due, and writes its compacted commits and version checksum files,
+    /// as the other two variants also do.
     EveryMinute,
 }
 

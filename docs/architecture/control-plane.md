@@ -158,6 +158,10 @@ Maintenance has its own thread and its own
 - In the same run, it writes one compacted commit for each group of commits in
   a row after the checkpoint, so the table is read from fewer files. It does
   this even when the destination does not maintain the table.
+- In the same run, it writes a version checksum file for the checkpoint's version
+  and for each commit after it, up to a commit whose file changes it cannot count,
+  so a reader can check the table's totals against the log. It does this even when
+  the destination does not maintain the table.
 - Every hour, it expires an Iceberg table's snapshots or cleans a Delta table's
   log, and rewrites a partition's small files once they add up to the table's
   target file size. With them it merges the partition's sorted file clusters that
@@ -233,10 +237,10 @@ flowchart LR
   rows that have been deleted. Each file it writes has a share of the sum.
 - The table property `smeltr.sortRanges` has the table's ranges and the spread
   of its newest data, as much as fills one sorted file cluster. Each save
-  replaces the whole property, so it does not grow. On Iceberg, every commit's
-  metadata file repeats it. Every writer reads the
-  ranges from it, so files from different writers can be merged. Ranges made for
-  another sort order are ignored.
+  replaces the whole property, so it does not grow. Every version checksum file
+  of a Delta table, and every metadata file of an Iceberg table, repeats it.
+  Every writer reads the ranges from it, so files from different writers can be
+  merged. Ranges made for another sort order are ignored.
 - A file on the curve is not in the table's declared order, so it is not marked
   as sorted. Its name gives the id of its ranges instead.
 - Until a table has ranges, its files are sorted by each column in turn. The

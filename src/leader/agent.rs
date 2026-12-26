@@ -77,7 +77,8 @@ pub trait Host: Send + Sync {
 }
 
 /// How a turn ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
 pub enum Ended {
     /// The model answered with no calls.
     Answered,
@@ -85,16 +86,6 @@ pub enum Ended {
     Stopped,
     /// [`MAX_ROUNDS`] ran out.
     Rounds,
-}
-
-impl Ended {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Ended::Answered => "answered",
-            Ended::Stopped => "stopped",
-            Ended::Rounds => "rounds",
-        }
-    }
 }
 
 /// The tool the model calls the API with.
