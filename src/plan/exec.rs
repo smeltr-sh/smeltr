@@ -842,8 +842,8 @@ fn explode_array(
 /// `Op::Unroll`: replace the batch with one row per element of `array`, via `Batch::gather`. A row that is dropped, or
 /// whose array is empty or absent, contributes no rows. An unroll never sits under a guard.
 ///
-/// The consumed array slot and the `clear` slots are released before the gather: duplicating an N-element array (or
-/// `_raw`) into each of its N output rows is quadratic in the fan-out of one record.
+/// The `clear` slots, `array` among them, are released before the gather: duplicating an N-element array (or `_raw`)
+/// into each of its N output rows is quadratic in the fan-out of one record.
 fn run_unroll(
     array: SlotId,
     clear: &[SlotId],
@@ -897,14 +897,9 @@ fn run_unroll(
         });
     }
 
-    let array_ty = batch.peek(array).data_type();
-    batch.put(array, Column::empty(array_ty, rows), ctx.pool);
-
-    if !clear.is_empty() {
-        for &slot in clear {
-            let ty = batch.peek(slot).data_type();
-            batch.put(slot, Column::empty(ty, rows), ctx.pool);
-        }
+    for &slot in clear {
+        let ty = batch.peek(slot).data_type();
+        batch.put(slot, Column::empty(ty, rows), ctx.pool);
     }
 
     let partition = batch.partition();
