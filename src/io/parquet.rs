@@ -2113,7 +2113,8 @@ impl FileWriter {
         self.sketching.bytes() + self.spreading.as_ref().map_or(0, Spreading::bytes)
     }
 
-    /// All the memory this file uses.
+    /// The memory this file uses. A file that sorts its rows encodes them only when its row group ends. Until then, each
+    /// column's dictionary is counted at the size it starts with, and it can grow far past that.
     pub(crate) fn memory_bytes(&self) -> usize {
         let in_progress = self.in_progress_bytes();
         // Rows stay in memory until their sorted copy is written.
