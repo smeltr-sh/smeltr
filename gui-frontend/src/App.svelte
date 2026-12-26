@@ -282,6 +282,7 @@
     // The chip names the branch every config call is made against, and this
     // answer is what changed it.
     branch = chosen;
+    branches = null;
   }
 
   async function switchTo(name: string) {

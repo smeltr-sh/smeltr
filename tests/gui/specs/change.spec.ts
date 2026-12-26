@@ -1024,6 +1024,10 @@ test('a branch chosen while the branch list is refused saves nothing, and the sa
 }) => {
   await switchBranch(admin, 'main');
   await addTable(admin, leader, 'colors');
+  const read = admin.waitForResponse('**/api/branches');
+  await branchChip(admin).click();
+  await read;
+  await admin.keyboard.press('Escape');
   await refuseBranchList(admin);
   const save = admin.getByRole('button', { name: 'Save', exact: true });
   await save.click();
@@ -1038,6 +1042,11 @@ test('a branch chosen while the branch list is refused saves nothing, and the sa
   await prompt.getByRole('button', { name: 'Edit on this branch' }).click();
   await expect(branchChip(admin)).toHaveAccessibleName('Branch: admin/lookups');
   await expect.poll(() => tablesOn(api, 'admin/lookups')).toEqual(['colors']);
+
+  // The menu last read the list before the branch was in it.
+  await refuseBranchList(admin);
+  await branchChip(admin).click();
+  await expect(admin.getByRole('button', { name: 'admin/lookups', exact: true })).toBeVisible();
 });
 
 test('a refused branch list says why once, on every page that reads it', async ({
