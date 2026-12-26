@@ -8,6 +8,7 @@
 use crate::format::bytes_text::BytesForm;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -26,7 +27,7 @@ use crate::memory_bank::{MemoryAccount, MemoryGrant};
 /// The most a JSON object read whole from the log may hold.
 const MAX_JSON_BYTES: u64 = 64 * 1024 * 1024;
 
-/// How many commits in a row the assigned worker puts into one compacted commit.
+/// How many commits in a row go into one compacted commit.
 const COMPACTED_COMMITS: i64 = 10;
 
 /// A table's `_delta_log` in its store. Every call is bounded by `stall_after`, so a store that goes quiet is an error.
@@ -37,6 +38,8 @@ pub(crate) struct Log {
     dir: String,
     /// The destination as its author named it, for the log's lines. The table's key until [`Log::named`].
     subject: String,
+    /// Whether this worker's maintenance has to shorten the log ([`Log::commit`]). Every clone of the log shares it.
+    pub(crate) to_shorten: Arc<AtomicBool>,
 }
 
 /// One entry of the log as a listing gives it.
@@ -62,6 +65,7 @@ impl Log {
             } else {
                 format!("{table}/_delta_log")
             },
+            to_shorten: Arc::default(),
         }
     }
 
@@ -202,6 +206,19 @@ impl Log {
             Ok(written) => Ok(written),
             Err(e) => Err(format!("writing _delta_log/{name}: {e}")),
         }
+    }
+
+    /// Commits `body` as the version after `snapshot`'s. Returns as [`Log::create`] does. A commit that takes
+    /// a multiple of ten, or of the checkpoint interval, makes its worker shorten the log at its next maintenance. Only
+    /// one commit can take each version, so only one worker does this for it.
+    pub(crate) fn commit(&self, snapshot: &Snapshot, body: String) -> Result<bool, String> {
+        let version = snapshot.version + 1;
+        let committed = self.create(&commit_name(version), body.into_bytes())?;
+        let shortens = [COMPACTED_COMMITS, checkpoint::interval(&snapshot.metadata)];
+        if committed && shortens.iter().any(|every| version % every == 0) {
+            self.to_shorten.store(true, Ordering::Relaxed);
+        }
+        Ok(committed)
     }
 
     /// Writes `name`, replacing what is there.

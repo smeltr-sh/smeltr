@@ -62,7 +62,9 @@ The five stages a batch passes through, as [runtime stages](architecture/runtime
 
 | name | what it is |
 |---|---|
-| assignment | The leader's choice of the one worker of a group that reads a single-worker source, or that maintains a table a destination writes. That worker is assigned the source or the table, and is its assigned worker ([control plane](architecture/control-plane.md#assignments)). |
+| assignment | The leader's choice of the one worker of a group that reads a single-worker source. That worker is assigned the source, and is its assigned worker ([control plane](architecture/control-plane.md#assignments)). |
+| writer id | What names a worker in the data files that it writes to one table, except to an Iceberg table that the destination does not maintain. A worker has a different one in each table ([control plane](architecture/control-plane.md#table-maintenance)). |
+| caretaker | The worker with the lowest writer id among a table's recent files. It removes the table's orphan files, and compacts the files at least a day old that other workers and tools wrote ([control plane](architecture/control-plane.md#table-maintenance)). |
 
 ## Parts of a batch
 
@@ -109,7 +111,7 @@ Each of these has been used for something above. The name on the right is the on
 | serialize | encode |
 | encoding, for UTF-8 and the like | text encoding |
 | unit | delivery unit |
-| hold, holder, for which worker reads a single-worker source or maintains a table | assignment, assigned worker |
+| hold, holder, for which worker reads a single-worker source | assignment, assigned worker |
 | holdings, lend, queue pool, pool, for memory a stage shares | memory bank, or memory account for what one source or queue holds. |
 
 ## The processing model in these terms

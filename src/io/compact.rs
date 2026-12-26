@@ -36,6 +36,7 @@ use crate::io::parquet_variant;
 use crate::io::sort::curve::{Day, Footer, Ranges, Spread};
 use crate::io::sort::{SortOrder, Sorter};
 use crate::io::table::{self, Batches, Maintenance};
+use crate::io::writers::WriterId;
 use crate::memory_bank::{MemoryAccount, MemoryGrant};
 use crate::resources::SpareThreads;
 use crate::sync;
@@ -75,15 +76,13 @@ fn name_in_cluster(id: &str, at: usize, ranges: Option<&str>) -> String {
 }
 
 /// The most characters that the name of a file has, without its extension, in a table whose sort order is `order`. On a
-/// curve it is that of a file in a cluster of up to 10,000.
+/// curve, it allows for a cluster of up to 10,000 files.
 pub(crate) fn longest_name(order: &SortOrder) -> usize {
-    match order.takes_curve() {
-        true => 32 + "-9999-".len() + 32,
-        false => 32,
-    }
+    let in_cluster = "-9999-".len() + 32;
+    WriterId::PREFIX_CHARS + 32 + if order.takes_curve() { in_cluster } else { 0 }
 }
 
-/// A new name, without its extension, for a file whose rows alone are in `order`.
+/// A new name, without its extension or its writer's id, for a file that is a cluster of its own, in `order`.
 pub(crate) fn name_alone(order: Option<&SortOrder>) -> String {
     let id = objects::object_id();
     match order.and_then(SortOrder::ranges_id) {
@@ -105,6 +104,7 @@ struct Place<'a> {
 /// The place that the file at `path` is named for. None for any name `name_in_cluster` does not give.
 fn place_in_cluster(path: &str) -> Option<Place<'_>> {
     let name = path.rsplit('/').next()?.strip_suffix(".parquet")?;
+    let name = WriterId::split(name).map_or(name, |(_, rest)| rest);
     let (cluster, place) = name.split_once('-')?;
     let (at, ranges) = place
         .split_once('-')
@@ -128,6 +128,8 @@ pub(crate) fn file_order(order: &SortOrder, path: &str, marks: impl FnOnce() -> 
 
 /// What the rewrites of one run share.
 pub(crate) struct Run {
+    /// The worker's id in the table, which the name of each new file has.
+    pub(crate) writer: WriterId,
     /// The table's target file size.
     pub(crate) target: u64,
     /// The size of a sorted file cluster ([`cluster_bytes`]).
@@ -218,8 +220,9 @@ impl<F> Group<F> {
 }
 
 impl Run {
-    pub(crate) fn new(target: u64, cluster_bytes: u64, day: Day) -> Run {
+    pub(crate) fn new(writer: WriterId, target: u64, cluster_bytes: u64, day: Day) -> Run {
         Run {
+            writer,
             target,
             cluster_bytes,
             day: RefCell::new(day),
@@ -1223,8 +1226,9 @@ impl Rewrite<'_> {
         })
     }
 
-    /// The key of a new file named `name`.
+    /// The key of a new file named `name`, with this worker's id in front.
     fn key(&self, name: &str) -> String {
+        let name = self.run.writer.name(name);
         match self.beside.as_ref().rsplit_once('/') {
             Some((folder, _)) => format!("{folder}/{name}.parquet"),
             None => format!("{name}.parquet"),
@@ -1530,6 +1534,15 @@ mod tests {
         crate::io::sort::tests::ascending(1, &["v"])
     }
 
+    /// The worker that the tests rewrite files as.
+    fn writer() -> WriterId {
+        WriterId::of_worker("w-1", &table::TableKey::default())
+    }
+
+    fn sized(target: u64, cluster_bytes: u64) -> Run {
+        Run::new(writer(), target, cluster_bytes, Day::default())
+    }
+
     /// The names in each group of [`Run::rewrites`], with clusters of the target size, for a table of a sort order whose
     /// files are all in one order.
     fn grouped(
@@ -1539,7 +1552,7 @@ mod tests {
         (order, file_order): &(SortOrder, FileOrder),
         worn: impl Fn(&&'static str) -> bool,
     ) -> Vec<Vec<&'static str>> {
-        let run = Run::new(target, target, Day::default());
+        let run = sized(target, target);
         let groups = run.rewrites(files, maintenance, order, |_| file_order.clone(), worn, |file| file);
         groups.into_iter().map(|group| group.clusters.concat()).collect()
     }
@@ -1555,19 +1568,23 @@ mod tests {
         let order = SortOrder::default();
         for at in [0, 7, 12] {
             for ranges in [None, Some(ranges.as_str())] {
-                let path = format!("s3://b/t/host=a-1/{}.parquet", name_in_cluster(&id, at, ranges));
-                let place = place_in_cluster(&path).unwrap();
-                assert_eq!((place.cluster, place.at, place.ranges), (id.as_str(), at, ranges));
-                assert_eq!(
-                    file_order(&order, &path, || true),
-                    FileOrder::Unknown,
-                    "a table with no sort order"
-                );
+                let name = name_in_cluster(&id, at, ranges);
+                for name in [writer().name(&name), name] {
+                    let path = format!("s3://b/t/host=a-1/{name}.parquet");
+                    let place = place_in_cluster(&path).unwrap();
+                    assert_eq!((place.cluster, place.at, place.ranges), (id.as_str(), at, ranges));
+                    assert_eq!(
+                        file_order(&order, &path, || true),
+                        FileOrder::Unknown,
+                        "a table with no sort order"
+                    );
+                }
             }
         }
         let others = [
             // A file that a destination writes, and one name with more to it.
             format!("{id}.parquet"),
+            format!("{}.parquet", writer().name(&id)),
             format!("{id}-0-{id}-0.parquet"),
             format!("{id}-0-x.parquet"),
             format!("{id}-0.avro"),
@@ -1591,7 +1608,7 @@ mod tests {
     fn merges(files: &[(u64, u32, usize)], cluster_bytes: u64, maintenance: Maintenance) -> Vec<Vec<Vec<String>>> {
         let files = (files.iter()).map(|&(bytes, cluster, at)| ((), bytes, cluster, member(cluster, at)));
         let worn = |file: &String| maintenance == Maintenance::Daily && *file == member(9, 1);
-        let run = Run::new(100, cluster_bytes, Day::default());
+        let run = sized(100, cluster_bytes);
         let groups = run.rewrites(files, maintenance, &by_v(), |_| FileOrder::Table, worn, |file| file);
         groups.into_iter().map(|group| group.clusters).collect()
     }
@@ -1619,6 +1636,48 @@ mod tests {
         );
         // Clusters of one full-size file never grow.
         assert_eq!(merges(&files, 100, Maintenance::Hourly), [small]);
+    }
+
+    #[test]
+    fn the_caretaker_merges_the_clusters_that_each_worker_left_in_a_past_partition() {
+        let now = std::time::SystemTime::now();
+        let day = std::time::Duration::from_secs(24 * 60 * 60);
+        let workers: Vec<WriterId> = (0..16)
+            .map(|worker| WriterId::of_worker(&format!("w-{worker}"), &table::TableKey::default()))
+            .collect();
+        // Each worker filled a cluster of three files in each partition, and still writes the one of today.
+        let mut files = Vec::new();
+        for (partition, written) in [("yesterday", now - day), ("today", now)] {
+            for writer in &workers {
+                let cluster = objects::object_id();
+                files.extend((0..3).map(|at| {
+                    let name = writer.name(&name_in_cluster(&cluster, at, None));
+                    (partition, 100, written, format!("{partition}/{name}.parquet"))
+                }));
+            }
+        }
+        let merged = |worker: &WriterId, caretaker: bool| {
+            let its = |(_, _, written, path): &(_, u64, _, String)| {
+                crate::io::writers::merges(worker, caretaker, path, Some(*written), now)
+            };
+            let its = files.iter().filter(|file| its(file)).cloned();
+            let run = sized(100, 10_000);
+            let groups = run.rewrites(
+                its,
+                Maintenance::Daily,
+                &by_v(),
+                |_| FileOrder::Table,
+                |_| false,
+                |file| file,
+            );
+            (groups.into_iter())
+                .map(|group| (group.clusters.len(), group.clusters.concat()))
+                .collect::<Vec<_>>()
+        };
+        assert!(merged(&workers[0], false).is_empty(), "each has one cluster of its own");
+        let [(clusters, paths)] = <[_; 1]>::try_from(merged(&workers[0], true)).unwrap();
+        assert_eq!(clusters, 16);
+        assert!(paths.iter().all(|path| path.starts_with("yesterday/")));
     }
 
     #[test]
@@ -2052,7 +2111,7 @@ mod tests {
             },
             order: &SortOrder::default(),
             in_order: false,
-            run: &Run::new(TARGET, u64::MAX, Day::default()),
+            run: &sized(TARGET, u64::MAX),
             parts_in_flight: 4,
             subject: "lake",
         }
@@ -2274,7 +2333,7 @@ mod tests {
             },
             order: &SortOrder::default(),
             in_order: false,
-            run: &Run::new(TARGET, u64::MAX, Day::default()),
+            run: &sized(TARGET, u64::MAX),
             parts_in_flight: 4,
             subject: "lake",
         }
@@ -2511,7 +2570,7 @@ mod tests {
                 by: &by,
                 order: &order,
                 in_order: false,
-                run: &Run::new(TARGET, u64::MAX, Day::default()),
+                run: &sized(TARGET, u64::MAX),
                 parts_in_flight: 4,
                 subject: "lake",
             };
@@ -2568,7 +2627,7 @@ mod tests {
                 },
                 order: &SortOrder::default(),
                 in_order: false,
-                run: &Run::new(TARGET, u64::MAX, Day::default()),
+                run: &sized(TARGET, u64::MAX),
                 parts_in_flight,
                 subject: "lake",
             };
@@ -2626,7 +2685,7 @@ mod tests {
                 },
                 order: &order,
                 in_order: false,
-                run: &Run::new(TARGET, u64::MAX, Day::default()),
+                run: &sized(TARGET, u64::MAX),
                 parts_in_flight: 1,
                 subject: "lake",
             };
@@ -2705,7 +2764,7 @@ mod tests {
                 },
                 order: &order,
                 in_order: false,
-                run: &Run::new(TARGET, u64::MAX, Day::default()),
+                run: &sized(TARGET, u64::MAX),
                 parts_in_flight: 4,
                 subject: "lake",
             };
@@ -2738,7 +2797,7 @@ mod tests {
                 },
                 order,
                 in_order: true,
-                run: &Run::new(TARGET, u64::MAX, Day::default()),
+                run: &sized(TARGET, u64::MAX),
                 parts_in_flight: 4,
                 subject: "lake",
             };
@@ -2807,7 +2866,7 @@ mod tests {
                 },
                 order: &order,
                 in_order: true,
-                run: &Run::new(TARGET, u64::MAX, Day::default()),
+                run: &sized(TARGET, u64::MAX),
                 parts_in_flight: 4,
                 subject: "lake",
             };
@@ -2908,7 +2967,7 @@ mod tests {
             },
             order: &order,
             in_order: true,
-            run: &Run::new(target, cluster_bytes(sorted_file_cluster_bytes, target), Day::default()),
+            run: &sized(target, cluster_bytes(sorted_file_cluster_bytes, target)),
             parts_in_flight: 4,
             subject: "lake",
         };
@@ -3009,7 +3068,7 @@ mod tests {
         let by = By::Name {
             initial: HashMap::new(),
         };
-        let run = Run::new(60_000, 1 << 30, Day::default());
+        let run = sized(60_000, 1 << 30);
         let rewritten = |inputs: &[Input], in_order: bool| {
             let rewrite = Rewrite {
                 objects: &objects,
@@ -3070,7 +3129,7 @@ mod tests {
     /// The rows of files of `bytes` that a table of clusters of 1000 bytes has in one partition, each in its order, and the
     /// daily run's groups of them, each with the ranges it puts its rows on.
     fn regrouped(files: &[(u64, &'static str, FileOrder)]) -> Vec<(Onto, Vec<&'static str>)> {
-        let run = Run::new(100, 1000, Day::default());
+        let run = sized(100, 1000);
         let order_of = |file: &&str| files.iter().find(|(_, name, _)| name == file).unwrap().2.clone();
         let listed = files
             .iter()
@@ -3086,11 +3145,11 @@ mod tests {
     #[test]
     fn only_a_table_on_a_curve_needs_room_for_the_longer_names() {
         let plain = crate::io::sort::tests::in_turn(&["a"]);
-        assert_eq!(longest_name(&plain), name_alone(Some(&plain)).len());
+        assert_eq!(longest_name(&plain), writer().name(&name_alone(Some(&plain))).len());
         let ranges = objects::object_id();
         let in_cluster = name_in_cluster(&objects::object_id(), 9999, Some(&ranges));
         let several = crate::io::sort::tests::in_turn(&["a", "b"]);
-        assert_eq!(longest_name(&several), in_cluster.len());
+        assert_eq!(longest_name(&several), writer().name(&in_cluster).len());
     }
 
     #[test]
@@ -3178,7 +3237,7 @@ mod tests {
         let by = By::Name {
             initial: HashMap::new(),
         };
-        let run = Run::new(300_000, 900_000, Day::default());
+        let run = sized(300_000, 900_000);
         let rewrite = |group: &Group<Input>, (order, in_order): (SortOrder, bool)| {
             let rewrite = Rewrite {
                 objects: &objects,
@@ -3393,7 +3452,7 @@ mod tests {
                 },
                 order: &order,
                 in_order: true,
-                run: &Run::new(1 << 20, u64::MAX, Day::default()),
+                run: &sized(1 << 20, u64::MAX),
                 parts_in_flight: 4,
                 subject: "lake",
             };
@@ -3512,7 +3571,7 @@ mod tests {
                 },
                 order: &order,
                 in_order: true,
-                run: &Run::new(1 << 20, u64::MAX, Day::default()),
+                run: &sized(1 << 20, u64::MAX),
                 parts_in_flight: 4,
                 subject: "lake",
             };
@@ -3568,7 +3627,7 @@ mod tests {
             },
             order: &crate::io::sort::tests::ascending(1, &["c0"]),
             in_order: true,
-            run: &Run::new(TARGET, u64::MAX, Day::default()),
+            run: &sized(TARGET, u64::MAX),
             parts_in_flight: 4,
             subject: "lake",
         };
@@ -3652,7 +3711,7 @@ mod tests {
                 },
                 order: &order,
                 in_order: true,
-                run: &Run::new(BANK as u64, u64::MAX, Day::default()),
+                run: &sized(BANK as u64, u64::MAX),
                 parts_in_flight: 4,
                 subject: "lake",
             };
@@ -3721,7 +3780,7 @@ mod tests {
                 },
                 order: &order,
                 in_order: true,
-                run: &Run::new(TARGET, u64::MAX, Day::default()),
+                run: &sized(TARGET, u64::MAX),
                 parts_in_flight: 4,
                 subject: "lake",
             };
@@ -3876,7 +3935,7 @@ mod tests {
             by: &by,
             order: &SortOrder::default(),
             in_order: false,
-            run: &Run::new(TARGET, u64::MAX, Day::default()),
+            run: &sized(TARGET, u64::MAX),
             parts_in_flight: 4,
             subject: "lake",
         };
@@ -3908,7 +3967,7 @@ mod tests {
             by: &by,
             order: &SortOrder::default(),
             in_order: false,
-            run: &Run::new(TARGET, u64::MAX, Day::default()),
+            run: &sized(TARGET, u64::MAX),
             parts_in_flight: 4,
             subject: "lake",
         };
@@ -3953,7 +4012,7 @@ mod tests {
             },
             order: &SortOrder::default(),
             in_order: false,
-            run: &Run::new(TARGET, u64::MAX, Day::default()),
+            run: &sized(TARGET, u64::MAX),
             parts_in_flight: 4,
             subject: "lake",
         }

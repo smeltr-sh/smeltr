@@ -5,6 +5,7 @@
 use arrow_array::Array;
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
+use serde::Deserialize;
 use serde_json::json;
 
 use super::checkpoint;
@@ -22,6 +23,19 @@ const COUNTED: [&str; 7] = [
     "OPTIMIZE",
 ];
 
+/// The name under `_delta_log/` of the checksum file of `version`.
+fn name(version: i64) -> String {
+    format!("{version:020}.crc")
+}
+
+/// The totals that a checksum file has.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Totals {
+    num_files: i64,
+    table_size_bytes: i64,
+}
+
 /// What the checksum file of `table`'s version has.
 #[derive(Clone, Debug)]
 pub(crate) struct Checksum {
@@ -32,8 +46,29 @@ pub(crate) struct Checksum {
 }
 
 impl Checksum {
+    /// The newest checksum file from the version `checkpoint`, a checkpoint's, through `last`. When there is none, it
+    /// writes the checkpoint's.
+    pub(crate) fn newest(log: &Log, checkpoint: i64, last: i64) -> Result<Checksum, String> {
+        let mut newest = None;
+        log.list(Some(&format!("{checkpoint:020}")), |entry| {
+            let version = (entry.name.strip_suffix(".crc")).and_then(|version| version.parse().ok());
+            newest = version.filter(|&version| version <= last).or(newest);
+            true
+        })?;
+        let Some(version) = newest else {
+            return Checksum::count(log, checkpoint);
+        };
+        let (file, _held) = log.get(&name(version))?.ok_or("a checksum file is gone")?;
+        let Totals {
+            num_files: files,
+            table_size_bytes: bytes,
+        } = serde_json::from_slice(&file).map_err(|e| format!("the checksum file of version {version}: {e}"))?;
+        let table = Snapshot::load_at(log, "", version)?.ok_or("the table is gone")?;
+        Ok(Checksum { table, files, bytes })
+    }
+
     /// Writes the checksum file of `version`, whose checkpoint is read for its files.
-    pub(crate) fn count(log: &Log, version: i64) -> Result<Checksum, String> {
+    fn count(log: &Log, version: i64) -> Result<Checksum, String> {
         let table = Snapshot::load_at(log, "", version)?.ok_or("the table is gone")?;
         let (mut files, mut bytes) = (0, 0);
         checkpoint::for_each_file_batch(log, &table, |batch| {
@@ -62,8 +97,8 @@ impl Checksum {
         if self.table.in_commit_timestamps() {
             checksum["inCommitTimestampOpt"] = json!(self.table.in_commit_timestamp);
         }
-        let name = format!("{:020}.crc", self.table.version);
-        log.create(&name, checksum.to_string().into_bytes()).map(drop)
+        log.create(&name(self.table.version), checksum.to_string().into_bytes())
+            .map(drop)
     }
 
     /// Writes the checksum file of each version after this one, up to `last`, and becomes the last one it wrote. It

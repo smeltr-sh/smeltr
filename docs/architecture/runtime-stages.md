@@ -263,8 +263,7 @@ them.
 When a destination maintains its table, the worker has a third bank. Only table
 maintenance uses it. So maintenance never waits on a slow destination, and a
 delivery never waits on maintenance. The cost is that nothing else can use this
-memory while the worker maintains no table. A worker that is assigned no table
-never uses it.
+memory while the worker maintains no table.
 
 The columnar budget takes half of what is left after the reserves, up to a limit
 for each transform thread. A worker divides the rest by three weights: one for
@@ -277,7 +276,7 @@ worker's startup settings. They apply however many sources and destinations the
 worker runs, and a part it does not run takes nothing. The memory still adds up
 to what the worker may use, so a part that gets more leaves less for the others.
 Workers of one worker group can be given different weights, so the size of a
-table's merges can change when another worker is assigned the table.
+table's merges can differ from one worker to another.
 
 A file destination is not paced: it commits
 its files before what it holds fills its share. When its codecs' state and

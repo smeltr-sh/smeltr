@@ -2,7 +2,7 @@
 //! sidecars.
 //!
 //! Once the table has reached a version that is a multiple of `delta.checkpointInterval` since its newest checkpoint,
-//! the table's assigned worker checkpoints the newest version, from the newest checkpoint in the log before it:
+//! a worker that `Log::commit` picks checkpoints the newest version, from the newest checkpoint in the log before it:
 //!
 //! ```mermaid
 //! flowchart LR
@@ -84,14 +84,18 @@ const CHECKPOINT_LEVEL: i32 = 1;
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
-/// Whether `snapshot` is due for a checkpoint: the table has reached a version that is a multiple of its interval since
-/// its newest checkpoint. The interval is 100 commits when the table sets none. Every writer's commit counts.
-pub(crate) fn due(snapshot: &Snapshot) -> bool {
-    let interval = (snapshot.metadata)
-        .property("delta.checkpointInterval")
+/// How many commits apart the table's checkpoints are: 100 when the table does not say.
+pub(crate) fn interval(metadata: &Metadata) -> i64 {
+    (metadata.property("delta.checkpointInterval"))
         .and_then(|v| v.trim().parse::<i64>().ok())
         .filter(|&v| v > 0)
-        .unwrap_or(100);
+        .unwrap_or(100)
+}
+
+/// Whether `snapshot` is due for a checkpoint: the table has reached a version that is a multiple of its interval since
+/// its newest checkpoint. Every writer's commit counts.
+pub(crate) fn due(snapshot: &Snapshot) -> bool {
+    let interval = interval(&snapshot.metadata);
     let since = snapshot.checkpoint.as_ref().map_or(0, |c| c.version);
     snapshot.version / interval > since / interval
 }

@@ -206,7 +206,6 @@ const COVERED: &[&str] = &[
     "orphans removed under the table's own paths",
     "table maintenance off",
     "sorted file cluster size",
-    "table not assigned",
     "table page size",
     "table page row limit",
     "table page version v1",
@@ -990,8 +989,8 @@ fn drive(
     }
     d.finish();
     land(d, &mut waiting, &mut refused, true)?;
-    // The worker runs maintenance on the tables assigned to it, beside the other writers' commits.
-    crate::io::table::maintain_now(crate::io::table::Maintenance::Daily, &crate::memory_bank::ample());
+    // The worker runs maintenance on the table, beside the other writers' commits.
+    crate::io::table::maintain_now(crate::io::table::Maintenance::Daily, "", &crate::memory_bank::ample());
     Ok(refused)
 }
 
@@ -3392,16 +3391,6 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         "location {}",
         &location[..location.find(':').unwrap_or_default()]
     ));
-    // By the seed: whether the leader gives this worker the table, so this worker maintains it.
-    let assigned = seed % 8 != 5;
-    let key = TableKey {
-        destination: "d".into(),
-        place: Location::parse(location)?.uri(""),
-    };
-    crate::io::table::assign(if assigned { vec![key] } else { Vec::new() });
-    if !assigned {
-        reached.push("table not assigned".into());
-    }
     let mut table = Fake::default();
     table.location = location.to_string();
     let fake = Arc::new(Mutex::new(table));
@@ -4224,7 +4213,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             ));
         }
     }
-    if !config.changes.maintain_table || !assigned {
+    if !config.changes.maintain_table {
         let fake = fake.lock();
         let table = fake.table.as_ref().ok_or("no table was made")?;
         // Each snapshot added took the next sequence number.

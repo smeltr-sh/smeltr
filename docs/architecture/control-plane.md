@@ -146,34 +146,80 @@ rollback, starts afresh, and one that keeps what it reads reads it all again. A
 Delta or Iceberg table deleted and created again at the same place is a new
 table, and its source starts afresh.
 
-Every Delta table, and every table a destination maintains, is assigned the same
-way, by the destination and the table's location. Every worker writing it lists
-it while it has the table open, and only the assigned worker maintains it.
-Maintenance has its own thread and its own
-[memory bank](runtime-stages.md#queues-are-the-memory-budget):
+### Table maintenance
 
-- Every minute, it writes a Delta table's checkpoint if one is due.
-  `delta.checkpointInterval` sets the number of commits between checkpoints. It
-  does this even when the destination does not maintain the table.
-- In the same run, it writes one compacted commit for each group of commits in
-  a row after the checkpoint, so the table is read from fewer files. It does
-  this even when the destination does not maintain the table.
-- In the same run, it writes a version checksum file for the checkpoint's version
-  and for each commit after it, up to a commit whose file changes it cannot count,
-  so a reader can check the table's totals against the log. It does this even when
-  the destination does not maintain the table.
-- Every hour, it expires an Iceberg table's snapshots or cleans a Delta table's
-  log, and rewrites a partition's small files once they add up to the table's
-  target file size. With them it merges the partition's sorted file clusters that
-  are not full.
-- Once a day, it also removes the table's orphan files, and rewrites any
-  partition's small files once there are two.
-- Once a day, it also removes a Delta table's sidecars that no checkpoint
-  references, unless the table sets `delta.enableExpiredLogCleanup` to `false`.
+The workers that write a Delta or Iceberg table maintain it. They never talk to
+each other about it, and the leader has no part in it. What a worker does
+follows from the table:
+
+- **Its own files.** A worker puts its writer id in the name of each data file
+  it writes. In an Iceberg table it does so only when the destination maintains
+  the table. It compacts the files that have its own id.
+- **A tenth commit.** A commit that takes a multiple of ten makes its worker
+  shorten the Delta table's log. Only one commit can take each version, so only
+  one worker does this for it.
+- **The lowest writer id.** The worker with the lowest id among the table's
+  recent files is the table's caretaker, which does what one worker must do for
+  the whole table.
+
+```mermaid
+flowchart LR
+  A["worker 1a…"] -->|"1a…-*.parquet"| T[("table")]
+  B["worker 7c…"] -->|"7c…-*.parquet"| T
+  T -->|"files with 1a…"| A
+  T -->|"files with 7c…"| B
+  T -->|"lowest id: files a day old,<br/>orphan files"| A
+```
+
+A writer id is made from the worker's id, the destination and the table's
+location. So a worker keeps its id through a restart, and has a different one in
+each table, which spreads the caretakers over the workers. A worker that starts
+with an empty state directory gets new ids.
+
+A file is recent when it was written less than two hours before the table's
+newest file. When the caretaker stops writing, the next lowest id takes its
+place. It does so once a file is written two hours after the caretaker's last
+one. Until a worker has read the files, it may take itself for the caretaker
+when it is not. Two workers may then merge the same files, and the later commit
+is dropped. No row is lost. A Delta table's files are read from its checkpoint,
+so until the table has one, every worker is a caretaker.
+
+Maintenance has its own thread and its own
+[memory bank](runtime-stages.md#queues-are-the-memory-budget). It runs while the
+worker has the table open:
+
+- Within a minute of a commit that takes a multiple of ten, the worker shortens
+  the Delta table's log. It does this even when the destination does not maintain
+  the table:
+  - It writes a checkpoint if one is due. `delta.checkpointInterval` sets the
+    number of commits between checkpoints, and a commit that takes a multiple of
+    it counts as a tenth commit does.
+  - It writes one compacted commit for each ten commits in a row after the
+    checkpoint, so the table is read from fewer files.
+  - It writes a version checksum file for the checkpoint's version and for each
+    commit after it, up to a commit whose file changes it cannot count, so a
+    reader can check the table's totals against the log.
+- After it writes a checkpoint, a worker whose destination maintains the table
+  cleans the log. It also removes the sidecars that no checkpoint references,
+  unless the table sets `delta.enableExpiredLogCleanup` to `false`.
+- Every hour, it expires an Iceberg table's snapshots.
+- Every hour, it rewrites its own small files of a partition once they add up to
+  the table's target file size. With them it merges its sorted file clusters
+  there that are not full. The caretaker also takes every other file that is at
+  least a day old. So the clusters that several workers left in a partition are
+  merged with each other after a day, and so are files that another tool wrote.
+- Once a day, it also rewrites a partition's small files once there are two.
+- Once a day, the caretaker also removes the table's orphan files.
 - Once a day, it also rewrites any file, whatever its size, with more than 5% of
   its rows deleted. Until then, each query reads the deleted rows and leaves
-  them out. In Iceberg, only deletes that name one data file count, because the
-  count comes from the table's metadata.
+  them out. The file's own writer does this, or the caretaker once that writer
+  has no recent file. In Iceberg, only deletes that name one data file count,
+  because the count comes from the table's metadata.
+
+If a worker stops before it shortens the log, or another tool makes the tenth
+commit, the worker that makes the next tenth commit shortens it. Several workers
+can each expire snapshots in the same hour, and each commits only when it finds
+some to expire.
 
 An Iceberg table or branch can set how old its snapshots may get. When neither
 does, a default age applies, and a default snapshot count shortens it on a
@@ -343,14 +389,16 @@ before its cluster is full. When a merge leaves clusters out for lack of memory
 and has room for fewer than 10, the run logs a warning that says how much memory
 10 would take.
 
-A file's name says which cluster it is in: `<cluster id>-<place>.parquet`, on
-both formats. The name counts only in a file marked as in the table's order. Any
-other file is a cluster of its own, so files written by another tool or an
-earlier release are merged into clusters too. A file on the curve is named
-`<cluster id>-<place>-<ranges id>.parquet`, and can be merged with files whose
-names give the same ranges. If a name is wrong, every row is kept, but the rows
-can come out of order. Then the new files are not marked as sorted, or are
-copied to names without a ranges id.
+A file's name says which cluster it is in, on both formats:
+`<writer id>-<cluster id>-<place>.parquet`. The writer id is left out of an
+Iceberg table's files when the destination does not maintain the table. The name
+counts only in a file marked as in the table's order. Any other file is a
+cluster of its own, so files written by another tool or an earlier release are
+merged into clusters too. A file on the curve is named
+`<writer id>-<cluster id>-<place>-<ranges id>.parquet`, and can be merged with
+files whose names give the same ranges. If a name is wrong, every row is kept,
+but the rows can come out of order. Then the new files are not marked as sorted,
+or are copied to names without a ranges id.
 
 Small files not in the table's sort order (such as files written before the
 order was set, or left unsorted by another writer) are sorted during compaction.
@@ -370,9 +418,7 @@ tables with many partitions, and if a worker stops, it loses only the work done
 since its last commit.
 
 Each run reads the table again, and changes nothing in a table this writer does
-not support. The other writers' commits go ahead as before. A table's
-assignment carries no progress, and the leader forgets it once no worker it
-hears lists the table.
+not support. The other writers' commits go ahead as before.
 
 ## Deploying moves a pointer
 

@@ -286,7 +286,6 @@ const COVERED: &[&str] = &[
     "orphans kept, the table not maintained here",
     "table maintenance off",
     "sorted file cluster size",
-    "table not assigned",
     "created with a sort order",
     "sort order set",
     "sort order kept",
@@ -1880,8 +1879,6 @@ struct Run {
     default: Option<Defaulting>,
     /// That column's default as it was when the writer last opened.
     opened_default: Option<ArrayRef>,
-    /// Whether the leader gives this worker the table, so this worker maintains it.
-    assigned: bool,
 }
 
 /// Runs seed `seed`. Err names the property it breaks.
@@ -1949,8 +1946,6 @@ fn run(seed: u64) -> Result<(), String> {
         other_identity: BTreeMap::new(),
         default: None,
         opened_default: None,
-        // Drawn from a seed of its own, so it varies independently of the other options.
-        assigned: !Rng::seeded(seed.rotate_left(29)).chance(5),
     };
     let must_refuse = run.existing()?;
     run.harvest()?;
@@ -1973,7 +1968,13 @@ fn run(seed: u64) -> Result<(), String> {
                     run.other_compacted_commit(&mut compacting)?;
                 }
             }
-            16 => run.other_checkpoint()?,
+            16 => {
+                run.other_checkpoint()?;
+                // Compaction reads the checkpoint's files, and a commit soon after it leaves some of them out.
+                if compacting.chance(2) {
+                    run.maintain()?;
+                }
+            }
             17 => run.maintain()?,
             _ => {
                 reach("restart");
@@ -1990,11 +1991,11 @@ fn run(seed: u64) -> Result<(), String> {
 }
 
 impl Run {
-    /// Runs maintenance on the table once, as the assigned worker does every day, every hour and every minute.
+    /// Runs maintenance on the table once, as a worker does every day, every hour and every minute.
     fn maintain(&mut self) -> Result<(), String> {
         let (before, checked, compacted) = (self.latest(), self.checked.len(), self.compacted.len());
         let maintenance = *(self.rng).pick(&[Maintenance::Daily, Maintenance::Hourly, Maintenance::EveryMinute]);
-        crate::io::table::maintain_now(maintenance, &crate::memory_bank::ample());
+        crate::io::table::maintain_now(maintenance, "", &crate::memory_bank::ample());
         self.harvest()?;
         if self.latest() > before {
             reach("files compacted");
@@ -2012,9 +2013,9 @@ impl Run {
     /// with this one's, and under names starting with `_` or `.`), then runs the day's maintenance. Afterwards:
     /// - every file a commit added or removed is still there;
     /// - the planted files are still there;
-    /// - the assigned worker deleted each unreferenced file older than the table's
+    /// - the worker deleted each unreferenced file older than the table's
     ///   `delta.deletedFileRetentionDuration`, and kept each younger one;
-    /// - a worker not assigned to the table deleted none.
+    /// - a worker that may not maintain the table deleted none.
     fn orphans_removed(&mut self) -> Result<(), String> {
         use futures_util::TryStreamExt;
         use object_store::ObjectStoreExt;
@@ -2068,7 +2069,7 @@ impl Run {
             .collect::<Result<_, _>>()?;
         let named_old = (named.iter()).any(|k| before.contains(k) && store.aged.lock().get(k).is_some_and(|d| *d > 7));
 
-        crate::io::table::maintain_now(Maintenance::Daily, &crate::memory_bank::ample());
+        crate::io::table::maintain_now(Maintenance::Daily, "", &crate::memory_bank::ample());
         self.harvest()?;
 
         let after = keys()?;
@@ -2080,7 +2081,7 @@ impl Run {
                 false => Err(format!("maintenance deleted {key}, which a checkpoint names")),
             }
         })?;
-        let maintains = self.config.changes.maintain_table && self.assigned;
+        let maintains = self.config.changes.maintain_table;
         for key in named
             .iter()
             .filter(|k| before.contains(*k))
@@ -2473,12 +2474,6 @@ impl Run {
                 .open_as(&self.record, &self.config)
                 .map_err(|e| e.to_string()),
         };
-        // As the leader answers once the worker lists the table.
-        crate::io::table::assign(if self.assigned {
-            crate::io::table::listed()
-        } else {
-            Vec::new()
-        });
         self.harvest()?;
         match opened {
             // A table it may not change keeps its log, and one it may not create is refused for that.
@@ -3876,10 +3871,9 @@ impl Run {
             held += matches!(Name::of(&e.name), Name::Commit(_)) as i64;
             true
         })?;
-        match (held <= latest, self.config.changes.maintain_table && self.assigned) {
+        match (held <= latest, self.config.changes.maintain_table) {
             (true, false) => return Err("the log was cleaned, and this worker may not maintain the table".into()),
             (true, true) => reach("log cleaned"),
-            (false, false) if !self.assigned => reach("table not assigned"),
             (false, false) => reach("table maintenance off"),
             (false, true) => {}
         }
