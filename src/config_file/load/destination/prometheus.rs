@@ -114,3 +114,15 @@ impl DestinationSpec for PrometheusDestinationDto {
         std::time::Duration::from_secs(self.stall_after_secs.0)
     }
 }
+
+/// What a Prometheus destination sets itself: an HTTP destination's, and the remote_write version.
+const PROMETHEUS_HEADERS: &[&str] = &{
+    let mut owned = [""; DESTINATION_HEADERS.len() + 1];
+    let mut at = 0;
+    while at < DESTINATION_HEADERS.len() {
+        owned[at] = DESTINATION_HEADERS[at];
+        at += 1;
+    }
+    owned[at] = "x-prometheus-remote-write-version";
+    owned
+};

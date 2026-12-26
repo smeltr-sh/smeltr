@@ -88,7 +88,7 @@ describe('the listing Advanced marker', () => {
 });
 
 describe("each listing source's default read when", () => {
-  it('is the one the load gives it (`load::shared::to_list`)', () => {
+  it('is the one the load gives it (`load::shared::files::to_list`)', () => {
     expect(LISTED.s3List.readWhen).toBe('immediately');
     expect(LISTED.gcsList.readWhen).toBe('immediately');
     expect(LISTED.azureBlobList.readWhen).toBe('unchanged');

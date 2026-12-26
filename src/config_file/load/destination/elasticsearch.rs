@@ -220,3 +220,21 @@ impl DestinationSpec for ElasticsearchDestinationDto {
         std::time::Duration::from_secs(self.stall_after_secs.0)
     }
 }
+
+/// Refuses an Elasticsearch destination's sign-in where it does not hold: `check_basic`'s, and a password beside
+/// `auth`.
+fn check_elastic_sign_in(
+    id: &str,
+    auth: &Option<crate::config_file::dto::SecretRefDto>,
+    username: &Option<String>,
+    password: &Option<crate::config_file::dto::SecretRefDto>,
+    errors: &mut ItemErrors<'_>,
+) {
+    let whom = format!("destination {id:?} signs in");
+    check_basic(username, password, ("username", "password"), &whom, errors);
+    if auth.is_some() && password.is_some() {
+        errors.at("auth").push(format!(
+            "destination {id:?} signs in with both an API key and a password; keep one"
+        ));
+    }
+}
