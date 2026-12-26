@@ -24,7 +24,8 @@ use crate::startup_config::leader_data_dir;
 pub(crate) const NO_SAMPLE: &str =
     "There is no sample with this ID in the area. Look it up in `GET /api/areas/{area}/samples`.";
 pub(crate) const ID_CLASHES: &str = "Another ID differs from this one only in capital letters, spaces, punctuation or \
-                                     letters outside A to Z. Use an ID with other letters from A to Z, or other digits.";
+                                     letters outside A to Z. Use an ID with other letters from A to Z, or other \
+                                     digits.";
 pub(crate) const SAMPLE_IS_BROKEN: &str = "A file that cannot be read is stored under this ID. Delete it with `DELETE \
                                            /api/areas/{area}/samples/{id}` first, or use another ID.";
 
