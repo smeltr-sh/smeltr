@@ -301,7 +301,7 @@ const UNDONE: Record<string, string> = {
 };
 
 /** `now` with the object `id` as `was` holds it, after the object it followed there, or removed when `was` has none,
- * as the leader's undo puts one back (`api::config::put_back`). `undefined` when neither holds it. */
+ * as the leader's undo puts one back (`api::undo::put_back`). `undefined` when neither holds it. */
 export function putBack(
   was: { id: string }[],
   now: { id: string }[],

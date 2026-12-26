@@ -1,4 +1,4 @@
-// Typed client for the config-bundle REST API (`src/leader/api/config.rs`).
+// Typed client for the config-bundle REST API (`src/leader/api/`).
 // Every handler answers with a JSON body carrying `ok`, on any status, so the
 // status is what says whether a body is an answer or a refusal. A non-JSON body
 // is a framework rejection (a request body the handler could not deserialize).
