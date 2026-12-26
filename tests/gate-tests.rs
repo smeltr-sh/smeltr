@@ -555,16 +555,37 @@ fn a_login_from_another_origin_is_refused() {
 
 /// A form can be posted cross-site and carries no JSON content type, so requiring one closes that door too.
 #[test]
-fn a_login_that_is_not_json_is_refused() {
+fn a_request_with_a_password_that_is_not_json_is_refused() {
     let leader = start("login-form");
-    let status = status_of(
+    let form = status_of(
         ureq::post(format!("{}/api/auth/login", leader.base))
             .header("origin", &leader.origin)
             .header("content-type", "application/x-www-form-urlencoded")
             .send("username=admin&password=whatever"),
         "login",
     );
-    assert_eq!(status, 403);
+    assert_eq!(form, 415);
+
+    let cut_short = status_of(
+        ureq::post(format!("{}/api/auth/login", leader.base))
+            .header("origin", &leader.origin)
+            .header("content-type", "application/json")
+            .send(r#"{"username": "admin", "#),
+        "login",
+    );
+    assert_eq!(cut_short, 400);
+
+    let first = leader.sign_in("admin", &leader.password);
+    let change = status_of(
+        ureq::put(format!("{}/api/auth/password", leader.base))
+            .header("origin", &leader.origin)
+            .header("cookie", &first.cookie)
+            .header("x-smeltr-csrf", &first.csrf)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .send("newPassword=whatever"),
+        "password",
+    );
+    assert_eq!(change, 415);
 }
 
 /// One answer for a wrong password and an account that does not exist.
