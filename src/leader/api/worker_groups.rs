@@ -394,7 +394,7 @@ fn create_group_in(
     };
     match tree::has_group(writing.repo(), &writing.parent, &req.id)? {
         false => {}
-        true => return Err(Refusal::conflict(format!("worker group {:?} already exists", req.id))),
+        true => return Err(Refusal::conflict(format!("worker group \"{}\" already exists", req.id))),
     }
 
     let hue = req.hue.map_or_else(|| Ok(next_hue(&taken)), on_the_wheel)?;

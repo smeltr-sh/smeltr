@@ -1165,7 +1165,7 @@ pub(crate) fn push_branch(
 /// refuses, its branch protection or a `main` that moved, leaves everything where it was.
 pub fn approve(data_dir: &Path, remote: &Remote, branch: &str, author: &Actor) -> Result<String, Refusal> {
     let tip = git::branch_tip(&git::repo_path(data_dir), branch)
-        .ok_or_else(|| Refusal::not_found(format!("there is no branch {branch:?}")))?;
+        .ok_or_else(|| Refusal::not_found(format!("there is no branch {branch}")))?;
     approve_at(data_dir, remote, branch, &tip, author)
 }
 

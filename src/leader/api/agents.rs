@@ -406,7 +406,7 @@ async fn write(auth: &Auth, actor: &Actor, request: PutSettings) -> Result<(), R
     }
     if let Some(site) = request.sites.iter().flatten().find(|s| !names_site(s)) {
         return invalid(&format!(
-            "{site:?} is not a valid host name. Write it like docs.example.com, without https://, a port, or a path."
+            "{site} is not a valid host name. Write it like docs.example.com, without https://, a port, or a path."
         ));
     }
 

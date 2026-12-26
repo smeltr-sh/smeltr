@@ -431,12 +431,12 @@ test('a test run the leader refuses says why on the Tests page', async ({ admin,
   await admin.route('**/api/areas/shared/test-runs*', (r) =>
     r.fulfill({
       status: 404,
-      json: { ok: false, errors: [{ message: 'there is no branch "work"' }] },
+      json: { ok: false, errors: [{ message: 'there is no branch work' }] },
     }),
   );
 
   await goto(admin, leader, '#/build/tests');
-  await expect(admin.getByText('there is no branch "work"')).toBeVisible();
+  await expect(admin.getByText('there is no branch work')).toBeVisible();
 });
 
 for (const [page, read, empty] of [

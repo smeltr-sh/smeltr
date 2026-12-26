@@ -326,7 +326,7 @@ fn sees_all<'a>(access: &Access, mut paths: impl Iterator<Item = &'a str>) -> bo
 /// branch that is not there. Existence is asked first: git resolves names a branch is not -- `HEAD` -- and a change
 /// read from one would look empty, and seen.
 fn seen(access: &Access, data_dir: &Path, branch: &str) -> Result<(), Refusal> {
-    let missing = || Refusal::not_found(format!("there is no branch {branch:?}"));
+    let missing = || Refusal::not_found(format!("there is no branch {branch}"));
     let repo = repo_at(data_dir)?;
     if !git::branch_exists(&repo, branch)? {
         return Err(missing());
@@ -1114,7 +1114,7 @@ fn judged_tip(access: &Access, data_dir: &Path, branch: &str) -> Result<String, 
     let repo = repo_at(data_dir)?;
     // `seen` found it, so a branch gone by here went in between, and answers as it would have then.
     let tip =
-        git::branch_tip(&repo, branch).ok_or_else(|| Refusal::not_found(format!("there is no branch {branch:?}")))?;
+        git::branch_tip(&repo, branch).ok_or_else(|| Refusal::not_found(format!("there is no branch {branch}")))?;
     let changed = git::changed_files_at(&repo, &tip)?;
     match lacking_in(access, &changed, Level::Deployer) {
         Some(why) => Err(forbidden(&why)),
@@ -1966,11 +1966,11 @@ mod tests {
         assert_eq!(status_of(missing), StatusCode::NOT_FOUND);
         assert_eq!(
             seen(&west_only, &data, "work").unwrap_err(),
-            Refusal::not_found("there is no branch \"work\"")
+            Refusal::not_found("there is no branch work")
         );
         assert_eq!(
             seen(&editor, &data, "gone").unwrap_err(),
-            Refusal::not_found("there is no branch \"gone\"")
+            Refusal::not_found("there is no branch gone")
         );
         assert_eq!(
             git::delete_branch(&data, "gone", None).unwrap_err().to_string(),
