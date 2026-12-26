@@ -55,79 +55,53 @@
     "group": "access",
     "method": "POST",
     "path": "/api/auth/login",
-    "summary": "Sign in with a local password",
-    "access": "Public browser flow",
     "body": {
       "username": "alex",
       "password": "REDACTED"
-    },
-    "note": "Keep the session cookie and csrf token together. Use the browser login flow for single sign-on.",
-    "schema": "username: string, password: string"
+    }
   },
   {
     "group": "access",
     "method": "GET",
-    "path": "/api/auth/oidc",
-    "summary": "Check whether single sign-on is offered",
-    "access": "Public browser flow",
-    "note": "Use the start route only when offered is true."
+    "path": "/api/auth/oidc"
   },
   {
     "group": "access",
     "method": "GET",
     "path": "/api/auth/oidc/callback",
-    "summary": "Finish the identity provider’s sign-in flow",
-    "access": "Public browser flow",
     "query": "code=CODE&state=STATE",
-    "format": "redirect",
-    "note": "The provider supplies code and state or an error. Let the browser complete this redirect."
+    "format": "redirect"
   },
   {
     "group": "access",
     "method": "GET",
     "path": "/api/auth/oidc/start",
-    "summary": "Start sign-in at the configured identity provider",
-    "access": "Public browser flow",
-    "format": "redirect",
-    "note": "Open this URL in the browser to preserve state through the callback."
+    "format": "redirect"
   },
   {
     "group": "access",
     "method": "PUT",
     "path": "/api/auth/password",
-    "summary": "Change your local password and end existing sessions",
-    "access": "Browser session",
     "body": {
       "username": "alex",
       "currentPassword": "REDACTED",
       "newPassword": "REDACTED"
-    },
-    "note": "Omit currentPassword only for a forced password change. Set csrf to the value from GET /api/auth/session.",
-    "schema": "username: string, currentPassword?: string, newPassword: string"
+    }
   },
   {
     "group": "access",
     "method": "GET",
-    "path": "/api/auth/session",
-    "summary": "Check the current browser session",
-    "access": "Public browser flow",
-    "note": "When signed in, set the shell variable csrf from the response before submitting browser-session changes."
+    "path": "/api/auth/session"
   },
   {
     "group": "access",
     "method": "DELETE",
-    "path": "/api/auth/session",
-    "summary": "Sign out the current browser session",
-    "access": "Browser session",
-    "note": "Set csrf from the session response. Discard the session cookie after logout."
+    "path": "/api/auth/session"
   },
   {
     "group": "access",
     "method": "POST",
-    "path": "/api/auth/session/activity",
-    "summary": "Report user activity for the current session",
-    "access": "Browser session",
-    "note": "Set csrf from the session response. A 401 means the browser must sign in again."
+    "path": "/api/auth/session/activity"
   },
   {
     "group": "access",

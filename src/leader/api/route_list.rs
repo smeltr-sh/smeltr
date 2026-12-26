@@ -12,9 +12,10 @@
 //! Each module of `api` registers its handlers' routes in its `routes`, and `api::listed_routes` gathers them. Routes not
 //! on the list are registered in `api::router` and described in `api::agent_catalog`.
 
-use axum::extract::{DefaultBodyLimit, Extension, Multipart, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Multipart, Path, Query, State};
 use axum::handler::Handler;
 use axum::http::{HeaderMap, Method};
+use axum::response::Redirect;
 use axum::routing::{MethodFilter, MethodRouter};
 use axum::{Json, Router};
 use schemars::generate::SchemaSettings;
@@ -77,6 +78,10 @@ pub(crate) struct Shapes {
     pub content_type: Option<&'static str>,
     /// A header it reads, beside its caller's credential.
     pub header: Option<&'static str>,
+    /// Whether it checks the caller's own browser session itself.
+    pub own_session: bool,
+    /// Whether it answers by sending the browser to another address.
+    pub redirect: bool,
 }
 
 /// One argument of a handler, or its answer: what it adds to the route's shapes.
@@ -86,9 +91,9 @@ pub(crate) trait Shaped {
 
 impl<T> Shaped for State<T> {}
 impl<T> Shaped for Extension<T> {}
-impl<T> Shaped for Option<Extension<T>> {}
 impl<T> Shaped for Path<T> {}
 impl Shaped for HeaderMap {}
+impl<T> Shaped for ConnectInfo<T> {}
 
 impl<T: JsonSchema> Shaped for Query<T> {
     fn shape(types: &mut Types, shapes: &mut Shapes) {
@@ -104,13 +109,6 @@ impl<T: JsonSchema> Shaped for Query<T> {
 impl<T: JsonSchema> Shaped for Json<T> {
     fn shape(types: &mut Types, shapes: &mut Shapes) {
         shapes.body = Some(shape::<T>(&mut types.requests).to_value());
-    }
-}
-
-/// A body that may be left out is described like any other body, because an empty object does the same as no body.
-impl<T: JsonSchema> Shaped for Option<Json<T>> {
-    fn shape(types: &mut Types, shapes: &mut Shapes) {
-        Json::<T>::shape(types, shapes);
     }
 }
 
@@ -133,6 +131,26 @@ impl<T: JsonSchema> Shaped for Envelope<T> {
 impl<T: Shaped, Refused> Shaped for Result<T, Refused> {
     fn shape(types: &mut Types, shapes: &mut Shapes) {
         T::shape(types, shapes);
+    }
+}
+
+/// An argument that may be left out is described like any other. For a body, an empty object does the same as no body.
+impl<T: Shaped> Shaped for Option<T> {
+    fn shape(types: &mut Types, shapes: &mut Shapes) {
+        T::shape(types, shapes);
+    }
+}
+
+/// An answer with headers of its own.
+impl<Headers, T: Shaped> Shaped for (Headers, T) {
+    fn shape(types: &mut Types, shapes: &mut Shapes) {
+        T::shape(types, shapes);
+    }
+}
+
+impl Shaped for Redirect {
+    fn shape(_types: &mut Types, shapes: &mut Shapes) {
+        shapes.redirect = true;
     }
 }
 
@@ -478,25 +496,29 @@ pub(crate) fn openapi(list: &[Listed]) -> Value {
             true => json!({ "session": [] }),
             false => json!({ "session": [], "csrf": [] }),
         };
-        let public = need(&operation.method, path) == Need::Public;
-        let security = if public {
-            json!([])
-        } else {
-            json!([{ "key": [] }, session])
+        let security = match need(&operation.method, path) {
+            Need::Public if shapes.own_session => json!([session]),
+            Need::Public => json!([]),
+            _ => json!([{ "key": [] }, session]),
+        };
+        let done = match shapes.redirect {
+            true => json!({ "303": { "description": "`Location` says where the browser goes next." } }),
+            false => {
+                json!({ "2XX": { "description": "Done. `errors` holds any warnings.", "content": answers(true) } })
+            }
         };
         let mut described = json!({
             "summary": operation.summary,
             "description": operation.note,
-            "x-smeltr-access": access(&operation.method, path),
+            "x-smeltr-access": access(&operation.method, path, shapes.own_session),
             "x-smeltr-query": shapes.query.as_ref().map(|query| fields_in_short(query, "", types.requests.definitions()).join(", ")),
             "x-smeltr-body": shapes.body.as_ref().map(|body| as_json(body, types.requests.definitions())),
             "security": security,
             "parameters": parameters,
-            "responses": {
-                "2XX": { "description": "Done. `errors` holds any warnings.", "content": answers(true) },
-                "default": { "description": "Refused. `errors` says why.", "content": answers(false) },
-            },
+            "responses": done,
         });
+        described["responses"]["default"] =
+            json!({ "description": "Refused. `errors` says why.", "content": answers(false) });
         let json = shapes.body.map(|body| ("application/json", body));
         if let Some((content_type, body)) =
             json.or(shapes.upload.map(|parts| ("multipart/form-data", parts.to_value())))
@@ -575,7 +597,7 @@ fn need(method: &Method, path: &str) -> Need {
 }
 
 /// [`need`], as the API reference says it.
-fn access(method: &Method, path: &str) -> String {
+fn access(method: &Method, path: &str, own_session: bool) -> String {
     let named = |level| match level {
         Level::Viewer => "Viewer",
         Level::Editor => "Editor",
@@ -586,6 +608,7 @@ fn access(method: &Method, path: &str) -> String {
         Need::Somewhere(level) => format!("{} in at least one area", named(level)),
         Need::Change(level) => format!("{} in every area the change touches", named(level)),
         Need::Account => "Signed-in account".to_string(),
+        Need::Public if own_session => "Browser session".to_string(),
         Need::Public => "Public".to_string(),
         Need::Administrator => "Administrator".to_string(),
     }
@@ -682,6 +705,21 @@ mod tests {
         assert_eq!(required("/api/areas/{area}/imports"), json!(["file", "answers"]));
     }
 
+    #[test]
+    fn a_sign_in_route_says_who_may_call_it_and_where_it_sends_the_browser() {
+        let document = openapi(&listed_routes());
+        let paths = &document["paths"];
+        let password = &paths["/api/auth/password"]["put"];
+        assert_eq!(password["x-smeltr-access"], "Browser session");
+        assert_eq!(password["security"], json!([{ "session": [], "csrf": [] }]));
+        let login = &paths["/api/auth/login"]["post"];
+        assert_eq!(login["x-smeltr-access"], "Public");
+        assert_eq!(login["security"], json!([]));
+        assert!(login["responses"]["2XX"].is_object());
+        let start = &paths["/api/auth/oidc/start"]["get"]["responses"];
+        assert!(start["303"].is_object() && start["2XX"].is_null(), "{start}");
+    }
+
     /// `Envelope<serde_json::Value>` compiles, and tells a reader nothing.
     #[test]
     fn every_listed_answer_says_what_it_holds() {
@@ -692,7 +730,7 @@ mod tests {
             // `Empty`, an answer with no fields of its own, is `null`.
             let described = [Some(&json!("object")), Some(&json!("null"))].contains(&answer.get("type"));
             assert!(
-                described || shapes.content_type.is_some(),
+                described || shapes.content_type.is_some() || shapes.redirect,
                 "{} {path} answers {answer:?}. Give the answer a struct.",
                 operation.method
             );

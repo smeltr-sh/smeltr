@@ -9,23 +9,149 @@
 
 use std::time::Instant;
 
-use axum::extract::{ConnectInfo, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::Json;
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{ConnectInfo, FromRequestParts, OptionalFromRequestParts, State};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderName, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
 use crate::leader::accounts::{self, Authenticated, PasswordChange};
 use crate::leader::blocking;
 use crate::leader::envelope::{Envelope, Refusal};
-use crate::leader::sessions::Refused;
+use crate::leader::sessions::{Refused, Session};
 use crate::leader::store::Actor;
 
+use crate::leader::api::accounts::shutting_down;
 use crate::leader::api::gate::{
-    AccessDto, Auth, access_of, admitted, check_browser_protections, presented_token, refuse, store_unavailable,
+    AccessDto, Auth, access_of, admitted, check_browser_protections, presented_token, store_unavailable,
     store_unavailable_because,
 };
+use crate::leader::api::route_list::{Methods, Routes, Shaped, Shapes, Types};
+
+pub(crate) fn routes() -> Routes<Auth> {
+    Routes::new()
+        .route(
+            "/api/auth/session",
+            Methods::new()
+                .get(
+                    "Check which account is signed in",
+                    "The answer is about the browser session whose cookie you send. If you send \
+                     none, or if the session has ended, `authenticated` is false. The answer says \
+                     nothing about a key.\n\n\
+                     Send `csrf` from the answer as the header `x-smeltr-csrf`, with the leader's \
+                     address as the header `Origin`, on each request of the session that is not a \
+                     `GET`. `access` is what the account's roles let it do.",
+                    session,
+                )
+                .delete(
+                    "Sign out",
+                    "The session whose cookie you send ends, and the answer clears the cookie. Send \
+                     the headers `x-smeltr-csrf` and `Origin` too, as `GET /api/auth/session` \
+                     describes. The request also succeeds if the session has already ended.\n\n\
+                     The account's other sessions stay open. To end all of them, an administrator \
+                     can send `POST /api/accounts/{id}/revoke-sessions`.",
+                    logout,
+                ),
+        )
+        .route(
+            "/api/auth/login",
+            Methods::new().post(
+                "Sign in with a username and password",
+                "A script does not need to sign in. Send a key with each request instead.\n\n\
+                     Send the leader's address as the header `Origin`. The answer sets the session \
+                     cookie. Send the cookie with each later request. If a later request is not a \
+                     `GET`, also send `Origin`, and send `csrf` from the answer as the header \
+                     `x-smeltr-csrf`.\n\n\
+                     If `mustChangePassword` in the answer is true, send `PUT /api/auth/password` \
+                     before you do anything else.\n\n\
+                     After too many attempts, the request is refused with 429. The header \
+                     `Retry-After` in the answer says how many seconds to wait.",
+                login,
+            ),
+        )
+        .route(
+            "/api/auth/session/activity",
+            Methods::new().post(
+                "Keep a browser session open",
+                "A session ends when it goes without this request for `idleSeconds` of `GET \
+                     /api/settings/sessions`. No other request keeps a session open. After \
+                     `absoluteSeconds`, a session ends even if you send this request.\n\n\
+                     A key needs no session, so a script that uses one never sends this.",
+                activity,
+            ),
+        )
+        .route(
+            "/api/auth/password",
+            Methods::new().put(
+                "Change your own password",
+                "All sessions of your account end, this one too. Sign in again with the new \
+                     password.\n\n\
+                     `username` is your own username. `newPassword` must have at least 15 \
+                     characters. Send `currentPassword` too, unless `mustChangePassword` is true in \
+                     `GET /api/auth/session`. You cannot change a password here if you sign in \
+                     through your OpenID provider.\n\n\
+                     To give another person a new password, send `POST \
+                     /api/accounts/{id}/reset-password`.",
+                password,
+            ),
+        )
+}
+
+/// The header that sets or clears the session cookie.
+type Cookie = [(HeaderName, String); 1];
+
+/// The session of the browser that sent this request, for a route that the gate lets every caller through to. A
+/// session that must change its password counts too. The request has passed [`check_browser_protections`].
+pub(crate) struct OwnSession {
+    token: String,
+    session: Session,
+}
+
+impl OwnSession {
+    fn of(auth: &Auth, headers: &HeaderMap) -> Result<Result<OwnSession, Refused>, Refusal> {
+        let Some(token) = presented_token(headers, auth.origin.cookie_name()) else {
+            return Ok(Err(Refused::Unknown));
+        };
+        let session = match auth.sessions.resolve(&token, Instant::now()) {
+            Ok(session) => session,
+            Err(refused) => return Ok(Err(refused)),
+        };
+        check_browser_protections(auth, headers, &session.csrf)?;
+        Ok(Ok(OwnSession { token, session }))
+    }
+}
+
+impl FromRequestParts<Auth> for OwnSession {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, auth: &Auth) -> Result<Self, Response> {
+        OwnSession::of(auth, &parts.headers)?.map_err(|refused| {
+            let why = match refused {
+                Refused::Expired => "your session expired",
+                Refused::Unknown => "sign in to use this",
+            };
+            ended(auth, why)
+        })
+    }
+}
+
+impl OptionalFromRequestParts<Auth> for OwnSession {
+    type Rejection = Refusal;
+
+    async fn from_request_parts(parts: &mut Parts, auth: &Auth) -> Result<Option<Self>, Refusal> {
+        Ok(OwnSession::of(auth, &parts.headers)?.ok())
+    }
+}
+
+impl Shaped for OwnSession {
+    fn shape(_types: &mut Types, shapes: &mut Shapes) {
+        shapes.own_session = true;
+    }
+}
 
 /// What the GUI needs to decide which screen to be on.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SessionDto {
     pub authenticated: bool,
@@ -89,8 +215,15 @@ fn too_many(wait: std::time::Duration, what: &str) -> Response {
         .into_response()
 }
 
-fn json(dto: SessionDto) -> Response {
-    Envelope::ok(dto).into_response()
+/// Reads the body of a request that holds a password. A refusal says only `expected`, because serde's own message can
+/// contain a value that was sent.
+fn read<T>(body: Result<Json<T>, JsonRejection>, expected: &str) -> Result<T, Refusal> {
+    match body {
+        Ok(Json(request)) => Ok(request),
+        Err(JsonRejection::MissingJsonContentType(_)) => Err(Refusal::forbidden("this request is not JSON")),
+        Err(JsonRejection::BytesRejection(e)) => Err(Refusal::new(e.status(), e.body_text())),
+        Err(_) => Err(Refusal::invalid(expected)),
+    }
 }
 
 /// `GET /api/auth/session`: who this browser is, or that it is nobody.
@@ -98,16 +231,16 @@ fn json(dto: SessionDto) -> Response {
 /// Public, and the one route that answers anonymously rather than refusing. It must tell "signed out" apart from
 /// "the store cannot answer": reporting an unavailable store as anonymous would send an operator to a login form
 /// that cannot work, over and over.
-pub(crate) async fn session(State(auth): State<Auth>, headers: HeaderMap) -> Response {
+async fn session(
+    State(auth): State<Auth>,
+    headers: HeaderMap,
+) -> Result<(Option<Cookie>, Envelope<SessionDto>), Refusal> {
+    let signed_out = |cookie| Ok((cookie, Envelope::ok(SessionDto::anonymous())));
     let Some(token) = presented_token(&headers, auth.origin.cookie_name()) else {
-        return json(SessionDto::anonymous());
+        return signed_out(None);
     };
     let Ok(session) = auth.sessions.resolve(&token, Instant::now()) else {
-        return (
-            [(header::SET_COOKIE, auth.origin.clear_cookie())],
-            json(SessionDto::anonymous()),
-        )
-            .into_response();
+        return signed_out(Some(clearing(&auth)));
     };
 
     let store = auth.store.clone();
@@ -128,24 +261,17 @@ pub(crate) async fn session(State(auth): State<Auth>, headers: HeaderMap) -> Res
         Ok::<_, crate::leader::store::StoreError>((user, username, provider_login, access, agents))
     })
     .await;
-
-    let (user, username, provider_login, access, agents) = match looked_up {
-        Ok(pair) => pair,
-        Err(e) => return store_unavailable_because("the account store could not be read", &e).into_response(),
-    };
+    let (user, username, provider_login, access, agents) =
+        looked_up.map_err(|e| store_unavailable_because("the account store could not be read", &e))?;
 
     let Some((user, access)) =
         (user.zip(access)).filter(|(user, access)| admitted(user, access) && user.generation == session.generation)
     else {
         auth.sessions.remove(&token);
-        return (
-            [(header::SET_COOKIE, auth.origin.clear_cookie())],
-            json(SessionDto::anonymous()),
-        )
-            .into_response();
+        return signed_out(Some(clearing(&auth)));
     };
 
-    json(SessionDto {
+    let signed_in = SessionDto {
         authenticated: true,
         user_id: Some(user.id),
         display_name: Some(user.display_name),
@@ -157,13 +283,15 @@ pub(crate) async fn session(State(auth): State<Auth>, headers: HeaderMap) -> Res
         must_change_password: session.must_change,
         agents,
         csrf: Some(session.csrf),
-    })
+    };
+    Ok((None, Envelope::ok(signed_in)))
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct LoginRequest {
-    pub username: String,
-    pub password: String,
+    username: String,
+    password: String,
 }
 
 /// `POST /api/auth/login`.
@@ -172,29 +300,18 @@ pub(crate) struct LoginRequest {
 /// cross-site page can cause this request but cannot set that header, so it cannot sign a visitor in as somebody
 /// else. A JSON content type is required for the same reason -- a form post can be made cross-site and carries
 /// none.
-pub(crate) async fn login(
+async fn login(
     State(auth): State<Auth>,
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> Response {
-    if let Err(why) = auth.origin.check(&headers) {
-        return refuse(StatusCode::FORBIDDEN, &why);
-    }
-    let content_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if !content_type.starts_with("application/json") {
-        return refuse(StatusCode::FORBIDDEN, "this request is not JSON");
-    }
-    let Ok(request) = serde_json::from_slice::<LoginRequest>(&body) else {
-        return refuse(StatusCode::UNPROCESSABLE_ENTITY, "expected a username and a password");
-    };
+    body: Result<Json<LoginRequest>, JsonRejection>,
+) -> Result<(Cookie, Envelope<SessionDto>), Response> {
+    auth.origin.check(&headers).map_err(Refusal::forbidden)?;
+    let request = read(body, "expected a username and a password, and no other field")?;
 
     // Bounded before a permit is taken, so an oversized password costs a length check rather than a hash.
     if request.password.len() > accounts::MAX_PASSWORD_BYTES {
-        return refuse(StatusCode::UNAUTHORIZED, GENERIC_REFUSAL);
+        return Err(unauthorized(GENERIC_REFUSAL).into());
     }
 
     // Only the socket's own peer. A forwarded header is whatever the client wrote unless a trusted proxy replaced
@@ -204,32 +321,29 @@ pub(crate) async fn login(
     let per_address = (!auth.origin.proxied).then_some(peer.ip());
     let canonical = accounts::canonical_username(&request.username).unwrap_or_else(|| request.username.clone());
     if let Err(wait) = auth.throttle.allow(&canonical, per_address, Instant::now()) {
-        return too_many(wait, "too many sign-in attempts");
+        return Err(too_many(wait, "too many sign-in attempts"));
     }
 
     // The permit bounds how many hashes run at once; the blocking pool is far larger, so without it a flood would
     // queue jobs that are each holding Argon2's memory.
     let Ok(_permit) = auth.hashes.acquire().await else {
-        return refuse(StatusCode::SERVICE_UNAVAILABLE, "the leader is shutting down");
+        return Err(shutting_down().into());
     };
     let store = auth.store.clone();
     let username = request.username.clone();
     let password = request.password.clone();
     let outcome = blocking(move || accounts::authenticate(store.as_ref(), &username, &password)).await;
 
-    let outcome = match outcome {
-        Ok(outcome) => outcome,
-        Err(e) => return store_unavailable_because("a sign-in could not be verified", &e).into_response(),
-    };
+    let outcome = outcome.map_err(|e| store_unavailable_because("a sign-in could not be verified", &e))?;
 
-    let refused = async |status: StatusCode, why: &str| {
+    let refused = async |refusal: Refusal| {
         // The username, never the password -- and a bounded form of it. An unknown name is whatever was sent, so
         // recording it whole would let an unauthenticated caller write a body-sized row per attempt and fill the
         // leader's disk through the throttle.
         let subject = bounded(&canonical);
         tracing::warn!(name: "sign_in_refused", target: "accounts", subject = %subject, %address, "a sign-in was refused");
         accounts::record_async(auth.store.clone(), &Actor::anonymous(), "login", &subject, "refused").await;
-        refuse(status, why)
+        Err(refusal.into())
     };
     let Authenticated::Ok {
         user,
@@ -237,7 +351,7 @@ pub(crate) async fn login(
         rehash,
     } = outcome
     else {
-        return refused(StatusCode::UNAUTHORIZED, GENERIC_REFUSAL).await;
+        return refused(unauthorized(GENERIC_REFUSAL)).await;
     };
 
     // The generation the password was verified against. The session is bound to it, so a reset landing from
@@ -275,26 +389,23 @@ pub(crate) async fn login(
     .await;
     let (current, access, agents) = match looked_up {
         Ok::<_, crate::leader::store::StoreError>(Some(found)) => found,
-        _ => return store_unavailable().into_response(),
+        _ => return Err(store_unavailable().into()),
     };
     // A reset, revocation or disable that landed since the hash was checked has moved the account past what
     // was verified. Refused like any other sign-in that no longer matches: the next attempt is judged afresh.
     if current.generation != verified {
-        return refused(StatusCode::UNAUTHORIZED, GENERIC_REFUSAL).await;
+        return refused(unauthorized(GENERIC_REFUSAL)).await;
     }
     // The password was right, so the reason tells a guesser nothing.
     if !admitted(&current, &access) {
-        return refused(StatusCode::FORBIDDEN, NOTHING_HELD).await;
+        return refused(Refusal::forbidden(NOTHING_HELD)).await;
     }
 
     let Some(issued) = auth
         .sessions
         .issue(&current.id, current.generation, must_change, Instant::now())
     else {
-        return refuse(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "too many sessions are open on this leader",
-        );
+        return Err(Refusal::unavailable("too many sessions are open on this leader").into());
     };
 
     accounts::record_async(
@@ -305,7 +416,7 @@ pub(crate) async fn login(
         "ok",
     )
     .await;
-    (
+    Ok((
         [(header::SET_COOKIE, auth.origin.set_cookie(&issued.token))],
         Envelope::ok(SessionDto {
             authenticated: true,
@@ -320,8 +431,7 @@ pub(crate) async fn login(
             agents,
             csrf: Some(issued.session.csrf),
         }),
-    )
-        .into_response()
+    ))
 }
 
 /// Text a caller chose, short enough for a log line, so a flood of such text cannot fill a disk.
@@ -348,18 +458,13 @@ const NOTHING_HELD: &str = "your account has no permissions -- ask an administra
 ///
 /// Gated by hand rather than by the middleware, because an account that must change its password must still be
 /// able to leave.
-pub(crate) async fn logout(State(auth): State<Auth>, headers: HeaderMap) -> Response {
-    let Some(token) = presented_token(&headers, auth.origin.cookie_name()) else {
+async fn logout(State(auth): State<Auth>, own: Option<OwnSession>) -> (Cookie, Envelope<Said>) {
+    let signed_out = (clearing(&auth), Envelope::ok(Said { message: "signed out" }));
+    let Some(OwnSession { token, session }) = own else {
         // Already signed out. Clearing the cookie and answering the same way means a stale tab's sign-out is not
         // an error an operator has to read.
-        return cleared(&auth, StatusCode::OK, "signed out");
+        return signed_out;
     };
-    let Ok(session) = auth.sessions.resolve(&token, Instant::now()) else {
-        return cleared(&auth, StatusCode::OK, "signed out");
-    };
-    if let Err(response) = check_browser_protections(&auth, &headers, &session.csrf) {
-        return *response;
-    }
     auth.sessions.remove(&token);
     accounts::record_async(
         auth.store.clone(),
@@ -369,50 +474,47 @@ pub(crate) async fn logout(State(auth): State<Auth>, headers: HeaderMap) -> Resp
         "ok",
     )
     .await;
-    cleared(&auth, StatusCode::OK, "signed out")
+    signed_out
 }
 
-/// An answer that also clears the session cookie. The body follows the status: a success carries `message`, a
-/// refusal carries `error`, so a client reads one shape per outcome whether or not a cookie went with it.
-fn cleared(auth: &Auth, status: StatusCode, message: &str) -> Response {
-    let answer = match status.is_success() {
-        true => Envelope::with(serde_json::json!({ "message": message }), status, vec![]),
-        false => Envelope::refused(Refusal::new(status, message)),
-    };
-    ([(header::SET_COOKIE, auth.origin.clear_cookie())], answer).into_response()
+/// What a sign-out or a password change did.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct Said {
+    message: &'static str,
+}
+
+fn clearing(auth: &Auth) -> Cookie {
+    [(header::SET_COOKIE, auth.origin.clear_cookie())]
+}
+
+/// 401: this caller has not proved who they are.
+fn unauthorized(why: &str) -> Refusal {
+    Refusal::new(StatusCode::UNAUTHORIZED, why)
+}
+
+/// Refuses a session that is no longer good, and clears its cookie so the browser stops presenting it.
+fn ended(auth: &Auth, why: &str) -> Response {
+    (clearing(auth), unauthorized(why)).into_response()
 }
 
 /// `POST /api/auth/session/activity`: the operator did something, so the idle clock starts again.
 ///
 /// Sent after an interaction and never on a timer, which is the difference between a session that ends when
 /// somebody stops working and one that never ends because a tab is open. The manager bounds how often it counts.
-pub(crate) async fn activity(State(auth): State<Auth>, headers: HeaderMap) -> Response {
-    let Some(token) = presented_token(&headers, auth.origin.cookie_name()) else {
-        return refuse(StatusCode::UNAUTHORIZED, "sign in to use this");
-    };
-    let session = match auth.sessions.resolve(&token, Instant::now()) {
-        Ok(session) => session,
-        Err(Refused::Expired) => return cleared(&auth, StatusCode::UNAUTHORIZED, "your session expired"),
-        // A cookie this leader never issued, or one that outlived a restart: cleared so the browser stops
-        // presenting it, as the session route does.
-        Err(Refused::Unknown) => return cleared(&auth, StatusCode::UNAUTHORIZED, "sign in to use this"),
-    };
-    if let Err(response) = check_browser_protections(&auth, &headers, &session.csrf) {
-        return *response;
-    }
-    auth.sessions.touch(&token, Instant::now());
-    Envelope::done().into_response()
+async fn activity(State(auth): State<Auth>, own: OwnSession) -> Envelope {
+    auth.sessions.touch(&own.token, Instant::now());
+    Envelope::done()
 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct PasswordRequest {
-    pub username: String,
+    username: String,
     /// Required of a settled session. A session that must change its password was issued by presenting the
     /// one it holds, so it is not asked again.
     #[serde(default)]
-    pub current_password: Option<String>,
-    pub new_password: String,
+    current_password: Option<String>,
+    new_password: String,
 }
 
 /// `PUT /api/auth/password`: choose a new password.
@@ -422,34 +524,27 @@ pub(crate) struct PasswordRequest {
 /// password somebody else knows stops working everywhere at once.
 ///
 /// A settled session proves the current password first: a session is not a license to lock its owner out.
-pub(crate) async fn password(State(auth): State<Auth>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
-    let Some(token) = presented_token(&headers, auth.origin.cookie_name()) else {
-        return refuse(StatusCode::UNAUTHORIZED, "sign in to use this");
-    };
-    let Ok(session) = auth.sessions.resolve(&token, Instant::now()) else {
-        return cleared(&auth, StatusCode::UNAUTHORIZED, "your session expired");
-    };
-    if let Err(response) = check_browser_protections(&auth, &headers, &session.csrf) {
-        return *response;
-    }
-    let Ok(request) = serde_json::from_slice::<PasswordRequest>(&body) else {
-        return refuse(StatusCode::UNPROCESSABLE_ENTITY, "expected a new password");
-    };
+async fn password(
+    State(auth): State<Auth>,
+    OwnSession { token, session }: OwnSession,
+    body: Result<Json<PasswordRequest>, JsonRejection>,
+) -> Result<(Cookie, Envelope<Said>), Response> {
+    let request = read(
+        body,
+        "expected your username and a new password, with your current password if you need one, and no other field",
+    )?;
     if request.new_password.len() > accounts::MAX_PASSWORD_BYTES {
-        return refuse(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            &accounts::PasswordRefused::TooLong.to_string(),
-        );
+        return Err(Refusal::invalid(accounts::PasswordRefused::TooLong.to_string()).into());
     }
 
     let changed = if session.must_change {
         let Ok(_permit) = auth.hashes.acquire().await else {
-            return refuse(StatusCode::SERVICE_UNAVAILABLE, "the leader is shutting down");
+            return Err(shutting_down().into());
         };
         // Judged again once the permit is held: this path verifies nothing, so a session that queued many of
         // these behind the permit would otherwise spend a hash on each after its first one had ended it.
         if auth.sessions.resolve(&token, Instant::now()).is_err() {
-            return cleared(&auth, StatusCode::UNAUTHORIZED, "your session ended -- sign in again");
+            return Err(ended(&auth, "your session ended -- sign in again"));
         }
         let store = auth.store.clone();
         let user_id = session.user_id.clone();
@@ -458,20 +553,20 @@ pub(crate) async fn password(State(auth): State<Auth>, headers: HeaderMap, body:
             .await
     } else {
         let Some(current) = request.current_password else {
-            return refuse(StatusCode::UNPROCESSABLE_ENTITY, "expected your current password");
+            return Err(Refusal::invalid("expected your current password").into());
         };
         if current.len() > accounts::MAX_PASSWORD_BYTES {
-            return refuse(StatusCode::UNAUTHORIZED, "that is not your current password");
+            return Err(unauthorized("that is not your current password").into());
         }
         // This path verifies a current password, so it is a guessing surface like any other. Without a bucket,
         // anyone holding a session could work through that account's password here at the full rate the hash
         // permits -- around the login throttle that exists to stop exactly this.
         if let Err(wait) = auth.throttle.allow_password_check(&session.user_id, Instant::now()) {
-            return too_many(wait, "too many attempts -- your password has not changed");
+            return Err(too_many(wait, "too many attempts -- your password has not changed"));
         }
 
         let Ok(_permit) = auth.hashes.acquire().await else {
-            return refuse(StatusCode::SERVICE_UNAVAILABLE, "the leader is shutting down");
+            return Err(shutting_down().into());
         };
         let store = auth.store.clone();
         let user_id = session.user_id.clone();
@@ -487,22 +582,18 @@ pub(crate) async fn password(State(auth): State<Auth>, headers: HeaderMap, body:
         .await
     };
 
-    match changed {
-        Ok(PasswordChange::Changed) => {
+    match changed.map_err(|e| store_unavailable_because("a password change did not land", &e))? {
+        PasswordChange::Changed => {
             // Every one of them, this session included. The generation already refuses them; this frees what the
             // process was holding.
             auth.sessions.remove_all_for(&session.user_id);
-            cleared(&auth, StatusCode::OK, "password changed -- sign in again")
+            let message = "password changed -- sign in again";
+            Ok((clearing(&auth), Envelope::ok(Said { message })))
         }
         // Nothing was written, and the session that asked is worth nothing either: what authorized it has moved.
-        Ok(PasswordChange::Superseded) => cleared(
-            &auth,
-            StatusCode::UNAUTHORIZED,
-            "your account changed under you -- sign in again",
-        ),
-        Ok(PasswordChange::WrongPassword) => refuse(StatusCode::UNAUTHORIZED, "that is not your current password"),
-        Ok(PasswordChange::Refused(refused)) => refuse(StatusCode::UNPROCESSABLE_ENTITY, &refused.to_string()),
-        Err(e) => store_unavailable_because("a password change did not land", &e).into_response(),
+        PasswordChange::Superseded => Err(ended(&auth, "your account changed under you -- sign in again")),
+        PasswordChange::WrongPassword => Err(unauthorized("that is not your current password").into()),
+        PasswordChange::Refused(refused) => Err(Refusal::invalid(refused.to_string()).into()),
     }
 }
 
