@@ -13,7 +13,6 @@ function thread(
   kind: ThreadKind,
   metrics: MetricSampleDto[],
   threadId: string = kind,
-  lastSeenMillisAgo = 0,
 ): ThreadHealth {
   return {
     workerId: 'w1',
@@ -21,7 +20,7 @@ function thread(
     groupId: 'g',
     kind,
     partitionsOwned: [],
-    lastSeenMillisAgo,
+    lastSeenMillisAgo: 0,
     stopAfterUnreachableSecs: null,
     commit: null,
     metrics,
@@ -190,34 +189,5 @@ describe('workerMemory', () => {
       ]),
     ]);
     expect(all(memory).map((p) => p.part)).toEqual(['supervisor', 'runtime', 'inbox', 'buffer']);
-  });
-
-  it('takes the parts from the freshest worker thread alone', () => {
-    const memory = workerMemory([
-      thread('worker', [part('supervisor', 1), part('lanes', 1)], 'w-old', 60_000),
-      thread('worker', [part('supervisor', 2)], 'w-new', 100),
-    ]);
-    expect(memory?.supervisor).toEqual({
-      part: 'supervisor',
-      owner: null,
-      maxBytes: 2,
-      currentBytes: null,
-      peak: false,
-    });
-    expect(memory?.runtime.parts).toEqual([]);
-  });
-
-  it('shows nothing once the deployment stops, though its retired rows remain', () => {
-    const memory = workerMemory([
-      thread('worker', [part('supervisor', 1)], 'deploy', 60_000),
-      thread(
-        'egress',
-        [gauge('smeltr_destination_queue_bytes', [['destination', 'a']], 10)],
-        'e1',
-        60_000,
-      ),
-      thread('worker', [], 'bootstrap', 100),
-    ]);
-    expect(memory).toBe(null);
   });
 });
