@@ -41,7 +41,6 @@ use super::sort;
 use super::source::{needs, supported};
 use super::unity::{Operation, UnityCatalog};
 use crate::core::column::DataType;
-use crate::heartbeat::TableKey;
 use crate::io::compact::longest_name;
 use crate::io::files::{
     Ask, CommitError, Committer, DataFile, FileConfig, FileDestination, FileFormat, Layout, ParquetFormat, Partition,
@@ -56,8 +55,8 @@ use crate::io::settings::{
 use crate::io::sort::curve::Day;
 use crate::io::sort::{Asked, SortOrder, log_asked};
 use crate::io::table::{
-    Kind, Listed, Literal, Maintain, Maintenance, NOT_CREATED, ROW_GROUPS, column_at, column_stats, in_chunk, iso_date,
-    not_evolved, read, url_encode, variant_bounds,
+    Kind, Listed, Literal, Maintain, Maintenance, NOT_CREATED, ROW_GROUPS, TableKey, column_at, column_stats, in_chunk,
+    iso_date, not_evolved, read, url_encode, variant_bounds,
 };
 use crate::io::vended::vended;
 use crate::io::{IoError, ListedColumns, OwnedRecord, objects, parquet};

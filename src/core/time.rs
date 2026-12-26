@@ -31,6 +31,11 @@ pub fn now_millis() -> i64 {
     DateTime::now().as_millis()
 }
 
+/// The time `millis` milliseconds after the epoch. A time before the epoch gives the epoch.
+pub(crate) fn at_millis(millis: i64) -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + std::time::Duration::from_millis(u64::try_from(millis).unwrap_or(0))
+}
+
 /// `span` in whole milliseconds, for what is stored or sent in milliseconds. A span longer than `i64::MAX` milliseconds
 /// gives `i64::MAX`.
 pub fn millis(span: std::time::Duration) -> i64 {

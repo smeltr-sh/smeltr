@@ -54,7 +54,6 @@ use super::transform::{
     TablePartitioner, literal_of, murmur3_x86_32, partition_name, partition_path, partition_term, result_type,
 };
 use crate::core::column::DataType;
-use crate::heartbeat::TableKey;
 use crate::io::compact::longest_name;
 use crate::io::files::{
     Ask, CommitError, Committer, DataFile, FileConfig, FileDestination, Layout, ParquetFormat, Partition, Refused,
@@ -70,7 +69,7 @@ use crate::io::settings::{
 };
 use crate::io::sort::curve::Day;
 use crate::io::sort::{Asked, SortOrder, log_asked};
-use crate::io::table::{Listed, Maintain, Maintenance, NOT_CREATED, ROW_GROUPS, not_evolved, sweep};
+use crate::io::table::{Listed, Maintain, Maintenance, NOT_CREATED, ROW_GROUPS, TableKey, not_evolved, sweep};
 use crate::io::vended::{self, Credential};
 use crate::io::{IoError, ListedColumns};
 use crate::memory_bank::{MemoryAccount, MemoryGrant};
