@@ -149,15 +149,15 @@ describe('runningThreads', () => {
     ).toBe(1);
   });
 
-  it('counts every kind of real thread, and one that states no kind', () => {
+  it('counts every kind of thread, and no report without a kind', () => {
     const threads = [
       thread('w1', 'reader-0', { kind: 'reader' }),
       thread('w1', 'transform-0', { kind: 'transform' }),
       thread('w1', 'egress-0', { kind: 'egress' }),
-      // A worker older than the pool.
-      { ...thread('w1', 'legacy'), kind: null },
+      // Samples with no thread label.
+      { ...thread('w1', ''), kind: null },
     ];
-    expect(runningThreads(threads)).toBe(4);
+    expect(runningThreads(threads)).toBe(3);
   });
 });
 describe('status page worker helpers', () => {

@@ -358,7 +358,7 @@ async fn create_user(
     Ok(created)
 }
 
-fn shutting_down() -> Refusal {
+pub(crate) fn shutting_down() -> Refusal {
     Refusal::unavailable("the leader is shutting down")
 }
 
