@@ -70,12 +70,17 @@ fn scalars() -> Vec<DataType> {
     vec![Bool, I64, F64, Str, Bytes, DateTime, Duration]
 }
 
-/// The types a call or an operator is tried at: every scalar, an array of each, and an array of arrays.
+/// The types a call or an operator is tried at: every scalar, an array of each, an array of variants
+/// and an array of arrays.
 fn universe() -> Vec<DataType> {
     let mut out = scalars();
     out.extend(scalars().into_iter().map(|t| DataType::Array(Box::new(t))));
-    out.push(DataType::Array(Box::new(DataType::Array(Box::new(DataType::I64)))));
+    out.extend([arr(DataType::Variant), arr(arr(DataType::I64)), arr(object())]);
     out
+}
+
+fn object() -> DataType {
+    DataType::Struct(vec![("k0".into(), DataType::I64), ("k1".into(), DataType::Str)], false)
 }
 
 fn arr(t: DataType) -> DataType {
@@ -111,7 +116,7 @@ fn index() -> &'static Index {
             use DataType as T;
             match p {
                 Param::Pattern => vec![None],
-                Param::Any | Param::Element => some(universe()),
+                Param::Any | Param::Element => some([universe(), vec![T::Variant]].concat()),
                 Param::Data => some(vec![T::Str, T::Bytes]),
                 Param::Str => some(vec![T::Str]),
                 Param::Bytes => some(vec![T::Bytes]),
@@ -695,7 +700,10 @@ impl Gen {
         match self.rng.below(16) {
             0..=8 => self.rng.pick(&scalars()).clone(),
             9..=12 => arr(self.rng.pick(&scalars()).clone()),
-            13 => arr(arr(DataType::I64)),
+            13 => arr(self
+                .rng
+                .pick(&[arr(DataType::I64), DataType::Variant, object()])
+                .clone()),
             14 => self.struct_ty(),
             _ => DataType::Variant,
         }
@@ -842,7 +850,7 @@ impl Gen {
             }
             8 => self.member(ty, d)?,
             9 => match ty {
-                T::Variant | T::Struct(..) => return None,
+                T::Struct(..) => return None,
                 T::Str if self.rng.chance(2) => E::Index(b(self.expr(&T::Str, d)), b(self.expr(&T::I64, d))),
                 t => E::Index(b(self.expr(&arr(t.clone()), d)), b(self.expr(&T::I64, d))),
             },

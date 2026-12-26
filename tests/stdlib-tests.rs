@@ -975,17 +975,12 @@ fn repeat_of_invalid_bytes_produces_valid_text() {
     b.reclaim(&mut env.pool);
 }
 
-/// The array functions take an array of scalars, so an array of structs is
-/// refused where it is written.
+/// The functions that read an array's elements take an array of scalars, so an
+/// array of structs is refused where it is written.
 #[test]
 fn an_array_of_structs_is_refused_by_the_array_functions() {
     let parser = || code(0, "pairs: array<{k: str}>; Object.assign($, json(_raw));");
-    for expr in [
-        "slice(pairs, 0, 1)",
-        "concat(pairs, pairs)",
-        "join(pairs, \",\")",
-        "includes(pairs, 1)",
-    ] {
+    for expr in ["sort(pairs)", "join(pairs, \",\")", "includes(pairs, 1)"] {
         let errs = compile_err(vec![parser(), code(1, &format!("bad = {expr};"))]);
         assert!(
             errs.iter().any(|e| e.to_string().contains("array of scalars")),
@@ -1186,13 +1181,12 @@ fn push_concat_min_and_max_take_any_number_of_arguments() {
     assert_eq!(rows[0]["insert_literal_null"], serde_json::json!(["a", null, "b"]));
 }
 
-/// A variadic function has a minimum arity, not a set of them, and its tail has to agree with itself.
+/// A variadic function has a minimum arity, not a set of them, and each argument of its tail has the type it takes.
 #[test]
 fn a_variadic_call_is_refused_for_arity_or_for_a_mismatched_tail() {
     for (expr, wanted) in [
         ("push(split(\"a\", \",\"))", "takes 2 or more arguments"),
         ("min(1)", "takes 2 or more arguments"),
-        ("push(split(\"a\", \",\"), \"b\", 1)", "is not defined"),
         ("concat(split(\"a\", \",\"), 1)", "is not defined"),
         ("min(1, \"x\")", "is not defined"),
         // `clamp` is not variadic: three arguments is its meaning, not a repetition.
@@ -1206,8 +1200,8 @@ fn a_variadic_call_is_refused_for_arity_or_for_a_mismatched_tail() {
     }
 }
 
-/// `+` joins two arrays of the same element type, and nothing else. It never pushes a scalar: `xs + y` would be
-/// ambiguous the moment `y` is itself an array.
+/// `+` joins any two arrays. It never adds a single value: `xs + y` would be ambiguous when `y` is itself an
+/// array.
 #[test]
 fn plus_joins_two_arrays_and_refuses_a_scalar() {
     let plan = compile_ok(vec![code(
@@ -1420,7 +1414,7 @@ fn insert_puts_values_at_a_position_that_counts_from_either_end() {
 
     for (expr, wanted) in [
         ("insert(split(\"a\", \",\"), 1)", "takes 3 or more arguments"),
-        ("insert(split(\"a\", \",\"), 1, 9)", "is not defined"),
+        ("insert(split(\"a\", \",\"), \"b\", \"c\")", "is not defined"),
     ] {
         let errs = compile_err(vec![code(0, &format!("bad = {expr};"))]);
         assert!(

@@ -350,7 +350,7 @@
         "`!`, `&&` and `||` read null as false and always return a boolean. For example, `!null` is `true`, `true && null` is `false`, and `false || null` is `false`. Non-null operands must be booleans; numbers and strings are not converted to true or false.",
         "`??` tests null and nothing else, so `0` and `\"\"` pass through: `\"\" ?? \"fallback\"` is `\"\"`. It binds looser than `&&` and `||`, so `a ?? b && c` is `a ?? (b && c)`.",
         "Every branch must compile. Branches whose types do not meet, such as a `str` and an `i64`, give a `variant`.",
-        "A `variant`, a value read from an open object `{...}` or made from one, has a type only per row. `== null`, `!= null`, `isNull` and `??` compile on it, and so does a read by a `str` or `i64` key, as `v.k`, `v[k]` or `v[0]`. A read gives a `variant`, null where the row's value holds nothing; a negative index counts from the end. Any other operator, condition or function argument needs a type first, as in `n: i64 = v`. A ternary whose branches are a `variant` and another type is a `variant`: each row keeps the value of the branch it took.",
+        "A `variant`, a value read from an open object `{...}` or made from one, has a type only per row. `== null`, `!= null`, `isNull` and `??` compile on it, and so does a read by a `str` or `i64` key, as `v.k`, `v[k]` or `v[0]`. A read gives a `variant`, null where the row's value holds nothing; a negative index counts from the end. You can put a `variant` in a name, an object or an array, or pass it to a function you write, unless a type you declared there does not allow it. Any other operator or condition needs a type first, as in `n: i64 = v`. So does a built-in function that reads the value, such as `length`. A ternary whose branches are a `variant` and another type is a `variant`: each row keeps the value of the branch it took.",
         "Null and an empty array are different. A conditional array value that selects null stays null: `== null` is true and `??` uses its fallback. The length of a null array is null; `length([])` is `0`."
       ],
       "functions": [
@@ -1880,7 +1880,7 @@
     {
       "id": "arrays",
       "title": "Arrays",
-      "blurb": "An `array<T>` holds elements of the one type `T`, at positions counted from 0. `filter` keeps the elements whose condition is true and `map` computes a value for each element.",
+      "blurb": "An `array<T>` holds elements of the one type `T`, at positions counted from 0. If the elements of an array literal have types that do not meet, as in `[1, \"a\"]`, it is an `array<variant>`. `filter` keeps the elements whose condition is true and `map` computes a value for each element.",
       "rows": [
         {
           "symbol": "+",
@@ -1919,7 +1919,7 @@
         }
       ],
       "notes": [
-        "`+` joins two arrays of the same element type. It never appends a single element, since `xs + y` would be ambiguous when `y` is itself an array; [push](#push) appends."
+        "`+` joins any two arrays. If their element types do not meet, as in `[1] + [\"a\"]`, the result is an `array<variant>`. `+` never appends a single element, since `xs + y` would be ambiguous when `y` is itself an array; [push](#push) appends."
       ],
       "rejected": [
         {
@@ -2024,7 +2024,7 @@
         {
           "name": "push",
           "signature": "array.push(value, ...)",
-          "summary": "The array with every value appended. A null value is a position, as it is in `[\"a\", null]`.",
+          "summary": "The array with every value appended. If a value's type does not meet the element type, as in `push([1], \"a\")`, the result is an `array<variant>`. A null value is a position, as it is in `[\"a\", null]`.",
           "examples": [
             {
               "expr": "line.split(\",\").push(\"c\")",

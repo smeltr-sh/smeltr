@@ -432,10 +432,12 @@ bitwise binds tighter than comparison, so `flags & 3 == 3` is `(flags & 3) ==
 3`; exponentiation binds tighter than unary minus, so `-a ** b` is `-(a **
 b)`; and `??` binds below `&&` and `||`, so `a ?? b || c` is `a ?? (b || c)`
 where TypeScript refuses the mix. An array literal nests: `[[1]]` is
-`array<array<i64>>`. `a[i]` reads element `i` and `a[i] = x` writes it; a
-negative `i` counts from the end, as it does for `at`, `insert` and `remove`.
-Past the array's end the read is null, the write does nothing, and the record
-carries an `IndexOutOfRange` exception.
+`array<array<i64>>`. Its items meet as a ternary's branches do, so `[1, "a"]`
+is an `array<variant>`, and so are `[1] + ["a"]` and `push([1], "a")`. `a[i]`
+reads element `i` and `a[i] = x` writes it; a negative `i` counts from the end,
+as it does for `at`, `insert` and `remove`. Past the array's end the read is
+null, the write does nothing, and the record carries an `IndexOutOfRange`
+exception.
 
 ```ts
 status: i64;                       // declares a field
@@ -449,15 +451,15 @@ A declaration names any type of the table, `variant` among them: `v:
 variant = null;` holds a value whose shape only the record knows. A `let`
 needs none: `let x = 1` takes its value's type.
 
-A parameter or a return with a type written, which is never `variant`, must
-have it at every call: an argument its parameter's type, and every `return`
-the return type, or the pipeline does not compile. One with no type written
-takes its value's, as a `let` does. A body's last expression
-with no `;` after it is its value, as in Rust, and so is each branch's of a
-final `if`/`else`: `function f(x: i64): i64 { if (x < 0) { 0 } else { x * 2 } }`.
+A parameter or a return with a type written must have it at every call: an
+argument its parameter's type, and every `return` the return type, or the
+pipeline does not compile. One with no type written takes its value's, as a
+`let` does. A body's last expression with no `;` after it is its value, as in
+Rust, and so is each branch's of a final `if`/`else`:
+`function f(x: i64): i64 { if (x < 0) { 0 } else { x * 2 } }`.
 A function takes a name of its own, never a built-in's, such as `drop`, `json` or `length`. `null` has every type,
-inside an array or an object too, and an `i64` widens to `f64`. Nothing else
-converts: a plain write of an `f64` to an `i64` name is a compile error, and
+inside an array or an object too. An `i64` widens to `f64`, and any value to a
+`variant`. Nothing else converts: a plain write of an `f64` to an `i64` name is a compile error, and
 `x = 2.5 as i64` is the write that converts. An object has an
 object type that names each of its fields and takes each one's type, and a
 field it lacks is null. A closed object has an open type too, and an open
@@ -576,14 +578,16 @@ A `struct` is a value whose shape the compiler knows: a whole read of an
 object, an object literal, an element of an array whose element type is
 declared. A field a spread lays over another meets it as a ternary's branches
 do. A path read under it has the leaf's type. A `variant` is a value whose
-shape only the record knows: a blend or a member of a variant. It holds a
-value of any type, a `datetime`, a `duration` and `bytes` among them. A
-variant is assigned, renamed, copied, spread, encoded and tested for null,
-and a path read under it is a variant too.
-Every other use is a compile error that names the type to give it,
-`name: type = name`, which converts it by the table above. Neither exists where the data has
-no object: a path read under a scalar is a compile error, since the type has
-no such path.
+shape only the record knows: a blend or a member of a variant. It holds a value
+of any type, a `datetime`, a `duration` and `bytes` among them, and a value of
+any other type widens to a variant wherever a variant goes: in a name, a
+parameter, a key or an `array<variant>`. A variant is assigned, renamed,
+copied, spread, put in an array, given to a function that does not read it,
+returned from a function, encoded and tested for null, and a path read under it
+is a variant too. Every other use is a compile error that names the type to
+give it, `name: type = name`, which converts it by the table above. Neither a
+struct nor a variant exists where the data has no object: a path read under a
+scalar is a compile error, since the type has no such path.
 
 ## An object is closed or open
 
