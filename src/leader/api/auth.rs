@@ -131,7 +131,7 @@ pub(crate) async fn session(State(auth): State<Auth>, headers: HeaderMap) -> Res
 
     let (user, username, provider_login, access, agents) = match looked_up {
         Ok(pair) => pair,
-        Err(e) => return store_unavailable_because("the account store could not be read", &e),
+        Err(e) => return store_unavailable_because("the account store could not be read", &e).into_response(),
     };
 
     let Some((user, access)) =
@@ -217,7 +217,7 @@ pub(crate) async fn login(
 
     let outcome = match outcome {
         Ok(outcome) => outcome,
-        Err(e) => return store_unavailable_because("a sign-in could not be verified", &e),
+        Err(e) => return store_unavailable_because("a sign-in could not be verified", &e).into_response(),
     };
 
     let refused = async |status: StatusCode, why: &str, reason: &str| {
@@ -273,7 +273,7 @@ pub(crate) async fn login(
     .await;
     let (current, access, agents) = match looked_up {
         Ok::<_, crate::leader::store::StoreError>(Some(found)) => found,
-        _ => return store_unavailable(),
+        _ => return store_unavailable().into_response(),
     };
     // A reset, revocation or disable that landed since the hash was checked has moved the account past what
     // was verified. Refused like any other sign-in that no longer matches: the next attempt is judged afresh.
@@ -506,7 +506,7 @@ pub(crate) async fn password(State(auth): State<Auth>, headers: HeaderMap, body:
         ),
         Ok(PasswordChange::WrongPassword) => refuse(StatusCode::UNAUTHORIZED, "that is not your current password"),
         Ok(PasswordChange::Refused(refused)) => refuse(StatusCode::UNPROCESSABLE_ENTITY, &refused.to_string()),
-        Err(e) => store_unavailable_because("a password change did not land", &e),
+        Err(e) => store_unavailable_because("a password change did not land", &e).into_response(),
     }
 }
 
