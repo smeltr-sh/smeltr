@@ -38,7 +38,7 @@
     },
     {
       "form": "while (c) { … }",
-      "rule": "Runs the block while `c` is true. To stop an infinite loop, the `while` loops of a Code step share a time budget of 500 ms. To change it, set the environment variable `SMELTR_LOOP_BUDGET_MS`. All the records of a batch share the budget, and a batch has up to 4,000 records from the source. A large batch runs in parts, and each part gets the full budget. When the budget runs out, a loop still running stops and marks each record whose condition is still true with a `LoopBudgetExceeded` exception."
+      "rule": "Runs the block while `c` is true. To stop an infinite loop, the `while` loops of a Code step share a time budget of 500 ms. To change it, set the environment variable `SMELTR_LOOP_BUDGET_MS`. All the records of a batch share the budget, and a batch has up to 4,000 records from the source. A large batch runs in parts, and each part gets the full budget. When the budget runs out, any running loop stops and marks each record whose condition is still true with a `LoopBudgetExceeded` exception."
     },
     {
       "form": "break;",
