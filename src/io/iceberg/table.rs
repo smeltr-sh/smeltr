@@ -46,7 +46,7 @@ use super::metadata::{
     ROW_LINEAGE_VERSION, Schema, Snapshot, SnapshotRef, TableMetadata, Transform, Type,
 };
 use super::puffin;
-use super::read::{Files, ReadFailure};
+use super::read::{Files, REQUESTS_AT_ONCE, ReadFailure};
 use super::schema::{NAME_MAPPING, name_mapping, parquet_annotations, table_schema, with_field_ids};
 use super::sort;
 use super::statistics;
@@ -57,7 +57,7 @@ use crate::core::column::DataType;
 use crate::heartbeat::TableKey;
 use crate::io::files::{
     Ask, CommitError, Committer, DataFile, FileConfig, FileDestination, Layout, ParquetFormat, Partition, Refused,
-    Reopen, Retry, Tables, Target, Writes, wait,
+    Reopen, Retry, Tables, Target, Writes, wait_each,
 };
 use crate::io::gzip::{Inflating, Wrap};
 use crate::io::objects::{self, Credentials, Location, Objects, RENEW_BEFORE, S3_SCHEMES, Signing, Store};
@@ -1852,20 +1852,26 @@ impl Fit {
         snapshot_id: i64,
         entries: &[DataFileEntry],
     ) -> Result<ManifestFile, String> {
+        let (listed, file) = self.manifest(spec, snapshot_id, entries)?;
+        self.put_each(&[file])?;
+        Ok(listed)
+    }
+
+    /// The list entry of a manifest of `entries`, partitioned by `spec`, and its file for [`Fit::put_each`] to write.
+    fn manifest(
+        &self,
+        spec: &PartitionSpec,
+        snapshot_id: i64,
+        entries: &[DataFileEntry],
+    ) -> Result<(ManifestFile, (String, PutPayload)), String> {
         let types = partition_types(spec, &self.schema, &self.metadata.schemas)?;
         let types: Vec<Primitive> = types.into_iter().map(|(ty, _)| ty).collect();
         let bytes = manifest::write_manifest(self.metadata.format_version, &self.schema, spec, &types, entries)?;
         let length = bytes.len() as u64;
         let name = format!("{}-m0.avro", objects::object_id());
-        self.put(&self.meta.key(&name), bytes)?;
-        Ok(manifest::summarize(
-            self.meta.uri(&name),
-            length,
-            &self.schema,
-            spec,
-            snapshot_id,
-            entries,
-        ))
+        let uri = self.meta.uri(&name);
+        let listed = manifest::summarize(uri, length, &self.schema, spec, snapshot_id, entries);
+        Ok((listed, (self.meta.key(&name), bytes.into())))
     }
 
     /// The parent's manifests as the new snapshot lists them: small ones merged once there are enough of them, each
@@ -1915,15 +1921,16 @@ impl Fit {
         Ok(carried)
     }
 
+    /// The table's partition spec `id`.
+    fn spec_by_id(&self, id: i32) -> Result<&PartitionSpec, String> {
+        (self.metadata.partition_specs.iter())
+            .find(|s| s.spec_id == id)
+            .ok_or_else(|| format!("the table has no partition spec {id}"))
+    }
+
     /// The manifests `group` names in `list`, rewritten as one.
     fn merge(&self, list: &[ManifestFile], group: &[usize], snapshot_id: i64) -> Result<ManifestFile, String> {
-        let spec_id = list[group[0]].partition_spec_id;
-        let spec = self
-            .metadata
-            .partition_specs
-            .iter()
-            .find(|s| s.spec_id == spec_id)
-            .ok_or_else(|| format!("the table has no partition spec {spec_id}"))?;
+        let spec = self.spec_by_id(list[group[0]].partition_spec_id)?;
         let (mut entries, mut held) = (Vec::new(), self.objects.memory.grant());
         let read = (self.files()).get_each(group.iter().map(|&i| list[i].manifest_path.as_str()), &mut held)?;
         for (bytes, &i) in read.into_iter().zip(group) {
@@ -1937,14 +1944,23 @@ impl Fit {
     }
 
     fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), String> {
-        let path = Path::parse(key).map_err(|e| format!("{key:?} is no path: {e}"))?;
-        wait(
-            &self.objects.runtime,
-            self.objects.stall_after,
-            self.objects.store.put(&path, PutPayload::from(bytes)),
-        )
-        .map(|_| ())
-        .map_err(|e| format!("writing {key}: {e}"))
+        self.put_each(&[(key.to_string(), bytes.into())])
+    }
+
+    /// Writes `files`, each a key and its bytes, up to [`REQUESTS_AT_ONCE`] at once.
+    fn put_each(&self, files: &[(String, PutPayload)]) -> Result<(), String> {
+        for files in files.chunks(REQUESTS_AT_ONCE) {
+            let puts = files.iter().map(|(key, bytes)| async move {
+                let path = Path::parse(key).map_err(|e| format!("{key:?} is no path: {e}"))?;
+                let put = self.objects.store.put(&path, bytes.clone()).await;
+                put.map_err(|e| e.to_string())
+            });
+            let written = wait_each(&self.objects.runtime, self.objects.stall_after, puts);
+            for ((key, _), written) in files.iter().zip(written) {
+                written.map_err(|e| format!("writing {key}: {e}"))?;
+            }
+        }
+        Ok(())
     }
 
     /// The table's files, to read.
