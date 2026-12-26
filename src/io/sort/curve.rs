@@ -41,8 +41,7 @@ const BITS: usize = 5;
 const RANGES: usize = 1 << BITS;
 
 /// How many values stand for a column's rows when its sketch makes ranges or is added at another weight. Each value
-/// stands for one part in this many of the rows. So a day's values stay in the table's spread only if the day brings
-/// more than half that share of its bytes.
+/// stands for one part in this many of the rows.
 const POINTS: usize = 4096;
 
 /// An estimate of the most memory that the sketch of one column uses: 700 values, the most that a sketch of the
@@ -62,7 +61,8 @@ const MOST_DRIFT: usize = 4;
 /// How many points a sketch may add to a range or leave out, by the library's estimate of its error: 1.33% of the rows.
 const SKETCH_ERROR: usize = POINTS / 75;
 
-/// A value of a sort column, as ranges and sketches have it. One column's points compare as its values do.
+/// A value of a sort column, as ranges and sketches have it. One column's points compare as its values do,
+/// except texts that differ only at the cut.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(untagged)]
 enum Point<'a> {
@@ -507,7 +507,10 @@ impl Day {
             return None;
         }
         let stored = stored.and_then(|stored| Property::read(stored, order));
-        let is_due = stored.as_ref().map_or(day.rows() >= FEWEST_ROWS, |_| daily);
+        let is_due = match stored {
+            Some(_) => daily,
+            None => day.rows() >= FEWEST_ROWS,
+        };
         if !is_due {
             return None;
         }
