@@ -76,7 +76,6 @@ pub struct MoveAnswer {
     pub(crate) rows: Vec<MoveRow>,
     /// Why the ticks cannot move as they are. Empty when they can.
     exceptions: Vec<String>,
-    #[serde(skip_serializing_if = "String::is_empty")]
     at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     commit: Option<String>,
