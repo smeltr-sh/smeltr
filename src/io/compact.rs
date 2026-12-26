@@ -2554,7 +2554,7 @@ mod tests {
         assert_eq!(alone.len(), 3);
         crate::resources::tests::free_a_core();
         assert!(merged() == alone);
-        assert!(!crate::resources::tests::core_is_free(), "the merge took the core");
+        assert!(crate::resources::tests::core_was_taken());
     }
 
     #[test]

@@ -1788,17 +1788,17 @@ compile_error!("smeltr runs on Linux and Windows, and has no resource sampler fo
 pub(crate) mod tests {
     use super::*;
 
-    /// Leaves one core free for whoever asks first in the next second.
+    /// Leaves one core free for whoever asks first. No reading ends until one takes it.
     pub(crate) fn free_a_core() {
         *CORES.lock() = Cores {
-            began: Some((Instant::now(), own_cpu_time())),
+            began: Some((Instant::now() + Duration::from_secs(3600), None)),
             last: STAYED,
         };
     }
 
-    /// Whether the core that [`free_a_core`] left free is still free.
-    pub(crate) fn core_is_free() -> bool {
-        matches!(CORES.lock().last, Spare::Core { .. })
+    /// Whether the core that [`free_a_core`] left free was taken.
+    pub(crate) fn core_was_taken() -> bool {
+        CORES.lock().began.is_none_or(|(began, _)| began <= Instant::now())
     }
 
     /// Asks `cores`, with a thread limit of 4, at a given time since `start` and with a given CPU time used, both in
