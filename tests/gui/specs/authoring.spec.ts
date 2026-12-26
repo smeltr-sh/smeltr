@@ -63,6 +63,7 @@ async function newDestination(page: Page, leader: Leader, kind: string): Promise
 /** Saves what the page is editing, and waits until nothing on it is unsaved. */
 async function saveAndWait(page: Page) {
   await page.getByRole('button', { name: 'Save', exact: true }).click();
+  // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
   await expect(page.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
 }
 
@@ -3823,9 +3824,7 @@ test('A8: a route sends its unparseable rows where the analyst says, and the pre
   await showExceptions(admin, admin.locator('.box.pipe'));
   await admin.getByRole('radio', { name: 'parse: deliver' }).click();
   await admin.getByRole('combobox', { name: 'parse: add destination' }).selectOption('es-dlq');
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.routes[0].exceptions).toEqual({
@@ -3926,9 +3925,7 @@ test('A9: a lookup table typed in by hand enriches the records of a pipeline tha
   await key.fill('key');
   await expect(admin.getByRole('combobox', { name: 'value type' })).toHaveValue('str');
   await expect(admin.getByRole('combobox', { name: 'key type' })).toHaveValue('variant');
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.lookupTables).toEqual([
@@ -4021,9 +4018,7 @@ test('A9: an uploaded CSV lookup table enriches the records of a pipeline that n
   await expect(admin.getByText('already committed to the branch')).toBeVisible();
   await admin.getByRole('tab', { name: 'Rows' }).click();
   await expect(admin.getByLabel('row 2 region')).toHaveValue('east');
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.lookupTables).toMatchObject([{ id: 'store-regions', type: 'csv' }]);
@@ -4365,9 +4360,7 @@ test('A10: an S3 source that lists its bucket is added from its form and saved a
   await dialog.getByRole('combobox', { name: /^read when/ }).selectOption('settled');
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.sources).toEqual([
@@ -4419,9 +4412,7 @@ test('A10: an Okta source is added from its form as a service app and saved as t
   await dialog.screenshot({ path: test.info().outputPath('okta-source-form.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.sources).toEqual([
@@ -4565,9 +4556,7 @@ test('A10: a Delta source fills its columns from the table and is saved as the l
     await dialog.getByRole('combobox', { name: /^rewritten files/ }).selectOption('skip');
     await add.click();
     await expect(dialog).toBeHidden();
-    await admin.getByRole('button', { name: 'Save', exact: true }).click();
-    // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
-    await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+    await saveAndWait(admin);
 
     const saved = await api.get(`/api/areas/shared${ON}`);
     expect(saved.config.sources).toEqual([
@@ -4633,9 +4622,7 @@ test('A10: an Iceberg source fills its columns from the table and is saved as th
     await dialog.getByRole('combobox', { name: /^rewritten files/ }).selectOption('skip');
     await dialog.getByRole('button', { name: 'Add', exact: true }).click();
     await expect(dialog).toBeHidden();
-    await admin.getByRole('button', { name: 'Save', exact: true }).click();
-    // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
-    await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+    await saveAndWait(admin);
 
     const saved = await api.get(`/api/areas/shared${ON}`);
     expect(saved.config.sources).toEqual([
@@ -5137,9 +5124,7 @@ test('A10: an SFTP destination is added from its form and saved as the leader ac
   await dialog.getByRole('textbox', { name: /^directory/ }).fill('/upload');
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.destinations).toEqual([
@@ -5421,9 +5406,7 @@ test('A10: a Delta destination is added from its form and saved as the leader ac
   await about.click();
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   // A switch left on stays out of the file; one turned off is named.
   const saved = await api.get(`/api/areas/shared${ON}`);
@@ -5536,9 +5519,7 @@ test('A10: a Unity Catalog Delta destination is added from its form and saved as
   await dialog.screenshot({ path: test.info().outputPath('delta-unity-catalog-form.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.destinations).toEqual([
@@ -5672,9 +5653,7 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
   await expect(maintain).toBeChecked();
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.destinations).toEqual([
@@ -5729,9 +5708,7 @@ test('A10: an Event Hubs destination is added from its form and saved as the lea
   await dialog.screenshot({ path: test.info().outputPath('event-hubs-destination-form.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.destinations).toEqual([
@@ -5876,9 +5853,7 @@ test('A10: an HTTP destination is added from its form, its secret header as a cr
   await pick(dialog.getByRole('combobox', { name: /source$/ }).last(), 'intake-token');
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.destinations).toEqual([
@@ -6348,9 +6323,7 @@ test('A10: an S3 destination writes unmodified source bytes, which an S3 source 
   await dialog.screenshot({ path: test.info().outputPath('destination-source-bytes.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
 
   await goto(admin, leader, '#/build/sources');
   await expect(admin.getByRole('heading', { name: 'Routes' })).toBeVisible();
