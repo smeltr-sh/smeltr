@@ -759,9 +759,9 @@ impl Rewrite<'_> {
     /// what the table's format adds for a file written. A file ends once it reaches twice the target size. Merged
     /// inputs make the files of one cluster, all of one size, as near to the target as an even split gives. Inputs read
     /// one after another make one file, or several when it would pass that limit. When the writer sorts its rows, they
-    /// make a file for each row group, so that each is sorted as a whole. Those that are full are finished on other threads
-    /// while cores and memory are free for them. Err when an input cannot be read or conformed, or a file cannot be
-    /// written.
+    /// make a file for each row group, so that each is sorted as a whole. Those that are full are finished on other
+    /// threads while cores and memory are free for them. Err when an input cannot be read or conformed, or a file
+    /// cannot be written.
     pub(crate) fn write<A, K: Fn(&RecordBatch) -> Result<Option<BooleanArray>, String>>(
         &self,
         mut inputs: impl ExactSizeIterator<Item = Result<Cluster<(Input, K)>, String>>,
@@ -857,8 +857,9 @@ impl Rewrite<'_> {
             }
             None => {
                 let mut read = 0;
-                for cluster in inputs {
-                    for (input, kept) in cluster? {
+                // Every input's deletes are read before any file being finished holds memory that reading them could need.
+                for cluster in inputs.collect::<Result<Vec<_>, _>>()? {
+                    for (input, kept) in cluster {
                         let mut held = self.objects.memory.grant();
                         let hold = |bytes| files.borrow_mut().resize(&mut held, bytes);
                         self.reading(&input, &kept, table::ROWS_PER_BATCH)
@@ -2325,7 +2326,7 @@ mod tests {
         let schema = Arc::new(ArrowSchema::new(vec![Field::new("v", Arrow::Binary, false)]));
         let order = crate::io::sort::tests::ascending(1, &["v"]);
         // The bytes of each file written, and the most files that were uploading at once.
-        let sorted = |inputs: &[&[u8]], bank: usize, stall_after| {
+        let sorted = |inputs: &[&[u8]], deletes: usize, bank: usize, stall_after| {
             let mut store = FakeStore::default();
             store.part_takes = PART_TAKES;
             let store = Arc::new(store);
@@ -2362,7 +2363,12 @@ mod tests {
             };
             let codec = &crate::io::settings::Compression::None.into();
             let writer = || FileWriter::of_table(schema.clone(), codec, &[], None, row_groups);
-            let written = rewrite.write(all(&inputs), writer, Ok)?;
+            // Reading an input's deletes takes `deletes` bytes while it runs.
+            let read = all(&inputs).map(|input| {
+                objects.memory.grant().resize(deletes)?;
+                input
+            });
+            let written = rewrite.write(read, writer, Ok)?;
             assert_eq!(objects.memory.held(), 0);
             let mut files: Vec<bytes::Bytes> = (written.files.iter())
                 .map(|file| bytes_of(&objects, &file.key))
@@ -2373,28 +2379,33 @@ mod tests {
         };
         let patient = 20 * PART_TAKES;
         let even: Vec<&[u8]> = random[..2 * FILE + (1 << 20)].chunks(FILE).collect();
-        let (alone, at_once) = sorted(&even, 1 << 30, patient).unwrap();
+        let (alone, at_once) = sorted(&even, 0, 1 << 30, patient).unwrap();
         assert_eq!((alone.len(), at_once), (3, 1));
 
         crate::resources::tests::free_a_core();
-        let (beside, at_once) = sorted(&even, 1 << 30, patient).unwrap();
+        let (beside, at_once) = sorted(&even, 0, 1 << 30, patient).unwrap();
         assert!(beside == alone);
         assert_eq!(at_once, 2);
 
         crate::resources::tests::free_a_core();
-        let (short, at_once) = sorted(&even, 5 * FILE, patient).unwrap();
+        let (short, at_once) = sorted(&even, 0, 5 * FILE, patient).unwrap();
         assert!(short == alone);
         assert_eq!(at_once, 1, "no memory was free for a second file");
+
+        // An input's deletes fit beside one file, and not beside two.
+        crate::resources::tests::free_a_core();
+        let (deleting, _) = sorted(&even, 6 * FILE, 9 * FILE, patient).unwrap();
+        assert!(deleting == alone);
 
         // Its second input needs the memory that the first file holds until it is finished.
         let (first, larger) = random.split_at(FILE);
         crate::resources::tests::free_a_core();
-        let (waited, _) = sorted(&[first, larger], 16 * FILE, patient).unwrap();
+        let (waited, _) = sorted(&[first, larger], 0, 16 * FILE, patient).unwrap();
         assert_eq!(waited.len(), 2);
 
         // Its one file is finished on the other thread.
         crate::resources::tests::free_a_core();
-        let failed = sorted(&[first], 1 << 30, PART_TAKES / 2).unwrap_err();
+        let failed = sorted(&[first], 0, 1 << 30, PART_TAKES / 2).unwrap_err();
         assert!(failed.contains("uploading t/"), "{failed}");
     }
 
