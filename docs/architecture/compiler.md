@@ -88,7 +88,7 @@ with no flag beside it.
 
 Resolution walks the tree: `a.b.c` is the leaf `c` under the object `a.b`.
 
-- A read of a name nothing bound is a compile error, wherever it appears.
+- A read of an unbound name is a compile error wherever it appears.
 - A write under a scalar or a variant is a compile error.
 - A path or a literal key past an open object's fields reads a variant out of
   its unclaimed fields. A closed object refuses it.
@@ -123,9 +123,9 @@ A key only the record knows is a path too.
 ## One plan per source metadata and pipeline
 
 A plan is compiled once per distinct pair of source metadata and pipeline. A
-pipeline two Kafka sources route to compiles once. One that two source kinds
-route to compiles once for each, because the names in scope differ. Those
-names are:
+pipeline that two Kafka sources route to compiles once. One that two source
+kinds route to compiles once for each, because the names in scope differ.
+Those names are:
 
 - the record's fields the source declares: `_raw` for a byte source that
   decodes, and none for one whose `encoding` is `none`;
@@ -183,7 +183,7 @@ The editor formats a code field when it is left.
 
 The [config plane](config-plane.md) hands the compiler a resolved topology with
 pipeline calls already inlined. The [language](language.md) says what each
-statement means. The compiler hands the [runtime stages](runtime-stages.md)
-one plan per source metadata and pipeline, its row barriers named and its name
-tree with it. The leader runs the same compiler over a branch to preview and to
-test.
+statement means. The compiler passes the [runtime stages](runtime-stages.md)
+one plan per source metadata and pipeline, complete with named row barriers
+and its name tree. The leader runs the same compiler over a branch to preview
+and to test.
