@@ -24,8 +24,8 @@ use smeltr::plan::fields::SourceMeta;
 
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::port;
-use crate::harness::real_sender::{self, Launch, Panics, RealSender};
-use crate::harness::receiver::{self, Answer, Pki, Presents, Request, Tls};
+use crate::harness::real_sender::{self, Launch, RealSender};
+use crate::harness::receiver::{self, Answer, Panics, Pki, Presents, Request, Tls};
 use crate::harness::wait_for;
 
 /// One receiver's settings, as an operator could save them.

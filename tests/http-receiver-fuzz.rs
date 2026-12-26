@@ -24,8 +24,8 @@ use smeltr::plan::fields::SourceMeta;
 use crate::harness::check_decoded;
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::port;
-use crate::harness::real_sender::{self, Launch, Panics, RealSender};
-use crate::harness::receiver::{self, Answer, Pki, Presents, Request, Tls};
+use crate::harness::real_sender::{self, Launch, RealSender};
+use crate::harness::receiver::{self, Answer, Panics, Pki, Presents, Request, Tls};
 
 /// One receiver's settings, as an operator could save them.
 struct Settings {
@@ -589,20 +589,6 @@ fn exchange(at: SocketAddr, tls: Tls, pki: &Pki, sent: &Sent) -> Answer {
     receiver::exchange(at, tls, pki, &request)
 }
 
-/// The records' bytes, or why one is not filed as from `remote`, by an HTTP receiver.
-fn read_back(records: &[SourceRecord], remote: &str) -> Result<Vec<Vec<u8>>, String> {
-    let objects = SourceMeta::HTTP_RECEIVER.objects(records, Some("http"));
-    (records.iter().zip(objects))
-        .map(|(r, object)| {
-            let text = |key: &str| object.get(key).and_then(Value::as_str).map(str::to_string);
-            if text("remote").as_deref() != Some(remote) || text("type").as_deref() != Some("httpReceiver") {
-                return Err(format!("a record filed as from another: {object:?}"));
-            }
-            Ok(r.bytes().unwrap().to_vec())
-        })
-        .collect()
-}
-
 /// Why `answer` is not what `sent` expected of a receiver under `settings`, or `Ok`.
 fn check_answer(sent: &Sent, answer: &Answer, settings: &Settings) -> Result<(), String> {
     let wanted = match &sent.expected {
@@ -713,7 +699,7 @@ fn every_setting_answers_random_requests_and_cuts_their_records() {
         let answers =
             receiver::take_while_sending(&mut source, sender, after_delivery, Duration::from_secs(60), |batch| {
                 check_decoded(batch, &meta, settings.encoding)?;
-                records.extend(read_back(batch, &remote)?);
+                records.extend(receiver::read_back(batch, &remote)?);
                 Ok(())
             })?;
 
@@ -892,7 +878,7 @@ fn live_fluent_bit_delivers_every_line_once_under_random_configurations() {
         let read = |batch: &[SourceRecord]| {
             check_decoded(batch, &meta, settings.encoding)?;
             let mut lines = Vec::new();
-            for record in read_back(batch, &remote)? {
+            for record in receiver::read_back(batch, &remote)? {
                 lines.extend(lines_of(&record)?);
             }
             Ok(lines)

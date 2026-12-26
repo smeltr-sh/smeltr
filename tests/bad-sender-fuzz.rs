@@ -14,7 +14,6 @@ use smeltr::core::time::now_millis;
 use smeltr::sync::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use smeltr::io::SourceRecord;
@@ -24,10 +23,9 @@ use smeltr::io::settings::{
 };
 use smeltr::plan::fields::{Signal, SourceMeta};
 
-use crate::harness::docker::Hook;
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::port;
-use crate::harness::receiver::{self, Pki, Presents, Tls};
+use crate::harness::receiver::{self, Panics, Pki, Presents, Tls};
 use crate::harness::sender::{self, Connection, End, Holds, Speaks};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -436,14 +434,7 @@ fn options() -> impl Iterator<Item = String> {
 /// afterwards.
 #[test]
 fn misbehaving_senders_never_get_a_record_invented_lost_or_taken_twice() {
-    let panicked = std::sync::Arc::new(AtomicBool::new(false));
-    let seen = panicked.clone();
-    let _hook = Hook::set(Box::new(move |info| {
-        if std::thread::current().name() == Some("smeltr-receiver") {
-            seen.store(true, Ordering::Relaxed);
-        }
-        eprintln!("{info}");
-    }));
+    let panics = Panics::watch();
     crate::certs::install_provider();
     let pki = Pki::new();
     let ipv6 = receiver::ipv6();
@@ -498,10 +489,7 @@ fn misbehaving_senders_never_get_a_record_invented_lost_or_taken_twice() {
         receiver::receiver_of(&mut config).connections = limits;
         let mut source = crate::harness::opened(config, &secrets);
         let opening = kind.opening(token);
-        let trusted = match tls {
-            Tls::None => Speaks::Plain,
-            _ => Speaks::Tls(Presents::Trusted),
-        };
+        let trusted = Speaks::over(tls, Presents::Trusted);
 
         // The connections held open first: those filling the receiver, else idle, stalled in a handshake or partway
         // through a message.
@@ -707,10 +695,7 @@ fn misbehaving_senders_never_get_a_record_invented_lost_or_taken_twice() {
         let check = |batch: &[SourceRecord], fates: &HashMap<String, Fate>, seen: &mut HashSet<String>| {
             taken(kind, batch, fates, &unfinished, seen)
                 .map_err(|why| format!("{what}\n{why}"))
-                .and_then(|()| match panicked.load(Ordering::Relaxed) {
-                    true => Err(format!("{what}\nthe receiver panicked")),
-                    false => Ok(()),
-                })
+                .and_then(|()| panics.none().map_err(|why| format!("{what}\n{why}")))
         };
         let drained = std::thread::scope(|scope| {
             let senders: Vec<_> = (planned.iter().zip(&sent))

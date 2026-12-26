@@ -1,12 +1,13 @@
 //! What the receiver fuzzers share: how a receiver listens and under what TLS, the authorities and certificates every
 //! receiver and sender here is under, the receiver built as a source, one HTTP request to it as a client of each kind,
-//! and the commit of what it took, alone or as it drains the source.
+//! the commit of what it took, alone or as it drains the source, and the watch for a panic on its threads.
 //!
 //! Each fuzzer keeps its settings beyond these, its requests, its checks and its live half.
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -17,6 +18,7 @@ use smeltr::io::{Source, SourceRecord};
 use smeltr::plan::fields::SourceMeta;
 
 use crate::certs::{self, Authority, Issued};
+use crate::harness::docker::Hook;
 use crate::harness::fake::{Batches, poll};
 use crate::harness::fuzz::Rng;
 
@@ -447,14 +449,48 @@ pub fn undecoded(source: &mut Box<dyn Source>, meta: &SourceMeta) -> String {
     why.flatten().expect("a request that does not decode")
 }
 
-/// The bytes of the records a socket receiver reading `format` took, or an error naming the first not recorded as sent
-/// from `remote`.
-pub fn read_back(records: &[SourceRecord], format: &str, remote: &str) -> Result<Vec<Vec<u8>>, String> {
-    let objects = SourceMeta::SOCKET_RECEIVER.objects(records, Some(format));
+/// Whether a receiver has panicked. A panic on a receiver's threads drops a connection and fails no test by itself.
+pub struct Panics {
+    seen: Arc<AtomicBool>,
+    _hook: Hook,
+}
+
+impl Panics {
+    /// Watches every receiver in this process until dropped.
+    pub fn watch() -> Panics {
+        let seen = Arc::new(AtomicBool::new(false));
+        let panicked = seen.clone();
+        let hook = Hook::set(Box::new(move |info| {
+            if std::thread::current().name() == Some("smeltr-receiver") {
+                panicked.store(true, Ordering::Relaxed);
+            }
+            eprintln!("{info}");
+        }));
+        Panics { seen, _hook: hook }
+    }
+
+    /// Forgets the panics so far, so the next is the next seed's.
+    pub fn forget(&self) {
+        self.seen.store(false, Ordering::Relaxed);
+    }
+
+    /// `Err` once a receiver has panicked.
+    pub fn none(&self) -> Result<(), String> {
+        match self.seen.load(Ordering::Relaxed) {
+            true => Err("the receiver panicked".to_string()),
+            false => Ok(()),
+        }
+    }
+}
+
+/// The bytes of the records a socket or HTTP receiver took, or an error naming the first not recorded as sent from
+/// `remote`.
+pub fn read_back(records: &[SourceRecord], remote: &str) -> Result<Vec<Vec<u8>>, String> {
+    // An HTTP receiver's records have the same `__source` fields.
+    let objects = SourceMeta::SOCKET_RECEIVER.objects(records, None);
     (records.iter().zip(objects))
         .map(|(r, object)| {
-            let text = |key: &str| object.get(key).and_then(Value::as_str).map(str::to_string);
-            if text("remote").as_deref() != Some(remote) || text("type").as_deref() != Some("socketReceiver") {
+            if object.get("remote").and_then(Value::as_str) != Some(remote) {
                 return Err(format!("a record filed as from another: {object:?}"));
             }
             Ok(r.bytes().unwrap().to_vec())

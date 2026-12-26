@@ -24,11 +24,11 @@ use smeltr::io::settings::{ConnectionLimits, Receiver};
 use smeltr::io::{Source, SourceRecord};
 use smeltr::plan::fields::{Signal, SourceMeta};
 
-use crate::harness::docker::{Container, Hook, Scratch, container_logs, share};
+use crate::harness::docker::{Container, Scratch, container_logs, share};
 use crate::harness::fake;
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::port;
-use crate::harness::receiver::{self, Pki, Presents, Tls, commit};
+use crate::harness::receiver::{self, Panics, Pki, Presents, Tls, commit};
 
 const SIGNALS: [Signal; 3] = [Signal::Logs, Signal::Metrics, Signal::Traces];
 
@@ -3235,16 +3235,7 @@ fn live_collectors_deliver_random_exports_under_random_configurations() {
     let Some(collector) = crate::live::otel_collector(TEST) else {
         return;
     };
-    // The receiver's handlers run on its runtime's threads, where a panic drops a connection and fails no test by
-    // itself.
-    let panicked = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let seen = panicked.clone();
-    let _hook = Hook::set(Box::new(move |info| {
-        if std::thread::current().name() == Some("smeltr-receiver") {
-            seen.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        eprintln!("{info}");
-    }));
+    let panics = Panics::watch();
     crate::certs::install_provider();
     let pki = Pki::new();
     let mut cov = Coverage::new(
@@ -3259,7 +3250,7 @@ fn live_collectors_deliver_random_exports_under_random_configurations() {
     );
 
     fuzz::run(1..25, |seed| {
-        panicked.store(false, std::sync::atomic::Ordering::Relaxed);
+        panics.forget();
         let mut g = Gen {
             rng: Rng::seeded(seed),
             labels: Vec::new(),
@@ -3409,9 +3400,7 @@ fn live_collectors_deliver_random_exports_under_random_configurations() {
             poll(&mut sources);
         }
         sent.map_err(|why| format!("{what}: {why}\n{}", container_logs(&container.0)))?;
-        if panicked.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(format!("{what}: the receiver panicked"));
-        }
+        panics.none().map_err(|why| format!("{what}: {why}"))?;
 
         let remote = settings.connect.ip().to_string();
         for (signal, took) in &took {
