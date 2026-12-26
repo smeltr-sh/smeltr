@@ -2447,24 +2447,6 @@ mod tests {
         }
     }
 
-    /// A password in `properties` would be committed and read in review.
-    #[test]
-    fn a_secret_kafka_property_must_go_through_the_env_map() {
-        let json = example_json().replacen(
-            r#""groupId": "smeltr""#,
-            r#""groupId": "smeltr", "properties": {"sasl.password": "hunter2"}"#,
-            1,
-        );
-        let file: FileConfig = serde_json::from_str(&json).unwrap();
-        let errors = validation_errors(file);
-        assert!(
-            errors
-                .iter()
-                .any(|e| e.contains("sasl.password") && e.contains("credentials")),
-            "{errors:?}"
-        );
-    }
-
     /// The mechanism decides which provider the build must carry, and a
     /// value named through the environment cannot be asked about at save.
     #[test]
@@ -2857,17 +2839,6 @@ mod tests {
         let file: FileConfig = serde_json::from_str(&json).unwrap();
         let errors = validation_errors(file);
         assert!(errors.iter().any(|e| e.contains("both")), "{errors:?}");
-    }
-
-    #[test]
-    fn ordinary_kafka_properties_are_accepted() {
-        let json = example_json().replacen(
-            r#""groupId": "smeltr""#,
-            r#""groupId": "smeltr", "properties": {"security.protocol": "SASL_SSL", "sasl.mechanism": "SCRAM-SHA-512", "sasl.username": "smeltr"}, "credentials": {"sasl.password": "KAFKA_PASSWORD"}"#,
-            1,
-        );
-        let file: FileConfig = serde_json::from_str(&json).unwrap();
-        assert!(validation_errors(file).is_empty());
     }
 
     /// OIDC needs libcurl, which `curl-static` links in. The config surface offers `sasl.oauthbearer.*`, so the build

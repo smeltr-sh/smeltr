@@ -385,7 +385,10 @@ pub(crate) fn in_file(
     let by = match by_id {
         true => By::ColumnId {
             initial,
+            // `_change_type` is in the change data feed's files and may be in data files. It is never in the table's
+            // schema.
             unmapped: (MATERIALIZED.iter().filter_map(|key| metadata.property(key)))
+                .chain(["_change_type"])
                 .map(str::to_string)
                 .collect(),
         },

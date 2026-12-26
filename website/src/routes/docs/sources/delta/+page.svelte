@@ -36,13 +36,18 @@
   <h2 id="before-you-start">Check the table and its permissions</h2>
   <p>
     <strong>Keep the table's history longer than the source could be stopped.</strong> The source cannot
-    continue if the table deletes a commit or a data file that the source has not read yet. Check these
-    two table properties:
+    continue if the table deletes a commit, a data file or a change data file that the source has not
+    read yet. Check these two table properties:
   </p>
   <ul>
     <li><code>delta.logRetentionDuration</code> for commits</li>
-    <li><code>delta.deletedFileRetentionDuration</code> for data files</li>
+    <li><code>delta.deletedFileRetentionDuration</code> for data files and change data files</li>
   </ul>
+  <p>
+    If you set <code>start</code> to a time earlier than
+    <code>delta.logRetentionDuration</code>, the source can read every row in the table instead of
+    only the rows committed since that time.
+  </p>
   <p>
     See Delta Lake's <a href="https://docs.delta.io/table-properties/">table properties</a>.
   </p>
@@ -243,20 +248,24 @@
   </ul>
   <p>
     A commit can change or delete rows by rewriting the files that hold them. The new files then
-    also hold rows the commit did not change. Row tracking decides what the source sends of these
-    files:
+    also hold rows the commit did not change. The source sends only the rows the commit changed or
+    added if either of these is true:
   </p>
   <ul>
-    <li>With row tracking on, the source sends only the rows the commit changed or added.</li>
-    <li>
-      With row tracking off, <code>rewrittenFiles</code> decides. <code>read</code> can send
-      unchanged rows again. <code>skip</code> can miss changed or added rows.
-    </li>
+    <li>Row tracking is on for the table.</li>
+    <li>The commit has change data files.</li>
   </ul>
   <p>
-    To avoid both duplicates and missed rows, turn on
-    <a href="https://docs.delta.io/latest/delta-row-tracking.html">row tracking</a> for a table whose
-    rows change.
+    Otherwise, <code>rewrittenFiles</code> decides. <code>read</code> can send unchanged rows again.
+    <code>skip</code> can miss changed or added rows.
+  </p>
+  <p>
+    To avoid both duplicates and missed rows, turn on <a
+      href="https://docs.delta.io/latest/delta-row-tracking.html">row tracking</a
+    >
+    for a table whose rows change. The
+    <a href="https://docs.delta.io/delta-change-data-feed/">change data feed</a>
+    also does this, but only if <code>rewrittenFiles</code> is <code>read</code>.
   </p>
   <p>Rows can arrive in a different order than they were committed.</p>
 

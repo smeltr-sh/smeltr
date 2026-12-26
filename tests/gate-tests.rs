@@ -555,16 +555,37 @@ fn a_login_from_another_origin_is_refused() {
 
 /// A form can be posted cross-site and carries no JSON content type, so requiring one closes that door too.
 #[test]
-fn a_login_that_is_not_json_is_refused() {
+fn a_request_with_a_password_that_is_not_json_is_refused() {
     let leader = start("login-form");
-    let status = status_of(
+    let form = status_of(
         ureq::post(format!("{}/api/auth/login", leader.base))
             .header("origin", &leader.origin)
             .header("content-type", "application/x-www-form-urlencoded")
             .send("username=admin&password=whatever"),
         "login",
     );
-    assert_eq!(status, 403);
+    assert_eq!(form, 415);
+
+    let cut_short = status_of(
+        ureq::post(format!("{}/api/auth/login", leader.base))
+            .header("origin", &leader.origin)
+            .header("content-type", "application/json")
+            .send(r#"{"username": "admin", "#),
+        "login",
+    );
+    assert_eq!(cut_short, 400);
+
+    let first = leader.sign_in("admin", &leader.password);
+    let change = status_of(
+        ureq::put(format!("{}/api/auth/password", leader.base))
+            .header("origin", &leader.origin)
+            .header("cookie", &first.cookie)
+            .header("x-smeltr-csrf", &first.csrf)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .send("newPassword=whatever"),
+        "password",
+    );
+    assert_eq!(change, 415);
 }
 
 /// One answer for a wrong password and an account that does not exist.
@@ -2918,8 +2939,8 @@ impl Contract {
         let content = "content/application~1json/schema";
         let takes = (body.as_ref()).map(|body| self.fits(&format!("{operation}/requestBody/{content}"), body));
         let (status, answer) = with_headers(leader, headers, method, path, body);
-        let refused = if status == 200 { "200" } else { "default" };
-        if let Err(why) = self.fits(&format!("{operation}/responses/{refused}/{content}"), &answer) {
+        let outcome = if (200..300).contains(&status) { "2XX" } else { "default" };
+        if let Err(why) = self.fits(&format!("{operation}/responses/{outcome}/{content}"), &answer) {
             panic!("{method} {path} answered {status} {answer}, which is not what the document says: {why}");
         }
         if let Some(takes) = takes {
@@ -3046,7 +3067,7 @@ fn the_openapi_file_is_what_a_leader_answers() {
     for (route, methods) in contract.document["paths"].as_object().unwrap() {
         for (method, operation) in methods.as_object().unwrap() {
             let place = format!("/paths/{}/{method}", route.replace('/', "~1"));
-            let answer = &operation["responses"]["200"]["content"];
+            let answer = &operation["responses"]["2XX"]["content"];
             if contract.called.contains(&place) || answer["application/json"].is_null() {
                 continue;
             }
@@ -3055,7 +3076,7 @@ fn the_openapi_file_is_what_a_leader_answers() {
             let by_hand = reference_operation(&method.to_uppercase(), route);
             let example = examples.get(&name).unwrap_or(&by_hand["result"]);
             let fits = contract.fits(
-                &format!("{place}/responses/200/content/application~1json/schema"),
+                &format!("{place}/responses/2XX/content/application~1json/schema"),
                 example,
             );
             assert_eq!(fits, Ok(()), "{name}: {example}");
@@ -3111,7 +3132,12 @@ fn a_request_with_an_unknown_field_is_refused() {
             object["notAField"] = true.into();
             let path = route.replace("{area}", "default").replace(['{', '}'], "");
             let path = format!("{path}?{}", operation["query"].as_str().unwrap_or_default());
-            let (status, answer) = with_key(&leader, &key, &method, &path, Some(body));
+            let (status, answer) = match route.as_str() {
+                // A key cannot send these two.
+                "/api/auth/login" => leader.post_as(&op, &path, body),
+                "/api/auth/password" => leader.put_as(&op, &path, body),
+                _ => with_key(&leader, &key, &method, &path, Some(body)),
+            };
             if status != 422 || !refused(&answer["errors"][0]["message"]) {
                 taken_anyway.push(format!("{method} {route}: {status} {}", answer["errors"]));
             }
@@ -3668,6 +3694,18 @@ fn a_local_account_that_holds_no_area_has_no_session() {
     // The reason is for whoever knows the password.
     let (status, body) = sign_in("not the password at all");
     assert_eq!(status, 401, "{body}");
+    // The log tells an administrator which was which.
+    let refused = leader.logged(&op.session, "accounts", "sign_in_refused", |lines| lines.len() == 2);
+    for reason in [
+        "no role gives access to any area",
+        "no enabled account has this username and password",
+    ] {
+        assert_eq!(
+            refused.iter().filter(|line| line["reason"] == reason).count(),
+            1,
+            "{refused:?}"
+        );
+    }
 
     given(serde_json::json!(["administrator"]));
     assert_eq!(sign_in(CHOSEN_PASSWORD).0, 200);

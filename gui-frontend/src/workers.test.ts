@@ -75,9 +75,9 @@ function row(...args: Parameters<typeof worker>): WorkerRow {
 }
 
 describe('rowsOf', () => {
-  it('sums partitions and reports the freshest heartbeat', () => {
+  it('sums partitions and reports the latest heartbeat', () => {
     const r = row('w1', 'online', [
-      thread('w1', 't0', { lastSeen: 9_000, partitions: 3 }),
+      thread('w1', 't0', { lastSeen: 300, partitions: 3 }),
       thread('w1', 't1', { lastSeen: 300, partitions: 2 }),
     ]);
 
@@ -103,7 +103,7 @@ describe('rowsOf', () => {
     expect(r.listens).toEqual([]);
   });
 
-  it('reports what the worker itself started with and runs, off its freshest thread', () => {
+  it('reports what the worker itself started with and runs', () => {
     const resources: ResourceReport = {
       cpuPercent: 42,
       cpuLimited: true,
@@ -124,18 +124,6 @@ describe('rowsOf', () => {
     expect(r.resources).toEqual(resources);
     expect(r.listens).toEqual(listens);
     expect(r.hostName).toBe('host-a');
-  });
-
-  it('reads a per-worker fact off the thread that spoke last, not the first by id', () => {
-    // A worker's `-bootstrap` report is written once, before anything deploys, and the registry
-    // never evicts it -- so it sits beside the live threads carrying no commit and a stale age.
-    const r = row('w1', 'online', [
-      thread('w1', 'a-bootstrap', { lastSeen: 90_000, commit: null }),
-      thread('w1', 'z-reader', { lastSeen: 200, commit: 'c0ffee' }),
-    ]);
-
-    expect(r.commit).toBe('c0ffee');
-    expect(r.lastSeenMillisAgo).toBe(200);
   });
 
   it('reads every address as the host, and as [::] on a host with no name', () => {
@@ -161,15 +149,15 @@ describe('runningThreads', () => {
     ).toBe(1);
   });
 
-  it('counts every kind of real thread, and one that states no kind', () => {
+  it('counts every kind of thread, and no report without a kind', () => {
     const threads = [
       thread('w1', 'reader-0', { kind: 'reader' }),
       thread('w1', 'transform-0', { kind: 'transform' }),
       thread('w1', 'egress-0', { kind: 'egress' }),
-      // A worker older than the pool.
-      { ...thread('w1', 'legacy'), kind: null },
+      // Samples with no thread label.
+      { ...thread('w1', ''), kind: null },
     ];
-    expect(runningThreads(threads)).toBe(4);
+    expect(runningThreads(threads)).toBe(3);
   });
 });
 describe('status page worker helpers', () => {

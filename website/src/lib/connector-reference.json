@@ -3733,7 +3733,7 @@
             "type": "string",
             "default": "read",
             "examples": ["skip"],
-            "what": "What the source sends when a commit rewrites a file. The new file can hold rows the commit changed or added, and rows it did not. Applies only when row tracking is off for the table. When row tracking is on, the source sends only the rows the commit changed or added.",
+            "what": "What the source sends when a commit rewrites a file. The new file can hold rows the commit changed or added, and rows it did not. Applies only when row tracking is off for the table and the commit has no change data files. When row tracking is on or the commit has change data files, the source sends only the rows the commit changed or added.",
             "values": [
               {
                 "value": "read",

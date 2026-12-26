@@ -494,6 +494,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_api_reference_gives_the_shortest_password() {
+        let reference = include_str!("../../website/src/lib/openapi.json");
+        assert!(reference.contains(&format!("must have at least {MIN_PASSWORD_LEN} characters")));
+    }
+
+    #[test]
     fn a_save_names_the_fields_that_moved_in_order_or_nothing() {
         assert_eq!(changed(&[(false, "issuer"), (false, "client id")]), "nothing");
         assert_eq!(changed(&[]), "nothing");

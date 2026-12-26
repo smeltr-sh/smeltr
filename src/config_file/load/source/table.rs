@@ -106,7 +106,8 @@ pub struct TableSourceDto<T> {
     /// Where it starts the first time it runs, a time being when rows were committed to the table.
     #[serde(default, skip_serializing_if = "StartPositionDto::is_default")]
     start: StartPositionDto,
-    /// What it sends of a commit that replaces files, when the table does not track rows.
+    /// What it sends of a commit that replaces files, when neither row tracking nor change data files
+    /// tell which rows changed.
     #[serde(default, skip_serializing_if = "RewrittenFilesDto::is_default")]
     rewritten_files: RewrittenFilesDto,
     /// Seconds from the start of one look for new commits to the start of the next.

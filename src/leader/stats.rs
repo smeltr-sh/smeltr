@@ -22,7 +22,7 @@ use serde::Serialize;
 
 use crate::config_file::LoadedSystem;
 use crate::core::id::{ById, FunctionId, SourceId};
-use crate::heartbeat::{MetricSampleDto, MetricValueDto};
+use crate::heartbeat::{MetricSampleDto, MetricValueDto, ThreadKind};
 use crate::plan::config::{FunctionKind, Step};
 
 use super::envelope::{Envelope, Refusal};
@@ -311,7 +311,7 @@ impl Stats {
             destination: None,
             warnings: Vec::new(),
         };
-        let Refusal { status, errors } = refusal.into();
+        let Refusal { status, errors, .. } = refusal.into();
         Envelope::with(empty, status, errors)
     }
 }
@@ -584,39 +584,22 @@ fn freshest_gauge(group: &str, id: &str, live: &Live<'_>, metric: &str) -> Optio
 /// Off the live snapshot rather than the series, for the reason [`Live`] gives. A worker quiet for longer than
 /// [`stale_after_ms`] keeps its last known fill, marked stale and sorted after every fresh one, so it can never stand
 /// in for a queue that is still filling.
-///
-/// One row per worker. A worker runs one egress thread per destination, so a second report naming the same pair is a
-/// thread the leader has not yet forgotten; the freshest wins, since it is the one describing what is running.
 pub(super) fn queue_fills(group: &str, id: &str, live: &Live<'_>) -> Vec<QueueFill> {
     let stale_after = stale_after_ms(live.heartbeat_interval);
-    let mut freshest: Vec<(u64, QueueFill)> = Vec::new();
-    for thread in live.snapshot {
-        if thread.report.group_id != group {
-            continue;
-        }
-        let (Some(bytes), Some(budget)) = (
-            gauge(&thread.report.metrics, DESTINATION_QUEUE_BYTES_METRIC, id),
-            gauge(&thread.report.metrics, DESTINATION_QUEUE_BUDGET_METRIC, id),
-        ) else {
-            continue;
-        };
-        let fill = QueueFill {
-            worker: thread.worker_id.clone(),
-            bytes,
-            budget,
-            stale: thread.last_seen_millis_ago as i64 > stale_after,
-        };
-        match freshest.iter_mut().find(|(_, held)| held.worker == fill.worker) {
-            Some((seen_ago, held)) if thread.last_seen_millis_ago < *seen_ago => {
-                *seen_ago = thread.last_seen_millis_ago;
-                *held = fill;
-            }
-            Some(_) => {}
-            None => freshest.push((thread.last_seen_millis_ago, fill)),
-        }
-    }
-
-    let mut out: Vec<QueueFill> = freshest.into_iter().map(|(_, fill)| fill).collect();
+    let mut out: Vec<QueueFill> = live
+        .snapshot
+        .iter()
+        // A thread a deployment removed can ride one more heartbeat with its last gauges, and states no kind there.
+        .filter(|thread| thread.report.group_id == group && thread.report.kind == Some(ThreadKind::Egress))
+        .filter_map(|thread| {
+            Some(QueueFill {
+                worker: thread.worker_id.clone(),
+                bytes: gauge(&thread.report.metrics, DESTINATION_QUEUE_BYTES_METRIC, id)?,
+                budget: gauge(&thread.report.metrics, DESTINATION_QUEUE_BUDGET_METRIC, id)?,
+                stale: thread.last_seen_millis_ago as i64 > stale_after,
+            })
+        })
+        .collect();
     // Fullest first, so the panel draws the answer before the detail. By share rather than bytes: two workers may
     // hold the same destination under different budgets, and the one closer to refusing is the one to show first.
     out.sort_by(|a, b| {
@@ -1444,17 +1427,18 @@ mod tests {
         );
     }
 
-    /// One row per worker. A thread the leader has not yet forgotten must not draw its worker twice, and the
-    /// freshest report is the one describing what is running.
+    /// A deploy can move a destination to another egress thread. The old thread's last gauges ride the next heartbeat
+    /// beside the new thread's, and its worker still has one queue for the destination.
     #[test]
-    fn two_reports_from_one_worker_collapse_to_the_freshest() {
-        let mut older = holding("w1", "es-prod", 15_000_000.0, 16_000_000.0, 400);
-        older.report.thread_id = "egress-es-prod-old".to_string();
-        let fleet = [older, holding("w1", "es-prod", 2_000_000.0, 16_000_000.0, 10)];
+    fn a_removed_threads_last_queue_does_not_draw_its_worker_twice() {
+        let mut removed = holding("w1", "es-prod", 15_000_000.0, 16_000_000.0, 10);
+        removed.report.thread_id = "egress-1".to_string();
+        removed.report.kind = None;
+        let fleet = [removed, holding("w1", "es-prod", 2_000_000.0, 16_000_000.0, 10)];
         let queues = built_live("es-prod", &fleet).queues;
 
         assert_eq!(queues.len(), 1, "one worker, one queue");
-        assert_eq!(queues[0].bytes, 2_000_000.0, "the freshest beat wins");
+        assert_eq!(queues[0].bytes, 2_000_000.0, "the running thread's");
     }
 
     /// A destination in another group with the same id is a different destination (`subject_key`'s reason).

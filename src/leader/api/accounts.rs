@@ -12,7 +12,6 @@
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
 
 use crate::config_file::NoUnknownKeys;
 use crate::leader::access::{Access, Role, given_by};
@@ -23,36 +22,111 @@ use crate::leader::store::{
 use crate::leader::{accounts, blocking, sessions};
 
 use crate::leader::api;
-use crate::leader::api::gate::{AccessDto, Auth, refuse, store_unavailable_because};
+use crate::leader::api::gate::{AccessDto, Auth, store_unavailable_because};
 use crate::leader::api::key_accounts::KeyDto;
 use crate::leader::api::route_list::{Methods, Routes};
 
 pub(crate) fn routes() -> Routes<Auth> {
-    Routes::new().route(
-        "/api/settings/sessions",
-        Methods::new()
-            .get(
-                "Read how long a session lasts",
-                "A session ends after `idleSeconds` without activity, and after \
+    Routes::new()
+        .route(
+            "/api/accounts",
+            Methods::new()
+                .get(
+                    "List the accounts",
+                    "The answer has every account, disabled ones too. For a key account, `keys` \
+                     lists the keys that are not revoked, including expired ones. A key itself is \
+                     never in the answer. `access` is what the account's roles let it do.",
+                    list_accounts,
+                )
+                .post(
+                    "Create an account",
+                    "For a script, create an account with `authSource` set to `key`, then create a \
+                     key for it with `POST /api/accounts/{id}/keys`. For a person who signs in with \
+                     a password, set `authSource` to `local`. The answer then has a \
+                     `temporaryPassword`. Save it, because the leader does not show it again. The \
+                     person chooses a new password at the first sign-in.\n\n\
+                     The account can do only what its `roles` allow. Send names from `GET \
+                     /api/roles`. Give a person at least one role, because a person with no role \
+                     cannot sign in. An account for a person who signs in through your OpenID \
+                     provider is created at the first sign-in, so you cannot create one here.\n\n\
+                     If the username is taken, the request is refused with 409.\n\n\
+                     The status of the answer is 201.",
+                    create_account,
+                ),
+        )
+        .route(
+            "/api/accounts/{id}",
+            Methods::new()
+                .patch(
+                    "Change an account's name, roles or enabled state",
+                    "Send only the fields to change, and at least one. If one change is refused, \
+                     none is saved. `roles` replaces the whole list.\n\n\
+                     If you set `enabled` to false, the account's sessions end and all its keys are \
+                     revoked. If you enable it again, a key account needs new keys.\n\n\
+                     The request is refused with 409 if it would leave no enabled administrator who \
+                     signs in with a password. It is also refused with 409 if you send `roles` for \
+                     an account with `authSource` set to `oidc`, because the groups at the OpenID \
+                     provider decide its roles.",
+                    patch_account,
+                )
+                .delete(
+                    "Delete a disabled account",
+                    "You cannot undo this. The account's keys and AI agent conversations are \
+                     deleted too.\n\n\
+                     Disable the account first with `PATCH /api/accounts/{id}`. The request is \
+                     refused with 409 for an enabled account, and always for the account with the \
+                     username `admin`.",
+                    delete_account,
+                ),
+        )
+        .route(
+            "/api/accounts/{id}/reset-password",
+            Methods::new().post(
+                "Give an account a new temporary password",
+                "The old password stops working and the account's sessions end. Save the \
+                     `temporaryPassword` in the answer, because the leader does not show it again. \
+                     The person chooses a new password at the next sign-in.\n\n\
+                     Only an account with `authSource` set to `local` has a password. For any other \
+                     account, the request is refused with 409.",
+                reset_password,
+            ),
+        )
+        .route(
+            "/api/accounts/{id}/revoke-sessions",
+            Methods::new().post(
+                "End an account's sessions",
+                "The person must sign in again. `ended` in the answer is the number of sessions \
+                     that ended.\n\n\
+                     An account with `authSource` set to `key` has no sessions. To stop one of its \
+                     keys, send `DELETE /api/accounts/{id}/keys/{key}`.",
+                revoke_sessions,
+            ),
+        )
+        .route(
+            "/api/settings/sessions",
+            Methods::new()
+                .get(
+                    "Read how long a session lasts",
+                    "A session ends after `idleSeconds` without activity, and after \
                      `absoluteSeconds` in any case. `minSeconds` and `maxSeconds` are the limits \
                      for both.",
-                get_session_settings,
-            )
-            .put(
-                "Set how long a session lasts",
-                "A session ends after `idleSeconds` without activity, and after \
+                    get_session_settings,
+                )
+                .put(
+                    "Set how long a session lasts",
+                    "A session ends after `idleSeconds` without activity, and after \
                      `absoluteSeconds` in any case. Set both between the `minSeconds` and \
                      `maxSeconds` of `GET /api/settings/sessions`. `idleSeconds` cannot be longer \
                      than `absoluteSeconds`. The new times also apply to sessions that are already \
                      open. These times do not apply to an account's key.",
-                put_session_settings,
-            ),
-    )
+                    put_session_settings,
+                ),
+        )
 }
 
 /// An account as the roster shows it. No verifier, no password state beyond whether one must be changed, and
 /// never a key or its hash.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountDto {
     pub id: String,
@@ -120,53 +194,58 @@ pub fn provider_login_of(store: &Store, user: &UserRecord) -> Result<Option<Stri
     Ok(store.oidc_identity_of(&user.id)?.and_then(|identity| identity.login))
 }
 
-/// Turn a refused account operation into the status that describes it.
-pub fn account_error(e: AccountError) -> Response {
-    let status = match e {
-        AccountError::UsernameTaken
-        | AccountError::LastAdministrator
-        | AccountError::HeldByProvider
-        | AccountError::Disabled => StatusCode::CONFLICT,
-        AccountError::NoSuchUser => StatusCode::NOT_FOUND,
-        AccountError::WrongAuthSource | AccountError::Superseded | AccountError::Enabled | AccountError::Recovery => {
-            StatusCode::CONFLICT
-        }
-    };
-    refuse(status, &e.to_string())
+/// A refused account operation, answered with the status that describes it.
+impl From<AccountError> for Refusal {
+    fn from(e: AccountError) -> Self {
+        let status = match e {
+            AccountError::NoSuchUser => StatusCode::NOT_FOUND,
+            AccountError::UsernameTaken
+            | AccountError::LastAdministrator
+            | AccountError::HeldByProvider
+            | AccountError::Disabled
+            | AccountError::WrongAuthSource
+            | AccountError::Superseded
+            | AccountError::Enabled
+            | AccountError::Recovery => StatusCode::CONFLICT,
+        };
+        Refusal::new(status, e.to_string())
+    }
 }
 
-pub(crate) fn unavailable(e: StoreError) -> Response {
+pub(crate) fn unavailable(e: StoreError) -> Refusal {
     store_unavailable_because("an account operation could not be completed", &e)
 }
 
 /// A store call on the pool, however it fails answered as unavailable.
 pub async fn store_call<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, StoreError> + Send + 'static,
-) -> Result<T, Box<Response>> {
-    blocking(f).await.map_err(|e| Box::new(unavailable(e)))
+) -> Result<T, Refusal> {
+    blocking(f).await.map_err(unavailable)
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+struct Roster {
+    accounts: Vec<AccountDto>,
 }
 
 /// `GET /api/accounts`: every account, however it signs in, oldest first.
-pub async fn list_accounts(State(auth): State<Auth>) -> Response {
+async fn list_accounts(State(auth): State<Auth>) -> Result<Envelope<Roster>, Refusal> {
     let store = auth.store.clone();
-    let listed = store_call(move || {
+    let accounts = store_call(move || {
         let roles = store.list_roles()?;
         store
             .list_users()?
             .into_iter()
             .map(|user| AccountDto::of(store.as_ref(), user, &roles))
-            .collect::<Result<Vec<_>, _>>()
+            .collect()
     })
-    .await;
-    match listed {
-        Ok(accounts) => Envelope::ok(serde_json::json!({ "accounts": accounts })).into_response(),
-        Err(response) => *response,
-    }
+    .await?;
+    Ok(Envelope::ok(Roster { accounts }))
 }
 
 /// A new account, by how it signs in. An OIDC account is made at its first sign-in, never here.
-#[derive(serde::Deserialize)]
-#[serde(tag = "authSource", rename_all = "lowercase")]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(tag = "authSource", rename_all = "lowercase", deny_unknown_fields)]
 pub enum CreateRequest {
     #[serde(rename_all = "camelCase")]
     Local {
@@ -183,27 +262,38 @@ pub enum CreateRequest {
     },
 }
 
+/// A created account: a local one's temporary password, or a key account as the roster shows it.
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+struct Created {
+    #[serde(flatten)]
+    local: Option<TemporaryPasswordDto>,
+    #[serde(flatten)]
+    key: Option<AccountDto>,
+}
+
 /// `POST /api/accounts`: a local account, answered with its temporary password, or an enabled key account holding
 /// no key yet, answered as the roster shows it. Each holds the roles it is given.
-pub async fn create_account(
+async fn create_account(
     State(auth): State<Auth>,
     actor: axum::Extension<Actor>,
     Json(request): Json<CreateRequest>,
-) -> Response {
+) -> Result<Envelope<Created>, Refusal> {
+    let mut created = Created::default();
     match request {
         CreateRequest::Local {
             username,
             display_name,
             roles,
-        } => create_user(&auth, &actor, &username, &display_name, roles).await,
+        } => created.local = Some(create_user(&auth, &actor, &username, &display_name, roles).await?),
         CreateRequest::Key { display_name, roles } => {
-            api::key_accounts::create_key_account(&auth, &actor, &display_name, roles).await
+            created.key = Some(api::key_accounts::create_key_account(&auth, &actor, &display_name, roles).await?);
         }
     }
+    Ok(Envelope::with(created, StatusCode::CREATED, vec![]))
 }
 
 /// What a created or reset account is handed over as: a password to pass on once, and never again.
-#[derive(serde::Serialize)]
+#[derive(Clone, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TemporaryPasswordDto {
     pub user_id: String,
@@ -212,97 +302,82 @@ pub struct TemporaryPasswordDto {
 }
 
 /// A local account with a temporary password.
-async fn create_user(auth: &Auth, actor: &Actor, username: &str, display_name: &str, roles: Vec<String>) -> Response {
-    let Some(username) = accounts::canonical_username(username) else {
-        return refuse(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "a username starts with a letter and holds letters, digits, dots, dashes and underscores",
-        );
-    };
-    let display_name = match self::display_name(display_name) {
-        Ok(name) => name,
-        Err(why) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, why),
-    };
-    let roles = match known_roles(auth, roles).await {
-        Ok(roles) => roles,
-        Err(response) => return *response,
-    };
+async fn create_user(
+    auth: &Auth,
+    actor: &Actor,
+    username: &str,
+    display_name: &str,
+    roles: Vec<String>,
+) -> Result<TemporaryPasswordDto, Refusal> {
+    let username = accounts::canonical_username(username).ok_or_else(|| {
+        Refusal::invalid("a username starts with a letter and holds letters, digits, dots, dashes and underscores")
+    })?;
+    let display_name = self::display_name(display_name).map_err(Refusal::invalid)?;
+    let roles = known_roles(auth, roles).await?;
 
-    let password = accounts::generate_password();
-    let store = auth.store.clone();
     let id = accounts::generate_user_id();
     // Written with the account, in one transaction: an administrator who exists with no record of who created
     // them is the one case an audit is for.
     let event = accounts::event_for(actor, "account-create", &id, "ok");
+    let created = TemporaryPasswordDto {
+        user_id: id,
+        username,
+        temporary_password: accounts::generate_password(),
+    };
     // The permit bounds how many hashes run at once, here as on every sign-in: a script creating many accounts
     // would otherwise fill the blocking pool with jobs each holding Argon2's memory.
-    let Ok(_permit) = auth.hashes.acquire().await else {
-        return refuse(StatusCode::SERVICE_UNAVAILABLE, "the leader is shutting down");
-    };
-    let (created_id, created_username, outcome) = (id.clone(), username.clone(), {
-        let password = password.clone();
-        store_call(move || {
-            let hash = accounts::hash_password(&password)?;
-            store.create_local_user(
-                NewLocalUser {
-                    id: &id,
-                    username: &username,
-                    display_name: &display_name,
-                    password_hash: &hash,
-                    must_change: true,
-                },
-                &roles,
-                &event,
-            )
-        })
-        .await
-    });
-    let outcome = match outcome {
-        Ok(outcome) => outcome,
-        Err(response) => return *response,
-    };
-    if let Err(e) = outcome {
+    let _permit = auth.hashes.acquire().await.map_err(|_| shutting_down())?;
+    let store = auth.store.clone();
+    let user = created.clone();
+    let outcome = store_call(move || {
+        let hash = accounts::hash_password(&user.temporary_password)?;
+        store.create_local_user(
+            NewLocalUser {
+                id: &user.user_id,
+                username: &user.username,
+                display_name: &display_name,
+                password_hash: &hash,
+                must_change: true,
+            },
+            &roles,
+            &event,
+        )
+    })
+    .await?;
+    if outcome.is_err() {
         accounts::record_async(
             auth.store.clone(),
             actor,
             "account-create",
-            &created_username,
+            &created.username,
             "refused",
         )
         .await;
-        return account_error(e);
     }
-    (
-        StatusCode::CREATED,
-        Envelope::ok(TemporaryPasswordDto {
-            user_id: created_id,
-            username: created_username,
-            temporary_password: password,
-        })
-        .into_response(),
-    )
-        .into_response()
+    outcome?;
+    Ok(created)
+}
+
+pub(crate) fn shutting_down() -> Refusal {
+    Refusal::unavailable("the leader is shutting down")
 }
 
 /// `roles`, each named once, if every one is a role that exists.
-pub async fn known_roles(auth: &Auth, mut roles: Vec<String>) -> Result<Vec<String>, Box<Response>> {
+pub async fn known_roles(auth: &Auth, mut roles: Vec<String>) -> Result<Vec<String>, Refusal> {
     roles.sort();
     roles.dedup();
     let store = auth.store.clone();
     let existing = store_call(move || store.list_roles()).await?;
-    match roles
+    let unknown = roles
         .iter()
-        .find(|name| !existing.iter().any(|role| &role.name == *name))
-    {
-        Some(unknown) => Err(Box::new(refuse(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            &format!("there is no role named {unknown:?}"),
-        ))),
+        .find(|name| !existing.iter().any(|role| &role.name == *name));
+    match unknown {
+        Some(unknown) => Err(Refusal::invalid(format!("there is no role named {unknown:?}"))),
         None => Ok(roles),
     }
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PatchRequest {
     pub display_name: Option<String>,
@@ -314,31 +389,23 @@ pub struct PatchRequest {
 /// one is refused, none.
 ///
 /// Roles are given to a local or key account. An OIDC account's roles are its provider's groups'.
-pub async fn patch_account(
+async fn patch_account(
     State(auth): State<Auth>,
     actor: axum::Extension<Actor>,
     Path(id): Path<String>,
     Json(request): Json<PatchRequest>,
-) -> Response {
+) -> Result<Envelope<AccountDto>, Refusal> {
     let mut changes = Vec::new();
     if let Some(name) = &request.display_name {
-        match display_name(name) {
-            Ok(name) => changes.push(AccountChange::DisplayName(name)),
-            Err(why) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, why),
-        }
+        let name = display_name(name).map_err(Refusal::invalid)?;
+        changes.push(AccountChange::DisplayName(name));
     }
     if let Some(roles) = request.roles {
-        match known_roles(&auth, roles).await {
-            Ok(roles) => changes.push(AccountChange::Roles(roles)),
-            Err(response) => return *response,
-        }
+        changes.push(AccountChange::Roles(known_roles(&auth, roles).await?));
     }
     changes.extend(request.enabled.map(AccountChange::Enabled));
     if changes.is_empty() {
-        return refuse(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "give at least one of displayName, enabled or roles",
-        );
+        return Err(Refusal::invalid("give at least one of displayName, enabled or roles"));
     }
 
     let changes: Vec<_> = changes
@@ -350,7 +417,7 @@ pub async fn patch_account(
         .collect();
     let store = auth.store.clone();
     let target = id.clone();
-    let outcome = store_call(move || {
+    store_call(move || {
         let outcome = store.change_account(&target, &changes)?;
         if outcome.is_err() {
             for (change, _) in &changes {
@@ -359,118 +426,92 @@ pub async fn patch_account(
         }
         Ok(outcome)
     })
-    .await;
-    match outcome {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => return account_error(e),
-        Err(response) => return *response,
-    }
+    .await??;
     // Disabling moved the generation, so no session issued before it is admitted again -- not even after the
     // account is re-enabled. This frees what the process is still holding for them.
     if request.enabled == Some(false) {
         auth.sessions.remove_all_for(&id);
     }
 
-    current_account(&auth, &id).await
+    Ok(Envelope::ok(current_account(&auth, &id).await?))
 }
 
 /// The account as it stands, for a caller that just changed it. With its username, since a client replacing its
 /// roster entry with this would otherwise lose the login name.
-pub async fn current_account(auth: &Auth, id: &str) -> Response {
+pub async fn current_account(auth: &Auth, id: &str) -> Result<AccountDto, Refusal> {
     let store = auth.store.clone();
     let target = id.to_string();
-    let looked_up = store_call(move || {
+    let account = store_call(move || {
         let roles = store.list_roles()?;
-        match store.get_user(&target)? {
-            Some(user) => AccountDto::of(store.as_ref(), user, &roles).map(Some),
-            None => Ok(None),
-        }
+        let user = store.get_user(&target)?;
+        user.map(|user| AccountDto::of(store.as_ref(), user, &roles))
+            .transpose()
     })
-    .await;
-    match looked_up {
-        Ok(Some(account)) => Envelope::ok(account).into_response(),
-        Ok(None) => account_error(AccountError::NoSuchUser),
-        Err(response) => *response,
-    }
+    .await?;
+    Ok(account.ok_or(AccountError::NoSuchUser)?)
 }
 
 /// `POST /api/accounts/{id}/reset-password`: give an account a temporary password and end every session it holds.
-pub async fn reset_password(
+async fn reset_password(
     State(auth): State<Auth>,
     actor: axum::Extension<Actor>,
     Path(id): Path<String>,
-) -> Response {
+) -> Result<Envelope<TemporaryPasswordDto>, Refusal> {
     let password = accounts::generate_password();
     let store = auth.store.clone();
     let target = id.clone();
     let chosen = password.clone();
     let event = accounts::event_for(&actor, "password-reset", &id, "ok");
-    let Ok(_permit) = auth.hashes.acquire().await else {
-        return refuse(StatusCode::SERVICE_UNAVAILABLE, "the leader is shutting down");
-    };
-    let outcome = store_call(move || {
+    let _permit = auth.hashes.acquire().await.map_err(|_| shutting_down())?;
+    store_call(move || {
         let hash = accounts::hash_password(&chosen)?;
-        store
-            .set_local_password(&target, &hash, true, None, Some(&event))
-            .map(|r| r.map(|_| ()))
+        store.set_local_password(&target, &hash, true, None, Some(&event))
     })
-    .await;
-    match outcome {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => return account_error(e),
-        Err(response) => return *response,
-    }
+    .await??;
     auth.sessions.remove_all_for(&id);
 
     let store = auth.store.clone();
     let target = id.clone();
-    let username = match store_call(move || store.username_of(&target)).await {
-        Ok(username) => username.unwrap_or_default(),
-        Err(response) => return *response,
-    };
-    Envelope::ok(TemporaryPasswordDto {
+    let username = store_call(move || store.username_of(&target)).await?;
+    Ok(Envelope::ok(TemporaryPasswordDto {
         user_id: id,
-        username,
+        username: username.unwrap_or_default(),
         temporary_password: password,
-    })
-    .into_response()
+    }))
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+struct EndedSessions {
+    ended: usize,
 }
 
 /// `POST /api/accounts/{id}/revoke-sessions`: end every session an account holds, without touching its password.
-pub async fn revoke_sessions(
+async fn revoke_sessions(
     State(auth): State<Auth>,
     actor: axum::Extension<Actor>,
     Path(id): Path<String>,
-) -> Response {
+) -> Result<Envelope<EndedSessions>, Refusal> {
     let event = accounts::event_for(&actor, "revoke-sessions", &id, "ok");
     let store = auth.store.clone();
     let target = id.clone();
-    match store_call(move || store.revoke_sessions(&target, &event)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => return account_error(e),
-        Err(response) => return *response,
-    }
+    store_call(move || store.revoke_sessions(&target, &event)).await??;
     let ended = auth.sessions.remove_all_for(&id);
-    Envelope::ok(serde_json::json!({ "ended": ended })).into_response()
+    Ok(Envelope::ok(EndedSessions { ended }))
 }
 
 /// `DELETE /api/accounts/{id}`: delete a disabled account for good (`Store::delete_user`).
-pub async fn delete_account(
+async fn delete_account(
     State(auth): State<Auth>,
     actor: axum::Extension<Actor>,
     Path(id): Path<String>,
-) -> Response {
+) -> Result<Envelope, Refusal> {
     let event = accounts::event_for(&actor, "account-delete", &id, "ok");
     let store = auth.store.clone();
     let target = id.clone();
-    match store_call(move || store.delete_user(&target, &event)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => return account_error(e),
-        Err(response) => return *response,
-    }
+    store_call(move || store.delete_user(&target, &event)).await??;
     // A disabled account holds no session; this is for one issued in the instant before it was disabled.
     auth.sessions.remove_all_for(&id);
-    Envelope::ok(serde_json::json!({})).into_response()
+    Ok(Envelope::done())
 }
 
 /// A display name, checked. `Err` carries the sentence to answer with.
@@ -756,6 +797,10 @@ mod tests {
         assert!(matches!(key, CreateRequest::Key { .. }));
         assert!(serde_json::from_str::<CreateRequest>(r#"{"authSource":"oidc","displayName":"Vera"}"#).is_err());
         assert!(serde_json::from_str::<CreateRequest>(r#"{"username":"ada","displayName":"Ada"}"#).is_err());
+        // A field that the kind of account does not take.
+        assert!(
+            serde_json::from_str::<CreateRequest>(r#"{"authSource":"key","displayName":"R","username":"r"}"#).is_err()
+        );
     }
 
     #[test]
@@ -767,17 +812,14 @@ mod tests {
     /// A duplicate username and a last-administrator refusal are both conflicts; a missing account is not.
     #[test]
     fn an_account_refusal_carries_the_status_that_describes_it() {
+        assert_eq!(Refusal::from(AccountError::UsernameTaken).status, StatusCode::CONFLICT);
         assert_eq!(
-            account_error(AccountError::UsernameTaken).status(),
+            Refusal::from(AccountError::LastAdministrator).status,
             StatusCode::CONFLICT
         );
+        assert_eq!(Refusal::from(AccountError::NoSuchUser).status, StatusCode::NOT_FOUND);
         assert_eq!(
-            account_error(AccountError::LastAdministrator).status(),
-            StatusCode::CONFLICT
-        );
-        assert_eq!(account_error(AccountError::NoSuchUser).status(), StatusCode::NOT_FOUND);
-        assert_eq!(
-            account_error(AccountError::WrongAuthSource).status(),
+            Refusal::from(AccountError::WrongAuthSource).status,
             StatusCode::CONFLICT
         );
     }
