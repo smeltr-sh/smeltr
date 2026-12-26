@@ -247,8 +247,8 @@ of the same run. That merge may rewrite a large cluster for little new data. A
 cluster left over alone waits.
 
 When memory is still free after a merge has taken its clusters, the merge
-fetches the next part of each cluster while it reads the one before. When none
-is, it waits for each part as it comes to it.
+fetches the next part of each cluster while it reads the one before. When memory
+is not free, it waits for each part as it comes to it.
 
 A merge encodes its files on other threads while it goes on merging, on cores
 that the worker leaves free. It adds these threads one at a time, and gives them
