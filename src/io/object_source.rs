@@ -409,7 +409,7 @@ pub(crate) struct TableFile {
     pub(crate) _held: MemoryGrant,
 }
 
-type Kept = Box<dyn Fn(&RecordBatch) -> Result<Option<BooleanArray>, String>>;
+pub(crate) type Kept = Box<dyn Fn(&RecordBatch) -> Result<Option<BooleanArray>, String>>;
 
 /// Answers how its table reads each data file a queue announces. Called on the file's fetch, so it may read the store.
 /// Asked again when a read that was refused room starts over, and must then give the same rows, since those already

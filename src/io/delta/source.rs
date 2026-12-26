@@ -4,6 +4,7 @@
 //!
 //! | the commit | the rows sent |
 //! |---|---|
+//! | has change data files | the rows those files say it inserted, and the new values of those it updated |
 //! | only rearranges rows (`dataChange` is false), as compaction does | none |
 //! | adds files and removes none | every row of the files |
 //! | gives a file a deletion vector | none of that file: its rows were in the table before |
@@ -28,7 +29,7 @@ use crate::core::column::DataType;
 use crate::io::IoError;
 use crate::io::arrow_values;
 use crate::io::compact::Inherited;
-use crate::io::object_source::TableFile;
+use crate::io::object_source::{Kept, TableFile};
 use crate::io::objects::{Location, Objects};
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{DeltaTable, RewrittenFiles, StartPosition, TableSourceConfig, Tls};
@@ -93,8 +94,22 @@ struct Columns {
 pub(crate) struct File {
     live: Live,
     columns: Arc<Columns>,
-    /// Send only the rows this commit changed or added, or None for every row.
-    changed_in: Option<i64>,
+    rows: Rows,
+}
+
+/// The rows of a file to send.
+#[derive(Clone)]
+enum Rows {
+    All,
+    /// Those whose row version is this commit's.
+    ChangedIn {
+        version: i64,
+        /// The file's column of row versions, and the version of a row that has none there.
+        name: String,
+        base: i64,
+    },
+    /// Those that a change data file says its commit inserted, and the new values of those it updated.
+    Changes,
 }
 
 impl DeltaLog {
@@ -186,7 +201,7 @@ impl DeltaLog {
                 File {
                     live,
                     columns,
-                    changed_in: None,
+                    rows: Rows::All,
                 },
             );
         };
@@ -238,6 +253,7 @@ impl DeltaLog {
         };
         let (mut protocol, mut metadata) = (None, None);
         let (mut adds, mut removed, mut files_held) = (Vec::<FileAction>::new(), HashSet::new(), self.log.grant());
+        let mut changes = Vec::new();
         let there = self.log.lines(&commit_name(version), |line| {
             match Action::parse(line)? {
                 Action::Protocol(p) => protocol = Some(p),
@@ -248,6 +264,10 @@ impl DeltaLog {
                         true => adds.push(f),
                         false => drop(removed.insert(f.path().to_string())),
                     }
+                }
+                Action::Changes(file) => {
+                    files_held.take_more(line.len() + size_of::<Live>())?;
+                    changes.push(file);
                 }
                 _ => {}
             }
@@ -274,19 +294,31 @@ impl DeltaLog {
             table.version = version;
         }
         table.made = made;
+        // Change data files have every change of their commit, so its adds and removes are not read too.
+        if !changes.is_empty() {
+            for live in changes {
+                let path = live.path.clone();
+                let columns = table.columns.clone();
+                let rows = Rows::Changes;
+                each(&path, File { live, columns, rows });
+            }
+            return Ok(true);
+        }
         // A file removed and added again under its own path only gains a deletion vector.
         adds.retain(|add| !removed.remove(add.path()));
         let rewrites = !removed.is_empty();
         for add in adds {
             let live = add.live()?;
-            let tracked = table.columns.row_version.is_some() && live.default_row_commit_version.is_some();
-            if rewrites && !tracked && self.config.rewritten_files == RewrittenFiles::Skip {
-                continue;
-            }
+            let row_version = table.columns.row_version.clone();
+            let rows = match row_version.zip(live.default_row_commit_version) {
+                Some((name, base)) => Rows::ChangedIn { version, name, base },
+                None if rewrites && self.config.rewritten_files == RewrittenFiles::Skip => continue,
+                None => Rows::All,
+            };
             let file = File {
                 live,
                 columns: table.columns.clone(),
-                changed_in: tracked.then_some(version),
+                rows,
             };
             each(add.path(), file);
         }
@@ -386,24 +418,35 @@ impl TableLog for DeltaLog {
     }
 
     fn open(&self, file: &File) -> Result<TableFile, String> {
-        let File {
-            live,
-            columns,
-            changed_in,
-        } = file;
+        let File { live, columns, rows } = file;
         let mut held = self.log.grant();
         let mut input = checkpoint::input(&self.log, &self.root, live, &mut held)?;
         let (mut in_file, by) = table::in_file(&columns.protocol, &columns.metadata, &columns.fields, live)?;
-        let versions = changed_in.zip(columns.row_version.as_ref());
-        if let Some(((_, name), base)) = versions.zip(live.default_row_commit_version) {
-            input.inherited.push(Inherited {
-                column: in_file.len(),
-                base,
-                by_position: false,
-            });
-            in_file.push(Field::new(name, Arrow::Int64, true));
-        }
-        let changed = input.inherited.first().map(|i| i.column).zip(*changed_in);
+        let chosen_by = in_file.len();
+        let kept: Kept = match rows {
+            Rows::All => Box::new(|_| Ok(None)),
+            Rows::ChangedIn { version, name, base } => {
+                input.inherited.push(Inherited {
+                    column: chosen_by,
+                    base: *base,
+                    by_position: false,
+                });
+                in_file.push(Field::new(name, Arrow::Int64, true));
+                let version = *version;
+                Box::new(move |batch| {
+                    let versions = batch.column(chosen_by).as_primitive::<Int64Type>();
+                    Ok(Some(versions.iter().map(|v| Some(v == Some(version))).collect()))
+                })
+            }
+            Rows::Changes => {
+                in_file.push(Field::new("_change_type", Arrow::Utf8, true));
+                Box::new(move |batch| {
+                    let types = batch.column(chosen_by).as_string::<i32>();
+                    let sent = |ty| matches!(ty, Some("insert" | "update_postimage"));
+                    Ok(Some(types.iter().map(|ty| Some(sent(ty))).collect()))
+                })
+            }
+        };
         Ok(TableFile {
             fields: self.config.fields.clone(),
             columns: (columns.fields.iter().cloned())
@@ -415,12 +458,7 @@ impl TableLog for DeltaLog {
             schema: Arc::new(ArrowSchema::new(in_file)),
             by,
             input,
-            kept: Box::new(move |batch| {
-                Ok(changed.map(|(column, version)| {
-                    let versions = batch.column(column).as_primitive::<Int64Type>();
-                    versions.iter().map(|v| Some(v == Some(version))).collect()
-                }))
-            }),
+            kept,
             _held: held,
         })
     }
@@ -843,6 +881,48 @@ pub(crate) mod tests {
         b["add"]["defaultRowCommitVersion"] = json!(2);
         lake.commit(&[remove(&a), b]);
         assert_eq!(read(&mut source, 2), [2, 9]);
+    }
+
+    #[test]
+    fn a_commit_with_change_data_files_sends_the_rows_they_insert_and_update_and_no_others() {
+        let tracking = json!({"delta.enableChangeDataFeed": "true", "delta.enableRowTracking": "true",
+                              "delta.rowTracking.materializedRowCommitVersionColumnName": "_row_version"});
+        for configuration in [json!({"delta.enableChangeDataFeed": "true"}), tracking] {
+            for rewritten_files in [RewrittenFiles::Read, RewrittenFiles::Skip] {
+                let mut lake = Lake::new(configuration.clone(), &[]);
+                let mut a = lake.rows("a.parquet", &[1, 2, 3]);
+                a["add"]["defaultRowCommitVersion"] = json!(1);
+                lake.commit(std::slice::from_ref(&a));
+                let mut source = lake.source(TableSourceConfig {
+                    rewritten_files,
+                    ..config(StartPosition::Latest)
+                });
+                assert_eq!(read(&mut source, 0), [0; 0]);
+                // The commit deletes row 1, updates row 2, carries row 3 over and inserts row 9.
+                let mut b = lake.rows("b.parquet", &[2, 3, 9]);
+                b["add"]["defaultRowCommitVersion"] = json!(2);
+                let types = ["delete", "update_preimage", "update_postimage", "insert"];
+                let ids: [i64; 4] = [1, 20, 2, 9];
+                let changes = lake.file(
+                    "_change_data/c.parquet",
+                    &[
+                        ("id", Arc::new(Int64Array::from(ids.to_vec())) as ArrayRef),
+                        (
+                            "body",
+                            Arc::new(StringArray::from_iter_values(ids.map(|id| format!("row {id}")))),
+                        ),
+                        ("_change_type", Arc::new(StringArray::from(types.to_vec()))),
+                    ],
+                );
+                let cdc = json!({"cdc": rearranged(changes)["add"]});
+                lake.commit(&[remove(&a), b, cdc]);
+                assert_eq!(read(&mut source, 2), [2, 9], "{rewritten_files:?} {configuration}");
+                // A later commit without them is read from its own files.
+                let c = lake.rows("c.parquet", &[10]);
+                lake.commit(&[c]);
+                assert_eq!(read(&mut source, 1), [10]);
+            }
+        }
     }
 
     #[test]
