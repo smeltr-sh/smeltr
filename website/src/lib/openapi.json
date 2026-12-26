@@ -1514,7 +1514,7 @@
           },
           "items": {
             "items": {
-              "$ref": "#/components/schemas/AnswerShown2"
+              "$ref": "#/components/schemas/AnswerConversationItem"
             },
             "type": "array"
           },
@@ -1558,6 +1558,186 @@
           "turns"
         ],
         "type": "object"
+      },
+      "AnswerConversationItem": {
+        "anyOf": [
+          {
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "const": "message",
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "text"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "page",
+                    "type": "string"
+                  },
+                  "trail": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "trail"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "callId": {
+                    "type": "string"
+                  },
+                  "isError": {
+                    "type": "boolean"
+                  },
+                  "kind": {
+                    "const": "result",
+                    "type": "string"
+                  },
+                  "output": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "callId",
+                  "output",
+                  "isError"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "fresh",
+                    "type": "string"
+                  },
+                  "summary": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind",
+                  "summary"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "compacted",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "answer",
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "text"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "input": true,
+                  "kind": {
+                    "const": "call",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id",
+                  "input"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "error": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "unreadable",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "error"
+                ],
+                "type": "object"
+              }
+            ],
+            "properties": {
+              "turn": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "turn"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "type": "string"
+              },
+              "snippet": {
+                "type": "string"
+              },
+              "turn": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "turn",
+              "kind",
+              "snippet"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "AnswerConversationSummary": {
         "properties": {
@@ -4407,7 +4587,7 @@
         ],
         "type": "object"
       },
-      "AnswerListed2": {
+      "AnswerListedModel": {
         "properties": {
           "contextTokens": {
             "format": "uint64",
@@ -9834,184 +10014,6 @@
           "row"
         ],
         "type": "object"
-      },
-      "AnswerShown2": {
-        "anyOf": [
-          {
-            "oneOf": [
-              {
-                "properties": {
-                  "kind": {
-                    "const": "message",
-                    "type": "string"
-                  },
-                  "text": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "text"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "page",
-                    "type": "string"
-                  },
-                  "trail": {
-                    "items": {
-                      "type": "string"
-                    },
-                    "type": "array"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "trail"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "callId": {
-                    "type": "string"
-                  },
-                  "isError": {
-                    "type": "boolean"
-                  },
-                  "kind": {
-                    "const": "result",
-                    "type": "string"
-                  },
-                  "output": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "callId",
-                  "output",
-                  "isError"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "fresh",
-                    "type": "string"
-                  },
-                  "summary": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  }
-                },
-                "required": [
-                  "kind",
-                  "summary"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "compacted",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "answer",
-                    "type": "string"
-                  },
-                  "text": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "text"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "id": {
-                    "type": "string"
-                  },
-                  "input": true,
-                  "kind": {
-                    "const": "call",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "id",
-                  "input"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "error": {
-                    "type": "string"
-                  },
-                  "kind": {
-                    "const": "unreadable",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "error"
-                ],
-                "type": "object"
-              }
-            ],
-            "properties": {
-              "turn": {
-                "format": "uint",
-                "minimum": 0,
-                "type": [
-                  "integer",
-                  "null"
-                ]
-              }
-            },
-            "type": "object"
-          },
-          {
-            "properties": {
-              "kind": true,
-              "snippet": {
-                "type": "string"
-              },
-              "turn": {
-                "format": "uint",
-                "minimum": 0,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "turn",
-              "kind",
-              "snippet"
-            ],
-            "type": "object"
-          }
-        ]
       },
       "AnswerSignal": {
         "enum": [
@@ -21744,7 +21746,7 @@
         "x-smeltr-query": null
       },
       "get": {
-        "description": "If `running` is true, the agent is still answering. After that, `ended` is `answered`, `stopped` or `rounds`. `rounds` means that the agent stopped because it had made too many requests for one message. If the answer failed, `error` says why.\n\nWithout query fields, `items` has the whole conversation. To get only what is new, send the last `turns` you got as `since`.\n\nTo read a range, send `from` and `to`. Turns are counted from 0, and `to` is the turn to stop before. With only `from`, you get that one turn. With only `to`, you get every turn before it.\n\nTo search, send `q`. The answer has a `snippet` of each item that contains every word of `q`, for the newest 20 matches, and `found` is how many items match. To read older matches, send in `skip` how many of the newest to pass over.\n\nAn agent can read only the conversation it works in. It sends `this` as the ID, and at least one of `from`, `to` and `q`.",
+        "description": "If `running` is true, the agent is still answering. After that, `ended` is `answered`, `stopped` or `rounds`. `rounds` means that the agent stopped because it had made too many requests for one message. If the answer failed, `error` says why.\n\nWithout query fields, `items` has the whole conversation, and `turn` counts the turns from 0. To get only what is new, send the last `turns` you got as `since`.\n\nTo read a range, send `from` and `to`. `to` is the turn to stop before. With only `from`, you get that one turn. With only `to`, you get every turn before it.\n\nTo search, send `q`. The answer has a `snippet` of each item that contains every word of `q`, for the newest 20 matches, and `found` is how many items match. To read older matches, send in `skip` how many of the newest to pass over.\n\nAn agent can read only the conversation it works in. It sends `this` as the ID, and at least one of `from`, `to` and `q`.",
         "parameters": [
           {
             "in": "path",
@@ -21898,7 +21900,7 @@
     },
     "/api/agent/conversations/{id}/context": {
       "post": {
-        "description": "From now on, the agent does not read what was said before in this conversation. If `summarize` is true, it reads a summary of it instead. You can still read the whole conversation.\n\nThe status of the answer is 202. The agent writes the summary first, so send `GET /api/agent/conversations/{id}` until `running` is false. If nothing was said since the last time, the request is refused with 409.",
+        "description": "From now on, the agent does not read what was said before in this conversation. If `summarize` is true, it reads a summary of it instead. You can still read the whole conversation.\n\nThe status of the answer is 202, and writing a summary takes a while. Send `GET /api/agent/conversations/{id}` until `running` is false. If nothing was said since the last time, the request is refused with 409.",
         "parameters": [
           {
             "in": "path",
@@ -22224,7 +22226,7 @@
                     },
                     "models": {
                       "items": {
-                        "$ref": "#/components/schemas/AnswerListed2"
+                        "$ref": "#/components/schemas/AnswerListedModel"
                       },
                       "type": "array"
                     },
@@ -22260,7 +22262,7 @@
                     },
                     "models": {
                       "items": {
-                        "$ref": "#/components/schemas/AnswerListed2"
+                        "$ref": "#/components/schemas/AnswerListedModel"
                       },
                       "type": "array"
                     },

@@ -70,11 +70,12 @@ pub(crate) fn routes() -> Routes<Auth> {
                      `answered`, `stopped` or `rounds`. `rounds` means that the agent stopped \
                      because it had made too many requests for one message. If the answer failed, \
                      `error` says why.\n\n\
-                     Without query fields, `items` has the whole conversation. To get only what is \
-                     new, send the last `turns` you got as `since`.\n\n\
-                     To read a range, send `from` and `to`. Turns are counted from 0, and `to` is \
-                     the turn to stop before. With only `from`, you get that one turn. With only \
-                     `to`, you get every turn before it.\n\n\
+                     Without query fields, `items` has the whole conversation, and `turn` counts \
+                     the turns from 0. To get only what is new, send the last `turns` you got as \
+                     `since`.\n\n\
+                     To read a range, send `from` and `to`. `to` is the turn to stop before. With \
+                     only `from`, you get that one turn. With only `to`, you get every turn before \
+                     it.\n\n\
                      To search, send `q`. The answer has a `snippet` of each item that contains \
                      every word of `q`, for the newest 20 matches, and `found` is how many items \
                      match. To read older matches, send in `skip` how many of the newest to pass \
@@ -118,7 +119,7 @@ pub(crate) fn routes() -> Routes<Auth> {
                 "From now on, the agent does not read what was said before in this \
                      conversation. If `summarize` is true, it reads a summary of it instead. You \
                      can still read the whole conversation.\n\n\
-                     The status of the answer is 202. The agent writes the summary first, so send \
+                     The status of the answer is 202, and writing a summary takes a while. Send \
                      `GET /api/agent/conversations/{id}` until `running` is false. If nothing was \
                      said since the last time, the request is refused with 409.",
                 context,
@@ -295,8 +296,8 @@ pub(crate) struct ConversationDto {
     ended: Option<&'static str>,
     /// Why the last turn failed, when it did.
     error: Option<String>,
-    items: Vec<Shown>,
-    /// How many turns the conversation holds. Read by a range or a search, each item says which turn it is of.
+    items: Vec<ConversationItem>,
+    /// How many turns the conversation holds.
     turns: usize,
     /// With `q`, how many items hold every word; the answer holds the newest [`SEARCH_HITS`] of them past `skip`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -340,16 +341,15 @@ pub(crate) struct Filled {
 /// An item as a read answers it: whole, or for a search the part of it that matches.
 #[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(untagged)]
-enum Shown {
+enum ConversationItem {
     Whole {
-        /// Which turn it is of, where the read named its turns.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        turn: Option<usize>,
+        turn: usize,
         #[serde(flatten)]
         item: Item,
     },
     Hit {
         turn: usize,
+        #[schemars(with = "String")]
         kind: Value,
         snippet: String,
     },
@@ -807,7 +807,7 @@ async fn list(
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct Models {
-    models: Vec<model::Listed>,
+    models: Vec<model::ListedModel>,
     default: String,
 }
 
@@ -900,13 +900,7 @@ async fn read(
     let running = run.as_ref().is_some_and(|r| r.running);
     let parsed: Vec<Turn> = turns.iter().filter_map(|t| serde_json::from_str(t).ok()).collect();
     let last = last_answer(&parsed);
-    let (items, found) = match named {
-        true => read_items(&turns, from, &reading),
-        false => {
-            let whole = |item| Shown::Whole { turn: None, item };
-            (turns.iter().flat_map(|t| items(t)).map(whole).collect(), None)
-        }
-    };
+    let (items, found) = read_items(&turns, from, &reading);
     let conversation = ConversationDto {
         summary: summary(conversation, running),
         ended: run.as_ref().and_then(|r| r.ended).map(Ended::as_str),
@@ -927,15 +921,15 @@ async fn read(
 
 /// The items of `turns`, read for `reading` from turn `from`, each saying which turn it is of: whole, or with `q` a
 /// snippet of each that matches, the newest [`SEARCH_HITS`] past `skip`, and how many match.
-fn read_items(turns: &[String], from: usize, reading: &Reading) -> (Vec<Shown>, Option<usize>) {
+fn read_items(turns: &[String], from: usize, reading: &Reading) -> (Vec<ConversationItem>, Option<usize>) {
     let turns = turns.iter().enumerate();
     let numbered = turns.flat_map(|(n, t)| items(t).into_iter().map(move |item| (from + n, item)));
     let Some(q) = &reading.q else {
-        let whole = |(turn, item)| Shown::Whole { turn: Some(turn), item };
+        let whole = |(turn, item)| ConversationItem::Whole { turn, item };
         return (numbered.map(whole).collect(), None);
     };
     let words: Vec<String> = q.split_whitespace().map(str::to_lowercase).collect();
-    let mut hits: Vec<Shown> = numbered
+    let mut hits: Vec<ConversationItem> = numbered
         .filter_map(|(turn, item)| {
             let item = json!(item);
             let text = said_in(&item);
@@ -944,7 +938,7 @@ fn read_items(turns: &[String], from: usize, reading: &Reading) -> (Vec<Shown>, 
                 return None;
             }
             let first = words.first().map_or("", String::as_str);
-            Some(Shown::Hit {
+            Some(ConversationItem::Hit {
                 turn,
                 kind: item["kind"].clone(),
                 snippet: snippet(&text, &lower, first, SNIPPET),
