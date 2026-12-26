@@ -73,3 +73,21 @@ impl<Access: AccessDto> DestinationSpec for ObjectDestinationDto<Access::Store, 
         std::time::Duration::from_secs(self.objects.stall_after_secs.0)
     }
 }
+
+/// A cloud destination's storage class is one of `classes`, the cloud's own.
+fn check_storage_class(id: &str, cloud: &CloudSettingsDto, classes: &[&str], errors: &mut ItemErrors<'_>) {
+    let class = cloud.storage_class.as_deref();
+    check_not_blank(
+        class,
+        "storageClass",
+        "storage class",
+        &format!("destination {id:?}"),
+        errors,
+    );
+    if let Some(class) = class.filter(|c| !blank(c) && !classes.contains(c)) {
+        errors.at("storageClass").push(format!(
+            "destination {id:?} has the storage class {class:?}, which is none of {}",
+            classes.join(", ")
+        ));
+    }
+}
