@@ -653,7 +653,7 @@ fn open_rows(prefix: &[Val], op: ShortCircuit, rows: usize) -> Vec<u64> {
             ShortCircuit::Or => truthy_rows(c, rows),
             ShortCircuit::Coalesce => {
                 let mut has = vec![0u64; words];
-                crate::ops::logic::rows_with_a_value(c, rows, &mut has);
+                c.mark_present(&mut has);
                 has
             }
         };

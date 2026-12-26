@@ -148,6 +148,11 @@ given, each holding nothing until a write fills it. A write of null puts
 nothing, so it clears an existing position: `[1, null]` has two positions, and
 so has `push([1], null)`.
 
+An object has a value if one of its fields has one, at any depth. `isNull(x)`,
+`x == null`, `x != null` and `x ?? y` read an object with no value, such as
+`{}` or `{a: null}`, as null, whether the compiler knows its shape or only the
+record does.
+
 ## A field is declared
 
 A declared field has a type. A record key is declared by a row of its parser's
