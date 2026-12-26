@@ -155,8 +155,11 @@ These happen in this order:
    egress.
 2. Egress tells the reader once it is acknowledged, on the same channel, so
    the reader never reads an acknowledgment before the delivery unit it
-   answers. A delivery unit with records refused goes back to transform
-   instead, which answers for them first and then tells the reader.
+   answers. When the answer to a refused record is drop or deliver, the
+   delivery unit goes back to transform instead, which answers for the record
+   first and then tells the reader. Under block, egress keeps the refused
+   records, and tells the reader of the delivery unit once the destination
+   has taken them.
 3. A done batch goes back to its source by its id, and the source commits
    what the batch read by its own rule.
 
@@ -306,9 +309,9 @@ destination for good.
 The exception is what a receiver's open connections have read and not yet
 queued: they keep it.
 
-It gives back nothing until it has been down for `WANTED_FOR`. Others stopped
-by the same outage within that time are already down, and it gives back
-nothing for them.
+A source or destination gives back nothing until it has been down for
+`WANTED_FOR`. Others stopped by the same outage within that time are already
+down, and it gives back nothing for them.
 
 What counts as down:
 
