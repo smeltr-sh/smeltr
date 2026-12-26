@@ -260,7 +260,7 @@
           {/if}
           {#if op.refusals.length}
             <p><strong>Errors</strong> · <a href="/docs/api/access#errors">Status reference</a></p>
-            <ul>
+            <ul class="refusals">
               {#each op.refusals as { status, causes } (status)}
                 <li>
                   <strong>{status}</strong>
@@ -410,6 +410,15 @@
     background: var(--bg);
     max-width: 100%;
     overflow: auto;
+  }
+  .refusals strong {
+    float: left;
+    margin-right: 0.35rem;
+  }
+  .refusals ul {
+    display: flow-root;
+    margin: 0;
+    padding-left: 1.1rem;
   }
   @media (max-width: 40rem) {
     .description {
