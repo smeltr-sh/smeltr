@@ -2990,8 +2990,8 @@ fn a_keyed_write_with_a_null_key_writes_nothing() {
     );
 }
 
-/// `keys(o)` is each field that holds a value, then, where `o` is open, each unclaimed key: an object a JSON parser
-/// gives has the record's other keys under it, and an object literal has only its fields.
+/// `keys(o)` is each field that has a value, then, where `o` is open, each unclaimed key that has one: an object a JSON
+/// parser gives has the record's other keys under it, and an object literal has only its fields.
 #[test]
 fn keys_are_the_fields_holding_a_value_then_the_unclaimed_keys() {
     let plan = ok(vec![

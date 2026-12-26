@@ -1,8 +1,8 @@
-//! One value of a row, read where the batch holds it: for a destination that encodes a record into its own format
-//! straight from the batch, rather than from the JSON `format::json` writes of it. A value reads as the record's JSON
-//! shows it: a null field is no member, and an object of nulls is none. Each value keeps its type, where JSON has only
-//! its own: an int, a double, a datetime and bytes stay themselves, and a double JSON cannot hold, NaN or an infinity,
-//! is that double.
+//! One value of a row, read where the batch holds it: for `keys` and `entries`, and for a destination that encodes a
+//! record into its own format straight from the batch, rather than from the JSON `format::json` writes of it. A value
+//! reads as the record's JSON shows it: a null field is no member, and an object of nulls is none. Each value keeps its
+//! type, where JSON has only its own: an int, a double, a datetime and bytes stay themselves, and a double JSON cannot
+//! hold, NaN or an infinity, is that double.
 
 use std::borrow::Cow;
 
