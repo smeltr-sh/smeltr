@@ -47,7 +47,7 @@ shares.
 A parser writes each declared field into a column of its own, typed. Every
 other key a parser finds goes into the **unclaimed fields** of an object: a
 variant object per row, holding those keys nested at their dots, however many
-there are. Each object of the [name tree](compiler.md#names-and-slots) has its
+there are. Each object of the [name tree](compiler.md#the-name-tree) has its
 own, the record's included, since the record is the root object. Each is a
 slot the tree names, `user.*` for `user`'s and `*` for the record's, and a step
 reaches one only through its object: a spread, a copy or a rename takes it
