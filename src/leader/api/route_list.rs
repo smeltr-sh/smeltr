@@ -310,7 +310,8 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
     }
 }
 
-/// `list` as the AI agent's catalog has a route, without the uploads, which it cannot send. The text is leaked: the catalog is built once and lives as long as the process.
+/// `list` as the AI agent's catalog has a route, without the uploads, which it cannot send. The text is leaked: the
+/// catalog is built once and lives as long as the process.
 pub(crate) fn for_agent(list: &[Listed]) -> Vec<agent::Route> {
     let mut types = Types::new();
     let mut described = Vec::new();

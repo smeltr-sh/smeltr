@@ -76,10 +76,10 @@ pub(crate) fn routes() -> Routes<Auth> {
             Methods::new().get(
                 "Read a web page that AI agents may read",
                 "This reads the page at `url` and does not search the web. The page must be on \
-                     one of the `sites` in `GET /api/settings/agent`, or on a subdomain of one. If \
-                     it is not, the request is refused with 403. The leader does not follow a \
-                     redirect. It refuses the request with 502, and the error names the address to \
-                     send instead.\n\n\
+                     a site that an administrator lists, or on a subdomain of one. If it is not, \
+                     the request is refused with 403. An administrator can read the list as `sites` \
+                     in `GET /api/settings/agent`. The leader does not follow a redirect. It \
+                     refuses the request with 502, and the error names the address to send instead.\n\n\
                      An HTML page comes without scripts, styles, or any attribute but `href`.\n\n\
                      A long page comes in parts. If the answer has `next`, send that number as \
                      `from` to read on.\n\n\
