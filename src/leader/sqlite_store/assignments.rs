@@ -48,8 +48,9 @@ impl Store {
     /// worker's, and keeps the assignment where it is until this returns. A key with no assigned worker keeps no
     /// cursor.
     ///
-    /// The ledger is written first ([`Ledgers::write`]) and the cursor after it, so an error leaves the cursor where it
-    /// was: the assigned worker sends the same progress again, and writing it again has the result of writing it once.
+    /// The ledger is written first ([`crate::leader::ledgers::Ledgers::write`]) and the cursor after it, so an error
+    /// leaves the cursor where it was: the assigned worker sends the same progress again, and writing it again has the
+    /// result of writing it once.
     pub(crate) fn apply_source_progress(
         &self,
         group: &str,
@@ -66,7 +67,8 @@ impl Store {
         Ok(())
     }
 
-    /// Up to `limit` of `key`'s ledger entries in item order, starting after the item `after` ([`Ledgers::page`]).
+    /// Up to `limit` of `key`'s ledger entries in item order, starting after the item `after`
+    /// ([`crate::leader::ledgers::Ledgers::page`]).
     pub(crate) fn ledger_page(
         &self,
         group: &str,

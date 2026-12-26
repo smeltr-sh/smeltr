@@ -1,4 +1,4 @@
-// Typed client for the config-bundle REST API (`src/leader/api/config.rs`).
+// Typed client for the config-bundle REST API (`src/leader/api/`).
 // Every handler answers with a JSON body carrying `ok`, on any status, so the
 // status is what says whether a body is an answer or a refusal. A non-JSON body
 // is a framework rejection (a request body the handler could not deserialize).
@@ -1001,8 +1001,9 @@ export interface SftpAccess {
 /** `SftpAccessDto::DEFAULT_PORT`. */
 export const SFTP_PORT = 22;
 
-/** The shortest `stallAfterSecs` an SFTP destination takes (`config_file::load::SFTP_MIN_STALL_AFTER`): a write is
- * cut off at it, and a sign-in must finish within it. */
+/** The shortest `stallAfterSecs` an SFTP destination takes
+ * (`config_file::load::destination::sftp::SFTP_MIN_STALL_AFTER`): a write is cut off at it, and a sign-in must finish
+ * within it. */
 export const SFTP_MIN_STALL_AFTER = 15;
 
 /** What a listing source reads first: every object its first listing finds, or only what arrives after it. `new`
