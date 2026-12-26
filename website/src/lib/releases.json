@@ -119,7 +119,7 @@
             "prs": [1723]
           },
           {
-            "text": "A local account with no role can no longer sign in. Give each person who needs to sign in a role under Admin → Accounts. The sign-in page tells anyone without a role to ask an administrator for one. Taking away a person's last role now signs them out. Before, they could sign in, but every page showed only errors.",
+            "text": "A local account with no role can no longer sign in. Give each person who needs to sign in a role under Admin → Accounts. The sign-in page tells anyone without a role to ask an administrator for one. To find the people who tried and were turned away for this, open Admin → Accounts and choose Refused sign-ins. The `reason` field of each of their log lines says `no role gives access to any area`. Taking away a person's last role now signs them out. Before, they could sign in, but every page showed only errors.",
             "prs": [1976]
           },
           {
