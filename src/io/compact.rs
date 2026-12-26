@@ -6,7 +6,7 @@
 //! it is full. It reads any others one after another. When the table's order has several columns, a run also adds up how
 //! the rows of new files are spread, from which the table gets the ranges that put its rows on a curve
 //! (`io::sort::curve`). Files on ranges that the table had before are merged among themselves, and once those on several
-//! add up to a full cluster, each is sorted again by ranges made for them all. Each format finds the files, reads
+//! add up to the cluster size, each is sorted again by ranges made for them all. Each format finds the files, reads
 //! their deletes and commits the files that replace them. A table source reads its data files the same way
 //! ([`Reading`]) and rewrites none.
 
