@@ -13,7 +13,7 @@ use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, Result, UploadPart,
 };
 
 use tokio_util::bytes::Bytes;
@@ -49,6 +49,43 @@ pub(crate) struct FakeStore {
     pub(super) refuse_overwrites: AtomicBool,
     /// The bucket that answers in place of `inner` once this many more requests are answered.
     pub(super) then: Option<(AtomicUsize, Arc<InMemory>)>,
+    /// The parts uploading now, and the most that were ever uploading at once.
+    pub(crate) uploading: Arc<Mutex<(usize, usize)>>,
+    /// How long a part's upload takes, so that parts sent together are uploading at the same time.
+    pub(crate) part_takes: Duration,
+}
+
+/// A multipart upload that counts its parts in [`FakeStore::uploading`].
+#[derive(Debug)]
+struct Parts {
+    inner: Box<dyn MultipartUpload>,
+    uploading: Arc<Mutex<(usize, usize)>>,
+    part_takes: Duration,
+}
+
+#[async_trait]
+impl MultipartUpload for Parts {
+    fn put_part(&mut self, data: PutPayload) -> UploadPart {
+        let (part, uploading, takes) = (self.inner.put_part(data), self.uploading.clone(), self.part_takes);
+        {
+            let mut counts = uploading.lock();
+            counts.0 += 1;
+            counts.1 = counts.1.max(counts.0);
+        }
+        Box::pin(async move {
+            tokio::time::sleep(takes).await;
+            uploading.lock().0 -= 1;
+            part.await
+        })
+    }
+
+    async fn complete(&mut self) -> Result<PutResult> {
+        self.inner.complete().await
+    }
+
+    async fn abort(&mut self) -> Result<()> {
+        self.inner.abort().await
+    }
 }
 
 impl FakeStore {
@@ -128,7 +165,11 @@ impl ObjectStore for FakeStore {
     }
 
     async fn put_multipart_opts(&self, to: &Path, opts: PutMultipartOptions) -> Result<Box<dyn MultipartUpload>> {
-        self.now().put_multipart_opts(to, opts).await
+        Ok(Box::new(Parts {
+            inner: self.now().put_multipart_opts(to, opts).await?,
+            uploading: self.uploading.clone(),
+            part_takes: self.part_takes,
+        }))
     }
 
     async fn get_opts(&self, from: &Path, opts: GetOptions) -> Result<GetResult> {
