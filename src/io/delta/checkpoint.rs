@@ -1538,6 +1538,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_checkpoint_counts_the_memory_of_every_typed_statistics_column() {
+        let (store, log) = table();
+        let columns: Vec<String> = (0..100).map(|c| format!("c{c}")).collect();
+        let field = |name| json!({"name": name, "type": "long", "nullable": true, "metadata": {}});
+        let fields: Vec<Value> = columns.iter().map(field).collect();
+        let mut metadata = metadata_json(&[("delta.checkpoint.writeStatsAsStruct", "true")]);
+        metadata["schemaString"] = json!(json!({"type": "struct", "fields": fields}).to_string());
+        let ones: BTreeMap<&String, i64> = columns.iter().map(|name| (name, 1)).collect();
+        let mut added = add("a0");
+        let stats = json!({"numRecords": 1, "minValues": ones, "maxValues": ones, "nullCount": ones});
+        added["add"]["stats"] = json!(stats.to_string());
+        let actions = [protocol(), json!({"metaData": metadata}), txn(ME, 0), added];
+        commit(&log, 0, &actions);
+        let snapshot = load(&log);
+        // Three columns for each column of the table. Each one's dictionary uses 72 KiB.
+        let given = |mib: usize| {
+            let memory = crate::memory_bank::MemoryBank::new(mib << 20).open(0);
+            write(&on(&store, memory.clone()), &snapshot).map(|_| assert_eq!(memory.held(), 0))
+        };
+
+        let refused = given(20).unwrap_err();
+
+        assert!(refused.contains("this worker"), "{refused}");
+        given(32).unwrap();
+    }
+
+    #[test]
     fn a_commit_is_streamed_not_held_whole() {
         let (store, log) = table();
         create(&log, &[], &[]);

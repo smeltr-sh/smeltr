@@ -1080,7 +1080,7 @@ impl Drop for FileDestination {
     }
 }
 
-/// A data file being written: its encoder's output going out as one put, or as multipart parts once it outgrows one.
+/// A file being written: its encoder's output going out as one put, or as multipart parts once it outgrows one.
 pub(crate) struct OpenFile<E: FileEncoder + ?Sized = dyn FileEncoder> {
     pub(crate) encoder: Box<E>,
     pub(crate) upload: Upload,

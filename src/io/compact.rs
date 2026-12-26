@@ -1136,9 +1136,10 @@ impl Rewrite<'_> {
     ) -> Result<Merge<'_, K>, String> {
         let memory = &self.objects.memory;
         let (given, held) = (inputs.len(), memory.held());
-        // The row group in progress and its codecs, and in the upload the one before it and a part that is not full yet.
+        // The row group in progress and what its columns use. In the upload, also the row group before it and a part that
+        // is not full yet.
         let row_group = writer.row_group_room().min(most_of_row_group(memory));
-        let file_holds = 2 * row_group + writer.most_codec_bytes() + PART_BYTES;
+        let file_holds = 2 * row_group + writer.planned_bytes() + PART_BYTES;
         let room = || memory.largest().saturating_sub(memory.held());
         let mut needed = file_holds;
         let mut clusters: Vec<MergedCluster<K>> = Vec::new();
@@ -1321,11 +1322,7 @@ impl OpenFile<ParquetEncoder> {
 
     /// The memory it holds.
     pub(crate) fn holds(&self) -> usize {
-        let writer = &self.encoder.writer;
-        let in_progress = writer.in_progress_bytes();
-        // Rows stay in memory until their sorted copy is written.
-        let copy = if writer.is_sorted() { in_progress } else { 0 };
-        in_progress + copy + writer.codec_bytes() + self.upload.pending()
+        self.encoder.writer.memory_bytes() + self.upload.pending()
     }
 
     /// Ends the file and its upload. The file is in the store once this returns.
