@@ -279,6 +279,12 @@ The daily run does this even if a partition has only one small file. A later run
 merges the sorted files. A full-size file stays unsorted until it is rewritten
 for its deleted rows.
 
+Compaction reads these files until it has the rows of one full new file. When a
+core and enough memory are free, it sorts and uploads that file on another
+thread while it reads on. Otherwise it finishes the file before it reads on. It
+takes free cores as a merge does, but gives one up only when the file on it is
+done.
+
 One commit can replace small files in many partitions. The run commits each time
 its new files add up to the target file size. This keeps commit counts low for
 tables with many partitions, and if a worker stops, it loses only the work done

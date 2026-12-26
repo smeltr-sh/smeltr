@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
@@ -30,6 +31,7 @@ use crate::io::sort::{SortOrder, Sorter};
 use crate::io::table::{self, Batches, Maintenance};
 use crate::memory_bank::{MemoryAccount, MemoryGrant};
 use crate::resources::SpareThreads;
+use crate::sync;
 use crate::worker::memory::mib;
 
 /// The order a rewrite gives the rows of a group's files.
@@ -756,8 +758,9 @@ impl Rewrite<'_> {
     /// what the table's format adds for a file written. A file ends once it reaches twice the target size. Merged
     /// inputs make the files of one cluster, all of one size, as near to the target as an even split gives. Inputs read
     /// one after another make one file, or several when it would pass that limit. When the writer sorts its rows, they
-    /// make a file for each row group, so that each is sorted as a whole. Err when an input cannot be read or
-    /// conformed, or a file cannot be written.
+    /// make a file for each row group, so that each is sorted as a whole. Full files are finished on other threads
+    /// while cores and memory are free for them. Err when an input cannot be read or conformed, or a file cannot be
+    /// written.
     pub(crate) fn write<A, K: Fn(&RecordBatch) -> Result<Option<BooleanArray>, String>>(
         &self,
         mut inputs: impl ExactSizeIterator<Item = Result<Cluster<(Input, K)>, String>>,
@@ -794,6 +797,7 @@ impl Rewrite<'_> {
         let most_files = ((merged + self.target / 2) / self.target).max(1);
         let file_bytes = merged / most_files;
         let mut files: Vec<RewrittenFile> = Vec::new();
+        let mut finishing: Vec<JoinHandle<Result<RewrittenFile, String>>> = Vec::new();
         let mut open: Option<NewFile> = None;
         let mut threads = SpareThreads::default();
         let cluster = merger.as_ref().map(|_| objects::object_id());
@@ -808,7 +812,11 @@ impl Rewrite<'_> {
                     self.new_file(writer(), &in_cluster.unwrap_or_else(objects::object_id))?
                 }
             };
-            let threads = if beside { threads.count(batch.num_columns()) } else { 0 };
+            let threads = match file.writer.is_sorted() {
+                true => threads.count(finishing.len() + 1),
+                false if beside => threads.count(batch.num_columns()),
+                false => 0,
+            };
             let row_group_full = file.write(batch, threads, &mut file_held)?;
             // The rows may take more bytes than in the inputs, so the last file of the split has a limit too.
             let most = match (files.len() as u64) + 1 < most_files {
@@ -819,9 +827,25 @@ impl Rewrite<'_> {
                 true => row_group_full,
                 false => file.writer.is_full(|writer| writer.bytes_written() as u64 >= most),
             };
-            match full {
-                true => files.push(file.finish()?),
-                false => open = Some(file),
+            if !full {
+                open = Some(file);
+                return Ok(());
+            }
+            for file in finishing.extract_if(.., |file| file.is_finished()) {
+                files.push(sync::joined(file)?);
+            }
+            // As much again stays free, for what reading the inputs takes.
+            let free = (file.writer.is_sorted() && finishing.len() < threads)
+                .then(|| self.objects.memory.try_take(2 * file_held.bytes()));
+            match free {
+                Some(Ok(Some(mut free))) => {
+                    let held = std::mem::replace(&mut file_held, free.split(free.bytes() / 2));
+                    finishing.push(sync::spawn_joined("smeltr-file-finisher", move || {
+                        let _held = held;
+                        file.finish()
+                    }));
+                }
+                _ => files.push(file.finish()?),
             }
             Ok(())
         };
@@ -846,6 +870,9 @@ impl Rewrite<'_> {
         };
         if let Some(file) = open {
             files.push(file.finish()?);
+        }
+        for file in finishing {
+            files.push(sync::joined(file)?);
         }
         Ok(Rewritten {
             bytes: files.iter().map(|file| file.size).sum(),
@@ -943,18 +970,18 @@ impl Rewrite<'_> {
     }
 
     /// Starts a new file named `name`, written through `writer`.
-    fn new_file(&self, writer: FileWriter, name: &str) -> Result<NewFile<'_>, String> {
-        let objects = self.objects;
+    fn new_file(&self, writer: FileWriter, name: &str) -> Result<NewFile, String> {
         let key = match self.beside.as_ref().rsplit_once('/') {
             Some((folder, _)) => format!("{folder}/{name}.parquet"),
             None => format!("{name}.parquet"),
         };
         // No more parts than one row group makes, which is what the upload has room for (`Rewrite::open`).
-        let row_group = writer.row_group_room().min(most_of_row_group(&objects.memory));
+        let most_in_progress = most_of_row_group(&self.objects.memory);
+        let row_group = writer.row_group_room().min(most_in_progress);
         let parts = self.parts_in_flight.min(row_group / PART_BYTES).max(1);
-        let upload = objects.upload(&key, parts, self.subject)?;
+        let upload = self.objects.upload(&key, parts, self.subject)?;
         Ok(NewFile {
-            objects,
+            most_in_progress,
             key,
             writer,
             upload,
@@ -976,8 +1003,9 @@ impl Rewrite<'_> {
 }
 
 /// A file a rewrite is writing.
-struct NewFile<'a> {
-    objects: &'a Objects,
+struct NewFile {
+    /// The most bytes of its row group in progress ([`most_of_row_group`]).
+    most_in_progress: usize,
     key: String,
     writer: FileWriter,
     upload: Upload,
@@ -985,11 +1013,11 @@ struct NewFile<'a> {
     size: usize,
 }
 
-impl NewFile<'_> {
+impl NewFile {
     /// Writes `batch`. Returns whether it filled the row group in progress. That row group then ends here, except when the
     /// writer sorts its rows: then the caller must end the whole file. `held` grows to what the file holds.
     fn write(&mut self, batch: RecordBatch, threads: usize, held: &mut MemoryGrant) -> Result<bool, String> {
-        let most = most_of_row_group(&self.objects.memory);
+        let most = self.most_in_progress;
         self.writer.check_shreds(&batch)?;
         self.writer.write_beside(batch, threads);
         let full = (self.writer).is_full(|writer| writer.row_group_room() == 0 || writer.in_progress_bytes() >= most);
@@ -2251,6 +2279,82 @@ mod tests {
         // The upload has room for one row group.
         assert_eq!(most_at_once(64, 3 * PART_BYTES), 3);
         assert_eq!(most_at_once(64, PART_BYTES / 2), 1);
+    }
+
+    #[test]
+    fn sorted_files_are_finished_on_a_free_core_when_memory_is_free_too() {
+        use crate::io::delta::fake_store::FakeStore;
+        const FILE: usize = 8 << 20;
+        // Longer than a file takes to be read, sorted and encoded.
+        const PART_TAKES: std::time::Duration = std::time::Duration::from_millis(500);
+        let mut random = vec![0; 2 * FILE + (1 << 20)];
+        aws_lc_rs::rand::fill(&mut random).unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new("v", Arrow::Binary, false)]));
+        let order = crate::io::sort::tests::ascending(1, &["v"]);
+        // The bytes of each file written, and the most files that were uploading at once.
+        let sorted = |bank: usize, stall_after| {
+            let mut store = FakeStore::default();
+            store.part_takes = PART_TAKES;
+            let store = Arc::new(store);
+            let objects = Objects {
+                store: store.clone(),
+                memory: crate::memory_bank::MemoryBank::new(bank).open(0),
+                stall_after,
+                ..objects()
+            };
+            let inputs: Vec<Input> = (random.chunks(FILE).enumerate())
+                .map(|(at, bytes)| {
+                    let values = arrow_array::BinaryArray::from_iter_values(bytes.chunks(64 << 10));
+                    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(values)]).unwrap();
+                    put(&objects, &format!("t/{at}.parquet"), &batch)
+                })
+                .collect();
+            let rewrite = Rewrite {
+                objects: &objects,
+                beside: &inputs[0].path,
+                schema: &schema,
+                by: &By::Name {
+                    initial: HashMap::new(),
+                },
+                order: &order,
+                in_order: false,
+                target: TARGET,
+                cluster_bytes: u64::MAX,
+                parts_in_flight: 1,
+                subject: "lake",
+            };
+            let row_groups = RowGroups {
+                bytes: FILE,
+                uncompressed: false,
+            };
+            let codec = &crate::io::settings::Compression::None.into();
+            let writer = || FileWriter::of_table(schema.clone(), codec, &[], None, row_groups);
+            let written = rewrite.write(all(&inputs), writer, Ok)?;
+            assert_eq!(objects.memory.held(), 0);
+            let mut files: Vec<bytes::Bytes> = (written.files.iter())
+                .map(|file| bytes_of(&objects, &file.key))
+                .collect();
+            files.sort();
+            let most_at_once = store.uploading.lock().1;
+            Ok::<_, String>((files, most_at_once))
+        };
+        let patient = 20 * PART_TAKES;
+        let (alone, at_once) = sorted(1 << 30, patient).unwrap();
+        assert_eq!((alone.len(), at_once), (3, 1));
+
+        crate::resources::tests::free_a_core();
+        let (beside, at_once) = sorted(1 << 30, patient).unwrap();
+        assert!(beside == alone);
+        assert_eq!(at_once, 2);
+
+        crate::resources::tests::free_a_core();
+        let (short, at_once) = sorted(5 * FILE, patient).unwrap();
+        assert!(short == alone);
+        assert_eq!(at_once, 1, "no memory was free for a second file");
+
+        crate::resources::tests::free_a_core();
+        let failed = sorted(1 << 30, PART_TAKES / 2).unwrap_err();
+        assert!(failed.contains("uploading t/"), "{failed}");
     }
 
     #[test]
