@@ -183,7 +183,7 @@ The editor formats a code field when it is left.
 
 The [config plane](config-plane.md) hands the compiler a resolved topology with
 pipeline calls already inlined. The [language](language.md) says what each
-statement means. The compiler passes the [runtime stages](runtime-stages.md)
-one plan per source metadata and pipeline, complete with named row barriers
+statement means. The compiler passes one plan per source metadata and pipeline
+to the [runtime stages](runtime-stages.md), complete with named row barriers
 and its name tree. The leader runs the same compiler over a branch to preview
 and to test.
