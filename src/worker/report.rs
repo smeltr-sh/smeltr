@@ -31,8 +31,8 @@ pub(crate) fn record_memory_parts(registry: &Arc<Metrics>, parts: &[memory::Part
 ///
 /// The deployment-wide gauges are recorded under [`DEPLOY_LABEL`], which names no thread, so they match nothing in
 /// `running` -- but the cursor is committed past everything peeked, so a bucket left behind here is lost rather than
-/// owed. That bucket reports as the worker's own. Any other leftover carries no kind: a label nothing here knows, which
-/// is worth seeing rather than guessing at.
+/// owed. That bucket reports as the worker's own, and so do samples with no thread label. Any other leftover carries no
+/// kind: a label nothing here knows, which is worth seeing rather than guessing at.
 pub(crate) fn thread_reports(
     group_id: &str,
     running: &[(String, ThreadKind, Vec<PartitionRef>)],
@@ -53,7 +53,7 @@ pub(crate) fn thread_reports(
     let mut rest: Vec<(String, Vec<crate::heartbeat::MetricSampleDto>)> = by_thread.into_iter().collect();
     rest.sort_by(|a, b| a.0.cmp(&b.0));
     out.extend(rest.into_iter().map(|(thread_id, metrics)| ThreadHeartbeat {
-        kind: (thread_id == DEPLOY_LABEL).then_some(ThreadKind::Worker),
+        kind: (thread_id.is_empty() || thread_id == DEPLOY_LABEL).then_some(ThreadKind::Worker),
         thread_id,
         group_id: group_id.to_string(),
         partitions_owned: vec![],
