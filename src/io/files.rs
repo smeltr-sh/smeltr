@@ -191,7 +191,7 @@ impl Partitioner for Unpartitioned {
 /// One data file written and closed, ready to be committed.
 #[derive(Clone, Debug)]
 pub struct DataFile {
-    /// Where the file is, as the committer named it (`Committer::file_path`).
+    /// Where the file is, as the committer (`Committer::file_path`) or a rewrite named it.
     pub path: String,
     pub partition: Partition,
     pub size_bytes: u64,

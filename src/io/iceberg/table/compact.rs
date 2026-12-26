@@ -20,7 +20,7 @@ use arrow_schema::{Field, Schema as ArrowSchema};
 
 use super::{Fit, IcebergMaintainer, WriteSettings, snapshot_id};
 use crate::io::compact::{self, By, FileOrder, Group, Rewrite, Rewritten, Run};
-use crate::io::files::{CommitError, Partition, Retry};
+use crate::io::files::{CommitError, Retry};
 use crate::io::iceberg::catalog::{CommitFailure, Update};
 use crate::io::iceberg::manifest::{self, DataFileEntry, FileContent, Status};
 use crate::io::iceberg::metadata::Snapshot;
@@ -150,8 +150,6 @@ impl IcebergMaintainer {
         let rewrite = Rewrite {
             objects: &fit.objects,
             beside: &key(first)?,
-            // Left empty: a new file's manifest entry takes the partition of the files it replaces.
-            partition: Partition::default(),
             schema: &schema,
             by: &by,
             order: &order,

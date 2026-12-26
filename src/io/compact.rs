@@ -858,8 +858,6 @@ pub(crate) struct Rewrite<'a> {
     pub(crate) objects: &'a Objects,
     /// The file the new ones are written beside.
     pub(crate) beside: &'a Path,
-    /// The new files' partition ([`DataFile::partition`]).
-    pub(crate) partition: Partition,
     pub(crate) schema: &'a Arc<ArrowSchema>,
     pub(crate) by: &'a By,
     /// The sort order that the new files are in ([`Group::order`]).
@@ -1007,6 +1005,7 @@ impl Rewrite<'_> {
         let spread = Spread::sum(self.order, clusters.iter_mut().map(|cluster| cluster.spread.take()))
             .filter(|_| merger.is_some());
         let files = RefCell::new(Files::default());
+        let most_in_progress = most_of_row_group(&self.objects.memory);
         let mut open = None;
         let mut threads = SpareThreads::default();
         let cluster = merger.as_ref().map(|_| objects::object_id());
@@ -1015,14 +1014,15 @@ impl Rewrite<'_> {
                 return Ok(());
             }
             let mut files = files.borrow_mut();
-            let (mut file, most_in_progress) = match open.take() {
-                Some(open) => open,
+            let mut file = match open.take() {
+                Some(file) => file,
                 None => {
                     let in_cluster =
                         (cluster.as_ref()).map(|id| name_in_cluster(id, files.done.len(), self.order.ranges_id()));
                     self.new_file(
                         writer(spread.clone()),
                         &in_cluster.unwrap_or_else(|| name_alone(Some(self.order))),
+                        most_in_progress,
                     )?
                 }
             };
@@ -1047,7 +1047,7 @@ impl Rewrite<'_> {
                     .is_full(|writer| writer.bytes_written() as u64 >= most),
             };
             if !full {
-                open = Some((file, most_in_progress));
+                open = Some(file);
                 return Ok(());
             }
             files.take_finished(false)?;
@@ -1094,7 +1094,7 @@ impl Rewrite<'_> {
             }
         };
         let mut files = files.into_inner();
-        if let Some((file, _)) = open {
+        if let Some(file) = open {
             files.done.push(file.finish()?);
         }
         files.take_finished(true)?;
@@ -1225,12 +1225,15 @@ impl Rewrite<'_> {
         }
     }
 
-    /// Starts a new file named `name`, written through `writer`. Returns it with the bytes at which its row group in
-    /// progress must end ([`most_of_row_group`]).
-    fn new_file(&self, writer: FileWriter, name: &str) -> Result<(OpenFile<ParquetEncoder>, usize), String> {
+    /// Starts a new file named `name`, written through `writer`. Its row groups end at `most_in_progress` bytes or sooner.
+    fn new_file(
+        &self,
+        writer: FileWriter,
+        name: &str,
+        most_in_progress: usize,
+    ) -> Result<OpenFile<ParquetEncoder>, String> {
         let path = self.key(name);
         // No more parts than one row group makes, which is what the upload has room for (`Rewrite::open`).
-        let most_in_progress = most_of_row_group(&self.objects.memory);
         let row_group = writer.row_group_room().min(most_in_progress);
         let parts = self.parts_in_flight.min(row_group / PART_BYTES).max(1);
         let upload = self.objects.upload(&path, parts, self.subject)?;
@@ -1239,14 +1242,14 @@ impl Rewrite<'_> {
             // Only a destination reads it, to size its buffer.
             most_codec_bytes: Arc::default(),
         });
-        let file = OpenFile {
+        Ok(OpenFile {
             encoder,
             upload,
             path,
-            partition: self.partition.clone(),
+            // Left empty here. Delta and Iceberg each fill in the partition of the files that the new one replaces.
+            partition: Partition::default(),
             uploaded: 0,
-        };
-        Ok((file, most_in_progress))
+        })
     }
 
     /// How `input` is read, of which `kept` says the rows to keep. The run's day counts its rows.
@@ -2028,7 +2031,6 @@ mod tests {
         let written = one(Rewrite {
             objects: &objects,
             beside: &inputs[0].path,
-            partition: Partition::default(),
             schema: &schema,
             by: &By::Name {
                 initial: HashMap::new(),
@@ -2251,7 +2253,6 @@ mod tests {
         let written = one(Rewrite {
             objects: &objects,
             beside: &inputs[0].path,
-            partition: Partition::default(),
             schema: &schema,
             by: &By::Name {
                 initial: HashMap::new(),
@@ -2491,7 +2492,6 @@ mod tests {
             let rewrite = Rewrite {
                 objects: &objects,
                 beside: &inputs[0].path,
-                partition: Partition::default(),
                 schema: &schema,
                 by: &by,
                 order: &order,
@@ -2547,7 +2547,6 @@ mod tests {
             let rewrite = Rewrite {
                 objects: &objects,
                 beside: &input.path,
-                partition: Partition::default(),
                 schema: &schema,
                 by: &By::Name {
                     initial: HashMap::new(),
@@ -2606,7 +2605,6 @@ mod tests {
             let rewrite = Rewrite {
                 objects: &objects,
                 beside: &inputs[0].path,
-                partition: Partition::default(),
                 schema: &schema,
                 by: &By::Name {
                     initial: HashMap::new(),
@@ -2686,7 +2684,6 @@ mod tests {
             let rewrite = Rewrite {
                 objects: &objects,
                 beside: &input.path,
-                partition: Partition::default(),
                 schema: &schema,
                 by: &By::Name {
                     initial: HashMap::new(),
@@ -2720,7 +2717,6 @@ mod tests {
             let rewrite = Rewrite {
                 objects: &objects,
                 beside: &inputs[0].path,
-                partition: Partition::default(),
                 schema: &schema,
                 by: &By::Name {
                     initial: HashMap::new(),
@@ -2790,7 +2786,6 @@ mod tests {
             let rewrite = Rewrite {
                 objects: &objects,
                 beside: &files[0].path,
-                partition: Partition::default(),
                 schema: &schema,
                 by: &By::Name {
                     initial: HashMap::new(),
@@ -2860,14 +2855,6 @@ mod tests {
             .collect()
     }
 
-    /// The partition of the files that [`try_rewrite_of`] writes.
-    fn partition() -> Partition {
-        Partition {
-            values: vec![("host".to_string(), "a".to_string())],
-            ..Partition::default()
-        }
-    }
-
     /// The merge of `inputs` into files of about `target` bytes, and how many of the inputs were opened.
     fn try_merge_of(objects: &Objects, inputs: &[Input], target: u64) -> Result<(Rewritten<DataFile>, usize), String> {
         try_cluster_of(objects, inputs, target, None)
@@ -2896,7 +2883,6 @@ mod tests {
         let rewrite = Rewrite {
             objects,
             beside: &inputs[0].path,
-            partition: partition(),
             schema: &schema,
             by: &By::Name {
                 initial: HashMap::new(),
@@ -2937,7 +2923,6 @@ mod tests {
             assert_eq!(file.record_count, rows_of(&objects, &file.path).len() as u64);
             let metadata = file.metadata.as_ref().unwrap();
             assert_eq!(metadata.file_metadata().num_rows() as u64, file.record_count);
-            assert_eq!(file.partition, partition());
             assert_eq!(file.sort_order.is_some(), merges);
         }
         assert_eq!(objects.memory.held(), 0);
@@ -3034,7 +3019,6 @@ mod tests {
             let rewrite = Rewrite {
                 objects: &objects,
                 beside: &inputs[0].path,
-                partition: Partition::default(),
                 schema: &schema,
                 by: &by,
                 order: &order,
@@ -3211,7 +3195,6 @@ mod tests {
             let rewrite = Rewrite {
                 objects: &objects,
                 beside: &Path::from("t/a.parquet"),
-                partition: Partition::default(),
                 schema: &schema,
                 by: &by,
                 order: &order,
@@ -3416,7 +3399,6 @@ mod tests {
             let rewrite = Rewrite {
                 objects,
                 beside: &Path::from("t/a.parquet"),
-                partition: Partition::default(),
                 schema: &schema,
                 by: &By::Name {
                     initial: HashMap::new(),
@@ -3536,7 +3518,6 @@ mod tests {
             let rewrite = Rewrite {
                 objects: &objects,
                 beside: &files[0].path,
-                partition: Partition::default(),
                 schema: &schema,
                 by: &By::Name {
                     initial: HashMap::new(),
@@ -3593,7 +3574,6 @@ mod tests {
         let rewrite = Rewrite {
             objects: &objects,
             beside: &file.path,
-            partition: Partition::default(),
             schema: &schema,
             by: &By::Name {
                 initial: HashMap::new(),
@@ -3684,7 +3664,6 @@ mod tests {
             let rewrite = Rewrite {
                 objects,
                 beside: &inputs[0].path,
-                partition: Partition::default(),
                 schema: &schema,
                 by: &By::Name {
                     initial: HashMap::new(),
@@ -3754,7 +3733,6 @@ mod tests {
             let rewrite = Rewrite {
                 objects: &objects,
                 beside: &inputs[0].path,
-                partition: Partition::default(),
                 schema: &schema,
                 by: &By::Name {
                     initial: HashMap::new(),
@@ -3912,7 +3890,6 @@ mod tests {
         let rewrite = Rewrite {
             objects: &objects,
             beside: &inputs[0].path,
-            partition: Partition::default(),
             schema: &schema,
             by: &by,
             order: &SortOrder::default(),
@@ -3945,7 +3922,6 @@ mod tests {
         let rewrite = Rewrite {
             objects: &objects,
             beside: &inputs[0].path,
-            partition: Partition::default(),
             schema: &schema,
             by: &by,
             order: &SortOrder::default(),
@@ -3989,7 +3965,6 @@ mod tests {
         let Err(refused) = Rewrite {
             objects: &objects,
             beside: &inputs[0].path,
-            partition: Partition::default(),
             schema: &schema,
             by: &By::Name {
                 initial: HashMap::new(),
