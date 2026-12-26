@@ -535,26 +535,6 @@ mod tests {
         }
     }
 
-    /// The API reference calls a route public exactly where the gate lets every caller through.
-    #[test]
-    fn the_reference_and_the_gate_agree_on_what_is_public() {
-        let reference = include_str!("../../../website/src/lib/operator-api.json");
-        let operations: Vec<serde_json::Value> = serde_json::from_str(reference).unwrap();
-        let mut public = 0;
-        for operation in &operations {
-            // A route on the route list has its access from the table already.
-            let Some(access) = operation["access"].as_str() else {
-                continue;
-            };
-            let method = Method::from_bytes(operation["method"].as_str().unwrap().as_bytes()).unwrap();
-            let path = operation["path"].as_str().unwrap();
-            let open = need(&method, path) == Need::Public;
-            assert_eq!(open, access == "Public", "{method} {path}: {access}");
-            public += usize::from(open);
-        }
-        assert!(public >= 2, "only {public} public operations were found");
-    }
-
     #[test]
     fn a_route_beside_a_public_one_needs_an_administrator() {
         for path in ["/api/health/other", "/api/docs/other", "/api/auth/other"] {

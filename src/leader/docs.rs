@@ -10,7 +10,7 @@ use std::sync::LazyLock;
 use serde::{Deserialize, Serialize};
 
 /// The most hits one search answers.
-const MAX_HITS: usize = 20;
+pub(crate) const MAX_HITS: usize = 20;
 
 /// The most bytes of a section a hit quotes on each side of the first word it matched.
 const SNIPPET: usize = 120;
@@ -23,7 +23,7 @@ pub struct Page {
     pub sections: Vec<Section>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct Section {
     /// The heading's id on the page; empty for the page's opening.
     pub id: String,
@@ -35,7 +35,7 @@ pub struct Section {
 }
 
 /// A section a search matched.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, schemars::JsonSchema)]
 pub struct Hit {
     path: String,
     title: String,

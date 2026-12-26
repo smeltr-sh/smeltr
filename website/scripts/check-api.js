@@ -1,5 +1,4 @@
-// The published index covers explicit operator and browser routes, excluding
-// the unknown-path fallback and the separate worker protocol.
+// The API reference covers every operation on the leader's route list, which openapi.json is written from.
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import catalog from '../src/lib/operator-api.json' with { type: 'json' };
 import examples from '../src/lib/api-examples.json' with { type: 'json' };
@@ -8,48 +7,14 @@ import { listed } from '../src/lib/openapi.ts';
 import { current, opening, reference, slug, unreleased } from '../src/lib/api-reference.ts';
 import { newestFirst } from '../src/lib/release.ts';
 
-const read = (file) => readFileSync(new URL('../../src/leader/' + file, import.meta.url), 'utf8');
-const oidc = read('api/oidc.rs');
-// The leader's route list is in openapi.json. The routes not on it yet are read from these sources.
 const routed = new Set();
 for (const [path, operations] of Object.entries(openapi.paths))
   for (const method of Object.keys(operations)) routed.add(method.toUpperCase() + ' ' + path);
-for (const file of ['api.rs', 'api/certificates.rs', 'api/acme.rs']) {
-  const source = read(file)
-    .split('#[cfg(test)]')[0]
-    .replace(/\/\/[^\n]*/g, '');
-  for (const call of source.split(/\.route\s*\(/).slice(1)) {
-    const match = call.match(/^\s*(?:"([^"]+)"|oidc::(\w+))\s*,/);
-    if (!match) throw Error('Unrecognized route declaration in ' + file);
-    const route =
-      match[1] ?? oidc.match(new RegExp('const ' + match[2] + '[^=]*=\\s*"([^"]+)"'))?.[1];
-    if (!route) throw Error('Unknown path constant ' + match[2]);
-    // axum's {*path} is the reference's {path}.
-    const path = route.replace('{*', '{');
-    if (!path.startsWith('/api/') || path === '/api/{rest}') continue;
-    // Read only the method chain inside this route, including nested layers.
-    let depth = 1,
-      end = match[0].length;
-    for (; end < call.length && depth; end++) {
-      if (call[end] === '(') depth++;
-      if (call[end] === ')') depth--;
-    }
-    const methods = call
-      .slice(match[0].length, end)
-      .match(/\b(get|put|post|patch|delete)(?=\s*\()/g);
-    if (!methods) throw Error('Unrecognized method for ' + path);
-    for (const method of methods) routed.add(method.toUpperCase() + ' ' + path);
-  }
-}
 for (const op of catalog) {
   const name = op.method + ' ' + op.path;
   if (!routed.delete(name)) throw Error('Duplicate or stale API entry: ' + name);
   if (op.result && examples[name]) throw Error('Two example responses: ' + name);
-  // The leader's route list describes its operations, and this file the rest.
-  const described = listed(op.method, op.path);
-  if (described && (op.summary ?? op.note ?? op.access ?? op.schema))
-    throw Error('Described twice: ' + name);
-  const { summary, access } = described ?? op;
+  const { summary, access } = listed(op.method, op.path);
   if (!summary || !access) throw Error('Missing description or permission: ' + name);
 }
 if (routed.size) throw Error('Undocumented API operations: ' + [...routed].join(', '));
@@ -106,4 +71,4 @@ for (const release of recorded)
   for (const op of JSON.parse(readFileSync(new URL(release + '.json', kept), 'utf8')).operations)
     if (!op.method || !op.path || !op.group || !op.summary || !op.access)
       throw Error(`${release} keeps an incomplete operation: ${op.method} ${op.path}`);
-console.log('Checked ' + catalog.length + ' API operations against the leader router.');
+console.log(`Checked ${catalog.length} API operations against the leader's route list.`);
