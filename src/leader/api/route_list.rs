@@ -28,6 +28,7 @@ use serde_json::{Map, Value, json};
 
 use crate::leader::access::Level;
 use crate::leader::agent;
+use crate::leader::api::gate::is_safe;
 use crate::leader::api::policy::{self, Need};
 use crate::leader::envelope::{ApiError, Envelope, Refusal};
 
@@ -273,9 +274,7 @@ impl Operation {
     fn refusals(&self, path: &str, shapes: &Shapes) -> BTreeMap<u16, Vec<&'static str>> {
         let mut causes = self.refuses.to_vec();
         let gated = need(&self.method, path) != Need::Public;
-        if shapes.own_session {
-            causes.push((401, "There is no session, or it has ended. Sign in again."));
-        } else if gated {
+        if gated {
             causes.extend([
                 (400, "The request has both a key and a session. Send only one."),
                 (
@@ -290,7 +289,7 @@ impl Operation {
                 ),
             ]);
         }
-        if shapes.own_session || gated && !self.method.is_safe() {
+        if shapes.own_session || gated && !is_safe(&self.method) {
             causes.push((
                 403,
                 "With a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`.",
@@ -314,7 +313,7 @@ impl Operation {
                 ),
                 (
                     422,
-                    "A field is missing or unknown, or the leader does not accept its value. `errors` says which.",
+                    "A field is missing or unknown, or the leader does not accept its value. Read `errors`.",
                 ),
             ]);
         }
@@ -937,6 +936,8 @@ mod tests {
         );
         assert_eq!(statuses("/api/accounts", "get"), "200 400 401 403 default");
         assert_eq!(statuses("/api/auth/oidc/start", "get"), "303 default");
+        // Signing out succeeds without a session, so only the headers of one can be refused.
+        assert_eq!(statuses("/api/auth/session", "delete"), "200 403 default");
         // Every status that it lists says why, each cause in a paragraph of its own.
         let secret = &document["paths"]["/api/secrets"]["post"]["responses"];
         let causes = |status: &str| secret[status]["description"].as_str().unwrap().split("\n\n").count();

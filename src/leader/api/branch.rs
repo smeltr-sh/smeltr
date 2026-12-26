@@ -128,9 +128,12 @@ pub(crate) fn routes() -> Routes<AppState> {
                  `changes-requested`. To reply to a comment or resolve its thread, use the `id` \
                  of the comment that started the thread. In a reply, `replyTo` is that ID. If \
                  `outdated` is true, the file that the thread is about has changed since the \
-                 thread started. If the branch was never opened for review, the request is \
-                 refused with 409.",
-                refusing!(change_timeline, 404 => NOT_FOUND, 409 => CONFLICT, 422 => INVALID),
+                 thread started.",
+                refusing! { change_timeline,
+                    404 => NOT_FOUND,
+                    409 => "The branch was never opened for review. Open it with `POST /api/branches/{name}/open`.",
+                    422 => INVALID,
+                },
             ),
         )
         .route(

@@ -105,6 +105,9 @@ pub(crate) fn routes() -> Routes<Certificates> {
                      then can no longer verify the leader, and must enroll again.",
                     refusing! { install,
                         404 => "There is no certificate with this name. Look it up in `GET /api/certificates`.",
+                        404 => "The leader cannot decrypt this certificate's key. Check `state` in `GET \
+                            /api/settings/encryption-key`. If it is `held`, send the certificate again with `PUT \
+                            /api/certificates/{name}`.",
                         409 => NO_TLS,
                         409 => ALREADY_ROTATING,
                     },

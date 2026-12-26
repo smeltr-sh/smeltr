@@ -28625,7 +28625,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_accounts",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_accounts"
@@ -28891,7 +28891,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PATCH_api_accounts__id_",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PATCH_api_accounts__id_"
@@ -29032,7 +29032,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_accounts__id__keys",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_accounts__id__keys"
@@ -29356,7 +29356,7 @@
           },
           "409": {
             "$ref": "#/components/responses/GET_api_agent_conversations",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "AI agents are off. Turn them on with `PUT /api/settings/agent`."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_agent_conversations"
@@ -29376,7 +29376,7 @@
         "x-smeltr-query": null
       },
       "post": {
-        "description": "The status of the answer is 202, and `id` is the new conversation's ID. The agent has not answered yet. Send `GET /api/agent/conversations/{id}` until `running` is false, and then read the agent's answer there.\n\nWhat the agent may do is in `GET /api/me/agent-permissions`. If a script sends a key, set the permissions with the same key, because they belong to the key account.\n\nTo choose a model, send an `id` from `GET /api/agent/models` as `model`, and one of its `efforts` as `effort`. `page` tells the agent which page of the GUI you are on, so a script leaves it out.\n\nIf AI agents are turned off, the request is refused with 409.",
+        "description": "The status of the answer is 202, and `id` is the new conversation's ID. The agent has not answered yet. Send `GET /api/agent/conversations/{id}` until `running` is false, and then read the agent's answer there.\n\nWhat the agent may do is in `GET /api/me/agent-permissions`. If a script sends a key, set the permissions with the same key, because they belong to the key account.\n\nTo choose a model, send an `id` from `GET /api/agent/models` as `model`, and one of its `efforts` as `effort`. `page` tells the agent which page of the GUI you are on, so a script leaves it out.",
         "parameters": [],
         "requestBody": {
           "content": {
@@ -29474,7 +29474,7 @@
           },
           "409": {
             "$ref": "#/components/responses/POST_api_agent_conversations",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "AI agents are off. Turn them on with `PUT /api/settings/agent`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_agent_conversations",
@@ -29486,7 +29486,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_agent_conversations",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_agent_conversations"
@@ -29712,7 +29712,7 @@
           },
           "409": {
             "$ref": "#/components/responses/GET_api_agent_conversations__id_",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "AI agents are off. Turn them on with `PUT /api/settings/agent`."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_agent_conversations__id_"
@@ -29820,7 +29820,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__context",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__context"
@@ -29958,7 +29958,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__messages",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__messages"
@@ -30059,7 +30059,7 @@
     },
     "/api/agent/models": {
       "get": {
-        "description": "The leader asks the provider for the list. `default` is the model that an administrator set. A new conversation uses it unless you choose another. `efforts` and `contextTokens` are there only if the provider reports them.\n\nIf AI agents are turned off, the request is refused with 409. If the provider does not answer, it is refused with 502.",
+        "description": "The leader asks the provider for the list. `default` is the model that an administrator set. A new conversation uses it unless you choose another. `efforts` and `contextTokens` are there only if the provider reports them.\n\nIf the provider does not answer, the request is refused with 502.",
         "parameters": [],
         "responses": {
           "200": {
@@ -30112,7 +30112,7 @@
           },
           "409": {
             "$ref": "#/components/responses/GET_api_agent_models",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "AI agents are off. Turn them on with `PUT /api/settings/agent`."
           },
           "502": {
             "$ref": "#/components/responses/GET_api_agent_models",
@@ -30138,7 +30138,7 @@
     },
     "/api/agent/web-page": {
       "get": {
-        "description": "This reads the page at `url` and does not search the web. The page must be on a site that an administrator lists, or on a subdomain of one. If it is not, the request is refused with 403. An administrator can read the list as `sites` in `GET /api/settings/agent`. The leader does not follow a redirect. It refuses the request with 502, and the error names the address to send instead.\n\nAn HTML page comes without scripts, styles, or any attribute but `href`.\n\nA long page comes in parts. If the answer has `next`, send that number as `from` to read on.\n\nIf AI agents are turned off, the request is refused with 409. If the leader cannot read the page, it is refused with 502.",
+        "description": "This reads the page at `url` and does not search the web. The page must be on a site that an administrator lists, or on a subdomain of one. If it is not, the request is refused with 403. An administrator can read the list as `sites` in `GET /api/settings/agent`. The leader does not follow a redirect. It refuses the request with 502, and the error names the address to send instead.\n\nAn HTML page comes without scripts, styles, or any attribute but `href`.\n\nA long page comes in parts. If the answer has `next`, send that number as `from` to read on.\n\nIf the leader cannot read the page, the request is refused with 502.",
         "parameters": [
           {
             "in": "query",
@@ -30216,7 +30216,7 @@
           },
           "409": {
             "$ref": "#/components/responses/GET_api_agent_web-page",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "AI agents are off. Turn them on with `PUT /api/settings/agent`."
           },
           "502": {
             "$ref": "#/components/responses/GET_api_agent_web-page",
@@ -30463,7 +30463,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_areas__area__destinations",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_areas__area__destinations"
@@ -30842,7 +30842,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_areas__area__files__path_",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_areas__area__files__path_"
@@ -30979,7 +30979,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_areas__area__grok-patterns",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_areas__area__grok-patterns"
@@ -31267,7 +31267,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_areas__area__lookups",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_areas__area__lookups"
@@ -31995,7 +31995,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_areas__area__moves",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_areas__area__moves"
@@ -32609,7 +32609,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_areas__area__pipelines__id_",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_areas__area__pipelines__id_"
@@ -33046,7 +33046,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_capture-filter",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_capture-filter"
@@ -33234,7 +33234,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_completions",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_completions"
@@ -33557,7 +33557,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_moves",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_moves"
@@ -33870,7 +33870,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_pipeline",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_pipeline"
@@ -34082,7 +34082,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_routes",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_routes"
@@ -34235,7 +34235,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_schema-import",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_schema-import"
@@ -34487,7 +34487,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_areas__area__samples",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_areas__area__samples"
@@ -34902,7 +34902,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_areas__area__samples__id_",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_areas__area__samples__id_"
@@ -35039,7 +35039,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_areas__area__schemas",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_areas__area__schemas"
@@ -35205,7 +35205,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources-and-routes",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources-and-routes"
@@ -35461,7 +35461,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_areas__area__sources__id__mark",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_areas__area__sources__id__mark"
@@ -35704,7 +35704,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources__id__preset",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources__id__preset"
@@ -36162,7 +36162,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources__id__senders_fields",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources__id__senders_fields"
@@ -36288,7 +36288,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_areas__area__sources__id__senders_mark",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_areas__area__sources__id__senders_mark"
@@ -36731,7 +36731,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_areas__area__test-runs",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_areas__area__test-runs"
@@ -37241,7 +37241,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_areas__area__tests__id_",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_areas__area__tests__id_"
@@ -37404,7 +37404,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_areas__area__undo",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_areas__area__undo"
@@ -37831,7 +37831,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_auth_login",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "429": {
             "$ref": "#/components/responses/POST_api_auth_login",
@@ -38039,7 +38039,7 @@
           },
           "401": {
             "$ref": "#/components/responses/PUT_api_auth_password",
-            "description": "The current password is wrong.\n\nThere is no session, or it has ended. Sign in again."
+            "description": "There is no session, or it has ended. Sign in again.\n\nThe current password is wrong, or `username` is not your own."
           },
           "403": {
             "$ref": "#/components/responses/PUT_api_auth_password",
@@ -38055,7 +38055,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_auth_password",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "429": {
             "$ref": "#/components/responses/PUT_api_auth_password",
@@ -38110,10 +38110,6 @@
               }
             },
             "description": "Done. `errors` holds any warnings."
-          },
-          "401": {
-            "$ref": "#/components/responses/DELETE_api_auth_session",
-            "description": "There is no session, or it has ended. Sign in again."
           },
           "403": {
             "$ref": "#/components/responses/DELETE_api_auth_session",
@@ -38468,7 +38464,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_branches",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_branches"
@@ -38719,7 +38715,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PATCH_api_branches__name_",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PATCH_api_branches__name_"
@@ -38860,7 +38856,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_branches__name__bring-current",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_branches__name__bring-current"
@@ -38995,7 +38991,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_branches__name__close",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_branches__name__close"
@@ -39148,7 +39144,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_branches__name__comments",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_branches__name__comments"
@@ -39283,7 +39279,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_branches__name__deploy",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_branches__name__deploy"
@@ -39523,7 +39519,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_branches__name__open",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_branches__name__open"
@@ -39634,7 +39630,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_branches__name__overwrite",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_branches__name__overwrite"
@@ -39775,7 +39771,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_branches__name__reviews",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_branches__name__reviews"
@@ -39982,7 +39978,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_branches__name__test-runs",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_branches__name__test-runs"
@@ -40211,7 +40207,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_branches__name__threads__id_",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_branches__name__threads__id_"
@@ -40234,7 +40230,7 @@
     },
     "/api/branches/{name}/timeline": {
       "get": {
-        "description": "The oldest event is first. `kind` is `opened`, `renamed`, `closed`, `reopened`, `saved`, `comment`, `resolved`, `unresolved`, `approved` or `changes-requested`. To reply to a comment or resolve its thread, use the `id` of the comment that started the thread. In a reply, `replyTo` is that ID. If `outdated` is true, the file that the thread is about has changed since the thread started. If the branch was never opened for review, the request is refused with 409.",
+        "description": "The oldest event is first. `kind` is `opened`, `renamed`, `closed`, `reopened`, `saved`, `comment`, `resolved`, `unresolved`, `approved` or `changes-requested`. To reply to a comment or resolve its thread, use the `id` of the comment that started the thread. In a reply, `replyTo` is that ID. If `outdated` is true, the file that the thread is about has changed since the thread started.",
         "parameters": [
           {
             "in": "path",
@@ -40296,7 +40292,7 @@
           },
           "409": {
             "$ref": "#/components/responses/GET_api_branches__name__timeline",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The branch was never opened for review. Open it with `POST /api/branches/{name}/open`."
           },
           "422": {
             "$ref": "#/components/responses/GET_api_branches__name__timeline",
@@ -40480,7 +40476,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_captures",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_captures"
@@ -40671,7 +40667,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_captures_paste",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_captures_paste"
@@ -41252,7 +41248,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_certificates",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_certificates"
@@ -41365,7 +41361,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_certificates__name_",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_certificates__name_"
@@ -41741,7 +41737,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_enrollment-codes",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_enrollment-codes"
@@ -42376,7 +42372,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_main_deploy",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_main_deploy"
@@ -42914,7 +42910,7 @@
         "x-smeltr-query": null
       },
       "put": {
-        "description": "Your agent follows them from your next message on. They can be up to 16 KiB. To remove them, send an empty string.\n\nIf AI agents are turned off, the request is refused with 409. An agent cannot send this request.",
+        "description": "Your agent follows them from your next message on. They can be up to 16 KiB. To remove them, send an empty string.\n\nAn agent cannot send this request.",
         "parameters": [],
         "requestBody": {
           "content": {
@@ -42979,7 +42975,7 @@
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_me_agent-instructions",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "AI agents are off. Turn them on with `PUT /api/settings/agent`."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_me_agent-instructions",
@@ -42991,7 +42987,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_me_agent-instructions",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_me_agent-instructions"
@@ -43089,7 +43085,7 @@
         "x-smeltr-query": null
       },
       "put": {
-        "description": "Your agent never has more access than your own account. `default` is the most that it may do in an area: `viewer`, `editor` or `deployer`. To set another limit for an area, add it to `areas`. Each key in `areas` is `shared` or a worker group's ID.\n\nThe request replaces all the permissions, so if you leave out `areas`, every area gets the `default`. If you leave out `administrator`, it is false. Set `administrator` to true only if your agent may do everything that you may do as an administrator. If your account is not an administrator, `administrator` changes nothing.\n\nIf AI agents are turned off, the request is refused with 409. An agent cannot send this request.",
+        "description": "Your agent never has more access than your own account. `default` is the most that it may do in an area: `viewer`, `editor` or `deployer`. To set another limit for an area, add it to `areas`. Each key in `areas` is `shared` or a worker group's ID.\n\nThe request replaces all the permissions, so if you leave out `areas`, every area gets the `default`. If you leave out `administrator`, it is false. Set `administrator` to true only if your agent may do everything that you may do as an administrator. If your account is not an administrator, `administrator` changes nothing.\n\nAn agent cannot send this request.",
         "parameters": [],
         "requestBody": {
           "content": {
@@ -43182,7 +43178,7 @@
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_me_agent-permissions",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "AI agents are off. Turn them on with `PUT /api/settings/agent`."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_me_agent-permissions",
@@ -43194,7 +43190,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_me_agent-permissions",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_me_agent-permissions"
@@ -43334,7 +43330,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_preview_certificate",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_preview_certificate"
@@ -43437,7 +43433,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_preview_format",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_preview_format"
@@ -43529,7 +43525,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_preview_line-breaker",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_preview_line-breaker"
@@ -43667,7 +43663,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_preview_onboard",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_preview_onboard"
@@ -43765,7 +43761,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_preview_schema-export",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_preview_schema-export"
@@ -43932,7 +43928,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_preview_schema-read",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_preview_schema-read"
@@ -44134,7 +44130,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_preview_sql",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_preview_sql"
@@ -44408,7 +44404,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_roles__name_",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_roles__name_"
@@ -44572,7 +44568,7 @@
           },
           "409": {
             "$ref": "#/components/responses/POST_api_secrets",
-            "description": "The name is taken by another secret or a certificate. Choose another name, or store a new value with `POST /api/secrets/{name}/versions`.\n\nThe leader's encryption key is missing or does not match. Check it with `GET /api/settings/encryption-key`."
+            "description": "A secret or a certificate already has this name. Choose another. A `leader-stored` secret takes a new value with `POST /api/secrets/{name}/versions`.\n\nThe leader's encryption key is missing or does not match. Check it with `GET /api/settings/encryption-key`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_secrets",
@@ -44584,7 +44580,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_secrets",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_secrets"
@@ -44662,7 +44658,7 @@
           },
           "409": {
             "$ref": "#/components/responses/DELETE_api_secrets__name_",
-            "description": "Main or a deployed worker group uses it. Remove each use and deploy that change first.\n\nThe leader serves this certificate or is rotating to it. Choose another with `PUT /api/settings/tls` first.\n\nThe certificate `leader` can never be deleted."
+            "description": "Main or a deployed worker group uses it. Remove each use and deploy that change first.\n\nThe leader serves this certificate. Choose another with `PUT /api/settings/tls` first.\n\nThe leader is rotating to this certificate. Abandon the rotation with `DELETE /api/settings/tls/rotation` first.\n\nThe certificate `leader` can never be deleted."
           },
           "default": {
             "$ref": "#/components/responses/DELETE_api_secrets__name_"
@@ -44807,7 +44803,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_secrets__name__references",
-            "description": "`branch` is main, or is not a valid branch name.\n\nA field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "`branch` is main, or is not a valid branch name.\n\nA field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_secrets__name__references"
@@ -44925,7 +44921,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_secrets__name__verify",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "429": {
             "$ref": "#/components/responses/POST_api_secrets__name__verify",
@@ -45022,7 +45018,7 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_secrets__name__versions",
-            "description": "There is no `leader-stored` secret with this name. Create it with `POST /api/secrets`."
+            "description": "There is no `leader-stored` secret with this name. Look it up in `GET /api/secrets`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_secrets__name__versions",
@@ -45038,7 +45034,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_secrets__name__versions",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_secrets__name__versions"
@@ -45120,11 +45116,11 @@
           },
           "404": {
             "$ref": "#/components/responses/DELETE_api_secrets__name__versions__version_",
-            "description": "The secret has no such version. Look up its versions in `GET /api/secrets`."
+            "description": "There is no such version. Look it up in `GET /api/secrets` or `GET /api/certificates`."
           },
           "409": {
             "$ref": "#/components/responses/DELETE_api_secrets__name__versions__version_",
-            "description": "Main or a deployed worker group uses this version. Move each use with `POST /api/secrets/{name}/references` and deploy that change first.\n\nThe leader serves this version of the certificate or is rotating to it. Choose another certificate with `PUT /api/settings/tls` first.\n\nThe newest version of `leader` can never be deleted."
+            "description": "Main or a deployed worker group uses this version of the secret. Move each use with `POST /api/secrets/{name}/references`, and deploy that change first.\n\nMain or a deployed worker group uses this certificate, and this is its newest version. Send a new version with `PUT /api/certificates/{name}` first.\n\nThe leader serves this version of the certificate. Choose another certificate with `PUT /api/settings/tls` first.\n\nThe leader is rotating to this certificate. Abandon the rotation with `DELETE /api/settings/tls/rotation` first.\n\nThe newest version of `leader` can never be deleted."
           },
           "default": {
             "$ref": "#/components/responses/DELETE_api_secrets__name__versions__version_"
@@ -45557,7 +45553,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_settings_agent",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_settings_agent"
@@ -45724,7 +45720,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_settings_alerts_channels",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_settings_alerts_channels"
@@ -45855,7 +45851,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_settings_alerts_mail",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_settings_alerts_mail"
@@ -46001,7 +45997,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_settings_alerts_test",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_settings_alerts_test"
@@ -46170,7 +46166,7 @@
           },
           "409": {
             "$ref": "#/components/responses/POST_api_settings_encryption-key_regenerate",
-            "description": "The key works. `state` in `GET /api/settings/encryption-key` must be `missing` or `mismatched`."
+            "description": "There is nothing to replace. `state` in `GET /api/settings/encryption-key` must be `missing` or `mismatched`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_settings_encryption-key_regenerate"
@@ -46352,7 +46348,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_settings_git-remote",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_settings_git-remote"
@@ -46628,7 +46624,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_settings_log-levels",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_settings_log-levels"
@@ -46810,7 +46806,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_settings_oidc",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_settings_oidc"
@@ -47015,7 +47011,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_settings_sessions",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_settings_sessions"
@@ -47303,7 +47299,7 @@
           },
           "404": {
             "$ref": "#/components/responses/PUT_api_settings_tls",
-            "description": "There is no certificate with this name. Look it up in `GET /api/certificates`."
+            "description": "There is no certificate with this name. Look it up in `GET /api/certificates`.\n\nThe leader cannot decrypt this certificate's key. Check `state` in `GET /api/settings/encryption-key`. If it is `held`, send the certificate again with `PUT /api/certificates/{name}`."
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_settings_tls",
@@ -47319,7 +47315,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_settings_tls",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_settings_tls"
@@ -47752,7 +47748,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_settings_tls_acme",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_settings_tls_acme"
@@ -48104,7 +48100,7 @@
           },
           "422": {
             "$ref": "#/components/responses/DELETE_api_settings_tls_rotation",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/DELETE_api_settings_tls_rotation"
@@ -48283,7 +48279,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_settings_tls_rotation",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_settings_tls_rotation"
@@ -48452,7 +48448,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_settings_tls_rotation_cutover",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_settings_tls_rotation_cutover"
@@ -48626,7 +48622,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_settings_tls_rotation_deadline",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_settings_tls_rotation_deadline"
@@ -48784,7 +48780,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_settings_updates",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_settings_updates"
@@ -49017,7 +49013,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_settings_workers",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_settings_workers"
@@ -49544,7 +49540,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_worker-groups",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_worker-groups"
@@ -49801,7 +49797,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_worker-groups__id_",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_worker-groups__id_"
@@ -49909,7 +49905,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_worker-groups__id__hue",
-            "description": "A field is missing or unknown, or the leader does not accept its value. `errors` says which."
+            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_worker-groups__id__hue"

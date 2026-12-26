@@ -16,6 +16,8 @@ use axum::http::StatusCode;
 /// Why a value cannot be stored while the secrets encryption key is missing or wrong.
 pub(crate) const KEY_IS_BROKEN: &str =
     "The leader's encryption key is missing or does not match. Check it with `GET /api/settings/encryption-key`.";
+const ROTATING_TO_IT: &str =
+    "The leader is rotating to this certificate. Abandon the rotation with `DELETE /api/settings/tls/rotation` first.";
 const IS_A_CERTIFICATE: &str = "This is a certificate. Replace it with `PUT /api/certificates/{name}`.";
 
 pub(crate) fn routes() -> Routes<AppState> {
@@ -38,8 +40,8 @@ pub(crate) fn routes() -> Routes<AppState> {
                      `value`. Set it to `worker-local` to keep the value in each worker's \
                      environment, and leave out `value`. You cannot change `custody` later.",
                     refusing! { create_secret,
-                        409 => "The name is taken by another secret or a certificate. Choose another name, or store \
-                            a new value with `POST /api/secrets/{name}/versions`.",
+                        409 => "A secret or a certificate already has this name. Choose another. A `leader-stored` \
+                            secret takes a new value with `POST /api/secrets/{name}/versions`.",
                         409 => KEY_IS_BROKEN,
                     },
                 ),
@@ -54,8 +56,8 @@ pub(crate) fn routes() -> Routes<AppState> {
                     404 => "There is no secret or certificate with this name. Look it up in `GET /api/secrets` or \
                         `GET /api/certificates`.",
                     409 => "Main or a deployed worker group uses it. Remove each use and deploy that change first.",
-                    409 => "The leader serves this certificate or is rotating to it. Choose another with `PUT \
-                        /api/settings/tls` first.",
+                    409 => "The leader serves this certificate. Choose another with `PUT /api/settings/tls` first.",
+                    409 => ROTATING_TO_IT,
                     409 => "The certificate `leader` can never be deleted.",
                 },
             ),
@@ -70,7 +72,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  or as specified by `SMELTR_LEADER_SECRET_VERSIONS`, and each version that is \
                  still in use.",
                 refusing! { store_secret_value,
-                    404 => "There is no `leader-stored` secret with this name. Create it with `POST /api/secrets`.",
+                    404 => "There is no `leader-stored` secret with this name. Look it up in `GET /api/secrets`.",
                     409 => IS_A_CERTIFICATE,
                     409 => KEY_IS_BROKEN,
                 },
@@ -83,11 +85,14 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "Use this after a value has leaked. You cannot undo it. First move every use \
                  to another version and deploy that change.",
                 refusing! { forget_secret_version,
-                    404 => "The secret has no such version. Look up its versions in `GET /api/secrets`.",
-                    409 => "Main or a deployed worker group uses this version. Move each use with `POST \
-                        /api/secrets/{name}/references` and deploy that change first.",
-                    409 => "The leader serves this version of the certificate or is rotating to it. Choose another \
-                        certificate with `PUT /api/settings/tls` first.",
+                    404 => "There is no such version. Look it up in `GET /api/secrets` or `GET /api/certificates`.",
+                    409 => "Main or a deployed worker group uses this version of the secret. Move each use with `POST \
+                        /api/secrets/{name}/references`, and deploy that change first.",
+                    409 => "Main or a deployed worker group uses this certificate, and this is its newest version. Send \
+                        a new version with `PUT /api/certificates/{name}` first.",
+                    409 => "The leader serves this version of the certificate. Choose another certificate with `PUT \
+                        /api/settings/tls` first.",
+                    409 => ROTATING_TO_IT,
                     409 => "The newest version of `leader` can never be deleted.",
                 },
             ),
@@ -147,8 +152,8 @@ pub(crate) fn routes() -> Routes<AppState> {
                  this stores a new version; update their references using `POST \
                  /api/secrets/{name}/references` and deploy.",
                 refusing! { regenerate_encryption_key,
-                    409 => "The key works. `state` in `GET /api/settings/encryption-key` must be `missing` or \
-                        `mismatched`.",
+                    409 => "There is nothing to replace. `state` in `GET /api/settings/encryption-key` must be \
+                        `missing` or `mismatched`.",
                 },
             ),
         )

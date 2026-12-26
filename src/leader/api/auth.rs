@@ -29,6 +29,7 @@ use crate::leader::api::gate::{
 };
 use crate::leader::api::route_list::{Methods, Routes, Shaped, Shapes, Types, refusing};
 
+const NO_SESSION: &str = "There is no session, or it has ended. Sign in again.";
 const TOO_MANY_ATTEMPTS: &str = "There were too many attempts. Wait as many seconds as `Retry-After` says.";
 
 pub(crate) fn routes() -> Routes<Auth> {
@@ -82,7 +83,7 @@ pub(crate) fn routes() -> Routes<Auth> {
                      /api/settings/sessions`. No other request keeps a session open. After \
                      `absoluteSeconds`, a session ends even if you send this request.\n\n\
                      A key needs no session, so a script that uses one never sends this.",
-                activity,
+                refusing!(activity, 401 => NO_SESSION),
             ),
         )
         .route(
@@ -97,7 +98,11 @@ pub(crate) fn routes() -> Routes<Auth> {
                      through your OpenID provider.\n\n\
                      To give another person a new password, send `POST \
                      /api/accounts/{id}/reset-password`.",
-                refusing!(password, 401 => "The current password is wrong.", 429 => TOO_MANY_ATTEMPTS),
+                refusing! { password,
+                    401 => NO_SESSION,
+                    401 => "The current password is wrong, or `username` is not your own.",
+                    429 => TOO_MANY_ATTEMPTS,
+                },
             ),
         )
 }

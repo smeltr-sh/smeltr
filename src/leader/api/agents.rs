@@ -47,9 +47,8 @@ pub(crate) fn routes() -> Routes<Auth> {
                      `administrator` to true only if your agent may do everything that you may do \
                      as an administrator. If your account is not an administrator, `administrator` \
                      changes nothing.\n\n\
-                     If AI agents are turned off, the request is refused with 409. An agent cannot \
-                     send this request.",
-                    refusing!(put_permissions, 404 => NOT_FOUND, 409 => CONFLICT),
+                     An agent cannot send this request.",
+                    refusing!(put_permissions, 404 => NOT_FOUND, 409 => TURN_AGENTS_ON),
                 ),
         )
         .route(
@@ -66,9 +65,8 @@ pub(crate) fn routes() -> Routes<Auth> {
                     "Set the instructions that your AI agent follows",
                     "Your agent follows them from your next message on. They can be up to 16 KiB. \
                      To remove them, send an empty string.\n\n\
-                     If AI agents are turned off, the request is refused with 409. An agent cannot \
-                     send this request.",
-                    refusing!(put_instructions, 404 => NOT_FOUND, 409 => CONFLICT),
+                     An agent cannot send this request.",
+                    refusing!(put_instructions, 404 => NOT_FOUND, 409 => TURN_AGENTS_ON),
                 ),
         )
         .route(
@@ -83,9 +81,8 @@ pub(crate) fn routes() -> Routes<Auth> {
                      An HTML page comes without scripts, styles, or any attribute but `href`.\n\n\
                      A long page comes in parts. If the answer has `next`, send that number as \
                      `from` to read on.\n\n\
-                     If AI agents are turned off, the request is refused with 409. If the leader \
-                     cannot read the page, it is refused with 502.",
-                refusing!(web_page, 409 => CONFLICT, 502 => UPSTREAM),
+                     If the leader cannot read the page, the request is refused with 502.",
+                refusing!(web_page, 409 => TURN_AGENTS_ON, 502 => UPSTREAM),
             ),
         )
         .route(
@@ -136,6 +133,9 @@ fn too_long(instructions: &str) -> Option<String> {
 
 /// Why a request that needs AI agents is refused while they are off.
 pub(crate) const AGENTS_ARE_OFF: &str = "AI agents are not turned on";
+
+/// What to do about [`AGENTS_ARE_OFF`].
+pub(crate) const TURN_AGENTS_ON: &str = "AI agents are off. Turn them on with `PUT /api/settings/agent`.";
 
 /// Refuses while AI agents are off.
 pub(crate) async fn agents_are_on(auth: &Auth) -> Result<(), Refusal> {

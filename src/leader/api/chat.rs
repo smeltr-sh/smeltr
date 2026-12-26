@@ -32,7 +32,7 @@ use crate::leader::store::{Actor, ConversationRecord, StoreError};
 
 use crate::leader::api::accounts::{store_call, unavailable};
 use crate::leader::api::agent_catalog::CATALOG;
-use crate::leader::api::agents::{AGENTS_ARE_OFF, agents_are_on};
+use crate::leader::api::agents::{AGENTS_ARE_OFF, TURN_AGENTS_ON, agents_are_on};
 use crate::leader::api::gate::{Auth, CSRF_HEADER, presented_key, presented_token};
 use crate::leader::api::route_list::{CONFLICT, Methods, NOT_FOUND, Routes, UPSTREAM, refusing};
 
@@ -49,7 +49,7 @@ pub(crate) fn routes() -> Routes<Auth> {
                      By default, the leader deletes a conversation 90 days after its last message. \
                      An administrator can change the number of days as `keepDays` in `PUT \
                      /api/settings/agent`.",
-                    refusing!(list, 409 => CONFLICT),
+                    refusing!(list, 409 => TURN_AGENTS_ON),
                 )
                 .post(
                     "Start a conversation with your AI agent",
@@ -61,9 +61,8 @@ pub(crate) fn routes() -> Routes<Auth> {
                      account.\n\n\
                      To choose a model, send an `id` from `GET /api/agent/models` as `model`, and \
                      one of its `efforts` as `effort`. `page` tells the agent which page of the GUI \
-                     you are on, so a script leaves it out.\n\n\
-                     If AI agents are turned off, the request is refused with 409.",
-                    refusing!(start, 404 => NOT_FOUND, 409 => CONFLICT),
+                     you are on, so a script leaves it out.",
+                    refusing!(start, 404 => NOT_FOUND, 409 => TURN_AGENTS_ON),
                 )
                 .succeeds(202),
         )
@@ -90,7 +89,7 @@ pub(crate) fn routes() -> Routes<Auth> {
                      older matches, use `skip` to specify how many of the newest matches to skip.\n\n\
                      An agent can read only the conversation it works in. It sends `this` as the \
                      ID, and at least one of `from`, `to` and `q`.",
-                    refusing!(read, 404 => NOT_FOUND, 409 => CONFLICT),
+                    refusing!(read, 404 => NOT_FOUND, 409 => TURN_AGENTS_ON),
                 )
                 .delete(
                     "Delete a conversation with your AI agent",
@@ -144,9 +143,8 @@ pub(crate) fn routes() -> Routes<Auth> {
                 "The leader asks the provider for the list. `default` is the model that an \
                      administrator set. A new conversation uses it unless you choose another. \
                      `efforts` and `contextTokens` are there only if the provider reports them.\n\n\
-                     If AI agents are turned off, the request is refused with 409. If the provider \
-                     does not answer, it is refused with 502.",
-                refusing!(models, 409 => CONFLICT, 502 => UPSTREAM),
+                     If the provider does not answer, the request is refused with 502.",
+                refusing!(models, 409 => TURN_AGENTS_ON, 502 => UPSTREAM),
             ),
         )
 }

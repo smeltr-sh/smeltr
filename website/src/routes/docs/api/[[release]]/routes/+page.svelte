@@ -264,7 +264,11 @@
               {#each op.refusals as { status, causes } (status)}
                 <li>
                   <strong>{status}</strong>
-                  {#each causes as cause, i (cause)}{#if i}<br />{/if}<Prose text={cause} />{/each}
+                  {#if causes.length > 1}
+                    <ul>
+                      {#each causes as cause (cause)}<li><Prose text={cause} /></li>{/each}
+                    </ul>
+                  {:else}<Prose text={causes[0]} />{/if}
                 </li>
               {/each}
             </ul>
