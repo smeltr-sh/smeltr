@@ -256,13 +256,16 @@ Two rules keep the ranges fitting the data:
    ranges could divide it. A range is too full only if it has
    more than about 5% of the rows besides that value, because a sketch is not
    exact.
-2. **Clusters on earlier ranges are brought together once they can fill a
-   cluster.** Files on the same ranges are always merged with each other,
-   whether or not the table still uses those ranges. When a partition's clusters
-   that are not full, on two or more earlier sets of ranges, add up to a full
-   cluster, the daily run makes one set of ranges from their files' own spreads.
-   It sorts each file again by that set, and later runs merge them. The result
-   is about a full cluster, so its rows are seldom sorted again.
+2. **Clusters on earlier ranges are brought together once they add up to the
+   sorted file cluster size.** Files on the same ranges are always merged with
+   each other, whether or not the table still uses those ranges. When a
+   partition's clusters that are not full, on two or more earlier sets of
+   ranges, add up to that size, the daily run makes one set of ranges from their
+   files' own spreads. It sorts each file again by that set, and later runs
+   merge them. The result is a full cluster unless sorting and merging make the
+   files more than a quarter smaller, so its rows are seldom sorted again. In a
+   partition that stops growing before they add up to that size, those clusters
+   stay apart.
 
 The day's spread is in the memory of the worker that maintains the table. If the
 worker stops, that day's new files are not counted. Saving the property changes

@@ -278,15 +278,16 @@ impl Run {
     }
 
     /// The files of a partition's clusters that are not full and are on ranges that the table had before, when such
-    /// clusters add up to a full one. Those of one set of ranges that add up to a full cluster by themselves are left to be
-    /// merged. `orders` has the partition's clusters by the order they are in, and loses those taken.
+    /// clusters add up to the cluster size. Those of one set of ranges that add up to a full cluster by themselves are left
+    /// to be merged. `orders` has the partition's clusters by the order they are in, and loses those taken.
     fn gathered<W, F>(&self, orders: &mut ByOrder<Measured<W, F>>) -> Option<Group<F>> {
         let mut scattered: Vec<&mut Vec<Measured<W, F>>> = (orders.iter_mut())
             .filter(|(order, clusters)| **order != FileOrder::Table && self.growing_bytes(clusters) < self.full())
             .map(|(_, clusters)| clusters)
             .collect();
         let bytes: u64 = scattered.iter().map(|clusters| self.growing_bytes(clusters)).sum();
-        if bytes < self.full() {
+        // Rewriting them can make them smaller, and a result that is not full would be gathered, and sorted, again.
+        if bytes < self.cluster_bytes {
             return None;
         }
         let taken =
@@ -2721,7 +2722,7 @@ mod tests {
     }
 
     #[test]
-    fn files_on_earlier_ranges_are_merged_among_themselves_and_gathered_once_they_fill_a_cluster() {
+    fn files_on_earlier_ranges_are_merged_among_themselves_and_gathered_at_the_cluster_size() {
         let on = |ranges: &str| FileOrder::Ranges(ranges.to_string());
         let mut files = vec![
             (100, "p1", FileOrder::Table),
@@ -2733,13 +2734,19 @@ mod tests {
         assert_eq!(
             regrouped(&files),
             [(Onto::Theirs, vec!["a1", "a2"])],
-            "500 bytes do not fill one"
+            "500 bytes are half the cluster size"
         );
-        files.push((250, "c2", on("c")));
+        files.push((490, "c2", on("c")));
         assert_eq!(
             regrouped(&files),
-            [(Onto::Together, vec!["a1", "a2", "b1", "c2"])],
-            "750 bytes on three sets of ranges"
+            [(Onto::Theirs, vec!["a1", "a2"])],
+            "990 bytes would make a full cluster, but could shrink to less than one"
+        );
+        files.push((10, "c3", on("c")));
+        assert_eq!(
+            regrouped(&files),
+            [(Onto::Together, vec!["a1", "a2", "b1", "c2", "c3"])],
+            "1000 bytes on three sets of ranges"
         );
         let files = [
             (400, "a1", on("a")),
@@ -2799,7 +2806,7 @@ mod tests {
         let by = By::Name {
             initial: HashMap::new(),
         };
-        let run = Run::new(300_000, 1_000_000, Day::default());
+        let run = Run::new(300_000, 900_000, Day::default());
         let rewrite = |group: &Group<Input>, (order, in_order): (SortOrder, bool)| {
             let rewrite = Rewrite {
                 objects: &objects,
