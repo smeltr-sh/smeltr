@@ -944,19 +944,19 @@ pub(crate) struct PutSettings {
 }
 
 /// The settings as stored, with `refused` beside them when a write was: the form shows what to correct.
-async fn answer(auth: &Auth, refused: Option<Refusal>) -> Envelope<OidcSettings> {
+async fn answer(auth: &Auth, refused: Option<Refusal>) -> Result<Envelope<OidcSettings>, Refusal> {
     let store = auth.store.clone();
-    let read = blocking(move || Settings::read(store.as_ref())).await;
-    let shown = read.map(|settings| SettingsDto {
+    let settings = blocking(move || Settings::read(store.as_ref())).await?;
+    let shown = SettingsDto {
         client_secret_set: settings.client_secret.is_some(),
         redirect_uri: redirect_uri(auth),
         settings,
-    });
-    Envelope::settings(shown, refused)
+    };
+    Ok(Envelope::settings(shown, refused))
 }
 
 /// `GET /api/settings/oidc`.
-async fn get_settings(State(auth): State<Auth>) -> Envelope<OidcSettings> {
+async fn get_settings(State(auth): State<Auth>) -> Result<Envelope<OidcSettings>, Refusal> {
     answer(&auth, None).await
 }
 
@@ -972,7 +972,7 @@ async fn put_settings(
     State(auth): State<Auth>,
     axum::Extension(actor): axum::Extension<Actor>,
     Json(request): Json<PutSettings>,
-) -> Envelope<OidcSettings> {
+) -> Result<Envelope<OidcSettings>, Refusal> {
     let refused = write(&auth, actor, request).await.err();
     answer(&auth, refused).await
 }

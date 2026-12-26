@@ -727,7 +727,8 @@ fn assemble(sources: &[&Column], src_of_row: &[(u32, u32)], fallback: DataType, 
 }
 
 /// How long one `Code` block may spend inside `while` loops per pipeline run. Checked between trips: a vectorized
-/// kernel cannot be interrupted. Sized against librdkafka's `max.poll.interval.ms`, the constraint that binds.
+/// kernel cannot be interrupted. A loop that ends on its own costs what it runs; a runaway one holds its transform
+/// thread this long for each slice of a batch.
 ///
 /// Per `Code` block, not per loop, per pipeline run or per batch. Per loop is no bound: a `while` inside a row-barrier
 /// `for` is charged once per element of the outer array, a multiplier the data picks. Per run or per batch widens the
@@ -735,7 +736,7 @@ fn assemble(sources: &[&Column], src_of_row: &[(u32, u32)], fallback: DataType, 
 /// `LoopBudgetExceeded` for a bug they never touched. One budget per block per pipeline run is what an operator can
 /// read off their own configuration; an array's length is not. A batch runs its pipelines once per slice
 /// (`cpu_cache::slice_bytes`), so a batch can spend the budget once per slice.
-pub const DEFAULT_LOOP_BUDGET: Duration = Duration::from_millis(100);
+pub const DEFAULT_LOOP_BUDGET: Duration = Duration::from_millis(500);
 
 /// Lift the accumulator values of the rows at `positions` (indices into `active`/`cur`) into a fresh chunk and point
 /// those rows at it.

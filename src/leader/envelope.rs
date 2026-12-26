@@ -1,6 +1,6 @@
 //! The shape every JSON route answers in: `ok`, the errors when it is not, and the route's own fields beside them.
-//! A page reads `ok` and `errors` the same way whatever it asked, and the editor puts an error on the step, row or
-//! field it names.
+//! A refusal ([`Refusal`]) has `ok` and `errors` alone. A page reads `ok` and `errors` the same way whatever it asked,
+//! and the editor puts an error on the step, row or field it names.
 //!
 //! The status says whether the route succeeded, and `ok` repeats it: a 2xx answers `ok: true`, a 4xx or 5xx
 //! `ok: false`, and no failure is answered at 200 (`docs/architecture/api.md`, The answer). On a 2xx, `errors` holds
@@ -71,38 +71,19 @@ impl<T> Envelope<T> {
     }
 }
 
-impl<T: Default> Envelope<T> {
-    pub fn refused(refusal: impl Into<Refusal>) -> Self {
-        let Refusal { status, errors, .. } = refusal.into();
-        Envelope::with(T::default(), status, errors)
-    }
-}
-
-/// What a settings page reads and saves: its settings, or none when they could not be read.
+/// What a settings page reads and saves.
 #[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 pub struct Settings<T> {
-    pub settings: Option<T>,
-}
-
-impl<T> Default for Settings<T> {
-    fn default() -> Self {
-        Settings { settings: None }
-    }
+    pub settings: T,
 }
 
 impl<T> Envelope<Settings<T>> {
-    /// Answers with the settings `read`. When `refused` is given, the write was refused, and it stands beside the
-    /// settings so the form shows them and what to correct. A `read` that failed answers its refusal, with no settings.
-    pub fn settings(read: Result<T, impl Into<Refusal>>, refused: Option<Refusal>) -> Self {
-        let body = match read {
-            Ok(settings) => Settings {
-                settings: Some(settings),
-            },
-            Err(refusal) => return Envelope::refused(refusal),
-        };
+    /// Answers with `settings`. `refused` says why a write was refused. It goes beside the settings, so the form shows
+    /// them and what to correct.
+    pub fn settings(settings: T, refused: Option<Refusal>) -> Self {
         match refused {
-            Some(Refusal { status, errors, .. }) => Envelope::with(body, status, errors),
-            None => Envelope::ok(body),
+            Some(Refusal { status, errors, .. }) => Envelope::with(Settings { settings }, status, errors),
+            None => Envelope::ok(Settings { settings }),
         }
     }
 }
@@ -110,21 +91,6 @@ impl<T> Envelope<Settings<T>> {
 impl Envelope {
     pub fn done() -> Self {
         Envelope::ok(Empty)
-    }
-}
-
-impl<T: Default> From<Refusal> for Envelope<T> {
-    fn from(refusal: Refusal) -> Self {
-        Envelope::refused(refusal)
-    }
-}
-
-impl<T: Default, E: Into<Refusal>> From<Result<T, E>> for Envelope<T> {
-    fn from(result: Result<T, E>) -> Self {
-        match result {
-            Ok(body) => Envelope::ok(body),
-            Err(e) => Envelope::refused(e),
-        }
     }
 }
 
@@ -301,9 +267,9 @@ impl std::fmt::Display for Refusal {
 }
 
 impl IntoResponse for Refusal {
-    fn into_response(mut self) -> Response {
-        let logged = self.logged.take();
-        let mut response = Envelope::<Empty>::refused(self).into_response();
+    fn into_response(self) -> Response {
+        let Refusal { status, errors, logged } = self;
+        let mut response = Envelope::with(Empty, status, errors).into_response();
         if let Some(reason) = logged {
             response.extensions_mut().insert(Reason(reason));
         }
@@ -461,18 +427,14 @@ impl From<super::git::GitError> for Refusal {
 mod tests {
     use super::*;
 
-    /// A write refused stands beside the settings as stored, so the form shows them and what to correct; a failed read
-    /// answers its refusal with no settings.
+    /// A write refused stands beside the settings as stored, so the form shows them and what to correct.
     #[test]
-    fn settings_stand_beside_a_refusal_and_are_none_when_unread() {
-        let refused = Envelope::settings(Ok::<_, Refusal>(7), Some(Refusal::invalid("no")));
+    fn settings_stand_beside_a_refusal() {
+        let refused = Envelope::settings(7, Some(Refusal::invalid("no")));
         assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(refused.body.settings, Some(7));
-        let read = Envelope::settings(Ok::<_, Refusal>(7), None);
+        assert_eq!(refused.body.settings, 7);
+        let read = Envelope::settings(7, None);
         assert_eq!((read.status, read.errors.len()), (StatusCode::OK, 0));
-        let unread = Envelope::<Settings<i32>>::settings(Err(Refusal::unavailable("down")), None);
-        assert_eq!(unread.status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(unread.body.settings, None);
     }
 
     /// An answer written as it is serialized is the same answer a response carries.
@@ -583,13 +545,23 @@ mod tests {
         })
         .to_json();
         assert_eq!(json, serde_json::json!({"ok": true, "errors": [], "commit": "abc"}));
-        let json = Envelope::<Body>::refused(Refusal::invalid("no")).to_json();
-        assert_eq!(json["ok"], false);
-        assert_eq!(json["errors"][0]["message"], "no");
-        assert_eq!(json["commit"], serde_json::Value::Null);
         assert_eq!(
             Envelope::done().to_json(),
             serde_json::json!({"ok": true, "errors": []})
+        );
+    }
+
+    /// A route's own fields are on its answer alone.
+    #[tokio::test]
+    async fn a_refusal_holds_ok_and_errors_alone() {
+        let refused: Result<Envelope<Settings<i32>>, Refusal> = Err(Refusal::invalid("no"));
+        let body = axum::body::to_bytes(refused.into_response().into_body(), usize::MAX);
+        let json: serde_json::Value = serde_json::from_slice(&body.await.unwrap()).unwrap();
+        let fields: Vec<&String> = json.as_object().unwrap().keys().collect();
+        assert_eq!(fields, ["errors", "ok"]);
+        assert_eq!(
+            (&json["ok"], &json["errors"][0]["message"]),
+            (&false.into(), &"no".into())
         );
     }
 
@@ -597,8 +569,7 @@ mod tests {
     #[test]
     fn ok_is_the_status() {
         assert!(Envelope::with(Empty, StatusCode::OK, vec![ApiError::new("a warning")]).to_json()["ok"] == true);
-        let refused = Envelope::<Empty>::refused(Refusal::conflict("taken"));
-        assert_eq!(refused.status, StatusCode::CONFLICT);
+        let refused = Envelope::with(Empty, StatusCode::CONFLICT, vec![ApiError::new("taken")]);
         assert_eq!(refused.to_json()["ok"], false);
     }
 

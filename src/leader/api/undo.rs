@@ -11,7 +11,7 @@ use crate::leader::api::files::{does_not_load, refuse_removing_manifest};
 use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::store::Actor;
-use crate::leader::{AppState, blocking_answer, git};
+use crate::leader::{AppState, blocking, git};
 use crate::startup_config::leader_data_dir;
 
 pub(crate) fn routes() -> Routes<AppState> {
@@ -88,8 +88,12 @@ pub(crate) enum UndoRequest {
 
 /// Puts one object, or one file no section owns, back the way it was where the branch left `main`, as one save on
 /// the branch.
-async fn undo(Extension(actor): Extension<Actor>, at: Addressed, Json(req): Json<UndoRequest>) -> Envelope<Save> {
-    blocking_answer(move || undo_in(&leader_data_dir(), &at.branch, at.base, &at.area, req, &actor)).await
+async fn undo(
+    Extension(actor): Extension<Actor>,
+    at: Addressed,
+    Json(req): Json<UndoRequest>,
+) -> Result<Envelope<Save>, Refusal> {
+    blocking(move || undo_in(&leader_data_dir(), &at.branch, at.base, &at.area, req, &actor)).await
 }
 
 /// `now` with the object `id` as `was` holds it, after the object it followed there, or removed when `was` has
@@ -159,38 +163,31 @@ fn undo_in(
     scope: &str,
     req: UndoRequest,
     author: &Actor,
-) -> Envelope<Save> {
+) -> Result<Envelope<Save>, Refusal> {
     let mut writing = match Writing::open_in(data_dir, branch, base.as_deref(), scope) {
         Ok(writing) => writing,
         Err(e) => return Save::refused(e),
     };
     let repo = writing.repo().to_path_buf();
-    match git::branch_exists(&repo, branch) {
-        Ok(true) => {}
-        Ok(false) => {
-            return Envelope::refused(Refusal::conflict(format!(
+    match git::branch_exists(&repo, branch)? {
+        true => {}
+        false => {
+            return Err(Refusal::conflict(format!(
                 "{branch:?} has no saves, so there is nothing to undo"
             )));
         }
-        Err(e) => return Envelope::refused(e),
     }
-    let left_at = match git::branch_base(&repo, branch) {
-        Ok(left_at) => left_at,
-        Err(e) => return Envelope::refused(e),
-    };
+    let left_at = git::branch_base(&repo, branch)?;
     let (section, id) = match req {
         UndoRequest::Object { section, id } => (section, id),
         UndoRequest::File { path } => return undo_file_in(data_dir, branch, scope, &writing, &left_at, &path, author),
     };
     let id = id.as_str();
-    let was = match Reading::open_commit_in(data_dir, branch, scope, &left_at) {
-        Ok(reading) => reading.raw().file,
-        Err(e) => return Envelope::refused(e),
-    };
+    let was = Reading::open_commit_in(data_dir, branch, scope, &left_at)?.raw().file;
     let mut file = writing.read().file;
 
     let missing = || {
-        Envelope::refused(Refusal::not_found(format!(
+        Err(Refusal::not_found(format!(
             "there is no {} {id:?} on {branch:?} or where it left {}",
             section.noun(),
             git::MAIN_BRANCH
@@ -216,7 +213,7 @@ fn undo_in(
                             content: Some(then),
                         }),
                         (Ok(_), Ok(_)) => {}
-                        (Err(e), _) | (_, Err(e)) => return Envelope::refused(e),
+                        (Err(e), _) | (_, Err(e)) => return Err(e.into()),
                     }
                 }
                 file.lookup_tables = p.objects;
@@ -242,7 +239,7 @@ fn undo_in(
         format!("{name:?}")
     };
     if same {
-        return Envelope::refused(Refusal::conflict(format!(
+        return Err(Refusal::conflict(format!(
             "{} {shown} is as it was where {branch:?} left {}: there is nothing to undo",
             section.noun(),
             git::MAIN_BRANCH
@@ -269,14 +266,14 @@ fn undo_file_in(
     left_at: &str,
     within: &str,
     author: &Actor,
-) -> Envelope<Save> {
+) -> Result<Envelope<Save>, Refusal> {
     let path = format!("{}/{within}", writing.prefix());
     // A `..` would reach past the bundle the checks below read.
     if within
         .split('/')
         .any(|part| part.is_empty() || part == "." || part == "..")
     {
-        return Envelope::refused(Refusal::invalid(format!("{path:?} is not a path within the bundle")));
+        return Err(Refusal::invalid(format!("{path:?} is not a path within the bundle")));
     }
     let unowned = [
         config_file::SAMPLES_DIR,
@@ -286,12 +283,12 @@ fn undo_file_in(
     .iter()
     .any(|dir| within.starts_with(&format!("{dir}/")));
     if !unowned && !does_not_load(&mut writing.files(), within) {
-        let did_not_load = match Reading::open_commit_in(data_dir, branch, scope, left_at) {
-            Ok(reading) => does_not_load(&mut reading.files(), within),
-            Err(e) => return Envelope::refused(e),
-        };
+        let did_not_load = does_not_load(
+            &mut Reading::open_commit_in(data_dir, branch, scope, left_at)?.files(),
+            within,
+        );
         if !did_not_load {
-            return Envelope::refused(Refusal::invalid(format!(
+            return Err(Refusal::invalid(format!(
                 "{path} reads as objects: undo the changes to each object instead"
             )));
         }
@@ -299,18 +296,16 @@ fn undo_file_in(
     let read = |commit: &str| blob_at(writing.repo(), commit, &path);
     let (then, now) = match (read(left_at), read(&writing.parent)) {
         (Ok(then), Ok(now)) => (then, now),
-        (Err(e), _) | (_, Err(e)) => return Envelope::refused(e),
+        (Err(e), _) | (_, Err(e)) => return Err(e.into()),
     };
     if then == now {
-        return Envelope::refused(Refusal::conflict(format!(
+        return Err(Refusal::conflict(format!(
             "{path} is as it was where {branch:?} left {}: there is nothing to undo",
             git::MAIN_BRANCH
         )));
     }
-    if then.is_none()
-        && let Err(e) = refuse_removing_manifest(writing, within, &path)
-    {
-        return Envelope::refused(e);
+    if then.is_none() {
+        refuse_removing_manifest(writing, within, &path)?;
     }
     let edits = vec![git::FileEdit {
         path: within.to_string(),
@@ -323,10 +318,7 @@ fn undo_file_in(
         (_, Some(id)) => format!("test {id}"),
         _ => format!("file {path}"),
     };
-    match writing.commit(edits, &format!("undo changes to {named}"), author) {
-        Ok(commit) => Save::done(commit),
-        Err(e) => Save::refused(e),
-    }
+    Save::answer(writing.commit(edits, &format!("undo changes to {named}"), author), &[])
 }
 
 #[cfg(test)]
@@ -337,7 +329,7 @@ mod tests {
         a_source, as_json, commit_to, main_with_routes, pipeline_p, save_work, work,
     };
 
-    fn undo_on_work(data: &Path, section: Section, id: &str) -> Envelope<Save> {
+    fn undo_on_work(data: &Path, section: Section, id: &str) -> Result<Envelope<Save>, Refusal> {
         let req = UndoRequest::Object {
             section,
             id: id.to_string(),
@@ -357,7 +349,7 @@ mod tests {
         });
         let before = saves_on_work(&data).len();
 
-        let undone = undo_on_work(&data, Section::Pipelines, "p");
+        let undone = undo_on_work(&data, Section::Pipelines, "p").unwrap();
         assert!(undone.succeeded(), "{undone:?}");
         let saves = saves_on_work(&data);
         assert_eq!(saves.len(), before + 1, "one new save");
@@ -372,7 +364,7 @@ mod tests {
         let data = main_with_routes("undo-added");
         save_work(&data, Touches::Sources, |file| file.sources.push(a_source("s2")));
 
-        let undone = undo_on_work(&data, Section::Sources, "s2");
+        let undone = undo_on_work(&data, Section::Sources, "s2").unwrap();
         assert!(undone.succeeded(), "{undone:?}");
         assert_eq!(as_json(&work(&data).sources), as_json(&vec![a_source("s1")]));
         assert_eq!(saves_on_work(&data)[0].subject, "undo changes to source s2");
@@ -384,7 +376,7 @@ mod tests {
         let data = main_with_routes("undo-removed");
         save_work(&data, Touches::Routes, |file| file.routes.retain(|r| r.id != "r2"));
 
-        let undone = undo_on_work(&data, Section::Routes, "r2");
+        let undone = undo_on_work(&data, Section::Routes, "r2").unwrap();
         assert!(undone.succeeded(), "{undone:?}");
         let ids: Vec<String> = work(&data).routes.into_iter().map(|r| r.id).collect();
         assert_eq!(ids, ["r1", "r2", "r3"]);
@@ -400,7 +392,7 @@ mod tests {
             file.routes.push(r1);
         });
 
-        let undone = undo_on_work(&data, Section::Routes, "r1");
+        let undone = undo_on_work(&data, Section::Routes, "r1").unwrap();
         assert!(undone.succeeded(), "{undone:?}");
         let routes = work(&data).routes;
         let ids: Vec<&str> = routes.iter().map(|r| r.id.as_str()).collect();
@@ -414,7 +406,7 @@ mod tests {
         let data = main_with_routes("undo-reordered");
         save_work(&data, Touches::Routes, |file| file.routes.rotate_left(1));
 
-        let undone = undo_on_work(&data, Section::Routes, "r1");
+        let undone = undo_on_work(&data, Section::Routes, "r1").unwrap();
         assert!(undone.succeeded(), "{undone:?}");
         let ids: Vec<String> = work(&data).routes.into_iter().map(|r| r.id).collect();
         assert_eq!(ids, ["r1", "r2", "r3"]);
@@ -427,16 +419,10 @@ mod tests {
         save_work(&data, Touches::Sources, |file| file.sources.push(a_source("s2")));
         let tip = git::branch_tip(&git::repo_path(&data), "work");
 
-        let same = undo_on_work(&data, Section::Routes, "r1");
-        assert!(
-            !same.succeeded() && same.errors[0].message.contains("nothing to undo"),
-            "{same:?}"
-        );
-        let neither = undo_on_work(&data, Section::Routes, "r9");
-        assert!(
-            !neither.succeeded() && neither.errors[0].message.contains("no route \"r9\""),
-            "{neither:?}"
-        );
+        let same = undo_on_work(&data, Section::Routes, "r1").unwrap_err();
+        assert!(same.errors[0].message.contains("nothing to undo"), "{same:?}");
+        let neither = undo_on_work(&data, Section::Routes, "r9").unwrap_err();
+        assert!(neither.errors[0].message.contains("no route \"r9\""), "{neither:?}");
         assert_eq!(
             git::branch_tip(&git::repo_path(&data), "work"),
             tip,
@@ -455,7 +441,7 @@ mod tests {
         writing.commit(vec![edit], "an edit", &Actor::system()).unwrap();
     }
 
-    fn undo_file_on_work(data: &Path, path: &str) -> Envelope<Save> {
+    fn undo_file_on_work(data: &Path, path: &str) -> Result<Envelope<Save>, Refusal> {
         let req = UndoRequest::File { path: path.to_string() };
         undo_in(data, "work", None, "shared", req, &Actor::system())
     }
@@ -475,7 +461,7 @@ mod tests {
         commit_to(&data, git::MAIN_BRANCH, &[("samples/s.json", sample.to_vec())]);
         edit_work(&data, "samples/s.json", None);
 
-        let undone = undo_file_on_work(&data, "samples/s.json");
+        let undone = undo_file_on_work(&data, "samples/s.json").unwrap();
         assert!(undone.succeeded(), "{undone:?}");
         assert_eq!(on_work(&data, "samples/s.json").as_deref(), Some(&sample[..]));
         let saves = saves_on_work(&data);
@@ -489,7 +475,7 @@ mod tests {
         let data = main_with_routes("undo-test");
         edit_work(&data, "tests/t.json", Some(b"{}"));
 
-        let undone = undo_file_on_work(&data, "tests/t.json");
+        let undone = undo_file_on_work(&data, "tests/t.json").unwrap();
         assert!(undone.succeeded(), "{undone:?}");
         assert_eq!(on_work(&data, "tests/t.json"), None);
         std::fs::remove_dir_all(&data).ok();
@@ -502,7 +488,7 @@ mod tests {
         commit_to(&data, git::MAIN_BRANCH, &[("destinations.json", b"{".to_vec())]);
         edit_work(&data, "destinations.json", None);
 
-        let undone = undo_file_on_work(&data, "destinations.json");
+        let undone = undo_file_on_work(&data, "destinations.json").unwrap();
         assert!(undone.succeeded(), "{undone:?}");
         assert_eq!(on_work(&data, "destinations.json").as_deref(), Some(&b"{"[..]));
         std::fs::remove_dir_all(&data).ok();
@@ -515,19 +501,13 @@ mod tests {
         edit_work(&data, "samples/s.json", Some(b"{}"));
         let tip = git::branch_tip(&git::repo_path(&data), "work");
 
-        let objects = undo_file_on_work(&data, "routes.json");
+        let objects = undo_file_on_work(&data, "routes.json").unwrap_err();
+        assert!(objects.errors[0].message.contains("reads as objects"), "{objects:?}");
+        let same = undo_file_on_work(&data, "samples/other.json").unwrap_err();
+        assert!(same.errors[0].message.contains("nothing to undo"), "{same:?}");
+        let outside = undo_file_on_work(&data, "samples/../../groups/west/system.json").unwrap_err();
         assert!(
-            !objects.succeeded() && objects.errors[0].message.contains("reads as objects"),
-            "{objects:?}"
-        );
-        let same = undo_file_on_work(&data, "samples/other.json");
-        assert!(
-            !same.succeeded() && same.errors[0].message.contains("nothing to undo"),
-            "{same:?}"
-        );
-        let outside = undo_file_on_work(&data, "samples/../../groups/west/system.json");
-        assert!(
-            !outside.succeeded() && outside.errors[0].message.contains("not a path within the bundle"),
+            outside.errors[0].message.contains("not a path within the bundle"),
             "{outside:?}"
         );
         assert_eq!(
@@ -552,7 +532,7 @@ mod tests {
             &[("pipelines/p.json", json_bytes(&pipeline_p(Some("2"))))],
         );
 
-        let undone = undo_on_work(&data, Section::Pipelines, "p");
+        let undone = undo_on_work(&data, Section::Pipelines, "p").unwrap();
         assert!(undone.succeeded(), "{undone:?}");
         assert_eq!(as_json(&work(&data).pipelines), as_json(&vec![pipeline_p(None)]));
         assert_eq!(git::branch_base(&git::repo_path(&data), "work").unwrap(), left_at);
@@ -583,18 +563,15 @@ mod tests {
             &[("lookups/hosts.csv", pointer(b"ip;host\n10.0.0.1;web\n"))],
         );
 
-        let undone = undo_on_work(&data, Section::LookupTables, "hosts");
+        let undone = undo_on_work(&data, Section::LookupTables, "hosts").unwrap();
         assert!(undone.succeeded(), "{undone:?}");
         let tip = git::branch_tip(&repo, "work").unwrap();
         let file = git::read_blobs(&repo, &tip, &["shared/lookups/hosts.csv".to_string()]).unwrap();
         assert_eq!(file[0].as_ref(), Some(&was));
         assert_eq!(saves_on_work(&data)[0].subject, "undo changes to lookup table hosts");
 
-        let again = undo_on_work(&data, Section::LookupTables, "hosts");
-        assert!(
-            !again.succeeded() && again.errors[0].message.contains("nothing to undo"),
-            "{again:?}"
-        );
+        let again = undo_on_work(&data, Section::LookupTables, "hosts").unwrap_err();
+        assert!(again.errors[0].message.contains("nothing to undo"), "{again:?}");
         std::fs::remove_dir_all(&data).ok();
     }
 
@@ -613,7 +590,7 @@ mod tests {
             &[("lookup-tables.json", tables), ("lookups/hosts.csv", pointer)],
         );
 
-        let undone = undo_on_work(&data, Section::LookupTables, "hosts");
+        let undone = undo_on_work(&data, Section::LookupTables, "hosts").unwrap();
         assert!(undone.succeeded(), "{undone:?}");
         let tip = git::branch_tip(&repo, "work").unwrap();
         let file = git::read_blobs(&repo, &tip, &["shared/lookups/hosts.csv".to_string()]).unwrap();

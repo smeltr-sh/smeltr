@@ -246,7 +246,7 @@ mod tests {
         let state = crate::leader::secrets_delivery_tests::state("log-levels-held");
         let set = levels(None, &[("sources", "trace")]);
         let sent = serde_json::from_value(serde_json::to_value(&set).unwrap()).unwrap();
-        let put = put_settings(State(state.clone()), None, Json(sent)).await;
+        let put = put_settings(State(state.clone()), None, Json(sent)).await.unwrap();
         assert!(put.succeeded());
         assert_eq!(state.log_levels.get(), set);
         let restarted = AppState {

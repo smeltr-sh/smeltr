@@ -412,16 +412,14 @@ fn checked(serving: &Tls, headers: &axum::http::HeaderMap, certificate: &str, ke
     };
     let key = key.as_bytes().to_vec();
     let required = must_serve(serving, headers);
-    if let Err(e) = tls::check_supplied(&chain, &key, ca.as_bytes(), &serving.names, &required) {
-        return Err(Refusal::invalid(e));
-    }
+    tls::check_supplied(&chain, &key, ca.as_bytes(), &serving.names, &required).map_err(Refusal::invalid)?;
     // A certificate under the root every worker already verifies by is served at once. One under another root
     // reaches the fleet the way a new authority does: published first, served once the fleet holds it.
     let rotates = tls::supplying_changes_root(&serving.dir, &chain, ca.as_bytes()).map_err(Refusal::unavailable)?;
     // One rotation at a time: an upload that would begin one over an open rotation is refused, where a renewal
     // changes no root and is served whatever is open.
-    if rotates && let Err(e) = tls::rotation_may_begin(&serving.dir, tls::Installs::Supplied) {
-        return Err(e.into());
+    if rotates {
+        tls::rotation_may_begin(&serving.dir, tls::Installs::Supplied)?;
     }
     let fingerprint = tls::describe(&chain, "the certificate")
         .map_err(Refusal::invalid)?
@@ -562,7 +560,7 @@ async fn create(
     State(state): State<Certificates>,
     actor: axum::Extension<Actor>,
     request: Json<NewCertificate>,
-) -> Envelope {
+) -> Result<Envelope, Refusal> {
     certificates::create_certificate(State(state.leader), Some(actor), request).await
 }
 
@@ -584,19 +582,17 @@ async fn replace(
         )
     };
     let Some(serving) = state.tls.clone() else {
-        return Ok(store(request).await);
+        return store(request).await;
     };
     let _ordered = state.auth.settings_writes.lock().await;
     match certificates::served_names(&serving.dir) {
         Ok(served) if served.contains(&name) => {}
-        Ok(_) => return Ok(store(request).await),
+        Ok(_) => return store(request).await,
         Err(e) => return Err(Refusal::unavailable(e)),
     }
     checked(&serving, &headers, &request.certificate, &request.private_key)?;
-    let stored = store(request).await;
-    if stored.succeeded() {
-        serve_newest(&state, &actor, &serving, &headers, &name).await?;
-    }
+    let stored = store(request).await?;
+    serve_newest(&state, &actor, &serving, &headers, &name).await?;
     Ok(stored)
 }
 
@@ -867,7 +863,8 @@ mod renewal_tests {
             State(state.leader.clone()),
             axum::Extension(Actor::system()),
         )
-        .await;
+        .await
+        .unwrap();
         assert!(regenerated.succeeded(), "{:?}", regenerated.errors);
         renew_issued(&state, &serving).await;
         assert_eq!(presented(&socket), own_newest(&state));

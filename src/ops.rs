@@ -613,6 +613,12 @@ pub(crate) mod testing {
                 validity.set_valid(1, false);
                 Column::list_from_parts(offsets, child, validity, 4)
             }
+            Variant => {
+                let text = rows_of(p, &Str);
+                let variants = crate::format::tag::to_variant(&text, p);
+                text.reclaim(p);
+                variants
+            }
             other => panic!("no rows for {other:?}"),
         }
     }

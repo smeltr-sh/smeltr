@@ -50,13 +50,16 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// route, so routes and records together bound what one request costs.
 const MAX_ROUTES: usize = 200;
 
+fn too_large(message: String) -> Refusal {
+    Refusal::new(axum::http::StatusCode::PAYLOAD_TOO_LARGE, message)
+}
+
 /// `Err` with what to tell the visitor when a request is bigger than the demo runs: a sample past what a sample may
 /// hold (`config_file::MAX_SAMPLE_RECORDS`), or more than [`MAX_ROUTES`] routes. Refused before it takes a core.
 fn refuse_oversized<'a>(
     bundles: impl IntoIterator<Item = &'a FileConfig>,
     samples: impl IntoIterator<Item = &'a SampleDto>,
 ) -> Result<(), Refusal> {
-    let too_large = |message: String| Refusal::new(axum::http::StatusCode::PAYLOAD_TOO_LARGE, message);
     let routes: usize = bundles.into_iter().map(|b| b.routes.len()).sum();
     if routes > MAX_ROUTES {
         return Err(too_large(format!(
@@ -67,11 +70,6 @@ fn refuse_oversized<'a>(
         .into_iter()
         .try_for_each(|s| config_file::refuse_sample_size(s.table.rows.len()))
         .map_err(too_large)
-}
-
-/// What [`Service::run`] answers when the run did not finish.
-fn unavailable<T: Default>(message: String) -> Envelope<T> {
-    Envelope::refused(Refusal::unavailable(message))
 }
 
 #[derive(Clone)]
@@ -148,30 +146,27 @@ impl Service {
         &self,
         bundle: Bundle,
         samples: S,
-        run: impl FnOnce(String, DeclaredAt, S) -> Envelope<T> + Send + 'static,
-    ) -> Envelope<T>
+        run: impl FnOnce(String, DeclaredAt, S) -> Result<T, Refusal> + Send + 'static,
+    ) -> Result<T, Refusal>
     where
-        T: Default + Send + 'static,
+        T: Send + 'static,
         S: Send + 'static,
         for<'a> &'a S: IntoIterator<Item = &'a SampleDto>,
     {
-        if let Err(e) = refuse_oversized(bundle.files(), &samples) {
-            return Envelope::refused(e);
-        }
+        refuse_oversized(bundle.files(), &samples)?;
         let s = self.clone();
-        self.run(unavailable, move || match s.runnable(bundle) {
-            Ok((config, declared_at)) => run(config, declared_at, samples),
-            Err(e) => Envelope::refused(e),
+        self.run(move || {
+            let (config, declared_at) = s.runnable(bundle)?;
+            run(config, declared_at, samples)
         })
         .await
     }
 
-    /// `work` on a core, or a failure once [`REQUEST_TIMEOUT`] passes.
+    /// What `work` returns, run on a core, or a refusal once [`REQUEST_TIMEOUT`] passes.
     async fn run<T: Send + 'static>(
         &self,
-        failed: impl FnOnce(String) -> T,
-        work: impl FnOnce() -> T + Send + 'static,
-    ) -> T {
+        work: impl FnOnce() -> Result<T, Refusal> + Send + 'static,
+    ) -> Result<T, Refusal> {
         let cores = self.cores.clone();
         let ran = tokio::time::timeout(REQUEST_TIMEOUT, async move {
             let core = cores.acquire_owned().await.map_err(|e| e.to_string())?;
@@ -183,8 +178,8 @@ impl Service {
         .await;
         match ran {
             Ok(Ok(answer)) => answer,
-            Ok(Err(e)) => failed(format!("internal error: {e}")),
-            Err(_) => failed("this took too long for the demo to run".into()),
+            Ok(Err(e)) => Err(Refusal::unavailable(format!("internal error: {e}"))),
+            Err(_) => Err(Refusal::unavailable("this took too long for the demo to run")),
         }
     }
 }
@@ -212,23 +207,18 @@ struct PreviewBody {
     dictionary: bool,
 }
 
-async fn preview(State(service): State<Service>, Json(body): Json<PreviewBody>) -> Envelope<Preview> {
+async fn preview(State(service): State<Service>, Json(body): Json<PreviewBody>) -> Result<Envelope<Preview>, Refusal> {
     let failed = |e: String| Preview::failed("load", vec![ApiError::new(e)], vec![]);
-    if let Err(e) = refuse_oversized(body.bundle.files(), body.sample.iter()) {
-        return Envelope::refused(e);
-    }
+    refuse_oversized(body.bundle.files(), body.sample.iter())?;
     let s = service.clone();
     service
-        .run(unavailable, move || {
+        .run(move || {
             let (file, pipeline) = match body.bundle.previewed(body.pipeline) {
                 Ok(previewed) => previewed,
-                Err(e) => return failed(e),
+                Err(e) => return Ok(failed(e)),
             };
             let declared_at = s.declared_at(&file);
-            let config = match serde_json::to_string(&file) {
-                Ok(config) => config,
-                Err(e) => return Envelope::refused(Refusal::internal(e.to_string())),
-            };
+            let config = serde_json::to_string(&file).map_err(|e| Refusal::internal(e.to_string()))?;
             let table = body.sample.map(|s| s.table).unwrap_or_default();
             let req = PreviewRequest {
                 config,
@@ -243,7 +233,7 @@ async fn preview(State(service): State<Service>, Json(body): Json<PreviewBody>) 
                 test: None,
                 locked: None,
             };
-            run_preview(req, declared_at, &table)
+            Ok(run_preview(req, declared_at, &table))
         })
         .await
 }
@@ -256,7 +246,10 @@ struct RoutePreviewBody {
     sample: SampleDto,
 }
 
-async fn route_preview(State(service): State<Service>, Json(body): Json<RoutePreviewBody>) -> Envelope<RoutePreview> {
+async fn route_preview(
+    State(service): State<Service>,
+    Json(body): Json<RoutePreviewBody>,
+) -> Result<Envelope<RoutePreview>, Refusal> {
     let run = |config: String, declared_at, [sample]: [_; 1]| run_route_preview(&config, sample, declared_at);
     service.over(body.bundle, [body.sample], run).await
 }
@@ -273,7 +266,7 @@ struct CaptureFilterCheckBody {
 async fn check_capture_filter(
     State(service): State<Service>,
     Json(body): Json<CaptureFilterCheckBody>,
-) -> Envelope<CaptureFilterCheck> {
+) -> Result<Envelope<CaptureFilterCheck>, Refusal> {
     let (text, destination) = (body.text, body.destination);
     let check = move |config, declared_at, _| {
         let asked = CaptureFilterRequest {
@@ -281,7 +274,7 @@ async fn check_capture_filter(
             text,
             destination,
         };
-        preview::check_capture_filter(&asked, &declared_at).into()
+        preview::check_capture_filter(&asked, &declared_at).map(Envelope::ok)
     };
     service.over(body.bundle, None, check).await
 }
@@ -299,7 +292,10 @@ struct CompletionsBody {
     at: DotAt,
 }
 
-async fn completions(State(service): State<Service>, Json(body): Json<CompletionsBody>) -> Envelope<Completions> {
+async fn completions(
+    State(service): State<Service>,
+    Json(body): Json<CompletionsBody>,
+) -> Result<Envelope<Completions>, Refusal> {
     let (pipeline, text, dot, at) = (body.pipeline, body.text, body.dot, body.at);
     let complete = move |config, declared_at, sample: Option<SampleDto>| {
         let asked = CompletionsRequest {
@@ -311,41 +307,43 @@ async fn completions(State(service): State<Service>, Json(body): Json<Completion
             at,
         };
         let columns = sample.map(|s| s.table.columns).unwrap_or_default();
-        preview::completions(&asked, &declared_at, &columns).into()
+        preview::completions(&asked, &declared_at, &columns).map(Envelope::ok)
     };
     service.over(body.bundle, body.sample, complete).await
 }
 
 /// What a save of this bundle would refuse it for, each error where the editor puts it. `ok` when a save would take
 /// it.
-async fn validate(State(service): State<Service>, Json(bundle): Json<Bundle>) -> Envelope {
-    if let Err(e) = refuse_oversized(bundle.files(), []) {
-        return Envelope::refused(e);
-    }
+async fn validate(State(service): State<Service>, Json(bundle): Json<Bundle>) -> Result<Envelope, Refusal> {
+    refuse_oversized(bundle.files(), [])?;
     let s = service.clone();
     service
-        .run(unavailable, move || {
-            let (file, _) = match bundle.merged() {
-                Ok(merged) => merged,
-                Err(e) => return Envelope::refused(Refusal::invalid(e)),
-            };
+        .run(move || {
+            let (file, _) = bundle.merged().map_err(Refusal::invalid)?;
             let declared_at = s.declared_at(&file);
             let errors = config_file::validation_errors_at(file, &declared_at);
             let status = match errors.is_empty() {
                 true => axum::http::StatusCode::OK,
                 false => axum::http::StatusCode::UNPROCESSABLE_ENTITY,
             };
-            Envelope::with(Empty, status, errors.iter().map(ApiError::from_validation).collect())
+            let errors = errors.iter().map(ApiError::from_validation).collect();
+            Ok(Envelope::with(Empty, status, errors))
         })
         .await
 }
 
-async fn line_breaker(State(service): State<Service>, Json(req): Json<LineBreakerRequest>) -> Envelope {
-    service.run(unavailable, move || line_breaker_verdict(req)).await
+async fn line_breaker(
+    State(service): State<Service>,
+    Json(req): Json<LineBreakerRequest>,
+) -> Result<Envelope, Refusal> {
+    service.run(move || line_breaker_verdict(req)).await
 }
 
-async fn format(State(service): State<Service>, Json(req): Json<FormatRequest>) -> Envelope<Formatted> {
-    service.run(unavailable, move || format_code(req)).await
+async fn format(
+    State(service): State<Service>,
+    Json(req): Json<FormatRequest>,
+) -> Result<Envelope<Formatted>, Refusal> {
+    service.run(move || Ok(format_code(req))).await
 }
 
 #[derive(serde::Deserialize)]
@@ -364,7 +362,7 @@ struct TestsBody {
     run: Vec<String>,
 }
 
-#[derive(Default, serde::Serialize)]
+#[derive(serde::Serialize)]
 struct Tests {
     tests: Vec<TestSummary>,
     results: Vec<TestResult>,
@@ -372,22 +370,17 @@ struct Tests {
 
 /// A scope's tests as the leader lists them, and what each named in `run` makes of the bundle, as the leader runs
 /// them (`smeltr::leader::preview::run_test`).
-async fn tests(State(service): State<Service>, Json(body): Json<TestsBody>) -> Envelope<Tests> {
-    if let Err(e) = refuse_oversized(body.bundle.files(), &body.samples) {
-        return Envelope::refused(e);
-    }
+async fn tests(State(service): State<Service>, Json(body): Json<TestsBody>) -> Result<Envelope<Tests>, Refusal> {
+    refuse_oversized(body.bundle.files(), &body.samples)?;
     let s = service.clone();
     service
-        .run(unavailable, move || {
+        .run(move || {
             let scope = body
                 .bundle
                 .group_id
                 .clone()
                 .unwrap_or_else(|| config_file::SHARED_DIR.to_string());
-            let (config, declared_at) = match s.runnable(body.bundle) {
-                Ok(runnable) => runnable,
-                Err(e) => return Envelope::refused(e),
-            };
+            let (config, declared_at) = s.runnable(body.bundle)?;
             let results = body
                 .run
                 .iter()
@@ -397,10 +390,10 @@ async fn tests(State(service): State<Service>, Json(body): Json<TestsBody>) -> E
                     run_test(test, &scope, &config, Ok(sample), &declared_at)
                 })
                 .collect();
-            Envelope::ok(Tests {
+            Ok(Envelope::ok(Tests {
                 tests: body.tests.iter().map(TestDto::summary).collect(),
                 results,
-            })
+            }))
         })
         .await
 }
@@ -416,22 +409,19 @@ struct TestLockBody {
 }
 
 /// What locking `lock` holds of the bundle, as the leader locks it (`smeltr::leader::preview::lock_test`).
-async fn test_lock(State(service): State<Service>, Json(body): Json<TestLockBody>) -> Envelope<config_file::Locked> {
-    if let Err(e) = refuse_oversized(body.bundle.files(), &body.samples) {
-        return Envelope::refused(e);
-    }
+async fn test_lock(
+    State(service): State<Service>,
+    Json(body): Json<TestLockBody>,
+) -> Result<Envelope<config_file::Locked>, Refusal> {
+    refuse_oversized(body.bundle.files(), &body.samples)?;
     let s = service.clone();
     service
-        .run(unavailable, move || {
-            let (config, declared_at) = match s.runnable(body.bundle) {
-                Ok(runnable) => runnable,
-                Err(e) => return Envelope::refused(e),
-            };
+        .run(move || {
+            let (config, declared_at) = s.runnable(body.bundle)?;
             let sample = body.samples.into_iter().find(|s| s.id == body.lock.sample);
-            match lock_test(&body.lock, &config, Ok(sample), &declared_at) {
-                Ok(locked) => Envelope::ok(locked),
-                Err(message) => Envelope::refused(Refusal::invalid(message)),
-            }
+            lock_test(&body.lock, &config, Ok(sample), &declared_at)
+                .map(Envelope::ok)
+                .map_err(Refusal::invalid)
         })
         .await
 }
@@ -452,15 +442,16 @@ struct FleetGroup {
 
 /// The fleet's map of a branch, as the leader's `/api/map` draws it. The demo's fleet raises no warnings and keeps no
 /// series; its measurements are the page's.
-async fn map(State(service): State<Service>, Json(fleet): Json<Fleet>) -> Envelope<smeltr::leader::map::Map> {
+async fn map(
+    State(service): State<Service>,
+    Json(fleet): Json<Fleet>,
+) -> Result<Envelope<smeltr::leader::map::Map>, Refusal> {
     let bundles = std::iter::once(&fleet.shared).chain(fleet.groups.iter().map(|g| &g.config));
-    if let Err(e) = refuse_oversized(bundles, []) {
-        return Envelope::refused(e);
-    }
+    refuse_oversized(bundles, [])?;
     let at = BundleAt::Dir(service.bundle.clone());
     let raw = |file: FileConfig| RawBundle::current(file);
     service
-        .run(unavailable, move || {
+        .run(move || {
             let groups = fleet
                 .groups
                 .into_iter()
@@ -470,7 +461,13 @@ async fn map(State(service): State<Service>, Json(fleet): Json<Fleet>) -> Envelo
                     at: at.clone(),
                 })
                 .collect();
-            Envelope::ok(smeltr::leader::map::build(raw(fleet.shared), &at, groups, &[], None))
+            Ok(Envelope::ok(smeltr::leader::map::build(
+                raw(fleet.shared),
+                &at,
+                groups,
+                &[],
+                None,
+            )))
         })
         .await
 }
@@ -489,15 +486,13 @@ struct ConnectionsBody {
 async fn connections(
     State(service): State<Service>,
     Json(body): Json<ConnectionsBody>,
-) -> Envelope<smeltr::leader::connections::ObjectConnections> {
+) -> Result<Envelope<smeltr::leader::connections::ObjectConnections>, Refusal> {
     let bundles = std::iter::once(&body.fleet.shared).chain(body.fleet.groups.iter().map(|g| &g.config));
-    if let Err(e) = refuse_oversized(bundles, []) {
-        return Envelope::refused(e);
-    }
+    refuse_oversized(bundles, [])?;
     let at = BundleAt::Dir(service.bundle.clone());
     let raw = |file: FileConfig| RawBundle::current(file);
     service
-        .run(unavailable, move || {
+        .run(move || {
             let groups: Vec<_> = body
                 .fleet
                 .groups
@@ -509,11 +504,11 @@ async fn connections(
                 })
                 .collect();
             let object = config_file::Object::new(body.kind, &body.id);
-            Envelope::ok(smeltr::leader::connections::of(
+            Ok(Envelope::ok(smeltr::leader::connections::of(
                 &raw(body.fleet.shared),
                 &groups,
                 &object,
-            ))
+            )))
         })
         .await
 }
@@ -531,7 +526,7 @@ struct CaptureFilterBody {
     sample: SampleDto,
 }
 
-#[derive(Default, serde::Serialize)]
+#[derive(serde::Serialize)]
 struct Kept {
     /// By index into the sample's records.
     kept: Vec<usize>,
@@ -539,40 +534,30 @@ struct Kept {
 
 /// Which records a capture at a source keeps, by the filter a worker would compile for it
 /// (`worker::capture::session::Filter`).
-async fn capture_filter(State(service): State<Service>, Json(body): Json<CaptureFilterBody>) -> Envelope<Kept> {
-    if let Err(e) = refuse_oversized(body.bundle.files(), [&body.sample]) {
-        return Envelope::refused(e);
-    }
+async fn capture_filter(
+    State(service): State<Service>,
+    Json(body): Json<CaptureFilterBody>,
+) -> Result<Envelope<Kept>, Refusal> {
+    refuse_oversized(body.bundle.files(), [&body.sample])?;
     service
-        .run(unavailable, move || {
-            let (file, _) = match body.bundle.merged() {
-                Ok(merged) => merged,
-                Err(e) => return Envelope::refused(Refusal::invalid(e)),
-            };
+        .run(move || {
+            let (file, _) = body.bundle.merged().map_err(Refusal::invalid)?;
             let Some(source) = file.sources.iter().find(|s| s.id == body.source) else {
                 let message = format!("this bundle declares no source {:?}", body.source);
-                return Envelope::refused(Refusal::invalid(message));
+                return Err(Refusal::invalid(message));
             };
             let meta = source.kind.meta();
-            let filter = match smeltr::worker::capture::session::Filter::compile(
-                body.filter.as_deref(),
-                meta.clone(),
-                &source.id,
-            ) {
-                Ok(filter) => filter,
-                Err(e) => return Envelope::refused(Refusal::invalid(e)),
-            };
-            let read = match smeltr::leader::preview::read_sample(&meta, &body.sample.table) {
-                Ok(read) => read,
-                Err(e) => return Envelope::refused(Refusal::invalid(e)),
-            };
+            let filter =
+                smeltr::worker::capture::session::Filter::compile(body.filter.as_deref(), meta.clone(), &source.id)
+                    .map_err(Refusal::invalid)?;
+            let read = smeltr::leader::preview::read_sample(&meta, &body.sample.table).map_err(Refusal::invalid)?;
             let mut pool = smeltr::core::buffer::BufferPool::new();
             let decoded = meta.decode(&read.records, Some(&read.texts), None, Some(&source.id), &mut pool);
             let kept = filter.keeps(&decoded);
             decoded.batch.reclaim(&mut pool);
-            Envelope::ok(Kept {
+            Ok(Envelope::ok(Kept {
                 kept: kept.iter().enumerate().filter(|(_, k)| **k).map(|(i, _)| i).collect(),
-            })
+            }))
         })
         .await
 }
@@ -587,49 +572,44 @@ struct OnboardBody {
 
 /// What a captured sample reads as, answered as the leader's `/api/preview/onboard` answers it. A sample past what one
 /// may hold is refused with 413.
-async fn onboard_propose(State(service): State<Service>, Json(body): Json<OnboardBody>) -> axum::response::Response {
-    use axum::response::IntoResponse;
-    if let Err(e) = config_file::refuse_sample_size(body.records.len()) {
-        return Envelope::<Empty>::refused(Refusal::new(axum::http::StatusCode::PAYLOAD_TOO_LARGE, e)).into_response();
-    }
-    let proposed = service
-        .run(Err, move || {
-            Ok(smeltr::leader::onboard::propose(&body.records, body.filed.as_deref()))
+async fn onboard_propose(
+    State(service): State<Service>,
+    Json(body): Json<OnboardBody>,
+) -> Result<Json<smeltr::leader::onboard::Proposal>, Refusal> {
+    config_file::refuse_sample_size(body.records.len()).map_err(too_large)?;
+    service
+        .run(move || {
+            Ok(Json(smeltr::leader::onboard::propose(
+                &body.records,
+                body.filed.as_deref(),
+            )))
         })
-        .await;
-    match proposed {
-        Ok(proposal) => Json(proposal).into_response(),
-        Err(e) => Envelope::<Empty>::refused(Refusal::unavailable(e)).into_response(),
-    }
+        .await
 }
 
 async fn schemas_read(
     State(service): State<Service>,
     Json(req): Json<catalog::ReadRequest>,
-) -> Envelope<catalog::ReadSchema> {
+) -> Result<Envelope<catalog::ReadSchema>, Refusal> {
     service
-        .run(unavailable, move || {
-            catalog::read(&req).map_err(Refusal::invalid).into()
-        })
+        .run(move || catalog::read(&req).map(Envelope::ok).map_err(Refusal::invalid))
         .await
 }
 
-async fn schemas_standards(State(service): State<Service>) -> Envelope<catalog::Standards> {
-    service.run(unavailable, || Envelope::ok(catalog::standards())).await
+async fn schemas_standards(State(service): State<Service>) -> Result<Envelope<catalog::Standards>, Refusal> {
+    service.run(|| Ok(Envelope::ok(catalog::standards()))).await
 }
 
 async fn schemas_export(
     State(service): State<Service>,
     Json(req): Json<catalog::ExportRequest>,
-) -> Envelope<catalog::ExportedSchema> {
+) -> Result<Envelope<catalog::ExportedSchema>, Refusal> {
     service
-        .run(unavailable, move || {
-            catalog::export(&req).map_err(Refusal::invalid).into()
-        })
+        .run(move || catalog::export(&req).map(Envelope::ok).map_err(Refusal::invalid))
         .await
 }
 
-#[derive(Default, serde::Serialize)]
+#[derive(serde::Serialize)]
 struct SchemaFindings {
     findings: Vec<SchemaFindingOut>,
 }
@@ -657,14 +637,15 @@ struct FindingsBody {
 }
 
 /// What breaks a schema in a group's bundle, beyond what already broke in `base`.
-async fn schema_findings(State(service): State<Service>, Json(body): Json<FindingsBody>) -> Envelope<SchemaFindings> {
+async fn schema_findings(
+    State(service): State<Service>,
+    Json(body): Json<FindingsBody>,
+) -> Result<Envelope<SchemaFindings>, Refusal> {
     let FindingsBody { bundle, base } = body;
-    if let Err(e) = refuse_oversized(bundle.files().chain(base.iter().flat_map(Bundle::files)), []) {
-        return Envelope::refused(e);
-    }
+    refuse_oversized(bundle.files().chain(base.iter().flat_map(Bundle::files)), [])?;
     let s = service.clone();
     service
-        .run(unavailable, move || {
+        .run(move || {
             let base = base.and_then(|b| b.merged().ok()).map(|(file, _)| {
                 let declared_at = s.declared_at(&file);
                 (file, declared_at)
@@ -685,8 +666,8 @@ async fn schema_findings(State(service): State<Service>, Json(body): Json<Findin
                         })
                         .collect(),
                 })
+                .map(Envelope::ok)
                 .map_err(Refusal::invalid)
-                .into()
         })
         .await
 }
@@ -739,14 +720,12 @@ struct DiffBody {
 }
 
 /// What a branch changed since it left `main`, as the leader's `/api/branches/{name}/diff` answers it.
-async fn diff(State(service): State<Service>, Json(body): Json<DiffBody>) -> Envelope<git::Diff> {
+async fn diff(State(service): State<Service>, Json(body): Json<DiffBody>) -> Result<Envelope<git::Diff>, Refusal> {
     let configs = body.base.values().chain(body.branch.values()).map(|s| &s.config);
     let samples = body.base.values().chain(body.branch.values()).flat_map(|s| &s.samples);
-    if let Err(e) = refuse_oversized(configs, samples) {
-        return Envelope::refused(e);
-    }
+    refuse_oversized(configs, samples)?;
     service
-        .run(unavailable, move || {
+        .run(move || {
             let files = |scopes: &BTreeMap<String, ScopeFiles>| {
                 let mut files = BTreeMap::new();
                 for (scope, held) in scopes {
@@ -754,13 +733,11 @@ async fn diff(State(service): State<Service>, Json(body): Json<DiffBody>) -> Env
                 }
                 Ok::<_, String>(files)
             };
-            let (before, after) = match (files(&body.base), files(&body.branch)) {
-                (Ok(before), Ok(after)) => (before, after),
-                (Err(e), _) | (_, Err(e)) => return Envelope::refused(Refusal::invalid(e)),
-            };
+            let before = files(&body.base).map_err(Refusal::invalid)?;
+            let after = files(&body.branch).map_err(Refusal::invalid)?;
             git::diff_of_files(&before, &after, body.path.as_deref())
+                .map(Envelope::ok)
                 .map_err(|e| Refusal::internal(e.to_string()))
-                .into()
         })
         .await
 }
@@ -821,6 +798,13 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::response::IntoResponse as _;
+
+    /// `answer` as the page reads it.
+    async fn json(answer: impl axum::response::IntoResponse) -> serde_json::Value {
+        let body = axum::body::to_bytes(answer.into_response().into_body(), usize::MAX);
+        serde_json::from_slice(&body.await.unwrap()).unwrap()
+    }
 
     /// A service over a bundle directory holding `lookups/users.csv`, with `secret.csv` beside `lookups/` where no
     /// table may reach it.
@@ -859,8 +843,7 @@ mod tests {
 
     async fn previewed(service: &Service, mut body: serde_json::Value) -> serde_json::Value {
         body["sample"] = sample(serde_json::json!([{"_raw": "ann"}]));
-        let answer = preview(State(service.clone()), Json(serde_json::from_value(body).unwrap())).await;
-        answer.to_json()
+        json(preview(State(service.clone()), Json(serde_json::from_value(body).unwrap())).await).await
     }
 
     #[tokio::test]
@@ -890,7 +873,7 @@ mod tests {
             body["dot"] = (text.len() - 1).into();
             body["at"] = serde_json::json!({"step": "l"});
             let body = Json(serde_json::from_value(body).unwrap());
-            async { completions(State(service("completions")), body).await.to_json() }
+            async { json(completions(State(service("completions")), body).await).await }
         };
         let raw = complete("_raw.", serde_json::json!([{"_raw": "ann"}])).await;
         assert_eq!((&raw["ok"], &raw["ty"]), (&true.into(), &"str".into()), "{raw}");
@@ -915,9 +898,7 @@ mod tests {
         body["destination"] = "out".into();
         body["text"] = "_raw == \"ann\"".into();
         let body = Json(serde_json::from_value(body).unwrap());
-        let answer = check_capture_filter(State(service("capture-filter")), body)
-            .await
-            .to_json();
+        let answer = json(check_capture_filter(State(service("capture-filter")), body).await).await;
         assert_eq!(
             (&answer["reads"], &answer["skips"]),
             (&1.into(), &serde_json::json!([])),
@@ -937,7 +918,7 @@ mod tests {
             }))
             .unwrap()
         };
-        let answer = diff(State(service("diff")), Json(body(None))).await.to_json();
+        let answer = json(diff(State(service("diff")), Json(body(None))).await).await;
         assert_eq!(answer["ok"], true, "{answer}");
         assert_eq!(answer["files"].as_array().unwrap().len(), 1, "{answer}");
         assert_eq!(answer["files"][0]["path"], "groups/network/sources.json", "{answer}");
@@ -947,9 +928,7 @@ mod tests {
             "{answer}"
         );
 
-        let elsewhere = diff(State(service("diff-path")), Json(body(Some("shared/sources.json"))))
-            .await
-            .to_json();
+        let elsewhere = json(diff(State(service("diff-path")), Json(body(Some("shared/sources.json")))).await).await;
         assert_eq!(elsewhere["files"], serde_json::json!([]), "{elsewhere}");
     }
 
@@ -957,11 +936,11 @@ mod tests {
     async fn validation_reports_what_a_save_would_refuse() {
         let service = service("validate");
         let good = serde_json::from_value(looking_up("lookups/users.csv")).unwrap();
-        let answer = validate(State(service.clone()), Json(good)).await;
+        let answer = validate(State(service.clone()), Json(good)).await.unwrap();
         assert!(answer.succeeded(), "{:?}", answer.errors);
 
         let bad = serde_json::from_value(looking_up("lookups/missing.csv")).unwrap();
-        let answer = validate(State(service), Json(bad)).await;
+        let answer = validate(State(service), Json(bad)).await.unwrap();
         assert!(!answer.succeeded());
     }
 
@@ -969,7 +948,9 @@ mod tests {
     async fn onboarding_proposes_from_the_records_sent_and_refuses_too_many() {
         let propose = |records: serde_json::Value| async move {
             let body = serde_json::from_value(serde_json::json!({ "records": records })).unwrap();
-            let answer = onboard_propose(State(service("onboard")), Json(body)).await;
+            let answer = onboard_propose(State(service("onboard")), Json(body))
+                .await
+                .into_response();
             let status = answer.status();
             let bytes = axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap();
             (status, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap())
@@ -1018,7 +999,9 @@ mod tests {
             "filter": "_raw != \"allow tcp\"",
             "sample": sample(serde_json::json!([{"_raw": "allow tcp"}, {"_raw": "deny udp"}, {"_raw": "deny tcp"}])),
         });
-        let answer = capture_filter(State(service("filter")), Json(serde_json::from_value(body).unwrap())).await;
+        let answer = capture_filter(State(service("filter")), Json(serde_json::from_value(body).unwrap()))
+            .await
+            .unwrap();
         assert!(answer.succeeded(), "{:?}", answer.errors);
         assert_eq!(answer.body.kept, vec![1, 2]);
     }
@@ -1057,8 +1040,7 @@ mod tests {
             "groups": [{"id": "network", "config": {"version": 1, "sources": [
                 {"id": "firewalls", "type": "socketReceiver", "framing": "syslog", "port": 5514}]}}],
         });
-        let answer = map(State(service("map")), Json(serde_json::from_value(body).unwrap())).await;
-        let answer = answer.to_json();
+        let answer = json(map(State(service("map")), Json(serde_json::from_value(body).unwrap())).await).await;
         assert_eq!(answer["ok"], true, "{answer}");
         assert!(answer.to_string().contains("firewalls"), "{answer}");
     }
@@ -1080,7 +1062,8 @@ mod tests {
             State(service("connections")),
             Json(serde_json::from_value(body).unwrap()),
         )
-        .await;
+        .await
+        .unwrap();
         assert!(answer.succeeded(), "{:?}", answer.errors);
         assert_eq!(answer.body.groups, vec!["edge", "core"]);
         assert_eq!(answer.body.drawn_in, vec!["edge"]);
@@ -1104,10 +1087,7 @@ mod tests {
             let request = serde_json::json!({"shared": bundle(body), "tests": [test.clone()],
                 "samples": [sample(serde_json::json!([{"_raw": "ann"}]))], "run": ["t"]});
             let service = service.clone();
-            async move {
-                let answer = tests(State(service), Json(serde_json::from_value(request).unwrap())).await;
-                answer.to_json()
-            }
+            async move { json(tests(State(service), Json(serde_json::from_value(request).unwrap())).await).await }
         };
 
         let passing = run("from = \"a\";").await;

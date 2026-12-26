@@ -1759,7 +1759,8 @@ impl Open {
         };
         std::thread::scope(|threads| {
             for _ in 0..more {
-                (encoder_thread().spawn_scoped(threads, || span.in_scope(encode))).expect("a thread");
+                let thread = std::thread::Builder::new().name(BLOCK_ENCODER.into());
+                (thread.spawn_scoped(threads, || span.in_scope(encode))).expect("a thread");
             }
             encode();
         });
@@ -1795,11 +1796,8 @@ impl Open {
     }
 }
 
-/// A thread that encodes a block of rows. Its panic reaches the thread that writes the file, so it does not end the
-/// process as a panic of a [`crate::sync::spawn`] thread does.
-fn encoder_thread() -> std::thread::Builder {
-    std::thread::Builder::new().name("smeltr-block-encoder".into())
-}
+/// The name of a thread that encodes a block of rows.
+const BLOCK_ENCODER: &str = "smeltr-block-encoder";
 
 /// The bytes that the writers of a column have encoded, with an estimate of what is not yet in a page.
 fn encoded_bytes(writers: &[ArrowColumnWriter]) -> usize {
@@ -2025,12 +2023,10 @@ impl FileWriter {
         self.encoded = open.encoded();
         let held = std::mem::take(&mut self.held);
         let bytes = std::mem::take(&mut self.held_bytes);
-        let span = tracing::Span::current();
-        let encode = move || {
-            span.in_scope(|| open.write(held, more));
+        let thread = crate::sync::spawn_joined(BLOCK_ENCODER, move || {
+            open.write(held, more);
             open
-        };
-        let thread = encoder_thread().spawn(encode).expect("a thread");
+        });
         self.away = Some(Away { thread, bytes });
     }
 
@@ -2038,11 +2034,7 @@ impl FileWriter {
     /// columns.
     fn take_open(&mut self) -> Box<Open> {
         match self.away.take() {
-            // If that thread panics, this one panics too.
-            Some(away) => away
-                .thread
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            Some(away) => crate::sync::joined(away.thread),
             None => (self.open.take()).unwrap_or_else(|| Box::new(self.opening.open(&self.held))),
         }
     }

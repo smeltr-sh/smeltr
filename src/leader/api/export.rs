@@ -17,7 +17,7 @@ use crate::config_file::{
 };
 use crate::leader::api::route_list::{Methods, Routes, Shaped, Shapes, Types};
 use crate::leader::envelope::{Envelope, Refusal};
-use crate::leader::{AppState, blocking, blocking_answer, streamed};
+use crate::leader::{AppState, blocking, streamed};
 use crate::startup_config::leader_data_dir;
 
 use crate::leader::api::config::{ConfigQuery, Reading, merged_file};
@@ -121,7 +121,7 @@ impl Shaped for Zip {
 }
 
 /// What pipeline `id`'s export from `area` holds, by kind and id, for a person to see before downloading it.
-#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Contents {
     pipelines: Vec<Named>,
@@ -164,8 +164,8 @@ struct TableContents {
 async fn export_contents(
     AxPath((area, id)): AxPath<(String, String)>,
     Query(q): Query<ExportQuery>,
-) -> Envelope<Contents> {
-    blocking_answer(move || contents_in(&leader_data_dir(), &area, &id, &q).into()).await
+) -> Result<Envelope<Contents>, Refusal> {
+    blocking(move || contents_in(&leader_data_dir(), &area, &id, &q).map(Envelope::ok)).await
 }
 
 fn contents_in(data_dir: &Path, area: &str, id: &str, q: &ExportQuery) -> Result<Contents, Refusal> {

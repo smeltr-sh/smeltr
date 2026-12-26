@@ -326,7 +326,7 @@ fn sees_all<'a>(access: &Access, mut paths: impl Iterator<Item = &'a str>) -> bo
 /// branch that is not there. Existence is asked first: git resolves names a branch is not -- `HEAD` -- and a change
 /// read from one would look empty, and seen.
 fn seen(access: &Access, data_dir: &Path, branch: &str) -> Result<(), Refusal> {
-    let missing = || Refusal::not_found(format!("there is no branch {branch:?}"));
+    let missing = || Refusal::not_found(format!("there is no branch {branch}"));
     let repo = repo_at(data_dir)?;
     if !git::branch_exists(&repo, branch)? {
         return Err(missing());
@@ -431,7 +431,7 @@ impl From<git::Change> for ChangeOut {
     }
 }
 
-#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct Branches {
     branches: Vec<BranchOut>,
     /// The remote this leader follows and pushes to.
@@ -447,7 +447,7 @@ pub struct Branches {
 async fn list_branches(
     axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     Extension(access): Extension<Access>,
-) -> Envelope<Branches> {
+) -> Result<Envelope<Branches>, Refusal> {
     let failures = state.remote.push_failures();
     let listed = blocking(move || {
         let repo = repo()?;
@@ -507,7 +507,7 @@ async fn list_branches(
         })
     })
     .await;
-    listed.into()
+    listed.map(Envelope::ok)
 }
 
 // -- GET /api/branches/{name}/diff -----------------------------------------
@@ -532,7 +532,7 @@ async fn branch_diff(
     Extension(access): Extension<Access>,
     AxPath(name): AxPath<String>,
     Query(q): Query<PathQuery>,
-) -> Envelope<Diff> {
+) -> Result<Envelope<Diff>, Refusal> {
     let answered = blocking(move || {
         seen(&access, &leader_data_dir(), &name)?;
         let repo = repo()?;
@@ -544,7 +544,7 @@ async fn branch_diff(
         Ok::<_, Refusal>(Diff { files, diff })
     })
     .await;
-    answered.into()
+    answered.map(Envelope::ok)
 }
 
 // -- GET /api/branches/{name}/schema-findings ------------------------------
@@ -565,7 +565,7 @@ pub struct SchemaFindingOut {
     recommended: Option<crate::schema::Recommended>,
 }
 
-#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SchemaFindings {
     findings: Vec<SchemaFindingOut>,
@@ -577,14 +577,14 @@ pub struct SchemaFindings {
 async fn schema_findings(
     Extension(access): Extension<Access>,
     AxPath(name): AxPath<String>,
-) -> Envelope<SchemaFindings> {
+) -> Result<Envelope<SchemaFindings>, Refusal> {
     let answered = blocking(move || {
         let data_dir = leader_data_dir();
         seen(&access, &data_dir, &name)?;
         branch_findings(&data_dir, &name)
     })
     .await;
-    answered.into()
+    answered.map(Envelope::ok)
 }
 
 fn branch_findings(data_dir: &Path, name: &str) -> Result<SchemaFindings, Refusal> {
@@ -684,11 +684,11 @@ async fn create_branch(
     axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     Extension(actor): Extension<Actor>,
     Json(req): Json<CreateBranchRequest>,
-) -> Envelope<BranchMutation> {
+) -> Result<Envelope<BranchMutation>, Refusal> {
     let event = accounts::event_for(&actor, "branch-create", &req.name, "ok");
     let create = blocking(move || git::create_branch(&leader_data_dir(), &req.name).map_err(Refusal::from));
     let created = accounts::audited(state.store.clone(), create, move |_| Some(event)).await;
-    created.map_or_else(Envelope::refused, |head| BranchMutation::done(Some(head)))
+    Ok(BranchMutation::done(Some(created?)))
 }
 
 /// Delete a branch. Work it carries goes with it: a branch is how nothing is lost
@@ -965,13 +965,16 @@ impl From<git::TimelineEvent> for TimelineEventOut {
     }
 }
 
-#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct Timeline {
     events: Vec<TimelineEventOut>,
 }
 
 /// What happened to a change, oldest first: its opening, renames, comments, saves and closes.
-async fn change_timeline(Extension(access): Extension<Access>, AxPath(branch): AxPath<String>) -> Envelope<Timeline> {
+async fn change_timeline(
+    Extension(access): Extension<Access>,
+    AxPath(branch): AxPath<String>,
+) -> Result<Envelope<Timeline>, Refusal> {
     let answered = blocking(move || {
         seen(&access, &leader_data_dir(), &branch)?;
         let events = git::change_timeline(&repo()?, &branch)?;
@@ -980,7 +983,7 @@ async fn change_timeline(Extension(access): Extension<Access>, AxPath(branch): A
         })
     })
     .await;
-    answered.into()
+    answered.map(Envelope::ok)
 }
 
 /// Comment on a change, open or closed.
@@ -989,16 +992,15 @@ async fn comment_on_change(
     Extension(access): Extension<Access>,
     AxPath(branch): AxPath<String>,
     Json(req): Json<CommentRequest>,
-) -> Envelope<BranchMutation> {
-    let answered = blocking(move || {
+) -> Result<Envelope<BranchMutation>, Refusal> {
+    blocking(move || {
         seen(&access, &leader_data_dir(), &branch)?;
         // No write lock, for the reason `open_change` gives.
         let anchor = req.anchor.map(git::Anchor::from);
         git::comment_on_change(&repo()?, &branch, &req.body, anchor, req.reply_to.as_deref(), &actor)?;
-        Ok::<_, Refusal>(BranchMutation::done(None))
+        Ok(BranchMutation::done(None))
     })
-    .await;
-    answered.unwrap_or_else(Envelope::refused)
+    .await
 }
 
 // -- POST /api/branches/{name}/threads/{id} --------------------------------
@@ -1015,15 +1017,14 @@ async fn resolve_thread(
     Extension(access): Extension<Access>,
     AxPath((branch, root)): AxPath<(String, String)>,
     Json(req): Json<ThreadRequest>,
-) -> Envelope<BranchMutation> {
-    let answered = blocking(move || {
+) -> Result<Envelope<BranchMutation>, Refusal> {
+    blocking(move || {
         seen(&access, &leader_data_dir(), &branch)?;
         // No write lock, for the reason `open_change` gives.
         git::resolve_thread(&repo()?, &branch, &root, req.resolved, &actor)?;
-        Ok::<_, Refusal>(BranchMutation::done(None))
+        Ok(BranchMutation::done(None))
     })
-    .await;
-    answered.unwrap_or_else(Envelope::refused)
+    .await
 }
 
 // -- POST /api/branches/{name}/reviews -----------------------------------
@@ -1113,7 +1114,7 @@ fn judged_tip(access: &Access, data_dir: &Path, branch: &str) -> Result<String, 
     let repo = repo_at(data_dir)?;
     // `seen` found it, so a branch gone by here went in between, and answers as it would have then.
     let tip =
-        git::branch_tip(&repo, branch).ok_or_else(|| Refusal::not_found(format!("there is no branch {branch:?}")))?;
+        git::branch_tip(&repo, branch).ok_or_else(|| Refusal::not_found(format!("there is no branch {branch}")))?;
     let changed = git::changed_files_at(&repo, &tip)?;
     match lacking_in(access, &changed, Level::Deployer) {
         Some(why) => Err(forbidden(&why)),
@@ -1140,12 +1141,7 @@ async fn bring_current(
 ) -> Result<Envelope<BranchMutation>, Refusal> {
     blocking(move || {
         refused_to_change(&access, &leader_data_dir(), &branch, Level::Editor)?;
-        Ok(brought_current(
-            &leader_data_dir(),
-            &branch,
-            &actor,
-            request.choices.as_ref(),
-        ))
+        brought_current(&leader_data_dir(), &branch, &actor, request.choices.as_ref())
     })
     .await
 }
@@ -1155,18 +1151,17 @@ fn brought_current(
     branch: &str,
     actor: &Actor,
     choices: Option<&git::Choices>,
-) -> Envelope<BranchMutation> {
-    match git::bring_current(data_dir, branch, actor, choices) {
-        Ok(git::BringCurrent::Done(brought)) => BranchMutation::done_with(brought.commit, brought.problem),
+) -> Result<Envelope<BranchMutation>, Refusal> {
+    match git::bring_current(data_dir, branch, actor, choices)? {
+        git::BringCurrent::Done(brought) => Ok(BranchMutation::done_with(brought.commit, brought.problem)),
         // The conflicts are the whole answer: there is no message to put beside them.
-        Ok(git::BringCurrent::Conflicts(conflicts)) => {
+        git::BringCurrent::Conflicts(conflicts) => {
             let body = BranchMutation {
                 conflicts: Some(conflicts),
                 ..Default::default()
             };
-            Envelope::with(body, StatusCode::CONFLICT, vec![])
+            Ok(Envelope::with(body, StatusCode::CONFLICT, vec![]))
         }
-        Err(e) => Envelope::refused(e),
     }
 }
 
@@ -1202,7 +1197,7 @@ pub struct CommitOut {
     deployer_id: Option<String>,
 }
 
-#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct History {
     /// What the fleet is running.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1231,7 +1226,10 @@ pub struct HeldOut {
 }
 
 /// `main`'s history, newest first, with the commit the fleet runs and the hold it is under, if any.
-async fn history(Extension(access): Extension<Access>, Query(q): Query<HistoryQuery>) -> Envelope<History> {
+async fn history(
+    Extension(access): Extension<Access>,
+    Query(q): Query<HistoryQuery>,
+) -> Result<Envelope<History>, Refusal> {
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
     let answered = blocking(move || {
         let repo = repo()?;
@@ -1264,7 +1262,7 @@ async fn history(Extension(access): Extension<Access>, Query(q): Query<HistoryQu
         })
     })
     .await;
-    answered.into()
+    answered.map(Envelope::ok)
 }
 
 /// The newest `limit` commits on `main` that `access` sees all of, however far back they are.
@@ -1363,7 +1361,10 @@ fn deploy_question(commit: &str, problems: Vec<git::DeployProblem>) -> Option<En
 
 /// What landed between two commits. A save refused because the branch moved names both of them, and this is what
 /// the writer holding the only copy of their change reads before deciding which of the two to keep.
-async fn commit_diff(Extension(access): Extension<Access>, Query(q): Query<RangeQuery>) -> Envelope<Diff> {
+async fn commit_diff(
+    Extension(access): Extension<Access>,
+    Query(q): Query<RangeQuery>,
+) -> Result<Envelope<Diff>, Refusal> {
     let answered = blocking(move || {
         let repo = repo()?;
         let files = git::changed_between(&repo, &q.from, &q.to)?;
@@ -1374,7 +1375,7 @@ async fn commit_diff(Extension(access): Extension<Access>, Query(q): Query<Range
         Ok(Diff { files, diff })
     })
     .await;
-    answered.into()
+    answered.map(Envelope::ok)
 }
 
 #[cfg(test)]
@@ -1554,7 +1555,7 @@ mod tests {
         git::deploy_change(&data, "work2", &Actor::system()).unwrap();
         let main = git::main_head(&repo);
 
-        let response = brought_current(&data, "work", &Actor::system(), None);
+        let response = brought_current(&data, "work", &Actor::system(), None).unwrap();
         assert!(
             response.succeeded() && response.warning.is_none(),
             "{:?}",
@@ -1595,7 +1596,7 @@ mod tests {
         save(&data, "main", &[(path, source("30").as_bytes())], "main");
         let repo = repo_at(&data).unwrap();
 
-        let response = brought_current(&data, "work", &Actor::system(), None);
+        let response = brought_current(&data, "work", &Actor::system(), None).unwrap();
         assert!(!response.succeeded() && response.errors.is_empty());
         let conflicts = response.body.conflicts.expect("the conflicts");
         assert_eq!(git::branch_tip(&repo, "work"), Some(work), "nothing was written");
@@ -1606,7 +1607,7 @@ mod tests {
             "picks": [{"path": path, "id": "a", "side": "work"}],
         });
         let choices: git::Choices = serde_json::from_value(body).unwrap();
-        let response = brought_current(&data, "work", &Actor::system(), Some(&choices));
+        let response = brought_current(&data, "work", &Actor::system(), Some(&choices)).unwrap();
         assert!(response.succeeded(), "{:?}", response.errors);
         assert_eq!(git::ahead_behind(&repo, "work").unwrap().1, 0);
     }
@@ -1965,11 +1966,11 @@ mod tests {
         assert_eq!(status_of(missing), StatusCode::NOT_FOUND);
         assert_eq!(
             seen(&west_only, &data, "work").unwrap_err(),
-            Refusal::not_found("there is no branch \"work\"")
+            Refusal::not_found("there is no branch work")
         );
         assert_eq!(
             seen(&editor, &data, "gone").unwrap_err(),
-            Refusal::not_found("there is no branch \"gone\"")
+            Refusal::not_found("there is no branch gone")
         );
         assert_eq!(
             git::delete_branch(&data, "gone", None).unwrap_err().to_string(),

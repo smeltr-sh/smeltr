@@ -41,7 +41,7 @@ pub(crate) struct Newer {
 }
 
 /// What the last check found.
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Checked {
     /// Unix millis.

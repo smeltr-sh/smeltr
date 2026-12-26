@@ -206,12 +206,6 @@ fn an_empty_array_literal_is_refused_until_it_is_given_a_type() {
 }
 
 #[test]
-fn mismatched_array_element_types_are_a_compile_error() {
-    let errs = compile_err(vec![code(0, r#"x = [1, "a"];"#)]);
-    assert!(errs.iter().any(|e| e.to_string().contains("same type")));
-}
-
-#[test]
 fn indexing_a_struct_with_an_unknown_field_is_a_compile_error() {
     let errs = compile_err(vec![code(0, r#"obj = { a: 1 }; x = obj["nope"];"#)]);
     assert!(errs.iter().any(|e| e.to_string().contains("nope")));

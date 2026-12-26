@@ -24,8 +24,8 @@ use smeltr::plan::fields::SourceMeta;
 
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::port;
-use crate::harness::real_sender::{self, Launch, Panics, RealSender};
-use crate::harness::receiver::{self, Answer, Pki, Presents, Request, Tls};
+use crate::harness::real_sender::{self, Launch, RealSender};
+use crate::harness::receiver::{self, Answer, Panics, Pki, Presents, Request, Tls};
 use crate::harness::wait_for;
 
 /// One receiver's settings, as an operator could save them.
@@ -122,7 +122,7 @@ fn open(settings: &Settings, pki: &Pki, limits: ConnectionLimits, after_delivery
         );
         receiver::receiver_of(&mut config).connections = limits;
         receiver::receiver_of(&mut config).answer_after_delivery = after_delivery;
-        receiver::opened(config, &secrets)
+        crate::harness::opened(config, &secrets)
     }
 }
 

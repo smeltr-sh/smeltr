@@ -151,7 +151,7 @@ pub async fn create_certificate(
     State(state): State<AppState>,
     actor: Option<axum::Extension<store::Actor>>,
     Json(req): Json<NewCertificate>,
-) -> Envelope {
+) -> Result<Envelope, Refusal> {
     let actor = asked_by(actor);
     match req {
         NewCertificate::Supplied(req) => add_supplied(state, &actor, req).await,
@@ -170,12 +170,10 @@ pub struct SupplyRequest {
     private_key: String,
 }
 
-async fn add_supplied(state: AppState, actor: &store::Actor, req: SupplyRequest) -> Envelope {
+async fn add_supplied(state: AppState, actor: &store::Actor, req: SupplyRequest) -> Result<Envelope, Refusal> {
     let event = accounts::event_for(actor, "certificate-create", &req.name, "ok");
-    if let Err(e) = check_pair(&req.certificate, &req.private_key) {
-        return Envelope::refused(Refusal::invalid(e));
-    }
-    match run_store(state.store, move |s| {
+    check_pair(&req.certificate, &req.private_key).map_err(Refusal::invalid)?;
+    run_store(state.store, move |s| {
         s.create_certificate(
             &req.name,
             &req.description,
@@ -184,11 +182,8 @@ async fn add_supplied(state: AppState, actor: &store::Actor, req: SupplyRequest)
             Some(&event),
         )
     })
-    .await
-    {
-        Ok(()) => Envelope::done(),
-        Err(e) => Envelope::refused(e),
-    }
+    .await?;
+    Ok(Envelope::done())
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -211,29 +206,26 @@ fn a_year() -> i64 {
 }
 
 /// Lists a certificate this leader's own authority issues for the names asked.
-async fn issue_certificate(state: AppState, actor: &store::Actor, req: IssueRequest) -> Envelope {
+async fn issue_certificate(state: AppState, actor: &store::Actor, req: IssueRequest) -> Result<Envelope, Refusal> {
     let event = accounts::event_for(actor, "certificate-issue", &req.name, "ok");
     let names: Vec<String> = (req.names.iter().map(|n| n.trim().to_string()))
         .filter(|n| !n.is_empty())
         .collect();
     if names.is_empty() {
-        return Envelope::refused(Refusal::invalid(
+        return Err(Refusal::invalid(
             "An issued certificate needs at least one DNS name or IP address",
         ));
     }
     if req.validity_days < 1 {
-        return Envelope::refused(Refusal::invalid("a certificate must be valid for at least a day"));
+        return Err(Refusal::invalid("a certificate must be valid for at least a day"));
     }
     let issued = Issued {
         names,
         validity_days: req.validity_days,
         key_type: req.key_type,
     };
-    let (chain, key) = match sign_under_authority(&state, &issued).await {
-        Ok(signed) => signed,
-        Err(e) => return Envelope::refused(e),
-    };
-    match run_store(state.store, move |s| {
+    let (chain, key) = sign_under_authority(&state, &issued).await?;
+    run_store(state.store, move |s| {
         s.create_kept_certificate(
             &req.name,
             &req.description,
@@ -243,11 +235,8 @@ async fn issue_certificate(state: AppState, actor: &store::Actor, req: IssueRequ
             Some(&event),
         )
     })
-    .await
-    {
-        Ok(()) => Envelope::done(),
-        Err(e) => Envelope::refused(e),
-    }
+    .await?;
+    Ok(Envelope::done())
 }
 
 /// A new version of a certificate this leader issues: a chain under its authority for `issued`, and the key.
@@ -360,31 +349,25 @@ pub async fn replace_certificate(
     actor: Option<axum::Extension<store::Actor>>,
     Path(name): Path<String>,
     Json(req): Json<CertificateRequest>,
-) -> Envelope {
-    if let Err(e) = check_pair(&req.certificate, &req.private_key) {
-        return Envelope::refused(Refusal::invalid(e));
-    }
-    let how = match kept_as(&state, &name).await {
-        Ok(Some(Kept::Issued(_))) => "issues",
-        Ok(Some(Kept::Acme)) => "orders over ACME",
-        Ok(None) => "",
-        Err(e) => return Envelope::refused(e),
+) -> Result<Envelope, Refusal> {
+    check_pair(&req.certificate, &req.private_key).map_err(Refusal::invalid)?;
+    let how = match kept_as(&state, &name).await? {
+        Some(Kept::Issued(_)) => "issues",
+        Some(Kept::Acme) => "orders over ACME",
+        None => "",
     };
     if !how.is_empty() {
-        return Envelope::refused(Refusal::conflict(format!(
+        return Err(Refusal::conflict(format!(
             "this leader {how} {name:?} and renews it itself, so it cannot be replaced. To use your own \
              certificate, add one under another name and choose it where this one is used"
         )));
     }
-    match is_certificate(&state, &name).await {
-        Ok(true) => {
+    match is_certificate(&state, &name).await? {
+        true => {
             let (wanted, chain) = (name.clone(), req.certificate.clone());
-            let lost = match run_store(state.store.clone(), move |s| purposes_lost(s, &wanted, &chain)).await {
-                Ok(lost) => lost,
-                Err(e) => return Envelope::refused(e),
-            };
+            let lost = run_store(state.store.clone(), move |s| purposes_lost(s, &wanted, &chain)).await?;
             if !lost.is_empty() {
-                return Envelope::refused(Refusal::conflict(format!(
+                return Err(Refusal::conflict(format!(
                     "{name:?} is usable {}, and this version is not. To use this certificate, \
                      add it under another name",
                     lost.join(" and ")
@@ -392,8 +375,7 @@ pub async fn replace_certificate(
             }
             store_value(state, &asked_by(actor), name, req.private_key, Some(req.certificate)).await
         }
-        Ok(false) => Envelope::refused(Refusal::not_found(format!("no certificate named {name:?}"))),
-        Err(e) => Envelope::refused(e),
+        false => Err(Refusal::not_found(format!("no certificate named {name:?}"))),
     }
 }
 
@@ -481,8 +463,9 @@ mod certificate_list_tests {
     async fn regenerating_the_key_renews_at_once() {
         let state = issuing("regenerate-renews");
         std::fs::remove_file(state.data_dir.with_extension("key")).unwrap();
-        let regenerated =
-            regenerate_encryption_key(State(state.clone()), axum::Extension(store::Actor::system())).await;
+        let regenerated = regenerate_encryption_key(State(state.clone()), axum::Extension(store::Actor::system()))
+            .await
+            .unwrap();
         assert!(regenerated.succeeded(), "{:?}", regenerated.errors);
         tokio::time::timeout(Duration::from_secs(1), RENEW_NOW.notified())
             .await
@@ -506,12 +489,15 @@ mod certificate_list_tests {
         let newest = certificate_versions(state.store.as_ref()).unwrap()[tls::OWN_ENTRY];
         assert_eq!(newest, 2);
 
-        let refused = forget_secret_version(State(state.clone()), None, Path((tls::OWN_ENTRY.to_string(), 2))).await;
         assert!(
-            !refused.succeeded(),
+            forget_secret_version(State(state.clone()), None, Path((tls::OWN_ENTRY.to_string(), 2)))
+                .await
+                .is_err(),
             "the newest version of the leader's own was forgotten"
         );
-        let forgotten = forget_secret_version(State(state.clone()), None, Path((tls::OWN_ENTRY.to_string(), 1))).await;
+        let forgotten = forget_secret_version(State(state.clone()), None, Path((tls::OWN_ENTRY.to_string(), 1)))
+            .await
+            .unwrap();
         assert!(forgotten.succeeded(), "{:?}", forgotten.errors);
     }
 
@@ -536,13 +522,22 @@ mod certificate_list_tests {
         };
         tls::serve(&dir, &entry, &names(), &[]).unwrap();
 
-        let refused = delete_secret(State(state.clone()), None, Path("chosen".to_string())).await;
-        assert!(!refused.succeeded(), "the served entry was deleted");
-        let refused = forget_secret_version(State(state.clone()), None, Path(("chosen".to_string(), 1))).await;
-        assert!(!refused.succeeded(), "the served version was forgotten");
-        let refused = delete_secret(State(state.clone()), None, Path(tls::OWN_ENTRY.to_string())).await;
         assert!(
-            !refused.succeeded(),
+            delete_secret(State(state.clone()), None, Path("chosen".to_string()))
+                .await
+                .is_err(),
+            "the served entry was deleted"
+        );
+        assert!(
+            forget_secret_version(State(state.clone()), None, Path(("chosen".to_string(), 1)))
+                .await
+                .is_err(),
+            "the served version was forgotten"
+        );
+        assert!(
+            delete_secret(State(state.clone()), None, Path(tls::OWN_ENTRY.to_string()))
+                .await
+                .is_err(),
             "the leader's own entry was deleted while another was served"
         );
 
@@ -554,7 +549,8 @@ mod certificate_list_tests {
                 key.clone(),
                 Some(chain.clone()),
             )
-            .await;
+            .await
+            .unwrap();
             assert!(stored.succeeded(), "{:?}", stored.errors);
         }
         assert!(
@@ -601,11 +597,16 @@ mod certificate_list_tests {
         state
     }
 
-    async fn issue(state: &AppState, name: &str, names: &[&str]) -> Envelope {
+    async fn issue(state: &AppState, name: &str, names: &[&str]) -> Result<Envelope, Refusal> {
         issue_lasting(state, name, names, 365).await
     }
 
-    async fn issue_lasting(state: &AppState, name: &str, names: &[&str], validity_days: i64) -> Envelope {
+    async fn issue_lasting(
+        state: &AppState,
+        name: &str,
+        names: &[&str],
+        validity_days: i64,
+    ) -> Result<Envelope, Refusal> {
         issue_certificate(
             state.clone(),
             &store::Actor::system(),
@@ -635,7 +636,9 @@ mod certificate_list_tests {
     #[tokio::test]
     async fn the_leader_issues_a_certificate_for_the_names_asked() {
         let state = issuing("issue");
-        let out = issue(&state, "acme", &["receiver.example.com", "10.0.0.7"]).await;
+        let out = issue(&state, "acme", &["receiver.example.com", "10.0.0.7"])
+            .await
+            .unwrap();
         assert!(out.succeeded(), "{:?}", out.errors);
 
         let entry = listed(&state, "acme").await;
@@ -653,8 +656,8 @@ mod certificate_list_tests {
     #[tokio::test]
     async fn issuing_for_no_names_or_no_time_is_refused() {
         let state = issuing("issue-no-names");
-        assert!(!issue(&state, "acme", &[" "]).await.succeeded());
-        assert!(!issue_lasting(&state, "acme", &["a.example.com"], 0).await.succeeded());
+        assert!(issue(&state, "acme", &[" "]).await.is_err());
+        assert!(issue_lasting(&state, "acme", &["a.example.com"], 0).await.is_err());
         assert_eq!(listed_names(&state).await, [tls::OWN_ENTRY]);
     }
 
@@ -667,7 +670,12 @@ mod certificate_list_tests {
     #[tokio::test]
     async fn an_issued_certificate_is_not_replaced() {
         let state = issuing("issue-replace");
-        assert!(issue(&state, "acme", &["receiver.example.com"]).await.succeeded());
+        assert!(
+            issue(&state, "acme", &["receiver.example.com"])
+                .await
+                .unwrap()
+                .succeeded()
+        );
         let (_, chain, key) = newest_certificate(state.store.as_ref(), "acme").unwrap().unwrap();
         let out = replace_certificate(
             State(state.clone()),
@@ -678,8 +686,8 @@ mod certificate_list_tests {
                 private_key: key,
             }),
         )
-        .await;
-        assert!(!out.succeeded());
+        .await
+        .unwrap_err();
         assert!(
             out.errors[0]
                 .message
@@ -723,7 +731,9 @@ mod certificate_list_tests {
                 certificate: params.self_signed(&key).unwrap().pem(),
                 private_key: key.serialize_pem(),
             };
-            let out = create_certificate(State(state.clone()), None, Json(supplied(name, request))).await;
+            let out = create_certificate(State(state.clone()), None, Json(supplied(name, request)))
+                .await
+                .unwrap();
             assert!(out.succeeded(), "{:?}", out.errors);
         }
         let signs = listed(&state, "signs").await;
@@ -751,12 +761,14 @@ mod certificate_list_tests {
             }
         };
         let first = only_signing(vec![DigitalSignature]);
-        let created = create_certificate(State(state.clone()), None, Json(supplied("acme", first))).await;
+        let created = create_certificate(State(state.clone()), None, Json(supplied("acme", first)))
+            .await
+            .unwrap();
         assert!(created.succeeded(), "{:?}", created.errors);
         let replace = |req| replace_certificate(State(state.clone()), None, Path("acme".to_string()), Json(req));
-        let refused = replace(only_signing(vec![KeyEncipherment])).await;
+        let refused = replace(only_signing(vec![KeyEncipherment])).await.unwrap_err();
         assert!(refused.errors[0].message.contains("usable for signing"), "{refused:?}");
-        assert!(replace(only_signing(vec![DigitalSignature])).await.succeeded());
+        assert!(replace(only_signing(vec![DigitalSignature])).await.unwrap().succeeded());
     }
 
     /// The kind says which fields a new certificate has, and a field the kind does not have is refused.
@@ -786,13 +798,13 @@ mod certificate_list_tests {
                 Json(supplied("acme", for_purposes(vec![ServerAuth])))
             )
             .await
+            .unwrap()
             .succeeded()
         );
         let replace = |req| replace_certificate(State(state.clone()), None, Path("acme".to_string()), Json(req));
         let newest = || newest_chain(state.store.as_ref(), "acme").unwrap().unwrap().0;
 
-        let refused = replace(for_purposes(vec![ClientAuth])).await;
-        assert!(!refused.succeeded());
+        let refused = replace(for_purposes(vec![ClientAuth])).await.unwrap_err();
         assert!(
             refused.errors[0].message.contains("usable as a server certificate"),
             "{refused:?}"
@@ -800,16 +812,21 @@ mod certificate_list_tests {
         assert_eq!(newest(), 1, "nothing was stored");
 
         assert!(
-            replace(for_purposes(Vec::new())).await.succeeded(),
+            replace(for_purposes(Vec::new())).await.unwrap().succeeded(),
             "no Extended Key Usage permits both"
         );
         assert_eq!(newest(), 2);
-        let refused = replace(for_purposes(vec![ServerAuth])).await;
+        let refused = replace(for_purposes(vec![ServerAuth])).await.unwrap_err();
         assert!(
             refused.errors[0].message.contains("usable as a client certificate"),
             "{refused:?}"
         );
-        assert!(replace(for_purposes(vec![ServerAuth, ClientAuth])).await.succeeded());
+        assert!(
+            replace(for_purposes(vec![ServerAuth, ClientAuth]))
+                .await
+                .unwrap()
+                .succeeded()
+        );
     }
 
     async fn renewed(state: &AppState, now_ms: i64) -> Vec<String> {
@@ -828,6 +845,7 @@ mod certificate_list_tests {
         assert!(
             issue_lasting(&state, "acme", &["receiver.example.com"], 90)
                 .await
+                .unwrap()
                 .succeeded()
         );
         let leaf = listed(&state, "acme").await.chain[0].clone();
@@ -872,7 +890,9 @@ mod certificate_list_tests {
             validity_days: 90,
             key_type: tls::KeyType::MlDsa87,
         };
-        let out = issue_certificate(state.clone(), &store::Actor::system(), request).await;
+        let out = issue_certificate(state.clone(), &store::Actor::system(), request)
+            .await
+            .unwrap();
         assert!(out.succeeded(), "{:?}", out.errors);
         let leaf = listed(&state, "pq").await;
         assert!(leaf.for_clients && leaf.for_servers && !leaf.for_kafka);
@@ -890,7 +910,12 @@ mod certificate_list_tests {
     #[tokio::test]
     async fn a_certificate_a_regenerated_key_cannot_open_is_renewed() {
         let state = issuing("renew-regenerated");
-        assert!(issue(&state, "acme", &["receiver.example.com"]).await.succeeded());
+        assert!(
+            issue(&state, "acme", &["receiver.example.com"])
+                .await
+                .unwrap()
+                .succeeded()
+        );
         let leaf = listed(&state, "acme").await.chain[0].clone();
         std::fs::remove_file(state.data_dir.with_extension("key")).unwrap();
         let event = crate::leader::accounts::event_for(&store::Actor::system(), "key-regenerate", "", "ok");

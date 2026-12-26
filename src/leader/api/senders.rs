@@ -3,7 +3,7 @@
 use crate::core::time::now_millis;
 use crate::leader::AppState;
 use crate::leader::api::route_list::{Methods, Routes};
-use crate::leader::envelope::Envelope;
+use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::marks::Marks;
 use crate::leader::senders::{Now, SourceSenders};
 use crate::leader::throughput::{self};
@@ -25,17 +25,20 @@ pub(crate) fn routes() -> Routes<AppState> {
 }
 
 /// `GET /api/areas/{area}/sources/{id}/senders`: the source's sender fields and their senders.
-async fn get(State(state): State<AppState>, Path((group, source)): Path<(String, String)>) -> Envelope<SourceSenders> {
+async fn get(
+    State(state): State<AppState>,
+    Path((group, source)): Path<(String, String)>,
+) -> Result<Envelope<SourceSenders>, Refusal> {
     let now_ms = now_millis();
     let interval = crate::startup_config::leader_heartbeat_interval();
     let readings = throughput::readings(&state, now_ms, interval, false).await;
-    crate::leader::blocking_answer(move || {
+    crate::leader::blocking(move || {
         let marks = Marks::read(&state.store);
         let Some(store) = state.registry.series() else {
-            return Envelope::ok(SourceSenders {
+            return Ok(Envelope::ok(SourceSenders {
                 preset: marks.presets_of(&group, &source).senders,
                 ..SourceSenders::default()
-            });
+            }));
         };
         let learned = state.throughput.learned();
         let at = Now {
@@ -44,7 +47,7 @@ async fn get(State(state): State<AppState>, Path((group, source)): Path<(String,
             source: &source,
             now_ms,
         };
-        at.senders(&readings, learned.as_deref(), &marks).into()
+        Ok(Envelope::ok(at.senders(&readings, learned.as_deref(), &marks)?))
     })
     .await
 }

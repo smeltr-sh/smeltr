@@ -3817,7 +3817,7 @@ fn refused_constructs_are_compile_errors() {
             "the return of `f` is {a: i64}, not i64",
         ),
         // arrays and structs
-        ("x = push(split(\"a,b\", \",\"), 5);", "push"),
+        ("x = push(5, split(\"a,b\", \",\"));", "push"),
         ("out = [1, 2, 3].filter(x => x);", "must be bool"),
         ("let f = x => x + 1; out = f;", "is a function"),
         ("out = [1, 2].map(x);", "`x` is not a field"),
@@ -5946,17 +5946,218 @@ fn a_later_parsers_declared_name_replaces_the_paths_declared_under_it() {
     assert!(e.contains("a value or an object on every row"), "{e}");
 }
 
-/// A variant only moves: an array literal holding one, or a map returning one, is refused by name.
+/// An array literal with a variant in it, or items whose types do not meet, is an array of variants: each item keeps
+/// its value.
 #[test]
-fn an_array_of_variants_is_refused() {
-    for body in ["first = at([p, q], 0);", "m = at(xs.map(x => p), 1);"] {
-        let e = err(vec![
-            code(0, &json("xs: array<i64>; pairs: array<{key: str, value: str}>;")),
-            build(1, "p"),
-            build(2, "q"),
-            code(3, body),
+fn an_array_literal_takes_variants() {
+    let doc = r#"{"v":"text","o":{"q":1},"none":null}"#;
+    for (literal, want) in [
+        ("[$.v]", json!(["text"])),
+        ("[$.v, $.o, $.none]", json!(["text", {"q": 1}, null])),
+        ("[1, $.v]", json!([1, "text"])),
+        ("[1, \"a\", null, 2.5]", json!([1, "a", null, 2.5])),
+        ("[{k: 1}, {k: \"a\"}]", json!([{"k": 1}, {"k": "a"}])),
+        ("[[1], [\"a\"]]", json!([[1], ["a"]])),
+        ("[$.v != null ? 1 : \"a\"]", json!([1])),
+        ("[$.v == null ? 1 : \"a\"]", json!(["a"])),
+        ("[$.v, {k: 1.5}, null]", json!(["text", {"k": 1.5}, null])),
+        ("[[$.v], [2]]", json!([["text"], [2]])),
+        ("[$.v] + [$.o]", json!(["text", {"q": 1}])),
+    ] {
+        let plan = ok(vec![code(0, JSON), code(1, &format!("out = {literal};"))]);
+        assert_eq!(run(&plan, &[doc])[0]["out"], want, "{literal}");
+    }
+}
+
+/// A function that only moves an array's elements takes elements of any type: variants, objects and arrays among them.
+#[test]
+fn a_function_that_moves_elements_takes_any_array() {
+    let doc = r#"{"v":"text","o":{"q":1}}"#;
+    for (call, want) in [
+        ("slice([$.v, $.o, 1], 1)", json!([{"q": 1}, 1])),
+        ("slice([{k: 1}, {k: 2}, {k: 3}], 0, -1)", json!([{"k": 1}, {"k": 2}])),
+        ("remove([$.v, $.o], 0)", json!([{"q": 1}])),
+        ("remove([[1], [2]], 0)", json!([[2]])),
+        ("resize([$.v], 2)", json!(["text", null])),
+        ("resize([{k: 1}, {k: 2}], 1)", json!([{"k": 1}])),
+        ("resize([{k: 1}], 2)", json!([{"k": 1}, null])),
+        ("resize([[1]], 2)", json!([[1], null])),
+        ("at([$.v, $.o], -1)", json!({"q": 1})),
+        ("[$.v, $.o].filter(x => x != null)", json!(["text", {"q": 1}])),
+    ] {
+        let plan = ok(vec![code(0, JSON), code(1, &format!("out = {call};"))]);
+        assert_eq!(run(&plan, &[doc])[0]["out"], want, "{call}");
+    }
+}
+
+/// A `variant` parameter or return takes a variant, and any other value as one.
+#[test]
+fn a_function_takes_and_returns_a_variant() {
+    for (f, call, want) in [
+        ("function f(x: variant) { return x; }", "f($.v)", json!("text")),
+        ("function f(x: variant) { return x; }", "f(5)", json!(5)),
+        ("function f(x): variant { return x; }", "f($.v)", json!("text")),
+        ("function f(x): variant { return 5; }", "f($.v)", json!(5)),
+        ("function f(x: array<variant>) { return x; }", "f([5])", json!([5])),
+    ] {
+        let plan = ok(vec![code(0, JSON), code(1, &format!("{f} out = {call};"))]);
+        assert_eq!(run(&plan, &[r#"{"v":"text"}"#])[0]["out"], want, "{f} {call}");
+    }
+    let e = err(vec![
+        code(0, JSON),
+        code(1, "function f(x: str) { return x; } out = f($.v);"),
+    ]);
+    assert!(e.contains("is a variant"), "{e}");
+}
+
+/// A function that reads an array's elements refuses an array of variants.
+#[test]
+fn a_function_that_reads_elements_refuses_an_array_of_variants() {
+    for call in ["sort([$.v])", "join([$.v], \",\")", "includes([$.v], \"text\")"] {
+        let e = err(vec![code(0, JSON), code(1, &format!("out = {call};"))]);
+        assert!(e.contains("array<variant>"), "{call}: {e}");
+    }
+}
+
+/// `push` and `insert` put any value into an `array<variant>`, each as the record holds it, whether the write stands
+/// alone, folds in a loop or keeps the loop general.
+#[test]
+fn an_array_of_variants_takes_any_value() {
+    let doc = r#"{"v":"text","o":{"q":1},"l":[1,"a"],"none":null}"#;
+    let cases = [
+        ("a = push(a, $.v);", json!(["text"])),
+        (
+            "a = push(a, $.v, $.o, $.l, $.none);",
+            json!(["text", {"q": 1}, [1, "a"], null]),
+        ),
+        ("a = push(a, \"s\");", json!(["s"])),
+        (
+            "a = push(a, 5); a = push(a, 1.5); a = push(a, true);",
+            json!([5, 1.5, true]),
+        ),
+        ("a = push(a, {k: 1}, [2]);", json!([{"k": 1}, [2]])),
+        (
+            "a = push(a, $.v); a = insert(a, 0, $.o, 7);",
+            json!([{"q": 1}, 7, "text"]),
+        ),
+        ("a = push(a, $.v); a[0] = \"s\";", json!(["s"])),
+        ("a = push(a, 1); a[0] = $.o;", json!([{"q": 1}])),
+        ("for (let x of [1, 2]) { a = push(a, x); }", json!([1, 2])),
+        ("for (let x of [1, 2]) { a = push(a, \"s\"); }", json!(["s", "s"])),
+        (
+            "for (let x of [1, 2]) { if (x == 1) { a = push(a, $.v); } }",
+            json!(["text"]),
+        ),
+        (
+            "for (let x of [1, 2]) { if (x == 1) { a = push(a, $.v); } else { a = push(a, $.o); } }",
+            json!(["text", {"q": 1}]),
+        ),
+        (
+            "for (let x of [1, 2]) { if (x == 1) { a = push(a, x); } else { a = push(a, \"s\"); } }",
+            json!([1, "s"]),
+        ),
+        ("a = [1, 2].map(x => $.v);", json!(["text", "text"])),
+    ];
+    for (body, want) in cases {
+        let plan = ok(vec![
+            code(0, JSON),
+            code(1, &format!("let a: array<variant> = []; {body} out = a;")),
         ]);
-        assert!(e.contains("`p` is a variant") || e.contains("a variant"), "{body}: {e}");
+        assert_eq!(run(&plan, &[doc])[0]["out"], want, "{body}");
+    }
+    // `[]` declares no element type: the array takes it from what is pushed.
+    let plan = ok(vec![
+        code(0, JSON),
+        code(1, "let a = []; for (let x of [1, 2]) { a = push(a, $.v); } out = a;"),
+    ]);
+    assert_eq!(run(&plan, &[doc])[0]["out"], json!(["text", "text"]));
+}
+
+/// A variant put in an array of another type is refused where the name keeps that type.
+#[test]
+fn a_variant_put_in_a_typed_array_is_refused() {
+    for body in [
+        "a = push(a, $.v);",
+        "a = [$.v];",
+        "a = [\"s\", 1];",
+        "a = [\"s\"]; a[0] = $.v;",
+        "for (let x of [1, 2]) { a = push(a, $.v); }",
+    ] {
+        let e = err(vec![
+            code(0, JSON),
+            code(1, &format!("let a: array<str> = []; {body} out = a;")),
+        ]);
+        assert!(e.contains("variant") && e.contains("str"), "{body}: {e}");
+    }
+}
+
+/// `+` and `concat` join arrays of variants, of objects and of arrays, their elements met as one type.
+#[test]
+fn arrays_of_any_element_join() {
+    let doc = r#"{"v":"text","o":{"q":1}}"#;
+    let variants = "let a: array<variant> = []; a = push(a, $.v); let b: array<variant> = []; b = push(b, $.o);";
+    let cases = [
+        (variants, json!(["text", {"q": 1}])),
+        (
+            "let a: array<variant> = []; a = push(a, $.v); let b = [1, 2];",
+            json!(["text", 1, 2]),
+        ),
+        (
+            "let a = [\"s\"]; let b: array<variant> = []; b = push(b, $.v);",
+            json!(["s", "text"]),
+        ),
+        (
+            "let a: array<variant> = []; a = push(a, $.v); let b: array<str> = [];",
+            json!(["text"]),
+        ),
+        ("let a = [1]; let b = [2.5];", json!([1.0, 2.5])),
+        ("let a = [1]; let b = [\"a\"];", json!([1, "a"])),
+        ("let a = [{k: 1}]; let b = [\"a\", null];", json!([{"k": 1}, "a", null])),
+        ("let a = [[1]]; let b = [[\"a\"]];", json!([[1], ["a"]])),
+        ("let a = [{k: 1}]; let b = [{k: \"a\"}];", json!([{"k": 1}, {"k": "a"}])),
+        ("let a = [{k: 1}]; let b = [{k: 2.5}];", json!([{"k": 1.0}, {"k": 2.5}])),
+        ("let a = [{k: 1}]; let b = [{m: \"x\"}];", json!([{"k": 1}, {"m": "x"}])),
+        ("let a = [[1]]; let b = [[2, 3], []];", json!([[1], [2, 3], []])),
+    ];
+    for (arrays, want) in cases {
+        for join in ["a + b", "concat(a, b)"] {
+            let plan = ok(vec![code(0, JSON), code(1, &format!("{arrays} out = {join};"))]);
+            assert_eq!(run(&plan, &[doc])[0]["out"], want, "{arrays} {join}");
+        }
+    }
+    for (body, want) in [
+        ("let a = concat([1], [\"a\"], [2.5]);", json!([1, "a", 2.5])),
+        ("let a = [1] + [\"a\"] + [2.5];", json!([1, "a", 2.5])),
+        ("let a = push([1], \"a\");", json!([1, "a"])),
+        (
+            "let a = push([1], $.v, $.o, {k: 2}, null);",
+            json!([1, "text", {"q": 1}, {"k": 2}, null]),
+        ),
+        ("let a = insert([1, 2], 1, \"a\", [3]);", json!([1, "a", [3], 2])),
+        ("let a = push([[1]], \"a\");", json!([[1], "a"])),
+        ("let a = push([{k: 1}], {k: \"a\"});", json!([{"k": 1}, {"k": "a"}])),
+        (
+            "let a = []; for (let x of [1, 2]) { a = push(a, x); a = push(a, \"s\"); }",
+            json!([1, "s", 2, "s"]),
+        ),
+        (
+            "let a: array<variant> = [1]; for (let x of [1, 2]) { a = a + [\"s\"]; }",
+            json!([1, "s", "s"]),
+        ),
+    ] {
+        let plan = ok(vec![code(0, JSON), code(1, &format!("{body} out = a;"))]);
+        assert_eq!(run(&plan, &[doc])[0]["out"], want, "{body}");
+    }
+    // A declared element type still holds.
+    for body in [
+        "a = [1] + [\"s\"];",
+        "a = a + [\"s\"];",
+        "a = concat(a, [\"s\"]);",
+        "a = push(a, \"s\");",
+        "a = insert(a, 0, \"s\");",
+    ] {
+        let e = err(vec![code(0, &format!("let a: array<i64> = [1]; {body} out = a;"))]);
+        assert!(e.contains("array<variant>"), "{body}: {e}");
     }
 }
 

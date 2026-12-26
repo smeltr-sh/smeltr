@@ -80,28 +80,30 @@
   let workerRows: WorkerRow[] = $state([]);
   let codes = $state<EnrollmentCodeDto[]>([]);
   let loading = $state(true);
+  let loadFailed = $state(false);
 
   /** The groups, the workers and their threads: what a worker's state is drawn from. */
   const readRoster = () => Promise.all([listWorkerGroups(true), listWorkers()]);
 
   function adoptRoster([g, roster]: Awaited<ReturnType<typeof readRoster>>) {
-    groups = g.groups;
+    groups = g.ok ? g.groups : [];
     sharedHue = g.ok ? (g.sharedHue ?? null) : null;
     workerRows = rowsOf(roster.workers);
   }
 
   async function load() {
     loading = true;
+    loadFailed = false;
     try {
-      const [roster, outstanding, settings] = await Promise.all([
-        readRoster(),
+      const [, outstanding, settings] = await Promise.all([
+        readRoster().then(adoptRoster),
         listEnrollmentCodes(),
         getWorkerSettings(),
       ]);
-      adoptRoster(roster);
       codes = outstanding.codes;
       if (settings.settings) forgetForm.adopt(settings.settings);
     } catch (e) {
+      loadFailed = true;
       reported(e);
     } finally {
       loading = false;
@@ -687,6 +689,8 @@
       <InlineError message={workerError} />
       {#if loading}
         <p>Loading…</p>
+      {:else if loadFailed && workerRows.length === 0}
+        <!-- The error bar says why. -->
       {:else if workerRows.length === 0}
         <p>No worker has ever enrolled.</p>
       {:else}
@@ -900,6 +904,8 @@
     <section>
       {#if loading}
         <p>Loading…</p>
+      {:else if loadFailed}
+        <!-- The error bar says why. -->
       {:else if codes.length === 0}
         <p>No enrollment code is waiting to be used, and none has brought a worker in.</p>
       {:else}

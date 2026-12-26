@@ -58,16 +58,9 @@ pub fn open(table: Value, fields: &[(&str, &str)], start: &str, client_secret: &
     ]);
     let mut failed = String::new();
     let open = || {
-        smeltr::io::build_source(
-            &system.topology.sources[0],
-            &std::sync::Arc::new(smeltr::metrics::Metrics::new()),
-            &std::sync::Arc::new(smeltr::metrics::Subjects::default()),
-            &secrets,
-            &smeltr::memory_bank::MemoryBank::new(1 << 30),
-            &super::ledgers(),
-        )
-        .map_err(|e| failed = e.message)
-        .ok()
+        super::open_source(&system.topology.sources[0], &secrets, 1 << 30)
+            .map_err(|e| failed = e.message)
+            .ok()
     };
     super::wait_for("the source to open", OPEN_WITHIN, open).unwrap_or_else(|late| panic!("{late}: {failed}"))
 }

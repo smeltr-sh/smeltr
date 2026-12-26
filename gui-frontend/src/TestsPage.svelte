@@ -48,6 +48,7 @@
   let tests: TestSummary[] = $state([]);
   let samples: SampleSummary[] = $state([]);
   let loading = $state(true);
+  let loadFailed = $state(false);
   let runError = $state('');
   /** The result of each test's run, by test id; absent while its run is in flight. */
   let results: Record<string, TestResult> = $state({});
@@ -106,11 +107,13 @@
 
   async function load() {
     loading = true;
+    loadFailed = false;
     try {
       const [testsRes, samplesRes] = await Promise.all([listTests(), listSamples()]);
       tests = testsRes.tests;
       samples = samplesRes.samples;
     } catch (e) {
+      loadFailed = true;
       reported(e);
     } finally {
       loading = false;
@@ -124,7 +127,7 @@
     try {
       const res = await runTests({});
       if (!res.ok) runError = errorText(res.errors ?? []);
-      results = Object.fromEntries(res.results.map((r) => [r.id, r]));
+      results = res.ok ? Object.fromEntries(res.results.map((r) => [r.id, r])) : {};
     } catch (e) {
       runError = unreported(e);
     }
@@ -153,6 +156,8 @@
 
   {#if loading}
     <p class="dim">Loading…</p>
+  {:else if loadFailed}
+    <!-- The error bar says why. -->
   {:else if tests.length === 0}
     <p class="dim">
       No tests locked yet. <a href="#/build/pipelines">Run a pipeline</a> against a sample and lock what

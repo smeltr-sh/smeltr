@@ -21,7 +21,7 @@ use crate::leader::deploy_checks::FailingTest;
 use crate::leader::envelope::{ApiError, Envelope, Refusal};
 use crate::leader::preview::{TestResult, lock_test, run_test};
 use crate::leader::store::Actor;
-use crate::leader::{AppState, blocking, blocking_answer};
+use crate::leader::{AppState, blocking};
 use crate::startup_config::leader_data_dir;
 
 use crate::leader::api;
@@ -154,7 +154,7 @@ pub(crate) struct AreaTestSummary {
     pub summary: TestSummary,
 }
 
-#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Tests {
     tests: Vec<AreaTestSummary>,
@@ -165,64 +165,63 @@ async fn list_tests(
     Extension(access): Extension<Access>,
     AxPath(area): AxPath<String>,
     Query(q): Query<BranchQuery>,
-) -> Envelope<Tests> {
-    blocking_answer(move || list_in(&leader_data_dir(), q.name(), &Covers::Area(area), &access)).await
+) -> Result<Envelope<Tests>, Refusal> {
+    blocking(move || list_in(&leader_data_dir(), q.name(), &Covers::Area(area), &access)).await
 }
 
 /// The tests of every area the change on branch `{name}` reaches.
-async fn list_change_tests(Extension(access): Extension<Access>, AxPath(branch): AxPath<String>) -> Envelope<Tests> {
-    blocking_answer(move || list_in(&leader_data_dir(), &branch, &Covers::Change, &access)).await
+async fn list_change_tests(
+    Extension(access): Extension<Access>,
+    AxPath(branch): AxPath<String>,
+) -> Result<Envelope<Tests>, Refusal> {
+    blocking(move || list_in(&leader_data_dir(), &branch, &Covers::Change, &access)).await
 }
 
 /// [`list_tests`] over the leader at `data_dir`.
-fn list_in(data_dir: &Path, branch: &str, covers: &Covers, access: &Access) -> Envelope<Tests> {
-    let read = || {
-        let scopes = resolve_scopes(data_dir, branch, covers, access, Level::Viewer)?;
-        let mut tests = Vec::new();
-        let mut errors = Vec::new();
-        for scope in scopes {
-            let reading = api::config::Reading::open_in(data_dir, branch, &scope)?;
-            let (listed, unreadable) = config_file::list_tests(&mut reading.files());
-            tests.extend(listed.into_iter().map(|summary| AreaTestSummary {
-                area: scope.clone(),
-                summary,
-            }));
-            errors.extend(
-                unreadable
-                    .into_iter()
-                    .map(|(path, message)| format!("{scope}/{path}: {message}")),
-            );
-        }
-        Ok::<_, Refusal>((tests, errors))
-    };
-    match read() {
-        // The tests that could be read are listed, and each file that could not says why.
-        Ok((tests, errors)) => Envelope::with(
-            Tests { tests },
-            api::config::read_status(&errors),
-            errors.into_iter().map(ApiError::new).collect(),
-        ),
-        Err(e) => Envelope::refused(e),
+fn list_in(data_dir: &Path, branch: &str, covers: &Covers, access: &Access) -> Result<Envelope<Tests>, Refusal> {
+    let scopes = resolve_scopes(data_dir, branch, covers, access, Level::Viewer)?;
+    let mut tests = Vec::new();
+    let mut errors = Vec::new();
+    for scope in scopes {
+        let reading = api::config::Reading::open_in(data_dir, branch, &scope)?;
+        let (listed, unreadable) = config_file::list_tests(&mut reading.files());
+        tests.extend(listed.into_iter().map(|summary| AreaTestSummary {
+            area: scope.clone(),
+            summary,
+        }));
+        errors.extend(
+            unreadable
+                .into_iter()
+                .map(|(path, message)| format!("{scope}/{path}: {message}")),
+        );
     }
+    // The tests that could be read are listed, and each file that could not says why.
+    Ok(Envelope::with(
+        Tests { tests },
+        api::config::read_status(&errors),
+        errors.into_iter().map(ApiError::new).collect(),
+    ))
 }
 
-#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Test {
-    test: Option<TestDto>,
+    test: TestDto,
 }
 
 /// A test at the branch's tip, or at the commit `at` names.
-async fn get_test(AxPath((area, id)): AxPath<(String, String)>, Query(q): Query<ConfigQuery>) -> Envelope<Test> {
+async fn get_test(
+    AxPath((area, id)): AxPath<(String, String)>,
+    Query(q): Query<ConfigQuery>,
+) -> Result<Envelope<Test>, Refusal> {
     let read = blocking(move || {
         let reading = q.open_in(&leader_data_dir(), &area)?;
         config_file::read_test(&mut reading.files(), &id).map_err(|e| Refusal::internal(e.to_string()))
     })
     .await;
-    match read {
-        Ok(Some(test)) => Envelope::ok(Test { test: Some(test) }),
-        Ok(None) => Envelope::refused(Refusal::not_found("there is no test by that name on this branch")),
-        Err(e) => Envelope::refused(e),
+    match read? {
+        Some(test) => Ok(Envelope::ok(Test { test })),
+        None => Err(Refusal::not_found("there is no test by that name on this branch")),
     }
 }
 
@@ -237,13 +236,10 @@ async fn put_test(
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
     Json(lock): Json<Lock>,
-) -> Envelope<crate::leader::api::config::Save> {
+) -> Result<Envelope<crate::leader::api::config::Save>, Refusal> {
     let message = format!("lock test {}", lock.name);
-    blocking_answer(move || {
-        let locked = match api::config::Reading::open(&at.branch, &at.area).and_then(|r| locked_on(&r, &lock)) {
-            Ok(locked) => locked,
-            Err(e) => return Envelope::refused(e),
-        };
+    blocking(move || {
+        let locked = api::config::Reading::open(&at.branch, &at.area).and_then(|r| locked_on(&r, &lock))?;
         let test = lock.test(id, locked);
         at.open().map_or_else(Save::refused, |writing| {
             api::samples::write_test_file(
@@ -288,9 +284,9 @@ async fn delete_test(
     Extension(actor): Extension<Actor>,
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
-) -> Envelope<crate::leader::api::config::Save> {
+) -> Result<Envelope<crate::leader::api::config::Save>, Refusal> {
     let message = format!("delete test {id}");
-    blocking_answer(move || {
+    blocking(move || {
         at.open().map_or_else(Save::refused, |writing| {
             api::samples::write_test_file(writing, &id, None, &message, &actor)
         })
@@ -300,7 +296,7 @@ async fn delete_test(
 
 // -- running ------------------------------------------------------------
 
-#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Run {
     /// One per test run, in the order they were named, across every scope this run covered.
@@ -351,9 +347,9 @@ async fn run_tests(
     AxPath(area): AxPath<String>,
     Query(q): Query<BranchQuery>,
     Json(req): Json<RunRequest>,
-) -> Envelope<Run> {
+) -> Result<Envelope<Run>, Refusal> {
     let covers = Covers::Area(area);
-    blocking_answer(move || run_as(&leader_data_dir(), q.name(), &covers, &access, req)).await
+    blocking(move || run_as(&leader_data_dir(), q.name(), &covers, &access, req)).await
 }
 
 /// [`run_tests`] over every area the change on branch `{name}` reaches.
@@ -361,16 +357,22 @@ async fn run_change_tests(
     Extension(access): Extension<Access>,
     AxPath(branch): AxPath<String>,
     Json(req): Json<RunRequest>,
-) -> Envelope<Run> {
-    blocking_answer(move || run_as(&leader_data_dir(), &branch, &Covers::Change, &access, req)).await
+) -> Result<Envelope<Run>, Refusal> {
+    blocking(move || run_as(&leader_data_dir(), &branch, &Covers::Change, &access, req)).await
 }
 
 /// [`run_tests`] over the leader at `data_dir`.
-fn run_as(data_dir: &Path, branch: &str, covers: &Covers, access: &Access, req: RunRequest) -> Envelope<Run> {
+fn run_as(
+    data_dir: &Path,
+    branch: &str,
+    covers: &Covers,
+    access: &Access,
+    req: RunRequest,
+) -> Result<Envelope<Run>, Refusal> {
     resolve_scopes(data_dir, branch, covers, access, Level::Editor)
         .and_then(|scopes| run_scoped(data_dir, branch, &scopes, req.ids, req.touched))
         .map(|(results, touched)| Run { results, touched })
-        .into()
+        .map(Envelope::ok)
 }
 
 /// `run_on_branch` for every scope in `scopes`, merged into one answer: every result carries the scope it
@@ -1460,7 +1462,7 @@ mod tests {
         let change = ("work", &Covers::Change);
         let holding = |level: Level| Access::Areas(BTreeMap::from([(config_file::SHARED_DIR.to_string(), level)]));
 
-        let listed = list_in(&data, change.0, change.1, &holding(Level::Viewer));
+        let listed = list_in(&data, change.0, change.1, &holding(Level::Viewer)).unwrap();
         assert_eq!(listed.status, StatusCode::OK);
         let listed = listed.to_json();
         assert_eq!(listed["ok"], true, "{listed}");
@@ -1475,7 +1477,8 @@ mod tests {
             change.1,
             &holding(Level::Deployer),
             RunRequest::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(ran.status, StatusCode::OK);
         let ran = ran.to_json();
         assert_eq!(ran["ok"], true, "{ran}");
@@ -1488,7 +1491,8 @@ mod tests {
             change.1,
             &holding(Level::Editor),
             RunRequest::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(
             ran.status,
             StatusCode::OK,
@@ -1497,13 +1501,14 @@ mod tests {
 
         // West's editor reads shared but does not edit it.
         let west_editor = Access::Areas(BTreeMap::from([("west".to_string(), Level::Editor)]));
-        let refused = run_as(&data, change.0, change.1, &west_editor, RunRequest::default());
+        let refused = run_as(&data, change.0, change.1, &west_editor, RunRequest::default())
+            .err()
+            .unwrap();
         assert_eq!(refused.status, StatusCode::FORBIDDEN);
-        assert_eq!(refused.to_json()["ok"], false);
 
         let unheld = Access::Areas(BTreeMap::new());
         assert_eq!(
-            list_in(&data, change.0, change.1, &unheld).status,
+            list_in(&data, change.0, change.1, &unheld).err().unwrap().status,
             StatusCode::NOT_FOUND,
             "a change the caller cannot see answers as a branch that is not there"
         );

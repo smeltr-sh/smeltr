@@ -220,8 +220,16 @@
             "prs": [1663]
           },
           {
+            "text": "The `while` loops of a Code step now have a default 500 ms time budget before they are stopped, so more loops can finish. All the records of a batch share that time. To change it, set the environment variable `SMELTR_LOOP_BUDGET_MS`. Before, the default was 100 ms.",
+            "prs": [2040]
+          },
+          {
             "text": "In a Code step, `as` can now make one value a one-item array, and put text in an object's `#text`. `7 as array<i64>` gives `[7]`, and `\"42\" as {\"#text\": i64}` gives `{\"#text\": 42}`. Before, neither compiled.",
             "prs": [1671]
+          },
+          {
+            "text": "In a Code step, you can now put a variant, such as `$.user`, in an array: write `[$.user]`, or use `push`, `insert` or `a[0] = $.user` on an `array<variant>`. An array can also mix types: `[1, \"a\"]`, `[1] + [\"a\"]` and `push([1], \"a\")` are each an `array<variant>`. `+`, `concat`, `slice`, `remove` and `resize` now also take arrays whose items are variants, objects or arrays. In a function you write, a parameter or return declared as `variant` now accepts a variant.",
+            "prs": [2020]
           }
         ]
       },
@@ -578,6 +586,10 @@
           {
             "text": "Saving a list, such as an area's destinations, is now refused if Smeltr cannot read the file that holds it. The error names the file. Repair or delete the file, then save again. Before, the save replaced the file, and everything in it was lost from the branch without a warning.",
             "prs": [1918]
+          },
+          {
+            "text": "In a Code step, a number, text or an object that you add to an `array<variant>` with `push` or `insert` now keeps its value. Before, a number or an object became null, and text made the whole batch fail.",
+            "prs": [2020]
           }
         ]
       },
