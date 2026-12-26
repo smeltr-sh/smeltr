@@ -44,6 +44,11 @@
     <li><code>delta.deletedFileRetentionDuration</code> for data files and change data files</li>
   </ul>
   <p>
+    If you set <code>start</code> to a time further back than
+    <code>delta.logRetentionDuration</code>, the source can read every row in the table instead of
+    only the rows committed since that time.
+  </p>
+  <p>
     See Delta Lake's <a href="https://docs.delta.io/table-properties/">table properties</a>.
   </p>
   <p>Then check that the source can read the table:</p>
