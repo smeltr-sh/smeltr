@@ -17,13 +17,12 @@ use crate::live;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use smeltr::io::line_breaker::LineBreaker;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{Receiver, ReceiverConfig, S2sReceiverConfig, SecretRef, SourceKind};
-use smeltr::io::{Source, SourceFields, SourceRecord, build_source};
+use smeltr::io::{Source, SourceFields, SourceRecord};
 use smeltr::plan::fields::SourceMeta;
 
 /// The token every group in the fixture's outputs.conf presents.
@@ -70,17 +69,7 @@ fn receiver(port: u16) -> Box<dyn Source> {
         answer_after_delivery: false,
         connections: Default::default(),
     };
-    let registry = Arc::new(smeltr::metrics::Metrics::new());
-    let subjects = Arc::new(smeltr::metrics::Subjects::default());
-    build_source(
-        &crate::harness::source(SourceKind::Receiver(config)),
-        &registry,
-        &subjects,
-        &secrets,
-        &smeltr::memory_bank::MemoryBank::new(0),
-        &crate::harness::ledgers(),
-    )
-    .expect("opens")
+    crate::harness::opened(crate::harness::source(SourceKind::Receiver(config)), &secrets)
 }
 
 /// Prints what the receivers warn of, such as why a forwarder's connection was closed and the byte it could not read.

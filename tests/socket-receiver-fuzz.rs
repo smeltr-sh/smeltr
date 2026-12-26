@@ -156,7 +156,7 @@ fn open(settings: &Settings, pki: &Pki) -> Box<dyn Source> {
     );
     receiver::receiver_of(&mut config).connections = settings.connections;
     config.encoding = settings.encoding;
-    receiver::opened(config, &secrets)
+    crate::harness::opened(config, &secrets)
 }
 
 /// What one connection writes, and the records the receiver must take of it.

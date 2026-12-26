@@ -13,7 +13,7 @@ use serde_json::Value;
 use smeltr::core::error::ExceptionKind;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{ConnectionLimits, Receiver, ReceiverConfig, SecretRef, SourceConfig, SourceKind};
-use smeltr::io::{Source, SourceRecord, build_source};
+use smeltr::io::{Source, SourceRecord};
 use smeltr::plan::fields::SourceMeta;
 
 use crate::certs::{self, Authority, Issued};
@@ -244,7 +244,7 @@ pub fn build(
     pki: &Pki,
 ) -> Box<dyn Source> {
     let (config, secrets) = configured(receiver, listen, tls, tokens, sender, max_request_bytes, pki);
-    opened(config, &secrets)
+    super::opened(config, &secrets)
 }
 
 // -- the connection limits ----------------------------------------------------------------------------------------
@@ -392,21 +392,6 @@ pub fn receiver_of(config: &mut SourceConfig) -> &mut ReceiverConfig {
         unreachable!("configured only makes a receiver")
     };
     receiver
-}
-
-/// `config` opened with `secrets`, its sources' bank that of a worker whose memory is unknown.
-pub fn opened(config: SourceConfig, secrets: &HeldSecrets) -> Box<dyn Source> {
-    let registry = Arc::new(smeltr::metrics::Metrics::new());
-    let subjects = Arc::new(smeltr::metrics::Subjects::default());
-    build_source(
-        &config,
-        &registry,
-        &subjects,
-        secrets,
-        &smeltr::memory_bank::MemoryBank::new(smeltr::io::receiver::INBOX_BYTES),
-        &super::ledgers(),
-    )
-    .expect("opens")
 }
 
 /// At least `n` records polled from `source`, waiting up to ten seconds for them.

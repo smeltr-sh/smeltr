@@ -109,7 +109,7 @@ fn open(
         receiver::receiver_of(&mut config).answer_after_delivery = after_delivery;
         config.encoding = settings.encoding;
         let meta = config.meta();
-        (receiver::opened(config, &secrets), meta)
+        (crate::harness::opened(config, &secrets), meta)
     }
 }
 

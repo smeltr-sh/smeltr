@@ -14,7 +14,7 @@
 //! than skips.
 
 use crate::harness;
-use crate::harness::receiver::opened;
+use crate::harness::opened;
 use crate::live;
 use smeltr::io::settings::{DestinationConfig, GzipLevel, IgzipLevel};
 

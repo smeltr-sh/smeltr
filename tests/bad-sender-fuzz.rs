@@ -496,7 +496,7 @@ fn misbehaving_senders_never_get_a_record_invented_lost_or_taken_twice() {
         let (mut config, secrets) =
             receiver::configured(receiver_settings, listen, tls, &tokens, "sender", 1 << 20, &pki);
         receiver::receiver_of(&mut config).connections = limits;
-        let mut source = receiver::opened(config, &secrets);
+        let mut source = crate::harness::opened(config, &secrets);
         let opening = kind.opening(token);
         let trusted = match tls {
             Tls::None => Speaks::Plain,

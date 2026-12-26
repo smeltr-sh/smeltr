@@ -113,7 +113,7 @@ fn open(
                 );
                 receiver::receiver_of(&mut config).connections = limits;
                 receiver::receiver_of(&mut config).answer_after_delivery = after_delivery;
-                receiver::opened(config, &secrets)
+                crate::harness::opened(config, &secrets)
             };
             (taking.signal, source)
         })

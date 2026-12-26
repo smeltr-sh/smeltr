@@ -82,7 +82,7 @@ fn open(settings: &Settings, pki: &Pki, limits: ConnectionLimits, after_delivery
         );
         receiver::receiver_of(&mut config).connections = limits;
         receiver::receiver_of(&mut config).answer_after_delivery = after_delivery;
-        receiver::opened(config, &secrets)
+        crate::harness::opened(config, &secrets)
     }
 }
 
