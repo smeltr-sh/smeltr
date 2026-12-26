@@ -5577,14 +5577,20 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
   await expect(version).toHaveValue('2');
   await version.selectOption('3');
   const sortOrder = dialog.getByRole('group', { name: /^sort order/ }).getByRole('textbox');
-  for (const column of ['host', 'time']) {
+  const tooMany = dialog.getByText('Keep only the columns that most of your queries filter on.');
+  for (const column of ['host', 'time', 'user']) {
+    await expect(tooMany).toBeHidden();
     await sortOrder.fill(column);
     await sortOrder.press('Enter');
   }
+  await expect(tooMany).toBeVisible();
   const aboutSortOrder = dialog.getByRole('button', { name: 'About sort order', exact: true });
   await admin.setViewportSize({ width: 1920, height: 1080 });
+  await admin.screenshot({ path: test.info().outputPath('iceberg-sort-order.png') });
   await aboutSortOrder.click();
-  await expect(admin.getByText(/Put first the column that\s+most of your/)).toBeVisible();
+  await expect(
+    admin.getByText(/List the columns that most of your queries\s+filter on/),
+  ).toBeVisible();
   await expect(admin.getByText(/Name only text, number and time columns/)).toHaveCount(0);
   await admin.screenshot({ path: test.info().outputPath('iceberg-sort-order-help.png') });
   await aboutSortOrder.click();
@@ -5664,7 +5670,7 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
       scope: 'PRINCIPAL_ROLE:ALL',
       region: 'eu-west-1',
       formatVersion: 3,
-      sortOrder: ['host', 'time'],
+      sortOrder: ['host', 'time', 'user'],
       maintainTable: true,
       countDistinctValues: false,
       sortedFileClusterBytes: '8 GiB',

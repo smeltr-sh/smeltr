@@ -56,7 +56,7 @@ use tokio_util::bytes::Bytes;
 use super::other_keys::Parts;
 use super::parquet::{Columns, FileWriter, Schema, Written};
 use super::sketch::Sketch;
-use super::{BatchCompletion, BatchId, Destination, IoError, OwnedRecord, Rejection, Unsent};
+use super::{BatchCompletion, BatchId, Destination, IoError, OwnedRecord, Rejection, Unsent, compact};
 use crate::core::column::DataType;
 use crate::io::settings::Records;
 use crate::plan::config::Payload;
@@ -339,6 +339,10 @@ impl CodecBytes {
 
 /// One file being written.
 pub trait FileEncoder: Send {
+    /// A new name for the file, without its extension.
+    fn new_name(&self) -> String {
+        super::objects::object_id()
+    }
     /// Appends `rows`, each admitted by this encoder's format for its partition.
     fn write(&mut self, rows: &[FileRow]);
     /// Bytes buffered since the last `take`: for Parquet as they are encoded, otherwise as rows hold them.
@@ -493,11 +497,19 @@ impl FileFormat for ParquetFormat {
     fn open(&self, partition: &Partition) -> Box<dyn FileEncoder> {
         let schema = (self.parts.schema(partition.part)).expect("`admit` let through only parts with a schema");
         let (options, order) = &*self.options.read();
-        // A widened schema may sort by a column that was missing when `order` was read, so it keeps its own order of
-        // the same id.
-        let sorted = (order.as_ref())
-            .filter(|order| schema.sort_order().map(|own| own.id) != Some(order.id))
-            .and_then(|order| (*schema).clone().with_sorted(order).ok());
+        let sorted = order.as_ref().and_then(|order| {
+            // A widened schema may sort by a column that was missing when `order` was read, so it keeps its own columns
+            // of the same id.
+            let own = schema.sort_order().filter(|own| own.id == order.id);
+            if own.is_some_and(|own| own.ranges_id() == order.ranges_id()) {
+                return None;
+            }
+            let order = SortOrder {
+                ranges: order.ranges.clone(),
+                ..own.unwrap_or(order).clone()
+            };
+            (*schema).clone().with_sorted(&order).ok()
+        });
         let file = FileWriter::of_partition(sorted.as_ref().unwrap_or(&schema), options, &partition.values);
         Box::new(ParquetEncoder(file, self.codec_bytes.clone()))
     }
@@ -526,6 +538,10 @@ impl ParquetEncoder {
 }
 
 impl FileEncoder for ParquetEncoder {
+    fn new_name(&self) -> String {
+        compact::name_alone(self.0.sort_order())
+    }
+
     fn write(&mut self, rows: &[FileRow]) {
         self.0.write(rows.iter().map(|row| match row {
             FileRow::Columns(c) => c,
@@ -1747,7 +1763,8 @@ impl Encoder {
 
     fn open_file(&mut self, target: &Target, partition: Partition) -> Result<OpenFile, String> {
         let shared = &self.shared;
-        let path = (target.committer.lock()).file_path(&partition, &super::objects::object_id());
+        let encoder = target.layout().format.open(&partition);
+        let path = (target.committer.lock()).file_path(&partition, &encoder.new_name());
         let upload = Upload::new(
             target.store.clone(),
             shared.runtime.clone(),
@@ -1758,7 +1775,7 @@ impl Encoder {
             &path,
         )?;
         Ok(OpenFile {
-            encoder: target.layout().format.open(&partition),
+            encoder,
             upload,
             path,
             partition,

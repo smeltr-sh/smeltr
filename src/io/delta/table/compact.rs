@@ -24,11 +24,12 @@ use arrow_schema::{DataType as Arrow, Field, Schema as ArrowSchema};
 use serde_json::{Value, json};
 
 use super::{
-    Added, DeltaMaintainer, Fit, add_action, add_lines, clustering_columns, fits, high_water_mark,
+    Added, DeltaMaintainer, Fit, Next, add_action, add_lines, change, clustering_columns, fits, high_water_mark,
     leaves_out_partitions, options, shredding, size_bytes,
 };
 use crate::core::time::now_millis;
-use crate::io::compact::{self, By, Cluster, Inherited, Rewrite, Rewritten, RowOrder};
+use crate::io::IoError;
+use crate::io::compact::{self, By, Group, Inherited, Rewrite, Rewritten, Run};
 use crate::io::delta::checkpoint;
 use crate::io::delta::log::{Action, Live, Log, Metadata, Protocol, Snapshot, commit_name, each_from, line};
 use crate::io::delta::schema::{StructField, file_field, mapping_mode, reads_changes};
@@ -36,6 +37,7 @@ use crate::io::delta::sort;
 use crate::io::files::{CommitError, DataFile, Partition, Retry};
 use crate::io::parquet::FileWriter;
 use crate::io::sort::SortOrder;
+use crate::io::sort::curve::{self, Day};
 use crate::io::table::{Maintenance, ROW_GROUPS};
 use crate::memory_bank::MemoryGrant;
 
@@ -83,7 +85,7 @@ impl Changed {
 impl DeltaMaintainer {
     /// Rewrites the files that are due for `maintenance` in the table `fit` shows, from the live files of its newest
     /// checkpoint that no commit since has changed (`compact::run`). Gives how many groups were rewritten.
-    pub(super) fn compact(&self, fit: &mut Fit, maintenance: Maintenance) -> Result<usize, String> {
+    pub(super) fn compact(&mut self, fit: &mut Fit, maintenance: Maintenance) -> Result<usize, String> {
         let Some(checkpoint) = &fit.snapshot.checkpoint else {
             return Ok(0);
         };
@@ -100,30 +102,54 @@ impl DeltaMaintainer {
         let order = sort::order(&fit.snapshot, &fit.schema, self.config.table.name());
         let files = (files.into_iter()).map(|(live, add)| {
             let written = add["modificationTime"].as_i64();
-            let partition = (live.partition_values.clone(), sort::is_sorted(&add, &order));
-            (partition, live.size, written, (live, add))
+            (live.partition_values.clone(), live.size, written, (live, add))
         });
         let worn = |(_, add): &(Live, Value)| worn(maintenance, add);
         let cluster_bytes = compact::cluster_bytes(self.config.changes.sorted_file_cluster_bytes, target);
-        let groups = compact::rewrites(
-            files,
-            target,
-            cluster_bytes,
-            maintenance,
-            |(_, sorted)| RowOrder::of(&order, *sorted),
-            worn,
-            |(live, _)| &live.path,
-        );
-        let rewrite = |fit: &mut Fit, group: &[Cluster<(Live, Value)>]| {
+        let run = Run::new(target, cluster_bytes, std::mem::take(&mut self.day));
+        let file_order = |(_, add): &(Live, Value)| sort::file_order(add, &order);
+        let groups = run.rewrites(files, maintenance, &order, file_order, worn, |(live, _)| &live.path);
+        let rewrite = |fit: &mut Fit, group: &Group<(Live, Value)>| {
             // Another writer may have changed the table since the last commit.
             unmoved(fit, read_at)?;
-            self.rewrite(fit, group, &order, target, cluster_bytes)
+            self.rewrite(fit, group, &order, &run)
         };
         let commit = |fit: &mut Fit, batch| self.commit(fit, batch, read_at, &mut changed);
         let rewritten = compact::run(fit, groups, target, worn, rewrite, commit);
         // The live files are given back only once every group is rewritten or skipped.
         drop(held);
-        rewritten
+        self.day = run.day.into_inner();
+        let set = self.set_ranges(fit, &order, maintenance, cluster_bytes);
+        rewritten.and_then(|rewritten| set.map(|()| rewritten))
+    }
+
+    /// Brings the table's ranges up to date with the files that maintenance has read (`Day::property`).
+    fn set_ranges(
+        &mut self,
+        fit: &mut Fit,
+        order: &SortOrder,
+        maintenance: Maintenance,
+        cluster_bytes: u64,
+    ) -> Result<(), String> {
+        let stored = fit.snapshot.metadata.property(curve::PROPERTY);
+        let Some(ranges) = self
+            .day
+            .property(stored, order, maintenance == Maintenance::Daily, cluster_bytes)
+        else {
+            return Ok(());
+        };
+        let set = change(&self.log, &mut fit.snapshot, "the sort ranges", |table| {
+            fits(table).map_err(IoError::rejected)?;
+            if table.metadata.property(curve::PROPERTY) == Some(&ranges) {
+                return Ok(Next::Done(()));
+            }
+            let mut metadata = table.metadata.clone();
+            (metadata.configuration).insert(curve::PROPERTY.into(), ranges.clone());
+            Ok(Next::Commit("SET TBLPROPERTIES", Box::new(metadata)))
+        });
+        set.map_err(|e| e.to_string())?;
+        self.day = Day::default();
+        Ok(())
     }
 
     /// The live files of the table's newest checkpoint, at version `read_at`, that no commit since has changed
@@ -153,17 +179,18 @@ impl DeltaMaintainer {
     fn rewrite(
         &self,
         fit: &Fit,
-        group: &[Cluster<(Live, Value)>],
+        group: &Group<(Live, Value)>,
         order: &SortOrder,
-        target: u64,
-        cluster_bytes: u64,
+        run: &Run,
     ) -> Result<Rewritten<Added>, String> {
         let objects = self.log.objects().clone();
+        let object = |live: &Live| checkpoint::object(&self.root, &live.path);
+        let first = &group.clusters[0][0].0;
         let [row_id, row_version] = materialized(&fit.snapshot);
         // The table's columns, in its order. The partition columns are taken out below where its files leave them out.
-        let values = &group[0][0].0.partition_values;
+        let values = &first.partition_values;
         let Snapshot { protocol, metadata, .. } = &fit.snapshot;
-        let (mut fields, by) = in_file(protocol, metadata, &fit.schema.fields, &group[0][0].0)?;
+        let (mut fields, by) = in_file(protocol, metadata, &fit.schema.fields, first)?;
         for name in [&row_id, &row_version].into_iter().flatten() {
             fields.push(Field::new(name, Arrow::Int64, true));
         }
@@ -190,21 +217,28 @@ impl DeltaMaintainer {
             (input.inherited).extend(inherited(version_at, live.default_row_commit_version, false));
             Ok((input, |_: &RecordBatch| Ok(None)))
         };
-        let inputs = group.iter().map(|cluster| cluster.iter().map(&mut input).collect());
-        let in_order = group.iter().flatten().all(|(_, add)| sort::is_sorted(add, order));
+        let inputs = group
+            .clusters
+            .iter()
+            .map(|cluster| cluster.iter().map(&mut input).collect());
+        let (order, in_order) = group.order(
+            order,
+            &objects,
+            |(_, add)| sort::file_order(add, order),
+            |(live, _)| Ok((object(live)?, live.size)),
+        )?;
         // Files merged from sorted files are in order from one to the next, so they are clustered. Any other file names no
         // provider, so that another engine can still cluster it.
         let clustering = json!(clustering_columns(&fit.snapshot)?).to_string();
-        let clustered = in_order && group.len() > 1 && sort::text(order) == clustering;
+        let clustered = in_order && group.clusters.len() > 1 && sort::text(&order) == clustering;
         let rewrite = Rewrite {
             objects: &objects,
-            beside: &checkpoint::object(&self.root, &group[0][0].0.path)?,
+            beside: &object(first)?,
             schema: &schema,
             by: &by,
-            order,
+            order: &order,
             in_order,
-            target,
-            cluster_bytes,
+            run,
             parts_in_flight: self.config.in_flight,
             subject: self.log.subject(),
         };
@@ -226,10 +260,10 @@ impl DeltaMaintainer {
                 record_count: written.rows,
                 metadata: Some(Arc::new(written.metadata)),
                 sketches: Vec::new(),
-                sort_order: written.sorted.then(|| order.clone()),
+                sort_order: written.order.clone(),
             };
             let mut added = add_action(&self.root, &fit.snapshot, &fit.schema, &file, now_millis(), false)?;
-            if written.sorted && clustered {
+            if file.sort_order.is_some() && clustered {
                 added.action["clusteringProvider"] = json!(sort::CLUSTERING_PROVIDER);
             }
             Ok(added)

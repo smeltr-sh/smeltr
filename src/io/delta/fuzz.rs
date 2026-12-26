@@ -49,11 +49,13 @@ use crate::delta_read_back;
 use crate::format::bytes_text::BytesForm;
 use crate::format::record::RecordView;
 use crate::fuzz::{self, Coverage, Rng};
+use crate::io::compact::{self, FileOrder};
 use crate::io::delta::fake_store::Fault;
 use crate::io::delta::log::{
     DeletionVector, FileAction, Name, compacted_name, each_sidecar, each_since, file_key, reconciled,
 };
 use crate::io::parquet::{Chunk, Columns};
+use crate::io::sort::curve::{self, tests::property_for};
 use crate::io::sort::{SortKey, SortOrder, Sorter};
 use crate::plan::config::OtherKeys;
 
@@ -295,6 +297,9 @@ const COVERED: &[&str] = &[
     "other sort order",
     "other sort order unreadable",
     "other sort order removed",
+    "other sort ranges",
+    "file on a curve",
+    "file on a curve compacted",
     "sorted file checked",
     "sorted file compacted",
 ];
@@ -1660,6 +1665,21 @@ fn parquet_file(rng: &mut Rng, schema: &Arc<ArrowSchema>, rows: usize) -> (Vec<u
     (bytes, footer)
 }
 
+/// The order that a property or a tag stores as `text`.
+fn ascending(text: &str) -> Result<SortOrder, String> {
+    let paths: Vec<Vec<String>> = serde_json::from_str(text).map_err(|e| format!("{text}: {e}"))?;
+    let key = |names| SortKey {
+        names,
+        options: arrow_schema::SortOptions::new(false, true),
+        transform: None,
+    };
+    Ok(SortOrder {
+        id: 0,
+        keys: paths.into_iter().map(key).collect(),
+        ..SortOrder::default()
+    })
+}
+
 /// `file` with its rows in `order`; None when they cannot be sorted so.
 fn sorted_file(file: &[u8], order: &SortOrder) -> Option<(Vec<u8>, Arc<ParquetMetaData>)> {
     order.applied()?;
@@ -2823,7 +2843,7 @@ impl Run {
                     ));
                 }
             }
-            let path = committer.file_path(&partition, &objects::object_id());
+            let path = committer.file_path(&partition, &compact::name_alone(Some(&committer.order)));
             if partition.values.iter().any(|(_, text)| text.is_empty()) {
                 reach("partition null");
             }
@@ -2957,7 +2977,18 @@ impl Run {
             .filter(|&i| !self.other_identity.contains_key(&file_key(&self.other_files[i], None)))
             .collect();
         let sorts = self.config.listed.sort_order.is_some();
+        let order = sort::order(&snapshot, &schema, "t");
         match rng.below(12) {
+            _ if order.keys.len() > 1 && self.sorts.chance(3) => {
+                reach("other sort ranges");
+                let fields = (schema.fields.iter())
+                    .map(schema::file_field)
+                    .collect::<Result<Vec<_>, _>>()?;
+                let (rows, _) = parquet_file(&mut self.sorts, &Arc::new(ArrowSchema::new(fields)), 40);
+                let ranges = property_for(&order, &rows_of(rows.into()));
+                metadata.configuration.insert(curve::PROPERTY.into(), ranges);
+                lines.push(json!({"metaData": metadata}));
+            }
             _ if sorts && self.sorts.chance(8) => {
                 reach("other sort order");
                 let columns: Vec<&str> = schema.fields.iter().map(|f| f.physical_name()).collect();
@@ -3531,6 +3562,8 @@ impl Run {
     /// Each file it tags holds its rows in the order its tag names.
     fn check_sort_order(&self) -> Result<(), String> {
         let mut held: Option<Value> = None;
+        // Every order that ranges were ever for, on the curve through them.
+        let mut curves: Vec<SortOrder> = Vec::new();
         for (version, bytes) in &self.history {
             let actions: Vec<Value> = (std::str::from_utf8(bytes).unwrap().lines())
                 .map(|l| serde_json::from_str(l).unwrap())
@@ -3545,6 +3578,13 @@ impl Run {
                     }
                 }
                 held = order;
+                if let Some(stored) = metadata["configuration"][curve::PROPERTY].as_str() {
+                    let named = serde_json::from_str::<Value>(stored).unwrap()["ranges"]["order"]
+                        .as_str()
+                        .unwrap()
+                        .to_string();
+                    curves.push(ascending(&named)?.on_curve(Some(stored), &named));
+                }
             }
             if held.is_some() && !self.clustering.is_empty() {
                 reach("sort order on a clustered table");
@@ -3554,7 +3594,9 @@ impl Run {
                 for add in actions.iter().filter_map(|a| a.get("add")) {
                     // Another writer's copy of a file keeps what the file's add action said.
                     if ours && add["clusteringProvider"] == sort::CLUSTERING_PROVIDER {
-                        if add["dataChange"] != false || add["tags"][sort::SORT_ORDER] != by {
+                        let on_curve = (curves.iter())
+                            .any(|order| sort::file_order(add, order) == FileOrder::Table && sort::text(order) == by);
+                        if add["dataChange"] != false || (add["tags"][sort::SORT_ORDER] != by && !on_curve) {
                             return Err(format!("commit {version} names itself the clustering provider: {add}"));
                         }
                         reach("file clustered by compaction");
@@ -3567,19 +3609,18 @@ impl Run {
                 }
             }
             for add in actions.iter().filter_map(|a| a.get("add")) {
-                let Some(tag) = add["tags"].get(sort::SORT_ORDER) else {
-                    continue;
-                };
-                let paths: Vec<Vec<String>> =
-                    serde_json::from_str(tag.as_str().unwrap_or_default()).map_err(|e| format!("{tag}: {e}"))?;
-                let key = |names| SortKey {
-                    names,
-                    options: arrow_schema::SortOptions::new(false, true),
-                    transform: None,
-                };
-                let order = SortOrder {
-                    id: 0,
-                    keys: paths.into_iter().map(key).collect(),
+                let tag = &add["tags"][sort::SORT_ORDER];
+                let curve = curves
+                    .iter()
+                    .find(|order| sort::file_order(add, order) == FileOrder::Table);
+                let order = match (curve, tag.as_str()) {
+                    (Some(_), Some(tag)) => return Err(format!("{add} is on a curve and tagged {tag}")),
+                    (Some(order), None) => {
+                        reach("file on a curve");
+                        order.clone()
+                    }
+                    (None, Some(tag)) => ascending(tag)?,
+                    (None, None) => continue,
                 };
                 let relative = decoded(add["path"].as_str().unwrap_or_default(), false).unwrap_or_default();
                 let path = Path::parse(format!("tbl/{relative}")).map_err(|e| e.to_string())?;
@@ -3597,7 +3638,10 @@ impl Run {
                 }
                 reach("sorted file checked");
                 if add["dataChange"] == json!(false) {
-                    reach("sorted file compacted");
+                    reach(match curve {
+                        Some(_) => "file on a curve compacted",
+                        None => "sorted file compacted",
+                    });
                 }
             }
         }

@@ -27,7 +27,7 @@
     onbloomfilters?: () => void;
     /** The fields worth sorting a table by. */
     sortFields?: string[];
-    /** Asks for the table to be sorted by `fields`, the most important first. */
+    /** Asks for the table to be sorted by `fields`. */
     onsortorder?: (fields: string[]) => void;
   } = $props();
 

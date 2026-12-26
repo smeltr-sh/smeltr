@@ -3634,7 +3634,7 @@
       "name": "__destination.sortOrder",
       "type": "array<str>",
       "setBy": "pipeline",
-      "what": "The columns that an Iceberg or Delta table's files are sorted by, the most important first, such as `[\"host\", \"time\"]`. If it is null or not set, Smeltr uses the destination's sort order. For no sort order, set it to `[] as array<str>`. A table that already has a sort order keeps it. Write the names in quotes. Name a nested column by its path, such as `source.ip`. Each must be a text, number, time, bytes or true/false field of the record that the pipeline sends. If you deploy a pipeline that names any other field, the sources that feed it stop until you deploy a fix."
+      "what": "The columns that an Iceberg or Delta table's files are sorted by, such as `[\"time\", \"host\"]`. If one is a time, put it first. If it is null or not set, Smeltr uses the destination's sort order. For no sort order, set it to `[] as array<str>`. A table that already has a sort order keeps it. Write the names in quotes. Name a nested column by its path, such as `source.ip`. Each must be a text, number, time, bytes or true/false field of the record that the pipeline sends. If you deploy a pipeline that names any other field, the sources that feed it stop until you deploy a fix."
     },
     {
       "name": "__destination.index",

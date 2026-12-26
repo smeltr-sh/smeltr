@@ -1,6 +1,7 @@
 //! A Delta table's sort order, made into the keys its files are sorted by (`io::sort`). A clustered table is sorted by
 //! its clustering columns. Any other table keeps its sort order in a property of Smeltr's, because Delta defines none.
-//! Each sorted file names the order in a tag. The property and the tag have the columns' physical paths, the most
+//! Each file sorted by the columns in turn names the order in a tag, and each file on a curve names its ranges in its own
+//! name (`io::compact`). The property and the tag have the columns' physical paths, the most
 //! important first, as JSON: `[["host"],["source","ip"]]`. A physical path stays the same when the column is renamed.
 
 use arrow_schema::SortOptions;
@@ -9,7 +10,8 @@ use serde_json::{Value, json};
 use super::log::Snapshot;
 use super::schema::{StructField, StructType, Type, VARIANT};
 use super::table::clustering_columns;
-use crate::io::sort::{SortKey, SortOrder};
+use crate::io::compact::{self, FileOrder};
+use crate::io::sort::{SortKey, SortOrder, curve};
 
 /// The table property that holds the sort order of a table that is not clustered, and the tag of a file's add action that
 /// holds the order its rows are in.
@@ -40,7 +42,13 @@ pub(super) fn text(order: &SortOrder) -> String {
 /// sorted, or when Smeltr cannot sort them so, which is a warning that names `table`.
 pub(super) fn order(snapshot: &Snapshot, schema: &StructType, table: &str) -> SortOrder {
     let keys = columns(snapshot).and_then(|columns| columns.into_iter().map(|column| key(column, schema)).collect());
-    SortOrder::declared(SortOrder::default().id, keys, table)
+    with_ranges(SortOrder::declared(SortOrder::default().id, keys, table), snapshot)
+}
+
+/// `order`, the table's sort order, with the ranges that the table now has for it.
+pub(super) fn with_ranges(order: SortOrder, snapshot: &Snapshot) -> SortOrder {
+    let name = text(&order);
+    order.on_curve(snapshot.metadata.property(curve::PROPERTY), &name)
 }
 
 /// The physical paths of the columns the table is sorted by, none when it is not. A clustered table's own columns come
@@ -60,9 +68,10 @@ pub(super) fn is_anothers(add: &Value) -> bool {
     (add["clusteringProvider"].as_str()).is_some_and(|provider| provider != CLUSTERING_PROVIDER)
 }
 
-/// Whether the add action `add` says that its file's rows are in `order`.
-pub(super) fn is_sorted(add: &Value, order: &SortOrder) -> bool {
-    order.applied().is_some() && add["tags"][SORT_ORDER] == text(order)
+/// The order that the rows of the file that the add action `add` adds are in, in a table whose sort order is `order`.
+pub(super) fn file_order(add: &Value, order: &SortOrder) -> FileOrder {
+    let path = add["path"].as_str().unwrap_or_default();
+    compact::file_order(order, path, || add["tags"][SORT_ORDER] == text(order))
 }
 
 /// The key that sorts by the column at the physical path `names`. A column that `schema` lacks has the same value in every

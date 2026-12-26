@@ -7696,8 +7696,8 @@
             "name": "sortOrder",
             "type": "list of strings",
             "absent": "none",
-            "examples": [["host", "time"]],
-            "what": "The columns to sort each file by. Put the column that most of your queries filter on first. A pipeline that sets `__destination.sortOrder` uses its own columns instead. Name a nested column by its path, such as `source.ip`. Each must be a text, number, time, bytes or true/false field in the records of every pipeline that sets no sort order of its own. If you deploy any other column, the destination stops until you deploy a fix. An existing table gets this [sort order](/docs/destinations/iceberg#sort-order) only if `evolveSchema` is on and the table never had one."
+            "examples": [["time", "host"]],
+            "what": "The columns to sort each file by. Name the one or two columns that most of your queries filter on. If one is a time, put it first. A pipeline that sets `__destination.sortOrder` uses its own columns instead. Name a nested column by its path, such as `source.ip`. Each must be a text, number, time, bytes or true/false field in the records of every pipeline that sets no sort order of its own. If you deploy any other column, the destination stops until you deploy a fix. An existing table gets this [sort order](/docs/destinations/iceberg#sort-order) only if `evolveSchema` is on and the table never had one."
           },
           {
             "name": "formatVersion",
@@ -7760,7 +7760,7 @@
             "type": "size",
             "absent": "100 GiB",
             "examples": ["8 GiB"],
-            "what": "Raise this so that queries that filter on the first column of a table's [sort order](/docs/destinations/iceberg#sort-order) can skip more files. Lower it so that each run of table maintenance rewrites less data. A sorted file cluster is the files that Smeltr writes when it merges sorted files, with their rows in order from one file to the next. Smeltr merges a cluster again as data arrives, until it reaches 75% of this size. A value below the table's target file size counts as the target file size. This has no effect on a table without a sort order, or when `maintainTable` is off."
+            "what": "Raise this so that queries that filter on the columns of a table's [sort order](/docs/destinations/iceberg#sort-order) can skip more files. Lower it so that each run of table maintenance rewrites less data. A sorted file cluster is the files that Smeltr writes when it merges sorted files, with their rows in order from one file to the next. Smeltr merges a cluster again as data arrives, until it reaches 75% of this size. A value below the table's target file size counts as the target file size. This has no effect on a table without a sort order, or when `maintainTable` is off."
           },
           {
             "name": "countDistinctValues",
@@ -8101,8 +8101,8 @@
             "name": "sortOrder",
             "type": "list of strings",
             "absent": "none",
-            "examples": [["host", "time"]],
-            "what": "The columns to sort each file by. Put the column that most of your queries filter on first. A pipeline that sets `__destination.sortOrder` uses its own columns instead. Name a nested column by its path, such as `source.ip`. Each must be a text, number, time, bytes or true/false field in the records of every pipeline that sets no sort order of its own. If you deploy any other column, the destination stops until you deploy a fix. An existing table gets this [sort order](/docs/destinations/delta#sort-order) only if `evolveSchema` is on and the table has none."
+            "examples": [["time", "host"]],
+            "what": "The columns to sort each file by. Name the one or two columns that most of your queries filter on. If one is a time, put it first. A pipeline that sets `__destination.sortOrder` uses its own columns instead. Name a nested column by its path, such as `source.ip`. Each must be a text, number, time, bytes or true/false field in the records of every pipeline that sets no sort order of its own. If you deploy any other column, the destination stops until you deploy a fix. An existing table gets this [sort order](/docs/destinations/delta#sort-order) only if `evolveSchema` is on and the table has none."
           },
           {
             "name": "otherKeys",
@@ -8158,7 +8158,7 @@
             "type": "size",
             "absent": "100 GiB",
             "examples": ["8 GiB"],
-            "what": "Raise this so that queries that filter on the first column of a table's [sort order](/docs/destinations/delta#sort-order) can skip more files. Lower it so that each run of table maintenance rewrites less data. A sorted file cluster is the files that Smeltr writes when it merges sorted files, with their rows in order from one file to the next. Smeltr merges a cluster again as data arrives, until it reaches 75% of this size. A value below the table's target file size counts as the target file size. This has no effect on a table without a sort order, or when `maintainTable` is off."
+            "what": "Raise this so that queries that filter on the columns of a table's [sort order](/docs/destinations/delta#sort-order) can skip more files. Lower it so that each run of table maintenance rewrites less data. A sorted file cluster is the files that Smeltr writes when it merges sorted files, with their rows in order from one file to the next. Smeltr merges a cluster again as data arrives, until it reaches 75% of this size. A value below the table's target file size counts as the target file size. This has no effect on a table without a sort order, or when `maintainTable` is off."
           },
           {
             "name": "accessKeyId",

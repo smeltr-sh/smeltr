@@ -55,6 +55,7 @@ use super::transform::{
 };
 use crate::core::column::DataType;
 use crate::heartbeat::TableKey;
+use crate::io::compact::longest_name;
 use crate::io::files::{
     Ask, CommitError, Committer, DataFile, FileConfig, FileDestination, Layout, ParquetFormat, Partition, Refused,
     Reopen, Retry, Tables, Target, Writes, wait_each,
@@ -67,6 +68,7 @@ use crate::io::settings::{
     AwsSignIn, CatalogSignIn, Compression, DestinationConfig, IcebergDestinationConfig, IcebergTable, Records,
     S3Access, Tls,
 };
+use crate::io::sort::curve::Day;
 use crate::io::sort::{Asked, SortOrder, log_asked};
 use crate::io::table::{Listed, Maintain, Maintenance, NOT_CREATED, ROW_GROUPS, not_evolved, sweep};
 use crate::io::vended::{self, Credential};
@@ -1000,6 +1002,8 @@ struct IcebergMaintainer {
     subject: String,
     objects: Objects,
     config: IcebergDestinationConfig,
+    /// The new files that compaction has read since it last checked the table's ranges.
+    day: Day,
 }
 
 /// Returns the table's default spec. Err when files written with `schema` cannot be partitioned by it.
@@ -1015,7 +1019,9 @@ fn property_on(metadata: &TableMetadata, key: &str, default: bool) -> bool {
 
 /// The longest name a data file takes under the table's data location, after any hash: a partition's digest
 /// folder, then the file.
-const LONGEST_DATA_NAME: usize = "partition-".len() + 32 + 1 + 32 + ".parquet".len();
+fn longest_data_name(order: &SortOrder) -> usize {
+    "partition-".len() + 32 + 1 + longest_name(order) + ".parquet".len()
+}
 
 /// The longest name a manifest or manifest list takes under the table's metadata location: a snapshot's list, whose
 /// snapshot id is never negative.
@@ -1138,6 +1144,7 @@ impl IcebergCommitter {
             subject: self.subject.clone(),
             objects: self.fit.objects.clone(),
             config: self.config.clone(),
+            day: Day::default(),
         }
     }
 
@@ -1212,9 +1219,11 @@ impl IcebergCommitter {
     fn take_order(&mut self) {
         let fit = &mut self.fit;
         let id = sort::default_id(&fit.metadata);
-        if id != fit.order.id {
-            fit.order = sort::order(&fit.metadata, id, &fit.schema, &self.config.table.name);
-        }
+        // An order that has not changed is not read again, so a warning that it cannot be applied comes once.
+        fit.order = match id == fit.order.id {
+            true => sort::with_ranges(fit.order.clone(), &fit.metadata),
+            false => sort::order(&fit.metadata, id, &fit.schema, &self.config.table.name),
+        };
     }
 
     /// Adds a bloom filter on each of `columns`, when `evolve schema` lets the destination change the table. A column
@@ -1426,9 +1435,10 @@ impl Fit {
             partitioned: property_on(&metadata, "write.object-storage.partitioned-paths", true),
         });
         let hash_bytes = hashed.as_ref().map_or(0, |_| "0000/0000/0000/00000000/".len());
+        let order = sort::order(&metadata, sort::default_id(&metadata), &schema, &config.table.name);
         // Every file would be refused by the store, and its write retried until the destination stalls.
         for (place, what, longest) in [
-            (&data, "data", hash_bytes + LONGEST_DATA_NAME),
+            (&data, "data", hash_bytes + longest_data_name(&order)),
             (&meta, "manifest", LONGEST_META_NAME),
         ] {
             if place.key("").len() + 1 + longest > objects::MAX_KEY_BYTES {
@@ -1441,7 +1451,6 @@ impl Fit {
             }
         }
         let metrics = Metrics::of(&metadata.properties, &schema, &config.table.name);
-        let order = sort::order(&metadata, sort::default_id(&metadata), &schema, &config.table.name);
         Ok(Fit {
             objects,
             location,
@@ -1672,11 +1681,21 @@ impl Fit {
             return Ok(());
         }
         let updates: Vec<Update> = (unread.into_iter().cloned().map(Update::SetStatistics)).collect();
+        self.set(catalog, config, &updates)
+    }
+
+    /// Commits `updates`. Pass only updates that do no harm when committed twice, because this tries again after any
+    /// failure, including one whose answer was lost.
+    fn set(
+        &mut self,
+        catalog: &mut Catalog,
+        config: &IcebergDestinationConfig,
+        updates: &[Update],
+    ) -> Result<(), String> {
         let requirements = [Requirement::TableUuid(self.metadata.table_uuid.clone())];
         let mut retry = Retry::new(Instant::now(), catalog.stall_after());
-        // Setting an entry twice does no harm, so any failure is tried again, one whose answer was lost too.
         loop {
-            let error = match catalog.commit(&config.table.namespace, &config.table.name, &requirements, &updates) {
+            let error = match catalog.commit(&config.table.namespace, &config.table.name, &requirements, updates) {
                 Ok(committed) => {
                     self.metadata = committed.metadata;
                     self.metadata_location = Some(committed.metadata_location);
@@ -1841,7 +1860,7 @@ impl Fit {
             file.size_bytes as i64,
             stats,
         );
-        entry.sort_order_id = file.sort_order.as_ref().map(|order| order.id);
+        entry.sort_order_id = file.sort_order.as_ref().and_then(SortOrder::declared_id);
         Ok(entry)
     }
 
@@ -2647,13 +2666,14 @@ mod tests {
         let config = config(&url, &[]);
         let mut catalog = client(&url);
         let (loaded, schema) = open(&mut catalog, "d", &config, &st(&[("a", DataType::Str)])).unwrap();
+        let unsorted = SortOrder::default();
         // A location whose key leaves a name exactly the room it needs, or a byte less.
         let at = |property: &str, hashed: bool, short: usize| {
             let mut metadata = loaded.metadata.clone();
             // The key is the bucket's own, after `s3://bucket/`; its name follows a `/`.
             let longest = match property {
-                "write.data.path" if hashed => "0000/0000/0000/00000000/".len() + LONGEST_DATA_NAME,
-                "write.data.path" => LONGEST_DATA_NAME,
+                "write.data.path" if hashed => "0000/0000/0000/00000000/".len() + longest_data_name(&unsorted),
+                "write.data.path" => longest_data_name(&unsorted),
                 _ => LONGEST_META_NAME,
             };
             (metadata.properties).insert("write.object-storage.enabled".into(), hashed.to_string());

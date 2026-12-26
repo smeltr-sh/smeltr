@@ -782,7 +782,7 @@ pub struct IcebergDestinationConfig {
     /// The partition spec a created table takes, each a transform of a column: `day(ts)`, `bucket(16, id)`,
     /// `host`. An existing table's own spec is followed.
     pub partition_by: Vec<String>,
-    /// The columns to sort a table by when its rows name no sort order, the most important first.
+    /// The columns to sort a table by when its rows name no sort order.
     pub sort_order: Vec<String>,
     /// The format version a created table takes. An existing table keeps its own.
     pub format_version: u8,
@@ -836,7 +836,7 @@ pub struct DeltaDestinationConfig {
     /// The columns a created table is partitioned by, each a top-level column of the record. An existing table's own
     /// are followed.
     pub partition_by: Vec<String>,
-    /// The columns to sort a table by when its rows name no sort order, the most important first.
+    /// The columns to sort a table by when its rows name no sort order.
     pub sort_order: Vec<String>,
     pub compression: Compression,
     /// Parts of one file uploading at once.
