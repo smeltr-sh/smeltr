@@ -25,6 +25,7 @@ pub(crate) mod directives;
 pub mod docs;
 pub(crate) mod enrollment_codes;
 pub(crate) mod export;
+pub(crate) mod files;
 pub(crate) mod forget;
 pub mod gate;
 pub(crate) mod import;
@@ -42,12 +43,14 @@ pub(crate) mod query;
 pub(crate) mod remote;
 pub(crate) mod roles;
 pub(crate) mod route_list;
+pub(crate) mod samples;
 pub(crate) mod schema;
 pub(crate) mod secrets;
 pub(crate) mod senders;
 pub(crate) mod sql;
 pub mod status;
 pub mod test;
+pub(crate) mod undo;
 pub(crate) mod updates;
 pub(crate) mod worker;
 pub mod worker_groups;
@@ -113,6 +116,7 @@ fn listed() -> Routes<AppState> {
         directives::routes(),
         enrollment_codes::routes(),
         export::routes(),
+        files::routes(),
         forget::routes(),
         import::routes(),
         log_levels::routes(),
@@ -124,12 +128,14 @@ fn listed() -> Routes<AppState> {
         preview::routes(),
         query::routes(),
         remote::routes(),
+        samples::routes(),
         schema::routes(),
         secrets::routes(),
         senders::routes(),
         sql::routes(),
         status::routes(),
         test::routes(),
+        undo::routes(),
         updates::routes(),
         worker_groups::routes(),
     ];

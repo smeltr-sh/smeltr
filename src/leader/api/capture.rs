@@ -764,7 +764,7 @@ async fn save_capture(
         let path = config_file::sample_path(&sample.id).map_err(|e| Refusal::invalid(e.to_string()))?;
         let writing = at.open()?;
         let content = Some(config_file::sample_bytes(&sample));
-        api::config::refuse_sample_collision(&mut writing.files(), &path, &sample.id, &content)
+        api::samples::refuse_sample_collision(&mut writing.files(), &path, &sample.id, &content)
             .map_err(Refusal::conflict)?;
         writing.commit(
             vec![crate::leader::git::FileEdit { path, content }],
