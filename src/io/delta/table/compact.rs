@@ -205,6 +205,7 @@ impl DeltaMaintainer {
             in_order,
             target,
             cluster_bytes,
+            parts_in_flight: self.config.in_flight,
             subject: self.log.subject(),
         };
         let options = options(metadata, self.config.compression, None).build();
