@@ -2099,11 +2099,15 @@ fn widens(from: &DataType, to: &DataType) -> bool {
     }
 }
 
-/// `ir` widened to the type that it and `other` meet at, or unchanged if they meet at none. A run-time kernel never
-/// meets an `i64` beside an `f64`, or two arrays that store their elements differently.
+/// `ir` widened to the type that it and `other` meet at. If they meet at none, an array becomes an array of variants,
+/// and any other value is unchanged. A run-time kernel never meets an `i64` beside an `f64`, or two arrays that store
+/// their elements differently.
 fn widen_operand(ir: Ir, other: &DataType, span: Span) -> Result<Ir, CompileError> {
     match ir.ty.unify(other) {
         Some(met) => widen_to(ir, &met, span),
+        None if matches!(ir.ty, DataType::Array(_)) => {
+            widen_to(ir, &DataType::Array(Box::new(DataType::Variant)), span)
+        }
         None => Ok(ir),
     }
 }

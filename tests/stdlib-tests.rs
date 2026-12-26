@@ -1201,7 +1201,7 @@ fn a_variadic_call_is_refused_for_arity_or_for_a_mismatched_tail() {
     }
 }
 
-/// `+` joins two arrays whose element types meet. It never adds a single value: `xs + y` would be ambiguous when `y` is
+/// `+` joins any two arrays. It never adds a single value: `xs + y` would be ambiguous when `y` is
 /// itself an array.
 #[test]
 fn plus_joins_two_arrays_and_refuses_a_scalar() {

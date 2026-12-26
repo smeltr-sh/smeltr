@@ -152,7 +152,7 @@ pub(crate) enum Ret {
     Element(usize),
     /// A fixed type, provided argument `1` is an element of argument `0`'s array (or either is null).
     ForElement(DataType),
-    /// Every argument's array type, met as one (`DataType::unify`); a null argument is an empty array.
+    /// The arguments' arrays as one, their elements met as a ternary's branches meet; a null argument is an empty array.
     SameArray,
     /// A closed object of these fields, as a function written in the language returns one.
     Object(&'static [(&'static str, Field)]),
@@ -240,7 +240,7 @@ impl Ret {
                 for i in 0..args.len() {
                     match ty(i) {
                         DataType::Null => {}
-                        DataType::Array(a) => elem = elem.unify(&a)?,
+                        DataType::Array(a) => elem = elem.unify(&a).unwrap_or(DataType::Variant),
                         _ => return None,
                     }
                 }
@@ -1055,7 +1055,7 @@ mod typing {
         );
         assert_eq!(
             StdFunc::Concat.result_type(&[k(ints.clone()), k(arr(DataType::Str))]),
-            None
+            known(arr(DataType::Variant))
         );
         assert_eq!(
             StdFunc::Join.result_type(&[k(ints), k(DataType::Str)]),

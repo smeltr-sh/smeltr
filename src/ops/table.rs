@@ -11,14 +11,15 @@ use super::{BinOp, OpKernel, UnOp, arith, arrayops, cmp, logic, strops};
 /// `Array(T) + Array(T)` -> `Array(T)`, which no `binops!` row can express: the macro matches `DataType::$lhs` as a
 /// bare pattern and an `Array` carries its element type.
 ///
-/// Both sides must be arrays whose element types meet. `+` never adds a single value to an array: `push` does. If `+`
-/// did both, `xs + y` would be ambiguous when `y` is itself an array.
+/// Both sides must be arrays. `+` never adds a single value to an array: `push` does. If `+` did both, `xs + y` would be
+/// ambiguous when `y` is itself an array.
 fn array_add(op: BinOp, lhs: &DataType, rhs: &DataType) -> Option<DataType> {
     let (DataType::Array(a), DataType::Array(b)) = (lhs, rhs) else {
         return None;
     };
-    // The elements meet as `concat`'s do: an `i64` array beside an `f64` one is an array of `f64`.
-    let elem = a.unify(b)?;
+    // The elements meet as `concat`'s do: an `i64` array beside an `f64` one is an array of `f64`, and beside a `str` one
+    // an array of variants.
+    let elem = a.unify(b).unwrap_or(DataType::Variant);
     (op == BinOp::Add).then(|| DataType::Array(Box::new(elem)))
 }
 use crate::core::column::DataType;

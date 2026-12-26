@@ -6111,6 +6111,10 @@ fn arrays_of_any_element_join() {
             json!(["text"]),
         ),
         ("let a = [1]; let b = [2.5];", json!([1.0, 2.5])),
+        ("let a = [1]; let b = [\"a\"];", json!([1, "a"])),
+        ("let a = [{k: 1}]; let b = [\"a\", null];", json!([{"k": 1}, "a", null])),
+        ("let a = [[1]]; let b = [[\"a\"]];", json!([[1], ["a"]])),
+        ("let a = [{k: 1}]; let b = [{k: \"a\"}];", json!([{"k": 1}, {"k": "a"}])),
         ("let a = [{k: 1}]; let b = [{k: 2.5}];", json!([{"k": 1.0}, {"k": 2.5}])),
         ("let a = [{k: 1}]; let b = [{m: \"x\"}];", json!([{"k": 1}, {"m": "x"}])),
         ("let a = [[1]]; let b = [[2, 3], []];", json!([[1], [2, 3], []])),
@@ -6120,6 +6124,22 @@ fn arrays_of_any_element_join() {
             let plan = ok(vec![code(0, JSON), code(1, &format!("{arrays} out = {join};"))]);
             assert_eq!(run(&plan, &[doc])[0]["out"], want, "{arrays} {join}");
         }
+    }
+    for (body, want) in [
+        ("let a = concat([1], [\"a\"], [2.5]);", json!([1, "a", 2.5])),
+        ("let a = [1] + [\"a\"] + [2.5];", json!([1, "a", 2.5])),
+        (
+            "let a: array<variant> = [1]; for (let x of [1, 2]) { a = a + [\"s\"]; }",
+            json!([1, "s", "s"]),
+        ),
+    ] {
+        let plan = ok(vec![code(0, JSON), code(1, &format!("{body} out = a;"))]);
+        assert_eq!(run(&plan, &[doc])[0]["out"], want, "{body}");
+    }
+    // A declared element type still holds.
+    for body in ["a = [1] + [\"s\"];", "a = a + [\"s\"];", "a = concat(a, [\"s\"]);"] {
+        let e = err(vec![code(0, &format!("let a: array<i64> = [1]; {body} out = a;"))]);
+        assert!(e.contains("array<variant>"), "{body}: {e}");
     }
 }
 
