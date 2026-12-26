@@ -145,7 +145,7 @@ impl Marks {
     /// is logged: every warning is then a warning, and every normal learned from all it can be.
     pub fn read(store: &Store) -> Marks {
         Marks::stored(store)
-            .inspect_err(|e| {
+            .inspect_err(|e: &Refusal| {
                 tracing::warn!(name: "marks_unreadable", target: "status", error = %e.message(), "the stored marks on rows warnings cannot be read, so none is applied");
             })
             .unwrap_or_default()
@@ -153,7 +153,7 @@ impl Marks {
 
     /// The marks as stored, or why they cannot be read. A change starts from these, so marks that cannot be read are
     /// never written over.
-    fn stored(store: &Store) -> Result<Marks, Refusal> {
+    fn stored<const CODES: u16>(store: &Store) -> Result<Marks, Refusal<CODES>> {
         let Some(text) = store.setting(MARKS_KEY)? else {
             return Ok(Marks::default());
         };
@@ -230,11 +230,11 @@ impl Marks {
 }
 
 /// `group`'s `source`'s below-normal warnings, or its `sender`'s, that held at or after `since_ms`.
-fn below(
+fn below<const CODES: u16>(
     state: &AppState,
     Subject { group, source, sender }: Subject,
     since_ms: i64,
-) -> Result<Vec<warnings::WarningSpan>, Refusal> {
+) -> Result<Vec<warnings::WarningSpan>, Refusal<CODES>> {
     let Some(store) = state.registry.series() else {
         return Ok(Vec::new());
     };
@@ -271,7 +271,7 @@ impl Marking {
 
     /// Refuses a source that is not deployed in its worker group, so that a wrong name is not taken for a change that
     /// worked.
-    fn check_deployed(&self) -> Result<(), Refusal> {
+    fn check_deployed<const CODES: u16>(&self) -> Result<(), Refusal<CODES>> {
         let Marking { group, source, .. } = self;
         let repo = git::repo_path(&leader_data_dir());
         let running = git::deployed(&repo).map_or(Ok(None), |commit| tree::known_group_at(&repo, &commit, group))?;
@@ -283,19 +283,18 @@ impl Marking {
     }
 
     /// Makes `change` to the stored marks and writes them with who made it. Off the async runtime.
-    pub(crate) async fn write(
+    pub(crate) async fn write<const CODES: u16>(
         self,
         state: AppState,
         actor: Option<axum::Extension<Actor>>,
-        change: impl FnOnce(&mut Marks, &Marking, &Actor, i64) -> Result<(), Refusal> + Send + 'static,
-    ) -> Result<Envelope, Refusal> {
+        change: impl FnOnce(&mut Marks, &Marking, &Actor, i64) -> Result<(), Refusal<CODES>> + Send + 'static,
+    ) -> Result<Envelope, Refusal<CODES>> {
         let actor = actor.map(|a| a.0).unwrap_or_else(Actor::system);
-        let written = super::blocking(move || -> Result<(), Refusal> {
+        let written = super::blocking(move || -> Result<(), Refusal<_>> {
             let _changing = CHANGING.lock();
             let now_ms = now_millis();
-            let mut marks = Marks::stored(&state.store).map_err(|cause| {
-                let why = "the stored marks on rows warnings cannot be read, so the change was not made";
-                Refusal::new(cause.status, format!("{why}: {}", cause.message()))
+            let mut marks = Marks::stored(&state.store).map_err(|refusal| {
+                refusal.about("the stored marks on rows warnings cannot be read, so the change was not made")
             })?;
             self.check_deployed()?;
             change(&mut marks, &self, &actor, now_ms)?;
@@ -318,12 +317,12 @@ pub(crate) const LISTED_FIELDS: usize = 256;
 
 impl Marking {
     /// Writes `marked`, once it names one of the warnings of the past year of what this marks.
-    pub(crate) async fn write_mark(
+    pub(crate) async fn write_mark<const CODES: u16>(
         self,
         state: AppState,
         actor: Option<axum::Extension<Actor>>,
         marked: Marked,
-    ) -> Result<Envelope, Refusal> {
+    ) -> Result<Envelope, Refusal<CODES>> {
         let read = state.clone();
         self.write(state, actor, move |marks, m, actor, now_ms| {
             let began = below(

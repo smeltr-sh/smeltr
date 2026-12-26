@@ -12,7 +12,7 @@ use crate::leader::access::{Access, Level};
 use crate::leader::accounts;
 use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::capture::{CaptureRequest, CaptureStatus, Captures, Opened};
-use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::envelope::{ANY, Envelope, Refusal, codes};
 use crate::leader::store::Actor;
 use crate::leader::{AppState, blocking};
 
@@ -153,7 +153,7 @@ async fn start_capture(
     Extension(access): Extension<Access>,
     Extension(actor): Extension<Actor>,
     Json(request): Json<CaptureRequest>,
-) -> Result<Envelope<StartedCapture>, Refusal> {
+) -> Result<Envelope<StartedCapture>, Refusal<{ codes([403, 422]) }>> {
     let need = Need::Area {
         area: request.group.clone(),
         level: Level::Viewer,
@@ -221,7 +221,7 @@ fn captured(data_dir: &std::path::Path, request: &CaptureRequest, deployed: Opti
 fn runs(data_dir: &std::path::Path, commit: &str, group: &str, source: &config_file::SourceDto) -> bool {
     let sent = serde_json::to_value(source).ok();
     [group, config_file::SHARED_DIR].into_iter().any(|scope| {
-        api::config::Reading::at_commit_in(data_dir, scope, commit).is_ok_and(|reading| {
+        api::config::Reading::at_commit_in::<ANY>(data_dir, scope, commit).is_ok_and(|reading| {
             reading
                 .raw()
                 .file
@@ -235,12 +235,12 @@ fn runs(data_dir: &std::path::Path, commit: &str, group: &str, source: &config_f
 
 /// `owner` holds the capture in place of any other they held (`Captures::open`). Returns the capture and, beside
 /// it, the leader-stored credentials it lent its workers, as `name vN`, for its security event to name.
-async fn open_capture(
+async fn open_capture<const CODES: u16>(
     state: AppState,
     request: CaptureRequest,
     owner: Actor,
     config: Option<String>,
-) -> Result<(StartedCapture, Vec<String>), Refusal> {
+) -> Result<(StartedCapture, Vec<String>), Refusal<CODES>> {
     if !takes_its_start(&request) {
         return Err(Refusal::invalid(
             "only a Kafka or Event Hubs source capture accepts a start position",
@@ -341,13 +341,13 @@ async fn open_capture(
 /// Open a capture at a deployed destination. It carries no configuration and no credentials: a worker reads only
 /// what its own deployment sends there, and one that sends nothing there says so. Its filter reads each row as its
 /// pipeline finished it.
-fn start_destination_capture(
+fn start_destination_capture<const CODES: u16>(
     state: &AppState,
     request: CaptureRequest,
     owner: Actor,
     destination: &str,
     config: Option<String>,
-) -> Result<StartedCapture, Refusal> {
+) -> Result<StartedCapture, Refusal<CODES>> {
     if destination.is_empty() {
         return Err(Refusal::invalid("a capture at a destination names it"));
     }
@@ -471,7 +471,7 @@ async fn hold_paste(
     Extension(access): Extension<Access>,
     Extension(actor): Extension<Actor>,
     Json(request): Json<PasteRequest>,
-) -> Result<Envelope<Followed>, Refusal> {
+) -> Result<Envelope<Followed>, Refusal<{ codes([403, 404, 422]) }>> {
     let need = Need::Area {
         area: request.group.clone(),
         level: Level::Viewer,
@@ -549,11 +549,15 @@ async fn capture_status(
     State(state): State<AppState>,
     Extension(access): Extension<Access>,
     AxPath(session): AxPath<String>,
-) -> Result<Envelope<Followed>, Refusal> {
+) -> Result<Envelope<Followed>, Refusal<{ codes([404]) }>> {
     status_of(&state.captures, &access, &session)
 }
 
-fn status_of(captures: &Captures, access: &Access, session: &str) -> Result<Envelope<Followed>, Refusal> {
+fn status_of<const CODES: u16>(
+    captures: &Captures,
+    access: &Access,
+    session: &str,
+) -> Result<Envelope<Followed>, Refusal<CODES>> {
     Followed::found(followed_status(captures, access, session))
 }
 
@@ -585,11 +589,16 @@ async fn capture_records(
     Extension(access): Extension<Access>,
     AxPath(session): AxPath<String>,
     Query(had): Query<Had>,
-) -> Result<Envelope<HeldRows>, Refusal> {
+) -> Result<Envelope<HeldRows>, Refusal<{ codes([404]) }>> {
     records_of(&state.captures, &access, &session, &had)
 }
 
-fn records_of(captures: &Captures, access: &Access, session: &str, had: &Had) -> Result<Envelope<HeldRows>, Refusal> {
+fn records_of<const CODES: u16>(
+    captures: &Captures,
+    access: &Access,
+    session: &str,
+    had: &Had,
+) -> Result<Envelope<HeldRows>, Refusal<CODES>> {
     match followed_status(captures, access, session) {
         Some(status) => Ok(Envelope::ok(held_rows(captures, session, &status, had))),
         None => Err(Refusal::not_found(NO_CAPTURE)),
@@ -614,7 +623,7 @@ fn followed_status(captures: &Captures, access: &Access, session: &str) -> Optio
 }
 
 impl Followed {
-    fn found(capture: Option<CaptureStatus>) -> Result<Envelope<Followed>, Refusal> {
+    fn found<const CODES: u16>(capture: Option<CaptureStatus>) -> Result<Envelope<Followed>, Refusal<CODES>> {
         match capture {
             Some(capture) => Ok(Envelope::ok(Followed { capture: Some(capture) })),
             None => Err(Refusal::not_found(NO_CAPTURE)),
@@ -682,7 +691,11 @@ fn waits_for(
 }
 
 /// The capture `session` as a save would commit it, or why it cannot be saved.
-fn savable(captures: &Captures, access: &Access, session: &str) -> Result<CaptureStatus, Refusal> {
+fn savable<const CODES: u16>(
+    captures: &Captures,
+    access: &Access,
+    session: &str,
+) -> Result<CaptureStatus, Refusal<CODES>> {
     let status = followed_status(captures, access, session).ok_or_else(|| Refusal::not_found(NO_CAPTURE))?;
     if !status.done {
         let waiting = if status.waiting_on.is_empty() {
@@ -734,7 +747,7 @@ async fn save_capture(
     Extension(access): Extension<Access>,
     at: api::config::Addressed,
     Json(request): Json<SaveCaptureRequest>,
-) -> Result<Envelope<SavedCapture>, Refusal> {
+) -> Result<Envelope<SavedCapture>, Refusal<{ codes([404, 409, 422]) }>> {
     let session = request.capture.clone();
     let status = savable(&state.captures, &access, &session)?;
 
@@ -777,7 +790,7 @@ async fn stop_capture(
     Extension(access): Extension<Access>,
     Extension(actor): Extension<Actor>,
     AxPath(session): AxPath<String>,
-) -> Result<Envelope<Followed>, Refusal> {
+) -> Result<Envelope<Followed>, Refusal<{ codes([404]) }>> {
     let what = state.captures.described(&session);
     let found = followed(&state.captures, &access, &session);
     let stopped = stop(&state.captures, &access, &session);
@@ -794,7 +807,11 @@ async fn record(state: &AppState, actor: &Actor, action: &str, what: Option<Stri
     accounts::record_event(state.store.clone(), event).await;
 }
 
-fn stop(captures: &Captures, access: &Access, session: &str) -> Result<Envelope<Followed>, Refusal> {
+fn stop<const CODES: u16>(
+    captures: &Captures,
+    access: &Access,
+    session: &str,
+) -> Result<Envelope<Followed>, Refusal<CODES>> {
     let capture = followed(captures, access, session).then(|| captures.stop(session));
     Followed::found(capture.flatten())
 }
@@ -805,7 +822,7 @@ async fn discard_capture(
     Extension(access): Extension<Access>,
     Extension(actor): Extension<Actor>,
     AxPath(session): AxPath<String>,
-) -> Result<Envelope, Refusal> {
+) -> Result<Envelope, Refusal<{ codes([404]) }>> {
     let what = state.captures.described(&session);
     match discard(&state.captures, &access, &session) {
         true => {

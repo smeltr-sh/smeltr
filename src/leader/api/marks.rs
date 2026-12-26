@@ -4,7 +4,7 @@ use crate::core::time::now_millis;
 use crate::heartbeat::SenderFields;
 use crate::leader::AppState;
 use crate::leader::api::route_list::{Methods, Routes};
-use crate::leader::envelope::{Empty, Envelope, Refusal};
+use crate::leader::envelope::{Empty, Envelope, Refusal, codes};
 use crate::leader::marks::{ADDED_FIELDS, LISTED_FIELDS, Marking, Marks, Reset, SourceFields, Was};
 use crate::leader::senders::Sender;
 use crate::leader::store::Actor;
@@ -151,7 +151,7 @@ async fn put_sender_fields(
     actor: Option<axum::Extension<Actor>>,
     Path((group, source)): Path<(String, String)>,
     Json(edits): Json<WatchedFields>,
-) -> Result<Envelope<Empty>, Refusal> {
+) -> Result<Envelope<Empty>, Refusal<{ codes([404, 422]) }>> {
     let marking = Marking {
         group,
         source,
@@ -206,7 +206,7 @@ async fn reset_history(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Path((group, source)): Path<(String, String)>,
-) -> Result<Envelope<Empty>, Refusal> {
+) -> Result<Envelope<Empty>, Refusal<{ codes([404]) }>> {
     let marking = Marking {
         group,
         source,
@@ -243,7 +243,7 @@ pub(crate) async fn put_preset(
     actor: Option<axum::Extension<Actor>>,
     Path((group, source)): Path<(String, String)>,
     Json(picking): Json<Picking>,
-) -> Result<Envelope<Empty>, Refusal> {
+) -> Result<Envelope<Empty>, Refusal<{ codes([404]) }>> {
     let marking = Marking {
         group,
         source,
@@ -283,7 +283,7 @@ async fn mark(
     actor: Option<axum::Extension<Actor>>,
     Path((group, source)): Path<(String, String)>,
     Json(marked): Json<Marked>,
-) -> Result<Envelope<Empty>, Refusal> {
+) -> Result<Envelope<Empty>, Refusal<{ codes([404]) }>> {
     let marking = Marking {
         group,
         source,
@@ -304,7 +304,7 @@ async fn mark_sender(
         since_millis,
         was,
     }): Json<SenderMarked>,
-) -> Result<Envelope<Empty>, Refusal> {
+) -> Result<Envelope<Empty>, Refusal<{ codes([404]) }>> {
     let marking = Marking {
         group,
         source,
@@ -320,7 +320,7 @@ async fn mark_sender(
 async fn past(
     State(state): State<AppState>,
     Path((group, source)): Path<(String, String)>,
-) -> Result<Envelope<throughput::Past>, Refusal> {
+) -> Result<Envelope<throughput::Past>, Refusal<{ codes([]) }>> {
     past_of(state, group, source, None).await
 }
 
@@ -329,7 +329,7 @@ async fn past_sender(
     State(state): State<AppState>,
     Path((group, source)): Path<(String, String)>,
     Query(sender): Query<Sender>,
-) -> Result<Envelope<throughput::Past>, Refusal> {
+) -> Result<Envelope<throughput::Past>, Refusal<{ codes([]) }>> {
     past_of(state, group, source, Some(sender)).await
 }
 
@@ -349,7 +349,7 @@ async fn chart(
     State(state): State<AppState>,
     Path((group, source)): Path<(String, String)>,
     Query(asked): Query<ChartQuery>,
-) -> Result<Envelope<throughput::Chart>, Refusal> {
+) -> Result<Envelope<throughput::Chart>, Refusal<{ codes([]) }>> {
     chart_of(state, group, source, None, asked).await
 }
 
@@ -360,17 +360,17 @@ async fn chart_sender(
     Path((group, source)): Path<(String, String)>,
     Query(sender): Query<Sender>,
     Query(asked): Query<ChartQuery>,
-) -> Result<Envelope<throughput::Chart>, Refusal> {
+) -> Result<Envelope<throughput::Chart>, Refusal<{ codes([]) }>> {
     chart_of(state, group, source, Some(sender), asked).await
 }
 
-async fn chart_of(
+async fn chart_of<const CODES: u16>(
     state: AppState,
     group: String,
     source: String,
     sender: Option<Sender>,
     asked: ChartQuery,
-) -> Result<Envelope<throughput::Chart>, Refusal> {
+) -> Result<Envelope<throughput::Chart>, Refusal<CODES>> {
     crate::leader::blocking(move || {
         let Some(store) = state.registry.series() else {
             return Ok(Envelope::ok(throughput::Chart::default()));
@@ -390,12 +390,12 @@ async fn chart_of(
     .await
 }
 
-async fn past_of(
+async fn past_of<const CODES: u16>(
     state: AppState,
     group: String,
     source: String,
     sender: Option<Sender>,
-) -> Result<Envelope<throughput::Past>, Refusal> {
+) -> Result<Envelope<throughput::Past>, Refusal<CODES>> {
     crate::leader::blocking(move || {
         let learning = Marks::read(&state.store);
         let Some(store) = state.registry.series() else {
@@ -404,7 +404,7 @@ async fn past_of(
                 ..throughput::Past::default()
             }));
         };
-        let answer = || -> Result<throughput::Past, Refusal> {
+        let answer = || -> Result<throughput::Past, Refusal<_>> {
             let now_ms = now_millis();
             let mut past = throughput::past(store, Subject::new(&group, &source, sender.as_ref()), now_ms, &learning)?;
             // At Off the gap never warns, so there is no limit to show.

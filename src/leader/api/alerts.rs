@@ -6,7 +6,7 @@ use crate::leader::alerts::{
 };
 use crate::leader::alerts::{Mail, Tested, test};
 use crate::leader::api::route_list::{Methods, Routes};
-use crate::leader::envelope::{Envelope, Refusal, Settings};
+use crate::leader::envelope::{Envelope, Refusal, Settings, codes};
 use crate::leader::store::{Actor, SecretSave, Store, StoreError, StoredSettings};
 use crate::leader::warnings::{Condition, Section};
 use crate::leader::{AppState, run_store};
@@ -144,10 +144,12 @@ fn read_settings(store: &Store, alerts: &Alerts) -> Result<AlertSettingsDto, Sto
 }
 
 /// `GET /api/settings/alerts`.
-async fn get_settings(State(state): State<AppState>) -> Result<Envelope<Settings<AlertSettingsDto>>, Refusal> {
+async fn get_settings(
+    State(state): State<AppState>,
+) -> Result<Envelope<Settings<AlertSettingsDto>>, Refusal<{ codes([]) }>> {
     let alerts = state.alerts.clone();
     let settings = run_store(state.store.clone(), move |s| read_settings(s, &alerts)).await?;
-    Ok(Envelope::settings(settings, None))
+    Ok(Envelope::settings(settings))
 }
 
 /// `PUT /api/settings/alerts/mail`'s body: the mail server, and its password when it changes.
@@ -169,7 +171,7 @@ async fn put_mail(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Json(request): Json<PutMail>,
-) -> Result<Envelope<Settings<AlertSettingsDto>>, Refusal> {
+) -> Result<Envelope<Settings<AlertSettingsDto>>, Refusal<{ codes([422]) }>> {
     let actor = actor.map(|a| a.0).unwrap_or_else(Actor::system);
     let mut mail = request.mail;
     mail.host = mail.host.trim().to_string();
@@ -191,7 +193,7 @@ async fn put_mail(
     })
     .await?;
     state.alerts.settings_changed.notify_one();
-    Ok(Envelope::settings(written, None))
+    Ok(Envelope::settings(written))
 }
 
 /// One channel as the page saves it: the channel, and its secret when that changes.
@@ -222,7 +224,7 @@ async fn put_channels(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Json(request): Json<PutChannels>,
-) -> Result<Envelope<Settings<AlertSettingsDto>>, Refusal> {
+) -> Result<Envelope<Settings<AlertSettingsDto>>, Refusal<{ codes([422]) }>> {
     let actor = actor.map(|a| a.0).unwrap_or_else(Actor::system);
     let mut sent: Vec<PutChannel> = request.channels;
     let mut ids = HashSet::new();
@@ -286,7 +288,7 @@ async fn put_channels(
     .await?
     .map_err(Refusal::invalid)?;
     state.alerts.settings_changed.notify_one();
-    Ok(Envelope::settings(written, None))
+    Ok(Envelope::settings(written))
 }
 
 /// `POST /api/settings/alerts/test`: send one test to the channel as the page holds it, saved or not. A secret not
@@ -295,7 +297,7 @@ async fn post_test(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Json(request): Json<PutChannel>,
-) -> Result<Envelope<Tested>, Refusal> {
+) -> Result<Envelope<Tested>, Refusal<{ codes([422]) }>> {
     let channel = tidy(request.channel);
     check_channel(&channel).map_err(Refusal::invalid)?;
     // A message left the leader, so who sent it is recorded.

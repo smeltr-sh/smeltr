@@ -28,7 +28,7 @@ use axum::response::IntoResponse;
 
 use crate::config_file::{self, DestinationDto, FileConfig, FileSet, PipelineDto, RawBundle, RouteDto, SourceDto};
 use crate::leader::api::route_list::{Methods, Routes, Shaped, Shapes, Types};
-use crate::leader::envelope::{ApiError, Envelope, Refusal};
+use crate::leader::envelope::{ANY, ApiError, Envelope, Refusal, codes};
 use crate::leader::store::Actor;
 use crate::leader::tree::TreeFiles;
 use crate::leader::{AppState, blocking, git};
@@ -180,7 +180,7 @@ struct Scope(String);
 impl Scope {
     /// `raw` as a request's path names the area: `"shared"`, or a group id. Refuses whatever `git::group_subtree`
     /// would, with the same message.
-    fn parse(raw: &str) -> Result<Scope, Refusal> {
+    fn parse<const CODES: u16>(raw: &str) -> Result<Scope, Refusal<CODES>> {
         if raw == crate::config_file::SHARED_DIR {
             return Ok(Scope(crate::config_file::SHARED_DIR.to_string()));
         }
@@ -235,7 +235,9 @@ impl<S: Send + Sync> FromRequestParts<S> for Addressed {
             .find(|(name, _)| *name == "area")
             .map(|(_, area)| area.to_string());
         // A route under `/api/areas/{area}` always has one; its absence is the router's mistake, not the caller's.
-        let area = area.ok_or_else(|| Refusal::internal("Route is missing an area parameter").into_response())?;
+        let area = area.ok_or_else(|| {
+            crate::leader::api::gate::refuse(StatusCode::INTERNAL_SERVER_ERROR, "Route is missing an area parameter")
+        })?;
         let Query(q) = Query::<BranchQuery>::from_request_parts(parts, state)
             .await
             .map_err(IntoResponse::into_response)?;
@@ -249,6 +251,8 @@ impl<S: Send + Sync> FromRequestParts<S> for Addressed {
 }
 
 impl Shaped for Addressed {
+    const REFUSES: u16 = Query::<BranchQuery>::REFUSES;
+
     fn shape(types: &mut Types, shapes: &mut Shapes) {
         Query::<BranchQuery>::shape(types, shapes);
         BaseCommit::shape(types, shapes);
@@ -257,18 +261,18 @@ impl Shaped for Addressed {
 
 impl Addressed {
     /// The `Writing` this request's save goes through. It reads the repository from disk, so it runs under `blocking`.
-    pub fn open(&self) -> Result<Writing, NotWritten> {
+    pub fn open<const CODES: u16>(&self) -> Result<Writing, NotWritten<CODES>> {
         Writing::open(&self.branch, self.base.as_deref(), &self.area)
     }
 
     /// One section's save on the branch and area this request names, as `Writing::save` makes it.
-    async fn save(
+    async fn save<const CODES: u16>(
         self,
         actor: Actor,
         touches: Touches,
         message: String,
         mutate: impl FnOnce(&mut FileConfig) + Send + 'static,
-    ) -> Result<Envelope<Save>, Refusal> {
+    ) -> Result<Envelope<Save>, Refusal<CODES>> {
         blocking(move || {
             self.open()
                 .map_or_else(Save::refused, |writing| writing.save(touches, &message, &actor, mutate))
@@ -300,13 +304,17 @@ impl Reading {
         group_of(&self.prefix)
     }
 
-    pub fn open(branch: &str, scope: &str) -> Result<Reading, Refusal> {
+    pub fn open<const CODES: u16>(branch: &str, scope: &str) -> Result<Reading, Refusal<CODES>> {
         Reading::open_in(&leader_data_dir(), branch, scope)
     }
 
     /// `data_dir` explicit rather than read from the environment -- what a test needs to run against a scratch
     /// repository.
-    pub(crate) fn open_in(data_dir: &Path, branch: &str, scope: &str) -> Result<Reading, Refusal> {
+    pub(crate) fn open_in<const CODES: u16>(
+        data_dir: &Path,
+        branch: &str,
+        scope: &str,
+    ) -> Result<Reading, Refusal<CODES>> {
         let prefix = Scope::parse(scope)?.prefix().to_string();
         let repo = git::repo_path(data_dir);
         if !git::repo_ready(&repo) {
@@ -328,7 +336,12 @@ impl Reading {
     /// The scope as it was at `commit`, a full commit id in `branch`'s history or `main`'s: one save, or where the
     /// branch left `main`. A commit in neither is refused, so a reader sees only what was on the branch it names
     /// or what that branch could have started from. `data_dir` explicit, as for `open_in`.
-    pub(crate) fn open_commit_in(data_dir: &Path, branch: &str, scope: &str, commit: &str) -> Result<Reading, Refusal> {
+    pub(crate) fn open_commit_in<const CODES: u16>(
+        data_dir: &Path,
+        branch: &str,
+        scope: &str,
+        commit: &str,
+    ) -> Result<Reading, Refusal<CODES>> {
         git::check_commit_id(commit)?;
         if commit.len() != 40 {
             return Err(Refusal::invalid(format!(
@@ -353,7 +366,11 @@ impl Reading {
 
     /// The scope at `commit`, a whole commit id the leader itself names, such as the deployed one. Unlike
     /// [`Reading::open_commit_in`], which reads a commit a caller asked for, it is not checked against any history.
-    pub(crate) fn at_commit_in(data_dir: &Path, scope: &str, commit: &str) -> Result<Reading, Refusal> {
+    pub(crate) fn at_commit_in<const CODES: u16>(
+        data_dir: &Path,
+        scope: &str,
+        commit: &str,
+    ) -> Result<Reading, Refusal<CODES>> {
         Ok(Reading {
             repo: git::repo_path(data_dir),
             branch: git::MAIN_BRANCH.to_string(),
@@ -369,7 +386,7 @@ impl Reading {
     /// A second scope at the exact commit this one already resolved to, not a fresh branch-tip lookup: a caller
     /// merging two scopes together (`load_group_from`'s merge, restated for a group's own read) must not have the
     /// branch move between the two reads and see a hybrid that never existed on either commit.
-    pub(crate) fn sibling(&self, scope: &str) -> Result<Reading, Refusal> {
+    pub(crate) fn sibling<const CODES: u16>(&self, scope: &str) -> Result<Reading, Refusal<CODES>> {
         Ok(Reading {
             repo: self.repo.clone(),
             branch: self.branch.clone(),
@@ -394,7 +411,7 @@ impl Reading {
     /// `own`, the scope's bundle, as it runs. A group's bundle is merged with `shared/` at the commit this reading
     /// read, as `load_group_from` merges it for a deployment, so a pipeline may use a source or lookup table declared
     /// only in `shared/`. The `shared/` bundle runs as it is.
-    pub(crate) fn runnable(&self, own: RawBundle) -> Result<Runnable, Refusal> {
+    pub(crate) fn runnable<const CODES: u16>(&self, own: RawBundle) -> Result<Runnable, Refusal<CODES>> {
         let (file, declared_at, shared) = match self.group_id() {
             Some(group) => {
                 let shared_reading = self.sibling(config_file::SHARED_DIR)?;
@@ -465,13 +482,13 @@ pub(crate) struct Conflict {
 
 /// A save that was not written: why, at its status, and the two commits when the branch moving is why.
 #[derive(Debug)]
-pub(crate) struct NotWritten {
-    pub refusal: Refusal,
+pub(crate) struct NotWritten<const CODES: u16> {
+    pub refusal: Refusal<CODES>,
     pub conflict: Option<Conflict>,
 }
 
-impl From<Refusal> for NotWritten {
-    fn from(refusal: Refusal) -> Self {
+impl<const CODES: u16> From<Refusal<CODES>> for NotWritten<CODES> {
+    fn from(refusal: Refusal<CODES>) -> Self {
         NotWritten {
             refusal,
             conflict: None,
@@ -479,21 +496,21 @@ impl From<Refusal> for NotWritten {
     }
 }
 
-impl From<crate::leader::Panicked> for NotWritten {
+impl<const CODES: u16> From<crate::leader::Panicked> for NotWritten<CODES> {
     fn from(panicked: crate::leader::Panicked) -> Self {
         Refusal::from(panicked).into()
     }
 }
 
-impl From<git::GitError> for NotWritten {
+impl<const CODES: u16> From<git::GitError> for NotWritten<CODES> {
     fn from(e: git::GitError) -> Self {
         Refusal::from(e).into()
     }
 }
 
 /// For a route that answers with no `conflict` of its own: an upload, a capture being saved.
-impl From<NotWritten> for Refusal {
-    fn from(not_written: NotWritten) -> Self {
+impl<const CODES: u16> From<NotWritten<CODES>> for Refusal<CODES> {
+    fn from(not_written: NotWritten<CODES>) -> Self {
         not_written.refusal
     }
 }
@@ -501,19 +518,19 @@ impl From<NotWritten> for Refusal {
 impl Writing {
     /// `base` is the commit the editor read. It is checked here so the answer can name it, and again by the swap,
     /// which is what makes the answer true.
-    pub fn open(branch: &str, base: Option<&str>, scope: &str) -> Result<Writing, NotWritten> {
+    pub fn open<const CODES: u16>(branch: &str, base: Option<&str>, scope: &str) -> Result<Writing, NotWritten<CODES>> {
         Writing::open_in(&leader_data_dir(), branch, base, scope)?.of_existing_area()
     }
 
     /// `data_dir` explicit rather than read from the environment -- what a test needs to run against a scratch
     /// repository, and what `api::worker_groups` uses in production since it is handed `AppState`'s `data_dir`
     /// rather than reading the environment itself.
-    pub(crate) fn open_in(
+    pub(crate) fn open_in<const CODES: u16>(
         data_dir: &Path,
         branch: &str,
         base: Option<&str>,
         scope: &str,
-    ) -> Result<Writing, NotWritten> {
+    ) -> Result<Writing, NotWritten<CODES>> {
         // Before the branch: a write that names neither is answered for the scope it forgot.
         let prefix = Scope::parse(scope)?.prefix().to_string();
         if branch == git::MAIN_BRANCH {
@@ -549,7 +566,7 @@ impl Writing {
     }
 
     /// This, refused when it would write a group the branch does not have, since the save would create that group.
-    pub(crate) fn of_existing_area(self) -> Result<Writing, NotWritten> {
+    pub(crate) fn of_existing_area<const CODES: u16>(self) -> Result<Writing, NotWritten<CODES>> {
         if let Some(group) = group_of(&self.prefix)
             && !crate::leader::tree::has_group(&self.repo, &self.parent, group)?
         {
@@ -583,18 +600,23 @@ impl Writing {
     ///
     /// `author` is the account the gate resolved, which is what the commit records. Every caller takes it from an
     /// `Extension`, so no handler can name an author of its own.
-    pub(crate) fn commit(
+    pub(crate) fn commit<const CODES: u16>(
         &self,
         edits: Vec<git::FileEdit>,
         message: &str,
         author: &Actor,
-    ) -> Result<String, NotWritten> {
+    ) -> Result<String, NotWritten<CODES>> {
         self.commit_in_repo(self.in_repo(edits), message, author)
     }
 
     /// [`Writing::commit`] with each edit's path already named from the repository's root, so one commit can write
     /// more than this bundle.
-    fn commit_in_repo(&self, edits: Vec<git::FileEdit>, message: &str, author: &Actor) -> Result<String, NotWritten> {
+    fn commit_in_repo<const CODES: u16>(
+        &self,
+        edits: Vec<git::FileEdit>,
+        message: &str,
+        author: &Actor,
+    ) -> Result<String, NotWritten<CODES>> {
         match git::commit_edits(
             &self.repo,
             &self.branch,
@@ -630,7 +652,11 @@ impl Writing {
 
     /// Removes this whole bundle in one commit -- every path under it, not named one by one. `git::commit_edits`
     /// removes a tree the same way it removes a blob: one path, gone, whatever it holds.
-    pub(crate) fn remove_scope(&self, message: &str, author: &Actor) -> Result<String, NotWritten> {
+    pub(crate) fn remove_scope<const CODES: u16>(
+        &self,
+        message: &str,
+        author: &Actor,
+    ) -> Result<String, NotWritten<CODES>> {
         let edit = git::FileEdit {
             path: self.prefix.clone(),
             content: None,
@@ -747,10 +773,10 @@ impl Save {
 
     /// The answer for a commit that was tried. `added` are the problems it added to the bundles it reaches, which the
     /// author sees as warnings.
-    pub(crate) fn answer(
-        written: Result<String, NotWritten>,
+    pub(crate) fn answer<const CODES: u16>(
+        written: Result<String, NotWritten<CODES>>,
         added: &[config_file::ValidationError],
-    ) -> Result<Envelope<Save>, Refusal> {
+    ) -> Result<Envelope<Save>, Refusal<CODES>> {
         let commit = match written {
             Ok(commit) => Some(commit),
             Err(e) => return Save::refused(e),
@@ -762,7 +788,7 @@ impl Save {
 
     /// The answer for a save that was not written: the refusal or, when the branch has moved, a body with the two
     /// commits.
-    pub(crate) fn refused(not_written: NotWritten) -> Result<Envelope<Save>, Refusal> {
+    pub(crate) fn refused<const CODES: u16>(not_written: NotWritten<CODES>) -> Result<Envelope<Save>, Refusal<CODES>> {
         let NotWritten { refusal, conflict } = not_written;
         match conflict {
             None => Err(refusal),
@@ -803,7 +829,11 @@ pub(super) fn json_bytes<T: serde::Serialize>(value: &T) -> Vec<u8> {
 ///
 /// `Err` when two ids name one file. Every writer asks `slugged_pipelines` the same question, so a save
 /// that could not be read back is refused rather than keeping whichever was written last.
-fn edits_for(file: &FileConfig, old: &RawBundle, touches: Touches) -> Result<Vec<git::FileEdit>, Refusal> {
+fn edits_for<const CODES: u16>(
+    file: &FileConfig,
+    old: &RawBundle,
+    touches: Touches,
+) -> Result<Vec<git::FileEdit>, Refusal<CODES>> {
     let section = |name: &str, bytes: Vec<u8>| {
         Ok(vec![git::FileEdit {
             path: name.to_string(),
@@ -915,10 +945,10 @@ fn per_file_edits<T: serde::Serialize>(
 ///
 /// The edits are judged as an unnamed commit, so a lookup file this commit adds is read where its table names it.
 /// A bundle the commit does not change holds what it held, and is judged once ([`Judge`]).
-pub(super) fn added_errors(
+pub(super) fn added_errors<const CODES: u16>(
     writing: &Writing,
     edits: &[git::FileEdit],
-) -> Result<Vec<config_file::ValidationError>, Refusal> {
+) -> Result<Vec<config_file::ValidationError>, Refusal<CODES>> {
     let after = git::stage_edits(&writing.repo, &writing.parent, edits)?;
     let (before, after) = (
         Judge::open(&writing.repo, &writing.parent),
@@ -1173,7 +1203,12 @@ impl Writing {
     /// The edits that turn `old` into `file`, as [`edits_for`] gives them. `Err` when one would replace a file that cannot
     /// be read: `old` lacks what that file contains, so writing it would lose it. `system.json` is the exception: saving
     /// it is how the GUI repairs an unknown key in it.
-    fn edits(&self, file: &FileConfig, old: &RawBundle, touches: Touches) -> Result<Vec<git::FileEdit>, Refusal> {
+    fn edits<const CODES: u16>(
+        &self,
+        file: &FileConfig,
+        old: &RawBundle,
+        touches: Touches,
+    ) -> Result<Vec<git::FileEdit>, Refusal<CODES>> {
         let edits = edits_for(file, old, touches)?;
         let replaced = |path: &str| path != "system.json" && edits.iter().any(|edit| edit.path == path);
         match old.unreadable.iter().find(|(path, _)| replaced(path)) {
@@ -1189,13 +1224,13 @@ impl Writing {
     /// files staged. The swap is a compare-and-swap on the commit that was read, so a writer who lost a race is
     /// refused rather than overwriting the winner, and no lock is held. It reads and writes git's files, which is why every
     /// caller runs it through `blocking`.
-    pub(crate) fn save(
+    pub(crate) fn save<const CODES: u16>(
         &self,
         touches: Touches,
         message: &str,
         author: &Actor,
         mutate: impl FnOnce(&mut FileConfig),
-    ) -> Result<Envelope<Save>, Refusal> {
+    ) -> Result<Envelope<Save>, Refusal<CODES>> {
         let old = self.read();
 
         let mut file = old.file.clone();
@@ -1208,7 +1243,7 @@ impl Writing {
     }
 
     /// Refused when the branch moved between the two reads, of this area and of the area `to`.
-    pub(crate) fn can_move_to(&self, to: &Writing) -> Result<(), NotWritten> {
+    pub(crate) fn can_move_to<const CODES: u16>(&self, to: &Writing) -> Result<(), NotWritten<CODES>> {
         if to.parent != self.parent {
             return Err(moved_since_you_loaded_it(&self.parent, Some(&to.parent)));
         }
@@ -1223,11 +1258,11 @@ impl Writing {
     /// The edits that move `going` out of this area into `to`, each named from the repository's root, and the problems
     /// they add, as a save answers them. Each object replaces whatever `to` holds under its id, and a lookup table's
     /// file goes with it. `to` must pass [`Writing::can_move_to`].
-    pub(crate) fn move_edits(
+    pub(crate) fn move_edits<const CODES: u16>(
         &mut self,
         to: &mut Writing,
         written: config_file::Objects,
-    ) -> Result<(Vec<git::FileEdit>, Vec<config_file::ValidationError>), Refusal> {
+    ) -> Result<(Vec<git::FileEdit>, Vec<config_file::ValidationError>), Refusal<CODES>> {
         use config_file::Part;
         let going = written.ids();
         let (old_from, old_to) = (self.read(), to.read());
@@ -1286,19 +1321,19 @@ impl Writing {
     }
 
     /// Commits `edits` from [`Writing::move_edits`] in one commit, answering the problems they add.
-    pub(crate) fn commit_move(
+    pub(crate) fn commit_move<const CODES: u16>(
         &self,
         (edits, added): (Vec<git::FileEdit>, Vec<config_file::ValidationError>),
         message: &str,
         author: &Actor,
-    ) -> Result<Envelope<Save>, Refusal> {
+    ) -> Result<Envelope<Save>, Refusal<CODES>> {
         Save::answer(self.commit_in_repo(edits, message, author), &added)
     }
 }
 
 /// What a writer is told when the branch is not where they read it. Their change is the one thing here that is *not*
 /// in git, so the message must not send them to reload before they have carried it over.
-fn moved_since_you_loaded_it(base: &str, now: Option<&str>) -> NotWritten {
+fn moved_since_you_loaded_it<const CODES: u16>(base: &str, now: Option<&str>) -> NotWritten<CODES> {
     let where_now = match now {
         Some(now) => format!("it is now at {}", git::short(now)),
         None => "it is gone".to_string(),
@@ -1343,7 +1378,7 @@ fn unreadable_errors(raw: &RawBundle) -> Vec<ApiError> {
         .collect()
 }
 
-pub(super) fn open_for_read(branch: &str, scope: &str) -> Result<Reading, Refusal> {
+pub(super) fn open_for_read<const CODES: u16>(branch: &str, scope: &str) -> Result<Reading, Refusal<CODES>> {
     Reading::open(branch, scope)
 }
 
@@ -1357,7 +1392,7 @@ pub(crate) struct ConfigQuery {
 
 impl ConfigQuery {
     /// `area` at `at`, or at the branch's tip where none is named.
-    pub(crate) fn open_in(&self, data_dir: &Path, area: &str) -> Result<Reading, Refusal> {
+    pub(crate) fn open_in<const CODES: u16>(&self, data_dir: &Path, area: &str) -> Result<Reading, Refusal<CODES>> {
         let branch = self.branch.name();
         match &self.at {
             Some(at) => Reading::open_commit_in(data_dir, branch, area, at),
@@ -1366,11 +1401,18 @@ impl ConfigQuery {
     }
 }
 
-async fn get_config(AxPath(area): AxPath<String>, Query(q): Query<ConfigQuery>) -> Result<Envelope<Config>, Refusal> {
+async fn get_config(
+    AxPath(area): AxPath<String>,
+    Query(q): Query<ConfigQuery>,
+) -> Result<Envelope<Config>, Refusal<{ codes([404, 422]) }>> {
     blocking(move || config_in(&leader_data_dir(), &area, &q)).await
 }
 
-fn config_in(data_dir: &Path, area: &str, q: &ConfigQuery) -> Result<Envelope<Config>, Refusal> {
+fn config_in<const CODES: u16>(
+    data_dir: &Path,
+    area: &str,
+    q: &ConfigQuery,
+) -> Result<Envelope<Config>, Refusal<CODES>> {
     let reading = q.open_in(data_dir, area)?;
     let raw = reading.raw();
     let mut errors = unreadable_errors(&raw);
@@ -1397,10 +1439,10 @@ pub(crate) fn read_status<T>(unreadable: &[T]) -> StatusCode {
 
 // -- sources / destinations / routes ---------------------------------------
 
-async fn refuse_unlisted_source_certificates(
+async fn refuse_unlisted_source_certificates<const CODES: u16>(
     state: &crate::leader::AppState,
     sources: &[SourceDto],
-) -> Result<(), Refusal> {
+) -> Result<(), Refusal<CODES>> {
     let named = (sources.iter())
         .flat_map(|s| {
             s.certificates()
@@ -1430,7 +1472,7 @@ fn sent<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(d: D) -> R
 impl SourcesAndRoutes {
     /// Returns the commit message, which names the parts given. `Err` when none is given, or `exceptions` is given for
     /// `shared/`, which every group draws on while each answers for its own rows.
-    fn message_in(&self, area: &str) -> Result<String, Refusal> {
+    fn message_in<const CODES: u16>(&self, area: &str) -> Result<String, Refusal<CODES>> {
         let parts = [
             ("sources", self.sources.is_some()),
             ("routes", self.routes.is_some()),
@@ -1472,7 +1514,7 @@ async fn put_sources_and_routes(
     Extension(actor): Extension<Actor>,
     at: Addressed,
     Json(body): Json<SourcesAndRoutes>,
-) -> Result<Envelope<Save>, Refusal> {
+) -> Result<Envelope<Save>, Refusal<{ codes([404, 409, 422]) }>> {
     let message = body.message_in(&at.area)?;
     if let Some(sources) = &body.sources {
         refuse_unlisted_source_certificates(&state, sources).await?;
@@ -1485,7 +1527,7 @@ async fn put_destinations(
     Extension(actor): Extension<Actor>,
     at: Addressed,
     Json(destinations): Json<Vec<DestinationDto>>,
-) -> Result<Envelope<Save>, Refusal> {
+) -> Result<Envelope<Save>, Refusal<{ codes([404, 409, 422]) }>> {
     let named = (destinations.iter())
         .flat_map(|d| {
             d.certificates()
@@ -1502,17 +1544,17 @@ async fn put_destinations(
 
 /// The refusal of a save whose connectors name a certificate the leader's list does not hold, each a `(what, name)`
 /// pair. The connector would not open anyway; refusing here says so to the person who typed the name.
-async fn refuse_unlisted_certificates(
+async fn refuse_unlisted_certificates<const CODES: u16>(
     state: &crate::leader::AppState,
     named: Vec<(String, String)>,
-) -> Result<(), Refusal> {
+) -> Result<(), Refusal<CODES>> {
     if named.is_empty() {
         return Ok(());
     }
     let store = state.store.clone();
     let listed = blocking(move || {
         let records = store.list_secrets()?;
-        Ok::<_, Refusal>(
+        Ok::<_, Refusal<_>>(
             records
                 .into_iter()
                 .filter(|r| r.certificate)
@@ -1531,7 +1573,7 @@ async fn refuse_unlisted_certificates(
         .collect();
     match unlisted.is_empty() {
         true => Ok(()),
-        false => Err(Refusal::all(StatusCode::UNPROCESSABLE_ENTITY, unlisted)),
+        false => Err(Refusal::all_invalid(unlisted)),
     }
 }
 
@@ -1550,7 +1592,9 @@ pub(crate) struct DescribeResponse {
 }
 
 /// Refused with why the PEM could not be read, in the words the save would use.
-async fn describe_certificates(Json(req): Json<DescribeRequest>) -> Result<Envelope<DescribeResponse>, Refusal> {
+async fn describe_certificates(
+    Json(req): Json<DescribeRequest>,
+) -> Result<Envelope<DescribeResponse>, Refusal<{ codes([422]) }>> {
     crate::leader::tls::describe_each(req.pem.as_bytes(), "this")
         .map(|certificates| DescribeResponse { certificates })
         .map_err(Refusal::invalid)
@@ -1561,7 +1605,7 @@ async fn put_grok_patterns(
     Extension(actor): Extension<Actor>,
     at: Addressed,
     Json(patterns): Json<Vec<config_file::GrokPatternDto>>,
-) -> Result<Envelope<Save>, Refusal> {
+) -> Result<Envelope<Save>, Refusal<{ codes([404, 409, 422]) }>> {
     at.save(actor, Touches::GrokPatterns, "edit grokPatterns".into(), |file| {
         file.grok_patterns = patterns
     })
@@ -1572,7 +1616,7 @@ async fn put_schemas(
     Extension(actor): Extension<Actor>,
     at: Addressed,
     Json(schemas): Json<Vec<config_file::SchemaDto>>,
-) -> Result<Envelope<Save>, Refusal> {
+) -> Result<Envelope<Save>, Refusal<{ codes([404, 409, 422]) }>> {
     at.save(actor, Touches::Schemas, "edit schemas".into(), |file| {
         file.schemas = schemas
     })
@@ -1590,14 +1634,18 @@ pub(crate) struct Pipelines {
 async fn list_pipelines(
     AxPath(area): AxPath<String>,
     Query(branch): Query<BranchQuery>,
-) -> Result<Envelope<Pipelines>, Refusal> {
+) -> Result<Envelope<Pipelines>, Refusal<{ codes([404, 422]) }>> {
     let q = ConfigQuery { branch, at: None };
     blocking(move || pipelines_in(&leader_data_dir(), &area, &q)).await
 }
 
 /// The area's pipelines, read as [`config_in`] reads the whole area, with the same problems beside them, at the same
 /// status.
-fn pipelines_in(data_dir: &Path, area: &str, q: &ConfigQuery) -> Result<Envelope<Pipelines>, Refusal> {
+fn pipelines_in<const CODES: u16>(
+    data_dir: &Path,
+    area: &str,
+    q: &ConfigQuery,
+) -> Result<Envelope<Pipelines>, Refusal<CODES>> {
     let read = config_in(data_dir, area, q)?;
     let body = Pipelines {
         pipelines: read.body.config.pipelines,
@@ -1615,13 +1663,18 @@ pub(crate) struct Pipeline {
 async fn get_pipeline(
     AxPath((area, id)): AxPath<(String, String)>,
     Query(q): Query<ConfigQuery>,
-) -> Result<Envelope<Pipeline>, Refusal> {
+) -> Result<Envelope<Pipeline>, Refusal<{ codes([404, 422]) }>> {
     blocking(move || pipeline_in(&leader_data_dir(), &area, &id, &q)).await
 }
 
 /// Pipeline `id` as `q` reads the area. Missing, it answers not found with the commit read, which a read that failed
 /// does not: a caller comparing two commits tells "not there yet" from "could not look".
-fn pipeline_in(data_dir: &Path, area: &str, id: &str, q: &ConfigQuery) -> Result<Envelope<Pipeline>, Refusal> {
+fn pipeline_in<const CODES: u16>(
+    data_dir: &Path,
+    area: &str,
+    id: &str,
+    q: &ConfigQuery,
+) -> Result<Envelope<Pipeline>, Refusal<CODES>> {
     let reading = q.open_in(data_dir, area)?;
     let raw = reading.raw();
     match raw.file.pipelines.iter().find(|p| p.id == id).cloned() {
@@ -1647,7 +1700,7 @@ async fn put_pipeline(
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
     Json(pipeline): Json<PipelineDto>,
-) -> Result<Envelope<Save>, Refusal> {
+) -> Result<Envelope<Save>, Refusal<{ codes([404, 409, 422]) }>> {
     // The History page shows this; a person knows a pipeline by its name, not its id.
     let message = format!("edit pipeline {}", pipeline.name);
     at.save(actor, Touches::OnlyPipelines, message, move |file| {
@@ -1669,10 +1722,10 @@ async fn delete_pipeline(
     Extension(actor): Extension<Actor>,
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
-) -> Result<Envelope<Save>, Refusal> {
+) -> Result<Envelope<Save>, Refusal<{ codes([404, 409, 422]) }>> {
     blocking(move || {
         // The history names what was deleted, and a pipeline's id is not shown to its author.
-        let name = open_for_read(&at.branch, &at.area)
+        let name = open_for_read::<ANY>(&at.branch, &at.area)
             .ok()
             .and_then(|r| {
                 r.raw()
@@ -2576,13 +2629,13 @@ pub(crate) mod tests {
     }
 
     /// Moves `id` from `from` to `to` with the least it takes.
-    fn move_to(
+    fn move_to<const CODES: u16>(
         data: &Path,
         from: &str,
         to: &str,
         part: Part,
         id: &str,
-    ) -> Result<Envelope<crate::leader::api::moves::MoveAnswer>, Refusal> {
+    ) -> Result<Envelope<crate::leader::api::moves::MoveAnswer>, Refusal<CODES>> {
         let from = Writing::open_in(data, "work", None, from).unwrap();
         let to_writing = Writing::open_in(data, "work", None, to).unwrap();
         let ask = crate::leader::api::moves::MoveAsk {
@@ -3340,7 +3393,11 @@ pub(crate) mod tests {
         }
     }
 
-    fn config_at(data: &Path, branch: &str, at: Option<&str>) -> Result<Envelope<Config>, Refusal> {
+    fn config_at<const CODES: u16>(
+        data: &Path,
+        branch: &str,
+        at: Option<&str>,
+    ) -> Result<Envelope<Config>, Refusal<CODES>> {
         config_in(data, config_file::SHARED_DIR, &read_of(branch, at))
     }
 

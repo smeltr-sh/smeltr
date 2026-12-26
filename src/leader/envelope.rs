@@ -6,7 +6,7 @@
 //! `ok: false`, and no failure is answered at 200 (`docs/architecture/api.md`, The answer). On a 2xx, `errors` holds
 //! warnings. An envelope is answered only as a response, never through `Json`, so its status cannot be dropped.
 
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderName, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
 use crate::config_file;
@@ -80,11 +80,17 @@ pub struct Settings<T> {
 impl<T> Envelope<Settings<T>> {
     /// Answers with `settings`. `refused` says why a write was refused. It goes beside the settings, so the form shows
     /// them and what to correct.
-    pub fn settings(settings: T, refused: Option<Refusal>) -> Self {
-        match refused {
-            Some(Refusal { status, errors, .. }) => Envelope::with(Settings { settings }, status, errors),
-            None => Envelope::ok(Settings { settings }),
-        }
+    pub fn settings(settings: T) -> Self {
+        Envelope::ok(Settings { settings })
+    }
+}
+
+/// An answer that is `STATUS` when nothing is refused, where any other is 200.
+pub struct At<const STATUS: u16, T>(pub T);
+
+impl<const STATUS: u16, T: IntoResponse> IntoResponse for At<STATUS, T> {
+    fn into_response(self) -> Response {
+        (StatusCode::from_u16(STATUS).expect("a status"), self.0).into_response()
     }
 }
 
@@ -188,17 +194,49 @@ fn log_refused_at(method: &str, path: &str, status: StatusCode, error: &str, now
     }
 }
 
+pub const ANY: u16 = u16::MAX;
+
+/// The statuses an operation can refuse a request with. 500 and 503 are not among them: any operation can answer
+/// those.
+const REFUSED: [u16; 10] = [400, 401, 403, 404, 409, 413, 415, 422, 429, 502];
+
+/// `statuses` as the number that names them in a [`Refusal`]'s type.
+pub const fn codes<const N: usize>(statuses: [u16; N]) -> u16 {
+    let mut codes = 0;
+    let mut n = 0;
+    while n < N {
+        codes |= bit(statuses[n]);
+        n += 1;
+    }
+    codes
+}
+
+/// The statuses that `codes` names.
+pub(crate) fn refused_with(codes: u16) -> impl Iterator<Item = u16> {
+    REFUSED.into_iter().filter(move |status| codes & bit(*status) != 0)
+}
+
+const fn bit(status: u16) -> u16 {
+    let mut n = 0;
+    while REFUSED[n] != status {
+        n += 1;
+    }
+    1 << n
+}
+
 /// A route refusing: the status and what went wrong. What a handler's `?` carries out, and what each error type
 /// that a route can meet converts to, so the status is chosen once for each kind of failure.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Refusal {
+pub struct Refusal<const CODES: u16 = ANY> {
     pub status: StatusCode,
     pub errors: Vec<ApiError>,
     /// What the log says went wrong, when the answer must not say it.
     pub logged: Option<String>,
+    /// A header the answer sets.
+    pub header: Option<Box<(HeaderName, String)>>,
 }
 
-impl Refusal {
+impl<const CODES: u16> Refusal<CODES> {
     pub fn new(status: StatusCode, error: impl Into<ApiError>) -> Self {
         Refusal::all(status, vec![error.into()])
     }
@@ -212,32 +250,78 @@ impl Refusal {
             status,
             errors,
             logged: None,
+            header: None,
         }
+    }
+
+    /// This refusal, its message saying first `what` failed.
+    pub fn about(self, what: &str) -> Self {
+        let errors = vec![format!("{what}: {}", self.message()).into()];
+        Refusal { errors, ..self }
+    }
+
+    /// This refusal, answered with `header`.
+    pub fn with_header(self, header: (HeaderName, String)) -> Self {
+        Refusal {
+            header: Some(Box::new(header)),
+            ..self
+        }
+    }
+
+    /// A refusal with `STATUS`, which the build checks that `CODES` names.
+    fn listed<const STATUS: u16>(errors: Vec<ApiError>) -> Self {
+        const {
+            assert!(
+                CODES & bit(STATUS) != 0,
+                "the operation's codes do not list this status"
+            )
+        };
+        Refusal::all(StatusCode::from_u16(STATUS).expect("a status"), errors)
     }
 
     /// 400: the request could not be read.
     pub fn bad_request(error: impl Into<ApiError>) -> Self {
-        Refusal::new(StatusCode::BAD_REQUEST, error)
+        Refusal::listed::<400>(vec![error.into()])
+    }
+
+    /// 401: this caller has not proved who they are.
+    pub fn unauthorized(error: impl Into<ApiError>) -> Self {
+        Refusal::listed::<401>(vec![error.into()])
     }
 
     /// 403: not allowed.
     pub fn forbidden(error: impl Into<ApiError>) -> Self {
-        Refusal::new(StatusCode::FORBIDDEN, error)
+        Refusal::listed::<403>(vec![error.into()])
     }
 
     /// 404: no such thing.
     pub fn not_found(error: impl Into<ApiError>) -> Self {
-        Refusal::new(StatusCode::NOT_FOUND, error)
+        Refusal::listed::<404>(vec![error.into()])
     }
 
     /// 409: the state refuses it.
     pub fn conflict(error: impl Into<ApiError>) -> Self {
-        Refusal::new(StatusCode::CONFLICT, error)
+        Refusal::listed::<409>(vec![error.into()])
     }
 
     /// 422: understood, and refused by validation.
     pub fn invalid(error: impl Into<ApiError>) -> Self {
-        Refusal::new(StatusCode::UNPROCESSABLE_ENTITY, error)
+        Refusal::listed::<422>(vec![error.into()])
+    }
+
+    /// 422, for each of `errors`.
+    pub fn all_invalid(errors: Vec<ApiError>) -> Self {
+        Refusal::listed::<422>(errors)
+    }
+
+    /// 429: asked too often.
+    pub fn too_many(error: impl Into<ApiError>) -> Self {
+        Refusal::listed::<429>(vec![error.into()])
+    }
+
+    /// 502: a server the leader asked did not answer as it should.
+    pub fn bad_gateway(error: impl Into<ApiError>) -> Self {
+        Refusal::listed::<502>(vec![error.into()])
     }
 
     /// 500: the leader's fault.
@@ -260,16 +344,26 @@ impl Refusal {
     }
 }
 
-impl std::fmt::Display for Refusal {
+impl<const CODES: u16> std::fmt::Display for Refusal<CODES> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message())
     }
 }
 
-impl IntoResponse for Refusal {
+impl<const CODES: u16> IntoResponse for Refusal<CODES> {
     fn into_response(self) -> Response {
-        let Refusal { status, errors, logged } = self;
-        let mut response = Envelope::with(Empty, status, errors).into_response();
+        let Refusal {
+            status,
+            errors,
+            logged,
+            header,
+        } = self;
+        let header = header.map(|header| [*header]);
+        let mut response = (
+            header.map(axum::response::AppendHeaders),
+            Envelope::with(Empty, status, errors),
+        )
+            .into_response();
         if let Some(reason) = logged {
             response.extensions_mut().insert(Reason(reason));
         }
@@ -277,16 +371,9 @@ impl IntoResponse for Refusal {
     }
 }
 
-/// For a handler whose refusal may also set a header, so its `?` takes a [`Refusal`] too.
-impl From<Refusal> for Response {
-    fn from(refusal: Refusal) -> Self {
-        refusal.into_response()
-    }
-}
-
-impl From<&config_file::ValidationError> for Refusal {
+impl<const CODES: u16> From<&config_file::ValidationError> for Refusal<CODES> {
     fn from(e: &config_file::ValidationError) -> Self {
-        Refusal::new(StatusCode::UNPROCESSABLE_ENTITY, ApiError::from_validation(e))
+        Refusal::invalid(ApiError::from_validation(e))
     }
 }
 
@@ -400,7 +487,7 @@ impl ErrorKind {
     }
 }
 
-impl From<super::store::StoreError> for Refusal {
+impl<const CODES: u16> From<super::store::StoreError> for Refusal<CODES> {
     fn from(e: super::store::StoreError) -> Self {
         Refusal::new(e.kind.status(), e.message)
     }
@@ -408,7 +495,7 @@ impl From<super::store::StoreError> for Refusal {
 
 /// A conflict wants an operator to do something else first; an unreadable file wants nothing from them, and a client
 /// watching this leader has to be able to tell the two apart.
-impl From<super::tls::Refused> for Refusal {
+impl<const CODES: u16> From<super::tls::Refused> for Refusal<CODES> {
     fn from(e: super::tls::Refused) -> Self {
         match e {
             super::tls::Refused::Conflict(message) => Refusal::conflict(message),
@@ -417,7 +504,7 @@ impl From<super::tls::Refused> for Refusal {
     }
 }
 
-impl From<super::git::GitError> for Refusal {
+impl<const CODES: u16> From<super::git::GitError> for Refusal<CODES> {
     fn from(e: super::git::GitError) -> Self {
         Refusal::new(e.kind.status(), e.message)
     }

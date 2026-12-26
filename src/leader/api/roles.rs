@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::envelope::{Envelope, Refusal, codes};
 use axum::Json;
 use axum::extract::{Path, State};
 
@@ -106,7 +106,7 @@ struct Roles {
 }
 
 /// `GET /api/roles`: every role, by name.
-async fn list_roles(State(auth): State<Auth>) -> Result<Envelope<Roles>, Refusal> {
+async fn list_roles(State(auth): State<Auth>) -> Result<Envelope<Roles>, Refusal<{ codes([]) }>> {
     let store = auth.store.clone();
     let roles = store_call(move || store.list_roles()).await?;
     Ok(Envelope::ok(Roles {
@@ -120,7 +120,7 @@ async fn put_role(
     actor: axum::Extension<Actor>,
     Path(name): Path<String>,
     Json(request): Json<PutRole>,
-) -> Result<Envelope<RoleDto>, Refusal> {
+) -> Result<Envelope<RoleDto>, Refusal<{ codes([422]) }>> {
     let role = role_of(name, request).map_err(Refusal::invalid)?;
     let event = accounts::event_for(&actor, "role-put", &role.name, "ok");
     let store = auth.store.clone();
@@ -134,7 +134,7 @@ async fn delete_role(
     State(auth): State<Auth>,
     actor: axum::Extension<Actor>,
     Path(name): Path<String>,
-) -> Result<Envelope, Refusal> {
+) -> Result<Envelope, Refusal<{ codes([404, 409]) }>> {
     if name == ADMINISTRATOR {
         accounts::record_async(auth.store.clone(), &actor, "role-delete", &name, "refused").await;
         return Err(Refusal::conflict(

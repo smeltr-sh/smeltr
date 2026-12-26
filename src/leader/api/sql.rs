@@ -10,7 +10,7 @@ use crate::io::sql::{Bind, Query, ReadFrom, Refused, Statement};
 use crate::io::sql_source::{Mode, SqlSourceConfig, Start};
 use crate::leader::AppState;
 use crate::leader::api::route_list::{Methods, Routes};
-use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::envelope::{Envelope, Refusal, codes};
 
 pub(crate) fn routes() -> Routes<AppState> {
     Routes::new().route(
@@ -82,7 +82,9 @@ pub enum BindDto {
 
 /// The statements `source` runs, as `io::sql::statement` writes them. A source that declares no fields yet reads
 /// every poll, as Run reads it.
-async fn sql_statement(Json(request): Json<StatementRequest>) -> Result<Envelope<Statements>, Refusal> {
+async fn sql_statement(
+    Json(request): Json<StatementRequest>,
+) -> Result<Envelope<Statements>, Refusal<{ codes([422]) }>> {
     statements(request.source)
         .map(
             |Shown {

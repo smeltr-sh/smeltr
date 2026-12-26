@@ -20,7 +20,7 @@ use crate::leader::store::Actor;
 use crate::leader::{AppState, accounts, blocking, git, tree};
 use crate::startup_config::leader_data_dir;
 
-use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::envelope::{Envelope, Refusal, codes};
 
 pub(crate) fn routes() -> Routes<AppState> {
     Routes::new()
@@ -235,18 +235,18 @@ pub(crate) fn routes() -> Routes<AppState> {
 
 /// The repository, created if nobody has opened the GUI yet. `main` needs a commit before a branch can be measured
 /// against it, and both calls are idempotent.
-fn repo() -> Result<PathBuf, Refusal> {
+fn repo<const CODES: u16>() -> Result<PathBuf, Refusal<CODES>> {
     repo_at(&leader_data_dir())
 }
 
-fn repo_at(data_dir: &Path) -> Result<PathBuf, Refusal> {
+fn repo_at<const CODES: u16>(data_dir: &Path) -> Result<PathBuf, Refusal<CODES>> {
     let repo = git::repo_path(data_dir);
     git::init_bare_repo(&repo)?;
     git::ensure_main_commit(&repo)?;
     Ok(repo)
 }
 
-fn forbidden(why: &str) -> Refusal {
+fn forbidden<const CODES: u16>(why: &str) -> Refusal<CODES> {
     Refusal::forbidden(why)
 }
 
@@ -255,7 +255,7 @@ fn forbidden(why: &str) -> Refusal {
 /// currently exists on the branch, and `shared` itself, when `shared/` changes. What `api::test`'s review
 /// path runs a change's tests against, in place of the reviewer's own editing scope: the branch under
 /// review is not the reviewer's chip.
-pub(crate) fn scopes_touched(data_dir: &Path, branch: &str) -> Result<Vec<String>, Refusal> {
+pub(crate) fn scopes_touched<const CODES: u16>(data_dir: &Path, branch: &str) -> Result<Vec<String>, Refusal<CODES>> {
     let repo = repo_at(data_dir)?;
     let changed = git::changed_files(&repo, branch)?;
     let shared_prefix = format!("{}/", config_file::SHARED_DIR);
@@ -285,7 +285,12 @@ pub(crate) fn scopes_touched(data_dir: &Path, branch: &str) -> Result<Vec<String
 /// Each changed path is judged in its own area: a change to `shared/` is judged as shared, not as every group that
 /// draws on it, since it is shared that the person changes. A path in no area needs an administrator. Every one,
 /// because approving or deploying a change approves or deploys all of it.
-fn lacking_in_change(access: &Access, data_dir: &Path, branch: &str, level: Level) -> Result<Option<String>, Refusal> {
+fn lacking_in_change<const CODES: u16>(
+    access: &Access,
+    data_dir: &Path,
+    branch: &str,
+    level: Level,
+) -> Result<Option<String>, Refusal<CODES>> {
     if access.is_administrator() {
         return Ok(None);
     }
@@ -325,7 +330,7 @@ fn sees_all<'a>(access: &Access, mut paths: impl Iterator<Item = &'a str>) -> bo
 /// its change. Both answer the same sentence, so a change the person cannot see is one they cannot tell from a
 /// branch that is not there. Existence is asked first: git resolves names a branch is not -- `HEAD` -- and a change
 /// read from one would look empty, and seen.
-fn seen(access: &Access, data_dir: &Path, branch: &str) -> Result<(), Refusal> {
+fn seen<const CODES: u16>(access: &Access, data_dir: &Path, branch: &str) -> Result<(), Refusal<CODES>> {
     let missing = || Refusal::not_found(format!("there is no branch {branch}"));
     let repo = repo_at(data_dir)?;
     if !git::branch_exists(&repo, branch)? {
@@ -339,7 +344,12 @@ fn seen(access: &Access, data_dir: &Path, branch: &str) -> Result<(), Refusal> {
 
 /// [`lacking_in_change`], answered: a refusal when something is lacking, a failed mutation when the change could
 /// not be read.
-fn refused_in_change(access: &Access, data_dir: &Path, branch: &str, level: Level) -> Result<(), Refusal> {
+fn refused_in_change<const CODES: u16>(
+    access: &Access,
+    data_dir: &Path,
+    branch: &str,
+    level: Level,
+) -> Result<(), Refusal<CODES>> {
     match lacking_in_change(access, data_dir, branch, level)? {
         None => Ok(()),
         Some(why) => Err(forbidden(&why)),
@@ -348,7 +358,12 @@ fn refused_in_change(access: &Access, data_dir: &Path, branch: &str, level: Leve
 
 /// What stops `access` acting on `branch`'s change at `level`: [`seen`] first, answered as a branch that is not
 /// there, then [`refused_in_change`]. Acting on a change needs `level` in all of it, as approving one does.
-pub(crate) fn refused_to_change(access: &Access, data_dir: &Path, branch: &str, level: Level) -> Result<(), Refusal> {
+pub(crate) fn refused_to_change<const CODES: u16>(
+    access: &Access,
+    data_dir: &Path,
+    branch: &str,
+    level: Level,
+) -> Result<(), Refusal<CODES>> {
     seen(access, data_dir, branch)?;
     refused_in_change(access, data_dir, branch, level)
 }
@@ -447,7 +462,7 @@ pub struct Branches {
 async fn list_branches(
     axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     Extension(access): Extension<Access>,
-) -> Result<Envelope<Branches>, Refusal> {
+) -> Result<Envelope<Branches>, Refusal<{ codes([]) }>> {
     let failures = state.remote.push_failures();
     let listed = blocking(move || {
         let repo = repo()?;
@@ -500,7 +515,7 @@ async fn list_branches(
             });
         }
         branches.sort_by_key(|b| std::cmp::Reverse(b.last_save));
-        Ok::<_, Refusal>(Branches {
+        Ok::<_, Refusal<_>>(Branches {
             branches,
             remote,
             approve_pushes,
@@ -532,7 +547,7 @@ async fn branch_diff(
     Extension(access): Extension<Access>,
     AxPath(name): AxPath<String>,
     Query(q): Query<PathQuery>,
-) -> Result<Envelope<Diff>, Refusal> {
+) -> Result<Envelope<Diff>, Refusal<{ codes([404]) }>> {
     let answered = blocking(move || {
         seen(&access, &leader_data_dir(), &name)?;
         let repo = repo()?;
@@ -541,7 +556,7 @@ async fn branch_diff(
             .filter(|c| q.path.as_deref().is_none_or(|p| p == c.path))
             .collect();
         let diff = git::diff_unified(&repo, &name, q.path.as_deref())?;
-        Ok::<_, Refusal>(Diff { files, diff })
+        Ok::<_, Refusal<_>>(Diff { files, diff })
     })
     .await;
     answered.map(Envelope::ok)
@@ -577,7 +592,7 @@ pub struct SchemaFindings {
 async fn schema_findings(
     Extension(access): Extension<Access>,
     AxPath(name): AxPath<String>,
-) -> Result<Envelope<SchemaFindings>, Refusal> {
+) -> Result<Envelope<SchemaFindings>, Refusal<{ codes([404]) }>> {
     let answered = blocking(move || {
         let data_dir = leader_data_dir();
         seen(&access, &data_dir, &name)?;
@@ -587,7 +602,7 @@ async fn schema_findings(
     answered.map(Envelope::ok)
 }
 
-fn branch_findings(data_dir: &Path, name: &str) -> Result<SchemaFindings, Refusal> {
+fn branch_findings<const CODES: u16>(data_dir: &Path, name: &str) -> Result<SchemaFindings, Refusal<CODES>> {
     let repo = repo_at(data_dir)?;
     let base = git::branch_base(&repo, name)?;
     let mut findings = Vec::new();
@@ -684,7 +699,7 @@ async fn create_branch(
     axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     Extension(actor): Extension<Actor>,
     Json(req): Json<CreateBranchRequest>,
-) -> Result<Envelope<BranchMutation>, Refusal> {
+) -> Result<Envelope<BranchMutation>, Refusal<{ codes([409]) }>> {
     let event = accounts::event_for(&actor, "branch-create", &req.name, "ok");
     let create = blocking(move || git::create_branch(&leader_data_dir(), &req.name).map_err(Refusal::from));
     let created = accounts::audited(state.store.clone(), create, move |_| Some(event)).await;
@@ -700,7 +715,7 @@ async fn delete_branch(
     Extension(access): Extension<Access>,
     Extension(actor): Extension<Actor>,
     AxPath(name): AxPath<String>,
-) -> Result<Envelope<BranchMutation>, Refusal> {
+) -> Result<Envelope<BranchMutation>, Refusal<{ codes([403, 404, 422]) }>> {
     let event = accounts::event_for(&actor, "branch-delete", &name, "ok");
     let delete = blocking(move || {
         refused_to_change(&access, &leader_data_dir(), &name, Level::Editor)?;
@@ -744,7 +759,7 @@ async fn open_change(
     Extension(access): Extension<Access>,
     AxPath(branch): AxPath<String>,
     Json(req): Json<OpenChangeRequest>,
-) -> Result<Envelope<BranchMutation>, Refusal> {
+) -> Result<Envelope<BranchMutation>, Refusal<{ codes([403, 404, 409]) }>> {
     blocking(move || {
         refused_to_change(&access, &leader_data_dir(), &branch, Level::Editor)?;
         // No write lock: a marker is a commit on `refs/smeltr/changes/<branch>`, which nothing checks out and no
@@ -767,7 +782,7 @@ async fn close_change(
     Extension(access): Extension<Access>,
     AxPath(branch): AxPath<String>,
     body: Option<Json<CloseChangeRequest>>,
-) -> Result<Envelope<BranchMutation>, Refusal> {
+) -> Result<Envelope<BranchMutation>, Refusal<{ codes([400, 403, 404, 422]) }>> {
     let reason = body.map(|Json(b)| b.reason).unwrap_or_default();
     blocking(move || {
         refused_to_change(&access, &leader_data_dir(), &branch, Level::Editor)?;
@@ -785,7 +800,7 @@ async fn retitle_change(
     Extension(access): Extension<Access>,
     AxPath(branch): AxPath<String>,
     Json(req): Json<RetitleChangeRequest>,
-) -> Result<Envelope<BranchMutation>, Refusal> {
+) -> Result<Envelope<BranchMutation>, Refusal<{ codes([403, 404]) }>> {
     blocking(move || {
         refused_to_change(&access, &leader_data_dir(), &branch, Level::Editor)?;
         // No write lock, for the reason `open_change` gives.
@@ -974,11 +989,11 @@ pub struct Timeline {
 async fn change_timeline(
     Extension(access): Extension<Access>,
     AxPath(branch): AxPath<String>,
-) -> Result<Envelope<Timeline>, Refusal> {
+) -> Result<Envelope<Timeline>, Refusal<{ codes([404]) }>> {
     let answered = blocking(move || {
         seen(&access, &leader_data_dir(), &branch)?;
         let events = git::change_timeline(&repo()?, &branch)?;
-        Ok::<_, Refusal>(Timeline {
+        Ok::<_, Refusal<_>>(Timeline {
             events: events.into_iter().map(TimelineEventOut::from).collect(),
         })
     })
@@ -992,7 +1007,7 @@ async fn comment_on_change(
     Extension(access): Extension<Access>,
     AxPath(branch): AxPath<String>,
     Json(req): Json<CommentRequest>,
-) -> Result<Envelope<BranchMutation>, Refusal> {
+) -> Result<Envelope<BranchMutation>, Refusal<{ codes([404]) }>> {
     blocking(move || {
         seen(&access, &leader_data_dir(), &branch)?;
         // No write lock, for the reason `open_change` gives.
@@ -1017,7 +1032,7 @@ async fn resolve_thread(
     Extension(access): Extension<Access>,
     AxPath((branch, root)): AxPath<(String, String)>,
     Json(req): Json<ThreadRequest>,
-) -> Result<Envelope<BranchMutation>, Refusal> {
+) -> Result<Envelope<BranchMutation>, Refusal<{ codes([404]) }>> {
     blocking(move || {
         seen(&access, &leader_data_dir(), &branch)?;
         // No write lock, for the reason `open_change` gives.
@@ -1050,7 +1065,7 @@ async fn review_change(
     Extension(access): Extension<Access>,
     AxPath(branch): AxPath<String>,
     Json(req): Json<ReviewRequest>,
-) -> Result<Envelope<BranchMutation>, Refusal> {
+) -> Result<Envelope<BranchMutation>, Refusal<{ codes([403, 404]) }>> {
     blocking(move || {
         refused_to_change(&access, &leader_data_dir(), &branch, Level::Deployer)?;
         // No write lock, for the reason `open_change` gives.
@@ -1082,7 +1097,7 @@ async fn deploy_change(
     Extension(access): Extension<Access>,
     AxPath(branch): AxPath<String>,
     body: Option<Json<DeployChangeRequest>>,
-) -> Result<Envelope<BranchMutation>, Refusal> {
+) -> Result<Envelope<BranchMutation>, Refusal<{ codes([400, 403, 404, 409, 422]) }>> {
     let confirm = body.is_some_and(|Json(b)| b.confirm);
     // Held until the deploy is done, so a remote saved meanwhile waits for it rather than following over it.
     let syncing = state.remote.clone();
@@ -1109,7 +1124,7 @@ async fn deploy_change(
 
 /// The tip `branch` is at, once `access` is judged to hold deployer in all of the change it carries there: what a
 /// deploy then squashes, and nothing a save lands meanwhile.
-fn judged_tip(access: &Access, data_dir: &Path, branch: &str) -> Result<String, Refusal> {
+fn judged_tip<const CODES: u16>(access: &Access, data_dir: &Path, branch: &str) -> Result<String, Refusal<CODES>> {
     seen(access, data_dir, branch)?;
     let repo = repo_at(data_dir)?;
     // `seen` found it, so a branch gone by here went in between, and answers as it would have then.
@@ -1138,7 +1153,7 @@ async fn bring_current(
     Extension(access): Extension<Access>,
     AxPath(branch): AxPath<String>,
     Json(request): Json<BringCurrentRequest>,
-) -> Result<Envelope<BranchMutation>, Refusal> {
+) -> Result<Envelope<BranchMutation>, Refusal<{ codes([403, 404]) }>> {
     blocking(move || {
         refused_to_change(&access, &leader_data_dir(), &branch, Level::Editor)?;
         brought_current(&leader_data_dir(), &branch, &actor, request.choices.as_ref())
@@ -1146,12 +1161,12 @@ async fn bring_current(
     .await
 }
 
-fn brought_current(
+fn brought_current<const CODES: u16>(
     data_dir: &Path,
     branch: &str,
     actor: &Actor,
     choices: Option<&git::Choices>,
-) -> Result<Envelope<BranchMutation>, Refusal> {
+) -> Result<Envelope<BranchMutation>, Refusal<CODES>> {
     match git::bring_current(data_dir, branch, actor, choices)? {
         git::BringCurrent::Done(brought) => Ok(BranchMutation::done_with(brought.commit, brought.problem)),
         // The conflicts are the whole answer: there is no message to put beside them.
@@ -1229,7 +1244,7 @@ pub struct HeldOut {
 async fn history(
     Extension(access): Extension<Access>,
     Query(q): Query<HistoryQuery>,
-) -> Result<Envelope<History>, Refusal> {
+) -> Result<Envelope<History>, Refusal<{ codes([]) }>> {
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
     let answered = blocking(move || {
         let repo = repo()?;
@@ -1242,7 +1257,7 @@ async fn history(
             since: h.since,
             rolled_back: h.rolled_back,
         });
-        Ok::<_, Refusal>(History {
+        Ok::<_, Refusal<_>>(History {
             deployed: git::deployed(&repo),
             held,
             commits: commits
@@ -1296,7 +1311,7 @@ async fn deploy_commit(
     Extension(actor): Extension<Actor>,
     Extension(access): Extension<Access>,
     Json(req): Json<DeployCommitRequest>,
-) -> Result<Envelope<BranchMutation>, Refusal> {
+) -> Result<Envelope<BranchMutation>, Refusal<{ codes([403, 404]) }>> {
     // After an Approve in flight, which moves the fleet once the host has taken it and must find it where it was.
     let _turn = state.remote.turn.lock().await;
     blocking(move || {
@@ -1319,7 +1334,11 @@ async fn deploy_commit(
 /// `commit` at once, but only an area whose files differ between what the fleet runs and `commit` changes, so it
 /// needs deployer in each such area, as approving a change does. A group only `commit` holds differs, since
 /// deploying starts it again. With nothing deployed yet, every area `commit` holds differs.
-fn lacking_for_fleet(access: &Access, data_dir: &Path, commit: &str) -> Result<Option<String>, Refusal> {
+fn lacking_for_fleet<const CODES: u16>(
+    access: &Access,
+    data_dir: &Path,
+    commit: &str,
+) -> Result<Option<String>, Refusal<CODES>> {
     if access.is_administrator() {
         return Ok(None);
     }
@@ -1364,7 +1383,7 @@ fn deploy_question(commit: &str, problems: Vec<git::DeployProblem>) -> Option<En
 async fn commit_diff(
     Extension(access): Extension<Access>,
     Query(q): Query<RangeQuery>,
-) -> Result<Envelope<Diff>, Refusal> {
+) -> Result<Envelope<Diff>, Refusal<{ codes([403, 404]) }>> {
     let answered = blocking(move || {
         let repo = repo()?;
         let files = git::changed_between(&repo, &q.from, &q.to)?;

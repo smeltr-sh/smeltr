@@ -3,7 +3,7 @@
 use crate::core::time::{millis, now_millis};
 use crate::leader::api::gate::{self, store_unavailable_because};
 use crate::leader::api::route_list::{Methods, Routes, Shaped, Shapes, Types};
-use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::envelope::{Envelope, Refusal, codes};
 use crate::leader::registry::ThreadHealth;
 use crate::leader::store::StoreError;
 use crate::leader::{AppState, MAX_WINDOW_MINUTES, access, blocking, deployed_configs};
@@ -95,7 +95,7 @@ pub(crate) struct Health {
 
 /// `GET /api/health`: whether this leader is up and reads its store, for a load balancer or a Kubernetes probe. Anyone
 /// may ask.
-async fn health(State(auth): State<gate::Auth>) -> Result<Envelope<Health>, Refusal> {
+async fn health(State(auth): State<gate::Auth>) -> Result<Envelope<Health>, Refusal<{ codes([]) }>> {
     match run_store(auth.store, |s| s.any_user_exists()).await {
         Ok(_) => Ok(Envelope::ok(Health {
             version: crate::version::RELEASE.unwrap_or(crate::version::VERSION),
@@ -153,7 +153,7 @@ async fn list_warnings(
     State(state): State<AppState>,
     axum::Extension(access): axum::Extension<access::Access>,
     Query(query): Query<WarningsQuery>,
-) -> Result<Envelope<WarningList>, Refusal> {
+) -> Result<Envelope<WarningList>, Refusal<{ codes([]) }>> {
     let all = match query.info {
         true => warnings::catalog(&state).await,
         false => warnings::warnings_snapshot(&state).await,
@@ -169,7 +169,7 @@ async fn list_warnings(
 async fn warning_metrics(
     State(state): State<AppState>,
     Extension(access): Extension<access::Access>,
-) -> Result<Exposition, Refusal> {
+) -> Result<Exposition, Refusal<{ codes([]) }>> {
     let all = warnings::catalog(&state).await;
     let all = all.map_err(|e| Refusal::internal(e.to_string()))?;
     let visible: Vec<_> = all.into_iter().filter(|w| w.visible_to(&access)).collect();
@@ -289,7 +289,7 @@ async fn get_streams(
     State(state): State<AppState>,
     axum::Extension(access): axum::Extension<access::Access>,
     Query(query): Query<StreamsQuery>,
-) -> Result<Envelope<StreamsResponse>, Refusal> {
+) -> Result<Envelope<StreamsResponse>, Refusal<{ codes([]) }>> {
     let since_ms = now_millis() - query.window_minutes.clamp(1, MAX_WINDOW_MINUTES) * 60_000;
     let registry = state.registry.clone();
     let data_dir = state.data_dir.clone();
@@ -398,7 +398,7 @@ async fn worker_list(state: &AppState, access: &access::Access) -> Result<Worker
 async fn list_workers(
     State(state): State<AppState>,
     Extension(access): Extension<access::Access>,
-) -> Result<Envelope<WorkerList>, Refusal> {
+) -> Result<Envelope<WorkerList>, Refusal<{ codes([]) }>> {
     worker_list(&state, &access)
         .await
         .map(Envelope::ok)

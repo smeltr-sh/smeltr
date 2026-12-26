@@ -61,7 +61,7 @@ impl Need {
 }
 
 /// A need the caller does not meet, as the 403 a route answers.
-impl From<Need> for Refusal {
+impl<const CODES: u16> From<Need> for Refusal<CODES> {
     fn from(need: Need) -> Self {
         Refusal::forbidden(need.refusal())
     }

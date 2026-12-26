@@ -8,10 +8,9 @@
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
 
 use crate::core::time::now_millis;
-use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::envelope::{At, Envelope, Refusal, codes};
 use crate::leader::store::{Actor, ApiKeyRecord, NewApiKey, NewKeyAccount};
 use crate::leader::{accounts, auth as tokens};
 
@@ -92,12 +91,12 @@ impl From<ApiKeyRecord> for KeyDto {
 }
 
 /// An enabled key account with no key yet, as the roster shows it.
-pub async fn create_key_account(
+pub async fn create_key_account<const CODES: u16>(
     auth: &Auth,
     actor: &Actor,
     display_name: &str,
     roles: Vec<String>,
-) -> Result<AccountDto, Refusal> {
+) -> Result<AccountDto, Refusal<CODES>> {
     let name = self::display_name(display_name).map_err(Refusal::invalid)?;
     let roles = known_roles(auth, roles).await?;
     let id = accounts::generate_user_id();
@@ -139,7 +138,7 @@ async fn create_key(
     actor: axum::Extension<Actor>,
     Path(id): Path<String>,
     Json(request): Json<CreateKeyRequest>,
-) -> Result<Envelope<CreatedKeyDto>, Refusal> {
+) -> Result<At<201, Envelope<CreatedKeyDto>>, Refusal<{ codes([404, 409, 422]) }>> {
     let label = label(&request.label).map_err(Refusal::invalid)?;
     if request.expires_in_days == Some(0) {
         return Err(Refusal::invalid("a key expires in one day or more, or never"));
@@ -180,7 +179,7 @@ async fn create_key(
         accounts::record_async(auth.store.clone(), &actor, "key-create", &id, "refused").await;
     }
     outcome?;
-    Ok(Envelope::with(created, StatusCode::CREATED, vec![]))
+    Ok(At(Envelope::ok(created)))
 }
 
 /// `DELETE /api/accounts/{id}/keys/{key}`: the key stops letting anyone in from the next request.
@@ -188,7 +187,7 @@ async fn revoke_key(
     State(auth): State<Auth>,
     actor: axum::Extension<Actor>,
     Path((id, key_id)): Path<(String, String)>,
-) -> Result<Envelope, Refusal> {
+) -> Result<Envelope, Refusal<{ codes([404]) }>> {
     let event = accounts::event_for(&actor, "key-revoke", &key_id, "ok");
     let store = auth.store.clone();
     let revoked = key_id.clone();

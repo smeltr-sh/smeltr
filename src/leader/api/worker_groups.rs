@@ -23,7 +23,7 @@ use crate::leader::store::Actor;
 use crate::leader::{AppState, blocking, git, tree};
 use crate::startup_config::leader_data_dir;
 
-use crate::leader::envelope::{Empty, Envelope, Refusal};
+use crate::leader::envelope::{Empty, Envelope, Refusal, codes};
 
 use crate::leader::api::config::{BaseCommit, BranchQuery, Save, UNNAMED_BRANCH, Writing};
 
@@ -160,7 +160,7 @@ fn next_hue(taken: &[u16]) -> u16 {
 
 /// The commit `branch` reads from: its own tip, or `main`'s head when the branch does not exist yet. Shared by
 /// `list_groups_in` and the commit the listing hands back for a later write to base itself on.
-fn resolve_branch_commit(repo: &Path, branch: &str) -> Result<String, Refusal> {
+fn resolve_branch_commit<const CODES: u16>(repo: &Path, branch: &str) -> Result<String, Refusal<CODES>> {
     if git::branch_exists(repo, branch)? {
         git::branch_tip(repo, branch).ok_or_else(|| Refusal::not_found(format!("Branch {branch:?} does not exist")))
     } else {
@@ -186,11 +186,11 @@ fn list_groups_in(
 
 /// The groups `q` asks for, and the commit they were read at: the deployed commit's, or the branch's. With nothing
 /// deployed, the fleet runs no group.
-fn listed(
+fn listed<const CODES: u16>(
     repo: &Path,
     q: &WorkerGroupQuery,
     store: &crate::leader::store::Store,
-) -> Result<(Vec<WorkerGroupOut>, Option<String>), Refusal> {
+) -> Result<(Vec<WorkerGroupOut>, Option<String>), Refusal<CODES>> {
     let deployed = git::deployed(repo);
     let commit = if q.deployed {
         deployed.clone()
@@ -253,7 +253,7 @@ async fn list_worker_groups(
     axum::extract::State(state): axum::extract::State<AppState>,
     Extension(access): Extension<Access>,
     Query(q): Query<WorkerGroupQuery>,
-) -> Result<Envelope<WorkerGroups>, Refusal> {
+) -> Result<Envelope<WorkerGroups>, Refusal<{ codes([404]) }>> {
     let store = state.store.clone();
     let (groups, commit, shared_hue) = blocking(move || {
         let repo = repo_at(&leader_data_dir()).map_err(Refusal::internal)?;
@@ -264,7 +264,7 @@ async fn list_worker_groups(
             .group_hues()
             .ok()
             .and_then(|m| m.get(config_file::SHARED_DIR).copied());
-        Ok::<_, Refusal>((groups, commit, shared_hue))
+        Ok::<_, Refusal<_>>((groups, commit, shared_hue))
     })
     .await?;
     Ok(Envelope::ok(WorkerGroups {
@@ -369,14 +369,14 @@ pub fn seed_shared_hue(store: &crate::leader::store::Store) -> Result<bool, Stri
 /// Writes `groups/<id>/system.json` on `branch` -- the group's manifest, carrying its display name. Refused if the
 /// group already exists: an id is taken the moment its subtree holds a file, on `main` or on this branch, same as
 /// any other create-once resource.
-fn create_group_in(
+fn create_group_in<const CODES: u16>(
     data_dir: &Path,
     branch: &str,
     base: Option<&str>,
     req: CreateWorkerGroupRequest,
     store: &crate::leader::store::Store,
     author: &Actor,
-) -> Result<Envelope<Save>, Refusal> {
+) -> Result<Envelope<Save>, Refusal<CODES>> {
     // Read before the write: a hue is picked against the groups that already exist, so a new one is distinct from
     // every one of them rather than distinct from a guess.
     let taken: Vec<u16> = store
@@ -429,14 +429,14 @@ pub(crate) struct UpdateWorkerGroupRequest {
 /// Refused when there is no group to edit: creating one is `create_group_in`'s job, and an id that is taken and an
 /// id that is free need different answers. A group whose subtree holds no manifest gets one. The manifest is read and amended rather than rebuilt, so a
 /// field this form does not carry -- `unprocessable` -- survives an edit it had nothing to do with.
-fn update_group_in(
+fn update_group_in<const CODES: u16>(
     data_dir: &Path,
     branch: &str,
     base: Option<&str>,
     id: &str,
     req: UpdateWorkerGroupRequest,
     author: &Actor,
-) -> Result<Envelope<Save>, Refusal> {
+) -> Result<Envelope<Save>, Refusal<CODES>> {
     if !config_file::is_safe_group_name(&req.name) {
         return Err(Refusal::invalid(config_file::unsafe_group_name(&req.name)));
     }
@@ -476,13 +476,13 @@ fn update_group_in(
 /// brings the group back. It does not touch workers. Once it deploys, one still heartbeating under `id` has nothing
 /// to run, so it stops every pipeline and idles under a `groupNotDeployed` warning until someone moves it to another
 /// group or shuts it down (docs/status.md, "Deleting a group does not look at its workers").
-fn delete_group_in(
+fn delete_group_in<const CODES: u16>(
     data_dir: &Path,
     branch: &str,
     base: Option<&str>,
     id: &str,
     author: &Actor,
-) -> Result<Envelope<Save>, Refusal> {
+) -> Result<Envelope<Save>, Refusal<CODES>> {
     // `Writing::open_in` accepts any scope a config write may target, `shared` included -- it is not itself a
     // group, so `id` is checked against the narrower rule before anything opens, the same rule a group's own
     // subtree path is built from.
@@ -499,7 +499,7 @@ async fn delete_worker_group(
     axum::extract::Path(id): axum::extract::Path<String>,
     Query(q): Query<BranchQuery>,
     BaseCommit(base): BaseCommit,
-) -> Result<Envelope<Save>, Refusal> {
+) -> Result<Envelope<Save>, Refusal<{ codes([404, 409, 422]) }>> {
     let branch = q.name().to_string();
     blocking(move || delete_group_in(&leader_data_dir(), &branch, base.as_deref(), &id, &actor)).await
 }
@@ -514,7 +514,7 @@ pub(crate) struct SetGroupHueRequest {
 }
 
 /// Refuses a hue outside 0 to 359, the degrees of the color wheel.
-fn on_the_wheel(hue: i64) -> Result<u16, Refusal> {
+fn on_the_wheel<const CODES: u16>(hue: i64) -> Result<u16, Refusal<CODES>> {
     match u16::try_from(hue) {
         Ok(hue @ 0..360) => Ok(hue),
         _ => Err(Refusal::invalid(format!("hue is {hue}; send a number from 0 to 359"))),
@@ -523,7 +523,7 @@ fn on_the_wheel(hue: i64) -> Result<u16, Refusal> {
 
 /// Refuses an id that is neither `shared` nor a worker group on any branch. Any branch counts, because a group takes its
 /// color before it is deployed.
-fn takes_a_color(data_dir: &Path, id: &str) -> Result<(), Refusal> {
+fn takes_a_color<const CODES: u16>(data_dir: &Path, id: &str) -> Result<(), Refusal<CODES>> {
     let repo = git::repo_path(data_dir);
     let mut groups = vec![config_file::SHARED_DIR.to_string()];
     for tip in git::branch_tips(&repo)?.values() {
@@ -543,10 +543,10 @@ async fn set_group_hue(
     Extension(actor): Extension<Actor>,
     axum::extract::Path(id): axum::extract::Path<String>,
     Json(req): Json<SetGroupHueRequest>,
-) -> Result<Envelope, Refusal> {
+) -> Result<Envelope, Refusal<{ codes([404, 422]) }>> {
     let store = state.store.clone();
     let event = crate::leader::accounts::event_for(&actor, "group-hue", &format!("{id}: {}", req.hue), "ok");
-    let set = blocking(move || -> Result<(), Refusal> {
+    let set = blocking(move || -> Result<(), Refusal<_>> {
         takes_a_color(&leader_data_dir(), &id)?;
         Ok(store.set_group_hue(&id, on_the_wheel(req.hue)?, Some(&event))?)
     });
@@ -559,7 +559,7 @@ async fn update_worker_group(
     Query(q): Query<BranchQuery>,
     BaseCommit(base): BaseCommit,
     Json(req): Json<UpdateWorkerGroupRequest>,
-) -> Result<Envelope<Save>, Refusal> {
+) -> Result<Envelope<Save>, Refusal<{ codes([404, 409, 422]) }>> {
     let branch = q.name().to_string();
     blocking(move || update_group_in(&leader_data_dir(), &branch, base.as_deref(), &id, req, &actor)).await
 }
@@ -570,7 +570,7 @@ async fn create_worker_group(
     Query(q): Query<BranchQuery>,
     BaseCommit(base): BaseCommit,
     Json(req): Json<CreateWorkerGroupRequest>,
-) -> Result<Envelope<Save>, Refusal> {
+) -> Result<Envelope<Save>, Refusal<{ codes([409, 422]) }>> {
     let branch = q.name().to_string();
     let store = state.store.clone();
     blocking(move || {

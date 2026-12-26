@@ -6,7 +6,7 @@ use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::enrollment_codes::{
     DEFAULT_LIFETIME_HOURS, DEFAULT_USES, ENROLLMENT_RETRIED, NamesAuthority, Presenting, Standing, authority_of,
 };
-use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::envelope::{Envelope, Refusal, codes};
 use crate::leader::relog;
 use crate::leader::secrets::Secret;
 use crate::leader::store::{Actor, EnrollmentCodeRecord, NewEnrollmentCode, Spend, WorkerKind};
@@ -88,7 +88,7 @@ async fn mint(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Json(request): Json<MintRequest>,
-) -> Result<Envelope<Minted>, Refusal> {
+) -> Result<Envelope<Minted>, Refusal<{ codes([409, 422]) }>> {
     let actor = actor.map(|a| a.0).unwrap_or_else(Actor::system);
     let kind = request.kind.unwrap_or(WorkerKind::Permanent);
     let (max_uses, lifetime_hours) = match kind {
@@ -231,7 +231,7 @@ pub(crate) struct EnrollmentCodes {
 }
 
 /// `GET /api/enrollment-codes`: what is outstanding, and what brought a worker in.
-async fn list(State(state): State<AppState>) -> Result<Envelope<EnrollmentCodes>, Refusal> {
+async fn list(State(state): State<AppState>) -> Result<Envelope<EnrollmentCodes>, Refusal<{ codes([]) }>> {
     let presenting = Presenting::read(&tls::dir_of(&state.data_dir));
     let now_ms = now_millis();
     // An empty list reads as "nothing outstanding", which is the one answer a leader that cannot read its own enrollment
@@ -283,7 +283,7 @@ async fn withdraw(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Path(id): Path<String>,
-) -> Result<Envelope, Refusal> {
+) -> Result<Envelope, Refusal<{ codes([404]) }>> {
     let actor = actor.map(|a| a.0).unwrap_or_else(Actor::system);
     let event = crate::leader::accounts::event_for(&actor, "enrollment-code-withdrawn", &id, "ok");
     // One transaction, like minting: an enrollment code that is gone with nobody recorded as having withdrawn it is the

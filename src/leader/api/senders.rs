@@ -3,7 +3,7 @@
 use crate::core::time::now_millis;
 use crate::leader::AppState;
 use crate::leader::api::route_list::{Methods, Routes};
-use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::envelope::{Envelope, Refusal, codes};
 use crate::leader::marks::Marks;
 use crate::leader::senders::{Now, SourceSenders};
 use crate::leader::throughput::{self};
@@ -28,7 +28,7 @@ pub(crate) fn routes() -> Routes<AppState> {
 async fn get(
     State(state): State<AppState>,
     Path((group, source)): Path<(String, String)>,
-) -> Result<Envelope<SourceSenders>, Refusal> {
+) -> Result<Envelope<SourceSenders>, Refusal<{ codes([]) }>> {
     let now_ms = now_millis();
     let interval = crate::startup_config::leader_heartbeat_interval();
     let readings = throughput::readings(&state, now_ms, interval, false).await;

@@ -113,11 +113,11 @@ pub(crate) fn resolve_group_at(
 }
 
 /// Like [`resolve_group_at`], but nothing for a group that `rev` does not have.
-pub(crate) fn known_group_at(
+pub(crate) fn known_group_at<const CODES: u16>(
     repo: &Path,
     rev: &str,
     group_id: &str,
-) -> Result<Option<crate::config_file::LoadedSystem>, Refusal> {
+) -> Result<Option<crate::config_file::LoadedSystem>, Refusal<CODES>> {
     if !has_group(repo, rev, group_id)? {
         return Ok(None);
     }

@@ -1,7 +1,7 @@
 //! Whether a newer release is out, and whether the leader checks for one.
 
 use crate::leader::api::route_list::{Methods, Routes};
-use crate::leader::envelope::{Envelope, Refusal, Settings};
+use crate::leader::envelope::{Envelope, Refusal, Settings, codes};
 use crate::leader::store::{Actor, StoredSettings};
 use crate::leader::updates::{Checking, TIMEOUT, checking};
 use crate::leader::{AppState, run_store};
@@ -42,8 +42,8 @@ pub(crate) fn routes() -> Routes<AppState> {
 }
 
 /// `GET /api/settings/updates`.
-async fn get_settings(State(state): State<AppState>) -> Result<Envelope<Settings<Checking>>, Refusal> {
-    Ok(Envelope::settings(run_store(state.store, Checking::read).await?, None))
+async fn get_settings(State(state): State<AppState>) -> Result<Envelope<Settings<Checking>>, Refusal<{ codes([]) }>> {
+    Ok(Envelope::settings(run_store(state.store, Checking::read).await?))
 }
 
 /// `PUT /api/settings/updates`. Recorded with who set it, in the transaction that sets it; the timer checks at once
@@ -52,7 +52,7 @@ async fn put_settings(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Json(request): Json<Checking>,
-) -> Result<Envelope<Settings<Checking>>, Refusal> {
+) -> Result<Envelope<Settings<Checking>>, Refusal<{ codes([]) }>> {
     let actor = actor.map(|a| a.0).unwrap_or_else(Actor::system);
     let said = if request.check { "on" } else { "off" };
     let event = crate::leader::accounts::event_for(&actor, "update-settings-change", said, "ok");
@@ -62,7 +62,7 @@ async fn put_settings(
     })
     .await;
     state.updates.wake.notify_one();
-    Ok(Envelope::settings(written?, None))
+    Ok(Envelope::settings(written?))
 }
 
 /// `POST /api/settings/updates/check`: wake the timer to check now, and answer once that check is recorded. If a
@@ -70,7 +70,7 @@ async fn put_settings(
 async fn post_check(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
-) -> Result<Envelope<Settings<Checking>>, Refusal> {
+) -> Result<Envelope<Settings<Checking>>, Refusal<{ codes([409]) }>> {
     if crate::version::RELEASE.is_none() {
         return Err(Refusal::conflict(
             "this build is not a release, so it never checks for one",
@@ -86,5 +86,5 @@ async fn post_check(
     // A check that finds nothing new changes no setting, so who asked for it is recorded here.
     let actor = actor.map_or_else(Actor::system, |a| a.0);
     crate::leader::accounts::record_async(state.store.clone(), &actor, "update-check", "", "ok").await;
-    get_settings(State(state)).await
+    Ok(Envelope::settings(run_store(state.store, Checking::read).await?))
 }

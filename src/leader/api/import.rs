@@ -15,7 +15,7 @@ use crate::config_file::{
     describe, read_sample, read_test,
 };
 use crate::leader::api::route_list::{Methods, Routes, Shaped, Shapes, Types};
-use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::envelope::{Envelope, Refusal, codes};
 use crate::leader::store::Actor;
 use crate::leader::tree::TreeFiles;
 use crate::leader::{AppState, blocking};
@@ -120,6 +120,8 @@ impl<S: Send + Sync> FromRequest<S> for Answered {
 }
 
 impl Shaped for Answered {
+    const REFUSES: u16 = Multipart::REFUSES;
+
     fn shape(types: &mut Types, shapes: &mut Shapes) {
         Multipart::shape(types, shapes);
         if let Some(parts) = &mut shapes.upload {
@@ -136,7 +138,7 @@ async fn import(
     actor: Extension<Actor>,
     at: Addressed,
     Answered(multipart): Answered,
-) -> Result<Envelope<Import>, Refusal> {
+) -> Result<Envelope<Import>, Refusal<{ codes([400, 404, 409, 422]) }>> {
     received(state, actor, at, multipart, Go::Write).await
 }
 
@@ -147,17 +149,17 @@ async fn preview_import(
     actor: Extension<Actor>,
     at: Addressed,
     multipart: Multipart,
-) -> Result<Envelope<Import>, Refusal> {
+) -> Result<Envelope<Import>, Refusal<{ codes([400, 404, 409, 422]) }>> {
     received(state, actor, at, multipart, Go::List).await
 }
 
-async fn received(
+async fn received<const CODES: u16>(
     State(state): State<crate::leader::AppState>,
     Extension(actor): Extension<Actor>,
     at: Addressed,
     mut multipart: Multipart,
     go: Go,
-) -> Result<Envelope<Import>, Refusal> {
+) -> Result<Envelope<Import>, Refusal<CODES>> {
     // Opened first: the zip is unpacked beside the repository, which a first save creates.
     let writing = blocking(move || at.open()).await?;
     let not_received = |e: std::io::Error| Refusal::internal(format!("couldn't receive the export: {e}"));
@@ -218,13 +220,13 @@ async fn received(
 
 /// The export unpacked under `unpacking`, compared with what `writing`'s area holds, and saved when `answers` cover
 /// everything that needs one. Blocking.
-fn imported(
+fn imported<const CODES: u16>(
     mut writing: Writing,
     unpacking: &Unpacking,
     answers: Option<Answers>,
     secrets_here: &[crate::leader::store::SecretRecord],
     author: &Actor,
-) -> Result<Envelope<Import>, Refusal> {
+) -> Result<Envelope<Import>, Refusal<CODES>> {
     let objects = unpacking.unpack().and_then(|()| unpacking.objects())?;
     let (here, in_shared) = here(&writing, &objects)?;
     let listed = || {
@@ -348,10 +350,10 @@ fn matched(record: &crate::leader::store::SecretRecord) -> SecretRefDto {
     }
 }
 
-fn file_edit(
+fn file_edit<const CODES: u16>(
     path: Result<String, config_file::BundleError>,
     bytes: Vec<u8>,
-) -> Result<crate::leader::git::FileEdit, Refusal> {
+) -> Result<crate::leader::git::FileEdit, Refusal<CODES>> {
     let path = path.map_err(|e| Refusal::invalid(e.to_string()))?;
     Ok(crate::leader::git::FileEdit {
         path,
@@ -380,11 +382,11 @@ pub(crate) fn upsert(file: &mut FileConfig, written: FileConfig) {
 
 /// Puts `table`'s file from the export into the store and points `table` at it, answering the pointer to commit.
 /// An inline table, or one whose file is not uploaded yet, has none.
-fn stored(
+fn stored<const CODES: u16>(
     writing: &Writing,
     unpacking: &Unpacking,
     table: &mut config_file::LookupTableDto,
-) -> Result<Option<crate::leader::git::FileEdit>, Refusal> {
+) -> Result<Option<crate::leader::git::FileEdit>, Refusal<CODES>> {
     let (path, delimiter) = match &mut table.source {
         LookupSourceDto::Csv {
             path: Some(path),
@@ -426,7 +428,10 @@ fn strip_content_prefix(name: &str) -> &str {
 /// What `writing`'s area holds of the kinds `imported` holds: what the group runs, `shared/` merged with its own, and
 /// the samples and tests of the ids the import holds. With it, what of that `shared/` holds, when the area is a group:
 /// an import into the group can keep those or rename beside them, but not replace them.
-pub(crate) fn here(writing: &Writing, imported: &Objects) -> Result<(Objects, BTreeSet<(Part, String)>), Refusal> {
+pub(crate) fn here<const CODES: u16>(
+    writing: &Writing,
+    imported: &Objects,
+) -> Result<(Objects, BTreeSet<(Part, String)>), Refusal<CODES>> {
     let samples: Vec<&str> = imported.samples.iter().map(|s| s.id.as_str()).collect();
     let tests: Vec<&str> = imported.tests.iter().map(|t| t.id.as_str()).collect();
     let own = scope_objects(writing, writing.prefix(), writing.read().file, &samples, &tests)?;
@@ -451,13 +456,13 @@ pub(crate) fn here(writing: &Writing, imported: &Objects) -> Result<(Objects, BT
 
 /// The scope at `prefix`, holding `file`, with those of its samples and tests whose ids are `samples` and `tests`,
 /// and each of its lookup files' content hash.
-pub(crate) fn scope_objects(
+pub(crate) fn scope_objects<const CODES: u16>(
     writing: &Writing,
     prefix: &str,
     file: FileConfig,
     samples: &[&str],
     tests: &[&str],
-) -> Result<Objects, Refusal> {
+) -> Result<Objects, Refusal<CODES>> {
     let (repo, commit) = (writing.repo(), writing.parent.as_str());
     let failed = |e: &dyn std::fmt::Display| Refusal::internal(e.to_string());
     let mut files = TreeFiles::new(repo, commit, prefix.to_string());
@@ -515,7 +520,7 @@ impl Unpacking {
 
     /// Unpacks the zip into `dir`. An entry whose name would land outside it, a link, too many entries or more bytes
     /// than the lookup store takes in all are refused.
-    fn unpack(&self) -> Result<(), Refusal> {
+    fn unpack<const CODES: u16>(&self) -> Result<(), Refusal<CODES>> {
         let refused = |e: &dyn std::fmt::Display| Refusal::invalid(format!("this file is not an export: {e}"));
         let file = std::fs::File::open(self.zip()).map_err(|e| Refusal::internal(e.to_string()))?;
         let mut zip = zip::ZipArchive::new(file).map_err(|e| refused(&e))?;
@@ -558,7 +563,7 @@ impl Unpacking {
 
     /// What the unpacked export holds, read with the loader that reads every bundle, and the samples and tests beside
     /// it.
-    fn objects(&self) -> Result<Objects, Refusal> {
+    fn objects<const CODES: u16>(&self) -> Result<Objects, Refusal<CODES>> {
         let refused = |e: &dyn std::fmt::Display| Refusal::invalid(format!("this export can't be read: {e}"));
         // Loaded strictly, so a version or a field this build does not read is refused with the loader's reason; the
         // objects are then read as every other read of a bundle reads them.

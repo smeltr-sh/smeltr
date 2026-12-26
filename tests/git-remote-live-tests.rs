@@ -271,7 +271,9 @@ fn a_leader_seeds_pushes_to_and_follows_a_real_git_host() {
         git::open_change(&repo, branch, branch, "", &Actor::system()).unwrap();
     };
     more("al/approved");
-    let approved = remote::approve(&data_dir, &remote, "al/approved", &Actor::system()).unwrap();
+    let approved =
+        remote::approve::<{ smeltr::leader::envelope::ANY }>(&data_dir, &remote, "al/approved", &Actor::system())
+            .unwrap();
     assert_eq!(api.branches(&name)["main"], approved);
     assert_eq!(git::deployed(&repo), Some(approved.clone()));
 
@@ -281,7 +283,9 @@ fn a_leader_seeds_pushes_to_and_follows_a_real_git_host() {
         serde_json::json!({"rule_name": "main", "enable_push": false}),
     );
     more("al/protected");
-    let refused = remote::approve(&data_dir, &remote, "al/protected", &Actor::system()).unwrap_err();
+    let refused =
+        remote::approve::<{ smeltr::leader::envelope::ANY }>(&data_dir, &remote, "al/protected", &Actor::system())
+            .unwrap_err();
     assert!(refused.message().contains("protected"), "{refused}");
     assert_eq!(api.branches(&name)["main"], approved);
     assert_eq!(git::main_head(&repo), Some(approved));

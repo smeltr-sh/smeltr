@@ -5,7 +5,7 @@ use axum::extract::Json;
 
 use crate::config_file::{self, NoUnknownKeys};
 use crate::leader::api::route_list::{Methods, Routes};
-use crate::leader::envelope::{ApiError, Envelope, Refusal};
+use crate::leader::envelope::{ANY, ApiError, Envelope, Refusal, codes};
 use crate::leader::preview::{
     self as engine, CaptureFilterCheck, CaptureFilterRequest, Completions, CompletionsRequest, FormatRequest,
     Formatted, LineBreakerRequest, Preview, PreviewRequest, RoutePreview, RoutePreviewRequest, check_capture_filter,
@@ -157,7 +157,7 @@ async fn route_preview(
     axum::extract::Path(area): axum::extract::Path<String>,
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
     Json(body): Json<OverCapture<RoutePreviewRequest>>,
-) -> Result<Envelope<RoutePreview>, Refusal> {
+) -> Result<Envelope<RoutePreview>, Refusal<{ codes([404, 409, 422]) }>> {
     let (req, given) = body.opened(&state, &access, &actor).map_err(Refusal::conflict)?;
     let branch = q.name().to_string();
     blocking(move || route_preview_on(&crate::startup_config::leader_data_dir(), &branch, &area, req, given)).await
@@ -167,13 +167,13 @@ async fn route_preview(
 /// routes run with `shared/` merged in, as the group runs once deployed: shared's routes route the sample too, and a
 /// group route may read a shared source, call a shared pipeline or read a shared lookup table. `data_dir` explicit, as
 /// for `Reading::open_in`.
-fn route_preview_on(
+fn route_preview_on<const CODES: u16>(
     data_dir: &std::path::Path,
     branch: &str,
     scope: &str,
     mut req: RoutePreviewRequest,
     given: Option<config_file::SampleDto>,
-) -> Result<Envelope<RoutePreview>, Refusal> {
+) -> Result<Envelope<RoutePreview>, Refusal<CODES>> {
     let reading = api::config::Reading::open_in(data_dir, branch, scope)?;
     // A test is compared only over its own sample: over another, its rows are other rows.
     let locked = (req.test.as_deref())
@@ -200,7 +200,7 @@ fn route_preview_on(
 /// Turns `config`, a scope's own bundle, into the bundle as it runs ([`api::config::Reading::runnable`]), and returns
 /// where each table in it resolves. A config that does not parse, or one whose `shared/` cannot be read, stays as it was.
 fn as_it_runs(config: &mut String, reading: &api::config::Reading) -> config_file::DeclaredAt {
-    match own_bundle(config).and_then(|own| reading.runnable(own).ok()) {
+    match own_bundle(config).and_then(|own| reading.runnable::<ANY>(own).ok()) {
         Some(run) => {
             *config = run.config;
             run.declared_at
@@ -213,7 +213,7 @@ async fn capture_filter(
     axum::extract::Path(area): axum::extract::Path<String>,
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
     Json(mut req): Json<CaptureFilterRequest>,
-) -> Result<Envelope<CaptureFilterCheck>, Refusal> {
+) -> Result<Envelope<CaptureFilterCheck>, Refusal<{ codes([404, 422]) }>> {
     let branch = q.name().to_string();
     blocking(move || {
         as_it_runs_on(
@@ -230,12 +230,12 @@ async fn capture_filter(
 
 /// Returns the branch that a request about the unsaved `config` reads, and where each table in `config` resolves.
 /// `config` becomes the bundle as it runs there. `data_dir` explicit, as for `Reading::open_in`.
-fn as_it_runs_on(
+fn as_it_runs_on<const CODES: u16>(
     data_dir: &std::path::Path,
     branch: &str,
     scope: &str,
     config: &mut String,
-) -> Result<(api::config::Reading, config_file::DeclaredAt), Refusal> {
+) -> Result<(api::config::Reading, config_file::DeclaredAt), Refusal<CODES>> {
     let reading = api::config::Reading::open_in(data_dir, branch, scope)?;
     with_branch_schemas(config, &reading);
     let declared_at = as_it_runs(config, &reading);
@@ -249,7 +249,7 @@ async fn completions(
     axum::extract::Path(area): axum::extract::Path<String>,
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
     Json(body): Json<OverCapture<CompletionsRequest>>,
-) -> Result<Envelope<Completions>, Refusal> {
+) -> Result<Envelope<Completions>, Refusal<{ codes([404, 409, 422]) }>> {
     let (req, given) = body.opened(&state, &access, &actor).map_err(Refusal::conflict)?;
     let branch = q.name().to_string();
     let data_dir = crate::startup_config::leader_data_dir();
@@ -259,13 +259,13 @@ async fn completions(
 /// The completions `req` asks for, over its config on `branch` and the columns of `given`, or of its sample if there is
 /// no `given`.
 /// `data_dir` explicit, as for `Reading::open_in`.
-fn completions_on(
+fn completions_on<const CODES: u16>(
     data_dir: &std::path::Path,
     branch: &str,
     scope: &str,
     mut req: CompletionsRequest,
     given: Option<config_file::SampleDto>,
-) -> Result<Completions, Refusal> {
+) -> Result<Completions, Refusal<CODES>> {
     let (reading, declared_at) = as_it_runs_on(data_dir, branch, scope, &mut req.config)?;
     let sample = sample_to_run(&reading, given, req.sample.as_deref())?;
     let columns = sample.map(|s| s.table.columns).unwrap_or_default();
@@ -274,11 +274,11 @@ fn completions_on(
 
 /// The sample a preview runs: `given` if there is one, else the sample `id` names on the branch `reading` reads, else
 /// `None`.
-fn sample_to_run(
+fn sample_to_run<const CODES: u16>(
     reading: &api::config::Reading,
     given: Option<config_file::SampleDto>,
     id: Option<&str>,
-) -> Result<Option<config_file::SampleDto>, Refusal> {
+) -> Result<Option<config_file::SampleDto>, Refusal<CODES>> {
     match (given, id) {
         (Some(given), _) => Ok(Some(given)),
         (None, Some(id)) => match config_file::read_sample(&mut reading.files(), id) {
@@ -313,7 +313,7 @@ async fn format(Json(req): Json<FormatRequest>) -> Envelope<Formatted> {
 }
 
 /// Whether a save would take a line breaker, asked as it is typed: the save's own check, with no bundle around it.
-async fn line_breaker(Json(req): Json<LineBreakerRequest>) -> Result<Envelope, Refusal> {
+async fn line_breaker(Json(req): Json<LineBreakerRequest>) -> Result<Envelope, Refusal<{ codes([422]) }>> {
     line_breaker_verdict(req)
 }
 
@@ -354,7 +354,7 @@ async fn preview(
     axum::extract::Path(area): axum::extract::Path<String>,
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
     Json(body): Json<OverCapture<PreviewRequest>>,
-) -> Result<Envelope<Preview>, Refusal> {
+) -> Result<Envelope<Preview>, Refusal<{ codes([404]) }>> {
     let (req, given) = match body.opened(&state, &access, &actor) {
         Ok(opened) => opened,
         Err(message) => return Ok(Preview::failed("sample", vec![ApiError::new(message)], vec![])),
@@ -369,13 +369,13 @@ async fn preview(
 /// runs once deployed, so a pipeline calling a shared pipeline or reading a shared lookup table previews rather than
 /// naming it unknown. `data_dir` explicit, as for `Reading::open_in`. `given` runs in place of the request's sample:
 /// what an import hands over, or a capture.
-fn preview_on(
+fn preview_on<const CODES: u16>(
     data_dir: &std::path::Path,
     branch: &str,
     scope: &str,
     mut req: PreviewRequest,
     given: Option<config_file::SampleDto>,
-) -> Result<Envelope<Preview>, Refusal> {
+) -> Result<Envelope<Preview>, Refusal<CODES>> {
     let reading = api::config::Reading::open_in(data_dir, branch, scope)?;
     // A test is compared only over its own sample: over another, its rows are other rows.
     req.locked = (req.test.as_deref())
@@ -383,15 +383,15 @@ fn preview_on(
         .and_then(|id| config_file::read_test(&mut reading.files(), id).ok().flatten())
         .filter(|test| Some(&test.sample) == req.sample.as_ref() && test.pipeline == req.pipeline);
     // An editor with no sample chosen yet previews over none.
-    let sample =
-        sample_to_run(&reading, given, req.sample.as_deref()).map(|sample| sample.map(|s| s.table).unwrap_or_default());
+    let sample = sample_to_run(&reading, given, req.sample.as_deref());
     Ok(match sample {
-        Ok(table) => {
+        Ok(sample) => {
+            let table = sample.map(|s| s.table).unwrap_or_default();
             with_branch_schemas(&mut req.config, &reading);
             let declared_at = merge_shared_into(&mut req, &reading);
             run_preview(req, declared_at, &table)
         }
-        Err(refusal) => Preview::failed("sample", vec![ApiError::new(refusal.message())], vec![]),
+        Err::<_, Refusal>(refusal) => Preview::failed("sample", vec![ApiError::new(refusal.message())], vec![]),
     })
 }
 
@@ -417,7 +417,7 @@ async fn import_schema(
     axum::extract::Path(area): axum::extract::Path<String>,
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
     Json(req): Json<ImportRequest>,
-) -> Result<Envelope<crate::leader::schema_catalog::ReadSchema>, Refusal> {
+) -> Result<Envelope<crate::leader::schema_catalog::ReadSchema>, Refusal<{ codes([404, 422]) }>> {
     let branch = q.name().to_string();
     blocking(move || {
         let records = crate::leader::schema_catalog::records_of(&req.text, req.line_breaker.as_deref())
@@ -448,7 +448,7 @@ async fn import_schema(
             }),
         )?;
         if !preview.succeeded() {
-            return Err(Refusal::all(preview.status, preview.errors));
+            return Err(Refusal::all_invalid(preview.errors));
         }
         crate::leader::schema_catalog::from_rows(&req.id, &req.title, &preview.body.rows)
             .map(Envelope::ok)

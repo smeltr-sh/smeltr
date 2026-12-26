@@ -17,7 +17,7 @@ use crate::core::id::{DestId, FunctionId, Id, SlotId};
 use crate::core::time::DateTime;
 use crate::format::record::RecordView;
 use crate::io::delta::schema;
-use crate::leader::envelope::{ApiError, Envelope, Refusal};
+use crate::leader::envelope::{ANY, ApiError, Envelope, Refusal};
 use crate::plan;
 use crate::plan::compile::{Plan, column_misfit, column_type};
 use crate::plan::config::CompileError;
@@ -481,11 +481,11 @@ fn taken_at(table: &crate::heartbeat::CaptureBatch) -> DateTime {
     table.instant().unwrap_or_else(DateTime::now)
 }
 
-pub fn run_route_preview(
+pub fn run_route_preview<const CODES: u16>(
     config: &str,
     sample: config_file::SampleDto,
     declared_at: config_file::DeclaredAt,
-) -> Result<Envelope<RoutePreview>, Refusal> {
+) -> Result<Envelope<RoutePreview>, Refusal<CODES>> {
     let Some(source_name) = sample.source.clone() else {
         return Err(Refusal::invalid(
             "these records do not say which source they stand for, and routing selects on a source -- \
@@ -506,8 +506,7 @@ pub fn run_route_preview(
     let compiled = match system.compile_topology() {
         Ok(compiled) => compiled,
         Err(errs) => {
-            return Err(Refusal::all(
-                StatusCode::UNPROCESSABLE_ENTITY,
+            return Err(Refusal::all_invalid(
                 errs.into_iter()
                     .map(|e| ApiError::from_validation(&system.to_validation_error(e)))
                     .collect(),
@@ -593,7 +592,7 @@ pub fn run_route_preview(
 }
 
 /// Not `ok` when a save would refuse the pattern, with why, word for word as the save says it.
-pub fn line_breaker_verdict(req: LineBreakerRequest) -> Result<Envelope, Refusal> {
+pub fn line_breaker_verdict<const CODES: u16>(req: LineBreakerRequest) -> Result<Envelope, Refusal<CODES>> {
     let refusal = config_file::line_breaker_refusal("this line breaker", &req.pattern);
     match refusal {
         Some(refusal) => Err(Refusal::invalid(refusal)),
@@ -644,10 +643,10 @@ fn route_plan(
 }
 
 /// What a capture filter at a destination makes of each route delivering there, as a worker compiles it.
-pub fn check_capture_filter(
+pub fn check_capture_filter<const CODES: u16>(
     asked: &CaptureFilterRequest,
     declared_at: &config_file::DeclaredAt,
-) -> Result<CaptureFilterCheck, Refusal> {
+) -> Result<CaptureFilterCheck, Refusal<CODES>> {
     let system = load(&asked.config, declared_at)?;
     let (compiled, dest) = at_destination(&system, &asked.destination).map_err(Refusal::invalid)?;
     let mut check = CaptureFilterCheck::default();
@@ -665,11 +664,11 @@ pub fn check_capture_filter(
 }
 
 /// The answer to `asked`. `columns` are those of its sample.
-pub fn completions(
+pub fn completions<const CODES: u16>(
     asked: &CompletionsRequest,
     declared_at: &config_file::DeclaredAt,
     columns: &[crate::heartbeat::CaptureColumn],
-) -> Result<Completions, Refusal> {
+) -> Result<Completions, Refusal<CODES>> {
     completions_in(asked, &load(&asked.config, declared_at)?, columns).map_err(Refusal::invalid)
 }
 
@@ -742,14 +741,16 @@ fn completions_in(
 }
 
 /// `config` loaded, or every problem that stops it.
-fn load(config: &str, declared_at: &config_file::DeclaredAt) -> Result<config_file::LoadedSystem, Refusal> {
+fn load<const CODES: u16>(
+    config: &str,
+    declared_at: &config_file::DeclaredAt,
+) -> Result<config_file::LoadedSystem, Refusal<CODES>> {
     config_file::load_str_at(config, declared_at).map_err(|e| match e {
         // One error per problem found, some of them attributed to a step; folding them into one joined string here
         // would lose both the attribution and the count.
-        config_file::LoadError::Validation(errs) => Refusal::all(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            errs.iter().map(ApiError::from_validation).collect(),
-        ),
+        config_file::LoadError::Validation(errs) => {
+            Refusal::all_invalid(errs.iter().map(ApiError::from_validation).collect())
+        }
         e => Refusal::invalid(e.to_string()),
     })
 }
@@ -759,7 +760,7 @@ pub fn run_preview(
     declared_at: config_file::DeclaredAt,
     table: &crate::heartbeat::CaptureBatch,
 ) -> Envelope<Preview> {
-    let system = match load(&req.config, &declared_at) {
+    let system = match load::<ANY>(&req.config, &declared_at) {
         Ok(system) => system,
         Err(refusal) => return Preview::failed("load", refusal.errors, vec![]),
     };
@@ -1640,7 +1641,7 @@ pub fn run_route_actual(
     declared_at: config_file::DeclaredAt,
     sample: config_file::SampleDto,
 ) -> Result<config_file::Run, String> {
-    let previewed = run_route_preview(config, sample, declared_at).map_err(|refusal| refusal.message())?;
+    let previewed = run_route_preview(config, sample, declared_at).map_err(|refusal: Refusal| refusal.message())?;
     route_run(&previewed)
 }
 

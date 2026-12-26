@@ -11,7 +11,7 @@ use axum::Json;
 use axum::extract::State;
 
 use crate::core::time::now_millis;
-use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::envelope::{Envelope, Refusal, codes};
 use crate::leader::store::{Actor, SecretSave, StoredSettings};
 use crate::leader::{accounts, acme, acme_dns, blocking, tls};
 
@@ -161,12 +161,12 @@ async fn read(state: &Acme) -> Result<AcmeDto, String> {
     })
 }
 
-async fn answer(state: &Acme) -> Result<Envelope<AcmeDto>, Refusal> {
+async fn answer<const CODES: u16>(state: &Acme) -> Result<Envelope<AcmeDto>, Refusal<CODES>> {
     read(state).await.map(Envelope::ok).map_err(Refusal::unavailable)
 }
 
 /// `GET /api/settings/tls/acme`.
-async fn show(State(state): State<Acme>) -> Result<Envelope<AcmeDto>, Refusal> {
+async fn show(State(state): State<Acme>) -> Result<Envelope<AcmeDto>, Refusal<{ codes([]) }>> {
     answer(&state).await
 }
 
@@ -205,12 +205,12 @@ async fn put_settings(
     State(state): State<Acme>,
     actor: axum::Extension<Actor>,
     Json(request): Json<PutSettings>,
-) -> Result<Envelope<AcmeDto>, Refusal> {
+) -> Result<Envelope<AcmeDto>, Refusal<{ codes([422]) }>> {
     write(&state, &actor, request).await?;
     answer(&state).await
 }
 
-async fn write(state: &Acme, actor: &Actor, request: PutSettings) -> Result<(), Refusal> {
+async fn write<const CODES: u16>(state: &Acme, actor: &Actor, request: PutSettings) -> Result<(), Refusal<CODES>> {
     let invalid = |why: &str| Err(Refusal::invalid(why));
     let mut new = acme::Settings {
         enabled: request.enabled,
@@ -323,7 +323,7 @@ async fn order(
     State(state): State<Acme>,
     actor: axum::Extension<Actor>,
     headers: axum::http::HeaderMap,
-) -> Result<Envelope<AcmeDto>, Refusal> {
+) -> Result<Envelope<AcmeDto>, Refusal<{ codes([409, 422]) }>> {
     let serving = api::certificates::serving_tls(state.tls.as_ref())?;
     let settings = settings(&state.auth).await.map_err(Refusal::unavailable)?;
     if !settings.enabled {

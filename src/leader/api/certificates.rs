@@ -14,7 +14,7 @@ use crate::core::time::now_millis;
 use crate::leader::api::gate::Auth;
 use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::certificates::{self, CertificateList, CertificateRequest, NewCertificate};
-use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::envelope::{Envelope, Refusal, codes};
 use crate::leader::store::Actor;
 use crate::leader::{accounts, acme, blocking, tls};
 
@@ -310,7 +310,7 @@ async fn read(tls: Option<&Arc<Tls>>) -> Result<CertificatesDto, String> {
 }
 
 /// What this leader is serving TLS with, or why there is nothing here to act on.
-pub(crate) fn serving_tls(tls: Option<&Arc<Tls>>) -> Result<Arc<Tls>, Refusal> {
+pub(crate) fn serving_tls<const CODES: u16>(tls: Option<&Arc<Tls>>) -> Result<Arc<Tls>, Refusal<CODES>> {
     tls.cloned().ok_or_else(|| {
         Refusal::conflict(
             "this leader does not serve TLS itself, so it holds no certificate to change. Whatever terminates TLS \
@@ -320,7 +320,7 @@ pub(crate) fn serving_tls(tls: Option<&Arc<Tls>>) -> Result<Arc<Tls>, Refusal> {
 }
 
 /// `GET /api/settings/tls`: what is in force, read off the files rather than remembered.
-async fn show(State(state): State<Certificates>) -> Result<Envelope<CertificatesDto>, Refusal> {
+async fn show(State(state): State<Certificates>) -> Result<Envelope<CertificatesDto>, Refusal<{ codes([]) }>> {
     // Before reading, so a rotation whose deadline has passed is over by the time this answers rather than one
     // refresh later. Cheap where nothing is rotating, which is almost always.
     if let Some(serving) = &state.tls {
@@ -330,7 +330,7 @@ async fn show(State(state): State<Certificates>) -> Result<Envelope<Certificates
 }
 
 /// What is in force, as every route here answers with.
-async fn answer(state: &Certificates) -> Result<Envelope<CertificatesDto>, Refusal> {
+async fn answer<const CODES: u16>(state: &Certificates) -> Result<Envelope<CertificatesDto>, Refusal<CODES>> {
     read(state.tls.as_ref())
         .await
         .map(Envelope::ok)
@@ -379,7 +379,7 @@ async fn install(
     actor: axum::Extension<Actor>,
     headers: axum::http::HeaderMap,
     Json(request): Json<InstallRequest>,
-) -> Result<Envelope<CertificatesDto>, Refusal> {
+) -> Result<Envelope<CertificatesDto>, Refusal<{ codes([404, 409, 422]) }>> {
     let serving = serving_tls(state.tls.as_ref())?;
     // Held across the whole of it. Two administrators choosing at once would otherwise interleave their checks and
     // writes, and record one certificate against the other's choice.
@@ -400,7 +400,12 @@ struct Checked {
 
 /// Everything serving `certificate` has to satisfy, before a byte is written, so a refusal leaves this leader
 /// serving exactly what it served before.
-fn checked(serving: &Tls, headers: &axum::http::HeaderMap, certificate: &str, key: &str) -> Result<Checked, Refusal> {
+fn checked<const CODES: u16>(
+    serving: &Tls,
+    headers: &axum::http::HeaderMap,
+    certificate: &str,
+    key: &str,
+) -> Result<Checked, Refusal<CODES>> {
     let (chain, ca) = match tls::split_root(certificate.as_bytes(), b"") {
         Ok(Some(found)) => found,
         Ok(None) => {
@@ -434,13 +439,13 @@ fn checked(serving: &Tls, headers: &axum::http::HeaderMap, certificate: &str, ke
 
 /// Serves the newest version of the list entry `name`, at once under the root in force, else as the rotation a
 /// certificate under another root begins. Under the settings lock.
-async fn serve_newest(
+async fn serve_newest<const CODES: u16>(
     state: &Certificates,
     actor: &Actor,
     serving: &Arc<Tls>,
     headers: &axum::http::HeaderMap,
     name: &str,
-) -> Result<(), Refusal> {
+) -> Result<(), Refusal<CODES>> {
     let unavailable = |e: String| Refusal::unavailable(e);
     let store = state.auth.store.clone();
     let wanted = name.to_string();
@@ -525,7 +530,7 @@ async fn renew_issued(state: &Certificates, serving: &Arc<Tls>) {
         let outcome = match outcome {
             Ok(()) if served.contains(&name) => {
                 (serve_newest(state, &Actor::system(), serving, &axum::http::HeaderMap::new(), &name).await)
-                    .map_err(|refusal| refusal.message())
+                    .map_err(|refusal: Refusal| refusal.message())
             }
             // Another entry is named, and the leader presents its own or a temporary certificate in place of it.
             Ok(()) if name == tls::OWN_ENTRY && tls::unserved(&serving.dir).is_some() => tls::choose_again(
@@ -551,7 +556,7 @@ async fn renew_issued(state: &Certificates, serving: &Arc<Tls>) {
 }
 
 /// `GET /api/certificates`: the certificates in the list.
-async fn list(State(state): State<Certificates>) -> Result<Envelope<CertificateList>, Refusal> {
+async fn list(State(state): State<Certificates>) -> Result<Envelope<CertificateList>, Refusal<{ codes([]) }>> {
     certificates::list_certificates(State(state.leader)).await
 }
 
@@ -560,7 +565,7 @@ async fn create(
     State(state): State<Certificates>,
     actor: axum::Extension<Actor>,
     request: Json<NewCertificate>,
-) -> Result<Envelope, Refusal> {
+) -> Result<Envelope, Refusal<{ codes([409, 422]) }>> {
     certificates::create_certificate(State(state.leader), Some(actor), request).await
 }
 
@@ -572,7 +577,7 @@ async fn replace(
     headers: axum::http::HeaderMap,
     Path(name): Path<String>,
     Json(request): Json<CertificateRequest>,
-) -> Result<Envelope, Refusal> {
+) -> Result<Envelope, Refusal<{ codes([404, 409, 422]) }>> {
     let store = |request| {
         certificates::replace_certificate(
             State(state.leader.clone()),
@@ -632,7 +637,7 @@ async fn begin_rotation(
     State(state): State<Certificates>,
     actor: axum::Extension<Actor>,
     Json(req): Json<RotateRequest>,
-) -> Result<Envelope<CertificatesDto>, Refusal> {
+) -> Result<Envelope<CertificatesDto>, Refusal<{ codes([409, 422]) }>> {
     let serving = serving_tls(state.tls.as_ref())?;
     let _ordered = state.auth.settings_writes.lock().await;
     if !(1..=MOST_WAIT_HOURS).contains(&req.wait_hours) {
@@ -677,7 +682,7 @@ async fn cut_over(
     State(state): State<Certificates>,
     actor: axum::Extension<Actor>,
     Json(req): Json<RotationNamed>,
-) -> Result<Envelope<CertificatesDto>, Refusal> {
+) -> Result<Envelope<CertificatesDto>, Refusal<{ codes([409]) }>> {
     let serving = serving_tls(state.tls.as_ref())?;
     let _ordered = state.auth.settings_writes.lock().await;
     // Every way `tls::cut_over` refuses, asked before the row saying it happened is written. A press from a page
@@ -713,7 +718,7 @@ async fn move_deadline(
     State(state): State<Certificates>,
     actor: axum::Extension<Actor>,
     Json(req): Json<DeadlineRequest>,
-) -> Result<Envelope<CertificatesDto>, Refusal> {
+) -> Result<Envelope<CertificatesDto>, Refusal<{ codes([409]) }>> {
     let serving = serving_tls(state.tls.as_ref())?;
     let _ordered = state.auth.settings_writes.lock().await;
     let now_ms = now_millis();
@@ -728,7 +733,7 @@ async fn abandon_rotation(
     State(state): State<Certificates>,
     actor: axum::Extension<Actor>,
     Json(req): Json<RotationNamed>,
-) -> Result<Envelope<CertificatesDto>, Refusal> {
+) -> Result<Envelope<CertificatesDto>, Refusal<{ codes([409]) }>> {
     let serving = serving_tls(state.tls.as_ref())?;
     let _ordered = state.auth.settings_writes.lock().await;
     let rotation = tls::rotation_named(&serving.dir, &req.incoming)?;

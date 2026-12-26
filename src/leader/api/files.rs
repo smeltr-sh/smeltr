@@ -12,7 +12,7 @@ use axum::extract::{Extension, Query};
 use crate::config_file;
 use crate::leader::api::config::{Addressed, BranchQuery, ConfigQuery, Reading, Save, Writing, added_errors};
 use crate::leader::api::route_list::{Methods, Routes};
-use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::envelope::{Envelope, Refusal, codes};
 use crate::leader::store::Actor;
 use crate::leader::{AppState, blocking, git};
 use crate::startup_config::leader_data_dir;
@@ -114,12 +114,16 @@ fn unreadable_files_of(prefix: &str, unreadable: &[(String, String)]) -> Vec<Unr
 /// What `scope` runs that does not load: its own files, and for a group `shared/`'s as well. With the commit they
 /// were read at.
 #[cfg(test)]
-fn unreadable_in(data_dir: &Path, branch: &str, scope: &str) -> Result<(Vec<UnreadableFile>, String), Refusal> {
+fn unreadable_in<const CODES: u16>(
+    data_dir: &Path,
+    branch: &str,
+    scope: &str,
+) -> Result<(Vec<UnreadableFile>, String), Refusal<CODES>> {
     unreadable_of(Reading::open_in(data_dir, branch, scope)?)
 }
 
 /// `unreadable_in`, of a scope already opened: at a branch's tip, or at a commit a review compares.
-fn unreadable_of(reading: Reading) -> Result<(Vec<UnreadableFile>, String), Refusal> {
+fn unreadable_of<const CODES: u16>(reading: Reading) -> Result<(Vec<UnreadableFile>, String), Refusal<CODES>> {
     let mut files = unreadable_files_of(&reading.prefix, &unreadable_in_bundle(&mut reading.files()));
     if reading.prefix != config_file::SHARED_DIR {
         let shared = reading.sibling(config_file::SHARED_DIR)?;
@@ -135,10 +139,10 @@ fn unreadable_of(reading: Reading) -> Result<(Vec<UnreadableFile>, String), Refu
 async fn get_unreadable(
     AxPath(area): AxPath<String>,
     Query(q): Query<ConfigQuery>,
-) -> Result<Envelope<Unreadable>, Refusal> {
+) -> Result<Envelope<Unreadable>, Refusal<{ codes([404, 422]) }>> {
     let read = move || {
         let (files, commit) = unreadable_of(q.open_in(&leader_data_dir(), &area)?)?;
-        Ok::<_, Refusal>(Unreadable { files, commit })
+        Ok::<_, Refusal<_>>(Unreadable { files, commit })
     };
     blocking(read).await.map(Envelope::ok)
 }
@@ -163,7 +167,11 @@ pub(super) fn does_not_load(files: &mut dyn config_file::FileSet, within: &str) 
 }
 
 /// `Err` when removing `within` would remove a group's manifest, which is what makes its directory a group.
-pub(super) fn refuse_removing_manifest(writing: &Writing, within: &str, path: &str) -> Result<(), Refusal> {
+pub(super) fn refuse_removing_manifest<const CODES: u16>(
+    writing: &Writing,
+    within: &str,
+    path: &str,
+) -> Result<(), Refusal<CODES>> {
     if writing.prefix() != config_file::SHARED_DIR && within == "system.json" {
         return Err(Refusal::invalid(format!(
             "{path} is what makes its directory a worker group: deleting it breaks the worker group -- edit it instead"
@@ -173,12 +181,12 @@ pub(super) fn refuse_removing_manifest(writing: &Writing, within: &str, path: &s
 }
 
 /// Refuses `within` unless it is a file of `files` that does not load.
-fn refuse_unlisted(
+fn refuse_unlisted<const CODES: u16>(
     files: &mut dyn config_file::FileSet,
     within: &str,
     path: &str,
     branch: &str,
-) -> Result<(), Refusal> {
+) -> Result<(), Refusal<CODES>> {
     if does_not_load(files, within) {
         return Ok(());
     }
@@ -188,7 +196,12 @@ fn refuse_unlisted(
 }
 
 /// The text of `within`, a path in `area`'s bundle, and the commit it was read at.
-fn read_listed_file(data_dir: &Path, branch: &str, area: &str, within: &str) -> Result<(String, String), Refusal> {
+fn read_listed_file<const CODES: u16>(
+    data_dir: &Path,
+    branch: &str,
+    area: &str,
+    within: &str,
+) -> Result<(String, String), Refusal<CODES>> {
     let reading = Reading::open_in(data_dir, branch, area)?;
     let path = &format!("{}/{within}", reading.prefix);
     refuse_unlisted(&mut reading.files(), within, path, branch)?;
@@ -202,7 +215,7 @@ fn read_listed_file(data_dir: &Path, branch: &str, area: &str, within: &str) -> 
 async fn get_file(
     AxPath((area, within)): AxPath<(String, String)>,
     Query(q): Query<BranchQuery>,
-) -> Result<Envelope<File>, Refusal> {
+) -> Result<Envelope<File>, Refusal<{ codes([404]) }>> {
     let path = within.clone();
     let (text, commit) = blocking(move || read_listed_file(&leader_data_dir(), q.name(), &area, &within)).await?;
     Ok(Envelope::ok(File { path, text, commit }))
@@ -213,7 +226,7 @@ async fn put_file(
     AxPath((_, within)): AxPath<(String, String)>,
     at: Addressed,
     Json(body): Json<FileBody>,
-) -> Result<Envelope<Save>, Refusal> {
+) -> Result<Envelope<Save>, Refusal<{ codes([404, 409, 422]) }>> {
     blocking(move || {
         let content = Some(body.text.into_bytes());
         at.open().map_or_else(Save::refused, |writing| {
@@ -227,7 +240,7 @@ async fn delete_file(
     Extension(actor): Extension<Actor>,
     AxPath((_, within)): AxPath<(String, String)>,
     at: Addressed,
-) -> Result<Envelope<Save>, Refusal> {
+) -> Result<Envelope<Save>, Refusal<{ codes([404, 409, 422]) }>> {
     blocking(move || {
         at.open().map_or_else(Save::refused, |writing| {
             write_listed_file(writing, &within, None, &actor)
@@ -238,12 +251,12 @@ async fn delete_file(
 
 /// One commit setting `within`, a path in `writing`'s bundle, to `content`, or removing it when that is `None`, if
 /// the branch's read lists it as a file that does not load.
-fn write_listed_file(
+fn write_listed_file<const CODES: u16>(
     writing: Writing,
     within: &str,
     content: Option<Vec<u8>>,
     author: &Actor,
-) -> Result<Envelope<Save>, Refusal> {
+) -> Result<Envelope<Save>, Refusal<CODES>> {
     let path = &format!("{}/{within}", writing.prefix());
     refuse_unlisted(&mut writing.files(), within, path, &writing.branch)?;
     if content.is_none() {

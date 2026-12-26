@@ -518,8 +518,8 @@ impl From<Panicked> for StoreError {
     }
 }
 
-impl From<Panicked> for Refusal {
-    fn from(panicked: Panicked) -> Refusal {
+impl<const CODES: u16> From<Panicked> for Refusal<CODES> {
+    fn from(panicked: Panicked) -> Refusal<CODES> {
         Refusal::internal(panicked.0)
     }
 }

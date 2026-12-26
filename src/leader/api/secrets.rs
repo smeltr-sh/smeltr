@@ -2,7 +2,7 @@
 
 use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::certificates::{RENEW_NOW, served_entries, served_names};
-use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::envelope::{Envelope, Refusal, codes};
 use crate::leader::secrets::{SecretOut, not_a_certificate, point_secret_references, store_value, users_of};
 use crate::leader::store::StoredSettings;
 use crate::leader::{
@@ -11,7 +11,6 @@ use crate::leader::{
 };
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
 
 pub(crate) fn routes() -> Routes<AppState> {
     Routes::new()
@@ -154,7 +153,7 @@ pub(crate) struct VerifySecretResponse {
     matches: bool,
 }
 
-async fn list_secrets(State(state): State<AppState>) -> Result<Envelope<SecretList>, Refusal> {
+async fn list_secrets(State(state): State<AppState>) -> Result<Envelope<SecretList>, Refusal<{ codes([]) }>> {
     let data_dir = state.data_dir.clone();
     let entitlements = state.entitlements.clone();
     let running = running_deployments(&state).await;
@@ -188,7 +187,7 @@ pub(crate) async fn create_secret(
     State(state): State<AppState>,
     actor: Option<axum::Extension<store::Actor>>,
     Json(req): Json<CreateSecretRequest>,
-) -> Result<Envelope, Refusal> {
+) -> Result<Envelope, Refusal<{ codes([]) }>> {
     let event = accounts::event_for(&asked_by(actor), "secret-create", &req.name, "ok");
     let result = run_store(state.store, move |s| {
         s.create_secret(
@@ -266,7 +265,7 @@ impl EncryptionKeyOut {
     }
 }
 
-async fn encryption_key(State(state): State<AppState>) -> Result<Envelope<EncryptionKeyOut>, Refusal> {
+async fn encryption_key(State(state): State<AppState>) -> Result<Envelope<EncryptionKeyOut>, Refusal<{ codes([]) }>> {
     let standing = run_store(state.store, |s| {
         Ok(EncryptionKeyOut::new(
             s.key_standing()?,
@@ -280,7 +279,7 @@ pub(crate) async fn regenerate_encryption_key(
     State(state): State<AppState>,
     // Inserted by the operator gate: who regenerated it is what its security event says.
     axum::Extension(actor): axum::Extension<store::Actor>,
-) -> Result<Envelope<EncryptionKeyOut>, Refusal> {
+) -> Result<Envelope<EncryptionKeyOut>, Refusal<{ codes([]) }>> {
     let event = accounts::event_for(&actor, "key-regenerate", "", "ok");
     let regenerated = run_store(state.store, move |s| {
         let channels = Vec::<alerts::Channel>::read(s)?;
@@ -300,7 +299,7 @@ pub(crate) async fn store_secret_value(
     actor: Option<axum::Extension<store::Actor>>,
     Path(name): Path<String>,
     Json(req): Json<SecretValueRequest>,
-) -> Result<Envelope, Refusal> {
+) -> Result<Envelope, Refusal<{ codes([409]) }>> {
     not_a_certificate(&state, &name).await?;
     store_value(state, &asked_by(actor), name, req.value, None).await
 }
@@ -313,7 +312,7 @@ pub(crate) async fn delete_secret(
     State(state): State<AppState>,
     actor: Option<axum::Extension<store::Actor>>,
     Path(name): Path<String>,
-) -> Result<Envelope, Refusal> {
+) -> Result<Envelope, Refusal<{ codes([404, 409]) }>> {
     let event = accounts::event_for(&asked_by(actor), "secret-delete", &name, "ok");
     if name == tls::OWN_ENTRY {
         return Err(Refusal::conflict(format!(
@@ -351,21 +350,18 @@ pub(crate) async fn verify_secret(
     actor: Option<axum::Extension<store::Actor>>,
     Path(name): Path<String>,
     Json(req): Json<VerifySecretRequest>,
-) -> Result<Envelope<VerifySecretResponse>, Refusal> {
+) -> Result<Envelope<VerifySecretResponse>, Refusal<{ codes([404, 409, 429]) }>> {
     if !state.verify_limiter.allow(&name, std::time::Instant::now()) {
         tracing::warn!(
             name: "verify_refused", target: "secrets",
             subject = %name,
             "refused a secret verification: too many attempts"
         );
-        return Err(Refusal::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            format!(
-                "{name:?} has been asked about {} times in the last {} seconds",
-                crate::leader::throttle::PER_SECRET_VERIFY,
-                crate::leader::throttle::WINDOW.as_secs()
-            ),
-        ));
+        return Err(Refusal::too_many(format!(
+            "{name:?} has been asked about {} times in the last {} seconds",
+            crate::leader::throttle::PER_SECRET_VERIFY,
+            crate::leader::throttle::WINDOW.as_secs()
+        )));
     }
     not_a_certificate(&state, &name).await?;
     let asked = name.clone();
@@ -427,7 +423,7 @@ pub(crate) async fn point_secret(
     axum::Extension(actor): axum::Extension<store::Actor>,
     Path(name): Path<String>,
     Json(req): Json<PointSecretRequest>,
-) -> Result<Envelope<PointedSecret>, Refusal> {
+) -> Result<Envelope<PointedSecret>, Refusal<{ codes([404, 409, 422]) }>> {
     let held = {
         let wanted = name.clone();
         let version = req.version;
@@ -463,7 +459,7 @@ pub(crate) async fn point_secret(
             );
             git::open_change(&repo, &req.branch, &title, &description, &actor)?;
         }
-        Ok::<_, Refusal>((done, !already_open))
+        Ok::<_, Refusal<_>>((done, !already_open))
     })
     .await?;
     Ok(Envelope::ok(PointedSecret {
@@ -483,7 +479,7 @@ pub(crate) async fn forget_secret_version(
     State(state): State<AppState>,
     actor: Option<axum::Extension<store::Actor>>,
     Path((name, version)): Path<(String, i64)>,
-) -> Result<Envelope, Refusal> {
+) -> Result<Envelope, Refusal<{ codes([404, 409]) }>> {
     let target = format!("{name} version {version}");
     let event = accounts::event_for(&asked_by(actor), "secret-version-forget", &target, "ok");
     if name == tls::OWN_ENTRY {

@@ -297,7 +297,7 @@ pub struct Stats {
 
 impl Stats {
     /// No counts, and why -- the object could not be read, or is a kind this cannot answer for yet.
-    pub fn failed(group: &str, kind: NodeKind, id: &str, refusal: impl Into<Refusal>) -> Envelope<Stats> {
+    pub fn failed<const CODES: u16>(group: &str, kind: NodeKind, id: &str, refusal: Refusal<CODES>) -> Envelope<Stats> {
         // Not `ok`, and still names what was asked about, so the focus view can say whose counts are missing.
         let empty = Stats {
             group: group.to_string(),
@@ -311,7 +311,7 @@ impl Stats {
             destination: None,
             warnings: Vec::new(),
         };
-        let Refusal { status, errors, .. } = refusal.into();
+        let Refusal { status, errors, .. } = refusal;
         Envelope::with(empty, status, errors)
     }
 }

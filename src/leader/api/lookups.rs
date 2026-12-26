@@ -11,7 +11,7 @@ use axum::response::{IntoResponse, Response};
 use crate::config_file::{self, LookupSourceDto, LookupTableDto};
 use crate::leader::api::config::{Addressed, ConfigQuery, Save, Touches, Writing};
 use crate::leader::api::route_list::{Methods, Routes, Shaped, Shapes, Types};
-use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::envelope::{Envelope, Refusal, codes};
 use crate::leader::store::Actor;
 use crate::leader::{AppState, blocking, git, streamed};
 use crate::lookup::mmdb::{MmdbTable, Survey};
@@ -106,7 +106,7 @@ async fn upload_lookup(
     at: Addressed,
     Query(upload): Query<UploadQuery>,
     mut multipart: Multipart,
-) -> Result<Envelope<Upload>, Refusal> {
+) -> Result<Envelope<Upload>, Refusal<{ codes([400, 404, 409, 422]) }>> {
     let delimiter =
         config_file::to_byte(upload.delimiter.as_deref().unwrap_or(","), "delimiter").map_err(Refusal::invalid)?;
     // Opened before anything is stored: the store sits inside the repository, which a first save creates.
@@ -153,13 +153,13 @@ async fn upload_lookup(
 
 /// Name an upload in the store and commit its pointer into the lookup directory `writing` names. A CSV is read with
 /// `delimiter`. Blocking.
-fn save_lookup_file(
+fn save_lookup_file<const CODES: u16>(
     writing: &Writing,
     filename: &str,
     incoming: crate::lookup::store::Incoming,
     delimiter: u8,
     author: &Actor,
-) -> Result<Envelope<Upload>, Refusal> {
+) -> Result<Envelope<Upload>, Refusal<CODES>> {
     let stored = store_lookup_file(
         writing.repo(),
         writing.prefix(),
@@ -177,11 +177,7 @@ fn save_lookup_file(
             path: stored.path.to_string(),
             commit,
         })),
-        Err(e) => {
-            let refusal = Refusal::from(e);
-            let message = format!("could not commit the upload: {}", refusal.message());
-            Err(Refusal::new(refusal.status, message))
-        }
+        Err(e) => Err(Refusal::from(e).about("could not commit the upload")),
     }
 }
 
@@ -201,7 +197,7 @@ async fn put_lookup_tables(
     Extension(actor): Extension<Actor>,
     at: Addressed,
     Json(tables): Json<Vec<LookupTableEdit>>,
-) -> Result<Envelope<Save>, Refusal> {
+) -> Result<Envelope<Save>, Refusal<{ codes([404, 409, 422]) }>> {
     let saved = blocking(move || {
         at.open()
             .map_or_else(Save::refused, |writing| save_lookup_tables(writing, tables, &actor))
@@ -212,11 +208,11 @@ async fn put_lookup_tables(
     saved
 }
 
-fn save_lookup_tables(
+fn save_lookup_tables<const CODES: u16>(
     mut writing: Writing,
     edits: Vec<LookupTableEdit>,
     author: &Actor,
-) -> Result<Envelope<Save>, Refusal> {
+) -> Result<Envelope<Save>, Refusal<CODES>> {
     let (repo, prefix) = (writing.repo().to_path_buf(), writing.prefix().to_string());
     let (mut tables, contents): (Vec<_>, Vec<_>) = edits.into_iter().map(|e| (e.table, e.contents)).unzip();
     let mut files = Vec::new();
@@ -236,13 +232,9 @@ fn save_lookup_tables(
             }
             _ => Naming::ByContent,
         };
-        match with_contents(&repo, &prefix, &mut tables[i], text, naming) {
-            Ok(file) => files.push(file),
-            Err(e) => {
-                let message = format!("lookup table {:?}: {}", tables[i].id, e.message());
-                return Err(Refusal::new(e.status, message));
-            }
-        }
+        let file = with_contents(&repo, &prefix, &mut tables[i], text, naming)
+            .map_err(|refusal| refusal.about(&format!("lookup table {:?}", tables[i].id)))?;
+        files.push(file);
     }
     writing.stage(files);
     writing.save(Touches::LookupTables, "edit lookupTables", author, |file| {
@@ -259,13 +251,13 @@ fn own_file(id: &str) -> Option<config_file::LookupPath> {
 }
 
 /// Points `table` at `text`, put in `repo`'s store as the file of the bundle at `prefix`, and answers its pointer.
-fn with_contents(
+fn with_contents<const CODES: u16>(
     repo: &Path,
     prefix: &str,
     table: &mut LookupTableDto,
     text: String,
     naming: Naming,
-) -> Result<git::FileEdit, Refusal> {
+) -> Result<git::FileEdit, Refusal<CODES>> {
     let LookupSourceDto::Csv { path, delimiter } = &mut table.source else {
         return Err(Refusal::invalid("only a csv table carries `contents`"));
     };
@@ -296,14 +288,14 @@ pub(crate) enum Naming {
 
 /// Names `incoming` in `repo`'s store as the file `filename` of the bundle at `prefix`, reading a CSV with `delimiter`.
 /// Blocking.
-pub(crate) fn store_lookup_file(
+pub(crate) fn store_lookup_file<const CODES: u16>(
     repo: &Path,
     prefix: &str,
     filename: &str,
     incoming: crate::lookup::store::Incoming,
     delimiter: u8,
     naming: Naming,
-) -> Result<StoredLookup, Refusal> {
+) -> Result<StoredLookup, Refusal<CODES>> {
     let pointer = incoming.finish(None).map_err(|e| Refusal::internal(e.to_string()))?;
     // Recorded before anything can refuse it, so that a file this leaves in the store is one retention counts.
     let name = format!("{prefix}/{}", sanitize_filename(filename));
@@ -368,7 +360,7 @@ pub(crate) struct LookupFileQuery {
 async fn get_lookup_file(
     AxPath(area): AxPath<String>,
     Query(q): Query<LookupFileQuery>,
-) -> Result<LookupFileText, Refusal> {
+) -> Result<LookupFileText, Refusal<{ codes([404, 422]) }>> {
     blocking(move || lookup_text_in(&leader_data_dir(), &area, &q)).await
 }
 
@@ -404,7 +396,11 @@ impl Shaped for LookupFileText {
     }
 }
 
-fn lookup_text_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<LookupFileText, Refusal> {
+fn lookup_text_in<const CODES: u16>(
+    data_dir: &Path,
+    area: &str,
+    q: &LookupFileQuery,
+) -> Result<LookupFileText, Refusal<CODES>> {
     let (file, commit) = read_lookup_file_in(data_dir, area, q)?;
     let map = file.map().map_err(|e| Refusal::internal(e.to_string()))?;
     std::str::from_utf8(&map).map_err(|e| {
@@ -417,7 +413,11 @@ fn lookup_text_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<Lo
 }
 
 /// A lookup file at the branch's current commit or at `at`, and that commit. Only a path in `lookups/` is read.
-fn read_lookup_file_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<(LookupFile, String), Refusal> {
+fn read_lookup_file_in<const CODES: u16>(
+    data_dir: &Path,
+    area: &str,
+    q: &LookupFileQuery,
+) -> Result<(LookupFile, String), Refusal<CODES>> {
     let path = &config_file::LookupPath::try_from(q.path.clone()).map_err(Refusal::invalid)?;
     let reading = q.read.open_in(data_dir, area)?;
     let at = format!("{}/{path}", reading.prefix);
@@ -459,7 +459,7 @@ pub(crate) struct MmdbInfo {
 async fn get_lookup_mmdb(
     AxPath(area): AxPath<String>,
     Query(q): Query<MmdbQuery>,
-) -> Result<Envelope<MmdbInfo>, Refusal> {
+) -> Result<Envelope<MmdbInfo>, Refusal<{ codes([404, 422]) }>> {
     blocking(move || mmdb_info_in(&leader_data_dir(), &area, &q).map(Envelope::ok)).await
 }
 
@@ -468,7 +468,11 @@ static SURVEYS: std::sync::LazyLock<crate::sync::Mutex<std::collections::HashMap
     std::sync::LazyLock::new(Default::default);
 
 /// The MMDB file `q` names, opened, and its survey.
-fn surveyed_mmdb(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<(MmdbTable, Survey), Refusal> {
+fn surveyed_mmdb<const CODES: u16>(
+    data_dir: &Path,
+    area: &str,
+    q: &LookupFileQuery,
+) -> Result<(MmdbTable, Survey), Refusal<CODES>> {
     let (file, _) = read_lookup_file_in(data_dir, area, q)?;
     let internal = |e: String| Refusal::internal(e);
     let oid = file.pointer().map_err(|e| internal(e.to_string()))?.map(|p| p.oid);
@@ -486,7 +490,7 @@ fn surveyed_mmdb(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<(Mm
     Ok((table, survey))
 }
 
-fn mmdb_info_in(data_dir: &Path, area: &str, q: &MmdbQuery) -> Result<MmdbInfo, Refusal> {
+fn mmdb_info_in<const CODES: u16>(data_dir: &Path, area: &str, q: &MmdbQuery) -> Result<MmdbInfo, Refusal<CODES>> {
     let ip: Option<std::net::IpAddr> = (q.ip.as_deref())
         .map(|ip| {
             ip.trim()
@@ -547,11 +551,15 @@ struct GuessedColumn {
 async fn get_lookup_columns(
     AxPath(area): AxPath<String>,
     Query(q): Query<LookupColumnsQuery>,
-) -> Result<Envelope<LookupColumns>, Refusal> {
+) -> Result<Envelope<LookupColumns>, Refusal<{ codes([404, 422]) }>> {
     blocking(move || columns_in(&leader_data_dir(), &area, &q).map(Envelope::ok)).await
 }
 
-fn columns_in(data_dir: &Path, area: &str, q: &LookupColumnsQuery) -> Result<LookupColumns, Refusal> {
+fn columns_in<const CODES: u16>(
+    data_dir: &Path,
+    area: &str,
+    q: &LookupColumnsQuery,
+) -> Result<LookupColumns, Refusal<CODES>> {
     let columns = match q.kind {
         LookupFileKind::Mmdb => surveyed_mmdb(data_dir, area, &q.file)?.1.paths,
         LookupFileKind::Csv => {

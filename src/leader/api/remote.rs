@@ -2,7 +2,7 @@
 
 use crate::core::time::now_millis;
 use crate::leader::api::route_list::{Methods, Routes};
-use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::envelope::{Envelope, Refusal, codes};
 use crate::leader::remote::{
     MAX_POLL, MIN_POLL, PushFailure, Remote, SyncState, TOKEN_KEY, check_url, configured, forget, host_branch,
     push_branch, refused_push, sync_now,
@@ -78,7 +78,7 @@ pub(crate) async fn overwrite(
     actor: Option<axum::Extension<Actor>>,
     axum::extract::Path(branch): axum::extract::Path<String>,
     Json(request): Json<Overwrite>,
-) -> Result<Envelope, Refusal> {
+) -> Result<Envelope, Refusal<{ codes([409, 422]) }>> {
     let actor = actor.map_or_else(Actor::system, |a| a.0);
     if branch == git::MAIN_BRANCH {
         return Err(Refusal::invalid("main is the remote's, and comes back by fetching"));
@@ -149,7 +149,7 @@ fn answer(state: &AppState, remote: Option<Remote>) -> Envelope<RemoteSettings> 
         max_poll_seconds: MAX_POLL.as_secs(),
         sync: state.remote.state(),
     };
-    Envelope::settings(shown, None)
+    Envelope::settings(shown)
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -167,7 +167,9 @@ pub(crate) struct PutRemoteSettings {
 }
 
 /// `GET /api/settings/git-remote`.
-pub(crate) async fn get_settings(State(state): State<AppState>) -> Result<Envelope<RemoteSettings>, Refusal> {
+pub(crate) async fn get_settings(
+    State(state): State<AppState>,
+) -> Result<Envelope<RemoteSettings>, Refusal<{ codes([]) }>> {
     let read = run_store(state.store.clone(), configured).await?;
     Ok(answer(&state, read))
 }
@@ -178,7 +180,7 @@ pub(crate) async fn put_settings(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Json(request): Json<PutRemoteSettings>,
-) -> Result<Envelope<RemoteSettings>, Refusal> {
+) -> Result<Envelope<RemoteSettings>, Refusal<{ codes([422]) }>> {
     let actor = actor.map(|a| a.0).unwrap_or_else(Actor::system);
     let remote = Remote {
         url: request.url.trim().to_string(),
@@ -223,14 +225,15 @@ pub(crate) async fn put_settings(
 pub(crate) async fn post_sync(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
-) -> Result<Envelope<RemoteSettings>, Refusal> {
+) -> Result<Envelope<RemoteSettings>, Refusal<{ codes([409]) }>> {
     // A sync that moves nothing signs nothing, so who asked for it is recorded here.
     let actor = actor.map_or_else(Actor::system, |a| a.0);
     let event = crate::leader::accounts::event_for(&actor, "git-sync", "", "ok");
     let syncing = state.clone();
     let sync = async move { sync_now(&syncing).await };
     crate::leader::accounts::audited(state.store.clone(), sync, move |_| Some(event)).await?;
-    get_settings(State(state)).await
+    let read = run_store(state.store.clone(), configured).await?;
+    Ok(answer(&state, read))
 }
 
 pub(crate) type RemoteSettings = crate::leader::envelope::Settings<RemoteSettingsDto>;

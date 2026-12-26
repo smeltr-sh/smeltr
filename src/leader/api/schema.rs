@@ -4,7 +4,7 @@
 use axum::Json;
 
 use crate::leader::api::route_list::{Methods, Routes};
-use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::envelope::{Envelope, Refusal, codes};
 use crate::leader::schema_catalog::{
     self as catalog, ExportRequest, ExportedSchema, ReadRequest, ReadSchema, Standards,
 };
@@ -70,20 +70,20 @@ pub(crate) fn routes() -> Routes<AppState> {
         )
 }
 
-async fn read(Json(req): Json<ReadRequest>) -> Result<Envelope<ReadSchema>, Refusal> {
+async fn read(Json(req): Json<ReadRequest>) -> Result<Envelope<ReadSchema>, Refusal<{ codes([422]) }>> {
     blocking(move || catalog::read(&req).map_err(Refusal::invalid))
         .await
         .map(Envelope::ok)
 }
 
-async fn export(Json(req): Json<ExportRequest>) -> Result<Envelope<ExportedSchema>, Refusal> {
+async fn export(Json(req): Json<ExportRequest>) -> Result<Envelope<ExportedSchema>, Refusal<{ codes([422]) }>> {
     blocking(move || catalog::export(&req).map_err(Refusal::invalid))
         .await
         .map(Envelope::ok)
 }
 
-async fn standards() -> Result<Envelope<Standards>, Refusal> {
-    blocking(|| Ok::<_, Refusal>(catalog::standards()))
+async fn standards() -> Result<Envelope<Standards>, Refusal<{ codes([]) }>> {
+    blocking(|| Ok::<_, Refusal<_>>(catalog::standards()))
         .await
         .map(Envelope::ok)
 }

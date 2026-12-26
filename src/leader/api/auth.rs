@@ -13,12 +13,11 @@ use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{ConnectInfo, FromRequestParts, OptionalFromRequestParts, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, HeaderName, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::http::{HeaderMap, HeaderName, header};
 
 use crate::leader::accounts::{self, Authenticated, PasswordChange};
 use crate::leader::blocking;
-use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::envelope::{Envelope, Refusal, codes};
 use crate::leader::sessions::{Refused, Session};
 use crate::leader::store::Actor;
 
@@ -109,7 +108,7 @@ pub(crate) struct OwnSession {
 }
 
 impl OwnSession {
-    fn of(auth: &Auth, headers: &HeaderMap) -> Result<Result<OwnSession, Refused>, Refusal> {
+    fn of<const CODES: u16>(auth: &Auth, headers: &HeaderMap) -> Result<Result<OwnSession, Refused>, Refusal<CODES>> {
         let Some(token) = presented_token(headers, auth.origin.cookie_name()) else {
             return Ok(Err(Refused::Unknown));
         };
@@ -123,9 +122,9 @@ impl OwnSession {
 }
 
 impl FromRequestParts<Auth> for OwnSession {
-    type Rejection = Response;
+    type Rejection = Refusal;
 
-    async fn from_request_parts(parts: &mut Parts, auth: &Auth) -> Result<Self, Response> {
+    async fn from_request_parts(parts: &mut Parts, auth: &Auth) -> Result<Self, Refusal> {
         OwnSession::of(auth, &parts.headers)?.map_err(|refused| {
             let why = match refused {
                 Refused::Expired => "your session expired",
@@ -145,6 +144,8 @@ impl OptionalFromRequestParts<Auth> for OwnSession {
 }
 
 impl Shaped for OwnSession {
+    const REFUSES: u16 = codes([401, 403]);
+
     fn shape(_types: &mut Types, shapes: &mut Shapes) {
         shapes.own_session = true;
     }
@@ -205,19 +206,15 @@ impl SessionDto {
 ///
 /// `Retry-After` is what makes a countdown honest: without it a client can only guess, and a guess that is short
 /// spends the next attempt on nothing.
-fn too_many(wait: std::time::Duration, what: &str) -> Response {
+fn too_many<const CODES: u16>(wait: std::time::Duration, what: &str) -> Refusal<CODES> {
     let seconds = wait.as_secs().max(1);
     let message = format!("{what} -- try again in {seconds} seconds");
-    (
-        [(header::RETRY_AFTER, seconds.to_string())],
-        Refusal::new(StatusCode::TOO_MANY_REQUESTS, message),
-    )
-        .into_response()
+    Refusal::too_many(message).with_header((header::RETRY_AFTER, seconds.to_string()))
 }
 
 /// Reads the body of a request that holds a password. Where the body is not what the handler takes, the refusal says
 /// only `expected`, because serde's own message can contain a value that was sent.
-fn read<T>(body: Result<Json<T>, JsonRejection>, expected: &str) -> Result<T, Refusal> {
+fn read<T, const CODES: u16>(body: Result<Json<T>, JsonRejection>, expected: &str) -> Result<T, Refusal<CODES>> {
     match body {
         Ok(Json(request)) => Ok(request),
         Err(e @ (JsonRejection::MissingJsonContentType(_) | JsonRejection::BytesRejection(_))) => {
@@ -235,7 +232,7 @@ fn read<T>(body: Result<Json<T>, JsonRejection>, expected: &str) -> Result<T, Re
 async fn session(
     State(auth): State<Auth>,
     headers: HeaderMap,
-) -> Result<(Option<Cookie>, Envelope<SessionDto>), Refusal> {
+) -> Result<(Option<Cookie>, Envelope<SessionDto>), Refusal<{ codes([]) }>> {
     let signed_out = |cookie| Ok((cookie, Envelope::ok(SessionDto::anonymous())));
     let Some(token) = presented_token(&headers, auth.origin.cookie_name()) else {
         return signed_out(None);
@@ -306,13 +303,13 @@ async fn login(
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
     body: Result<Json<LoginRequest>, JsonRejection>,
-) -> Result<(Cookie, Envelope<SessionDto>), Response> {
+) -> Result<(Cookie, Envelope<SessionDto>), Refusal<{ codes([400, 401, 403, 413, 415, 422, 429]) }>> {
     auth.origin.check(&headers).map_err(Refusal::forbidden)?;
     let request = read(body, "expected a username and a password, and no other field")?;
 
     // Bounded before a permit is taken, so an oversized password costs a length check rather than a hash.
     if request.password.len() > accounts::MAX_PASSWORD_BYTES {
-        return Err(unauthorized(GENERIC_REFUSAL).into());
+        return Err(Refusal::unauthorized(GENERIC_REFUSAL));
     }
 
     // Only the socket's own peer. A forwarded header is whatever the client wrote unless a trusted proxy replaced
@@ -327,7 +324,7 @@ async fn login(
     // The permit bounds how many hashes run at once; the blocking pool is far larger, so without it a flood would
     // queue jobs that are each holding Argon2's memory.
     let Ok(_permit) = auth.hashes.acquire().await else {
-        return Err(shutting_down().into());
+        return Err(shutting_down());
     };
     let store = auth.store.clone();
     let username = request.username.clone();
@@ -335,14 +332,14 @@ async fn login(
 
     let outcome = outcome.map_err(|e| store_unavailable_because("a sign-in could not be verified", &e))?;
 
-    let refused = async |refusal: Refusal, reason: &str| {
+    let refused = async |refusal: Refusal<_>, reason: &str| {
         // The username, never the password -- and a bounded form of it. An unknown name is whatever was sent, so
         // recording it whole would let an unauthenticated caller write a body-sized row per attempt and fill the
         // leader's disk through the throttle.
         let subject = bounded(&canonical);
         tracing::warn!(name: "sign_in_refused", target: "accounts", subject = %subject, address = %peer.ip(), reason, "a sign-in was refused");
         accounts::record_async(auth.store.clone(), &Actor::anonymous(), "login", &subject, "refused").await;
-        Err(refusal.into())
+        Err(refusal)
     };
     let Authenticated::Ok {
         user,
@@ -350,7 +347,7 @@ async fn login(
         rehash,
     } = outcome
     else {
-        return refused(unauthorized(GENERIC_REFUSAL), NO_MATCH).await;
+        return refused(Refusal::unauthorized(GENERIC_REFUSAL), NO_MATCH).await;
     };
 
     // The generation the password was verified against. The session is bound to it, so a reset landing from
@@ -388,12 +385,12 @@ async fn login(
     .await;
     let (current, access, agents) = match looked_up {
         Ok::<_, crate::leader::store::StoreError>(Some(found)) => found,
-        _ => return Err(store_unavailable().into()),
+        _ => return Err(store_unavailable()),
     };
     // A reset, revocation or disable that landed since the hash was checked has moved the account past what
     // was verified. Refused like any other sign-in that no longer matches: the next attempt is judged afresh.
     if current.generation != verified {
-        return refused(unauthorized(GENERIC_REFUSAL), NO_MATCH).await;
+        return refused(Refusal::unauthorized(GENERIC_REFUSAL), NO_MATCH).await;
     }
     // The password was right, so the reason tells a guesser nothing.
     if !admitted(&current, &access) {
@@ -404,7 +401,7 @@ async fn login(
         .sessions
         .issue(&current.id, current.generation, must_change, Instant::now())
     else {
-        return Err(Refusal::unavailable("too many sessions are open on this leader").into());
+        return Err(Refusal::unavailable("too many sessions are open on this leader"));
     };
 
     accounts::record_async(
@@ -492,14 +489,10 @@ fn clearing(auth: &Auth) -> Cookie {
     [(header::SET_COOKIE, auth.origin.clear_cookie())]
 }
 
-/// 401: this caller has not proved who they are.
-fn unauthorized(why: &str) -> Refusal {
-    Refusal::new(StatusCode::UNAUTHORIZED, why)
-}
-
 /// Refuses a session that is no longer good, and clears its cookie so the browser stops presenting it.
-fn ended(auth: &Auth, why: &str) -> Response {
-    (clearing(auth), unauthorized(why)).into_response()
+fn ended<const CODES: u16>(auth: &Auth, why: &str) -> Refusal<CODES> {
+    let [cleared] = clearing(auth);
+    Refusal::unauthorized(why).with_header(cleared)
 }
 
 /// `POST /api/auth/session/activity`: the operator did something, so the idle clock starts again.
@@ -533,18 +526,18 @@ async fn password(
     State(auth): State<Auth>,
     OwnSession { token, session }: OwnSession,
     body: Result<Json<PasswordRequest>, JsonRejection>,
-) -> Result<(Cookie, Envelope<Said>), Response> {
+) -> Result<(Cookie, Envelope<Said>), Refusal<{ codes([400, 401, 413, 415, 422, 429]) }>> {
     let request = read(
         body,
         "expected your username and a new password, with your current password if you need one, and no other field",
     )?;
     if request.new_password.len() > accounts::MAX_PASSWORD_BYTES {
-        return Err(Refusal::invalid(accounts::PasswordRefused::TooLong.to_string()).into());
+        return Err(Refusal::invalid(accounts::PasswordRefused::TooLong.to_string()));
     }
 
     let changed = if session.must_change {
         let Ok(_permit) = auth.hashes.acquire().await else {
-            return Err(shutting_down().into());
+            return Err(shutting_down());
         };
         // Judged again once the permit is held: this path verifies nothing, so a session that queued many of
         // these behind the permit would otherwise spend a hash on each after its first one had ended it.
@@ -558,10 +551,10 @@ async fn password(
             .await
     } else {
         let Some(current) = request.current_password else {
-            return Err(Refusal::invalid("expected your current password").into());
+            return Err(Refusal::invalid("expected your current password"));
         };
         if current.len() > accounts::MAX_PASSWORD_BYTES {
-            return Err(unauthorized("that is not your current password").into());
+            return Err(Refusal::unauthorized("that is not your current password"));
         }
         // This path verifies a current password, so it is a guessing surface like any other. Without a bucket,
         // anyone holding a session could work through that account's password here at the full rate the hash
@@ -571,7 +564,7 @@ async fn password(
         }
 
         let Ok(_permit) = auth.hashes.acquire().await else {
-            return Err(shutting_down().into());
+            return Err(shutting_down());
         };
         let store = auth.store.clone();
         let user_id = session.user_id.clone();
@@ -597,8 +590,8 @@ async fn password(
         }
         // Nothing was written, and the session that asked is worth nothing either: what authorized it has moved.
         PasswordChange::Superseded => Err(ended(&auth, "your account changed under you -- sign in again")),
-        PasswordChange::WrongPassword => Err(unauthorized("that is not your current password").into()),
-        PasswordChange::Refused(refused) => Err(Refusal::invalid(refused.to_string()).into()),
+        PasswordChange::WrongPassword => Err(Refusal::unauthorized("that is not your current password")),
+        PasswordChange::Refused(refused) => Err(Refusal::invalid(refused.to_string())),
     }
 }
 

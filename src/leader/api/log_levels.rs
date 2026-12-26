@@ -3,7 +3,7 @@
 use crate::config_file::NoUnknownKeys;
 use crate::heartbeat::{LevelOverride, LogLevels};
 use crate::leader::api::route_list::{Methods, Routes};
-use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::envelope::{Envelope, Refusal, codes};
 use crate::leader::log_levels::refused;
 use crate::leader::store::{Actor, StoredSettings};
 use crate::leader::{AppState, run_store};
@@ -79,7 +79,7 @@ fn answer(levels: LogLevels) -> Envelope<LogLevelsAnswer> {
 }
 
 /// `GET /api/settings/log-levels`.
-async fn get_settings(State(state): State<AppState>) -> Result<Envelope<LogLevelsAnswer>, Refusal> {
+async fn get_settings(State(state): State<AppState>) -> Result<Envelope<LogLevelsAnswer>, Refusal<{ codes([]) }>> {
     Ok(answer(run_store(state.store, LogLevels::read).await?))
 }
 
@@ -91,7 +91,7 @@ pub(crate) async fn put_settings(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Json(put): Json<PutLogLevels>,
-) -> Result<Envelope<LogLevelsAnswer>, Refusal> {
+) -> Result<Envelope<LogLevelsAnswer>, Refusal<{ codes([422]) }>> {
     let levels = LogLevels::from(put);
     if let Some(why) = refused(&levels) {
         return Err(Refusal::invalid(why));

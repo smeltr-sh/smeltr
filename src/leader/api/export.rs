@@ -16,7 +16,7 @@ use crate::config_file::{
     test_path,
 };
 use crate::leader::api::route_list::{Methods, Routes, Shaped, Shapes, Types};
-use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::envelope::{Envelope, Refusal, codes};
 use crate::leader::{AppState, blocking, streamed};
 use crate::startup_config::leader_data_dir;
 
@@ -65,7 +65,7 @@ pub struct ExportQuery {
 }
 
 impl ExportQuery {
-    fn left_out(&self) -> Result<BTreeSet<(Part, String)>, Refusal> {
+    fn left_out<const CODES: u16>(&self) -> Result<BTreeSet<(Part, String)>, Refusal<CODES>> {
         let Some(text) = &self.left_out else {
             return Ok(BTreeSet::new());
         };
@@ -80,7 +80,7 @@ impl ExportQuery {
 async fn export_pipeline(
     AxPath((area, id)): AxPath<(String, String)>,
     Query(q): Query<ExportQuery>,
-) -> Result<Zip, Refusal> {
+) -> Result<Zip, Refusal<{ codes([400, 404, 422]) }>> {
     let files = blocking(move || {
         let left_out = q.left_out()?;
         exported(&leader_data_dir(), &area, &id, &q, &left_out)
@@ -164,11 +164,16 @@ struct TableContents {
 async fn export_contents(
     AxPath((area, id)): AxPath<(String, String)>,
     Query(q): Query<ExportQuery>,
-) -> Result<Envelope<Contents>, Refusal> {
+) -> Result<Envelope<Contents>, Refusal<{ codes([404, 422]) }>> {
     blocking(move || contents_in(&leader_data_dir(), &area, &id, &q).map(Envelope::ok)).await
 }
 
-fn contents_in(data_dir: &Path, area: &str, id: &str, q: &ExportQuery) -> Result<Contents, Refusal> {
+fn contents_in<const CODES: u16>(
+    data_dir: &Path,
+    area: &str,
+    id: &str,
+    q: &ExportQuery,
+) -> Result<Contents, Refusal<CODES>> {
     // Everything, so a person can choose what to leave out of the download.
     let (export, files) = exported(data_dir, area, id, q, &BTreeSet::new())?;
     let ids = |items: Vec<&String>| items.into_iter().cloned().collect();
@@ -234,13 +239,13 @@ impl std::ops::Deref for Held {
 }
 
 /// What pipeline `id`'s export from `area` holds, and every file of it by its path in the bundle.
-fn exported(
+fn exported<const CODES: u16>(
     data_dir: &Path,
     area: &str,
     id: &str,
     q: &ExportQuery,
     left_out: &BTreeSet<(Part, String)>,
-) -> Result<(config_file::Export, BTreeMap<String, Held>), Refusal> {
+) -> Result<(config_file::Export, BTreeMap<String, Held>), Refusal<CODES>> {
     let own = q.config.open_in(data_dir, area)?;
     // `shared/` is read at the same commit, so the two halves of what the group runs are of one moment.
     let shared = match own.group_id() {
@@ -287,13 +292,13 @@ fn declared_in<'a>(scopes: &[(&'a Reading, FileConfig)], declares: impl Fn(&File
 }
 
 /// The lookup file at `path` in `scope`, mapped where the store holds it.
-fn lookup_bytes(scope: &Reading, path: &config_file::LookupPath) -> Result<Held, Refusal> {
+fn lookup_bytes<const CODES: u16>(scope: &Reading, path: &config_file::LookupPath) -> Result<Held, Refusal<CODES>> {
     let file = scope.at().lookup(path).map_err(|e| Refusal::not_found(e.to_string()))?;
     Ok(Held::Mapped(file.map().map_err(|e| Refusal::internal(e.to_string()))?))
 }
 
 /// The file at `path` in the first scope, the group's own first, that holds one.
-fn read_from(scopes: &[(&Reading, FileConfig)], path: &str) -> Result<Vec<u8>, Refusal> {
+fn read_from<const CODES: u16>(scopes: &[(&Reading, FileConfig)], path: &str) -> Result<Vec<u8>, Refusal<CODES>> {
     for (scope, _) in scopes.iter().rev() {
         if let Some(bytes) = scope.files().read(path).map_err(|e| Refusal::internal(e.to_string()))? {
             return Ok(bytes);

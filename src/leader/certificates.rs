@@ -5,7 +5,7 @@
 use axum::Json;
 use axum::extract::{Path, State};
 
-use super::envelope::{Envelope, Refusal};
+use super::envelope::{ANY, Envelope, Refusal};
 use super::secrets::{SecretOut, SecretVersionOut, is_certificate, store_value};
 use super::store::{Issued, Kept, Store, StoreError};
 use super::{AppState, accounts, asked_by, blocking, run_store, store, tls, warnings};
@@ -86,7 +86,9 @@ pub fn served_names(tls_dir: &std::path::Path) -> Result<Vec<String>, String> {
     Ok(served_entries(tls_dir)?.into_iter().map(|entry| entry.name).collect())
 }
 
-pub async fn list_certificates(State(state): State<AppState>) -> Result<Envelope<CertificateList>, Refusal> {
+pub async fn list_certificates<const CODES: u16>(
+    State(state): State<AppState>,
+) -> Result<Envelope<CertificateList>, Refusal<CODES>> {
     let data_dir = state.data_dir.clone();
     run_store(state.store, move |s| {
         // Only a badge, so a TLS folder that cannot be read shows none rather than hiding the list. Deleting refuses.
@@ -147,11 +149,11 @@ pub enum NewCertificate {
     Issued(IssueRequest),
 }
 
-pub async fn create_certificate(
+pub async fn create_certificate<const CODES: u16>(
     State(state): State<AppState>,
     actor: Option<axum::Extension<store::Actor>>,
     Json(req): Json<NewCertificate>,
-) -> Result<Envelope, Refusal> {
+) -> Result<Envelope, Refusal<CODES>> {
     let actor = asked_by(actor);
     match req {
         NewCertificate::Supplied(req) => add_supplied(state, &actor, req).await,
@@ -170,7 +172,11 @@ pub struct SupplyRequest {
     private_key: String,
 }
 
-async fn add_supplied(state: AppState, actor: &store::Actor, req: SupplyRequest) -> Result<Envelope, Refusal> {
+async fn add_supplied<const CODES: u16>(
+    state: AppState,
+    actor: &store::Actor,
+    req: SupplyRequest,
+) -> Result<Envelope, Refusal<CODES>> {
     let event = accounts::event_for(actor, "certificate-create", &req.name, "ok");
     check_pair(&req.certificate, &req.private_key).map_err(Refusal::invalid)?;
     run_store(state.store, move |s| {
@@ -206,7 +212,11 @@ fn a_year() -> i64 {
 }
 
 /// Lists a certificate this leader's own authority issues for the names asked.
-async fn issue_certificate(state: AppState, actor: &store::Actor, req: IssueRequest) -> Result<Envelope, Refusal> {
+async fn issue_certificate<const CODES: u16>(
+    state: AppState,
+    actor: &store::Actor,
+    req: IssueRequest,
+) -> Result<Envelope, Refusal<CODES>> {
     let event = accounts::event_for(actor, "certificate-issue", &req.name, "ok");
     let names: Vec<String> = (req.names.iter().map(|n| n.trim().to_string()))
         .filter(|n| !n.is_empty())
@@ -240,7 +250,10 @@ async fn issue_certificate(state: AppState, actor: &store::Actor, req: IssueRequ
 }
 
 /// A new version of a certificate this leader issues: a chain under its authority for `issued`, and the key.
-async fn sign_under_authority(state: &AppState, issued: &Issued) -> Result<(String, String), Refusal> {
+async fn sign_under_authority<const CODES: u16>(
+    state: &AppState,
+    issued: &Issued,
+) -> Result<(String, String), Refusal<CODES>> {
     let dir = tls::dir_of(&state.data_dir);
     if !crate::startup_config::leader_tls_enabled() || !dir.exists() {
         return Err(Refusal::conflict(
@@ -317,7 +330,7 @@ pub async fn renew_issued(state: &AppState, now_ms: i64) -> Result<Vec<(String, 
     .await?;
     let mut out = Vec::new();
     for (name, how) in due {
-        let renewed = match sign_under_authority(state, &how).await {
+        let renewed = match sign_under_authority::<ANY>(state, &how).await {
             Ok((chain, key)) => {
                 let wanted = name.clone();
                 run_store(state.store.clone(), move |s| {
@@ -344,12 +357,12 @@ async fn kept_as(state: &AppState, name: &str) -> Result<Option<Kept>, StoreErro
 /// the leader serves that certificate; a worker gets it from its next heartbeat.
 ///
 /// `actor` is optional for the reason [`create_certificate`]'s is: a router composed without the gate.
-pub async fn replace_certificate(
+pub async fn replace_certificate<const CODES: u16>(
     State(state): State<AppState>,
     actor: Option<axum::Extension<store::Actor>>,
     Path(name): Path<String>,
     Json(req): Json<CertificateRequest>,
-) -> Result<Envelope, Refusal> {
+) -> Result<Envelope, Refusal<CODES>> {
     check_pair(&req.certificate, &req.private_key).map_err(Refusal::invalid)?;
     let how = match kept_as(&state, &name).await? {
         Some(Kept::Issued(_)) => "issues",
@@ -597,16 +610,16 @@ mod certificate_list_tests {
         state
     }
 
-    async fn issue(state: &AppState, name: &str, names: &[&str]) -> Result<Envelope, Refusal> {
+    async fn issue<const CODES: u16>(state: &AppState, name: &str, names: &[&str]) -> Result<Envelope, Refusal<CODES>> {
         issue_lasting(state, name, names, 365).await
     }
 
-    async fn issue_lasting(
+    async fn issue_lasting<const CODES: u16>(
         state: &AppState,
         name: &str,
         names: &[&str],
         validity_days: i64,
-    ) -> Result<Envelope, Refusal> {
+    ) -> Result<Envelope, Refusal<CODES>> {
         issue_certificate(
             state.clone(),
             &store::Actor::system(),

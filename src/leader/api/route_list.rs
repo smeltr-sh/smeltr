@@ -11,10 +11,12 @@
 //! A route's types are read from its handler's signature, so a route's described types cannot differ from its handler's.
 //! Each module of `api` registers its handlers' routes in its `routes`, and `api::listed_routes` gathers them.
 
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Multipart, Path, Query, State};
 use axum::handler::Handler;
 use axum::http::{HeaderMap, Method};
-use axum::response::Redirect;
+use axum::middleware::map_response;
+use axum::response::{Redirect, Response};
 use axum::routing::{MethodFilter, MethodRouter};
 use axum::{Json, Router};
 use schemars::generate::SchemaSettings;
@@ -25,7 +27,7 @@ use serde_json::{Map, Value, json};
 use crate::leader::access::Level;
 use crate::leader::agent;
 use crate::leader::api::policy::{self, Need};
-use crate::leader::envelope::{ApiError, Envelope};
+use crate::leader::envelope::{ANY, ApiError, At, Envelope, Refusal, codes, refused_with};
 
 /// Where an OpenAPI document holds the types its routes share.
 const COMPONENTS: &str = "/components/schemas";
@@ -85,16 +87,25 @@ pub(crate) struct Shapes {
 
 /// One argument of a handler, or its answer: what it adds to the route's shapes.
 pub(crate) trait Shaped {
+    /// The statuses it can refuse a request with, as [`codes`].
+    const REFUSES: u16 = 0;
+    /// The status of the answer when nothing is refused.
+    const DONE: u16 = 200;
+
     fn shape(_types: &mut Types, _shapes: &mut Shapes) {}
 }
 
 impl<T> Shaped for State<T> {}
 impl<T> Shaped for Extension<T> {}
-impl<T> Shaped for Path<T> {}
+impl<T> Shaped for Path<T> {
+    const REFUSES: u16 = codes([400]);
+}
 impl Shaped for HeaderMap {}
 impl<T> Shaped for ConnectInfo<T> {}
 
 impl<T: JsonSchema> Shaped for Query<T> {
+    const REFUSES: u16 = codes([400]);
+
     fn shape(types: &mut Types, shapes: &mut Shapes) {
         let mut query = shape::<T>(&mut types.requests).to_value();
         // A handler may take its query as several types, each with its own fields.
@@ -106,12 +117,16 @@ impl<T: JsonSchema> Shaped for Query<T> {
 }
 
 impl<T: JsonSchema> Shaped for Json<T> {
+    const REFUSES: u16 = codes([400, 413, 415, 422]);
+
     fn shape(types: &mut Types, shapes: &mut Shapes) {
         shapes.body = Some(shape::<T>(&mut types.requests).to_value());
     }
 }
 
 impl Shaped for Multipart {
+    const REFUSES: u16 = codes([400, 413]);
+
     fn shape(_types: &mut Types, shapes: &mut Shapes) {
         shapes.upload = Some(json_schema!({
             "type": "object",
@@ -127,7 +142,25 @@ impl<T: JsonSchema> Shaped for Envelope<T> {
     }
 }
 
-impl<T: Shaped, Refused> Shaped for Result<T, Refused> {
+impl<const CODES: u16> Shaped for Refusal<CODES> {
+    const REFUSES: u16 = CODES;
+}
+
+/// A body whose handler words the refusal itself.
+impl Shaped for JsonRejection {}
+
+impl<const STATUS: u16, T: Shaped> Shaped for At<STATUS, T> {
+    const DONE: u16 = STATUS;
+
+    fn shape(types: &mut Types, shapes: &mut Shapes) {
+        T::shape(types, shapes);
+    }
+}
+
+impl<T: Shaped, Refused: Shaped> Shaped for Result<T, Refused> {
+    const REFUSES: u16 = T::REFUSES | Refused::REFUSES;
+    const DONE: u16 = T::DONE;
+
     fn shape(types: &mut Types, shapes: &mut Shapes) {
         T::shape(types, shapes);
     }
@@ -135,6 +168,8 @@ impl<T: Shaped, Refused> Shaped for Result<T, Refused> {
 
 /// An argument that may be left out is described like any other. For a body, an empty object does the same as no body.
 impl<T: Shaped> Shaped for Option<T> {
+    const REFUSES: u16 = T::REFUSES;
+
     fn shape(types: &mut Types, shapes: &mut Shapes) {
         T::shape(types, shapes);
     }
@@ -142,19 +177,46 @@ impl<T: Shaped> Shaped for Option<T> {
 
 /// An answer with headers of its own.
 impl<Headers, T: Shaped> Shaped for (Headers, T) {
+    const REFUSES: u16 = T::REFUSES;
+    const DONE: u16 = T::DONE;
+
     fn shape(types: &mut Types, shapes: &mut Shapes) {
         T::shape(types, shapes);
     }
 }
 
 impl Shaped for Redirect {
+    const DONE: u16 = 303;
+
     fn shape(_types: &mut Types, shapes: &mut Shapes) {
         shapes.redirect = true;
     }
 }
 
+/// The statuses a route answers with.
+#[derive(Clone, Copy)]
+pub(crate) struct Answers {
+    done: u16,
+    /// As [`codes`].
+    refuses: u16,
+}
+
+impl Answers {
+    /// Stops a build with debug assertions when a handler answers with a status its type does not list. The compiler
+    /// finds this for a status written in the code. A store error, a Git error and an answer that is refused with
+    /// fields of its own have a status that is known only here.
+    async fn check(self, handler: &str, answer: Response) -> Response {
+        let status = answer.status().as_u16();
+        let listed = [self.done, 500, 503].contains(&status) || refused_with(self.refuses).any(|code| code == status);
+        assert!(listed, "{handler} answered {status}, which its type does not list");
+        answer
+    }
+}
+
 /// A handler whose arguments, `Args`, and answer all say what they add to its route's shapes.
 pub(crate) trait Described<Args> {
+    const ANSWERS: Answers;
+
     fn shapes(types: &mut Types) -> Shapes;
 }
 
@@ -165,6 +227,14 @@ macro_rules! described {
             Handling: Fn($($arg),*) -> Answering,
             Answering: Future<Output = Answer>,
         {
+            const ANSWERS: Answers = Answers {
+                done: Answer::DONE,
+                refuses: {
+                    assert!(Answer::REFUSES != ANY, "the handler's type names no codes");
+                    Answer::REFUSES $(| $arg::REFUSES)*
+                },
+            };
+
             fn shapes(types: &mut Types) -> Shapes {
                 let mut shapes = Shapes::default();
                 $($arg::shape(types, &mut shapes);)*
@@ -202,6 +272,7 @@ struct Operation {
     summary: &'static str,
     /// What a caller must know to use it, or empty.
     note: &'static str,
+    answers: Answers,
     shapes: fn(&mut Types) -> Shapes,
 }
 
@@ -271,11 +342,18 @@ impl<S: Clone + Send + Sync + 'static> Methods<S> {
         T: 'static,
     {
         let filter = MethodFilter::try_from(method.clone()).expect("axum routes this method");
-        self.router = self.router.on(filter, handler);
+        let mut router = MethodRouter::new().on(filter, handler);
+        if cfg!(debug_assertions) {
+            router = router.route_layer(map_response(|answer| {
+                H::ANSWERS.check(std::any::type_name::<H>(), answer)
+            }));
+        }
+        self.router = self.router.merge(router);
         self.list.push(Operation {
             method,
             summary,
             note,
+            answers: H::ANSWERS,
             shapes: H::shapes,
         });
         self
@@ -499,7 +577,8 @@ pub(crate) fn openapi(list: &[Listed]) -> Value {
         let done = match shapes.redirect {
             true => json!({ "303": { "description": "`Location` says where the browser goes next." } }),
             false => {
-                json!({ "2XX": { "description": "Done. `errors` holds any warnings.", "content": answers(true) } })
+                let done = operation.answers.done.to_string();
+                json!({ done: { "description": "Done. `errors` holds any warnings.", "content": answers(true) } })
             }
         };
         let mut described = json!({
@@ -512,6 +591,14 @@ pub(crate) fn openapi(list: &[Listed]) -> Value {
             "parameters": parameters,
             "responses": done,
         });
+        let gate = match need(&operation.method, path) {
+            Need::Public => 0,
+            Need::Account => codes([400, 401]),
+            _ => codes([400, 401, 403]),
+        };
+        for code in refused_with(operation.answers.refuses | gate) {
+            described["responses"][code.to_string()] = json!({ "$ref": "#/components/responses/Refused" });
+        }
         described["responses"]["default"] =
             json!({ "description": "Refused. `errors` says why.", "content": answers(false) });
         let json = shapes.body.map(|body| ("application/json", body));
@@ -538,6 +625,10 @@ pub(crate) fn openapi(list: &[Listed]) -> Value {
         "x-smeltr-types": named_types,
         "components": {
             "schemas": schemas,
+            "responses": { "Refused": {
+                "description": "Refused. `errors` says why.",
+                "content": { "application/json": { "schema": enveloped(&Schema::default(), &error, false) } },
+            } },
             "securitySchemes": {
                 "key": { "type": "http", "scheme": "bearer" },
                 "session": { "type": "apiKey", "in": "cookie", "name": super::gate::SECURE_COOKIE },

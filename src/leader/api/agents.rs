@@ -10,11 +10,10 @@
 
 use axum::Json;
 use axum::extract::{Extension, Query, State};
-use axum::http::StatusCode;
 
 use crate::config_file::{SHARED_DIR, group_subtree};
 use crate::leader::access::{AgentPermissions, ByAgent};
-use crate::leader::envelope::{self, Envelope, Refusal};
+use crate::leader::envelope::{self, Envelope, Refusal, codes};
 use crate::leader::model::{self, Provider, Settings};
 use crate::leader::secrets::Secret;
 use crate::leader::store::{Actor, SecretSave, StoredSettings};
@@ -138,7 +137,7 @@ fn too_long(instructions: &str) -> Option<String> {
 pub(crate) const AGENTS_ARE_OFF: &str = "AI agents are not turned on";
 
 /// Refuses while AI agents are off.
-pub(crate) async fn agents_are_on(auth: &Auth) -> Result<(), Refusal> {
+pub(crate) async fn agents_are_on<const CODES: u16>(auth: &Auth) -> Result<(), Refusal<CODES>> {
     let store = auth.store.clone();
     match store_call(move || model::on(store.as_ref())).await? {
         true => Ok(()),
@@ -150,7 +149,7 @@ pub(crate) async fn agents_are_on(auth: &Auth) -> Result<(), Refusal> {
 async fn get_permissions(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
-) -> Result<Envelope<AgentPermissions>, Refusal> {
+) -> Result<Envelope<AgentPermissions>, Refusal<{ codes([]) }>> {
     let store = auth.store.clone();
     let permissions = store_call(move || store.agent_permissions_of(&actor.id)).await?;
     Ok(Envelope::ok(permissions))
@@ -162,7 +161,7 @@ async fn put_permissions(
     actor: Extension<Actor>,
     by_agent: Option<Extension<ByAgent>>,
     Json(permissions): Json<AgentPermissions>,
-) -> Result<Envelope<AgentPermissions>, Refusal> {
+) -> Result<Envelope<AgentPermissions>, Refusal<{ codes([403, 409, 422]) }>> {
     if by_agent.is_some() {
         return Err(Refusal::forbidden(OWN_PERMISSIONS));
     }
@@ -202,7 +201,7 @@ pub(crate) struct PutInstructions {
 async fn get_instructions(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
-) -> Result<Envelope<InstructionsDto>, Refusal> {
+) -> Result<Envelope<InstructionsDto>, Refusal<{ codes([]) }>> {
     let store = auth.store.clone();
     let instructions = store_call(move || {
         Ok(InstructionsDto {
@@ -220,7 +219,7 @@ async fn put_instructions(
     actor: Extension<Actor>,
     by_agent: Option<Extension<ByAgent>>,
     Json(PutInstructions { instructions }): Json<PutInstructions>,
-) -> Result<Envelope, Refusal> {
+) -> Result<Envelope, Refusal<{ codes([403, 409, 422]) }>> {
     if by_agent.is_some() {
         return Err(Refusal::forbidden(NO_AGENT_INSTRUCTS));
     }
@@ -277,7 +276,7 @@ async fn web_page(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
     Query(WebPageQuery { url, from }): Query<WebPageQuery>,
-) -> Result<Envelope<WebPage>, Refusal> {
+) -> Result<Envelope<WebPage>, Refusal<{ codes([403, 409, 422, 502]) }>> {
     agents_are_on(&auth).await?;
     let store = auth.store.clone();
     let permitted = store_call(move || {
@@ -286,9 +285,7 @@ async fn web_page(
         }))
     });
     let url = permitted.await?.map_err(Refusal::forbidden)?;
-    let text = web::read(url.clone())
-        .await
-        .map_err(|why| Refusal::new(StatusCode::BAD_GATEWAY, why))?;
+    let text = web::read(url.clone()).await.map_err(Refusal::bad_gateway)?;
     Ok(Envelope::ok(WebPage::part(url.into(), &text, from)))
 }
 
@@ -339,18 +336,24 @@ fn names_site(site: &str) -> bool {
 }
 
 /// The settings as stored, with `refused` beside them when a write was: the form shows what to correct.
-async fn answer(auth: &Auth, refused: Option<Refusal>) -> Result<Envelope<AgentSettings>, Refusal> {
+async fn answer<const CODES: u16>(
+    auth: &Auth,
+    refused: Option<Refusal<CODES>>,
+) -> Result<Envelope<AgentSettings>, Refusal<CODES>> {
     let store = auth.store.clone();
     let settings = blocking(move || Settings::read(store.as_ref())).await?;
     let shown = SettingsDto {
         api_key_set: settings.api_key.is_some(),
         settings,
     };
-    Ok(Envelope::settings(shown, refused))
+    Ok(match refused {
+        Some(Refusal { status, errors, .. }) => Envelope::with(envelope::Settings { settings: shown }, status, errors),
+        None => Envelope::settings(shown),
+    })
 }
 
 /// `GET /api/settings/agent`.
-async fn get_settings(State(auth): State<Auth>) -> Result<Envelope<AgentSettings>, Refusal> {
+async fn get_settings(State(auth): State<Auth>) -> Result<Envelope<AgentSettings>, Refusal<{ codes([502]) }>> {
     answer(&auth, None).await
 }
 
@@ -364,7 +367,7 @@ async fn put_settings(
     actor: Extension<Actor>,
     by_agent: Option<Extension<ByAgent>>,
     Json(request): Json<PutSettings>,
-) -> Result<Envelope<AgentSettings>, Refusal> {
+) -> Result<Envelope<AgentSettings>, Refusal<{ codes([403, 422]) }>> {
     if by_agent.is_some() && request.instructions.is_some() {
         return Err(Refusal::forbidden(NO_AGENT_INSTRUCTS));
     }
@@ -375,7 +378,7 @@ async fn put_settings(
     answer(&auth, refused).await
 }
 
-async fn write(auth: &Auth, actor: &Actor, request: PutSettings) -> Result<(), Refusal> {
+async fn write<const CODES: u16>(auth: &Auth, actor: &Actor, request: PutSettings) -> Result<(), Refusal<CODES>> {
     let invalid = |why: &str| Err(Refusal::invalid(why));
     let endpoint = request.endpoint.trim().to_string();
     let model_name = request.model.trim().to_string();

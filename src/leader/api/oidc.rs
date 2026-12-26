@@ -32,7 +32,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, header};
 use axum::response::{AppendHeaders, Redirect};
 
 use crate::leader::access::{Access, Level, Role, given_by};
-use crate::leader::envelope::{self, Envelope, Refusal};
+use crate::leader::envelope::{self, Envelope, Refusal, codes};
 use crate::leader::oidc::{self, Jwks, Provider, RefreshFailure};
 use crate::leader::secrets::Secret;
 use crate::leader::sessions::{Due, Grant};
@@ -483,7 +483,7 @@ pub(crate) struct OfferedDto {
 
 /// `GET /api/auth/oidc`: whether a sign-in through the provider can start. Public, since the sign-in screen asks
 /// before anyone is signed in. Says nothing about which provider.
-async fn offered(State(auth): State<Auth>) -> Result<Envelope<OfferedDto>, Refusal> {
+async fn offered(State(auth): State<Auth>) -> Result<Envelope<OfferedDto>, Refusal<{ codes([]) }>> {
     let settings = usable(&auth).await;
     let settings = settings.map_err(|e| store_unavailable_because("the OIDC settings could not be read", &e))?;
     Ok(Envelope::ok(OfferedDto {
@@ -944,7 +944,10 @@ pub(crate) struct PutSettings {
 }
 
 /// The settings as stored, with `refused` beside them when a write was: the form shows what to correct.
-async fn answer(auth: &Auth, refused: Option<Refusal>) -> Result<Envelope<OidcSettings>, Refusal> {
+async fn answer<const CODES: u16>(
+    auth: &Auth,
+    refused: Option<Refusal<CODES>>,
+) -> Result<Envelope<OidcSettings>, Refusal<CODES>> {
     let store = auth.store.clone();
     let settings = blocking(move || Settings::read(store.as_ref())).await?;
     let shown = SettingsDto {
@@ -952,11 +955,14 @@ async fn answer(auth: &Auth, refused: Option<Refusal>) -> Result<Envelope<OidcSe
         redirect_uri: redirect_uri(auth),
         settings,
     };
-    Ok(Envelope::settings(shown, refused))
+    Ok(match refused {
+        Some(Refusal { status, errors, .. }) => Envelope::with(envelope::Settings { settings: shown }, status, errors),
+        None => Envelope::settings(shown),
+    })
 }
 
 /// `GET /api/settings/oidc`.
-async fn get_settings(State(auth): State<Auth>) -> Result<Envelope<OidcSettings>, Refusal> {
+async fn get_settings(State(auth): State<Auth>) -> Result<Envelope<OidcSettings>, Refusal<{ codes([]) }>> {
     answer(&auth, None).await
 }
 
@@ -972,12 +978,12 @@ async fn put_settings(
     State(auth): State<Auth>,
     axum::Extension(actor): axum::Extension<Actor>,
     Json(request): Json<PutSettings>,
-) -> Result<Envelope<OidcSettings>, Refusal> {
+) -> Result<Envelope<OidcSettings>, Refusal<{ codes([422]) }>> {
     let refused = write(&auth, actor, request).await.err();
     answer(&auth, refused).await
 }
 
-async fn write(auth: &Auth, actor: Actor, request: PutSettings) -> Result<(), Refusal> {
+async fn write<const CODES: u16>(auth: &Auth, actor: Actor, request: PutSettings) -> Result<(), Refusal<CODES>> {
     let invalid = |why: &str| Err(Refusal::invalid(why));
     let _one_at_a_time = auth.oidc.settings_writes.lock().await;
     let store = auth.store.clone();

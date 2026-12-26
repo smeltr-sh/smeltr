@@ -1,7 +1,7 @@
 //! The lines the leader and its workers logged, a page at a time.
 
 use crate::leader::api::route_list::{Methods, Routes};
-use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::envelope::{Envelope, Refusal, codes};
 use crate::leader::series::{Filed, LogFilter};
 use crate::leader::store::StoreError;
 use crate::leader::{AppState, access, blocking};
@@ -119,7 +119,7 @@ async fn get_logs(
     State(state): State<AppState>,
     axum::Extension(access): axum::Extension<access::Access>,
     Query(query): Query<LogsQuery>,
-) -> Result<Envelope<LogsResponse>, Refusal> {
+) -> Result<Envelope<LogsResponse>, Refusal<{ codes([]) }>> {
     let limit = query.limit.unwrap_or(LOGS_PAGE).clamp(1, LOGS_PAGE_MAX);
     let levels: Vec<String> = query
         .level

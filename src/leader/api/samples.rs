@@ -15,7 +15,7 @@ use crate::leader::api::config::{
     Addressed, BranchQuery, ConfigQuery, Reading, Save, Writing, open_for_read, read_status,
 };
 use crate::leader::api::route_list::{Methods, Routes};
-use crate::leader::envelope::{ApiError, Envelope, Refusal};
+use crate::leader::envelope::{ApiError, Envelope, Refusal, codes};
 use crate::leader::store::Actor;
 use crate::leader::{AppState, blocking, git};
 use crate::startup_config::leader_data_dir;
@@ -78,7 +78,10 @@ pub(crate) struct Sample {
 }
 
 /// Fill in when each of `samples`, as `reading` listed them, was last written.
-fn fill_written(reading: &Reading, samples: &mut [config_file::SampleSummary]) -> Result<(), Refusal> {
+fn fill_written<const CODES: u16>(
+    reading: &Reading,
+    samples: &mut [config_file::SampleSummary],
+) -> Result<(), Refusal<CODES>> {
     let in_repo = |s: &config_file::SampleSummary| format!("{}/{}", reading.prefix, s.path);
     let paths: Vec<String> = samples.iter().map(in_repo).collect();
     let written = git::last_changed(&reading.repo, &reading.commit, &paths)?;
@@ -91,13 +94,13 @@ fn fill_written(reading: &Reading, samples: &mut [config_file::SampleSummary]) -
 async fn list_samples(
     AxPath(area): AxPath<String>,
     Query(q): Query<BranchQuery>,
-) -> Result<Envelope<Samples>, Refusal> {
+) -> Result<Envelope<Samples>, Refusal<{ codes([404]) }>> {
     let branch = q.name().to_string();
     let (samples, unreadable, commit) = blocking(move || {
         let reading = open_for_read(&branch, &area)?;
         let (mut samples, unreadable) = config_file::list_samples(&mut reading.files());
         fill_written(&reading, &mut samples)?;
-        Ok::<_, Refusal>((samples, unreadable, reading.commit))
+        Ok::<_, Refusal<_>>((samples, unreadable, reading.commit))
     })
     .await?;
     let status = read_status(&unreadable);
@@ -112,12 +115,12 @@ async fn list_samples(
 async fn get_sample(
     AxPath((area, id)): AxPath<(String, String)>,
     Query(q): Query<ConfigQuery>,
-) -> Result<Envelope<Sample>, Refusal> {
+) -> Result<Envelope<Sample>, Refusal<{ codes([404, 422]) }>> {
     let read = blocking(move || {
         let reading = q.open_in(&leader_data_dir(), &area)?;
         let sample =
             config_file::read_sample(&mut reading.files(), &id).map_err(|e| Refusal::internal(e.to_string()))?;
-        Ok::<_, Refusal>((sample, reading.commit))
+        Ok::<_, Refusal<_>>((sample, reading.commit))
     })
     .await;
     match read? {
@@ -139,7 +142,7 @@ async fn put_sample(
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
     Json(mut sample): Json<config_file::SampleDto>,
-) -> Result<Envelope<Save>, Refusal> {
+) -> Result<Envelope<Save>, Refusal<{ codes([404, 409, 422]) }>> {
     sample.id = id;
     if let Err(message) = config_file::refuse_sample_size(sample.table.rows.len()) {
         return Err(Refusal::invalid(message));
@@ -164,7 +167,7 @@ async fn delete_sample(
     Extension(actor): Extension<Actor>,
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
-) -> Result<Envelope<Save>, Refusal> {
+) -> Result<Envelope<Save>, Refusal<{ codes([404, 409, 422]) }>> {
     blocking(move || {
         let message = format!("delete sample {id}");
         at.open().map_or_else(Save::refused, |writing| {
@@ -239,13 +242,13 @@ fn refuse_slug_collision(
 }
 
 /// One commit setting `samples/<slug>.json` to `content`, or removing it when that is `None`.
-fn write_sample_file(
+fn write_sample_file<const CODES: u16>(
     writing: Writing,
     id: &str,
     content: Option<Vec<u8>>,
     message: &str,
     author: &Actor,
-) -> Result<Envelope<Save>, Refusal> {
+) -> Result<Envelope<Save>, Refusal<CODES>> {
     match config_file::sample_path(id) {
         Ok(path) => write_one_file(writing, path, id, content, message, author, refuse_sample_collision),
         Err(e) => Err(Refusal::invalid(e.to_string())),
@@ -253,13 +256,13 @@ fn write_sample_file(
 }
 
 /// One commit setting `tests/<slug>.json` to `content`, or removing it when that is `None`.
-pub(crate) fn write_test_file(
+pub(crate) fn write_test_file<const CODES: u16>(
     writing: Writing,
     id: &str,
     content: Option<Vec<u8>>,
     message: &str,
     author: &Actor,
-) -> Result<Envelope<Save>, Refusal> {
+) -> Result<Envelope<Save>, Refusal<CODES>> {
     match config_file::test_path(id) {
         Ok(path) => write_one_file(writing, path, id, content, message, author, refuse_test_collision),
         Err(e) => Err(Refusal::invalid(e.to_string())),
@@ -268,7 +271,7 @@ pub(crate) fn write_test_file(
 
 /// One commit over one bundle file the deployment does not read, so no whole-bundle validation runs -- see the
 /// module's comment.
-fn write_one_file(
+fn write_one_file<const CODES: u16>(
     writing: Writing,
     path: String,
     id: &str,
@@ -276,7 +279,7 @@ fn write_one_file(
     message: &str,
     author: &Actor,
     refuse: RefuseCollision,
-) -> Result<Envelope<Save>, Refusal> {
+) -> Result<Envelope<Save>, Refusal<CODES>> {
     refuse(&mut writing.files(), &path, id, &content).map_err(Refusal::conflict)?;
     Save::answer(
         writing.commit(vec![git::FileEdit { path, content }], message, author),

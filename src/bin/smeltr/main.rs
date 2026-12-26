@@ -1337,7 +1337,10 @@ async fn run_leader() {
     }
 
     // `main` is what every deploy moves the fleet to, so it is what a startup check reports on.
-    match api::config::Reading::open(smeltr::leader::git::MAIN_BRANCH, config_file::SHARED_DIR) {
+    match api::config::Reading::open::<{ smeltr::leader::envelope::ANY }>(
+        smeltr::leader::git::MAIN_BRANCH,
+        config_file::SHARED_DIR,
+    ) {
         Ok(reading) => api::config::startup_validate(&reading),
         Err(e) => tracing::warn!(
             name: "main_unreadable", target: "deploy",

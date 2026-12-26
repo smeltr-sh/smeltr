@@ -12,7 +12,7 @@ use axum::extract::Extension;
 use axum::http::StatusCode;
 
 use crate::config_file::{self, MoveRow, Moving, Objects, Part, PartId, describe};
-use crate::leader::envelope::{ApiError, Envelope, Refusal};
+use crate::leader::envelope::{ApiError, Envelope, Refusal, codes};
 use crate::leader::store::Actor;
 
 use crate::leader::api;
@@ -87,7 +87,7 @@ async fn move_objects(
     access: Extension<crate::leader::access::Access>,
     at: Addressed,
     ask: Json<MoveAsk>,
-) -> Result<Envelope<MoveAnswer>, Refusal> {
+) -> Result<Envelope<MoveAnswer>, Refusal<{ codes([403, 404, 409, 422]) }>> {
     asked(actor, access, at, ask, Go::Write).await
 }
 
@@ -98,7 +98,7 @@ async fn preview_move(
     access: Extension<crate::leader::access::Access>,
     at: Addressed,
     ask: Json<MoveAsk>,
-) -> Result<Envelope<MoveAnswer>, Refusal> {
+) -> Result<Envelope<MoveAnswer>, Refusal<{ codes([403, 404, 409, 422]) }>> {
     asked(actor, access, at, ask, Go::List).await
 }
 
@@ -109,13 +109,13 @@ pub(crate) enum Go {
     List,
 }
 
-async fn asked(
+async fn asked<const CODES: u16>(
     Extension(actor): Extension<Actor>,
     Extension(access): Extension<crate::leader::access::Access>,
     at: Addressed,
     Json(ask): Json<MoveAsk>,
     go: Go,
-) -> Result<Envelope<MoveAnswer>, Refusal> {
+) -> Result<Envelope<MoveAnswer>, Refusal<CODES>> {
     // The gate judged the area moved from, which the path names. The one moved to is in the body.
     let need = crate::leader::api::policy::Need::Area {
         area: ask.to.clone(),
@@ -133,13 +133,13 @@ async fn asked(
 }
 
 /// [`move_objects`] once both areas are open. Blocking.
-pub(crate) fn move_between(
+pub(crate) fn move_between<const CODES: u16>(
     mut from: Writing,
     mut to: Writing,
     ask: MoveAsk,
     go: Go,
     author: &Actor,
-) -> Result<Envelope<MoveAnswer>, Refusal> {
+) -> Result<Envelope<MoveAnswer>, Refusal<CODES>> {
     let what = format!("{} {:?}", describe(ask.part), ask.id);
     if to.area() == from.area() {
         return Err(Refusal::invalid(format!("{what} is in {} already", to.area())));
@@ -172,7 +172,7 @@ pub(crate) fn move_between(
     if exceptions.is_empty() {
         match from.move_edits(&mut to, moving.going(&going)) {
             Ok(e) => edits = Some(e),
-            Err(refused) => exceptions.extend(refused.errors.into_iter().map(|e| e.message)),
+            Err::<_, Refusal>(refused) => exceptions.extend(refused.errors.into_iter().map(|e| e.message)),
         }
     }
 
@@ -209,7 +209,7 @@ pub(crate) fn move_between(
 }
 
 /// Every object `writing`'s area holds, its samples and tests among them.
-fn all_objects(writing: &Writing) -> Result<Objects, Refusal> {
+fn all_objects<const CODES: u16>(writing: &Writing) -> Result<Objects, Refusal<CODES>> {
     let mut files = writing.files();
     let samples = config_file::list_samples(&mut files).0;
     let tests = config_file::list_tests(&mut files).0;
@@ -219,7 +219,7 @@ fn all_objects(writing: &Writing) -> Result<Objects, Refusal> {
 }
 
 /// What `to`'s own area holds of the samples and tests `here` holds, beside its bundle.
-fn scope_of(to: &Writing, here: &Objects) -> Result<Objects, Refusal> {
+fn scope_of<const CODES: u16>(to: &Writing, here: &Objects) -> Result<Objects, Refusal<CODES>> {
     let samples: Vec<&str> = here.samples.iter().map(|s| s.id.as_str()).collect();
     let tests: Vec<&str> = here.tests.iter().map(|t| t.id.as_str()).collect();
     scope_objects(to, to.prefix(), to.read().file, &samples, &tests)

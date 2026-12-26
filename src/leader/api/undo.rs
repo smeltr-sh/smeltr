@@ -9,7 +9,7 @@ use crate::config_file;
 use crate::leader::api::config::{Addressed, Reading, Save, Touches, Writing};
 use crate::leader::api::files::{does_not_load, refuse_removing_manifest};
 use crate::leader::api::route_list::{Methods, Routes};
-use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::envelope::{Envelope, Refusal, codes};
 use crate::leader::store::Actor;
 use crate::leader::{AppState, blocking, git};
 use crate::startup_config::leader_data_dir;
@@ -92,7 +92,7 @@ async fn undo(
     Extension(actor): Extension<Actor>,
     at: Addressed,
     Json(req): Json<UndoRequest>,
-) -> Result<Envelope<Save>, Refusal> {
+) -> Result<Envelope<Save>, Refusal<{ codes([404, 409, 422]) }>> {
     blocking(move || undo_in(&leader_data_dir(), &at.branch, at.base, &at.area, req, &actor)).await
 }
 
@@ -156,14 +156,14 @@ fn put_back_into<T: serde::Serialize + Clone>(
     Some((p.same, p.name))
 }
 
-fn undo_in(
+fn undo_in<const CODES: u16>(
     data_dir: &Path,
     branch: &str,
     base: Option<String>,
     scope: &str,
     req: UndoRequest,
     author: &Actor,
-) -> Result<Envelope<Save>, Refusal> {
+) -> Result<Envelope<Save>, Refusal<CODES>> {
     let mut writing = match Writing::open_in(data_dir, branch, base.as_deref(), scope) {
         Ok(writing) => writing,
         Err(e) => return Save::refused(e),
@@ -258,7 +258,7 @@ fn undo_in(
 /// Only a file no section owns -- a sample, a test, a lookup file -- or one that does not read at either end: a
 /// section's objects go back one at a time, each judged as a save of its section is. The bytes it writes are the
 /// ones `main` held there, so it is not refused for a file that does not read: putting such a file back is the point.
-fn undo_file_in(
+fn undo_file_in<const CODES: u16>(
     data_dir: &Path,
     branch: &str,
     scope: &str,
@@ -266,7 +266,7 @@ fn undo_file_in(
     left_at: &str,
     within: &str,
     author: &Actor,
-) -> Result<Envelope<Save>, Refusal> {
+) -> Result<Envelope<Save>, Refusal<CODES>> {
     let path = format!("{}/{within}", writing.prefix());
     // A `..` would reach past the bundle the checks below read.
     if within

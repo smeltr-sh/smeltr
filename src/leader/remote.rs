@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use crate::lookup::store::{self, Pointer};
 
-use super::envelope::Refusal;
+use super::envelope::{ANY, Refusal};
 use super::pkt_line::{Packet, line as pkt_line};
 use super::secrets::Secret;
 use super::store::{Actor, Store, StoreError, StoredSettings};
@@ -911,7 +911,7 @@ impl Syncing {
 }
 
 /// Sync now, after any sync already running. Answers what it found; with no remote set, nothing is done.
-pub(crate) async fn sync_now(state: &AppState) -> Result<SyncState, Refusal> {
+pub(crate) async fn sync_now<const CODES: u16>(state: &AppState) -> Result<SyncState, Refusal<CODES>> {
     let _turn = state.remote.turn.lock().await;
     let Some(remote) = run_store(state.store.clone(), configured).await? else {
         return Err(Refusal::conflict("no remote is set"));
@@ -982,7 +982,7 @@ pub async fn poll(state: AppState) {
         };
         // Here and not in `sync_now`, which an administrator's sync also takes.
         let pass = tracing::trace_span!(target: "git", "a background pass", task = "sync with the git remote");
-        let _ = tracing::Instrument::instrument(sync_now(&state), pass).await;
+        let _ = tracing::Instrument::instrument(sync_now::<ANY>(&state), pass).await;
         tokio::select! {
             _ = tokio::time::sleep(every) => {}
             _ = state.remote.settings_changed.notified() => {}
@@ -1163,7 +1163,12 @@ pub(crate) fn push_branch(
 /// Approve `branch` onto the host's `main`: squash it as Approve does, push the squash by a lease on the `main` last
 /// fetched, and only once the host has taken it, move `main` and the fleet. Answers the deployed commit. A host that
 /// refuses, its branch protection or a `main` that moved, leaves everything where it was.
-pub fn approve(data_dir: &Path, remote: &Remote, branch: &str, author: &Actor) -> Result<String, Refusal> {
+pub fn approve<const CODES: u16>(
+    data_dir: &Path,
+    remote: &Remote,
+    branch: &str,
+    author: &Actor,
+) -> Result<String, Refusal<CODES>> {
     let tip = git::branch_tip(&git::repo_path(data_dir), branch)
         .ok_or_else(|| Refusal::not_found(format!("there is no branch {branch}")))?;
     approve_at(data_dir, remote, branch, &tip, author)
@@ -1171,13 +1176,13 @@ pub fn approve(data_dir: &Path, remote: &Remote, branch: &str, author: &Actor) -
 
 /// [`approve`] of `branch` at `tip`, the tip the caller judged, refused once the branch has moved from it
 /// (`git::squash_change_at`).
-pub fn approve_at(
+pub fn approve_at<const CODES: u16>(
     data_dir: &Path,
     remote: &Remote,
     branch: &str,
     tip: &str,
     author: &Actor,
-) -> Result<String, Refusal> {
+) -> Result<String, Refusal<CODES>> {
     if !remote.approve_pushes {
         return Err(Refusal::conflict(format!(
             "this leader follows {}'s main: merge the change there, and the leader follows it",

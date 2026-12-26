@@ -2,7 +2,7 @@
 
 use crate::core::time::now_millis;
 use crate::leader::api::route_list::{Methods, Routes};
-use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::envelope::{Envelope, Refusal, codes};
 use crate::leader::query::{Draw, SeriesAnswer, StoredMetric, answer, metrics};
 use crate::leader::{AppState, access};
 use axum::extract::{Query, State};
@@ -71,7 +71,7 @@ async fn get_series(
     State(state): State<AppState>,
     axum::Extension(access): axum::Extension<access::Access>,
     Query(query): Query<SeriesQuery>,
-) -> Result<Envelope<SeriesAnswer>, Refusal> {
+) -> Result<Envelope<SeriesAnswer>, Refusal<{ codes([400]) }>> {
     let Some(store) = state.registry.series() else {
         return Err(Refusal::unavailable("this leader keeps no series"));
     };
@@ -87,7 +87,7 @@ async fn get_series(
 async fn get_metrics(
     State(state): State<AppState>,
     axum::Extension(access): axum::Extension<access::Access>,
-) -> Result<Envelope<MetricList>, Refusal> {
+) -> Result<Envelope<MetricList>, Refusal<{ codes([]) }>> {
     let Some(store) = state.registry.series() else {
         return Ok(Envelope::ok(MetricList { metrics: Vec::new() }));
     };

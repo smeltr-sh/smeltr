@@ -1,7 +1,7 @@
 //! Asking one worker to restart or shut down, on its next heartbeat.
 
 use crate::leader::api::route_list::{Methods, Routes};
-use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::envelope::{Envelope, Refusal, codes};
 use crate::leader::{AppState, accounts, asked_by, heartbeat_window, run_store, store};
 use axum::extract::{Path, State};
 
@@ -33,7 +33,7 @@ pub(crate) async fn restart_worker(
     State(state): State<AppState>,
     actor: Option<axum::Extension<store::Actor>>,
     Path(worker_id): Path<String>,
-) -> Result<Envelope, Refusal> {
+) -> Result<Envelope, Refusal<{ codes([404, 409]) }>> {
     ask_worker(
         &state,
         &asked_by(actor),
@@ -49,7 +49,7 @@ pub(crate) async fn shutdown_worker(
     State(state): State<AppState>,
     actor: Option<axum::Extension<store::Actor>>,
     Path(worker_id): Path<String>,
-) -> Result<Envelope, Refusal> {
+) -> Result<Envelope, Refusal<{ codes([404, 409]) }>> {
     ask_worker(
         &state,
         &asked_by(actor),
@@ -62,13 +62,13 @@ pub(crate) async fn shutdown_worker(
 
 /// Asks `worker_id` to act, on its next heartbeat. The ask is in memory and the worker's to carry out, so the
 /// security event says who asked, logged once the ask is taken.
-async fn ask_worker(
+async fn ask_worker<const CODES: u16>(
     state: &AppState,
     actor: &store::Actor,
     worker_id: &str,
     action: crate::heartbeat::DirectiveAction,
     what: &'static str,
-) -> Result<Envelope, Refusal> {
+) -> Result<Envelope, Refusal<CODES>> {
     let id = worker_id.to_string();
     let revoked = run_store(state.store.clone(), move |s| {
         Ok(s.list_worker_credentials()?

@@ -6,7 +6,7 @@ use crate::config_file;
 use crate::leader::api;
 use crate::leader::api::map::{group_bundles, visible_groups};
 use crate::leader::api::route_list::{Methods, Routes};
-use crate::leader::envelope::{ApiError, Envelope, Refusal};
+use crate::leader::envelope::{ApiError, Envelope, Refusal, codes};
 use crate::leader::{AppState, blocking};
 
 pub(crate) fn routes() -> Routes<AppState> {
@@ -60,7 +60,7 @@ async fn get_connections(
     axum::Extension(access): axum::Extension<crate::leader::access::Access>,
     axum::extract::Path((area, section, id)): axum::extract::Path<(String, String, String)>,
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
-) -> Result<Envelope<crate::leader::connections::ObjectConnections>, Refusal> {
+) -> Result<Envelope<crate::leader::connections::ObjectConnections>, Refusal<{ codes([404]) }>> {
     let Some(kind) = kind_of_section(&section) else {
         return Err(Refusal::not_found(format!(
             "an area holds no section {section:?}; sections are sources, routes, pipelines, destinations, lookups, \
@@ -68,7 +68,7 @@ async fn get_connections(
         )));
     };
     let branch = q.name().to_string();
-    let read = move || -> Result<_, Refusal> {
+    let read = move || -> Result<_, Refusal<_>> {
         let shared = api::config::Reading::open(&branch, config_file::SHARED_DIR)?;
         // A group's own object runs in that group alone; one `shared/` declares, in every group the caller may see.
         let groups = if area == config_file::SHARED_DIR {
@@ -99,7 +99,7 @@ pub(crate) struct PipelineCallers {
 async fn pipeline_callers(
     axum::extract::Path(area): axum::extract::Path<String>,
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
-) -> Result<Envelope<PipelineCallers>, Refusal> {
+) -> Result<Envelope<PipelineCallers>, Refusal<{ codes([404]) }>> {
     let branch = q.name().to_string();
     blocking(move || {
         let reading = api::config::Reading::open(&branch, &area)?;

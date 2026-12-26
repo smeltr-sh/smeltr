@@ -314,7 +314,7 @@ pub(crate) fn versions_to_forget<T: Ord + Clone>(held: &[T], keep: usize, pinned
 
 /// Refuses a secret route that means nothing for a certificate's key: its value is set with its chain, and nothing
 /// verifies it as a secret.
-pub(crate) async fn not_a_certificate(state: &AppState, name: &str) -> Result<(), Refusal> {
+pub(crate) async fn not_a_certificate<const CODES: u16>(state: &AppState, name: &str) -> Result<(), Refusal<CODES>> {
     match is_certificate(state, name).await? {
         false => Ok(()),
         true => Err(Refusal::conflict(format!(
@@ -334,13 +334,13 @@ pub(crate) async fn is_certificate(state: &AppState, name: &str) -> Result<bool,
 
 /// [`store_secret_value`] for a value already checked, with its certificate chain where it is a certificate's key.
 /// `actor` is who stored it, for its security event; the retention that follows is the leader's own.
-pub(crate) async fn store_value(
+pub(crate) async fn store_value<const CODES: u16>(
     state: AppState,
     actor: &store::Actor,
     name: String,
     value: String,
     chain: Option<String>,
-) -> Result<Envelope, Refusal> {
+) -> Result<Envelope, Refusal<CODES>> {
     let store = state.store.clone();
     {
         let name = name.clone();
@@ -415,13 +415,13 @@ pub(crate) struct Repointed {
 /// than being dropped on the way back out.
 ///
 /// Blocking; the caller is inside `spawn_blocking`.
-pub(crate) fn point_secret_references(
+pub(crate) fn point_secret_references<const CODES: u16>(
     data_dir: &std::path::Path,
     branch: &str,
     name: &str,
     version: i64,
     actor: &store::Actor,
-) -> Result<Repointed, Refusal> {
+) -> Result<Repointed, Refusal<CODES>> {
     let repo = git::repo_path(data_dir);
     // The branch tip when there is one, so a bump lands on top of edits already there rather than reverting them.
     let expected = git::branch_tip(&repo, branch);

@@ -3,7 +3,7 @@
 use crate::config_file;
 use crate::core::time::now_millis;
 use crate::leader::api::route_list::{Methods, Routes};
-use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::envelope::{Envelope, Refusal, codes};
 use crate::leader::{AppState, api, blocking};
 
 pub(crate) fn routes() -> Routes<AppState> {
@@ -53,7 +53,7 @@ async fn get_map(
     axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     axum::Extension(access): axum::Extension<crate::leader::access::Access>,
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
-) -> Result<Envelope<crate::leader::map::Map>, Refusal> {
+) -> Result<Envelope<crate::leader::map::Map>, Refusal<{ codes([404]) }>> {
     let branch = q.name().to_string();
     let read = move || -> Result<
         (
@@ -62,7 +62,7 @@ async fn get_map(
             Vec<crate::leader::map::GroupBundle>,
             String,
         ),
-        Refusal,
+        Refusal<_>,
     > {
         let shared = api::config::Reading::open(&branch, config_file::SHARED_DIR)?;
         let groups = group_bundles(&shared, visible_groups(&shared, &access)?)?;
@@ -73,7 +73,7 @@ async fn get_map(
     // Compiling is the expensive part -- `run_route_preview` above pays the same cost the same way -- so it runs
     // off the async executor too.
     let build = move || {
-        Ok::<_, Refusal>(crate::leader::map::build(
+        Ok::<_, Refusal<_>>(crate::leader::map::build(
             shared_raw,
             &shared_at,
             groups,
@@ -98,7 +98,7 @@ async fn get_map_measurements(
     axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     axum::Extension(access): axum::Extension<crate::leader::access::Access>,
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
-) -> Result<Envelope<crate::leader::measurements::Measurements>, Refusal> {
+) -> Result<Envelope<crate::leader::measurements::Measurements>, Refusal<{ codes([404]) }>> {
     use crate::leader::measurements::Measurements;
     let branch = q.name().to_string();
     let warnings = crate::leader::warnings::warnings_snapshot(&state).await?;
@@ -109,7 +109,7 @@ async fn get_map_measurements(
         true,
     )
     .await;
-    let answer = move || -> Result<Measurements, Refusal> {
+    let answer = move || -> Result<Measurements, Refusal<_>> {
         let commit = api::config::Reading::open(&branch, config_file::SHARED_DIR)?.commit;
         let sources = state.store.assigned_sources().unwrap_or_else(|e| {
             tracing::warn!(
@@ -178,7 +178,7 @@ async fn get_stats(
     axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     axum::extract::Path(group): axum::extract::Path<String>,
     axum::extract::Query(q): axum::extract::Query<StatsQuery>,
-) -> Envelope<crate::leader::stats::Stats> {
+) -> Result<Envelope<crate::leader::stats::Stats>, Refusal<{ codes([404]) }>> {
     let branch = q.branch.name().to_string();
     let (kind, id) = (q.kind, q.id.clone());
     let window =
@@ -189,50 +189,47 @@ async fn get_stats(
     // touching the registry back on the executor.
     let answer = {
         let (group, id) = (group.clone(), id.clone());
-        move || -> Result<Envelope<crate::leader::stats::Stats>, Refusal> {
-            let loaded = api::config::Reading::open(&branch, &group).and_then(|reading| {
-                let repo = crate::leader::git::repo_path(&crate::startup_config::leader_data_dir());
-                crate::leader::tree::known_group_at(&repo, &reading.commit, &group)?
-                    .ok_or_else(|| Refusal::not_found(format!("there is no worker group {group:?}")))?
-                    .without_errors()
-                    .map_err(|e| Refusal::internal(e.to_string()))
-            });
-            Ok(match loaded {
-                Err(e) => crate::leader::stats::Stats::failed(&group, kind, &id, e),
-                Ok(system) => {
-                    // A queue's fill is a level, not a total, so it comes off the freshest heartbeat rather than
-                    // the series (`stats::Live`).
-                    let snapshot = state.registry.snapshot();
-                    let live = crate::leader::stats::Live {
-                        snapshot: &snapshot,
-                        heartbeat_interval: crate::startup_config::leader_heartbeat_interval(),
-                        learning: crate::leader::marks::Marks::read(&state.store),
-                    };
-                    crate::leader::stats::build(&group, &system, kind, &id, window, state.registry.series(), live)
-                }
-            })
+        move || -> Result<Envelope<crate::leader::stats::Stats>, Refusal<{ codes([404]) }>> {
+            let reading = api::config::Reading::open(&branch, &group)?;
+            let repo = crate::leader::git::repo_path(&crate::startup_config::leader_data_dir());
+            let system = crate::leader::tree::known_group_at(&repo, &reading.commit, &group)?
+                .ok_or_else(|| Refusal::not_found(format!("there is no worker group {group:?}")))?
+                .without_errors()
+                .map_err(|e| Refusal::internal(e.to_string()))?;
+            // A queue's fill is a level, not a total, so it comes off the freshest heartbeat rather than the series
+            // (`stats::Live`).
+            let snapshot = state.registry.snapshot();
+            let live = crate::leader::stats::Live {
+                snapshot: &snapshot,
+                heartbeat_interval: crate::startup_config::leader_heartbeat_interval(),
+                learning: crate::leader::marks::Marks::read(&state.store),
+            };
+            let series = state.registry.series();
+            Ok(crate::leader::stats::build(
+                &group, &system, kind, &id, window, series, live,
+            ))
         }
     };
     let answered = blocking(answer).await;
-    answered.unwrap_or_else(|e| crate::leader::stats::Stats::failed(&group, kind, &id, e))
+    Ok(answered.unwrap_or_else(|e| crate::leader::stats::Stats::failed(&group, kind, &id, e)))
 }
 
 /// Every group `shared`'s branch holds that `access` may see, by the same enumerator `api::worker_groups` lists them
 /// with -- `shared`'s reading already resolved the branch to a commit, so that is what "this branch's groups" means.
-pub(crate) fn visible_groups(
+pub(crate) fn visible_groups<const CODES: u16>(
     shared: &api::config::Reading,
     access: &crate::leader::access::Access,
-) -> Result<Vec<String>, Refusal> {
+) -> Result<Vec<String>, Refusal<CODES>> {
     let repo = crate::leader::git::repo_path(&crate::startup_config::leader_data_dir());
     let all = crate::leader::tree::groups_at(&repo, &shared.commit).map_err(|e| Refusal::internal(e.to_string()))?;
     Ok(crate::leader::map::visible_groups(all, access))
 }
 
 /// Each of `ids`, read at the commit `shared` was.
-pub(crate) fn group_bundles(
+pub(crate) fn group_bundles<const CODES: u16>(
     shared: &api::config::Reading,
     ids: Vec<String>,
-) -> Result<Vec<crate::leader::map::GroupBundle>, Refusal> {
+) -> Result<Vec<crate::leader::map::GroupBundle>, Refusal<CODES>> {
     ids.into_iter()
         .map(|id| {
             let reading = shared.sibling(&id)?;

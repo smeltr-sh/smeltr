@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use axum::body::Body;
 use axum::extract::{Extension, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, header};
 use axum::{Json, Router};
 use futures_util::FutureExt;
 use serde_json::{Value, json};
@@ -26,7 +26,7 @@ use crate::leader::access::ByAgent;
 use crate::leader::agent::{self, Answer, ApiCall, Ended, Host, Instructions};
 use crate::leader::blocking;
 use crate::leader::docs::snippet;
-use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::envelope::{At, Envelope, Refusal, codes};
 use crate::leader::model::{self, Effort, Fresh, Page, Said, Settings, Turn};
 use crate::leader::store::{Actor, ConversationRecord, StoreError};
 
@@ -390,7 +390,7 @@ enum Item {
 
 /// What every chat route but reading one refuses first: an agent, since a conversation is its person's, and anyone
 /// while AI agents are off.
-async fn may_chat(auth: &Auth, by_agent: &Option<Extension<ByAgent>>) -> Result<(), Refusal> {
+async fn may_chat<const CODES: u16>(auth: &Auth, by_agent: &Option<Extension<ByAgent>>) -> Result<(), Refusal<CODES>> {
     if by_agent.is_some() {
         return Err(Refusal::forbidden("an agent cannot use its person's conversations"));
     }
@@ -398,7 +398,7 @@ async fn may_chat(auth: &Auth, by_agent: &Option<Extension<ByAgent>>) -> Result<
 }
 
 /// What `request` says, or the refusal of a message that says nothing.
-fn said(request: &Message) -> Result<String, Refusal> {
+fn said<const CODES: u16>(request: &Message) -> Result<String, Refusal<CODES>> {
     let message = request.message.trim().to_string();
     match message.is_empty() {
         true => Err(Refusal::invalid("a message cannot be empty")),
@@ -407,7 +407,7 @@ fn said(request: &Message) -> Result<String, Refusal> {
 }
 
 /// The caller's conversation `id`, or the refusal to answer with.
-async fn owned(auth: &Auth, actor: &Actor, id: &str) -> Result<ConversationRecord, Refusal> {
+async fn owned<const CODES: u16>(auth: &Auth, actor: &Actor, id: &str) -> Result<ConversationRecord, Refusal<CODES>> {
     let store = auth.store.clone();
     let id = id.to_string();
     match store_call(move || store.conversation(&id)).await? {
@@ -433,7 +433,7 @@ async fn start(
     by_agent: Option<Extension<ByAgent>>,
     headers: HeaderMap,
     Json(request): Json<Message>,
-) -> Result<(StatusCode, Envelope<Started>), Refusal> {
+) -> Result<At<202, Envelope<Started>>, Refusal<{ codes([403, 404, 409, 422]) }>> {
     may_chat(&auth, &by_agent).await?;
     let message = said(&request)?;
     let at = now_millis();
@@ -449,7 +449,7 @@ async fn start(
     store_call(move || store.create_conversation(&kept)).await?;
     let job = Job::Message(request.asked(message));
     begin(&auth, &actor, &headers, &conversation.id, job, request.picked(), any).await?;
-    Ok((StatusCode::ACCEPTED, Envelope::ok(Started { id: conversation.id })))
+    Ok(At(Envelope::ok(Started { id: conversation.id })))
 }
 
 /// `POST /api/agent/conversations/{id}/messages`: say something more, once the turn before has ended.
@@ -460,13 +460,13 @@ async fn add_message(
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(request): Json<Message>,
-) -> Result<(StatusCode, Envelope), Refusal> {
+) -> Result<At<202, Envelope>, Refusal<{ codes([403, 404, 409, 422]) }>> {
     may_chat(&auth, &by_agent).await?;
     let message = said(&request)?;
     owned(&auth, &actor, &id).await?;
     let job = Job::Message(request.asked(message));
     begin(&auth, &actor, &headers, &id, job, request.picked(), any).await?;
-    Ok((StatusCode::ACCEPTED, Envelope::done()))
+    Ok(At(Envelope::done()))
 }
 
 /// `POST /api/agent/conversations/{id}/context`: begin the model's reading of the conversation again, from a summary
@@ -478,7 +478,7 @@ async fn context(
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(request): Json<Restart>,
-) -> Result<(StatusCode, Envelope), Refusal> {
+) -> Result<At<202, Envelope>, Refusal<{ codes([403, 404, 409]) }>> {
     may_chat(&auth, &by_agent).await?;
     owned(&auth, &actor, &id).await?;
     let job = Job::Fresh {
@@ -489,7 +489,7 @@ async fn context(
             .then_some("nothing has been said since the conversation began again")
     };
     begin(&auth, &actor, &headers, &id, job, Picked::default(), said_nothing).await?;
-    Ok((StatusCode::ACCEPTED, Envelope::done()))
+    Ok(At(Envelope::done()))
 }
 
 /// No refusal: any conversation can take a message.
@@ -499,7 +499,7 @@ fn any(_: &[Turn]) -> Option<&'static str> {
 
 /// Start a turn of `id` in the background from its turns as they stand, unless one runs or `refusal` says why
 /// those turns cannot start one.
-async fn begin(
+async fn begin<const CODES: u16>(
     auth: &Auth,
     actor: &Actor,
     headers: &HeaderMap,
@@ -507,7 +507,7 @@ async fn begin(
     job: Job,
     picked: Picked,
     refusal: fn(&[Turn]) -> Option<&'static str>,
-) -> Result<(), Refusal> {
+) -> Result<(), Refusal<CODES>> {
     let stop = Arc::new(AtomicBool::new(false));
     let slot = auth.chats.slot(id);
     let (held, store, read, flag) = (slot.clone(), auth.store.clone(), id.to_string(), stop.clone());
@@ -797,7 +797,7 @@ async fn list(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
     by_agent: Option<Extension<ByAgent>>,
-) -> Result<Envelope<Conversations>, Refusal> {
+) -> Result<Envelope<Conversations>, Refusal<{ codes([403, 409]) }>> {
     may_chat(&auth, &by_agent).await?;
     let store = auth.store.clone();
     let user_id = actor.id.clone();
@@ -820,15 +820,13 @@ pub(crate) struct Models {
 
 /// `GET /api/agent/models`: the models the stored key reaches, and the administrator's, which a new conversation
 /// starts from. Asked of the provider each time, so a model it adds shows without a restart.
-async fn models(State(auth): State<Auth>) -> Result<Envelope<Models>, Refusal> {
+async fn models(State(auth): State<Auth>) -> Result<Envelope<Models>, Refusal<{ codes([409, 502]) }>> {
     agents_are_on(&auth).await?;
     let store = auth.store.clone();
     let endpoint = store_call(move || Settings::read(store.as_ref()).map(|s| s.endpoint()))
         .await?
         .ok_or_else(|| Refusal::conflict(AGENTS_ARE_OFF))?;
-    let models = model::models(&endpoint)
-        .await
-        .map_err(|why| Refusal::new(StatusCode::BAD_GATEWAY, why))?;
+    let models = model::models(&endpoint).await.map_err(Refusal::bad_gateway)?;
     Ok(Envelope::ok(Models {
         models,
         default: endpoint.model,
@@ -874,7 +872,7 @@ async fn read(
     by_agent: Option<Extension<ByAgent>>,
     Path(id): Path<String>,
     Query(reading): Query<Reading>,
-) -> Result<Envelope<Conversation>, Refusal> {
+) -> Result<Envelope<Conversation>, Refusal<{ codes([400, 404, 409]) }>> {
     // The agent names the conversation it works in as `this`, so its prompt is the same in every conversation.
     let id = match &by_agent {
         Some(Extension(mark)) if id == THIS => mark.conversation.clone(),
@@ -1009,7 +1007,7 @@ async fn stop(
     actor: Extension<Actor>,
     by_agent: Option<Extension<ByAgent>>,
     Path(id): Path<String>,
-) -> Result<Envelope, Refusal> {
+) -> Result<Envelope, Refusal<{ codes([403, 404, 409]) }>> {
     may_chat(&auth, &by_agent).await?;
     owned(&auth, &actor, &id).await?;
     let slot = auth.chats.slots().get(&id).cloned();
@@ -1025,7 +1023,7 @@ async fn delete(
     actor: Extension<Actor>,
     by_agent: Option<Extension<ByAgent>>,
     Path(id): Path<String>,
-) -> Result<Envelope, Refusal> {
+) -> Result<Envelope, Refusal<{ codes([403, 404, 409]) }>> {
     may_chat(&auth, &by_agent).await?;
     owned(&auth, &actor, &id).await?;
     let (chats, store, gone) = (auth.chats.clone(), auth.store.clone(), id.clone());

@@ -2,7 +2,7 @@
 
 use crate::core::time::now_millis;
 use crate::leader::api::route_list::{Methods, Routes};
-use crate::leader::envelope::{Envelope, Refusal, Settings};
+use crate::leader::envelope::{Envelope, Refusal, Settings, codes};
 use crate::leader::forget::{
     DEFAULT_FORGET_AFTER, Forgetting, MAX_FORGET_AFTER, MIN_FORGET_AFTER, checked, forget_after, free_assignments,
 };
@@ -70,11 +70,13 @@ fn answer(forget_after: Duration) -> Envelope<Settings<WorkerSettingsDto>> {
         min_seconds: MIN_FORGET_AFTER.as_secs(),
         max_seconds: MAX_FORGET_AFTER.as_secs(),
     };
-    Envelope::settings(shown, None)
+    Envelope::settings(shown)
 }
 
 /// `GET /api/settings/workers`.
-async fn get_settings(State(state): State<AppState>) -> Result<Envelope<Settings<WorkerSettingsDto>>, Refusal> {
+async fn get_settings(
+    State(state): State<AppState>,
+) -> Result<Envelope<Settings<WorkerSettingsDto>>, Refusal<{ codes([422]) }>> {
     // A stored setting the bounds no longer allow is the form's to correct.
     let read = run_store(state.store, |s| Ok(forget_after(s))).await?;
     Ok(answer(read.map_err(Refusal::invalid)?))
@@ -87,7 +89,7 @@ async fn put_settings(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Json(request): Json<Forgetting>,
-) -> Result<Envelope<Settings<WorkerSettingsDto>>, Refusal> {
+) -> Result<Envelope<Settings<WorkerSettingsDto>>, Refusal<{ codes([422]) }>> {
     let actor = actor.map(|a| a.0).unwrap_or_else(Actor::system);
     let forget_after = checked(request.forget_after).map_err(Refusal::invalid)?;
     let event = crate::leader::accounts::event_for(
@@ -109,7 +111,7 @@ pub(crate) async fn remove_worker(
     State(state): State<AppState>,
     actor: Option<axum::Extension<store::Actor>>,
     Path(worker_id): Path<String>,
-) -> Result<Envelope, Refusal> {
+) -> Result<Envelope, Refusal<{ codes([404, 409]) }>> {
     let event = accounts::event_for(&asked_by(actor), "worker-remove", &worker_id, "ok");
     let id = worker_id.clone();
     let revoked = run_store(state.store.clone(), move |s| {
@@ -141,7 +143,7 @@ pub(crate) async fn revoke_worker(
     State(state): State<AppState>,
     actor: Option<axum::Extension<store::Actor>>,
     Path(worker_id): Path<String>,
-) -> Result<Envelope, Refusal> {
+) -> Result<Envelope, Refusal<{ codes([404]) }>> {
     let id = worker_id.clone();
     let event = accounts::event_for(&asked_by(actor), "worker-revoke", &worker_id, "ok");
     let result = run_store(state.store.clone(), move |s| {

@@ -33,7 +33,7 @@ use crate::leader::access::{Access, ByAgent, Level, given_by};
 use crate::leader::accounts;
 use crate::leader::auth::hash_secret;
 use crate::leader::blocking;
-use crate::leader::envelope::{Reason, Refusal, log_refused};
+use crate::leader::envelope::{ANY, Reason, Refusal, log_refused};
 use crate::leader::sessions::{Refused, Sessions};
 use crate::leader::store::{Actor, AuthSource, PresentedKey, Recorded, Store, StoreError, UserRecord};
 use crate::leader::throttle::{LoginThrottle, client};
@@ -171,18 +171,18 @@ impl Origin {
 /// A refusal, as the envelope every route answers in, so no route under the gate answers a browser's `fetch` with
 /// HTML it will try to parse. The message is the one error, and the GUI shows it as the reason.
 pub(crate) fn refuse(status: StatusCode, message: &str) -> Response {
-    Refusal::new(status, message).into_response()
+    Refusal::<ANY>::new(status, message).into_response()
 }
 
 /// The account store could not answer. What it said is logged where it failed, not answered: it names the store's
 /// files.
-pub(crate) fn store_unavailable() -> Refusal {
+pub(crate) fn store_unavailable<const CODES: u16>() -> Refusal<CODES> {
     Refusal::unavailable("the account store is unavailable")
 }
 
 /// [`store_unavailable`], with `what` failed and how kept for the log. The call's log line has it, once a minute while
 /// the failure repeats. The answer names no file.
-pub(crate) fn store_unavailable_because(what: &str, e: &dyn std::fmt::Display) -> Refusal {
+pub(crate) fn store_unavailable_because<const CODES: u16>(what: &str, e: &dyn std::fmt::Display) -> Refusal<CODES> {
     Refusal {
         logged: Some(format!("{what}: {e}")),
         ..store_unavailable()
@@ -276,7 +276,7 @@ pub(crate) async fn require_principal(
     };
 
     if !is_safe(&method)
-        && let Err(refusal) = check_browser_protections(&auth, req.headers(), &session.csrf)
+        && let Err(refusal) = check_browser_protections::<ANY>(&auth, req.headers(), &session.csrf)
     {
         return refusal.into_response();
     }
@@ -304,7 +304,7 @@ pub(crate) async fn require_principal(
     .await;
     let user = match looked_up {
         Ok(user) => user,
-        Err(e) => return store_unavailable_because("the account store could not be read", &e).into_response(),
+        Err(e) => return store_unavailable_because::<ANY>("the account store could not be read", &e).into_response(),
     };
 
     let Some((user, access)) = user.filter(|(u, _)| u.generation == session.generation) else {
@@ -359,7 +359,7 @@ async fn admit(
 ) -> Response {
     let need = policy::need(method, path);
     if !need.met_by(&access) {
-        return Refusal::from(need).into_response();
+        return refuse(StatusCode::FORBIDDEN, &need.refusal());
     }
     let actor = Actor {
         recorded: Recorded::armed(),
@@ -439,7 +439,7 @@ async fn key_account_of(
         ))),
         Ok(None) => Err(Box::new(refuse(StatusCode::UNAUTHORIZED, "this key is not known"))),
         Err(e) => Err(Box::new(
-            store_unavailable_because("the account store could not be read", &e).into_response(),
+            store_unavailable_because::<ANY>("the account store could not be read", &e).into_response(),
         )),
     }
 }
@@ -623,11 +623,11 @@ impl From<&Access> for AccessDto {
 /// Only an origin this leader recognizes as itself is accepted, and the session's own CSRF value must be echoed
 /// in a header. A cross-site page can cause a request but can read neither, so it cannot satisfy the second even
 /// if a browser let it set the first.
-pub(crate) fn check_browser_protections(
+pub(crate) fn check_browser_protections<const CODES: u16>(
     auth: &Auth,
     headers: &axum::http::HeaderMap,
     csrf: &str,
-) -> Result<(), Refusal> {
+) -> Result<(), Refusal<CODES>> {
     auth.origin.check(headers).map_err(Refusal::forbidden)?;
 
     let presented = headers.get(CSRF_HEADER).and_then(|v| v.to_str().ok()).unwrap_or("");

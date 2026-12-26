@@ -6,7 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::leader::docs;
-use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::envelope::{Envelope, Refusal, codes};
 
 use crate::leader::api::gate::Auth;
 use crate::leader::api::route_list::{Methods, Routes};
@@ -130,7 +130,7 @@ pub struct Read {
 
 /// `GET /api/docs/page`: one page's opening and its headings, or with `section` one heading's text and what is under
 /// it, or with `whole` every section of the page.
-pub async fn page(Query(query): Query<PageQuery>) -> Result<Envelope<Read>, Refusal> {
+pub async fn page(Query(query): Query<PageQuery>) -> Result<Envelope<Read>, Refusal<{ codes([404]) }>> {
     let PageQuery { path, section, whole } = query;
     let none = || Refusal::not_found("no such page or section");
     let page = docs::docs().page(&path).ok_or_else(none)?;

@@ -15,7 +15,7 @@ use axum::http::StatusCode;
 
 use crate::config_file::NoUnknownKeys;
 use crate::leader::access::{Access, Role, given_by};
-use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::envelope::{At, Envelope, Refusal, codes};
 use crate::leader::store::{
     AccountChange, AccountError, Actor, AuthSource, NewLocalUser, Store, StoreError, StoredSettings, UserRecord,
 };
@@ -195,7 +195,7 @@ pub fn provider_login_of(store: &Store, user: &UserRecord) -> Result<Option<Stri
 }
 
 /// A refused account operation, answered with the status that describes it.
-impl From<AccountError> for Refusal {
+impl<const CODES: u16> From<AccountError> for Refusal<CODES> {
     fn from(e: AccountError) -> Self {
         let status = match e {
             AccountError::NoSuchUser => StatusCode::NOT_FOUND,
@@ -212,14 +212,14 @@ impl From<AccountError> for Refusal {
     }
 }
 
-pub(crate) fn unavailable(e: StoreError) -> Refusal {
+pub(crate) fn unavailable<const CODES: u16>(e: StoreError) -> Refusal<CODES> {
     store_unavailable_because("an account operation could not be completed", &e)
 }
 
 /// A store call on the pool, however it fails answered as unavailable.
-pub async fn store_call<T: Send + 'static>(
+pub async fn store_call<T: Send + 'static, const CODES: u16>(
     f: impl FnOnce() -> Result<T, StoreError> + Send + 'static,
-) -> Result<T, Refusal> {
+) -> Result<T, Refusal<CODES>> {
     blocking(f).await.map_err(unavailable)
 }
 
@@ -229,7 +229,7 @@ struct Roster {
 }
 
 /// `GET /api/accounts`: every account, however it signs in, oldest first.
-async fn list_accounts(State(auth): State<Auth>) -> Result<Envelope<Roster>, Refusal> {
+async fn list_accounts(State(auth): State<Auth>) -> Result<Envelope<Roster>, Refusal<{ codes([]) }>> {
     let store = auth.store.clone();
     let accounts = store_call(move || {
         let roles = store.list_roles()?;
@@ -277,7 +277,7 @@ async fn create_account(
     State(auth): State<Auth>,
     actor: axum::Extension<Actor>,
     Json(request): Json<CreateRequest>,
-) -> Result<Envelope<Created>, Refusal> {
+) -> Result<At<201, Envelope<Created>>, Refusal<{ codes([409, 422]) }>> {
     let mut created = Created::default();
     match request {
         CreateRequest::Local {
@@ -289,7 +289,7 @@ async fn create_account(
             created.key = Some(api::key_accounts::create_key_account(&auth, &actor, &display_name, roles).await?);
         }
     }
-    Ok(Envelope::with(created, StatusCode::CREATED, vec![]))
+    Ok(At(Envelope::ok(created)))
 }
 
 /// What a created or reset account is handed over as: a password to pass on once, and never again.
@@ -302,13 +302,13 @@ pub struct TemporaryPasswordDto {
 }
 
 /// A local account with a temporary password.
-async fn create_user(
+async fn create_user<const CODES: u16>(
     auth: &Auth,
     actor: &Actor,
     username: &str,
     display_name: &str,
     roles: Vec<String>,
-) -> Result<TemporaryPasswordDto, Refusal> {
+) -> Result<TemporaryPasswordDto, Refusal<CODES>> {
     let username = accounts::canonical_username(username).ok_or_else(|| {
         Refusal::invalid("a username starts with a letter and holds letters, digits, dots, dashes and underscores")
     })?;
@@ -358,12 +358,12 @@ async fn create_user(
     Ok(created)
 }
 
-pub(crate) fn shutting_down() -> Refusal {
+pub(crate) fn shutting_down<const CODES: u16>() -> Refusal<CODES> {
     Refusal::unavailable("the leader is shutting down")
 }
 
 /// `roles`, each named once, if every one is a role that exists.
-pub async fn known_roles(auth: &Auth, mut roles: Vec<String>) -> Result<Vec<String>, Refusal> {
+pub async fn known_roles<const CODES: u16>(auth: &Auth, mut roles: Vec<String>) -> Result<Vec<String>, Refusal<CODES>> {
     roles.sort();
     roles.dedup();
     let store = auth.store.clone();
@@ -394,7 +394,7 @@ async fn patch_account(
     actor: axum::Extension<Actor>,
     Path(id): Path<String>,
     Json(request): Json<PatchRequest>,
-) -> Result<Envelope<AccountDto>, Refusal> {
+) -> Result<Envelope<AccountDto>, Refusal<{ codes([409, 422]) }>> {
     let mut changes = Vec::new();
     if let Some(name) = &request.display_name {
         let name = display_name(name).map_err(Refusal::invalid)?;
@@ -438,7 +438,7 @@ async fn patch_account(
 
 /// The account as it stands, for a caller that just changed it. With its username, since a client replacing its
 /// roster entry with this would otherwise lose the login name.
-pub async fn current_account(auth: &Auth, id: &str) -> Result<AccountDto, Refusal> {
+pub async fn current_account<const CODES: u16>(auth: &Auth, id: &str) -> Result<AccountDto, Refusal<CODES>> {
     let store = auth.store.clone();
     let target = id.to_string();
     let account = store_call(move || {
@@ -456,7 +456,7 @@ async fn reset_password(
     State(auth): State<Auth>,
     actor: axum::Extension<Actor>,
     Path(id): Path<String>,
-) -> Result<Envelope<TemporaryPasswordDto>, Refusal> {
+) -> Result<Envelope<TemporaryPasswordDto>, Refusal<{ codes([409]) }>> {
     let password = accounts::generate_password();
     let store = auth.store.clone();
     let target = id.clone();
@@ -490,7 +490,7 @@ async fn revoke_sessions(
     State(auth): State<Auth>,
     actor: axum::Extension<Actor>,
     Path(id): Path<String>,
-) -> Result<Envelope<EndedSessions>, Refusal> {
+) -> Result<Envelope<EndedSessions>, Refusal<{ codes([]) }>> {
     let event = accounts::event_for(&actor, "revoke-sessions", &id, "ok");
     let store = auth.store.clone();
     let target = id.clone();
@@ -504,7 +504,7 @@ async fn delete_account(
     State(auth): State<Auth>,
     actor: axum::Extension<Actor>,
     Path(id): Path<String>,
-) -> Result<Envelope, Refusal> {
+) -> Result<Envelope, Refusal<{ codes([409]) }>> {
     let event = accounts::event_for(&actor, "account-delete", &id, "ok");
     let store = auth.store.clone();
     let target = id.clone();
@@ -585,7 +585,7 @@ async fn put_session_settings(
     State(auth): State<Auth>,
     actor: axum::Extension<Actor>,
     Json(PutSessionSettings { lifetimes, .. }): Json<PutSessionSettings>,
-) -> Result<Envelope<SessionSettingsDto>, Refusal> {
+) -> Result<Envelope<SessionSettingsDto>, Refusal<{ codes([422]) }>> {
     let lifetimes = sessions::Lifetimes::new(lifetimes.idle, lifetimes.absolute).map_err(Refusal::invalid)?;
 
     // One writer at a time, across the durable write and the in-memory install together. SQLite serializes the

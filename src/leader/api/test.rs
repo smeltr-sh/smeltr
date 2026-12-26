@@ -18,7 +18,7 @@ use crate::config_file::{self, Impact, Lock, Locked, TestDto, TestSummary, Verdi
 use crate::leader::access::{Access, Level};
 use crate::leader::api::route_list::{Methods, Routes};
 use crate::leader::deploy_checks::FailingTest;
-use crate::leader::envelope::{ApiError, Envelope, Refusal};
+use crate::leader::envelope::{ANY, ApiError, Envelope, Refusal, codes};
 use crate::leader::preview::{TestResult, lock_test, run_test};
 use crate::leader::store::Actor;
 use crate::leader::{AppState, blocking};
@@ -126,13 +126,13 @@ enum Covers {
 /// over the change (`api::branch::refused_to_change`): each changed path in its own area, a change to `shared/` as
 /// shared. The scopes answered are wider than that -- a change to `shared/` reaches every group's tests -- since
 /// what is run is what the change reaches, and what is judged is what the person changed.
-fn resolve_scopes(
+fn resolve_scopes<const CODES: u16>(
     data_dir: &Path,
     branch: &str,
     covers: &Covers,
     access: &Access,
     level: Level,
-) -> Result<Vec<String>, Refusal> {
+) -> Result<Vec<String>, Refusal<CODES>> {
     match covers {
         Covers::Change => {
             crate::leader::api::branch::refused_to_change(access, data_dir, branch, level)?;
@@ -165,7 +165,7 @@ async fn list_tests(
     Extension(access): Extension<Access>,
     AxPath(area): AxPath<String>,
     Query(q): Query<BranchQuery>,
-) -> Result<Envelope<Tests>, Refusal> {
+) -> Result<Envelope<Tests>, Refusal<{ codes([403, 404]) }>> {
     blocking(move || list_in(&leader_data_dir(), q.name(), &Covers::Area(area), &access)).await
 }
 
@@ -173,12 +173,17 @@ async fn list_tests(
 async fn list_change_tests(
     Extension(access): Extension<Access>,
     AxPath(branch): AxPath<String>,
-) -> Result<Envelope<Tests>, Refusal> {
+) -> Result<Envelope<Tests>, Refusal<{ codes([403, 404]) }>> {
     blocking(move || list_in(&leader_data_dir(), &branch, &Covers::Change, &access)).await
 }
 
 /// [`list_tests`] over the leader at `data_dir`.
-fn list_in(data_dir: &Path, branch: &str, covers: &Covers, access: &Access) -> Result<Envelope<Tests>, Refusal> {
+fn list_in<const CODES: u16>(
+    data_dir: &Path,
+    branch: &str,
+    covers: &Covers,
+    access: &Access,
+) -> Result<Envelope<Tests>, Refusal<CODES>> {
     let scopes = resolve_scopes(data_dir, branch, covers, access, Level::Viewer)?;
     let mut tests = Vec::new();
     let mut errors = Vec::new();
@@ -213,7 +218,7 @@ pub(crate) struct Test {
 async fn get_test(
     AxPath((area, id)): AxPath<(String, String)>,
     Query(q): Query<ConfigQuery>,
-) -> Result<Envelope<Test>, Refusal> {
+) -> Result<Envelope<Test>, Refusal<{ codes([404, 422]) }>> {
     let read = blocking(move || {
         let reading = q.open_in(&leader_data_dir(), &area)?;
         config_file::read_test(&mut reading.files(), &id).map_err(|e| Refusal::internal(e.to_string()))
@@ -236,7 +241,7 @@ async fn put_test(
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
     Json(lock): Json<Lock>,
-) -> Result<Envelope<crate::leader::api::config::Save>, Refusal> {
+) -> Result<Envelope<crate::leader::api::config::Save>, Refusal<{ codes([404, 409, 422]) }>> {
     let message = format!("lock test {}", lock.name);
     blocking(move || {
         let locked = api::config::Reading::open(&at.branch, &at.area).and_then(|r| locked_on(&r, &lock))?;
@@ -255,7 +260,7 @@ async fn put_test(
 }
 
 /// What locking `lock` holds of a run over the branch and scope `reading` reads.
-fn locked_on(reading: &api::config::Reading, lock: &Lock) -> Result<Locked, Refusal> {
+fn locked_on<const CODES: u16>(reading: &api::config::Reading, lock: &Lock) -> Result<Locked, Refusal<CODES>> {
     if lock.pipeline.is_none() {
         check_lockable(&mut reading.files(), &lock.sample)?;
     }
@@ -266,7 +271,7 @@ fn locked_on(reading: &api::config::Reading, lock: &Lock) -> Result<Locked, Refu
 
 /// A test naming no pipeline routes its sample by its source, which `SampleDto.source` may not name. Refused here
 /// rather than stored and failed on every later run: whether it is lockable is knowable now, from the sample alone.
-fn check_lockable(files: &mut dyn config_file::FileSet, sample: &str) -> Result<(), Refusal> {
+fn check_lockable<const CODES: u16>(files: &mut dyn config_file::FileSet, sample: &str) -> Result<(), Refusal<CODES>> {
     match config_file::read_sample(files, sample) {
         Ok(Some(found)) if found.source.is_some() => Ok(()),
         Ok(Some(_)) => Err(Refusal::invalid(format!(
@@ -284,7 +289,7 @@ async fn delete_test(
     Extension(actor): Extension<Actor>,
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
-) -> Result<Envelope<crate::leader::api::config::Save>, Refusal> {
+) -> Result<Envelope<crate::leader::api::config::Save>, Refusal<{ codes([404, 409, 422]) }>> {
     let message = format!("delete test {id}");
     blocking(move || {
         at.open().map_or_else(Save::refused, |writing| {
@@ -347,7 +352,7 @@ async fn run_tests(
     AxPath(area): AxPath<String>,
     Query(q): Query<BranchQuery>,
     Json(req): Json<RunRequest>,
-) -> Result<Envelope<Run>, Refusal> {
+) -> Result<Envelope<Run>, Refusal<{ codes([403, 404]) }>> {
     let covers = Covers::Area(area);
     blocking(move || run_as(&leader_data_dir(), q.name(), &covers, &access, req)).await
 }
@@ -357,18 +362,18 @@ async fn run_change_tests(
     Extension(access): Extension<Access>,
     AxPath(branch): AxPath<String>,
     Json(req): Json<RunRequest>,
-) -> Result<Envelope<Run>, Refusal> {
+) -> Result<Envelope<Run>, Refusal<{ codes([403, 404]) }>> {
     blocking(move || run_as(&leader_data_dir(), &branch, &Covers::Change, &access, req)).await
 }
 
 /// [`run_tests`] over the leader at `data_dir`.
-fn run_as(
+fn run_as<const CODES: u16>(
     data_dir: &Path,
     branch: &str,
     covers: &Covers,
     access: &Access,
     req: RunRequest,
-) -> Result<Envelope<Run>, Refusal> {
+) -> Result<Envelope<Run>, Refusal<CODES>> {
     resolve_scopes(data_dir, branch, covers, access, Level::Editor)
         .and_then(|scopes| run_scoped(data_dir, branch, &scopes, req.ids, req.touched))
         .map(|(results, touched)| Run { results, touched })
@@ -377,13 +382,13 @@ fn run_as(
 
 /// `run_on_branch` for every scope in `scopes`, merged into one answer: every result carries the scope it
 /// ran in, and `touched` holds one entry per scope that reached anything.
-fn run_scoped(
+fn run_scoped<const CODES: u16>(
     data_dir: &Path,
     branch: &str,
     scopes: &[String],
     ids: Vec<String>,
     touched_only: bool,
-) -> Result<(Vec<TestResult>, Vec<AreaImpact>), Refusal> {
+) -> Result<(Vec<TestResult>, Vec<AreaImpact>), Refusal<CODES>> {
     let mut results = Vec::new();
     let mut touched = Vec::new();
     for scope in scopes {
@@ -403,25 +408,25 @@ fn run_scoped(
 ///
 /// The config is read once and handed to each run: a review runs several tests over one tree, and reading it per
 /// test would answer from several.
-fn run_on_branch(
+fn run_on_branch<const CODES: u16>(
     data_dir: &Path,
     branch: &str,
     scope: &str,
     ids: Vec<String>,
     touched_only: bool,
-) -> Result<(Vec<TestResult>, Impact), Refusal> {
+) -> Result<(Vec<TestResult>, Impact), Refusal<CODES>> {
     let reading = api::config::Reading::open_in(data_dir, branch, scope)?;
     run_in(data_dir, reading, scope, ids, touched_only)
 }
 
 /// [`run_on_branch`] over a scope already read.
-fn run_in(
+fn run_in<const CODES: u16>(
     data_dir: &Path,
     reading: api::config::Reading,
     scope: &str,
     ids: Vec<String>,
     touched_only: bool,
-) -> Result<(Vec<TestResult>, Impact), Refusal> {
+) -> Result<(Vec<TestResult>, Impact), Refusal<CODES>> {
     let api::config::Runnable {
         file: exec_file,
         config,
@@ -536,10 +541,10 @@ pub fn failing_at(data_dir: &Path, commit: &str) -> Vec<FailingTest> {
     let scopes = std::iter::once(config_file::SHARED_DIR.to_string()).chain(groups);
     let mut out = Vec::new();
     for scope in scopes {
-        let Ok(reading) = api::config::Reading::at_commit_in(data_dir, &scope, commit) else {
+        let Ok(reading) = api::config::Reading::at_commit_in::<ANY>(data_dir, &scope, commit) else {
             continue;
         };
-        let Ok((results, _)) = run_in(data_dir, reading, &scope, Vec::new(), false) else {
+        let Ok((results, _)) = run_in::<ANY>(data_dir, reading, &scope, Vec::new(), false) else {
             continue;
         };
         out.extend(results.into_iter().filter_map(|r| {
@@ -594,12 +599,12 @@ fn file_differs(deployed: &mut dyn config_file::FileSet, branch: &mut dyn config
 
 /// The lookup tables in `file` whose file differs between `deployed` and `branch`, each read from the area that
 /// declares it: `shared/` for a table `shared` holds.
-fn lookup_files_changed(
+fn lookup_files_changed<const CODES: u16>(
     deployed: &api::config::Reading,
     branch: &api::config::Reading,
     file: &config_file::FileConfig,
     shared: Option<&config_file::RawBundle>,
-) -> Result<HashSet<String>, Refusal> {
+) -> Result<HashSet<String>, Refusal<CODES>> {
     let shared_ids: HashSet<&str> = shared
         .map(|s| s.file.lookup_tables.iter().map(|t| t.id.as_str()).collect())
         .unwrap_or_default();
