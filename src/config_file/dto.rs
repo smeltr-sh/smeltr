@@ -2203,7 +2203,8 @@ pub struct PipelineDto {
     pub folder: Option<String>,
     #[serde(default)]
     pub steps: Vec<StepDto>,
-    /// The schemas it produces, by id: each row keeps one of them.
+    /// The schemas it produces, by id. The pipeline must be able to write what each of them requires, and may also write
+    /// fields that none of them lists.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     // Written by hand: schemars drops the default of a field that serde leaves out when it holds that default.
     #[schemars(extend("default" = Vec::<String>::new()))]

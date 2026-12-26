@@ -102,8 +102,8 @@ Elasticsearch's to check. A pipeline
 names the schemas it produces, and each is checked at save to name a schema the
 group can see. The
 pipeline editor exports a pipeline's Elasticsearch mapping with each field's
-mapping taken from the schemas the pipeline produces, when every one that names
-the field agrees and the type the pipeline writes can be indexed as it.
+mapping taken from the schemas the pipeline produces, when every one that gives
+the field a mapping agrees and the type the pipeline writes can be indexed as it.
 Otherwise the field keeps its type's own. A schema is also imported: a pipeline
 of the bundle run over an uploaded
 file's records writes one row per field, `field`, `type`, `requirement`,
@@ -131,10 +131,16 @@ is lacking wherever no object above it that the table names is absent, so ECS's
 for only where the object the table names for it is there. A recommended field
 is lacking only where the object it sits in is there and does not declare it,
 so a standard's recommended fields inside an object are asked for only where a
-record has that object. A field several schemas name is a misfit only where every
-one of them says so, a field one requires is missing only where every schema
-the pipeline produces requires it, and a field is recommended where every one
-of them requires or recommends it.
+record has that object.
+
+A pipeline must be able to write what each schema it produces requires. It may
+also write fields that none of them lists. Each schema is checked on its own,
+over every field the pipeline can write in any branch, and every finding
+counts. So a field that several schemas name is held to the strictest
+requirement among them, and to the type each gives it. A pipeline whose records
+each keep one of several schemas, such as two OCSF classes, is held to all of
+them together: a required field that one branch writes and another leaves out is
+no finding.
 
 ## An Elasticsearch data stream takes its fields from its pipelines
 
