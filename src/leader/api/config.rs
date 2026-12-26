@@ -39,9 +39,9 @@ pub(crate) const NO_GROUP: &str =
     "The branch has no such worker group. List its worker groups with `GET /api/worker-groups`.";
 pub(crate) const NO_PIPELINE: &str =
     "There is no pipeline with this ID in the area. Look it up in `GET /api/areas/{area}/pipelines`.";
-pub(crate) const BRANCH_MOVED: &str = "The branch moved after you read it. Check your change against the branch as it \
-                                       is now. Then read `GET /api/areas/{area}` with the same `branch`, and send its \
-                                       `commit` as `x-smeltr-base-commit`.";
+pub(crate) const BRANCH_MOVED: &str = "The branch moved after you read it. Read the `commit` in `GET \
+                                       /api/areas/{area}` again, with the same `branch`. Check your change against \
+                                       what is on the branch now. Then send that `commit` as `x-smeltr-base-commit`.";
 pub(crate) const NOT_IN_HISTORY: &str =
     "The commit in `at` is not on the branch or on main. Leave out `at` to read the newest commit.";
 pub(crate) const BAD_NAME: &str = "The area or `branch` is not a valid name. Look up a branch in `GET /api/branches`.";
