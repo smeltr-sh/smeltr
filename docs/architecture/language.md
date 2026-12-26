@@ -450,11 +450,10 @@ A declaration names any type of the table, `variant` among them: `v:
 variant = null;` holds a value whose shape only the record knows. A `let`
 needs none: `let x = 1` takes its value's type.
 
-A parameter or a return with a type written must
-have it at every call: an argument its parameter's type, and every `return`
-the return type, or the pipeline does not compile. One with no type written
-takes its value's, as a `let` does. A body's last expression
-with no `;` after it is its value, as in Rust, and so is each branch's of a
+A parameter or a return with a type written must have it at every call: an
+argument its parameter's type, and every `return` the return type, or the
+pipeline does not compile. One with no type written takes its value's, as a
+`let` does. A body's last expression with no `;` after it is its value, as in Rust, and so is each branch's of a
 final `if`/`else`: `function f(x: i64): i64 { if (x < 0) { 0 } else { x * 2 } }`.
 A function takes a name of its own, never a built-in's, such as `drop`, `json` or `length`. `null` has every type,
 inside an array or an object too, and an `i64` widens to `f64`. Nothing else
@@ -577,16 +576,16 @@ A `struct` is a value whose shape the compiler knows: a whole read of an
 object, an object literal, an element of an array whose element type is
 declared. A field a spread lays over another meets it as a ternary's branches
 do. A path read under it has the leaf's type. A `variant` is a value whose
-shape only the record knows: a blend or a member of a variant. It holds a
-value of any type, a `datetime`, a `duration` and `bytes` among them. A
-variant is assigned, renamed, copied, spread, put in an array, encoded and
-tested for null, and a path read under it is a variant too.
-Every other use is a compile error that names the type to give it,
-`name: type = name`, which converts it by the table above. A value of any other
-type widens to a variant wherever a variant goes: in a name, a parameter, a
-key or an `array<variant>`. Neither exists where the data has
-no object: a path read under a scalar is a compile error, since the type has
-no such path.
+shape only the record knows: a blend or a member of a variant. It holds a value
+of any type, a `datetime`, a `duration` and `bytes` among them, and a value of
+any other type widens to a variant wherever a variant goes: in a name, a
+parameter, a key or an `array<variant>`. A variant is assigned, renamed,
+copied, spread, put in an array, given to a function that does not read it,
+returned from a function, encoded and tested for null, and a path read under it
+is a variant too. Every other use is a compile error that names the type to
+give it, `name: type = name`, which converts it by the table above. Neither a
+struct nor a variant exists where the data has no object: a path read under a
+scalar is a compile error, since the type has no such path.
 
 ## An object is closed or open
 
