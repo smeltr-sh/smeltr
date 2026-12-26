@@ -31,6 +31,7 @@ impl WriterId {
     pub(crate) const PREFIX_CHARS: usize = WriterId::CHARS + 1;
 
     /// This worker's id in the table `key`. It is made from the worker's own id, so it outlives a restart.
+    /// A runtime is given its worker's id before it opens a destination, so only a test has none.
     pub(crate) fn of(key: &TableKey) -> WriterId {
         WriterId::of_worker(crate::logs::worker().unwrap_or_default(), key)
     }

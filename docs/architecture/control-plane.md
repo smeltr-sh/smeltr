@@ -182,7 +182,8 @@ place. It does so once a file is written two hours after the caretaker's last
 one. Until a worker has read the files, it may take itself for the caretaker
 when it is not. Two workers may then merge the same files, and the later commit
 is dropped. No row is lost. A Delta table's files are read from its checkpoint,
-so until the table has one, every worker is a caretaker.
+so a new lowest id is not seen until the table's next checkpoint. Until the
+table has a checkpoint, every worker is a caretaker.
 
 Maintenance has its own thread and its own
 [memory bank](runtime-stages.md#queues-are-the-memory-budget). It runs while the
