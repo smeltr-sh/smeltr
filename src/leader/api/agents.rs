@@ -81,9 +81,11 @@ pub(crate) fn routes() -> Routes<Auth> {
                      A long page comes in parts. If the answer has `next`, send that number as \
                      `from` to read on.",
                 refusing! { web_page,
-                    403 => "The page is not on a site that agents may read, or `url` is not a valid web address.",
+                    403 => "The page is not on a site that agents may read. An administrator sets the sites with `PUT \
+                        /api/settings/agent`.",
+                    403 => "`url` is not a valid `http://` or `https://` address, or it has a user name or a password.",
                     409 => TURN_AGENTS_ON,
-                    502 => "The site redirects to another address. Send the address that `errors` names.",
+                    502 => "The site redirects to another address. `errors` names it. Send that address as `url`.",
                     502 => "The leader could not read the page. `errors` says why.",
                 },
             ),

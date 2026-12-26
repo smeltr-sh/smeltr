@@ -29804,7 +29804,7 @@
           },
           "409": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__context",
-            "description": "The agent is still answering. Wait until `running` is false in `GET /api/agent/conversations/{id}`, or stop the agent first.\n\nNothing was said since the agent last forgot or summarized the conversation, so there is nothing to forget.\n\nAI agents are off. Turn them on with `PUT /api/settings/agent`."
+            "description": "The agent is still answering. Wait until `running` is false in `GET /api/agent/conversations/{id}`, or stop the agent with `POST /api/agent/conversations/{id}/stop`.\n\nNothing was said since the agent last forgot or summarized the conversation, so there is nothing to forget.\n\nAI agents are off. Turn them on with `PUT /api/settings/agent`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__context",
@@ -29942,7 +29942,7 @@
           },
           "409": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__messages",
-            "description": "The agent is still answering. Wait until `running` is false in `GET /api/agent/conversations/{id}`, or stop the agent first.\n\nAI agents are off. Turn them on with `PUT /api/settings/agent`."
+            "description": "The agent is still answering. Wait until `running` is false in `GET /api/agent/conversations/{id}`, or stop the agent with `POST /api/agent/conversations/{id}/stop`.\n\nAI agents are off. Turn them on with `PUT /api/settings/agent`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__messages",
@@ -30208,7 +30208,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_agent_web-page",
-            "description": "The page is not on a site that agents may read, or `url` is not a valid web address.\n\nThe account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
+            "description": "The page is not on a site that agents may read. An administrator sets the sites with `PUT /api/settings/agent`.\n\n`url` is not a valid `http://` or `https://` address, or it has a user name or a password.\n\nThe account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "409": {
             "$ref": "#/components/responses/GET_api_agent_web-page",
@@ -30216,7 +30216,7 @@
           },
           "502": {
             "$ref": "#/components/responses/GET_api_agent_web-page",
-            "description": "The site redirects to another address. Send the address that `errors` names.\n\nThe leader could not read the page. `errors` says why."
+            "description": "The site redirects to another address. `errors` names it. Send that address as `url`.\n\nThe leader could not read the page. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_agent_web-page"

@@ -39,7 +39,8 @@ use crate::leader::api::route_list::{Methods, Routes, refusing};
 const NOT_YOUR_CONVERSATION: &str =
     "Your account has no conversation with this ID. Look it up in `GET /api/agent/conversations`.";
 const STILL_ANSWERING: &str = "The agent is still answering. Wait until `running` is false in `GET \
-                               /api/agent/conversations/{id}`, or stop the agent first.";
+                               /api/agent/conversations/{id}`, or stop the agent with `POST \
+                               /api/agent/conversations/{id}/stop`.";
 
 pub(crate) fn routes() -> Routes<Auth> {
     Routes::new()
