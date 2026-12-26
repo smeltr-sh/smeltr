@@ -4189,7 +4189,8 @@ impl Run {
         let ours = !commit.contains(&format!(r#""engineInfo":"{OTHER}""#));
         reach(match () {
             _ if delta_read_back::far_year(&first) => "far partition year refused by delta_kernel",
-            // Under `each`, a table whose record declares no field has no columns until the first key arrives.
+            // Under `each`, a table has no columns when its record type declares no field other than null ones. The
+            // first key adds a column, unless `evolve schema` is off.
             _ if (!ours || self.config.other_keys == OtherKeys::Each)
                 && first.contains("does not have any columns") =>
             {
