@@ -1736,8 +1736,17 @@ struct Replay {
     txns: BTreeMap<String, i64>,
     /// Each domain the table has.
     domains: BTreeMap<String, String>,
-    /// Each file's key, whether its last action adds it, and the row count of the statistics it is added with.
-    files: BTreeMap<String, (bool, Option<i64>)>,
+    /// Each file by its key, as its last action has it.
+    files: BTreeMap<String, Replayed>,
+}
+
+/// What a file's last action has.
+#[derive(Clone, Debug, PartialEq)]
+struct Replayed {
+    add: bool,
+    /// Its size, and the row count of its statistics. None for a remove.
+    size: Option<i64>,
+    records: Option<i64>,
 }
 
 impl Replay {
@@ -1756,8 +1765,12 @@ impl Replay {
             }
             Action::File(f) => {
                 let action: Value = serde_json::from_str(f.json.get()).unwrap();
-                self.files
-                    .insert(f.key, (f.add, records(&action["stats"]).filter(|_| f.add)));
+                let replayed = Replayed {
+                    add: f.add,
+                    size: f.size.filter(|_| f.add),
+                    records: records(&action["stats"]).filter(|_| f.add),
+                };
+                self.files.insert(f.key, replayed);
             }
             _ => {}
         }
@@ -3313,7 +3326,7 @@ impl Run {
                 let read = self.read_checkpoint(&entry.name, entry.size)?;
                 let mut replayed = self.replay(version)?;
                 if statistics_as(&replayed) == (false, false) {
-                    replayed.files.values_mut().for_each(|(_, records)| *records = None);
+                    replayed.files.values_mut().for_each(|file| file.records = None);
                 }
                 if read != replayed {
                     return Err(format!(
@@ -3345,22 +3358,11 @@ impl Run {
         let version = name[..20].parse::<i64>().map_err(|e| format!("{name}: {e}"))?;
         let (bytes, _held) = self.log.get(name)?.ok_or_else(|| format!("{name} is gone"))?;
         let read: Value = serde_json::from_slice(&bytes).map_err(|e| format!("{name}: {e}"))?;
-        let (mut files, mut timestamp) = (BTreeMap::new(), None);
-        for bytes in self.history.range(..=version).map(|(_, bytes)| bytes) {
-            timestamp = None;
-            for line in std::str::from_utf8(bytes).unwrap().lines() {
-                match Action::parse(line)? {
-                    Action::File(f) if f.add => drop(files.insert(f.key.clone(), f.live()?.size)),
-                    Action::File(f) => drop(files.remove(&f.key)),
-                    Action::CommitInfo(c) => timestamp = c.in_commit_timestamp,
-                    _ => {}
-                }
-            }
-        }
         let replayed = self.replay(version)?;
+        let sizes: Vec<i64> = replayed.files.values().filter_map(|file| file.size).collect();
         let mut expected = json!({
-            "tableSizeBytes": files.values().sum::<u64>(),
-            "numFiles": files.len(),
+            "tableSizeBytes": sizes.iter().sum::<i64>(),
+            "numFiles": sizes.len(),
             "numMetadata": 1,
             "numProtocol": 1,
             "metadata": replayed.metadata,
@@ -3372,6 +3374,9 @@ impl Run {
             .is_some_and(|m| m["configuration"]["delta.enableInCommitTimestamps"] == "true")
         {
             reach("checksum file with a timestamp");
+            let commit = std::str::from_utf8(&self.history[&version]).unwrap();
+            let mut actions = commit.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
+            let timestamp = actions.find_map(|action| action["commitInfo"]["inCommitTimestamp"].as_i64());
             expected["inCommitTimestampOpt"] = json!(timestamp);
         }
         if read != expected {
@@ -3430,7 +3435,9 @@ impl Run {
                         }
                         (json, typed) => json.or(typed).filter(|_| add),
                     };
-                    replay.files.insert(file_key(path, dv.as_ref()), (add, records));
+                    let size = action["size"].as_i64().filter(|_| add);
+                    let replayed = Replayed { add, size, records };
+                    replay.files.insert(file_key(path, dv.as_ref()), replayed);
                 }
             }
         }
@@ -3861,7 +3868,7 @@ impl Run {
             reach("table read from a compacted commit");
         }
         let live: BTreeSet<&String> = (replayed.files.iter())
-            .filter(|(_, (add, _))| *add)
+            .filter(|(_, file)| file.add)
             .map(|(key, _)| key)
             .collect();
         // Each file's last action since the checkpoint, and then the checkpoint's files that none of them is of.
@@ -3948,7 +3955,7 @@ impl Run {
         self.check_compacted_rows()?;
         self.read_back(&snapshot, &replayed)?;
         for key in &self.acked {
-            let live = matches!(replayed.files.get(key), Some((true, _))) || compacted.contains(key);
+            let live = replayed.files.get(key).is_some_and(|file| file.add) || compacted.contains(key);
             if added.get(key) != Some(&1) || !live {
                 return Err(format!("{key} was acknowledged and is not in the table once"));
             }
@@ -4037,8 +4044,8 @@ impl Run {
                 return Err(err(format!("its schema is {}, not {schema}", read.schema)));
             }
             let mut live: BTreeMap<&str, Option<i64>> = (replayed.files.iter())
-                .filter(|(_, (add, _))| *add)
-                .map(|(key, (_, records))| (key.split('\0').next().unwrap_or_default(), *records))
+                .filter(|(_, file)| file.add)
+                .map(|(key, file)| (key.split('\0').next().unwrap_or_default(), file.records))
                 .collect();
             // A checkpoint may leave the statistics out.
             if statistics_as(replayed) == (false, false) {
@@ -4069,7 +4076,7 @@ impl Run {
             if !rows.is_empty() {
                 reach("rows read back by delta_kernel");
             }
-            if replayed.files.iter().any(|(key, (add, _))| *add && key.contains('\0')) {
+            if replayed.files.iter().any(|(key, file)| file.add && key.contains('\0')) {
                 reach("deletion vector read back by delta_kernel");
             }
         }

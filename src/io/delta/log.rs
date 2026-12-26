@@ -828,53 +828,44 @@ impl Snapshot {
 
     /// Reads the commit after this version; false when there is none yet.
     fn read_next(&mut self, log: &Log) -> Result<bool, String> {
-        let version = self.version + 1;
-        let mut state = State {
-            txns: std::mem::take(&mut self.txns),
-            domains: std::mem::take(&mut self.domains),
-            ..State::default()
-        };
-        let read = self.compacted.read(log, version, &mut state);
-        self.txns = std::mem::take(&mut state.txns);
-        self.domains = std::mem::take(&mut state.domains);
-        let Some(last) = read? else {
-            return Ok(false);
-        };
-        if let Some(p) = state.protocol {
-            self.protocol = p;
+        let mut state = self.take_state();
+        let read = self.compacted.read(log, self.version + 1, &mut state);
+        if let Ok(Some(last)) = read {
+            self.set_state(last, state);
+        } else {
+            (self.txns, self.domains) = (state.txns, state.domains);
         }
-        if let Some(m) = state.metadata {
-            self.metadata = m;
-        }
-        self.in_commit_timestamp = state.in_commit_timestamp;
-        self.version = last;
-        Ok(true)
+        Ok(read?.is_some())
     }
 
     /// Takes this writer's own commit of `actions` as the table's next version.
     pub(crate) fn committed(&mut self, actions: Vec<Action>) {
-        self.version += 1;
-        self.in_commit_timestamp = None;
-        actions.into_iter().for_each(|action| self.apply(action));
+        let mut state = self.take_state();
+        actions.into_iter().for_each(|action| state.apply(action));
+        self.set_state(self.version + 1, state);
     }
 
-    /// Takes `action`, of the commit at its version.
-    pub(super) fn apply(&mut self, action: Action) {
-        match action {
-            Action::Protocol(p) => self.protocol = p,
-            Action::Metadata(m) => self.metadata = *m,
-            Action::Txn(t) => {
-                self.txns.insert(t.app_id.clone(), t);
-            }
-            Action::Domain(d) if d.removed => {
-                self.domains.remove(&d.domain);
-            }
-            Action::Domain(d) => {
-                self.domains.insert(d.domain.clone(), d);
-            }
-            Action::CommitInfo(c) => self.in_commit_timestamp = c.in_commit_timestamp,
-            Action::File(_) | Action::Sidecar(_) | Action::CheckpointMetadata(_) | Action::Other => {}
+    /// The state to apply the next version's actions to. It takes this table's transactions and domains, and the table
+    /// does not have them again until [`Snapshot::set_state`].
+    pub(super) fn take_state(&mut self) -> State {
+        State {
+            txns: std::mem::take(&mut self.txns),
+            domains: std::mem::take(&mut self.domains),
+            ..State::default()
         }
+    }
+
+    /// Makes this the table at `version`, whose actions were applied to `state`.
+    pub(super) fn set_state(&mut self, version: i64, state: State) {
+        self.version = version;
+        (self.txns, self.domains) = (state.txns, state.domains);
+        if let Some(protocol) = state.protocol {
+            self.protocol = protocol;
+        }
+        if let Some(metadata) = state.metadata {
+            self.metadata = metadata;
+        }
+        self.in_commit_timestamp = state.in_commit_timestamp;
     }
 
     /// The first version after its checkpoint.
@@ -937,7 +928,7 @@ pub(crate) fn each_sidecar(log: &Log, mut each: impl FnMut(Sidecar) -> Result<()
 
 /// What reading a checkpoint or a commit gathers.
 #[derive(Default)]
-struct State {
+pub(super) struct State {
     protocol: Option<Protocol>,
     metadata: Option<Metadata>,
     txns: BTreeMap<String, Txn>,
@@ -972,7 +963,7 @@ impl State {
         })
     }
 
-    fn apply(&mut self, action: Action) {
+    pub(super) fn apply(&mut self, action: Action) {
         match action {
             Action::Protocol(p) => self.protocol = Some(p),
             Action::Metadata(m) => self.metadata = Some(*m),

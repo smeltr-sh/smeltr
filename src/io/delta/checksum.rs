@@ -84,9 +84,9 @@ impl Checksum {
     /// counted.
     fn read_next(&mut self, log: &Log) -> Result<bool, String> {
         let (mut operation, mut changes_files, mut sized) = (None, false, true);
-        self.table.version += 1;
-        self.table.in_commit_timestamp = None;
-        let found = log.lines(&commit_name(self.table.version), |text| {
+        let version = self.table.version + 1;
+        let mut state = self.table.take_state();
+        let found = log.lines(&commit_name(version), |text| {
             let action = Action::parse(text)?;
             match &action {
                 Action::CommitInfo(info) => operation = info.operation.clone(),
@@ -99,9 +99,10 @@ impl Checksum {
                 }
                 _ => {}
             }
-            self.table.apply(action);
+            state.apply(action);
             Ok(())
         })?;
+        self.table.set_state(version, state);
         let counted = sized && operation.is_some_and(|operation| COUNTED.contains(&operation.as_str()));
         Ok(found && (counted || !changes_files))
     }
