@@ -1977,8 +1977,8 @@ fn lookup_text_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<Lo
 fn read_lookup_file_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<(LookupFile, String), Refusal> {
     let path = &config_file::LookupPath::try_from(q.path.clone()).map_err(Refusal::invalid)?;
     let reading = q.read.open_in(data_dir, area)?;
-    let held = reading.files().read(&path.to_string());
-    if held.map_err(|e| Refusal::internal(e.to_string()))?.is_none() {
+    let at = format!("{}/{path}", reading.prefix);
+    if git::open_tree(&reading.repo, &reading.commit)?.size(&at)?.is_none() {
         let missing = format!("lookup file `{path}` is not in commit {}", reading.commit);
         return Err(Refusal::not_found(missing));
     }

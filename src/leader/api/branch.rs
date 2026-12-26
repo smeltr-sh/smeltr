@@ -346,8 +346,8 @@ fn refused_in_change(access: &Access, data_dir: &Path, branch: &str, level: Leve
     }
 }
 
-/// What stops `access` changing `branch`'s change at `level`: [`seen`] first, answered as a branch that is not
-/// there, then [`refused_in_change`]. Changing a change needs `level` in all of it, as approving one does.
+/// What stops `access` acting on `branch`'s change at `level`: [`seen`] first, answered as a branch that is not
+/// there, then [`refused_in_change`]. Acting on a change needs `level` in all of it, as approving one does.
 pub(crate) fn refused_to_change(access: &Access, data_dir: &Path, branch: &str, level: Level) -> Result<(), Refusal> {
     seen(access, data_dir, branch)?;
     refused_in_change(access, data_dir, branch, level)
