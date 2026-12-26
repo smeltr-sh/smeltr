@@ -38,8 +38,6 @@ enum Committed {
     Yes,
     /// Another writer changed one of the replaced files first.
     Changed,
-    /// Other writers' commits came first for as long as a commit may take.
-    Behind,
 }
 
 impl IcebergMaintainer {
@@ -162,7 +160,7 @@ impl IcebergMaintainer {
                 let each: Vec<_> = halves.map(|half| self.commit(fit, read, half)).collect();
                 each.into_iter().sum()
             }
-            Committed::Changed | Committed::Behind => Ok(0),
+            Committed::Changed => Ok(0),
         }
     }
 
@@ -191,7 +189,7 @@ impl IcebergMaintainer {
                 Err(CommitFailure::Unknown(why) | CommitFailure::Failed(why)) => return Err(why),
             }
             let Some(wait) = retry.next(&CommitError::Conflict, Instant::now()) else {
-                return Ok(Committed::Behind);
+                return Err(retry.conflicted());
             };
             std::thread::sleep(wait);
         }
@@ -300,7 +298,7 @@ pub(super) mod tests {
     use roaring::RoaringTreemap;
 
     use super::super::tests::{
-        Fake, ROUND_TRIP, committer, compaction, config, counted, live_files, serve, sketched, slowed, st,
+        Fake, Fault, ROUND_TRIP, committer, compaction, config, counted, live_files, serve, sketched, slowed, st,
     };
     use super::*;
     use crate::core::column::DataType;
@@ -415,6 +413,32 @@ pub(super) mod tests {
             "manifests are not merged below the table's minimum count"
         );
         assert!(list.iter().all(|m| m.deleted_files_count == Some(1)));
+    }
+
+    #[test]
+    fn a_compaction_other_writers_keep_beating_logs_how_often_they_did() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let store = Arc::new(InMemory::new());
+        let record = st(&[("id", DataType::I64), ("host", DataType::Str)]);
+        let mut committer = committer(&url, &config(&url, &["host"]), &record, &store);
+        commit_rows(&mut committer, &store, "a", &[1]);
+        commit_rows(&mut committer, &store, "a", &[2]);
+        committer.fit.objects.stall_after = std::time::Duration::from_secs(1);
+        fake.lock().faults = vec![Fault::Refused; 10_000];
+
+        let memory = crate::memory_bank::ample();
+        let said = crate::logs::said(|| committer.maintainer().maintain(Maintenance::Daily, &memory));
+
+        let refused = 10_000 - fake.lock().faults.len();
+        assert!(refused > 1, "{refused}");
+        let error =
+            format!("commit did not land within 1s: other writer commits interrupted the write {refused} times");
+        let told = |fields: &[(String, String)]| fields.contains(&("error".to_string(), error.clone()));
+        assert!(
+            (said.iter()).any(|(_, _, name, fields)| name == "files_not_compacted" && told(fields)),
+            "{said:?}"
+        );
     }
 
     #[test]
