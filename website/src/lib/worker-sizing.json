@@ -63,10 +63,10 @@
         "delta",
         "iceberg"
       ],
-      "least": "64 MiB",
+      "least": "365 MiB, or 391 MiB for Delta and Iceberg",
       "most": "the shared memory for sources",
       "each": "source",
-      "what": "A record of 64 MiB is reserved for it, with its decoder and a copy of the record. A larger record borrows from the shared memory for sources, and one larger than the worker can hold makes its object unreadable. A Delta or Iceberg source holds one row group of a data file in place of a record, and is reserved 16 MiB more to read the table's metadata."
+      "what": "This is reserved for one record of 64 MiB, its decoder, a copy of the record, and the objects fetched ahead. A larger record borrows from the memory that sources share. An object with a record too large for the worker cannot be read. If a source lists objects and leaves them in place after it reads them, add 10 MiB to remember what it has read. A Delta or Iceberg source holds one row group of a data file in place of a record. Its 391 MiB includes room to read the table's metadata and to remember what it has read."
     },
     {
       "id": "apiAnswer",

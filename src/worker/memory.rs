@@ -951,6 +951,34 @@ mod tests {
         assert_eq!(guide, serde_json::json!(sized));
     }
 
+    /// The sizing guide's least for an object source is what the worker sets aside for one, rounded up to a whole MiB.
+    #[test]
+    fn the_sizing_guide_states_what_an_object_source_is_set_aside() {
+        let set_aside = |source: serde_json::Value| {
+            let file = serde_json::json!({ "version": 1, "sources": [source] }).to_string();
+            let source = &crate::config_file::load_str(&file).unwrap().topology.sources[0];
+            (source_reserve(&source.kind).unwrap() as u64 + source_part(source).unwrap().bytes).div_ceil(MIB as u64)
+        };
+        let list = |after: &str| {
+            set_aside(serde_json::json!({ "id": "in", "type": "s3List", "bucket": "logs", "afterCommit": after }))
+        };
+        let (deleting, keeping) = (list("delete"), list("keep"));
+        let table = set_aside(serde_json::json!({
+            "id": "in", "type": "delta", "location": "s3://lake/t", "fields": [{ "name": "id", "type": "i64" }]
+        }));
+        let guide: serde_json::Value =
+            serde_json::from_str(include_str!("../../website/src/lib/worker-sizing.json")).unwrap();
+        let row = (guide["parts"].as_array().unwrap().iter())
+            .find(|part| part["id"] == "objectRecord")
+            .unwrap();
+        assert_eq!(
+            row["least"],
+            format!("{deleting} MiB, or {table} MiB for Delta and Iceberg")
+        );
+        let what = row["what"].as_str().unwrap();
+        assert!(what.contains(&format!("add {} MiB", keeping - deleting)), "{what}");
+    }
+
     /// The sizing guide marks a size for table maintenance exactly when maintenance then gets the 2.5 GiB that the
     /// Iceberg and Delta pages say compaction of a sorted table with 100 columns can take.
     #[test]
