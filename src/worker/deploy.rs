@@ -509,7 +509,8 @@ pub(crate) fn deploy(
         .filter(|d| wanted.contains(&d.id))
         .collect();
     // The destinations share a bank, which holds their reserves and lets them borrow the rest (`memory::fit`).
-    // Each delivered destination reserves one batch. Table maintenance shares it when no destination maintains its table.
+    // Each delivered destination reserves one batch. Table maintenance shares it when no destination maintains its
+    // table.
     let egress_bytes = (destinations.len() * fit.batch_bytes).saturating_add(fit.egress);
     let maintenance_bytes = fit.maintenance.saturating_add(fit.maintenance_reserve);
     let (egress_bank, maintenance_bank) = if fit.maintenance > 0 {

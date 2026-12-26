@@ -271,9 +271,9 @@ pub(crate) struct Fit {
 }
 
 /// What table maintenance keeps to write a Delta table's checkpoint, whatever the destinations hold. It maintains one
-/// table at a time, so one reserve serves every table. The checkpoint of a table of 100,000 files and one column
-/// fits in it, and a larger one borrows the rest.
-pub const CHECKPOINT_RESERVE: usize = 64 * 1024 * 1024;
+/// table at a time, so one reserve serves every table. The checkpoint of a table of 100,000 files and 32 columns fits
+/// in it, and a larger one borrows the rest.
+pub const CHECKPOINT_RESERVE: usize = 128 * 1024 * 1024;
 
 /// The least a batch may be cut to when memory is short: below it the work per batch outweighs the batch.
 pub const LEAST_BATCH_BYTES: usize = 512 * 1024;
@@ -897,8 +897,8 @@ mod tests {
         fit(&mut topology, &delivered, lane_batches, memory, threads, None, weights)
     }
 
-    /// Every Delta table a worker writes to is checkpointed, whether or not its destination maintains it, so the reserve
-    /// follows the kind alone. It is set aside once, before the rest is shared.
+    /// Every Delta table a worker writes to is checkpointed, whether or not its destination maintains it, so the
+    /// reserve follows the kind alone. It is set aside once, before the rest is shared.
     #[test]
     fn a_worker_that_delivers_to_delta_sets_the_checkpoint_reserve_aside_once() {
         let fitted = |destinations: &str| {

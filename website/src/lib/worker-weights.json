@@ -7,14 +7,14 @@
   },
   {
     "weights": "`maintenance_weight` 1",
-    "sources": "3.4 GiB",
+    "sources": "3.3 GiB",
     "destinations": "6.7 GiB",
-    "maintenance": "3.4 GiB"
+    "maintenance": "3.3 GiB"
   },
   {
     "weights": "`sources_weight` 2",
     "sources": "3.8 GiB",
     "destinations": "3.8 GiB",
-    "maintenance": "5.8 GiB"
+    "maintenance": "5.7 GiB"
   }
 ]

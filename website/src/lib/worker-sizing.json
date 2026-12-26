@@ -142,10 +142,10 @@
       "id": "checkpoints",
       "part": "Delta checkpoints",
       "kinds": ["delta"],
-      "least": "64 MiB",
+      "least": "128 MiB",
       "most": "the shared memory for table maintenance, or for destinations if no destination has maintain table on",
       "each": "worker with a Delta destination",
-      "what": "64 MiB is reserved to write checkpoints, even with maintain table off. One reserve serves every table. A table with hundreds of thousands of files can need more. So can a table with more than 10 columns that sets `delta.checkpoint.writeStatsAsStruct` to `true`."
+      "what": "128 MiB is reserved to write checkpoints, even with maintain table off. One reserve serves every table. Memory by part shows it as table maintenance. A table with more than 100,000 files can need more. So can a table with more than 50 columns that sets `delta.checkpoint.writeStatsAsStruct` to `true`."
     },
     {
       "id": "maintenance",
