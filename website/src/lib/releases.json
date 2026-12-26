@@ -389,6 +389,10 @@
             "prs": [1904]
           },
           {
+            "text": "The worker assigned to a Delta table now also writes a version checksum file for the last checkpoint's version and each version after it. These are `.crc` files in `_delta_log/`. They hold the number of data files in the version and their total size. A reader that supports them can use them to check that it read the log correctly.",
+            "prs": [1985]
+          },
+          {
             "text": "Delta destinations now write V2 checkpoints to a table that has the `v2Checkpoint` feature and sets `delta.checkpointPolicy` to `v2`. Before, they wrote classic checkpoints to every table. With maintain table on, they also delete the sidecar files that no checkpoint uses, once a day.",
             "prs": [1867]
           },
