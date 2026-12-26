@@ -412,7 +412,7 @@
           ],
           "notes": [
             "Use `typeOf` to handle each type a `variant` can have. To use the value, first convert it to that type: `if (typeOf(v) == \"array\") { items: array<str> = v; }`.",
-            "A whole number and a fraction have different types, so check for both `\"i64\"` and `\"f64\"` to handle every number.",
+            "A number is `\"i64\"` or `\"f64\"`, so check for both to handle every number.",
             "An object is null if it has no fields or all its fields are null, so `typeOf` gives `\"null\"` for it."
           ]
         },

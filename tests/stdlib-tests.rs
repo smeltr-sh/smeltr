@@ -147,24 +147,34 @@ fn typeof_tells_each_records_shape() {
     assert_eq!(column("got"), ["object 7", "array 2", "other", "other", "nothing"]);
 }
 
-/// A whole number and a fraction are two types, and an object with no value in it is null, as `isNull` has it.
+/// JSON's `1` is an `i64` and its `2.0` an `f64`. An object with no value in it is `null`, as `isNull` has it. Both are
+/// so in a field declared a variant, in an undeclared field and in an array.
 #[test]
 fn typeof_tells_numbers_apart_and_reads_an_empty_object_as_null() {
-    let plan = compile_ok(vec![code(
-        0,
-        "Object.assign($, json(_raw)); t = typeOf(v); none = isNull(v);",
-    )]);
     let cases = [
-        (r#"{"v":1}"#, "i64"),
-        (r#"{"v":1.5}"#, "f64"),
-        (r#"{"v":{}}"#, "null"),
-        (r#"{"v":{"k":null}}"#, "null"),
-        (r#"{"v":[]}"#, "array"),
+        ("1", "i64"),
+        ("1.5", "f64"),
+        ("2.0", "f64"),
+        ("{}", "null"),
+        (r#"{"k":null}"#, "null"),
+        ("[]", "array"),
     ];
-    let rows = Env::new().run_raw(&plan, &cases.map(|(text, _)| text));
-    for ((text, name), row) in cases.iter().zip(&rows) {
-        assert_eq!(row["t"], *name, "{text}");
-        assert_eq!(row["none"], *name == "null", "{text}");
+    for (declared, place, record) in [
+        ("", "v", r#"{"v":@}"#),
+        ("v: variant;", "v", r#"{"v":@}"#),
+        ("", "v[0]", r#"{"v":[@]}"#),
+    ] {
+        let plan = compile_ok(vec![code(
+            0,
+            &format!("{declared} Object.assign($, json(_raw)); t = typeOf({place}); none = isNull({place});"),
+        )]);
+        let texts = cases.map(|(value, _)| record.replace('@', value));
+        let rows = Env::new().run_raw(&plan, &texts.each_ref().map(String::as_str));
+        for ((value, name), row) in cases.iter().zip(&rows) {
+            let what = format!("{declared} {place} of {value}");
+            assert_eq!(row["t"], *name, "{what}");
+            assert_eq!(row["none"], *name == "null", "{what}");
+        }
     }
 }
 
