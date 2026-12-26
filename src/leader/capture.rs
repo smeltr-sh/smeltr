@@ -1430,30 +1430,40 @@ mod tests {
         report
     }
 
-    /// Rows a block holds take the total before any other worker's, whatever the workers' names: they are what a
-    /// capture of something blocked is opened to see.
+    /// Rows a block holds take the total before any other worker's, whichever worker reports first: they are what a
+    /// capture of something blocked is opened to see. So the total does not end a capture before every worker holding
+    /// rows for it has reported.
     #[test]
     fn held_rows_take_the_total_first() {
-        let captures = opened(
-            CaptureRequest {
-                max_matches: Some(2),
-                ..request(Some(60))
-            },
-            &["w1", "w2"],
-            &["w2"],
-        );
-        for worker in ["w1", "w2"] {
-            captures.invitations_for(worker, "prod-west", |_| None);
-        }
+        let held_rows = || held_report("s1", "w2", "refused");
+        let other_rows = || progress_report("s1", "w1", &["a", "b"]);
+        for (first, reports) in [("w2", [held_rows(), other_rows()]), ("w1", [other_rows(), held_rows()])] {
+            let captures = opened(
+                CaptureRequest {
+                    max_matches: Some(2),
+                    ..request(Some(60))
+                },
+                &["w1", "w2"],
+                &["w2"],
+            );
+            for worker in ["w1", "w2"] {
+                captures.invitations_for(worker, "prod-west", |_| None);
+            }
 
-        captures.record(held_report("s1", "w2", "refused"));
-        captures.record(progress_report("s1", "w1", &["a", "b"]));
-        let status = captures.status("s1").unwrap();
-        assert!(status.done);
-        assert_eq!(
-            held(&captures.batches("s1").unwrap()),
-            vec![("w2", "refused"), ("w1", "a")]
-        );
+            for report in reports {
+                assert!(
+                    !captures.status("s1").unwrap().done,
+                    "{first} first: a worker has not reported"
+                );
+                captures.record(report);
+            }
+            assert!(captures.status("s1").unwrap().done, "{first} first");
+            assert_eq!(
+                held(&captures.batches("s1").unwrap()),
+                vec![("w2", "refused"), ("w1", "a")],
+                "{first} first"
+            );
+        }
     }
 
     /// A reader that has a capture's first rows reads only the rest, while their order stands; held rows that arrive
@@ -1484,37 +1494,6 @@ mod tests {
         assert_eq!(
             held(&after_held.batches),
             [("w2", "refused"), ("w1", "a"), ("w1", "b"), ("w1", "c")]
-        );
-    }
-
-    /// A capture's total does not end it before every worker holding rows for it has reported: whichever worker's
-    /// heartbeat lands first would otherwise fill it.
-    #[test]
-    fn a_capture_waits_for_the_workers_holding_rows_before_its_total_ends_it() {
-        let captures = opened(
-            CaptureRequest {
-                max_matches: Some(2),
-                ..request(Some(60))
-            },
-            &["w1", "w2"],
-            &["w2"],
-        );
-        for worker in ["w1", "w2"] {
-            captures.invitations_for(worker, "prod-west", |_| None);
-        }
-
-        captures.record(progress_report("s1", "w1", &["a", "b"]));
-        assert!(
-            !captures.status("s1").unwrap().done,
-            "w2 holds rows and has not reported"
-        );
-
-        captures.record(held_report("s1", "w2", "refused"));
-        let status = captures.status("s1").unwrap();
-        assert!(status.done);
-        assert_eq!(
-            held(&captures.batches("s1").unwrap()),
-            vec![("w2", "refused"), ("w1", "a")]
         );
     }
 
