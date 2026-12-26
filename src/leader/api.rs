@@ -4,7 +4,6 @@
 use std::sync::Arc;
 
 use axum::Router;
-use axum::routing::{get, post};
 
 use crate::leader::api::route_list::Routes;
 use crate::leader::{self, AppState};
@@ -74,29 +73,12 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
         ));
     let routes = compose(state.clone(), stateful);
 
-    let people = listed_with_auth()
-        .router
-        .route(
-            "/api/me/agent-permissions",
-            get(agents::get_permissions).put(agents::put_permissions),
-        )
-        .route(
-            "/api/me/agent-instructions",
-            get(agents::get_instructions).put(agents::put_instructions),
-        )
-        .route("/api/agent/models", get(chat::models))
-        .route("/api/agent/web-page", get(agents::web_page))
-        .route("/api/agent/conversations", get(chat::list).post(chat::start))
-        .route("/api/agent/conversations/{id}", get(chat::read).delete(chat::delete))
-        .route("/api/agent/conversations/{id}/messages", post(chat::add_message))
-        .route("/api/agent/conversations/{id}/stop", post(chat::stop))
-        .route("/api/agent/conversations/{id}/context", post(chat::context))
-        .with_state(auth.clone());
+    let people = listed_with_auth().router.with_state(auth.clone());
 
     // Merged after the limit, so a caller nobody knows cannot send a large body.
     let people = people
         .layer(axum::extract::DefaultBodyLimit::max(PEOPLE_BODY_LIMIT))
-        .merge(public_router(auth.clone()))
+        .merge(listed_public().router.with_state(auth.clone()))
         .route_layer(axum::middleware::from_fn_with_state(
             auth.clone(),
             gate::require_principal,
@@ -159,6 +141,7 @@ fn listed_with_auth() -> Routes<gate::Auth> {
     let modules = [
         accounts::routes(),
         agents::routes(),
+        chat::routes(),
         key_accounts::routes(),
         oidc::routes(),
         roles::routes(),
@@ -166,9 +149,15 @@ fn listed_with_auth() -> Routes<gate::Auth> {
     modules.into_iter().fold(Routes::new(), Routes::merge)
 }
 
-/// The listed routes that [`policy::Need::Public`] names.
+/// The listed routes that [`policy::Need::Public`] names: signing in and out, the docs and the health check. Each that
+/// needs a session checks for it itself.
 fn listed_public() -> Routes<gate::Auth> {
-    let modules = [auth::routes(), oidc::public_routes(), status::public_routes()];
+    let modules = [
+        auth::routes(),
+        docs::routes(),
+        oidc::public_routes(),
+        status::public_routes(),
+    ];
     modules.into_iter().fold(Routes::new(), Routes::merge)
 }
 
@@ -185,16 +174,6 @@ pub(crate) fn listed_routes() -> Vec<route_list::Listed> {
 /// The route list as an OpenAPI 3.1 document.
 pub fn openapi() -> serde_json::Value {
     route_list::openapi(&listed_routes())
-}
-
-/// The routes [`policy::Need::Public`] names: signing in and out, the docs and the health check. Each that needs a
-/// session checks for it itself.
-fn public_router(auth: gate::Auth) -> Router {
-    Router::new()
-        .merge(listed_public().router)
-        .route("/api/docs", get(docs::list))
-        .route("/api/docs/page", get(docs::page))
-        .with_state(auth)
 }
 
 /// An API path nothing serves. JSON, so a caller parses a refusal rather than the SPA's HTML.

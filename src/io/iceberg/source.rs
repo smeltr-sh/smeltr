@@ -487,7 +487,7 @@ mod tests {
     use super::*;
     use crate::fuzz::{Coverage, Rng};
     use crate::io::object_source::ObjectSource;
-    use crate::io::table_source::tests::{POLL, keep, lapsing, read, replaced, stopped};
+    use crate::io::table_source::tests::{POLL, Turns, keep, lapsing, read, replaced, stopped};
     use crate::io::{Progress, Source};
 
     /// Reads `id` and `body` of `lake`'s table from the start position `start`.
@@ -939,11 +939,11 @@ mod tests {
         if rng.chance(2) {
             config.rewritten_files = RewrittenFiles::Skip;
         }
-        let (mut worker, mut progress) = (None, Progress::default());
+        let mut turns = Turns::default();
         // The rows of each of the table's files that no commit deleted, and the rows the source has still to send.
         let (mut live, mut expected) = (BTreeMap::<String, BTreeSet<i64>>::new(), Vec::new());
         let (mut next, mut reached, mut new_table) = (1, Vec::new(), true);
-        for _ in 0..24 {
+        for step in 0..=24 {
             let files = lake.files();
             live.retain(|path, _| files.contains_key(path));
             for (path, ids) in &files {
@@ -953,7 +953,8 @@ mod tests {
             let new: Vec<i64> = (next..).take(1 + rng.below(4)).collect();
             next += 4;
             let one = (!files.is_empty()).then(|| files.iter().nth(rng.below(files.len())).unwrap());
-            match (rng.below(10), one) {
+            // The last step is a read, so the source sends what every step before it changed.
+            match (if step == 24 { 9 } else { rng.below(10) }, one) {
                 (0 | 1, _) => {
                     let added = new.iter().map(|id| lake.rows(&[*id, id + 1_000_000])).collect();
                     lake.commit("append", added, &[], &[]);
@@ -1017,17 +1018,17 @@ mod tests {
                     }
                 }
                 // The commit leaves main before a source looks.
-                (6, Some(_)) if worker.is_none() => {
+                (6, Some(_)) if turns.worker.is_none() => {
                     let version = lake.version();
                     lake.append(&new);
                     lake.roll_back(version);
                     reached.push("rollback");
                 }
-                (7, _) if worker.is_none() || expected.is_empty() => {
+                (7, _) if turns.worker.is_none() || expected.is_empty() => {
                     lake.replace(&format!("another {next}"));
-                    if let Some(mut source) = worker.take() {
+                    if let Some(mut source) = turns.worker.take() {
                         replaced(&mut source);
-                        progress = Progress::default();
+                        turns = Turns::default();
                     }
                     new_table = true;
                     reached.push("another table");
@@ -1037,26 +1038,14 @@ mod tests {
                     if std::mem::take(&mut new_table) {
                         expected = live.values().flatten().copied().collect();
                     }
-                    let source = worker.get_or_insert_with(|| {
-                        let mut source = source(&lake, config.clone());
-                        source.resume(progress.clone()).unwrap();
-                        source
-                    });
-                    let sent = read(source, expected.len());
-                    expected.sort_unstable();
-                    if sent != expected {
-                        return Err(format!(
-                            "sent {sent:?} where the commits hold {expected:?}, after {reached:?}"
-                        ));
-                    }
-                    expected.clear();
-                    keep(&mut progress, source.take_progress());
+                    (turns.read(|| source(&lake, config.clone()), &mut expected))
+                        .map_err(|why| format!("{why}, after {reached:?}"))?;
                     if rng.chance(3) {
                         lake.expire(lake.version());
                         reached.push("expiry");
                     }
                     if rng.chance(2) {
-                        worker = None;
+                        turns.worker = None;
                         reached.push("another worker");
                     }
                 }

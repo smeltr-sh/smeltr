@@ -158,6 +158,10 @@ Maintenance has its own thread and its own
 - In the same run, it writes one compacted commit for each group of commits in
   a row after the checkpoint, so the table is read from fewer files. It does
   this even when the destination does not maintain the table.
+- In the same run, it writes a version checksum file for the checkpoint's version
+  and for each commit after it, up to a commit whose file changes it cannot count,
+  so a reader can check the table's totals against the log. It does this even when
+  the destination does not maintain the table.
 - Every hour, it expires an Iceberg table's snapshots or cleans a Delta table's
   log, and rewrites a partition's small files once they add up to the table's
   target file size. With them it merges the partition's sorted file clusters that

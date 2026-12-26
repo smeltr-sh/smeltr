@@ -1187,7 +1187,7 @@ pub(crate) mod tests {
         super::write_split(log, snapshot, Compression::Snappy, group_bytes)
     }
 
-    fn table() -> (Arc<FakeStore>, Log) {
+    pub(crate) fn table() -> (Arc<FakeStore>, Log) {
         let store = Arc::new(FakeStore::default());
         let log = on(&store, crate::memory_bank::ample());
         (store, log)
@@ -1207,7 +1207,7 @@ pub(crate) mod tests {
         )
     }
 
-    fn metadata_json(config: &[(&str, &str)]) -> Value {
+    pub(crate) fn metadata_json(config: &[(&str, &str)]) -> Value {
         let configuration: BTreeMap<&str, &str> = config.iter().copied().collect();
         json!({
             "id": "table-id",
@@ -1223,7 +1223,7 @@ pub(crate) mod tests {
         serde_json::from_value(metadata_json(config)).unwrap()
     }
 
-    fn protocol() -> Value {
+    pub(crate) fn protocol() -> Value {
         json!({"protocol": {
             "minReaderVersion": 3,
             "minWriterVersion": 7,
@@ -1232,11 +1232,11 @@ pub(crate) mod tests {
         }})
     }
 
-    fn add(path: &str) -> Value {
+    pub(crate) fn add(path: &str) -> Value {
         json!({"add": {"path": path, "partitionValues": {}, "size": 10, "modificationTime": 1, "dataChange": true}})
     }
 
-    fn remove(path: &str, deleted: i64) -> Value {
+    pub(crate) fn remove(path: &str, deleted: i64) -> Value {
         json!({"remove": {"path": path, "deletionTimestamp": deleted, "dataChange": true}})
     }
 
@@ -1244,13 +1244,13 @@ pub(crate) mod tests {
         json!({"txn": {"appId": app, "version": version, "lastUpdated": now_millis()}})
     }
 
-    fn commit(log: &Log, version: i64, lines: &[Value]) {
+    pub(crate) fn commit(log: &Log, version: i64, lines: &[Value]) {
         let body: Vec<String> = lines.iter().map(Value::to_string).collect();
         assert!(log.create(&commit_name(version), body.join("\n").into_bytes()).unwrap());
     }
 
     /// Commit 0 of a table with `config`, by this writer, adding `paths`.
-    fn create(log: &Log, config: &[(&str, &str)], paths: &[&str]) {
+    pub(crate) fn create(log: &Log, config: &[(&str, &str)], paths: &[&str]) {
         let mut lines = vec![protocol(), json!({"metaData": metadata_json(config)}), txn(ME, 0)];
         lines.extend(paths.iter().map(|p| add(p)));
         commit(log, 0, &lines);
@@ -1263,7 +1263,7 @@ pub(crate) mod tests {
         commit(log, version, &lines);
     }
 
-    fn load(log: &Log) -> Snapshot {
+    pub(crate) fn load(log: &Log) -> Snapshot {
         Snapshot::load(log, ME).unwrap().unwrap()
     }
 

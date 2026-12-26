@@ -1463,6 +1463,315 @@
         ],
         "type": "object"
       },
+      "AnswerConversationDto": {
+        "properties": {
+          "context": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnswerFilled"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "createdAt": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "effort": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnswerEffort"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ended": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnswerEnded"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "found": {
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/AnswerConversationItem"
+            },
+            "type": "array"
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "running": {
+            "type": "boolean"
+          },
+          "title": {
+            "type": "string"
+          },
+          "turns": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "updatedAt": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "writing": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "createdAt",
+          "updatedAt",
+          "running",
+          "ended",
+          "error",
+          "items",
+          "turns"
+        ],
+        "type": "object"
+      },
+      "AnswerConversationItem": {
+        "anyOf": [
+          {
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "const": "message",
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "text"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "page",
+                    "type": "string"
+                  },
+                  "trail": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "trail"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "callId": {
+                    "type": "string"
+                  },
+                  "isError": {
+                    "type": "boolean"
+                  },
+                  "kind": {
+                    "const": "result",
+                    "type": "string"
+                  },
+                  "output": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "callId",
+                  "output",
+                  "isError"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "fresh",
+                    "type": "string"
+                  },
+                  "summary": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind",
+                  "summary"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "compacted",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "answer",
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "text"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "input": true,
+                  "kind": {
+                    "const": "call",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id",
+                  "input"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "error": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "unreadable",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "error"
+                ],
+                "type": "object"
+              }
+            ],
+            "properties": {
+              "turn": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "turn"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "type": "string"
+              },
+              "snippet": {
+                "type": "string"
+              },
+              "turn": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "turn",
+              "kind",
+              "snippet"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "AnswerConversationSummary": {
+        "properties": {
+          "createdAt": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "running": {
+            "type": "boolean"
+          },
+          "title": {
+            "type": "string"
+          },
+          "updatedAt": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "createdAt",
+          "updatedAt",
+          "running"
+        ],
+        "type": "object"
+      },
       "AnswerCountsDto": {
         "oneOf": [
           {
@@ -2242,6 +2551,16 @@
         ],
         "type": "string"
       },
+      "AnswerEffort": {
+        "enum": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "type": "string"
+      },
       "AnswerElasticsearchDestinationDto": {
         "properties": {
           "action": {
@@ -2374,6 +2693,22 @@
           },
           {
             "const": "tls",
+            "type": "string"
+          }
+        ]
+      },
+      "AnswerEnded": {
+        "oneOf": [
+          {
+            "const": "answered",
+            "type": "string"
+          },
+          {
+            "const": "stopped",
+            "type": "string"
+          },
+          {
+            "const": "rounds",
             "type": "string"
           }
         ]
@@ -3132,6 +3467,25 @@
         "minimum": 0,
         "type": "integer"
       },
+      "AnswerFilled": {
+        "properties": {
+          "used": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "window": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "used",
+          "window"
+        ],
+        "type": "object"
+      },
       "AnswerFlowNormal": {
         "properties": {
           "group": {
@@ -3280,6 +3634,28 @@
         ],
         "type": "object"
       },
+      "AnswerHeading": {
+        "properties": {
+          "heading": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "level": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "level",
+          "heading"
+        ],
+        "type": "object"
+      },
       "AnswerHecTokenDto": {
         "additionalProperties": false,
         "properties": {
@@ -3328,6 +3704,33 @@
           "by",
           "since",
           "rolledBack"
+        ],
+        "type": "object"
+      },
+      "AnswerHit": {
+        "properties": {
+          "heading": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "section": {
+            "type": "string"
+          },
+          "snippet": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "title",
+          "section",
+          "heading",
+          "snippet"
         ],
         "type": "object"
       },
@@ -4250,6 +4653,60 @@
           "part",
           "id",
           "standing"
+        ],
+        "type": "object"
+      },
+      "AnswerListedModel": {
+        "properties": {
+          "contextTokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "efforts": {
+            "items": {
+              "$ref": "#/components/schemas/AnswerEffort"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
+        "type": "object"
+      },
+      "AnswerListedPage": {
+        "properties": {
+          "headings": {
+            "items": {
+              "$ref": "#/components/schemas/AnswerHeading"
+            },
+            "type": "array"
+          },
+          "path": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "title",
+          "headings"
         ],
         "type": "object"
       },
@@ -9136,6 +9593,32 @@
         ],
         "type": "string"
       },
+      "AnswerSection2": {
+        "properties": {
+          "heading": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "level": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "level",
+          "heading",
+          "text"
+        ],
+        "type": "object"
+      },
       "AnswerSectionDto": {
         "properties": {
           "conditions": {
@@ -13619,6 +14102,16 @@
         ],
         "type": "string"
       },
+      "Effort": {
+        "enum": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "type": "string"
+      },
       "ElasticsearchDestinationDto": {
         "properties": {
           "action": {
@@ -16677,6 +17170,32 @@
         },
         "required": [
           "url"
+        ],
+        "type": "object"
+      },
+      "Page": {
+        "properties": {
+          "area": {
+            "type": "string"
+          },
+          "branch": {
+            "type": "string"
+          },
+          "hash": {
+            "type": "string"
+          },
+          "trail": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "trail",
+          "hash",
+          "area",
+          "branch"
         ],
         "type": "object"
       },
@@ -21055,6 +21574,962 @@
         "x-smeltr-access": "Administrator",
         "x-smeltr-body": null,
         "x-smeltr-query": null
+      }
+    },
+    "/api/agent/conversations": {
+      "get": {
+        "description": "The conversation with the newest message comes first. The answer has only your own conversations. Each account has its own AI agent. If a script sends a key, these are the conversations of the key account, not yours.\n\nBy default, the leader deletes a conversation 90 days after its last message. An administrator can change the number of days as `keepDays` in `PUT /api/settings/agent`.",
+        "parameters": [],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "conversations": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerConversationSummary"
+                      },
+                      "type": "array"
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "conversations"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "conversations": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerConversationSummary"
+                      },
+                      "type": "array"
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "List your conversations with your AI agent",
+        "x-smeltr-access": "Signed-in account",
+        "x-smeltr-body": null,
+        "x-smeltr-query": null
+      },
+      "post": {
+        "description": "The status of the answer is 202, and `id` is the new conversation's ID. The agent has not answered yet. Send `GET /api/agent/conversations/{id}` until `running` is false, and then read the agent's answer there.\n\nWhat the agent may do is in `GET /api/me/agent-permissions`. If a script sends a key, set the permissions with the same key, because they belong to the key account.\n\nTo choose a model, send an `id` from `GET /api/agent/models` as `model`, and one of its `efforts` as `effort`. `page` tells the agent which page of the GUI you are on, so a script leaves it out.\n\nIf AI agents are turned off, the request is refused with 409.",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "effort": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/Effort"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null
+                  },
+                  "message": {
+                    "type": "string"
+                  },
+                  "model": {
+                    "default": null,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "page": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/Page"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null
+                  }
+                },
+                "required": [
+                  "message"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "id"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Start a conversation with your AI agent",
+        "x-smeltr-access": "Signed-in account",
+        "x-smeltr-body": "{\n  \"effort\"?: \"low\"|\"medium\"|\"high\"|\"xhigh\"|\"max\",\n  \"message\": string,\n  \"model\"?: string,\n  \"page\"?: Page\n}",
+        "x-smeltr-query": null
+      }
+    },
+    "/api/agent/conversations/{id}": {
+      "delete": {
+        "description": "You cannot undo this. If the agent is still answering, it stops.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Delete a conversation with your AI agent",
+        "x-smeltr-access": "Signed-in account",
+        "x-smeltr-body": null,
+        "x-smeltr-query": null
+      },
+      "get": {
+        "description": "If `running` is true, the agent is still answering. After that, `ended` is `answered`, `stopped` or `rounds`. `rounds` means that the agent stopped because it had made too many requests for one message. To let it go on, send another message.\n\nIf `ended` is null, `error` says why the answer failed. If both are null, the leader has restarted since then, so check `items` for the answer.\n\nWithout query fields, `items` has the whole conversation. Each item says in `turn` which turn it is from, counted from 0. To get only what is new, send the last `turns` you got as `since`.\n\nTo read a range, send `from` and `to`. `to` is the turn to stop before. With only `from`, you get that one turn. With only `to`, you get every turn before it.\n\nTo search, send `q`. The answer has a `snippet` of each item that contains every word of `q`, for the newest 20 matches, and `found` is how many items match. To search only some of the turns, send `from` or `to` as well. To read older matches, use `skip` to specify how many of the newest matches to skip.\n\nAn agent can read only the conversation it works in. It sends `this` as the ID, and at least one of `from`, `to` and `q`.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "default": null,
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "default": null,
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "skip",
+            "required": false,
+            "schema": {
+              "default": null,
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "default": null,
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "conversation": {
+                      "$ref": "#/components/schemas/AnswerConversationDto"
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "conversation"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "conversation": {
+                      "$ref": "#/components/schemas/AnswerConversationDto"
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Read a conversation with an AI agent",
+        "x-smeltr-access": "Signed-in account",
+        "x-smeltr-body": null,
+        "x-smeltr-query": "from?: integer, q?: string, since?: integer, skip?: integer, to?: integer"
+      }
+    },
+    "/api/agent/conversations/{id}/context": {
+      "post": {
+        "description": "From now on, the agent does not read what was said before in this conversation. If `summarize` is true, it reads a summary of it instead. You can still read the whole conversation.\n\nThe status of the answer is 202. Send `GET /api/agent/conversations/{id}` until `running` is false. If nothing was said since the agent last forgot or summarized the conversation, the request is refused with 409.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "summarize": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "summarize"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Make your AI agent forget a conversation",
+        "x-smeltr-access": "Signed-in account",
+        "x-smeltr-body": "{\n  \"summarize\": boolean\n}",
+        "x-smeltr-query": null
+      }
+    },
+    "/api/agent/conversations/{id}/messages": {
+      "post": {
+        "description": "The status of the answer is 202, and the agent has not answered yet. Send `GET /api/agent/conversations/{id}` until `running` is false. If the agent is still answering your last message, the request is refused with 409.\n\nIf you leave out `model` and `effort`, the agent uses those of its last answer.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "effort": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/Effort"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null
+                  },
+                  "message": {
+                    "type": "string"
+                  },
+                  "model": {
+                    "default": null,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "page": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/Page"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null
+                  }
+                },
+                "required": [
+                  "message"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Send your AI agent another message",
+        "x-smeltr-access": "Signed-in account",
+        "x-smeltr-body": "{\n  \"effort\"?: \"low\"|\"medium\"|\"high\"|\"xhigh\"|\"max\",\n  \"message\": string,\n  \"model\"?: string,\n  \"page\"?: Page\n}",
+        "x-smeltr-query": null
+      }
+    },
+    "/api/agent/conversations/{id}/stop": {
+      "post": {
+        "description": "The agent stops before its next step, so it can still finish the request it is making. Send `GET /api/agent/conversations/{id}` until `running` is false. If the agent is not answering, nothing changes.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Stop your AI agent's answer",
+        "x-smeltr-access": "Signed-in account",
+        "x-smeltr-body": null,
+        "x-smeltr-query": null
+      }
+    },
+    "/api/agent/models": {
+      "get": {
+        "description": "The leader asks the provider for the list. `default` is the model that an administrator set. A new conversation uses it unless you choose another. `efforts` and `contextTokens` are there only if the provider reports them.\n\nIf AI agents are turned off, the request is refused with 409. If the provider does not answer, it is refused with 502.",
+        "parameters": [],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "default": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "models": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerListedModel"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "models",
+                    "default"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "default": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "models": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerListedModel"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "List the models that your AI agent can use",
+        "x-smeltr-access": "Signed-in account",
+        "x-smeltr-body": null,
+        "x-smeltr-query": null
+      }
+    },
+    "/api/agent/web-page": {
+      "get": {
+        "description": "This reads the page at `url` and does not search the web. The page must be on a site that an administrator lists, or on a subdomain of one. If it is not, the request is refused with 403. An administrator can read the list as `sites` in `GET /api/settings/agent`. The leader does not follow a redirect. It refuses the request with 502, and the error names the address to send instead.\n\nAn HTML page comes without scripts, styles, or any attribute but `href`.\n\nA long page comes in parts. If the answer has `next`, send that number as `from` to read on.\n\nIf AI agents are turned off, the request is refused with 409. If the leader cannot read the page, it is refused with 502.",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "url",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "next": {
+                      "format": "uint",
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "text": {
+                      "type": "string"
+                    },
+                    "url": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "url",
+                    "text"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "next": {
+                      "format": "uint",
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "text": {
+                      "type": "string"
+                    },
+                    "url": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Read a web page that AI agents may read",
+        "x-smeltr-access": "Signed-in account",
+        "x-smeltr-body": null,
+        "x-smeltr-query": "from?: integer = 0, url: string"
       }
     },
     "/api/areas/{area}": {
@@ -33774,6 +35249,276 @@
         "x-smeltr-query": null
       }
     },
+    "/api/docs": {
+      "get": {
+        "description": "These are the docs of the release that the leader runs.\n\nTo search, send `q`. `hits` has the sections that contain every word of `q`, at most 20. The best match comes first, but sections of the API pages come last unless `q` has the word `API`. To read a section, send its `path` and `section` to `GET /api/docs/page`. If `section` is empty, leave it out.\n\nWithout `q`, `pages` has every page and its headings.",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "hits": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerHit"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "pages": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerListedPage"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "hits": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerHit"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "pages": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerListedPage"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [],
+        "summary": "Search the docs, or list their pages",
+        "x-smeltr-access": "Public",
+        "x-smeltr-body": null,
+        "x-smeltr-query": "q?: string"
+      }
+    },
+    "/api/docs/page": {
+      "get": {
+        "description": "Send the `path` of a page from `GET /api/docs`, such as `/docs/api`. `text` is the opening of the page, and `headings` has an `id` for each heading.\n\nTo read one heading, send its `id` as `section`. `text` is then what is under that heading, with its subheadings. To read the whole page at once, send `whole` as true. The answer then has `sections`, and each has its own `text`.",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "section",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "whole",
+            "required": false,
+            "schema": {
+              "default": false,
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "headings": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerHeading"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": true
+                    },
+                    "path": {
+                      "type": "string"
+                    },
+                    "sections": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerSection2"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "text": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "title": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "path"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "headings": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerHeading"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "ok": {
+                      "const": false
+                    },
+                    "path": {
+                      "type": "string"
+                    },
+                    "sections": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerSection2"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "text": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "title": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [],
+        "summary": "Read a page of the docs",
+        "x-smeltr-access": "Public",
+        "x-smeltr-body": null,
+        "x-smeltr-query": "path: string, section?: string, whole?: boolean = false"
+      }
+    },
     "/api/enrollment-codes": {
       "get": {
         "description": "The answer never includes the code itself, which is shown only when it is issued.",
@@ -35310,6 +37055,409 @@
         "x-smeltr-access": "Viewer in at least one area",
         "x-smeltr-body": null,
         "x-smeltr-query": "branch?: string"
+      }
+    },
+    "/api/me/agent-instructions": {
+      "get": {
+        "description": "`instructions` are your own, and only your agent follows them. `administratorInstructions` are the ones that an administrator set for every agent.",
+        "parameters": [],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "administratorInstructions": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "instructions": {
+                      "type": "string"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "instructions",
+                    "administratorInstructions"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "administratorInstructions": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "instructions": {
+                      "type": "string"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Read the instructions that your AI agent follows",
+        "x-smeltr-access": "Signed-in account",
+        "x-smeltr-body": null,
+        "x-smeltr-query": null
+      },
+      "put": {
+        "description": "Your agent follows them from your next message on. They can be up to 16 KiB. To remove them, send an empty string.\n\nIf AI agents are turned off, the request is refused with 409. An agent cannot send this request.",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "instructions": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "instructions"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Set the instructions that your AI agent follows",
+        "x-smeltr-access": "Signed-in account",
+        "x-smeltr-body": "{\n  \"instructions\": string\n}",
+        "x-smeltr-query": null
+      }
+    },
+    "/api/me/agent-permissions": {
+      "get": {
+        "description": "`default` is the most that your agent may do in an area, and `areas` has the areas with another limit. Your agent never has more access than your own account.",
+        "parameters": [],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "administrator": {
+                      "default": false,
+                      "type": "boolean"
+                    },
+                    "areas": {
+                      "additionalProperties": {
+                        "$ref": "#/components/schemas/AnswerLevel"
+                      },
+                      "default": {},
+                      "type": "object"
+                    },
+                    "default": {
+                      "$ref": "#/components/schemas/AnswerLevel"
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "administrator",
+                    "default",
+                    "areas"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "administrator": {
+                      "default": false,
+                      "type": "boolean"
+                    },
+                    "areas": {
+                      "additionalProperties": {
+                        "$ref": "#/components/schemas/AnswerLevel"
+                      },
+                      "default": {},
+                      "type": "object"
+                    },
+                    "default": {
+                      "$ref": "#/components/schemas/AnswerLevel"
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Read what your AI agent may do",
+        "x-smeltr-access": "Signed-in account",
+        "x-smeltr-body": null,
+        "x-smeltr-query": null
+      },
+      "put": {
+        "description": "Your agent never has more access than your own account. `default` is the most that it may do in an area: `viewer`, `editor` or `deployer`. To set another limit for an area, add it to `areas`. Each key in `areas` is `shared` or a worker group's ID.\n\nThe request replaces all the permissions, so if you leave out `areas`, every area gets the `default`. If you leave out `administrator`, it is false. Set `administrator` to true only if your agent may do everything that you may do as an administrator. If your account is not an administrator, `administrator` changes nothing.\n\nIf AI agents are turned off, the request is refused with 409. An agent cannot send this request.",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "administrator": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "areas": {
+                    "additionalProperties": {
+                      "$ref": "#/components/schemas/Level"
+                    },
+                    "default": {},
+                    "type": "object"
+                  },
+                  "default": {
+                    "$ref": "#/components/schemas/Level"
+                  }
+                },
+                "required": [
+                  "default"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "administrator": {
+                      "default": false,
+                      "type": "boolean"
+                    },
+                    "areas": {
+                      "additionalProperties": {
+                        "$ref": "#/components/schemas/AnswerLevel"
+                      },
+                      "default": {},
+                      "type": "object"
+                    },
+                    "default": {
+                      "$ref": "#/components/schemas/AnswerLevel"
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors",
+                    "administrator",
+                    "default",
+                    "areas"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "administrator": {
+                      "default": false,
+                      "type": "boolean"
+                    },
+                    "areas": {
+                      "additionalProperties": {
+                        "$ref": "#/components/schemas/AnswerLevel"
+                      },
+                      "default": {},
+                      "type": "object"
+                    },
+                    "default": {
+                      "$ref": "#/components/schemas/AnswerLevel"
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/AnswerApiError"
+                      },
+                      "type": "array"
+                    },
+                    "ok": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Refused. `errors` says why."
+          }
+        },
+        "security": [
+          {
+            "key": []
+          },
+          {
+            "csrf": [],
+            "session": []
+          }
+        ],
+        "summary": "Set what your AI agent may do",
+        "x-smeltr-access": "Signed-in account",
+        "x-smeltr-body": "{\n  \"administrator\"?: boolean = false,\n  \"areas\"?: { [name]: \"viewer\"|\"editor\"|\"deployer\" } = {},\n  \"default\": \"viewer\"|\"editor\"|\"deployer\"\n}",
+        "x-smeltr-query": null
       }
     },
     "/api/metrics": {
@@ -43937,6 +46085,7 @@
     "LengthPrefix": "{\n  \"bytes\": integer,\n  \"counts\"?: \"rest\"|\"message\",\n  \"offset\"?: integer,\n  \"order\"?: \"little\"|\"big\"\n}",
     "LookupTableEdit": "{\n  \"type\": \"csv\",\n  \"contents\"?: string,\n  \"delimiter\": string,\n  \"fields\"?: Field[],\n  \"id\": string,\n  \"path\": string\n}\nor\n{\n  \"type\": \"inline\",\n  \"contents\"?: string,\n  \"fields\"?: Field[],\n  \"headers\": string[],\n  \"id\": string,\n  \"rows\": string[][]\n}\nor\n{\n  \"type\": \"mmdb\",\n  \"contents\"?: string,\n  \"fields\"?: Field[],\n  \"id\": string,\n  \"path\": string\n}",
     "OnException": "{\n  \"categories\"?: { [name]: \"ignore\"|\"tag\"|\"drop\"|\"block\"|{ \"deliver\": string[] } },\n  \"kinds\"?: { [name]: \"ignore\"|\"tag\"|\"drop\"|\"block\"|{ \"deliver\": string[] } },\n  \"tagField\"?: string\n}",
+    "Page": "{\n  \"area\": string,\n  \"branch\": string,\n  \"hash\": string,\n  \"trail\": string[]\n}",
     "ParserKind": "{\n  \"type\": \"json\",\n  \"splitDots\"?: boolean\n}\nor\n{\n  \"type\": \"cef\",\n  \"splitDots\"?: boolean\n}\nor\n{\n  \"type\": \"csv\",\n  \"delimiter\": string,\n  \"rebuild\"?: boolean,\n  \"splitDots\"?: boolean\n}\nor\n{\n  \"type\": \"keyValue\",\n  \"kvSep\": string,\n  \"nextKey\"?: boolean,\n  \"pairSep\": string,\n  \"quote\"?: string,\n  \"rebuild\"?: boolean,\n  \"splitDots\"?: boolean\n}\nor\n{\n  \"type\": \"xml\",\n  \"splitDots\"?: boolean\n}\nor\n{\n  \"type\": \"grok\",\n  \"customPatterns\"?: CustomPattern[] = [],\n  \"patterns\": string[],\n  \"splitDots\"?: boolean\n}",
     "PartId": "{\n  \"id\": string,\n  \"part\": \"pipeline\"|\"lookupTable\"|\"grokPattern\"|\"schema\"|\"sample\"|\"test\"|\"route\"|\"source\"|\"destination\"\n}",
     "Pick": "{\n  \"id\"?: string,\n  \"path\": string,\n  \"side\": \"main\"|\"work\"\n}",
