@@ -21,7 +21,7 @@ use arrow_schema::{Field, Schema as ArrowSchema};
 use super::{Fit, IcebergMaintainer, WriteSettings, snapshot_id};
 use crate::io::compact::{self, By, FileOrder, Group, Rewrite, Rewritten, Run};
 use crate::io::files::{CommitError, Retry};
-use crate::io::iceberg::catalog::{CommitFailure, Requirement, Update};
+use crate::io::iceberg::catalog::{CommitFailure, Update};
 use crate::io::iceberg::manifest::{self, DataFileEntry, FileContent, Status};
 use crate::io::iceberg::metadata::Snapshot;
 use crate::io::iceberg::read::{Deletes, Listed, last_updated, row_id};
@@ -84,7 +84,7 @@ impl IcebergMaintainer {
     }
 
     /// Brings the table's ranges up to date with the files that maintenance has read (`Day::property`).
-    fn set_ranges(&mut self, fit: &Fit, maintenance: Maintenance, cluster_bytes: u64) -> Result<(), String> {
+    fn set_ranges(&mut self, fit: &mut Fit, maintenance: Maintenance, cluster_bytes: u64) -> Result<(), String> {
         let stored = fit.metadata.properties.get(curve::PROPERTY).map(String::as_str);
         let Some(ranges) = self
             .day
@@ -92,24 +92,9 @@ impl IcebergMaintainer {
         else {
             return Ok(());
         };
-        let requirements = [Requirement::TableUuid(fit.metadata.table_uuid.clone())];
         let updates = [Update::SetProperties([(curve::PROPERTY.to_string(), ranges)].into())];
-        let table = &self.config.table;
-        let mut retry = Retry::new(Instant::now(), fit.objects.stall_after);
-        loop {
-            let why = match (self.catalog).commit(&table.namespace, &table.name, &requirements, &updates) {
-                Ok(_) => break,
-                Err(CommitFailure::Unknown(why) | CommitFailure::Failed(why)) => why,
-                Err(CommitFailure::Conflict) => match retry.next(&CommitError::Conflict, Instant::now()) {
-                    Some(wait) => {
-                        std::thread::sleep(wait);
-                        continue;
-                    }
-                    None => "other writers' commits came first".to_string(),
-                },
-            };
-            return Err(format!("the table's sort ranges could not be set: {why}"));
-        }
+        let set = fit.set(&mut self.catalog, &self.config, &updates);
+        set.map_err(|why| format!("the table's sort ranges could not be set: {why}"))?;
         self.day = Day::default();
         Ok(())
     }

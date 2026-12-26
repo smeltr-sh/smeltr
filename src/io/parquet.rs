@@ -1618,7 +1618,7 @@ fn columns_of(file: &ArrowSchema, props: &WriterProperties) -> SchemaDescriptor 
 /// and for its sketches while the file is open.
 pub(crate) fn codec_bytes(schema: &Schema, props: &WriterProperties) -> usize {
     let file = file_schema(schema);
-    let spreading = schema.sort_order().and_then(Spreading::new);
+    let spreading = schema.sort_order().and_then(|order| Spreading::new(order, None));
     let sketches = Sketching::of(&file, &schema.sketched).bytes() + spreading.map_or(0, |spreading| spreading.bytes());
     columns_bytes(&columns_of(&file, props), props) + sketches
 }
@@ -1735,7 +1735,7 @@ impl FileWriter {
             held: Vec::new(),
             rows: 0,
             sketching: Sketching::of(&opening.file, cut.as_ref().map_or(&[][..], |schema| &schema.sketched)),
-            spreading: sorter.as_ref().and_then(|sorter| Spreading::new(sorter.order())),
+            spreading: sorter.as_ref().and_then(|sorter| Spreading::new(sorter.order(), None)),
             compacted: false,
             sorter,
             schema: cut,
@@ -1759,7 +1759,7 @@ impl FileWriter {
     /// merge that writes it, when that is known.
     pub(crate) fn spread_over(self, order: &SortOrder, merge: Option<Spread>) -> FileWriter {
         FileWriter {
-            spreading: Spreading::in_merge(order, merge),
+            spreading: Spreading::new(order, merge),
             compacted: true,
             ..self
         }

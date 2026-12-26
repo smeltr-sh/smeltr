@@ -46,10 +46,10 @@ const RANGES: usize = 1 << BITS;
 const POINTS: usize = 4096;
 
 /// An estimate of the most memory that the sketch of one column uses: 700 values, the most that a sketch of the
-/// library's default size keeps, with 4 bytes for each character.
-const SKETCH_BYTES: usize = 700 * (size_of::<Point>() + LONGEST_POINT * 4);
+/// library's default size keeps.
+const SKETCH_BYTES: usize = 700 * (size_of::<Point>() + LONGEST_POINT);
 
-/// The characters that a sketch keeps of a longer text.
+/// The bytes that a sketch keeps of a longer text.
 const LONGEST_POINT: usize = 64;
 
 /// The fewest rows that a table's first ranges are made from.
@@ -69,7 +69,7 @@ enum Point<'a> {
     /// Any number or time, by its place among all floats. A column widened from one type of number to another keeps its
     /// points.
     Number(i64),
-    /// Text, or bytes as their hexadecimal digits, cut to `LONGEST_POINT` characters.
+    /// Text, or bytes as their hexadecimal digits, cut to `LONGEST_POINT` bytes.
     Text(Cow<'a, str>),
 }
 
@@ -87,14 +87,7 @@ fn points(values: &ArrayRef) -> Result<Vec<Option<Point<'_>>>, String> {
     let cast = |values: &ArrayRef, ty| arrow_cast::cast(values, &ty).map_err(|e| e.to_string());
     Ok(match values.data_type() {
         Arrow::Utf8 => (values.as_string::<i32>().iter())
-            .map(|text| {
-                let text = text?;
-                let end = text
-                    .char_indices()
-                    .nth(LONGEST_POINT)
-                    .map_or(text.len(), |(end, _)| end);
-                Some(Point::Text(text[..end].into()))
-            })
+            .map(|text| text.map(|text| Point::Text(text[..text.floor_char_boundary(LONGEST_POINT)].into())))
             .collect(),
         Arrow::Binary | Arrow::FixedSizeBinary(_) => (cast(values, Arrow::Binary)?.as_binary::<i32>().iter())
             .map(|bytes| {
@@ -395,20 +388,13 @@ pub(crate) struct Spreading {
 }
 
 impl Spreading {
-    /// Of no rows yet. None when `order` takes no curve.
-    pub(crate) fn new(order: &SortOrder) -> Option<Spreading> {
+    /// Of no rows yet. `merge` is how the rows of the whole merge are spread, when these are part of one. None when
+    /// `order` takes no curve.
+    pub(crate) fn new(order: &SortOrder, merge: Option<Spread>) -> Option<Spreading> {
         Some(Spreading {
             order: order.clone(),
             spread: Spread::new(order)?,
-            merge: None,
-        })
-    }
-
-    /// Of no rows yet, of a merge whose rows are all spread as `merge` says.
-    pub(crate) fn in_merge(order: &SortOrder, merge: Option<Spread>) -> Option<Spreading> {
-        Some(Spreading {
             merge,
-            ..Spreading::new(order)?
         })
     }
 
@@ -492,7 +478,7 @@ impl Day {
         if (self.spreading.as_ref()).is_none_or(|spreading| spreading.order.name != order.name) {
             *self = Day {
                 bytes: 0,
-                spreading: Spreading::new(order),
+                spreading: Spreading::new(order, None),
             };
         }
         self.bytes += bytes;
@@ -521,10 +507,7 @@ impl Day {
             return None;
         }
         let stored = stored.and_then(|stored| Property::read(stored, order));
-        let is_due = match stored {
-            Some(_) => daily,
-            None => day.rows() >= FEWEST_ROWS,
-        };
+        let is_due = stored.as_ref().map_or(day.rows() >= FEWEST_ROWS, |_| daily);
         if !is_due {
             return None;
         }
@@ -612,7 +595,7 @@ pub(crate) mod tests {
     }
 
     fn spread_of(order: &SortOrder, rows: &RecordBatch) -> Spread {
-        let mut spreading = Spreading::new(order).unwrap();
+        let mut spreading = Spreading::new(order, None).unwrap();
         spreading.add(rows).unwrap();
         spreading.spread
     }
@@ -801,7 +784,7 @@ pub(crate) mod tests {
         let null: ArrayRef = Arc::new(Int64Array::from(vec![None, Some(1)]));
         assert_eq!(points(&null).unwrap()[0], None);
         let long: ArrayRef = Arc::new(StringArray::from(vec!["é".repeat(500)]));
-        assert_eq!(points_of(&long), [Point::Text("é".repeat(LONGEST_POINT).into())]);
+        assert_eq!(points_of(&long), [Point::Text("é".repeat(LONGEST_POINT / 2).into())]);
         let long: ArrayRef = Arc::new(BinaryArray::from(vec![&[9u8; 500][..]]));
         assert_eq!(points_of(&long), [Point::Text("09".repeat(LONGEST_POINT / 2).into())]);
     }
@@ -1039,7 +1022,7 @@ pub(crate) mod tests {
         let rows = batch(vec![longs(0..5000), Arc::new(half_null)]);
         let whole = Spread::sum(&order, [Some(spread_of(&order, &rows))]).unwrap();
         let files = [1, 3, 996, 4000].map(|count| {
-            let mut spreading = Spreading::in_merge(&order, Some(whole.clone())).unwrap();
+            let mut spreading = Spreading::new(&order, Some(whole.clone())).unwrap();
             spreading.add(&rows.slice(0, count)).unwrap();
             let entry = spreading.footer(count as u64, true);
             let footer: Footer = serde_json::from_str(&entry.value.unwrap()).unwrap();

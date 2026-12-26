@@ -979,7 +979,7 @@ impl Rewrite<'_> {
                 let next = |at: usize| {
                     let MergedCluster { files, live, held, .. } = &mut clusters[at];
                     while let Some((input, kept)) = files.front() {
-                        let reading = self.reading(input, kept, MERGED_ROWS, true);
+                        let reading = self.reading(input, kept, MERGED_ROWS);
                         let mut hold = |bytes: usize| held.resize(bytes.max(held.bytes()));
                         let file = match live {
                             Some(file) => file,
@@ -1002,11 +1002,8 @@ impl Rewrite<'_> {
                     for (input, kept) in cluster? {
                         let mut held = self.objects.memory.grant();
                         let hold = |bytes| held.resize(bytes);
-                        self.reading(&input, &kept, table::ROWS_PER_BATCH, true).rows(
-                            self.objects,
-                            hold,
-                            &mut write,
-                        )?;
+                        self.reading(&input, &kept, table::ROWS_PER_BATCH)
+                            .rows(self.objects, hold, &mut write)?;
                         read_bytes += input.size;
                     }
                     read += 1;
@@ -1081,7 +1078,10 @@ impl Rewrite<'_> {
             for (input, kept) in &cluster.files {
                 let mut footer_held = memory.grant();
                 let hold = &mut |bytes| footer_held.resize(bytes);
-                let reading = self.reading(input, kept, MERGED_ROWS, false);
+                let reading = Reading {
+                    counted: None,
+                    ..self.reading(input, kept, MERGED_ROWS)
+                };
                 let file = reading.open(self.objects, hold)?.batches;
                 let rows = file.rows().max(1);
                 let live = rows.saturating_sub(input.deleted.len());
@@ -1158,14 +1158,8 @@ impl Rewrite<'_> {
         })
     }
 
-    /// How `input` is read, of which `kept` says the rows to keep. The run's day `counts` its rows, or not.
-    fn reading<'a, K>(
-        &'a self,
-        input: &'a Input,
-        kept: &'a K,
-        rows_per_batch: usize,
-        counts: bool,
-    ) -> Reading<'a, &'a K> {
+    /// How `input` is read, of which `kept` says the rows to keep. The run's day counts its rows.
+    fn reading<'a, K>(&'a self, input: &'a Input, kept: &'a K, rows_per_batch: usize) -> Reading<'a, &'a K> {
         Reading {
             input,
             schema: self.schema,
@@ -1173,7 +1167,7 @@ impl Rewrite<'_> {
             rows_per_batch,
             any_timestamp: false,
             kept,
-            counted: counts.then_some((&self.run.day, self.order)),
+            counted: Some((&self.run.day, self.order)),
         }
     }
 }

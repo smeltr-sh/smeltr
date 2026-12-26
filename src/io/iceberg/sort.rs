@@ -30,13 +30,8 @@ pub(crate) fn order(metadata: &TableMetadata, id: i32, schema: &Schema, table: &
 
 /// `order`, a sort order of the table's, with the ranges that the table now has for it.
 pub(crate) fn with_ranges(order: SortOrder, metadata: &TableMetadata) -> SortOrder {
-    let name = name(&order);
+    let name = order.id.to_string();
     order.on_curve(metadata.properties.get(curve::PROPERTY).map(String::as_str), &name)
-}
-
-/// What the table's ranges call `order`.
-pub(crate) fn name(order: &SortOrder) -> String {
-    order.id.to_string()
 }
 
 /// Every sort order in the table's metadata.

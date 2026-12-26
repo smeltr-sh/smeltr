@@ -1681,11 +1681,21 @@ impl Fit {
             return Ok(());
         }
         let updates: Vec<Update> = (unread.into_iter().cloned().map(Update::SetStatistics)).collect();
+        self.set(catalog, config, &updates)
+    }
+
+    /// Commits `updates`. Pass only updates that do no harm when committed twice, because this tries again after any
+    /// failure, including one whose answer was lost.
+    fn set(
+        &mut self,
+        catalog: &mut Catalog,
+        config: &IcebergDestinationConfig,
+        updates: &[Update],
+    ) -> Result<(), String> {
         let requirements = [Requirement::TableUuid(self.metadata.table_uuid.clone())];
         let mut retry = Retry::new(Instant::now(), catalog.stall_after());
-        // Setting an entry twice does no harm, so any failure is tried again, one whose answer was lost too.
         loop {
-            let error = match catalog.commit(&config.table.namespace, &config.table.name, &requirements, &updates) {
+            let error = match catalog.commit(&config.table.namespace, &config.table.name, &requirements, updates) {
                 Ok(committed) => {
                     self.metadata = committed.metadata;
                     self.metadata_location = Some(committed.metadata_location);
