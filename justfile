@@ -706,11 +706,11 @@ kerberos-up:
 
 # The Kerberos tests, against a KDC and broker started fresh. A `kinit` that only records it ran comes first on PATH,
 # and the credential cache is the in-memory one `main` sets, so the ticket the tests sign in with is one smeltr got
-# itself. A failure prints the source's log and the broker's.
+# itself. A failure prints the broker's log too.
 [group("dev")]
 check-kerberos: kerberos-up
     rm -f /tmp/krb/kinit-ran
-    set -a && . /tmp/krb/env && set +a && PATH="$PWD/tests/kerberos/no-kinit:$PATH" KRB5CCNAME=MEMORY:smeltr SMELTR_KINIT_RAN=/tmp/krb/kinit-ran SMELTR_LIVE_TESTS=required cargo test --test integration kerberos_tests:: || { tail -n +1 /tmp/krb/client.log /tmp/kafka-broker.log; exit 1; }
+    set -a && . /tmp/krb/env && set +a && PATH="$PWD/tests/kerberos/no-kinit:$PATH" KRB5CCNAME=MEMORY:smeltr SMELTR_KINIT_RAN=/tmp/krb/kinit-ran SMELTR_LIVE_TESTS=required cargo test --test integration kerberos_tests:: || { cat /tmp/kafka-broker.log; exit 1; }
 
 # Reads a real Okta org's System Log, by API token and as a service app with
 # DPoP: the one check of what Okta itself takes. No other check runs it. Needs OKTA_ORG, OKTA_TOKEN, OKTA_CLIENT_ID and
