@@ -1,4 +1,4 @@
-// The rows of the Workers tables: each worker as the leader serves it, with what its freshest thread says about the
+// The rows of the Workers tables: each worker as the leader serves it, with what its latest heartbeat says about the
 // worker as a whole.
 
 import type {
@@ -15,22 +15,10 @@ import type {
 
 /** How many of these are threads. A `worker` report is the process
  * itself -- the bootstrap placeholder, or the deploy-time gauges -- and
- * is no thread. A worker older than the pool states no kind, and its
- * report is a thread. */
+ * is no thread. A report with no kind is no thread either: it has samples
+ * that name none of the worker's running threads. */
 export function runningThreads(threads: ThreadHealth[]): number {
-  return threads.filter((t) => t.kind !== 'worker').length;
-}
-
-/** The worker's most recent word about itself. `threads` is ordered by id so
- * the table does not reshuffle, but a retired thread keeps its row in the
- * registry forever -- a worker's `-bootstrap` report outlives the heartbeat
- * that wrote it -- so the first by id can be the oldest answer. The freshest
- * thread is the one that spoke last, which is what a per-worker fact means. */
-function freshest(threads: ThreadHealth[]): ThreadHealth | undefined {
-  return threads.reduce<ThreadHealth | undefined>(
-    (best, t) => (best === undefined || t.lastSeenMillisAgo < best.lastSeenMillisAgo ? t : best),
-    undefined,
-  );
+  return threads.filter((t) => t.kind && t.kind !== 'worker').length;
 }
 
 /** One row of the Workers table. */
@@ -42,7 +30,7 @@ export type WorkerRow = WorkerDto & {
    * Every thread in a process takes its group from that process's
    * bootstrap config. */
   groupId: string | null;
-  /** Freshest heartbeat across the worker's threads; `null` with none. */
+  /** How long ago the worker's latest heartbeat came; `null` with no threads. */
   lastSeenMillisAgo: number | null;
   /** This worker's own startup setting (`smeltr.toml`), or `null` with no
    * threads or no limit -- a worker never stops on its own by default, and
@@ -56,10 +44,10 @@ export type WorkerRow = WorkerDto & {
   smeltrVersion: string | null;
   /** The release that build is, or `null` on any other build or one older than the field. */
   release: string | null;
-  /** What this worker is spending against what it is allowed to run in -- its freshest thread's
-   * word, the same as `commit`. `null` with no threads, or one older than the field. */
+  /** What this worker is spending against what it is allowed to run in, as its latest
+   * heartbeat said. `null` with no threads, or one older than the field. */
   resources: ResourceReport | null;
-  /** Where each receiver it runs listens, by its freshest thread's word; empty while nothing runs. */
+  /** Where each receiver it runs listens, by its latest heartbeat; empty while nothing runs. */
   listens: Listening[];
   /** The name its host goes by, or `null` where the host would not say. */
   hostName: string | null;
@@ -68,19 +56,20 @@ export type WorkerRow = WorkerDto & {
 /** Each worker's row, in the leader's order. */
 export function rowsOf(workers: WorkerDto[]): WorkerRow[] {
   return workers.map((w) => {
-    const latest = freshest(w.threads);
+    // What a heartbeat says of the worker itself is on every thread it reports.
+    const said = w.threads.at(0);
     return {
       ...w,
       partitionsOwned: w.status === 'online' ? w.threads.flatMap((t) => t.partitionsOwned) : [],
-      groupId: latest?.groupId ?? null,
-      lastSeenMillisAgo: latest?.lastSeenMillisAgo ?? null,
-      stopAfterUnreachableSecs: latest?.stopAfterUnreachableSecs ?? null,
-      commit: latest?.commit ?? null,
-      smeltrVersion: latest?.smeltrVersion ?? null,
-      release: latest?.release ?? null,
-      resources: latest?.resources ?? null,
-      listens: latest?.supervising?.listens ?? [],
-      hostName: latest?.supervising?.hostName ?? null,
+      groupId: said?.groupId ?? null,
+      lastSeenMillisAgo: said?.lastSeenMillisAgo ?? null,
+      stopAfterUnreachableSecs: said?.stopAfterUnreachableSecs ?? null,
+      commit: said?.commit ?? null,
+      smeltrVersion: said?.smeltrVersion ?? null,
+      release: said?.release ?? null,
+      resources: said?.resources ?? null,
+      listens: said?.supervising?.listens ?? [],
+      hostName: said?.supervising?.hostName ?? null,
     };
   });
 }

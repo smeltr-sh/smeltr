@@ -32,6 +32,7 @@ fn gssapi_props(keytab: &str) -> KafkaProps {
             ("sasl.kerberos.service.name".into(), "kafka".into()),
             ("sasl.kerberos.principal".into(), "smeltrclient".into()),
             ("sasl.kerberos.keytab".into(), keytab.into()),
+            ("debug".into(), "security,broker,cgrp,topic,metadata,consumer".into()),
         ],
         credentials: Vec::new(),
     }
@@ -54,6 +55,12 @@ fn a_gssapi_source_authenticates_through_the_paths_deploy_uses() {
     let Some(keytab) = live::service(name, "KAFKA_GSSAPI_KEYTAB", "a client keytab (`just kerberos-up`)") else {
         return;
     };
+    // Printed when the test fails: a source that waits says nothing of what it waits for.
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .with_test_writer()
+        .init();
 
     let config = KafkaSourceConfig {
         service: smeltr::io::settings::KafkaService::Kafka,

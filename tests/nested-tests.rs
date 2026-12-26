@@ -4,17 +4,11 @@
 use smeltr::core::batch::Batch;
 use smeltr::plan::fields::SourceMeta;
 
-use smeltr::core::column::{Column, DataType};
+use smeltr::core::column::Column;
 use smeltr::core::error::ExceptionKind;
 
 use crate::harness;
 use harness::*;
-
-fn seed_offset(env: &mut Env, batch: &mut Batch, vals: &[i64]) {
-    let mut c = Column::alloc(&mut env.pool, &DataType::I64, vals.len());
-    c.i64_mut().unwrap().values.copy_from_slice(vals);
-    batch.put(slot_of(SourceMeta::KAFKA, "__source.offset"), c, &mut env.pool);
-}
 
 // ---------------------------------------------------------------------------
 
@@ -25,13 +19,9 @@ fn array_literal_serializes_as_a_json_array() {
         code(1, "codes = [status, status + 1, 0];"),
     ]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 2, 0);
-    seed_offset(&mut env, &mut b, &[200, 404]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[200, 404]);
     assert_eq!(rows[0]["codes"], serde_json::json!([200, 201, 0]));
     assert_eq!(rows[1]["codes"], serde_json::json!([404, 405, 0]));
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -41,10 +31,7 @@ fn object_literal_serializes_as_a_json_object() {
         code(1, "info = { code: status, ok: status < 400, label: toString(status) };"),
     ]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 2, 0);
-    seed_offset(&mut env, &mut b, &[200, 500]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[200, 500]);
     assert_eq!(
         rows[0]["info"],
         serde_json::json!({"code": 200, "ok": true, "label": "200"})
@@ -53,7 +40,6 @@ fn object_literal_serializes_as_a_json_object() {
         rows[1]["info"],
         serde_json::json!({"code": 500, "ok": false, "label": "500"})
     );
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -63,17 +49,13 @@ fn array_index_reads_an_element_by_a_dynamic_row_index() {
         code(1, "codes = [10, 20, 30]; picked = codes[i];"),
     ]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 3, 0);
-    seed_offset(&mut env, &mut b, &[0, 1, 99]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[0, 1, 99]);
     assert_eq!(rows[0]["picked"], 10);
     assert_eq!(rows[1]["picked"], 20);
     assert!(
         rows[2].get("picked").is_none(),
         "out-of-range index reads null, which is omitted from output"
     );
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -83,12 +65,8 @@ fn struct_index_reads_a_named_field_by_a_literal_key() {
         code(1, r#"info = { code: status }; picked = info["code"];"#),
     ]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[418]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[418]);
     assert_eq!(rows[0]["picked"], 418);
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -98,12 +76,8 @@ fn nested_object_in_object_serializes_correctly() {
         code(1, "outer = { inner: { code: status } };"),
     ]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[7]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[7]);
     assert_eq!(rows[0]["outer"], serde_json::json!({"inner": {"code": 7}}));
-    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -114,12 +88,8 @@ fn a_bare_field_reassignment_of_a_struct_column_round_trips() {
         code(2, "copy = info;"),
     ]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    seed_offset(&mut env, &mut b, &[201]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[201]);
     assert_eq!(rows[0]["copy"], serde_json::json!({"code": 201}));
-    b.reclaim(&mut env.pool);
 }
 
 /// `cond ? structA : structB` blends per row like any other ternary once both branches carry the identical
@@ -135,13 +105,9 @@ fn ternary_over_struct_branches_blends_per_row() {
         ),
     ]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 2, 0);
-    seed_offset(&mut env, &mut b, &[200, 404]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[200, 404]);
     assert_eq!(rows[0]["picked"], serde_json::json!({"code": 200}));
     assert_eq!(rows[1]["picked"], serde_json::json!({"code": 1404}));
-    b.reclaim(&mut env.pool);
 }
 
 /// A `Struct` field that is `i64` on one branch of a ternary and `f64` on the other is widened by the compiler:
@@ -156,10 +122,7 @@ fn ternary_over_struct_branches_widens_a_field_that_is_i64_on_one_side_and_f64_o
         ),
     ]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 2, 0);
-    seed_offset(&mut env, &mut b, &[201, 5]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[201, 5]);
     assert_eq!(rows[0]["picked"], serde_json::json!({"n": 100.5}));
     assert_eq!(rows[1]["picked"], serde_json::json!({"n": 5.0}));
     assert!(
@@ -167,7 +130,6 @@ fn ternary_over_struct_branches_widens_a_field_that_is_i64_on_one_side_and_f64_o
         "the i64 side is widened: {}",
         rows[1]["picked"]
     );
-    b.reclaim(&mut env.pool);
 }
 
 /// An `i64` field that overflows inside a `Struct` branch is null on that row, with the row marked `Overflow`;
@@ -182,10 +144,7 @@ fn an_overflowing_struct_field_is_null_on_its_row_and_stays_i64() {
         ),
     ]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 2, 0);
-    seed_offset(&mut env, &mut b, &[i64::MAX, 5]);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_offsets(&plan, &[i64::MAX, 5]);
     assert!(
         rows[0]["picked"]["n"].is_null(),
         "the overflowed field is null: {}",
@@ -205,7 +164,6 @@ fn an_overflowing_struct_field_is_null_on_its_row_and_stays_i64() {
         "{:?}",
         env.errors.entries()
     );
-    b.reclaim(&mut env.pool);
 }
 
 /// A null condition takes the else array branch, the same as any other blend.
@@ -216,12 +174,9 @@ fn a_null_condition_takes_the_else_array_branch() {
         "a = [1, 2]; b = [3, 4]; cond = false ? true : null; picked = cond ? a : b;",
     )]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-
-    let rows = env.run_json(&plan, &mut b);
+    let rows = env.run_raw(&plan, &[""]);
     assert!(rows[0].get("cond").is_none(), "the condition is null: {}", rows[0]);
     assert_eq!(rows[0]["picked"], serde_json::json!([3, 4]));
-    b.reclaim(&mut env.pool);
 }
 
 /// `[]` has no element to take a type from: its name takes the type the writes after it give, and with none it is
@@ -230,9 +185,7 @@ fn a_null_condition_takes_the_else_array_branch() {
 fn an_empty_array_literal_is_refused_until_it_is_given_a_type() {
     let plan = compile_ok(vec![code(0, "x = []; x = push(x, 7);")]);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 1, 0);
-    assert_eq!(env.run_json(&plan, &mut b)[0]["x"], serde_json::json!([7]));
-    b.reclaim(&mut env.pool);
+    assert_eq!(env.run_raw(&plan, &[""])[0]["x"], serde_json::json!([7]));
     let errs = compile_err(vec![code(0, "x = []; y = x;")]);
     assert!(
         errs.iter()
@@ -248,9 +201,7 @@ fn an_empty_array_literal_is_refused_until_it_is_given_a_type() {
         let body = format!("x: array<{ty}> = []; x = push(x, {value});");
         let plan = compile_ok(vec![code(0, &body)]);
         let mut env = Env::new();
-        let mut b = Batch::new(&plan.slot_layout, 1, 0);
-        assert_eq!(env.run_json(&plan, &mut b)[0]["x"], want, "{body}");
-        b.reclaim(&mut env.pool);
+        assert_eq!(env.run_raw(&plan, &[""])[0]["x"], want, "{body}");
     }
 }
 

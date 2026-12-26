@@ -4,7 +4,6 @@
 use std::sync::Arc;
 
 use axum::Router;
-use axum::routing::{delete, get, patch, post, put};
 
 use crate::leader::api::route_list::Routes;
 use crate::leader::{self, AppState};
@@ -26,6 +25,7 @@ pub(crate) mod directives;
 pub mod docs;
 pub(crate) mod enrollment_codes;
 pub(crate) mod export;
+pub(crate) mod files;
 pub(crate) mod forget;
 pub mod gate;
 pub(crate) mod import;
@@ -43,12 +43,14 @@ pub(crate) mod query;
 pub(crate) mod remote;
 pub(crate) mod roles;
 pub(crate) mod route_list;
+pub(crate) mod samples;
 pub(crate) mod schema;
 pub(crate) mod secrets;
 pub(crate) mod senders;
 pub(crate) mod sql;
 pub mod status;
 pub mod test;
+pub(crate) mod undo;
 pub(crate) mod updates;
 pub(crate) mod worker;
 pub mod worker_groups;
@@ -74,43 +76,12 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
         ));
     let routes = compose(state.clone(), stateful);
 
-    let people = listed_with_auth()
-        .router
-        .route(
-            "/api/accounts",
-            get(accounts::list_accounts).post(accounts::create_account),
-        )
-        .route(
-            "/api/accounts/{id}",
-            patch(accounts::patch_account).delete(accounts::delete_account),
-        )
-        .route("/api/accounts/{id}/reset-password", post(accounts::reset_password))
-        .route("/api/accounts/{id}/revoke-sessions", post(accounts::revoke_sessions))
-        .route("/api/accounts/{id}/keys", post(key_accounts::create_key))
-        .route("/api/accounts/{id}/keys/{key}", delete(key_accounts::revoke_key))
-        .route(
-            "/api/me/agent-permissions",
-            get(agents::get_permissions).put(agents::put_permissions),
-        )
-        .route(
-            "/api/me/agent-instructions",
-            get(agents::get_instructions).put(agents::put_instructions),
-        )
-        .route("/api/roles", get(roles::list_roles))
-        .route("/api/roles/{name}", put(roles::put_role).delete(roles::delete_role))
-        .route("/api/agent/models", get(chat::models))
-        .route("/api/agent/web-page", get(agents::web_page))
-        .route("/api/agent/conversations", get(chat::list).post(chat::start))
-        .route("/api/agent/conversations/{id}", get(chat::read).delete(chat::delete))
-        .route("/api/agent/conversations/{id}/messages", post(chat::add_message))
-        .route("/api/agent/conversations/{id}/stop", post(chat::stop))
-        .route("/api/agent/conversations/{id}/context", post(chat::context))
-        .with_state(auth.clone());
+    let people = listed_with_auth().router.with_state(auth.clone());
 
     // Merged after the limit, so a caller nobody knows cannot send a large body.
     let people = people
         .layer(axum::extract::DefaultBodyLimit::max(PEOPLE_BODY_LIMIT))
-        .merge(public_router(auth.clone()))
+        .merge(listed_public().router.with_state(auth.clone()))
         .route_layer(axum::middleware::from_fn_with_state(
             auth.clone(),
             gate::require_principal,
@@ -145,6 +116,7 @@ fn listed() -> Routes<AppState> {
         directives::routes(),
         enrollment_codes::routes(),
         export::routes(),
+        files::routes(),
         forget::routes(),
         import::routes(),
         log_levels::routes(),
@@ -156,12 +128,14 @@ fn listed() -> Routes<AppState> {
         preview::routes(),
         query::routes(),
         remote::routes(),
+        samples::routes(),
         schema::routes(),
         secrets::routes(),
         senders::routes(),
         sql::routes(),
         status::routes(),
         test::routes(),
+        undo::routes(),
         updates::routes(),
         worker_groups::routes(),
     ];
@@ -170,7 +144,27 @@ fn listed() -> Routes<AppState> {
 
 /// The listed routes behind the operator gate whose handlers take [`gate::Auth`].
 fn listed_with_auth() -> Routes<gate::Auth> {
-    accounts::routes().merge(agents::routes()).merge(oidc::routes())
+    let modules = [
+        accounts::routes(),
+        agents::routes(),
+        chat::routes(),
+        key_accounts::routes(),
+        oidc::routes(),
+        roles::routes(),
+    ];
+    modules.into_iter().fold(Routes::new(), Routes::merge)
+}
+
+/// The listed routes that [`policy::Need::Public`] names: signing in and out, the docs and the health check. Each that
+/// needs a session checks for it itself.
+fn listed_public() -> Routes<gate::Auth> {
+    let modules = [
+        auth::routes(),
+        docs::routes(),
+        oidc::public_routes(),
+        status::public_routes(),
+    ];
+    modules.into_iter().fold(Routes::new(), Routes::merge)
 }
 
 /// Every route on the route list.
@@ -179,30 +173,13 @@ pub(crate) fn listed_routes() -> Vec<route_list::Listed> {
     list.extend(listed_with_auth().list);
     list.extend(certificates::routes().list);
     list.extend(acme::routes().list);
-    list.extend(status::public_routes().list);
+    list.extend(listed_public().list);
     list
 }
 
 /// The route list as an OpenAPI 3.1 document.
 pub fn openapi() -> serde_json::Value {
     route_list::openapi(&listed_routes())
-}
-
-/// The routes [`policy::Need::Public`] names: signing in and out, the docs and the health check. Each that needs a
-/// session checks for it itself.
-fn public_router(auth: gate::Auth) -> Router {
-    Router::new()
-        .merge(status::public_routes().router)
-        .route("/api/docs", get(docs::list))
-        .route("/api/docs/page", get(docs::page))
-        .route("/api/auth/session", get(auth::session).delete(auth::logout))
-        .route("/api/auth/login", post(auth::login))
-        .route("/api/auth/session/activity", post(auth::activity))
-        .route("/api/auth/password", put(auth::password))
-        .route("/api/auth/oidc", get(oidc::offered))
-        .route("/api/auth/oidc/start", get(oidc::start))
-        .route("/api/auth/oidc/callback", get(oidc::callback))
-        .with_state(auth)
 }
 
 /// An API path nothing serves. JSON, so a caller parses a refusal rather than the SPA's HTML.

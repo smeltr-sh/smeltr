@@ -125,9 +125,8 @@
 </Field>
 <Field optional field="maintainTable" label="maintain table">
   {#snippet help()}
-    Turn this off if another tool maintains the table. Smeltr still writes Delta checkpoints and
-    compacted commits when this setting is off. Smeltr assigns one worker in the group to maintain
-    each table.
+    Turn this off if another tool maintains the table. Smeltr assigns one worker in the group to
+    maintain each table.
     {#if inS3Tables !== undefined}
       This setting is off by default for
       <a

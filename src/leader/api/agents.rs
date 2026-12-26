@@ -11,7 +11,6 @@
 use axum::Json;
 use axum::extract::{Extension, Query, State};
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
 
 use crate::config_file::{SHARED_DIR, group_subtree};
 use crate::leader::access::{AgentPermissions, ByAgent};
@@ -22,21 +21,84 @@ use crate::leader::store::{Actor, SecretSave, StoredSettings};
 use crate::leader::{accounts, blocking, web};
 
 use crate::leader::api::accounts::store_call;
-use crate::leader::api::gate::{Auth, refuse};
+use crate::leader::api::gate::Auth;
 use crate::leader::api::route_list::{Methods, Routes};
 
 pub(crate) fn routes() -> Routes<Auth> {
-    Routes::new().route(
-        "/api/settings/agent",
-        Methods::new()
-            .get(
-                "Read the AI agent settings",
-                "The answer has no API key. `apiKeySet` says whether one is stored.",
-                get_settings,
-            )
-            .put(
-                "Set the model and the rules for AI agents",
-                "What an agent reads is sent to `endpoint`, so make sure that you may send your \
+    Routes::new()
+        .route(
+            "/api/me/agent-permissions",
+            Methods::new()
+                .get(
+                    "Read what your AI agent may do",
+                    "`default` is the most that your agent may do in an area, and `areas` has the \
+                     areas with another limit. Your agent never has more access than your own \
+                     account.",
+                    get_permissions,
+                )
+                .put(
+                    "Set what your AI agent may do",
+                    "Your agent never has more access than your own account. `default` is the most \
+                     that it may do in an area: `viewer`, `editor` or `deployer`. To set another \
+                     limit for an area, add it to `areas`. Each key in `areas` is `shared` or a \
+                     worker group's ID.\n\n\
+                     The request replaces all the permissions, so if you leave out `areas`, every \
+                     area gets the `default`. If you leave out `administrator`, it is false. Set \
+                     `administrator` to true only if your agent may do everything that you may do \
+                     as an administrator. If your account is not an administrator, `administrator` \
+                     changes nothing.\n\n\
+                     If AI agents are turned off, the request is refused with 409. An agent cannot \
+                     send this request.",
+                    put_permissions,
+                ),
+        )
+        .route(
+            "/api/me/agent-instructions",
+            Methods::new()
+                .get(
+                    "Read the instructions that your AI agent follows",
+                    "`instructions` are your own, and only your agent follows them. \
+                     `administratorInstructions` are the ones that an administrator set for every \
+                     agent.",
+                    get_instructions,
+                )
+                .put(
+                    "Set the instructions that your AI agent follows",
+                    "Your agent follows them from your next message on. They can be up to 16 KiB. \
+                     To remove them, send an empty string.\n\n\
+                     If AI agents are turned off, the request is refused with 409. An agent cannot \
+                     send this request.",
+                    put_instructions,
+                ),
+        )
+        .route(
+            "/api/agent/web-page",
+            Methods::new().get(
+                "Read a web page that AI agents may read",
+                "This reads the page at `url` and does not search the web. The page must be on \
+                     a site that an administrator lists, or on a subdomain of one. If it is not, \
+                     the request is refused with 403. An administrator can read the list as `sites` \
+                     in `GET /api/settings/agent`. The leader does not follow a redirect. It \
+                     refuses the request with 502, and the error names the address to send instead.\n\n\
+                     An HTML page comes without scripts, styles, or any attribute but `href`.\n\n\
+                     A long page comes in parts. If the answer has `next`, send that number as \
+                     `from` to read on.\n\n\
+                     If AI agents are turned off, the request is refused with 409. If the leader \
+                     cannot read the page, it is refused with 502.",
+                web_page,
+            ),
+        )
+        .route(
+            "/api/settings/agent",
+            Methods::new()
+                .get(
+                    "Read the AI agent settings",
+                    "The answer has no API key. `apiKeySet` says whether one is stored.",
+                    get_settings,
+                )
+                .put(
+                    "Set the model and the rules for AI agents",
+                    "What an agent reads is sent to `endpoint`, so make sure that you may send your \
                      data there. While `enabled` is true, the leader asks the endpoint for a short \
                      answer before it saves, and refuses settings that do not work.\n\n\
                      If you leave out `apiKey`, the stored one is kept, unless you change \
@@ -50,9 +112,9 @@ pub(crate) fn routes() -> Routes<Auth> {
                      can read web pages only on the `sites` you list, such as `docs.example.com`, \
                      and on their subdomains. List only sites you trust, because an agent could \
                      send them data it has read. An agent cannot set `instructions` or `sites`.",
-                put_settings,
-            ),
-    )
+                    put_settings,
+                ),
+        )
 }
 
 /// Why an agent is refused a change to what it may do: only a person sets that.
@@ -72,111 +134,104 @@ fn too_long(instructions: &str) -> Option<String> {
     (instructions.len() > MOST_INSTRUCTIONS * 1024).then(|| format!("instructions are at most {MOST_INSTRUCTIONS} KiB"))
 }
 
-/// The refusal of a change to what agents may do while AI agents are off, or `None` while they are on.
-pub async fn refused_while_off(auth: &Auth) -> Option<Response> {
+/// Why a request that needs AI agents is refused while they are off.
+pub(crate) const AGENTS_ARE_OFF: &str = "AI agents are not turned on";
+
+/// Refuses while AI agents are off.
+pub(crate) async fn agents_are_on(auth: &Auth) -> Result<(), Refusal> {
     let store = auth.store.clone();
-    match store_call(move || model::on(store.as_ref())).await {
-        Ok(true) => None,
-        Ok(false) => Some(refuse(StatusCode::CONFLICT, "AI agents are not turned on")),
-        Err(response) => Some(*response),
+    match store_call(move || model::on(store.as_ref())).await? {
+        true => Ok(()),
+        false => Err(Refusal::conflict(AGENTS_ARE_OFF)),
     }
 }
 
 /// `GET /api/me/agent-permissions`: what the caller lets their own agent use.
-pub async fn get_permissions(State(auth): State<Auth>, actor: Extension<Actor>) -> Response {
+async fn get_permissions(
+    State(auth): State<Auth>,
+    actor: Extension<Actor>,
+) -> Result<Envelope<AgentPermissions>, Refusal> {
     let store = auth.store.clone();
-    match store_call(move || store.agent_permissions_of(&actor.id)).await {
-        Ok(permissions) => Envelope::ok(permissions).into_response(),
-        Err(response) => *response,
-    }
+    let permissions = store_call(move || store.agent_permissions_of(&actor.id)).await?;
+    Ok(Envelope::ok(permissions))
 }
 
 /// `PUT /api/me/agent-permissions`: replace what the caller lets their own agent use. Refused to their agent.
-pub async fn put_permissions(
+async fn put_permissions(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
     by_agent: Option<Extension<ByAgent>>,
     Json(permissions): Json<AgentPermissions>,
-) -> Response {
+) -> Result<Envelope<AgentPermissions>, Refusal> {
     if by_agent.is_some() {
-        return refuse(StatusCode::FORBIDDEN, OWN_PERMISSIONS);
+        return Err(Refusal::forbidden(OWN_PERMISSIONS));
     }
-    if let Some(refused) = refused_while_off(&auth).await {
-        return refused;
-    }
+    agents_are_on(&auth).await?;
     if let Some(area) = permissions
         .areas
         .keys()
         .find(|a| *a != SHARED_DIR && group_subtree(a).is_err())
     {
-        return refuse(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            &format!("{area:?} is neither {SHARED_DIR} nor a worker group id"),
-        );
+        return Err(Refusal::invalid(format!(
+            "{area:?} is neither {SHARED_DIR} nor a worker group id"
+        )));
     }
     let event = accounts::event_for(&actor, "agent-permissions-put", &actor.id, "ok");
     let store = auth.store.clone();
     let (user_id, written) = (actor.id.clone(), permissions.clone());
-    match store_call(move || store.put_agent_permissions(&user_id, &written, &event)).await {
-        Ok(Ok(())) => Envelope::ok(permissions).into_response(),
-        Ok(Err(e)) => refuse(StatusCode::NOT_FOUND, &e.to_string()),
-        Err(response) => *response,
-    }
+    store_call(move || store.put_agent_permissions(&user_id, &written, &event)).await??;
+    Ok(Envelope::ok(permissions))
 }
 
 /// What a person's agent is told to do in every conversation.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
-struct InstructionsDto {
+pub(crate) struct InstructionsDto {
     instructions: String,
     /// What the administrator tells every person's agent, for the person to read.
     administrator_instructions: String,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct PutInstructions {
+pub(crate) struct PutInstructions {
     instructions: String,
 }
 
 /// `GET /api/me/agent-instructions`: what the caller tells their own agent, and what the administrator tells everyone's.
-pub async fn get_instructions(State(auth): State<Auth>, actor: Extension<Actor>) -> Response {
+async fn get_instructions(
+    State(auth): State<Auth>,
+    actor: Extension<Actor>,
+) -> Result<Envelope<InstructionsDto>, Refusal> {
     let store = auth.store.clone();
-    let read = store_call(move || {
+    let instructions = store_call(move || {
         Ok(InstructionsDto {
             instructions: store.agent_instructions_of(&actor.id)?,
             administrator_instructions: Settings::read(&store)?.instructions,
         })
-    });
-    match read.await {
-        Ok(instructions) => Envelope::ok(instructions).into_response(),
-        Err(response) => *response,
-    }
+    })
+    .await?;
+    Ok(Envelope::ok(instructions))
 }
 
 /// `PUT /api/me/agent-instructions`: replace what the caller tells their own agent. Refused to their agent.
-pub async fn put_instructions(
+async fn put_instructions(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
     by_agent: Option<Extension<ByAgent>>,
     Json(PutInstructions { instructions }): Json<PutInstructions>,
-) -> Response {
+) -> Result<Envelope, Refusal> {
     if by_agent.is_some() {
-        return refuse(StatusCode::FORBIDDEN, NO_AGENT_INSTRUCTS);
+        return Err(Refusal::forbidden(NO_AGENT_INSTRUCTS));
     }
-    if let Some(refused) = refused_while_off(&auth).await {
-        return refused;
-    }
+    agents_are_on(&auth).await?;
     if let Some(why) = too_long(&instructions) {
-        return refuse(StatusCode::UNPROCESSABLE_ENTITY, &why);
+        return Err(Refusal::invalid(why));
     }
     let event = accounts::event_for(&actor, "agent-instructions-put", &actor.id, "ok");
     let store = auth.store.clone();
-    match store_call(move || store.put_agent_instructions(&actor.id, instructions.trim(), &event)).await {
-        Ok(Ok(())) => Envelope::done().into_response(),
-        Ok(Err(e)) => refuse(StatusCode::NOT_FOUND, &e.to_string()),
-        Err(response) => *response,
-    }
+    store_call(move || store.put_agent_instructions(&actor.id, instructions.trim(), &event)).await??;
+    Ok(Envelope::done())
 }
 
 // -- web pages ----------------------------------------------------------------
@@ -186,16 +241,16 @@ pub async fn put_instructions(
 /// (`agent::MAX_RESULT`).
 const MOST_PAGE: usize = 30 * 1024;
 
-#[derive(serde::Deserialize)]
-pub struct WebPageQuery {
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+pub(crate) struct WebPageQuery {
     url: String,
     /// The byte of the page's text to read from: `next` of the answer before.
     #[serde(default)]
     from: usize,
 }
 
-#[derive(serde::Serialize)]
-struct WebPage {
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct WebPage {
     url: String,
     /// Where the rest of the text begins, when there is more.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -218,29 +273,23 @@ impl WebPage {
 
 /// `GET /api/agent/web-page`: a page on a listed site. The request is recorded, with who made it, before the
 /// site is asked.
-pub async fn web_page(
+async fn web_page(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
     Query(WebPageQuery { url, from }): Query<WebPageQuery>,
-) -> Response {
-    if let Some(refused) = refused_while_off(&auth).await {
-        return refused;
-    }
+) -> Result<Envelope<WebPage>, Refusal> {
+    agents_are_on(&auth).await?;
     let store = auth.store.clone();
     let permitted = store_call(move || {
         Ok(web::permitted(&Settings::read(&store)?.sites, &url).inspect(|url| {
             store.record_security_event(&accounts::event_for(&actor, "agent-web-page", url.as_str(), "ok"));
         }))
     });
-    let url = match permitted.await {
-        Ok(Ok(url)) => url,
-        Ok(Err(why)) => return refuse(StatusCode::FORBIDDEN, &why),
-        Err(response) => return *response,
-    };
-    match web::read(url.clone()).await {
-        Ok(text) => Envelope::ok(WebPage::part(url.into(), &text, from)).into_response(),
-        Err(why) => refuse(StatusCode::BAD_GATEWAY, &why),
-    }
+    let url = permitted.await?.map_err(Refusal::forbidden)?;
+    let text = web::read(url.clone())
+        .await
+        .map_err(|why| Refusal::new(StatusCode::BAD_GATEWAY, why))?;
+    Ok(Envelope::ok(WebPage::part(url.into(), &text, from)))
 }
 
 // -- settings -----------------------------------------------------------------

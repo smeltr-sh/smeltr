@@ -258,11 +258,11 @@
               {/if}
             {/if}
           {/if}
-          {#if op.access !== 'Public'}<p>
+          {#if op.access !== 'Public' || op.body !== undefined}<p>
               <strong>Errors</strong> · {op.path.startsWith('/api/auth/')
                 ? 'Check the browser session and Origin.'
                 : '401 for missing or unknown credentials. 403 for denied access.'}
-              {op.path.includes(':') ? 'Check resource identifiers on 404.' : ''}
+              {op.path.includes('{') ? 'Check resource identifiers on 404.' : ''}
               {op.body !== undefined
                 ? 'Check the JSON content type on 415 and validation messages on 422.'
                 : ''} <a href="/docs/api/access#errors">Status reference</a>

@@ -224,7 +224,8 @@
 
   let branch = $state(currentBranch());
   let picking = $state(false);
-  let branches = $state<BranchDto[]>([]);
+  /** Null until read. */
+  let branches = $state<BranchDto[] | null>(null);
 
   // main is never edited directly (W1): a write aimed at it stops and asks
   // which branch to go on, so nobody lands somewhere they did not choose.
@@ -281,10 +282,7 @@
     // The chip names the branch every config call is made against, and this
     // answer is what changed it.
     branch = chosen;
-  }
-
-  async function loadBranches() {
-    branches = (await listBranches()).branches;
+    branches = null;
   }
 
   async function switchTo(name: string) {
@@ -391,7 +389,7 @@
           kind="branch"
           title={branch}
           ariaLabel="Branch: {branch}{branch === 'main' ? ' · read-only' : ''}"
-          onopen={loadBranches}
+          onopen={async () => (branches = (await listBranches()).branches)}
         >
           {#snippet face()}
             <span class="dim">Branch</span>
@@ -406,7 +404,7 @@
             <span class="mono">main</span>
             <span class="dim">what the fleet runs &mdash; read-only</span>
           </button>
-          {#each branches as b (b.name)}
+          {#each branches ?? [] as b (b.name)}
             <button
               type="button"
               class="pick"
@@ -417,10 +415,12 @@
               <span class="dim">{b.commits} ahead{b.behind > 0 ? `, ${b.behind} behind` : ''}</span>
             </button>
           {/each}
-          {#if branch !== 'main' && !branches.some((b) => b.name === branch)}
+          {#if branch !== 'main' && !branches?.some((b) => b.name === branch)}
             <button type="button" class="pick on">
               <span class="mono">{branch}</span>
-              <span class="dim">nothing saved on it yet, so it reads as main</span>
+              {#if branches}
+                <span class="dim">nothing saved on it yet, so it reads as main</span>
+              {/if}
             </button>
           {/if}
         </ChipPicker>

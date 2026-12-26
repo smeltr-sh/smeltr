@@ -236,3 +236,55 @@ impl DestinationSpec for DeltaDestinationDto {
         std::time::Duration::from_secs(self.stall_after_secs.0)
     }
 }
+
+/// Refuses a Unity Catalog table that cannot be found or signed in to as written.
+fn check_unity_catalog(uc: &UnityCatalogDto, access: &S3AccessDto, what: &str, errors: &mut ItemErrors<'_>) {
+    let blank = |v: &str| v.trim().is_empty();
+    let workspace = &uc.workspace;
+    // Every API is asked under the workspace's root, so a URL copied from a browser, with a path or `?o=`, is no base.
+    let root = |u: &reqwest::Url| u.path() == "/" && u.query().is_none() && u.fragment().is_none();
+    if !reqwest::Url::parse(workspace.trim())
+        .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host() && root(&u))
+    {
+        errors.at("unityCatalog.workspace").push(format!(
+            "{what} reaches its Unity Catalog workspace at {workspace:?}; give the workspace's https:// URL and \
+             nothing after its host, as https://dbc-1234.cloud.databricks.com"
+        ));
+    }
+    let table = &uc.table;
+    let parts: Vec<&str> = table.trim().split('.').collect();
+    if parts.len() != 3 || parts.iter().copied().any(blank) {
+        errors.at("unityCatalog.table").push(format!(
+            "{what} names the Unity Catalog `table` {table:?}; name it by its three parts, as catalog.schema.table"
+        ));
+    }
+    if blank(&uc.client_id) {
+        errors.at("unityCatalog.clientId").push(format!(
+            "{what} names no `client id`; name the OAuth client id of the service principal it signs in as"
+        ));
+    }
+    // Unity Catalog vends the credentials for the table's storage, so storage credentials of its own go unused.
+    let own = [
+        ("accessKeyId", "access key ID", access.access_key_id.is_some()),
+        (
+            "secretAccessKey",
+            "secret access key",
+            access.secret_access_key.is_some(),
+        ),
+        ("roleArn", "role ARN", access.role_arn.is_some()),
+        ("authEndpoint", "auth endpoint", access.auth_endpoint.is_some()),
+        (
+            "rolesAnywhereCertificate",
+            "certificate",
+            access.roles_anywhere_certificate.is_some(),
+        ),
+        ("trustAnchorArn", "trust anchor ARN", access.trust_anchor_arn.is_some()),
+        ("profileArn", "profile ARN", access.profile_arn.is_some()),
+    ];
+    for (field, label, _) in own.into_iter().filter(|(_, _, set)| *set) {
+        errors.at(field).push(format!(
+            "{what} sets `{label}` beside a Unity Catalog table. Unity Catalog gives the credentials for the \
+             table's storage; take the `{label}` out"
+        ));
+    }
+}

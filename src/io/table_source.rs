@@ -684,6 +684,37 @@ pub(crate) mod tests {
         progress.added.extend(change.added);
     }
 
+    /// The workers that take turns to read a fuzzed table. Each goes on from where the last one stopped.
+    #[derive(Default)]
+    pub(crate) struct Turns {
+        pub(crate) worker: Option<ObjectSource>,
+        progress: Progress,
+    }
+
+    impl Turns {
+        /// Reads on, and returns an error if the rows sent are not `expected`, which it empties. When no worker has the
+        /// table, the source that `open` returns takes over.
+        pub(crate) fn read(
+            &mut self,
+            open: impl FnOnce() -> ObjectSource,
+            expected: &mut Vec<i64>,
+        ) -> Result<(), String> {
+            let source = self.worker.get_or_insert_with(|| {
+                let mut source = open();
+                source.resume(self.progress.clone()).unwrap();
+                source
+            });
+            let mut expected = std::mem::take(expected);
+            let sent = read(source, expected.len());
+            expected.sort_unstable();
+            if sent != expected {
+                return Err(format!("sent {sent:?} where the commits hold {expected:?}"));
+            }
+            keep(&mut self.progress, source.take_progress());
+            Ok(())
+        }
+    }
+
     /// Polls `source`, which has nothing left to send, until it finds that its table was replaced.
     pub(crate) fn replaced(source: &mut ObjectSource) {
         let deadline = Instant::now() + DEADLINE;

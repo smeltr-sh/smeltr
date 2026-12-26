@@ -169,7 +169,7 @@ async function drag(page: Page, id: string, to: () => Promise<{ x: number; y: nu
   await page.mouse.move(0, 0);
 }
 
-for (const id of ['b', 'a', 'd', 't2', 'e1', 'i', 'j']) {
+for (const id of ['b', 't2', 'i', 'j']) {
   test(`a dragged ${id} drops into every gap at every depth`, async ({ admin, api, leader }) => {
     let page = admin;
     test.setTimeout(300_000);

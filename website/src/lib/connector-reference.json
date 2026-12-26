@@ -3733,7 +3733,7 @@
             "type": "string",
             "default": "read",
             "examples": ["skip"],
-            "what": "What the source sends when a commit rewrites a file. The new file can hold rows the commit changed or added, and rows it did not. Applies only when row tracking is off for the table. When row tracking is on, the source sends only the rows the commit changed or added.",
+            "what": "What the source sends when a commit rewrites a file. The new file can hold rows the commit changed or added, and rows it did not. Applies only when row tracking is off for the table and the commit has no change data files. When row tracking is on or the commit has change data files, the source sends only the rows the commit changed or added.",
             "values": [
               {
                 "value": "read",
@@ -8151,7 +8151,7 @@
             "type": "bool",
             "default": true,
             "examples": [false],
-            "what": "Whether Smeltr cleans up old log entries, compacts small files and removes orphan files. Smeltr assigns one worker in the group to maintain each table. Every hour, the assigned worker checks for log entries older than `delta.logRetentionDuration` to delete, and for small files to compact. Once a day, it also checks for orphan files to remove. Turn this off if another tool maintains the table. Smeltr continues writing checkpoints and compacted commits either way."
+            "what": "Whether Smeltr cleans up old log entries, compacts small files and removes orphan files. Smeltr assigns one worker in the group to maintain each table. Every hour, the assigned worker checks for log entries older than `delta.logRetentionDuration` to delete, and for small files to compact. Once a day, it also checks for orphan files to remove. Turn this off if another tool maintains the table."
           },
           {
             "name": "sortedFileClusterBytes",

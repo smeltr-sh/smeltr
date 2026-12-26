@@ -1,13 +1,15 @@
 //! A sender that misbehaves at the transport, on this host, as `tests/live/socket-sender/send.py` does from a
 //! container: it writes a connection's bytes in pieces with pauses between them, speaks plain TCP to TLS or presents
 //! a certificate of any kind, ends by a hang-up, a reset or a half-close, holds connections idle or stalled, and
-//! storms. It knows nothing of what it sends, but where told to it reads HTTP answers, one for each request.
+//! storms. It can also leave its side open for the receiver to close. It knows nothing of what it sends, but where told
+//! to it reads HTTP answers, one for each request.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
 use std::time::Duration;
 
-use crate::harness::receiver::{Pki, Presents};
+use crate::harness::fuzz::Rng;
+use crate::harness::receiver::{Pki, Presents, Tls};
 
 /// How long a sender waits on the receiver for a read, an answer or a hang-up.
 const PATIENCE: Duration = Duration::from_secs(15);
@@ -21,6 +23,16 @@ pub enum Speaks {
     Tls(Presents),
 }
 
+impl Speaks {
+    /// As a receiver under `tls` expects, presenting `presents` where that is TLS.
+    pub fn over(tls: Tls, presents: Presents) -> Speaks {
+        match tls {
+            Tls::None => Speaks::Plain,
+            _ => Speaks::Tls(presents),
+        }
+    }
+}
+
 /// How a connection ends.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum End {
@@ -32,6 +44,8 @@ pub enum End {
     Reset,
     /// It shuts down writing, waits, and then reads what the receiver answers.
     HalfClose,
+    /// It leaves its side open, for the receiver to close.
+    LeftOpen,
 }
 
 /// One connection, as a sender writes it.
@@ -49,6 +63,45 @@ pub struct Connection {
     pub answers: Option<usize>,
 }
 
+/// Random lengths that sum to `len`, and the label they reach where there is more than one.
+pub fn pieces(rng: &mut Rng, len: usize, labels: &mut Vec<String>) -> Vec<usize> {
+    let mut pieces = Vec::new();
+    let mut left = len;
+    while left > 0 {
+        let piece = match rng.below(3) {
+            0 => 1 + rng.below(8),
+            1 => 1 + rng.below(512),
+            _ => left,
+        }
+        .min(left);
+        pieces.push(piece);
+        left -= piece;
+    }
+    if pieces.len() > 1 {
+        labels.push("a connection written in pieces".into());
+    }
+    pieces
+}
+
+/// What a sender presents to a receiver under `tls`, and how it hangs up. Over TLS it may do so without a
+/// close_notify, which the receiver takes as a clean hang-up.
+pub fn random_hang_up(rng: &mut Rng, tls: Tls, labels: &mut Vec<String>) -> (Presents, End) {
+    if tls == Tls::None {
+        return (Presents::Nothing, End::HangUp);
+    }
+    let presents = *rng.pick(&[
+        Presents::Trusted,
+        Presents::Trusted,
+        Presents::Nothing,
+        Presents::Stranger,
+    ]);
+    if !rng.chance(4) {
+        return (presents, End::HangUp);
+    }
+    labels.push("a TLS sender hanging up without saying so".into());
+    (presents, End::Unsaid)
+}
+
 /// What became of a connection.
 #[derive(Debug, Default)]
 pub struct Sent {
@@ -57,7 +110,7 @@ pub struct Sent {
     pub written: usize,
     /// The status of each answer it read, in order.
     pub statuses: Vec<u16>,
-    /// Why the receiver did not hang up once the sender had, where it did not.
+    /// Why the receiver did not hang up once the sender was done, where it did not.
     pub left_open: Option<String>,
 }
 
@@ -227,10 +280,11 @@ pub fn send(at: SocketAddr, pki: &Pki, connection: &Connection) -> Sent {
             std::thread::sleep(Duration::from_millis(300));
             answers(&mut stream, connection.answers.unwrap_or(0), &mut sent);
         }
-        End::HangUp | End::Unsaid => {
+        End::HangUp | End::Unsaid | End::LeftOpen => {
             answers(&mut stream, connection.answers.unwrap_or(0), &mut sent);
             match connection.end {
                 End::HangUp => stream.close_write(),
+                End::LeftOpen => {}
                 _ => {
                     let _ = stream.tcp().shutdown(Shutdown::Write);
                 }

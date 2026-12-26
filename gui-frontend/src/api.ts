@@ -1,4 +1,4 @@
-// Typed client for the config-bundle REST API (`src/leader/api/config.rs`).
+// Typed client for the config-bundle REST API (`src/leader/api/`).
 // Every handler answers with a JSON body carrying `ok`, on any status, so the
 // status is what says whether a body is an answer or a refusal. A non-JSON body
 // is a framework rejection (a request body the handler could not deserialize).
@@ -859,7 +859,10 @@ export interface TableRead {
   fields: SqlField[];
   /** Where it starts the first time it runs, a time being when rows were committed. Absent is `earliest`. */
   start?: StartPosition;
-  /** What it sends of a commit that replaces files, when the table does not track rows. Absent is `read`. */
+  /**
+   * What it sends of a commit that replaces files, when neither row tracking nor change data files tell which rows
+   * changed. Absent is `read`.
+   */
   rewrittenFiles?: 'read' | 'skip';
   /** Absent is 60. */
   pollIntervalSecs?: number;
@@ -998,8 +1001,9 @@ export interface SftpAccess {
 /** `SftpAccessDto::DEFAULT_PORT`. */
 export const SFTP_PORT = 22;
 
-/** The shortest `stallAfterSecs` an SFTP destination takes (`config_file::load::SFTP_MIN_STALL_AFTER`): a write is
- * cut off at it, and a sign-in must finish within it. */
+/** The shortest `stallAfterSecs` an SFTP destination takes
+ * (`config_file::load::destination::sftp::SFTP_MIN_STALL_AFTER`): a write is cut off at it, and a sign-in must finish
+ * within it. */
 export const SFTP_MIN_STALL_AFTER = 15;
 
 /** What a listing source reads first: every object its first listing finds, or only what arrives after it. `new`
@@ -3560,8 +3564,8 @@ export type MetricSampleDto = { metric: string; labels: [string, string][]; valu
  * others cannot influence, so a worker's thread count is three numbers.
  * `worker` is the process itself, not a thread: a worker with nothing
  * deployed reports it alone, so it learns a directive, and a deployed one
- * reports its deployment-wide gauges under it. `null` is a worker older
- * than the pool, whose report is a thread. */
+ * reports its deployment-wide gauges under it. `null` is no thread either:
+ * the report has samples that name none of the worker's running threads. */
 export type ThreadKind = 'reader' | 'transform' | 'egress' | 'worker';
 
 /** What a worker process is spending against what it is allowed to run in, as reported on its

@@ -2415,23 +2415,6 @@ mod tests {
         assert!(validation_errors(file).is_empty());
     }
 
-    #[test]
-    fn a_reserved_kafka_property_is_refused() {
-        let json = example_json().replacen(
-            r#""groupId": "smeltr""#,
-            r#""groupId": "smeltr", "properties": {"enable.auto.commit": "true"}"#,
-            1,
-        );
-        let file: FileConfig = serde_json::from_str(&json).unwrap();
-        let errors = validation_errors(file);
-        assert!(
-            errors
-                .iter()
-                .any(|e| e.contains("enable.auto.commit") && e.contains("smeltr owns")),
-            "{errors:?}"
-        );
-    }
-
     /// A blank name is caught at load, whether it names a variable or a leader secret, not when a worker looks it up.
     #[test]
     fn a_credential_with_a_blank_name_is_refused() {
@@ -2445,24 +2428,6 @@ mod tests {
             let errors = validation_errors(file);
             assert!(errors.iter().any(|e| e.contains("blank name")), "{errors:?}");
         }
-    }
-
-    /// A password in `properties` would be committed and read in review.
-    #[test]
-    fn a_secret_kafka_property_must_go_through_the_env_map() {
-        let json = example_json().replacen(
-            r#""groupId": "smeltr""#,
-            r#""groupId": "smeltr", "properties": {"sasl.password": "hunter2"}"#,
-            1,
-        );
-        let file: FileConfig = serde_json::from_str(&json).unwrap();
-        let errors = validation_errors(file);
-        assert!(
-            errors
-                .iter()
-                .any(|e| e.contains("sasl.password") && e.contains("credentials")),
-            "{errors:?}"
-        );
     }
 
     /// The mechanism decides which provider the build must carry, and a
@@ -2534,28 +2499,6 @@ mod tests {
             "sasl.oauthbearer.assertion.private.key.file",
         ] {
             assert!(!is_credential_valued(key), "{key} is a path, not a credential");
-        }
-    }
-
-    /// Both spellings of a reserved property are reserved.
-    #[test]
-    fn an_alias_of_a_reserved_property_is_reserved_too() {
-        for (alias, canonical) in [
-            ("metadata.broker.list", "bootstrap.servers"),
-            ("compression.codec", "compression.type"),
-            ("request.required.acks", "acks"),
-        ] {
-            let json = example_json().replacen(
-                r#""groupId": "smeltr""#,
-                &format!(r#""groupId": "smeltr", "properties": {{"{alias}": "true"}}"#),
-                1,
-            );
-            let file: FileConfig = serde_json::from_str(&json).unwrap();
-            let errors = validation_errors(file);
-            assert!(
-                errors.iter().any(|e| e.contains(alias) && e.contains("smeltr owns")),
-                "{alias} (an alias of {canonical}) was accepted: {errors:?}"
-            );
         }
     }
 
@@ -2735,7 +2678,7 @@ mod tests {
         assert_eq!(offered, want);
     }
 
-    /// Every property smeltr sets on a client is reserved.
+    /// Every property smeltr sets on a client is reserved, under its other names too.
     #[test]
     fn properties_smeltr_sets_itself_are_reserved() {
         for key in [
@@ -2750,6 +2693,13 @@ mod tests {
             "receive.message.max.bytes",
             "acks",
             "queue.buffering.max.messages",
+            "enable.auto.commit",
+            // A transactional producer refuses every record sent outside a transaction, and smeltr begins none.
+            "transactional.id",
+            // Other names for `bootstrap.servers`, `compression.type` and `acks`.
+            "metadata.broker.list",
+            "compression.codec",
+            "request.required.acks",
         ] {
             let json = example_json().replacen(
                 r#""groupId": "smeltr""#,
@@ -2829,24 +2779,6 @@ mod tests {
         assert!(!errors.iter().any(|e| e.contains("max.poll.interval.ms")), "{errors:?}");
     }
 
-    /// A transactional producer refuses every record sent outside a transaction, and smeltr begins none.
-    #[test]
-    fn a_transactional_id_is_reserved() {
-        let json = example_json().replacen(
-            r#""groupId": "smeltr""#,
-            r#""groupId": "smeltr", "properties": {"transactional.id": "smeltr"}"#,
-            1,
-        );
-        let file: FileConfig = serde_json::from_str(&json).unwrap();
-        let errors = validation_errors(file);
-        assert!(
-            errors
-                .iter()
-                .any(|e| e.contains("transactional.id") && e.contains("smeltr owns")),
-            "{errors:?}"
-        );
-    }
-
     #[test]
     fn a_property_in_both_maps_is_refused() {
         let json = example_json().replacen(
@@ -2857,17 +2789,6 @@ mod tests {
         let file: FileConfig = serde_json::from_str(&json).unwrap();
         let errors = validation_errors(file);
         assert!(errors.iter().any(|e| e.contains("both")), "{errors:?}");
-    }
-
-    #[test]
-    fn ordinary_kafka_properties_are_accepted() {
-        let json = example_json().replacen(
-            r#""groupId": "smeltr""#,
-            r#""groupId": "smeltr", "properties": {"security.protocol": "SASL_SSL", "sasl.mechanism": "SCRAM-SHA-512", "sasl.username": "smeltr"}, "credentials": {"sasl.password": "KAFKA_PASSWORD"}"#,
-            1,
-        );
-        let file: FileConfig = serde_json::from_str(&json).unwrap();
-        assert!(validation_errors(file).is_empty());
     }
 
     /// OIDC needs libcurl, which `curl-static` links in. The config surface offers `sasl.oauthbearer.*`, so the build

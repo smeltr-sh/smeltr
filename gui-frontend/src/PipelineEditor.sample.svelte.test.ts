@@ -6,11 +6,17 @@ import PipelineEditor from './PipelineEditor.svelte';
 import { RECOMPUTE_MS } from './FindBox.svelte';
 import { setBranch, setScope, SHARED_SCOPE } from './api';
 import { dropAll } from './edits';
+import { editorAnswer, NO_CONNECTIONS } from './editorAnswers';
 import { load, signedOut } from './session';
 import { saveExpanded } from './StepEditor.svelte';
 
+const { downloadRecords } = vi.hoisted(() => ({ downloadRecords: vi.fn() }));
+vi.mock('./download', async (actual) => ({ ...(await actual<object>()), downloadRecords }));
+
 let editor: ReturnType<typeof mount> | undefined;
 let target: HTMLDivElement;
+/** Holds back the answer to a request until the promise that this gives for the request's path and body settles. */
+let gate: (path: string, body: string) => Promise<void> | undefined;
 /** The sample each preview ran over. */
 let ranOver: (string | null)[];
 /** The last preview's config, as it was sent. */
@@ -26,6 +32,8 @@ let sortColumns: [string, string, string | null][];
 let partitionedBy: Record<string, string[]>;
 let long: string[];
 let suggested: string[];
+/** What the leader answers a request for the steps that parse a sample. */
+let proposal: object;
 /** The steps each saved pipeline opens with. */
 let saved: object[];
 
@@ -36,6 +44,7 @@ HTMLElement.prototype.hidePopover ??= function () {};
 beforeEach(async () => {
   setBranch('pipeline-sample-test');
   dropAll();
+  gate = () => undefined;
   ranOver = [];
   iceberg = true;
   dataStreams = true;
@@ -44,6 +53,7 @@ beforeEach(async () => {
   partitionedBy = {};
   long = [];
   suggested = ['source.ip', 'user.name'];
+  proposal = { ok: false, errors: [] };
   saved = [];
   const kept = new Map<string, string>();
   vi.stubGlobal('localStorage', {
@@ -61,14 +71,7 @@ beforeEach(async () => {
       const pipeline = /^\/api\/areas\/shared\/pipelines\/([^/]+)$/.exec(path)?.[1];
       const sample = /^\/api\/areas\/shared\/samples\/([^/]+)$/.exec(path)?.[1];
       let answer: unknown;
-      if (path === '/api/auth/session') {
-        answer = {
-          authenticated: true,
-          administrator: true,
-          mustChangePassword: false,
-          access: { administrator: true, areas: {} },
-        };
-      } else if (pipeline) {
+      if (pipeline) {
         answer = { ok: true, pipeline: { id: pipeline, name: pipeline, steps: saved }, errors: [] };
       } else if (path === '/api/areas/shared/samples') {
         answer = {
@@ -95,29 +98,27 @@ beforeEach(async () => {
           long_text: long,
           sort_columns: sortColumns,
         };
+      } else if (path === '/api/preview/onboard') {
+        answer = proposal;
       } else if (path === '/api/areas/shared') {
-        answer = { ok: true, config: { pipelines: [], lookupTables: [] }, errors: [] };
-      } else if (path === '/api/areas/shared/tests') {
-        answer = { ok: true, tests: [], errors: [] };
-      } else if (path === '/api/worker-groups') {
-        answer = { ok: true, groups: [], errors: [] };
-      } else if (path.endsWith('/connections')) {
         answer = {
           ok: true,
+          config: { pipelines: [], lookupTables: [], sources: [], destinations: [] },
           errors: [],
-          upstream: [],
-          downstream: [],
-          groups: [],
-          drawnIn: [],
-          iceberg,
-          delta,
-          partitionedBy,
-          dataStreams,
         };
+      } else if (path === '/api/areas/shared/tests') {
+        answer = { ok: true, tests: [], errors: [] };
+      } else if (path.endsWith('/connections')) {
+        answer = { ...NO_CONNECTIONS, iceberg, delta, partitionedBy, dataStreams };
       } else {
-        answer = { ok: false, errors: [] };
+        answer = editorAnswer(path, { administrator: true, areas: {} }) ?? {
+          ok: false,
+          errors: [],
+        };
       }
-      return new Response(JSON.stringify(answer), { status: 200 });
+      const body = JSON.stringify(answer);
+      await gate(path, String(init?.body ?? ''));
+      return new Response(body, { status: 200 });
     }),
   );
   await load();
@@ -186,6 +187,149 @@ describe('the sample a pipeline opens on', () => {
     target.querySelector<HTMLButtonElement>('[role="option"][aria-selected="true"]')!.click();
     await vi.advanceTimersByTimeAsync(RECOMPUTE_MS * 2);
     expect(chip().textContent).toContain('0 records');
+  });
+});
+
+describe('an answer that comes after a newer one', () => {
+  const button = (label: string) =>
+    target.querySelector<HTMLButtonElement>(`[aria-label^="${label}"]`)!;
+  const named = (text: string) =>
+    [...target.querySelectorAll('button')].find((b) => b.textContent!.trim().startsWith(text))!;
+
+  it("does not put an earlier run's output back on screen", async () => {
+    saved = [{ id: 'on', type: 'eval', assignments: [{ target: 'n', expr: '1' }] }];
+    const { promise: held, resolve: answer } = Promise.withResolvers<void>();
+    let holding = false;
+    gate = (path, body) =>
+      holding && path.endsWith('/preview/pipeline') && /disabled\W+true/.test(body)
+        ? held
+        : undefined;
+    vi.useFakeTimers();
+    await openOn('a', 's1');
+    await lastRan('s1');
+    await vi.waitFor(() => expect(target.textContent).toContain('source.ip and user.name'));
+
+    holding = true;
+    suggested = ['of.the.disabled.step'];
+    button('Disable this step').click();
+    await vi.advanceTimersByTimeAsync(RECOMPUTE_MS);
+    expect(ran).toMatch(/disabled\W+true/);
+    suggested = ['of.the.enabled.step'];
+    button('Enable this step').click();
+    await vi.advanceTimersByTimeAsync(RECOMPUTE_MS);
+    await vi.waitFor(() => expect(target.textContent).toContain('of.the.enabled.step'));
+
+    answer();
+    await vi.advanceTimersByTimeAsync(RECOMPUTE_MS);
+    expect(target.textContent).toContain('of.the.enabled.step');
+    expect(target.textContent).not.toContain('of.the.disabled.step');
+  });
+
+  it("does not put an earlier sample's records under the one chosen since", async () => {
+    const { promise: held, resolve: answer } = Promise.withResolvers<void>();
+    gate = (path) => (path.endsWith('/samples/s1') ? held : undefined);
+    vi.useFakeTimers();
+    await openOn('a', 's1');
+    await lastRan('s1');
+    button('Choose a sample').click();
+    const option = await vi.waitFor(() => {
+      const found = [...target.querySelectorAll<HTMLElement>('[role="option"]')].find((o) =>
+        o.textContent!.includes('s2'),
+      );
+      expect(found).toBeDefined();
+      return found!;
+    });
+    option.click();
+    await lastRan('s2');
+    answer();
+    await vi.advanceTimersByTimeAsync(RECOMPUTE_MS);
+
+    named('Save or download').click();
+    await tick();
+    named('Download input').click();
+    expect(downloadRecords.mock.lastCall![1]).toEqual([{ _raw: 's2' }]);
+  });
+
+  /** Opens the editor for a new pipeline, and closes the capture panel that it starts with. */
+  async function openNew() {
+    editor = mount(PipelineEditor, {
+      target,
+      props: { id: 'new', pipelineId: 'a', for: { source: 'in' } },
+    });
+    await lastRan(null);
+    named('Cancel').click();
+    await tick();
+  }
+
+  /** Saves a sample of one pasted record. */
+  async function paste() {
+    button('Choose a sample').click();
+    await tick();
+    named('Add sample').click();
+    await tick();
+    named('Paste').click();
+    await tick();
+    const [name, records] = [
+      target.querySelector<HTMLInputElement>('input[placeholder^="orders-west"]')!,
+      target.querySelector('textarea')!,
+    ];
+    name.value = 'pasted';
+    name.dispatchEvent(new Event('input', { bubbles: true }));
+    records.value = 'a record';
+    records.dispatchEvent(new Event('input', { bubbles: true }));
+    await tick();
+    named('Save sample').click();
+  }
+
+  it('proposes no steps from a sample put away before its records came', async () => {
+    const { promise: held, resolve: answer } = Promise.withResolvers<void>();
+    let proposals = 0;
+    let pasted = false;
+    gate = (path, body) => {
+      if (path === '/api/preview/onboard') proposals += 1;
+      const read = body === '' && /\/samples\/(?!s\d$)/.test(path);
+      pasted ||= read;
+      return read ? held : undefined;
+    };
+    vi.useFakeTimers();
+    await openNew();
+    await paste();
+    await vi.waitFor(() => expect(pasted).toBe(true));
+
+    button('Choose a sample').click();
+    await tick();
+    [...target.querySelectorAll<HTMLElement>('[role="option"]')]
+      .find((o) => o.textContent!.includes('s2'))!
+      .click();
+    await lastRan('s2');
+    answer();
+    await vi.advanceTimersByTimeAsync(RECOMPUTE_MS);
+    expect(proposals).toBe(0);
+  });
+
+  it("does not put an earlier sample's proposal over a newer one's", async () => {
+    const { promise: held, resolve: answer } = Promise.withResolvers<void>();
+    let proposals = 0;
+    gate = (path) => {
+      if (path !== '/api/preview/onboard') return undefined;
+      proposals += 1;
+      return proposals === 1 ? held : undefined;
+    };
+    vi.useFakeTimers();
+    await openNew();
+    proposal = { read: 1, of: 1, structured: true };
+    await paste();
+    await vi.waitFor(() => expect(proposals).toBe(1));
+
+    proposal = { read: 0, of: 1, structured: false };
+    await paste();
+    await vi.waitFor(() => expect(target.textContent).toContain('No format read nearly all'));
+
+    answer();
+    await vi.advanceTimersByTimeAsync(RECOMPUTE_MS);
+    expect(proposals).toBe(2);
+    expect(target.textContent).toContain('No format read nearly all');
+    expect(target.textContent).not.toContain('These records arrive as fields');
   });
 });
 

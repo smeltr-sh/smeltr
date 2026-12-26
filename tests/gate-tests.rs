@@ -312,14 +312,37 @@ const OPERATOR_ROUTES: &[&str] = &[
     "/api/settings/oidc",
 ];
 
-/// The property the whole slice exists for: every route the leader registers, but those [`routes::SESSIONLESS`] names,
+/// Routes that do not refuse a caller with no session: the public ones, and what workers and enrollment use.
+const SESSIONLESS: &[(&str, &str)] = &[
+    ("GET", "/api/auth/session"),
+    ("POST", "/api/auth/login"),
+    ("DELETE", "/api/auth/session"),
+    ("POST", "/api/auth/session/activity"),
+    ("PUT", "/api/auth/password"),
+    ("GET", "/api/auth/oidc"),
+    ("GET", "/api/auth/oidc/start"),
+    ("GET", "/api/auth/oidc/callback"),
+    ("GET", "/api/docs"),
+    ("GET", "/api/health"),
+    ("GET", "/api/docs/page"),
+    ("POST", "/api/worker/heartbeat"),
+    ("POST", "/api/worker/capture-report"),
+    ("GET", "/api/worker/lookup-store/{oid}"),
+    ("GET", "/api/worker/ledger"),
+    ("POST", "/api/worker/enroll"),
+    ("GET", "/api/worker/authority"),
+    ("GET", "/api/worker/repo/{*path}"),
+    ("POST", "/api/worker/repo/{*path}"),
+];
+
+/// The property the whole slice exists for: every route the leader registers, but those [`SESSIONLESS`] names,
 /// refuses a caller with no session, whatever its method.
 #[test]
 fn every_operator_route_refuses_an_anonymous_caller() {
     let leader = start("anonymous");
     let registered = routes::registered();
     let open: Vec<_> = (registered.iter())
-        .filter(|(m, p)| !routes::SESSIONLESS.contains(&(m.as_str(), p.as_str())))
+        .filter(|(m, p)| !SESSIONLESS.contains(&(m.as_str(), p.as_str())))
         .filter_map(|(method, path)| {
             // A sample value for each parameter: the gate answers before any handler reads one.
             let path: String = (path.split('/'))
@@ -555,16 +578,37 @@ fn a_login_from_another_origin_is_refused() {
 
 /// A form can be posted cross-site and carries no JSON content type, so requiring one closes that door too.
 #[test]
-fn a_login_that_is_not_json_is_refused() {
+fn a_request_with_a_password_that_is_not_json_is_refused() {
     let leader = start("login-form");
-    let status = status_of(
+    let form = status_of(
         ureq::post(format!("{}/api/auth/login", leader.base))
             .header("origin", &leader.origin)
             .header("content-type", "application/x-www-form-urlencoded")
             .send("username=admin&password=whatever"),
         "login",
     );
-    assert_eq!(status, 403);
+    assert_eq!(form, 415);
+
+    let cut_short = status_of(
+        ureq::post(format!("{}/api/auth/login", leader.base))
+            .header("origin", &leader.origin)
+            .header("content-type", "application/json")
+            .send(r#"{"username": "admin", "#),
+        "login",
+    );
+    assert_eq!(cut_short, 400);
+
+    let first = leader.sign_in("admin", &leader.password);
+    let change = status_of(
+        ureq::put(format!("{}/api/auth/password", leader.base))
+            .header("origin", &leader.origin)
+            .header("cookie", &first.cookie)
+            .header("x-smeltr-csrf", &first.csrf)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .send("newPassword=whatever"),
+        "password",
+    );
+    assert_eq!(change, 415);
 }
 
 /// One answer for a wrong password and an account that does not exist.
@@ -1052,6 +1096,22 @@ fn a_connector_names_only_a_certificate_the_list_holds() {
     assert_eq!(listed["ok"], true, "{listed}");
     let (_, saved) = leader.put_as(&op, "/api/areas/west/sources-and-routes?branch=work", receiver);
     assert_eq!(saved["ok"], true, "{saved}");
+}
+
+/// A script that mistypes a secret's name or version is told so, and not that its value is wrong.
+#[test]
+fn a_secret_that_does_not_exist_is_not_verified() {
+    let leader = start("verify-missing");
+    let op = operator(&leader);
+    let secret = serde_json::json!({ "name": "token", "custody": "leader-stored", "value": "hunter2" });
+    let (_, created) = leader.post_as(&op, "/api/secrets", secret);
+    assert_eq!(created["ok"], true, "{created}");
+    for (name, version, expected) in [("token", 1, 200), ("token", 2, 404), ("tokn", 1, 404)] {
+        let body = serde_json::json!({ "version": version, "candidate": "hunter2" });
+        let (status, answer) = leader.post_as(&op, &format!("/api/secrets/{name}/verify"), body);
+        assert_eq!(status, expected, "{name} {version}: {answer}");
+        assert_eq!(answer["ok"], expected == 200, "{name} {version}: {answer}");
+    }
 }
 
 /// A certificate is uploaded to the list, kept out of the secrets, replaced by a new version and deleted. A key that
@@ -1742,7 +1802,7 @@ fn a_persons_agent_calls_the_api_as_them_within_what_they_let_it() {
     let fresh = read["items"].as_array().unwrap().last().unwrap().clone();
     assert_eq!(
         fresh,
-        serde_json::json!({"kind": "fresh", "summary": "They read what runs in shared."}),
+        serde_json::json!({"kind": "fresh", "turn": 16, "summary": "They read what runs in shared."}),
         "{read}"
     );
     assert_eq!(read["context"]["used"], 1, "{read}");
@@ -1833,9 +1893,9 @@ fn an_agent_reads_back_only_its_own_conversation() {
     // A search for no word would match every item.
     let (status, _) = leader.get_as(&op.session, &format!("/api/agent/conversations/{id}?q=%20"));
     assert_eq!(status, 400);
-    // Naming no turns, the GUI reads the conversation whole, as before.
+    // Naming no turns, the GUI reads the conversation whole.
     let (_, whole) = leader.get_as(&op.session, &format!("/api/agent/conversations/{id}"));
-    assert!(whole["conversation"]["items"][0].get("turn").is_none(), "{whole}");
+    assert_eq!(whole["conversation"]["items"][0]["turn"], 0, "{whole}");
     // `since` reads only the turns after those the GUI holds, and says how many there are.
     let (_, all) = leader.get_as(&op.session, &format!("/api/agent/conversations/{id}?since=0"));
     assert_eq!(all["conversation"]["items"], whole["conversation"]["items"], "{all}");
@@ -2918,8 +2978,8 @@ impl Contract {
         let content = "content/application~1json/schema";
         let takes = (body.as_ref()).map(|body| self.fits(&format!("{operation}/requestBody/{content}"), body));
         let (status, answer) = with_headers(leader, headers, method, path, body);
-        let refused = if status == 200 { "200" } else { "default" };
-        if let Err(why) = self.fits(&format!("{operation}/responses/{refused}/{content}"), &answer) {
+        let outcome = if (200..300).contains(&status) { "2XX" } else { "default" };
+        if let Err(why) = self.fits(&format!("{operation}/responses/{outcome}/{content}"), &answer) {
             panic!("{method} {path} answered {status} {answer}, which is not what the document says: {why}");
         }
         if let Some(takes) = takes {
@@ -3046,7 +3106,7 @@ fn the_openapi_file_is_what_a_leader_answers() {
     for (route, methods) in contract.document["paths"].as_object().unwrap() {
         for (method, operation) in methods.as_object().unwrap() {
             let place = format!("/paths/{}/{method}", route.replace('/', "~1"));
-            let answer = &operation["responses"]["200"]["content"];
+            let answer = &operation["responses"]["2XX"]["content"];
             if contract.called.contains(&place) || answer["application/json"].is_null() {
                 continue;
             }
@@ -3055,7 +3115,7 @@ fn the_openapi_file_is_what_a_leader_answers() {
             let by_hand = reference_operation(&method.to_uppercase(), route);
             let example = examples.get(&name).unwrap_or(&by_hand["result"]);
             let fits = contract.fits(
-                &format!("{place}/responses/200/content/application~1json/schema"),
+                &format!("{place}/responses/2XX/content/application~1json/schema"),
                 example,
             );
             assert_eq!(fits, Ok(()), "{name}: {example}");
@@ -3080,6 +3140,39 @@ fn a_request_refused_unread_ends_without_a_reset() {
         let head = "POST /api/branches HTTP/1.1\r\nHost: leader\r\n";
         let refusal = refused_before_its_body(at, tls, head);
         assert!(refusal.starts_with("HTTP/1.1 401"), "{scheme}: {refusal}");
+    }
+}
+
+/// A commit, a branch or a lookup file that does not exist is the request's mistake, not the leader's: 404, not 500.
+#[test]
+fn what_does_not_exist_answers_404() {
+    let leader = start("not-there");
+    let op = operator(&leader);
+    let account = serde_json::json!({ "displayName": "runs", "roles": ["administrator"] });
+    let (key, _) = key_for(&leader, &op, &key_account(&leader, &op, account));
+    let commit = "0123456789012345678901234567890123456789";
+    let lookups = "/api/areas/default/lookups";
+    for (method, path, body) in [
+        ("GET", format!("/api/main/diff?from={commit}&to={commit}"), None),
+        (
+            "POST",
+            "/api/main/deploy".to_string(),
+            Some(serde_json::json!({ "commit": commit })),
+        ),
+        ("GET", "/api/branches/gone/tests".to_string(), None),
+        (
+            "POST",
+            "/api/branches/gone/test-runs".to_string(),
+            Some(serde_json::json!({})),
+        ),
+        ("GET", format!("{lookups}/file?path=lookups/gone.csv"), None),
+        ("GET", format!("{lookups}/columns?path=lookups/gone.csv&type=csv"), None),
+        ("GET", format!("{lookups}/mmdb?path=lookups/gone.mmdb"), None),
+    ] {
+        let (status, answer) = with_key(&leader, &key, method, &path, body);
+        assert_eq!(status, 404, "{method} {path}: {answer}");
+        let why = answer["errors"][0]["message"].as_str().unwrap();
+        assert!(why.contains(commit) || why.contains("gone"), "{method} {path}: {why}");
     }
 }
 
@@ -3111,7 +3204,12 @@ fn a_request_with_an_unknown_field_is_refused() {
             object["notAField"] = true.into();
             let path = route.replace("{area}", "default").replace(['{', '}'], "");
             let path = format!("{path}?{}", operation["query"].as_str().unwrap_or_default());
-            let (status, answer) = with_key(&leader, &key, &method, &path, Some(body));
+            let (status, answer) = match route.as_str() {
+                // A key cannot send these two.
+                "/api/auth/login" => leader.post_as(&op, &path, body),
+                "/api/auth/password" => leader.put_as(&op, &path, body),
+                _ => with_key(&leader, &key, &method, &path, Some(body)),
+            };
             if status != 422 || !refused(&answer["errors"][0]["message"]) {
                 taken_anyway.push(format!("{method} {route}: {status} {}", answer["errors"]));
             }
@@ -3668,6 +3766,18 @@ fn a_local_account_that_holds_no_area_has_no_session() {
     // The reason is for whoever knows the password.
     let (status, body) = sign_in("not the password at all");
     assert_eq!(status, 401, "{body}");
+    // The log tells an administrator which was which.
+    let refused = leader.logged(&op.session, "accounts", "sign_in_refused", |lines| lines.len() == 2);
+    for reason in [
+        "no role gives access to any area",
+        "no enabled account has this username and password",
+    ] {
+        assert_eq!(
+            refused.iter().filter(|line| line["reason"] == reason).count(),
+            1,
+            "{refused:?}"
+        );
+    }
 
     given(serde_json::json!(["administrator"]));
     assert_eq!(sign_in(CHOSEN_PASSWORD).0, 200);
@@ -3873,6 +3983,10 @@ struct ProviderState {
     refresh_tokens: Mutex<std::collections::HashSet<String>>,
     /// Set once the person's session here has ended: no refresh is taken after.
     grants_withdrawn: std::sync::atomic::AtomicBool,
+    /// The id of the key it says it signs with. Its key set holds only `k1`.
+    signs_with: Mutex<&'static str>,
+    /// Set when the key set cannot be read.
+    keys_unreadable: std::sync::atomic::AtomicBool,
 }
 
 /// An OpenID provider in this process: discovery, its key, an authorize endpoint that signs in [`Person`] at once,
@@ -3907,6 +4021,8 @@ impl Provider {
             codes: Mutex::new(std::collections::HashMap::new()),
             refresh_tokens: Mutex::new(std::collections::HashSet::new()),
             grants_withdrawn: std::sync::atomic::AtomicBool::new(false),
+            signs_with: Mutex::new("k1"),
+            keys_unreadable: std::sync::atomic::AtomicBool::new(false),
         });
         let app = axum::Router::new()
             .route("/.well-known/openid-configuration", get(discovery))
@@ -3931,6 +4047,11 @@ impl Provider {
     fn withdraws_grants(&self) {
         (self.state.grants_withdrawn).store(true, std::sync::atomic::Ordering::SeqCst);
     }
+
+    /// From now on, answer no request for the keys.
+    fn hides_its_keys(&self) {
+        (self.state.keys_unreadable).store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 async fn discovery(axum::extract::State(p): axum::extract::State<Arc<ProviderState>>) -> axum::Json<serde_json::Value> {
@@ -3945,14 +4066,19 @@ async fn discovery(axum::extract::State(p): axum::extract::State<Arc<ProviderSta
     }))
 }
 
-async fn jwks(axum::extract::State(p): axum::extract::State<Arc<ProviderState>>) -> axum::Json<serde_json::Value> {
+async fn jwks(axum::extract::State(p): axum::extract::State<Arc<ProviderState>>) -> axum::response::Response {
     use aws_lc_rs::signature::KeyPair;
+    use axum::response::IntoResponse;
+    if p.keys_unreadable.load(std::sync::atomic::Ordering::SeqCst) {
+        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     // An uncompressed point: 0x04, then x, then y.
     let point = p.key.public_key().as_ref().to_vec();
     axum::Json(serde_json::json!({ "keys": [{
         "kty": "EC", "crv": "P-256", "kid": "k1", "use": "sig", "alg": "ES256",
         "x": b64url(&point[1..33]), "y": b64url(&point[33..65]),
     }]}))
+    .into_response()
 }
 
 async fn authorize(
@@ -4032,7 +4158,8 @@ fn tokens_for(p: &ProviderState, nonce: Option<&str>) -> serde_json::Value {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let header = b64url(br#"{"alg":"ES256","kid":"k1","typ":"JWT"}"#);
+    let header = serde_json::json!({ "alg": "ES256", "kid": *p.signs_with.lock(), "typ": "JWT" });
+    let header = b64url(header.to_string().as_bytes());
     let mut claims = serde_json::json!({
         "iss": p.issuer, "sub": person.subject, "aud": CLIENT_ID, "iat": now, "exp": now + 300,
         "name": person.name, "email": person.email, "email_verified": true, "groups": person.groups,
@@ -4239,6 +4366,44 @@ fn a_provider_sign_in_ends_in_a_session_like_a_password_one() {
     assert!(again.is_some());
     assert_eq!(leader.get_as(&session, "/api/accounts").0, 401);
 
+    // An ID token that names nobody, and a provider that refuses, end the same way.
+    provider.becomes(Person {
+        subject: String::new(),
+        ..ada()
+    });
+    assert_eq!(oidc_sign_in(&leader), ("/?oidc=refused".to_string(), None));
+    let started = browser()
+        .get(format!("{}/api/auth/oidc/start", leader.base))
+        .call()
+        .unwrap();
+    let to_provider = location(&started);
+    let state = to_provider.split(['?', '&']).find(|p| p.starts_with("state=")).unwrap();
+    let refused = browser()
+        .get(format!(
+            "{}/api/auth/oidc/callback?error=access_denied&{state}",
+            leader.base
+        ))
+        .header("cookie", binding_cookie(&started).unwrap())
+        .call()
+        .unwrap();
+    assert_eq!(location(&refused), "/?oidc=refused");
+
+    // An administrator reads why each was refused and, once the provider has said who it was, who it was.
+    let lines = leader.logged(&op.session, "accounts", "sign_in_refused", |lines| lines.len() == 4);
+    for (reason, login) in [
+        ("no role gives access to any area", Some("ada@example.com")),
+        ("the account is disabled", Some("ada@example.com")),
+        (
+            "the ID token was refused: its subject is empty or longer than 255 characters",
+            None,
+        ),
+        ("the provider refused the sign-in: access_denied", None),
+    ] {
+        let line = lines.iter().find(|line| line["reason"] == reason);
+        let line = line.unwrap_or_else(|| panic!("no line says {reason:?}: {lines:?}"));
+        assert_eq!(line.get("login").map(String::as_str), login, "{line:?}");
+    }
+
     // Every refusal is on the record, and so is what the settings change touched.
     let refused = |events: &[Recorded]| {
         events
@@ -4246,8 +4411,8 @@ fn a_provider_sign_in_ends_in_a_session_like_a_password_one() {
             .filter(|e| e["action"] == "login" && e["outcome"] == "refused")
             .count()
     };
-    let events = leader.recorded(&op.session, |events| refused(events) >= 2 && has(events, "oidc-change"));
-    assert_eq!(refused(&events), 2, "{events:?}");
+    let events = leader.recorded(&op.session, |events| refused(events) >= 4 && has(events, "oidc-change"));
+    assert_eq!(refused(&events), 4, "{events:?}");
     let change = events.iter().find(|e| e["action"] == "oidc-change").unwrap();
     assert_eq!(
         change["subject"], "turned on, issuer, client id, client secret",
@@ -4256,6 +4421,27 @@ fn a_provider_sign_in_ends_in_a_session_like_a_password_one() {
 
     // And a password still signs in, whatever the provider does.
     leader.sign_in("admin", SETTLED_PASSWORD);
+}
+
+/// A token signed with a key the provider does not publish is refused. When the keys cannot be read, the leader
+/// cannot check the token, so it blames the provider and does not refuse the person.
+#[test]
+fn a_token_is_refused_for_its_key_only_when_the_keys_can_be_read() {
+    let leader = start("oidc-unread-key");
+    let op = operator(&leader);
+    let provider = Provider::start(ada());
+    configure_oidc(&leader, &op, &provider, "smeltr-admins");
+    *provider.state.signs_with.lock() = "k2";
+    assert_eq!(oidc_sign_in(&leader), ("/?oidc=refused".to_string(), None));
+    let lines = leader.logged(&op.session, "accounts", "sign_in_refused", |lines| lines.len() == 1);
+    assert_eq!(
+        lines[0]["reason"],
+        "the ID token was refused: it was signed with a key the provider does not publish"
+    );
+
+    provider.hides_its_keys();
+    assert_eq!(oidc_sign_in(&leader), ("/?oidc=provider".to_string(), None));
+    leader.said_eventually("accounts provider", "the OIDC provider's keys could not be read");
 }
 
 /// A sign-in the store cannot record is turned away, and the failure is logged under `accounts`, with the other sign-in lines.

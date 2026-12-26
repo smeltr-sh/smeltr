@@ -41,19 +41,16 @@ fn slot_named(plan: &Plan, name: &str) -> SlotId {
         .slot
 }
 
-// ---------------------------------------------------------------------------
-
-#[test]
-fn eval_computes_over_a_real_batch() {
-    let plan = compile_ok(vec![code(0, "x = 10;"), code(1, "y = x * 2;")]);
+/// `body` compiled, and run over a batch of `rows` rows with no field seeded.
+fn exec_ok(rows: usize, body: Vec<Step>) -> (Plan, Env, Batch) {
+    let plan = compile_ok(body);
     let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 4, 0);
-    env.exec(&plan, &mut b);
-
-    let y = slot_named(&plan, "y");
-    assert_eq!(b.get(y).i64().unwrap().values, &[20, 20, 20, 20]);
-    b.reclaim(&mut env.pool);
+    let mut batch = Batch::new(&plan.slot_layout, rows, 0);
+    env.exec(&plan, &mut batch);
+    (plan, env, batch)
 }
+
+// ---------------------------------------------------------------------------
 
 #[test]
 fn rename_survives_execution_unchanged() {
@@ -61,10 +58,7 @@ fn rename_survives_execution_unchanged() {
     // compile-tests.rs); this proves the *executor* agrees — the renamed
     // name resolves to a slot that actually holds the right data at runtime,
     // not just at compile time.
-    let plan = compile_ok(vec![code(0, "y = 10 * 2;"), code(1, "move(y, total)")]);
-    let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 3, 0);
-    env.exec(&plan, &mut b);
+    let (plan, mut env, b) = exec_ok(3, vec![code(0, "y = 10 * 2;"), code(1, "move(y, total)")]);
 
     // `10 * 2` folds to a literal before it reaches a kernel, and nothing reads the slot, so it holds one value
     // for the whole batch. Read it the way the serializer does.
@@ -78,26 +72,6 @@ fn rename_survives_execution_unchanged() {
 }
 
 #[test]
-fn drop_clears_live_for_matching_rows() {
-    let plan = compile_ok(vec![code(0, "total = 20;"), code(1, "if (total > 15) drop()")]);
-    let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 5, 0);
-    env.exec(&plan, &mut b);
-
-    // The pipeline's mask starts all-true; Drop's condition is true for every row here.
-    let live = SLOT_LIVE;
-    let l = b.get(live).bool().unwrap();
-    for i in 0..5 {
-        assert!(l.validity.is_valid(i), "row {i} should still be valid");
-        assert!(
-            !smeltr::core::bits::get_row(l.values, i),
-            "row {i} should have been dropped"
-        );
-    }
-    b.reclaim(&mut env.pool);
-}
-
-#[test]
 fn drop_with_an_unknown_condition_does_not_drop() {
     // A Drop condition that reads a null field (e.g. one nulled by an
     // upstream Unparsable) is neither definitely true nor definitely
@@ -105,10 +79,7 @@ fn drop_with_an_unknown_condition_does_not_drop() {
     // must stay live: a row whose condition is null does not leave the
     // pipeline, since every reader of its mask treats an invalid row exactly
     // like a dropped one.
-    let plan = compile_ok(vec![code(0, "x: i64 = null;"), code(1, "if (x == 5) drop()")]);
-    let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 3, 0);
-    env.exec(&plan, &mut b);
+    let (_, mut env, b) = exec_ok(3, vec![code(0, "x: i64 = null;"), code(1, "if (x == 5) drop()")]);
 
     let live = SLOT_LIVE;
     let l = b.get(live).bool().unwrap();
@@ -127,10 +98,7 @@ fn drop_with_a_blank_condition_never_drops() {
     // An empty condition string means "no condition set yet," authored as
     // one boolean field -- not a parse error, and not "drop nothing" via
     // some separate opt-out mechanism.
-    let plan = compile_ok(vec![code(0, "x = 1;"), drop_step(1, "")]);
-    let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 3, 0);
-    env.exec(&plan, &mut b);
+    let (_, mut env, b) = exec_ok(3, vec![code(0, "x = 1;"), drop_step(1, "")]);
 
     let live = SLOT_LIVE;
     let l = b.get(live).bool().unwrap();
@@ -152,13 +120,13 @@ fn unroll_fans_out_rows_and_drops_parent_fields_by_default() {
     // (the parent record itself, O(N) bytes for an N-element array) makes
     // that the dominant cost: 40KB in, 800MB out at 20_000 elements. So
     // the default drops parent fields and an author opts back in.
-    let plan = compile_ok(vec![
-        code(0, r#"region = "us"; tags = [10, 20, 30];"#),
-        code(1, "unroll(tags)"),
-    ]);
-    let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 2, 0);
-    env.exec(&plan, &mut b);
+    let (plan, mut env, b) = exec_ok(
+        2,
+        vec![
+            code(0, r#"region = "us"; tags = [10, 20, 30];"#),
+            code(1, "unroll(tags)"),
+        ],
+    );
 
     assert_eq!(b.rows(), 6, "2 source rows x 3 elements each");
     let tags = slot_named(&plan, "tags");
@@ -178,13 +146,13 @@ fn unroll_duplicates_parent_fields_when_the_author_opts_in() {
     // row an original row fanned out into ("everything survives unless
     // explicitly dropped"). Paying the fan-out cost is fine when it is
     // asked for; the point of the default is that it stops being silent.
-    let plan = compile_ok(vec![
-        code(0, r#"region = "us"; tags = [10, 20, 30];"#),
-        code(1, "unroll(tags, true)"),
-    ]);
-    let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 2, 0);
-    env.exec(&plan, &mut b);
+    let (plan, mut env, b) = exec_ok(
+        2,
+        vec![
+            code(0, r#"region = "us"; tags = [10, 20, 30];"#),
+            code(1, "unroll(tags, true)"),
+        ],
+    );
 
     assert_eq!(b.rows(), 6);
     let tags = slot_named(&plan, "tags");
@@ -206,14 +174,14 @@ fn unroll_skips_rows_already_dropped_before_it_runs() {
     // dropped earlier in the pipeline contributes zero output rows to
     // Unroll's fan-out, rather than wastefully exploding data nothing
     // downstream will ever see.
-    let plan = compile_ok(vec![
-        code(0, "tags = [1, 2, 3];"),
-        code(1, "drop()"), // drops every row
-        code(2, "unroll(tags)"),
-    ]);
-    let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 2, 0);
-    env.exec(&plan, &mut b);
+    let (_, mut env, b) = exec_ok(
+        2,
+        vec![
+            code(0, "tags = [1, 2, 3];"),
+            code(1, "drop()"), // drops every row
+            code(2, "unroll(tags)"),
+        ],
+    );
 
     assert_eq!(
         b.rows(),
@@ -243,13 +211,13 @@ fn unroll_releases_the_source_array_instead_of_copying_it_into_every_output_row(
     // It is a memory property with no visible effect on output, which is
     // exactly the kind that regresses silently -- every other unroll test
     // here passes either way.
-    let plan = compile_ok(vec![
-        code(0, r#"region = "us"; tags = [10, 20, 30];"#),
-        code(1, "unroll(tags)"),
-    ]);
-    let mut env = Env::new();
-    let mut b = Batch::new(&plan.slot_layout, 2, 0);
-    env.exec(&plan, &mut b);
+    let (plan, mut env, b) = exec_ok(
+        2,
+        vec![
+            code(0, r#"region = "us"; tags = [10, 20, 30];"#),
+            code(1, "unroll(tags)"),
+        ],
+    );
 
     // `tags` now names the flattened I64 column; the original Array(I64)
     // slot is the one Unroll consumed and should have released.

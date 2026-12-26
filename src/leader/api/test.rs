@@ -123,7 +123,7 @@ enum Covers {
 /// The scopes `covers` names: the branch's own (`api::branch::scopes_touched`) for a change, otherwise the one area.
 ///
 /// The gate judged an area already. The branch's own it could not, so the caller is judged here, at `level`
-/// over the change (`api::branch::lacking_in_change`): each changed path in its own area, a change to `shared/` as
+/// over the change (`api::branch::refused_to_change`): each changed path in its own area, a change to `shared/` as
 /// shared. The scopes answered are wider than that -- a change to `shared/` reaches every group's tests -- since
 /// what is run is what the change reaches, and what is judged is what the person changed.
 fn resolve_scopes(
@@ -135,9 +135,7 @@ fn resolve_scopes(
 ) -> Result<Vec<String>, Refusal> {
     match covers {
         Covers::Change => {
-            if let Some(why) = crate::leader::api::branch::lacking_in_change(access, data_dir, branch, level)? {
-                return Err(Refusal::forbidden(why));
-            }
+            crate::leader::api::branch::refused_to_change(access, data_dir, branch, level)?;
             crate::leader::api::branch::scopes_touched(data_dir, branch)
         }
         Covers::Area(area) => Ok(vec![area.clone()]),
@@ -248,7 +246,7 @@ async fn put_test(
         };
         let test = lock.test(id, locked);
         at.open().map_or_else(Save::refused, |writing| {
-            api::config::write_test_file(
+            api::samples::write_test_file(
                 writing,
                 &test.id,
                 Some(config_file::test_bytes(&test)),
@@ -294,7 +292,7 @@ async fn delete_test(
     let message = format!("delete test {id}");
     blocking_answer(move || {
         at.open().map_or_else(Save::refused, |writing| {
-            api::config::write_test_file(writing, &id, None, &message, &actor)
+            api::samples::write_test_file(writing, &id, None, &message, &actor)
         })
     })
     .await
@@ -1506,7 +1504,8 @@ mod tests {
         let unheld = Access::Areas(BTreeMap::new());
         assert_eq!(
             list_in(&data, change.0, change.1, &unheld).status,
-            StatusCode::FORBIDDEN
+            StatusCode::NOT_FOUND,
+            "a change the caller cannot see answers as a branch that is not there"
         );
     }
 

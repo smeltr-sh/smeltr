@@ -2,6 +2,7 @@
 //! written only where none is.
 
 mod checkpoint;
+mod checksum;
 mod default;
 #[cfg(test)]
 pub(crate) mod fake_store;

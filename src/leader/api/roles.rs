@@ -6,11 +6,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::leader::envelope::Envelope;
+use crate::leader::envelope::{Envelope, Refusal};
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
 
 use crate::config_file::{SHARED_DIR, group_subtree};
 use crate::leader::access::{ADMINISTRATOR, Level, Role};
@@ -18,14 +16,58 @@ use crate::leader::accounts;
 use crate::leader::store::Actor;
 
 use crate::leader::api::accounts::{store_call, unprintable};
-use crate::leader::api::gate::{Auth, refuse};
+use crate::leader::api::gate::Auth;
+use crate::leader::api::route_list::{Methods, Routes};
+
+pub(crate) fn routes() -> Routes<Auth> {
+    Routes::new()
+        .route(
+            "/api/roles",
+            Methods::new().get(
+                "List the roles",
+                "`areas` is what a role lets an account do in each area, and `groups` are the \
+                     groups at the OpenID provider that give the role. The role with `builtIn` true \
+                     is `administrator`. It allows everything, so its `areas` is empty.",
+                list_roles,
+            ),
+        )
+        .route(
+            "/api/roles/{name}",
+            Methods::new()
+                .put(
+                    "Create or replace a role",
+                    "If the role exists, the request replaces all of it. If you leave out `groups` \
+                     or `areas`, the role then has none, so send both, starting from `GET \
+                     /api/roles`. Write each name in `groups` exactly as the OpenID provider sends \
+                     it. For the role `administrator`, send only `groups`. If you leave `groups` \
+                     out, no group at the OpenID provider gives that role any more.\n\n\
+                     Each key in `areas` is `shared` or a worker group's ID. A `viewer` can read \
+                     the area and its samples, run previews, and capture records. An `editor` can \
+                     also save changes to it on a branch. A `deployer` can also approve and deploy \
+                     changes to it.\n\n\
+                     The change applies to each account with the role from its next request on. If \
+                     a person's roles then give no level in any area, the person is signed out.",
+                    put_role,
+                )
+                .delete(
+                    "Delete a role",
+                    "Check who has the role first, with `GET /api/accounts`, because the request is \
+                     not refused when accounts still have it. The role is taken from every account \
+                     that has it. From its next request on, an account loses what only that role \
+                     allowed. A person who has no other role can no longer sign in.\n\n\
+                     If you create the role again, you must give it to `local` and `key` accounts \
+                     again. The role `administrator` cannot be deleted.",
+                    delete_role,
+                ),
+        )
+}
 
 /// The longest role or group name, in characters. A provider group can be a distinguished name, which runs long;
 /// past this it is not one a person would type into a claim mapping.
 const MAX_NAME_CHARS: usize = 256;
 
 /// A role as the API carries it.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RoleDto {
     pub name: String,
@@ -48,71 +90,65 @@ impl From<Role> for RoleDto {
 
 /// `PUT /api/roles/{name}`'s body. A level is read as a string so an unknown one is answered with a sentence, not
 /// a decoder's error.
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PutRole {
     #[serde(default)]
     pub groups: Vec<String>,
     #[serde(default)]
+    #[schemars(with = "BTreeMap<String, Level>")]
     pub areas: BTreeMap<String, String>,
 }
 
+#[derive(serde::Serialize, schemars::JsonSchema)]
+struct Roles {
+    roles: Vec<RoleDto>,
+}
+
 /// `GET /api/roles`: every role, by name.
-pub async fn list_roles(State(auth): State<Auth>) -> Response {
+async fn list_roles(State(auth): State<Auth>) -> Result<Envelope<Roles>, Refusal> {
     let store = auth.store.clone();
-    match store_call(move || store.list_roles()).await {
-        Ok(roles) => {
-            Envelope::ok(serde_json::json!({ "roles": roles.into_iter().map(RoleDto::from).collect::<Vec<_>>() }))
-                .into_response()
-        }
-        Err(response) => *response,
-    }
+    let roles = store_call(move || store.list_roles()).await?;
+    Ok(Envelope::ok(Roles {
+        roles: roles.into_iter().map(RoleDto::from).collect(),
+    }))
 }
 
 /// `PUT /api/roles/{name}`: create the role, or replace it whole. The administrator role takes only its groups.
-pub async fn put_role(
+async fn put_role(
     State(auth): State<Auth>,
     actor: axum::Extension<Actor>,
     Path(name): Path<String>,
     Json(request): Json<PutRole>,
-) -> Response {
-    let role = match role_of(name, request) {
-        Ok(role) => role,
-        Err(why) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, &why),
-    };
+) -> Result<Envelope<RoleDto>, Refusal> {
+    let role = role_of(name, request).map_err(Refusal::invalid)?;
     let event = accounts::event_for(&actor, "role-put", &role.name, "ok");
     let store = auth.store.clone();
     let written = role.clone();
-    match store_call(move || store.put_role(&written, &event)).await {
-        Ok(()) => Envelope::ok(RoleDto::from(role)).into_response(),
-        Err(response) => *response,
-    }
+    store_call(move || store.put_role(&written, &event)).await?;
+    Ok(Envelope::ok(RoleDto::from(role)))
 }
 
 /// `DELETE /api/roles/{name}`. Whoever held only this role is signed out at their next request.
-pub async fn delete_role(
+async fn delete_role(
     State(auth): State<Auth>,
     actor: axum::Extension<Actor>,
     Path(name): Path<String>,
-) -> Response {
+) -> Result<Envelope, Refusal> {
     if name == ADMINISTRATOR {
         accounts::record_async(auth.store.clone(), &actor, "role-delete", &name, "refused").await;
-        return refuse(
-            StatusCode::CONFLICT,
+        return Err(Refusal::conflict(
             "the administrator role is built in and cannot be deleted",
-        );
+        ));
     }
     let event = accounts::event_for(&actor, "role-delete", &name, "ok");
     let store = auth.store.clone();
     let target = name.clone();
-    match store_call(move || store.delete_role(&target, &event)).await {
-        Ok(true) => Envelope::done().into_response(),
-        Ok(false) => {
-            accounts::record_async(auth.store.clone(), &actor, "role-delete", &name, "refused").await;
-            refuse(StatusCode::NOT_FOUND, "there is no role by that name")
-        }
-        Err(response) => *response,
+    if store_call(move || store.delete_role(&target, &event)).await? {
+        return Ok(Envelope::done());
     }
+    accounts::record_async(auth.store.clone(), &actor, "role-delete", &name, "refused").await;
+    Err(Refusal::not_found("there is no role by that name"))
 }
 
 /// The role `request` describes under `name`, checked. `Err` carries the sentence to answer with.

@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 import type { Page } from '@playwright/test';
 import { test, expect, goto, type Api, type Leader } from '../fleet';
+import { saveAndWait } from '../moves/save';
 import { pick } from '../pick';
 
 const ON = '?branch=work';
@@ -172,8 +173,7 @@ test('the Elasticsearch view chooses the type a field maps to, saved with the sc
   await ip.selectOption('ip');
   await admin.screenshot({ path: 'results/schemas-elasticsearch.png' });
 
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
   const saved = await api.get(`${SHARED}${ON}`);
   /** `src_endpoint.ip` of `login`, as the leader keeps it. */
   type Kept = { schemas: { id: string; fields: { field: string; elasticsearch?: object }[] }[] };
@@ -184,8 +184,7 @@ test('the Elasticsearch view chooses the type a field maps to, saved with the sc
   await admin
     .getByRole('combobox', { name: 'Elasticsearch type of src_endpoint.ip' })
     .selectOption('keyword');
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
   const cleared = await api.get(`${SHARED}${ON}`);
   expect(kept(cleared.config)).toEqual({ field: 'src_endpoint.ip', type: 'str' });
 });
@@ -205,8 +204,7 @@ test('an integer indexed as a date counts milliseconds or seconds, as its choice
   await expect(admin.getByText('more setting')).toBeHidden();
   /** `time` of `login`, as the leader keeps it after a save. */
   const saved = async () => {
-    await admin.getByRole('button', { name: 'Save', exact: true }).click();
-    await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+    await saveAndWait(admin);
     const { config } = await api.get(`${SHARED}${ON}`);
     return config.schemas
       .find((s: { id: string }) => s.id === 'login')
@@ -258,8 +256,7 @@ test('an integer indexed as a date counts milliseconds or seconds, as its choice
   await expect(admin.getByText('more setting')).toBeHidden();
   await name.selectOption({ label: 'date' });
   const user = async () => {
-    await admin.getByRole('button', { name: 'Save', exact: true }).click();
-    await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+    await saveAndWait(admin);
     const { config } = await api.get(`${SHARED}${ON}`);
     return config.schemas
       .find((s: { id: string }) => s.id === 'login')
@@ -294,8 +291,7 @@ test("a field's requirement is chosen on the Schemas page, and shared/'s schemas
   await requirement('src_endpoint').selectOption('optional');
   await admin.screenshot({ path: 'results/schemas-requirement.png' });
 
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
   const fields: { field: string; requirement?: string }[] = (
     await api.get(`${SHARED}${ON}`)
   ).config.schemas.find((s: { id: string }) => s.id === 'login').fields;
@@ -389,8 +385,7 @@ test("a JSON Schema added on the Schemas page is saved as the bundle's own", asy
   await expect(dialog).toBeHidden();
   await expect(admin.getByRole('combobox', { name: 'Requirement of id' })).toHaveValue('required');
 
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
   const saved = await api.get(`${SHARED}${ON}`);
   expect(saved.config.schemas).toEqual([
     {
@@ -421,8 +416,7 @@ test("a pipeline's Produces is saved with it, and the editor says what its rows 
   ).toBeVisible();
   await admin.screenshot({ path: 'results/schemas-produces.png' });
 
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
   const saved = await api.get(`${SHARED}/pipelines/logins${ON}`);
   expect(saved.pipeline.produces).toEqual(['login']);
 });
@@ -601,8 +595,7 @@ test('a schema is imported by a pipeline of the bundle run over an uploaded file
   ).toBeVisible();
   await admin.screenshot({ path: 'results/schemas-imported.png' });
 
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
   const saved = await api.get(`${SHARED}${ON}`);
   const fields = saved.config.schemas[0].fields;
   expect(saved.config.schemas[0].id).toBe('ecs');
@@ -894,8 +887,7 @@ test("ECS read with Elastic Security's requirements asks for the fields Elastic 
 
 /** Saves the page, and answers `id`'s fields as the leader keeps them. */
 async function saved(admin: Page, api: Api, id: string) {
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await saveAndWait(admin);
   const config = (await api.get(`${SHARED}${ON}`)).config;
   type Kept = {
     field: string;

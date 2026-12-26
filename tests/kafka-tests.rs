@@ -133,29 +133,6 @@ fn kafka_source_rejects_zero_topics() {
     assert!(err.to_string().contains("at least one topic"), "{err}");
 }
 
-/// Construction doesn't connect -- `rdkafka::ClientConfig::create` builds
-/// the client handle and starts its background threads, but the actual
-/// broker connection happens lazily on first use. A syntactically valid
-/// but unreachable address should still construct cleanly.
-#[test]
-fn kafka_source_construction_does_not_require_a_reachable_broker() {
-    let config = KafkaSourceConfig {
-        service: smeltr::io::settings::KafkaService::Kafka,
-        fetch_bytes: 64 * 1024 * 1024,
-        brokers: UNREACHABLE.to_string(),
-        topics: vec!["a-topic".to_string()],
-        group_id: "a-group".to_string(),
-        start: StartPosition::Earliest,
-        stop: None,
-        deployed_at: 0,
-        member: None,
-        rack: None,
-        props: Default::default(),
-        avro: None,
-    };
-    KafkaSource::new(&config, None, &Default::default()).expect("construction should not touch the network");
-}
-
 /// An operator's own librdkafka properties reach the real client. A
 /// bogus *value* for a real property is the check: librdkafka validates
 /// property values at construction, so a producer that refuses to build

@@ -34,23 +34,17 @@ use smeltr::io::{IoError, OwnedRecord, Rejection, Source, SourceRecord, http_pos
 use smeltr::plan::config::Payload;
 use smeltr::plan::fields::{Signal, SourceMeta};
 
-use crate::certs;
-use crate::harness::destination::{self, Taken, send_and_wait};
+use crate::harness::destination::{Taken, send_and_wait};
 use crate::harness::docker::{Container, Scratch, container_logs, share};
 use crate::harness::fake;
 use crate::harness::fuzz::{self, Coverage, Rng};
+use crate::harness::http_settings::{self, Drawn, Settings, Settled, any};
 use crate::harness::port::free_loopback;
 use crate::harness::receiver::commit;
 use crate::otlp_destination_tests::{carried, documents, post, receiver};
 use crate::otlp_receiver_fuzz::{Gen, pb_export, random_export};
 
 const SIGNALS: [Signal; 3] = [Signal::Logs, Signal::Metrics, Signal::Traces];
-
-/// One of `items`, owned.
-fn any(rng: &mut Rng, items: Vec<Value>) -> Value {
-    let at = rng.below(items.len());
-    items.into_iter().nth(at).expect("at is within items")
-}
 
 fn row(signal: Signal, document: Vec<u8>) -> OwnedRecord {
     crate::harness::encoded(
@@ -122,265 +116,61 @@ const URLS: &[&str] = &[
     "//collector.example",
 ];
 
-/// Header names: ordinary ones, every one smeltr sets itself in either case, ones HTTP does not allow, and one
-/// twice in different cases.
-const HEADER_NAMES: &[&str] = &[
-    "X-Scope-OrgID",
-    "x-scope-orgid",
-    "Authorization",
-    "Content-Type",
-    "content-encoding",
-    "Content-Length",
-    "Transfer-Encoding",
-    "Host",
-    "Cookie",
-    "bad name",
-    "",
-    "X-Ünï",
-    "X:Colon",
-    "X-Tenant",
-];
-
-fn header_value(rng: &mut Rng) -> Value {
-    match rng.below(10) {
-        0 => json!(""),
-        1 => json!("one\ntwo"),
-        2 => json!("carriage\r"),
-        3 => json!("\u{7f}del"),
-        4 => json!("\ttab"),
-        5 => json!("x".repeat(9000)),
-        6 => json!(5),
-        _ => json!("tenant-1"),
-    }
-}
-
-fn credential(rng: &mut Rng) -> Value {
-    match rng.below(8) {
-        0 => json!("OTLP_TOKEN"),
-        1 => json!({"secret": "", "version": 1}),
-        2 => json!({"secret": "token", "version": -1}),
-        3 => json!({"secret": "newline", "version": 1}),
-        4 => json!({"secret": "missing", "version": 9}),
-        5 => json!(7),
-        _ => json!({"secret": "token", "version": 1}),
-    }
-}
-
-/// A size as a bundle states one: in and around the bounds, in words and in numbers, and ones that are no size.
-fn size(rng: &mut Rng) -> Value {
-    match rng.below(16) {
-        0 => json!(0),
-        1 => json!(1),
-        2 => json!(4095),
-        3 => json!(4096),
-        4 => json!("4 KiB"),
-        5 => json!("1 MiB"),
-        6 => json!("64 MiB"),
-        7 => json!("100 MiB"),
-        8 => json!(100 * 1024 * 1024 + 1),
-        9 => json!("1 GiB"),
-        10 => json!("2 GiB"),
-        11 => json!(-1),
-        12 => json!(1.5),
-        13 => json!("lots"),
-        14 => json!(u64::MAX),
-        _ => json!(1024 * 1024),
-    }
-}
-
-/// A system with one OTLP destination of random settings, and the settings it sets. Half the systems take every
-/// setting from values the check passes, so valid ones are reached as often as refused ones.
-fn random_system(rng: &mut Rng, authority: &str) -> (String, Vec<String>, Option<Taken>) {
-    let wild = rng.chance(2);
-    // Whether this setting may be anything at all.
-    let loose = |rng: &mut Rng| wild && rng.chance(2);
-    let mut d = Map::new();
-    d.insert("id".into(), json!("collector"));
-    d.insert("type".into(), json!("otlp"));
-    if loose(rng) {
-        if !rng.chance(10) {
-            d.insert("url".into(), json!(rng.pick(URLS)));
-        }
-    } else {
-        d.insert("url".into(), json!(rng.pick(&URLS[..2])));
-    }
-    // Each zone's address is checked as `url` is, and a worker takes its own: the drawn `url` is where rows go.
-    let mut taken = None;
-    if rng.chance(3) {
-        if loose(rng) {
-            if rng.chance(2) {
-                destination::break_zones(rng, &mut d);
-            } else {
-                let zones = any(
-                    rng,
-                    vec![
-                        json!({"us-east-1a": "https://collector.example/v1/logs/"}),
-                        json!({"us-east-1a": "ftp://collector.example"}),
-                        json!({"us-east-1a": 3}),
-                        json!(["us-east-1a"]),
-                    ],
-                );
-                d.insert("zoneUrls".into(), zones);
-            }
-        } else {
-            taken = destination::draw_taken(rng, &mut d);
-        }
-    }
-    if rng.chance(2) {
-        let signal = if loose(rng) {
+/// A bundle with one OTLP destination of random settings.
+fn random_bundle(rng: &mut Rng, authority: &str) -> Drawn {
+    let mut d = Settings::new(rng, "otlp");
+    d.draw_address(
+        URLS,
+        vec![
+            json!({"us-east-1a": "https://collector.example/v1/logs/"}),
+            json!({"us-east-1a": "ftp://collector.example"}),
+            json!({"us-east-1a": 3}),
+            json!(["us-east-1a"]),
+        ],
+    );
+    d.draw(
+        "signal",
+        2,
+        |rng| {
             any(
                 rng,
                 vec![json!("profiles"), json!(""), json!(2), json!(null), json!("Logs")],
             )
-        } else {
-            any(rng, vec![json!("logs"), json!("metrics"), json!("traces")])
-        };
-        d.insert("signal".into(), signal);
-    }
-    if rng.chance(2) {
-        let compression = if loose(rng) {
+        },
+        |rng| any(rng, vec![json!("logs"), json!("metrics"), json!("traces")]),
+    );
+    d.draw(
+        "compression",
+        2,
+        |rng| {
             any(
                 rng,
                 vec![json!("zstd"), json!("snappy"), json!("lz4"), json!(""), json!(1)],
             )
-        } else {
-            any(rng, vec![json!("none"), json!("gzip")])
-        };
-        d.insert("compression".into(), compression);
-    }
-    if rng.chance(2) {
-        let level = if loose(rng) {
+        },
+        |rng| any(rng, vec![json!("none"), json!("gzip")]),
+    );
+    d.draw(
+        "compressionLevel",
+        2,
+        |rng| {
             any(
                 rng,
                 vec![json!(4), json!(10), json!(256), json!(-1), json!(1.5), json!("1")],
             )
-        } else {
-            // igzip's levels, 0 to 3.
-            json!(rng.below(4))
-        };
-        d.insert("compressionLevel".into(), level);
-    }
-    let maps = |rng: &mut Rng, names: &[&str], value: fn(&mut Rng) -> Value| {
-        let mut map = Map::new();
-        for _ in 0..rng.below(4) {
-            map.insert(rng.pick(names).to_string(), value(rng));
-        }
-        Value::Object(map)
-    };
-    if rng.chance(2) {
-        let headers = if loose(rng) {
-            maps(rng, HEADER_NAMES, header_value)
-        } else {
-            maps(rng, &["X-Scope-OrgID", "X-Tenant"], |_| json!("tenant-1"))
-        };
-        d.insert("headers".into(), headers);
-    }
-    if rng.chance(3) {
-        let credentials = if loose(rng) {
-            maps(rng, HEADER_NAMES, credential)
-        } else {
-            maps(rng, &["Authorization"], |rng| {
-                any(
-                    rng,
-                    vec![
-                        json!({"secret": "token", "version": 1}),
-                        json!({"secret": "newline", "version": 1}),
-                        json!({"secret": "missing", "version": 9}),
-                    ],
-                )
-            })
-        };
-        d.insert("credentials".into(), credentials);
-    }
-    // An authority, what is no certificate, or none; a certificate the worker holds, or one it does not; and
-    // whether public roots are trusted, which beside neither is refused.
-    if rng.chance(3) {
-        let authorities = if loose(rng) {
-            any(
-                rng,
-                vec![json!("not a certificate"), json!(""), json!(3), json!(authority)],
-            )
-        } else {
-            json!(authority)
-        };
-        d.insert("trustedAuthorities".into(), authorities);
-    }
-    if rng.chance(4) {
-        let certificate = if loose(rng) {
-            any(rng, vec![json!(""), json!(" "), json!(3), json!("missing")])
-        } else {
-            json!("client")
-        };
-        d.insert("certificate".into(), certificate);
-    }
-    if rng.chance(4) {
-        let trusts = if loose(rng) {
-            any(rng, vec![json!("yes"), json!(1), json!(true)])
-        } else {
-            json!(rng.chance(2))
-        };
-        d.insert("trustPublic".into(), trusts);
-    }
-    if rng.chance(2) {
-        let in_flight = if loose(rng) {
-            any(rng, vec![json!(0), json!(-1), json!(1000), json!("2"), json!(1.5)])
-        } else {
-            any(rng, vec![json!(1), json!(2), json!(8)])
-        };
-        d.insert("inFlight".into(), in_flight);
-    }
-    if rng.chance(2) {
-        let size = if loose(rng) {
-            size(rng)
-        } else {
-            any(rng, vec![json!(4096), json!("256 KiB"), json!("4 MiB"), json!(4 << 20)])
-        };
-        d.insert("maxRequestBytes".into(), size);
-    }
-    if rng.chance(2) {
-        let stall = if loose(rng) {
-            any(rng, vec![json!(0), json!(121), json!(u64::MAX), json!(-1), json!("30")])
-        } else {
-            any(rng, vec![json!(1), json!(30), json!(120)])
-        };
-        d.insert("stallAfterSecs".into(), stall);
-    }
-    let mut set: Vec<String> = (d.keys())
-        .filter(|k| !["id", "type"].contains(&k.as_str()))
-        .cloned()
-        .collect();
-    for signal in ["metrics", "traces"] {
-        if d.get("signal") == Some(&json!(signal)) {
-            set.push(format!("signal {signal}"));
-        }
-    }
-    if d.get("compression") == Some(&json!("gzip")) {
-        set.push("compression gzip".into());
-    }
-    let system = json!({
-        "version": smeltr::config_file::CURRENT_VERSION,
-        "sources": [{"id": "s", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g"}],
-        "destinations": [d],
-        "pipelines": [{"id": "p", "name": "p", "steps": []}],
-        "routes": [{"id": "r", "source": "s", "pipeline": "p", "deliver": [{"to": ["collector"]}]}],
-    });
-    if let Some(taken) = &taken {
-        set.push(format!("zoneUrls {}", taken.outcome));
-    }
-    (system.to_string(), set, taken)
-}
-
-/// How far a bundle's settings got.
-#[derive(Debug, PartialEq)]
-enum Reached {
-    /// No system configuration at all.
-    Unparsed,
-    Refused,
-    /// Valid, and the destination they make delivered a row.
-    Delivered,
-    /// Valid, and this worker holds no credential or certificate they name, which the destination says rather than
-    /// sending without.
-    Unresolved,
+        },
+        // igzip's levels, 0 to 3.
+        |rng| json!(rng.below(4)),
+    );
+    let in_flight = [
+        vec![json!(0), json!(-1), json!(1000), json!("2"), json!(1.5)],
+        vec![json!(1), json!(2), json!(8)],
+    ];
+    d.draw_shared(&[], in_flight, authority);
+    d.bundle(
+        smeltr::config_file::CURRENT_VERSION,
+        &[("signal", "metrics"), ("signal", "traces"), ("compression", "gzip")],
+    )
 }
 
 /// A row of each signal that the destination sends.
@@ -394,14 +184,14 @@ fn sample(signal: Signal) -> &'static [u8] {
 
 /// Checks `json` as a save does and, where it passes, loads it, builds its destination and its transport, and
 /// delivers one row through the destination to a service that takes it.
-fn settle(json: &str, secrets: &HeldSecrets, taken: Option<&Taken>) -> Result<Reached, String> {
+fn settle(json: &str, secrets: &HeldSecrets, taken: Option<&Taken>) -> Result<Settled, String> {
     let Ok(file) = serde_json::from_str::<smeltr::config_file::FileConfig>(json) else {
-        return Ok(Reached::Unparsed);
+        return Ok(Settled::Unparsed);
     };
     let errors = smeltr::config_file::validation_errors(file);
     let loaded = smeltr::config_file::load_str(json);
     if !errors.is_empty() {
-        return Ok(Reached::Refused);
+        return Ok(Settled::Refused);
     }
     let system = loaded.map_err(|e| format!("passes the check and does not load: {e}"))?;
     let destination = &system.topology.destinations[0];
@@ -424,7 +214,7 @@ fn settle(json: &str, secrets: &HeldSecrets, taken: Option<&Taken>) -> Result<Re
         credential_headers("otlp destination", &c.http.credentials, secrets),
         agent_config(destination.tls.as_ref(), secrets),
     ) else {
-        return Ok(Reached::Unresolved);
+        return Ok(Settled::Unresolved);
     };
     // Built as a worker builds it, though never asked to connect: the bundle's host is no service.
     let _ = http_post::transport_as(&c.http, Encoding::Protobuf.content_type(), &credentials, &agent);
@@ -452,7 +242,7 @@ fn settle(json: &str, secrets: &HeldSecrets, taken: Option<&Taken>) -> Result<Re
             return Err(format!("the receiver read {read} records of one row"));
         }
     }
-    Ok(Reached::Delivered)
+    Ok(Settled::Delivered)
 }
 
 /// The bodies a service took. A transport compresses a body after these services see it.
@@ -507,47 +297,12 @@ const SETTINGS: [&str; 13] = [
 /// none panics the check, the load or the build. Each setting is reached in a destination that delivers.
 #[test]
 fn random_settings_are_refused_or_build_a_destination_that_delivers() {
-    let authority = certs::Authority::new("otlp-destination-fuzz");
-    let client = authority.issue("client", Vec::new());
-    let mut secrets = HeldSecrets::default();
-    secrets.set_stored([
-        ("token".to_string(), 1, "Bearer t-123".to_string()),
-        ("newline".to_string(), 1, "Bearer t-123\n".to_string()),
-    ]);
-    secrets.take([smeltr::heartbeat::SecretDelivery {
-        name: "client".to_string(),
-        version: 1,
-        value: client.key,
-        chain: Some(client.certificate),
-    }]);
-    let delivering = |setting: &str| format!("{setting} in a destination that delivers");
-    let mut coverage = Coverage::new(
-        (SETTINGS.iter().map(|s| s.to_string()))
-            .chain(SETTINGS.iter().map(|s| delivering(s)))
-            .chain(["signal metrics", "signal traces", "compression gzip"].map(delivering))
-            .chain(["zoneUrls own", "zoneUrls other", "zoneUrls noZone"].map(delivering))
-            .chain(["Unparsed", "Refused", "Delivered", "Unresolved"].map(String::from)),
+    http_settings::run(
+        &SETTINGS,
+        &["signal metrics", "signal traces", "compression gzip"],
+        random_bundle,
+        settle,
     );
-    fuzz::run(1..10_000, |seed| {
-        let mut rng = Rng::seeded(seed);
-        let (json, set, taken) = random_system(&mut rng, &authority.pem);
-        let reached = match catch_unwind(AssertUnwindSafe(|| settle(&json, &secrets, taken.as_ref()))) {
-            Ok(Ok(reached)) => reached,
-            Ok(Err(e)) => return Err(format!("{e}\n{json}")),
-            Err(_) => return Err(format!("panicked on {json}")),
-        };
-        coverage.reach(format!("{reached:?}"));
-        for setting in set {
-            if reached == Reached::Delivered {
-                coverage.reach(delivering(&setting));
-            }
-            if !setting.contains(' ') {
-                coverage.reach(setting);
-            }
-        }
-        Ok(())
-    });
-    coverage.assert_complete();
 }
 
 // -- rows and answers

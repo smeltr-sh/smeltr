@@ -23,6 +23,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use crate::core::time::now_millis;
+use crate::format::bytes_text::BytesForm;
 use crate::io::compact::{self, By, Input};
 use crate::io::files::Upload;
 use crate::io::objects::Location;
@@ -38,6 +39,7 @@ use arrow_array::{Array, ArrayRef, RecordBatch, StringArray, StructArray, new_nu
 use arrow_json::ReaderBuilder;
 use arrow_json::writer::{EncoderOptions, make_encoder};
 use arrow_schema::{ArrowError, DataType as Arrow, Field, FieldRef, Fields, Schema as ArrowSchema};
+use md5::{Digest, Md5};
 use object_store::path::Path;
 use parquet::arrow::{ArrowSchemaConverter, ArrowWriter, parquet_to_arrow_schema};
 use parquet::errors::ParquetError;
@@ -192,7 +194,11 @@ pub(super) fn write_split(
     // Another writer's later checkpoint keeps its place in `_last_checkpoint`.
     if last_checkpoint(log).is_none_or(|v| v <= snapshot.version) {
         let bytes = size as i64 + sidecars.iter().map(|s| s.size_in_bytes).sum::<i64>();
-        let last = json!({"version": snapshot.version, "size": actions + in_sidecars, "sizeInBytes": bytes});
+        let (version, actions) = (snapshot.version, actions + in_sidecars);
+        // The fields as the protocol's JSON canonicalization writes them.
+        let canonical = format!(r#""size"={actions},"sizeInBytes"={bytes},"version"={version}"#);
+        let checksum = BytesForm::Hex.text(&Md5::digest(canonical));
+        let last = json!({"version": version, "size": actions, "sizeInBytes": bytes, "checksum": checksum});
         log.put("_last_checkpoint", last.to_string().into_bytes())?;
     }
     let checkpoint = Checkpoint {
@@ -1181,7 +1187,7 @@ pub(crate) mod tests {
         super::write_split(log, snapshot, Compression::Snappy, group_bytes)
     }
 
-    fn table() -> (Arc<FakeStore>, Log) {
+    pub(crate) fn table() -> (Arc<FakeStore>, Log) {
         let store = Arc::new(FakeStore::default());
         let log = on(&store, crate::memory_bank::ample());
         (store, log)
@@ -1201,7 +1207,7 @@ pub(crate) mod tests {
         )
     }
 
-    fn metadata_json(config: &[(&str, &str)]) -> Value {
+    pub(crate) fn metadata_json(config: &[(&str, &str)]) -> Value {
         let configuration: BTreeMap<&str, &str> = config.iter().copied().collect();
         json!({
             "id": "table-id",
@@ -1217,7 +1223,7 @@ pub(crate) mod tests {
         serde_json::from_value(metadata_json(config)).unwrap()
     }
 
-    fn protocol() -> Value {
+    pub(crate) fn protocol() -> Value {
         json!({"protocol": {
             "minReaderVersion": 3,
             "minWriterVersion": 7,
@@ -1226,11 +1232,11 @@ pub(crate) mod tests {
         }})
     }
 
-    fn add(path: &str) -> Value {
+    pub(crate) fn add(path: &str) -> Value {
         json!({"add": {"path": path, "partitionValues": {}, "size": 10, "modificationTime": 1, "dataChange": true}})
     }
 
-    fn remove(path: &str, deleted: i64) -> Value {
+    pub(crate) fn remove(path: &str, deleted: i64) -> Value {
         json!({"remove": {"path": path, "deletionTimestamp": deleted, "dataChange": true}})
     }
 
@@ -1238,13 +1244,13 @@ pub(crate) mod tests {
         json!({"txn": {"appId": app, "version": version, "lastUpdated": now_millis()}})
     }
 
-    fn commit(log: &Log, version: i64, lines: &[Value]) {
+    pub(crate) fn commit(log: &Log, version: i64, lines: &[Value]) {
         let body: Vec<String> = lines.iter().map(Value::to_string).collect();
         assert!(log.create(&commit_name(version), body.join("\n").into_bytes()).unwrap());
     }
 
     /// Commit 0 of a table with `config`, by this writer, adding `paths`.
-    fn create(log: &Log, config: &[(&str, &str)], paths: &[&str]) {
+    pub(crate) fn create(log: &Log, config: &[(&str, &str)], paths: &[&str]) {
         let mut lines = vec![protocol(), json!({"metaData": metadata_json(config)}), txn(ME, 0)];
         lines.extend(paths.iter().map(|p| add(p)));
         commit(log, 0, &lines);
@@ -1257,8 +1263,21 @@ pub(crate) mod tests {
         commit(log, version, &lines);
     }
 
-    fn load(log: &Log) -> Snapshot {
+    pub(crate) fn load(log: &Log) -> Snapshot {
         Snapshot::load(log, ME).unwrap().unwrap()
+    }
+
+    /// `_last_checkpoint` without its checksum, which must be of its other fields.
+    fn last_checkpoint_file(log: &Log) -> Value {
+        let mut last: Value = serde_json::from_slice(&log.get("_last_checkpoint").unwrap().unwrap().0).unwrap();
+        let checksum = last.as_object_mut().unwrap().remove("checksum").unwrap();
+        // The protocol's canonicalization of an object of numbers.
+        let mut fields: Vec<String> = (last.as_object().unwrap().iter())
+            .map(|(name, value)| format!("\"{name}\"={value}"))
+            .collect();
+        fields.sort();
+        assert_eq!(checksum, BytesForm::Hex.text(&Md5::digest(fields.join(","))));
+        last
     }
 
     /// How many file actions the commits since `snapshot`'s checkpoint have.
@@ -1434,7 +1453,7 @@ pub(crate) mod tests {
         assert_eq!(rows[1]["metaData"]["id"], "table-id");
         assert_eq!(rows[5], add("a0"));
         assert_eq!(named(&log, &checkpoint), ["add a0", "add a1", "add a2"]);
-        let last: Value = serde_json::from_slice(&log.get("_last_checkpoint").unwrap().unwrap().0).unwrap();
+        let last = last_checkpoint_file(&log);
         assert_eq!(
             last,
             json!({"version": 3, "size": 8, "sizeInBytes": checkpoint.files[0].size})
@@ -1855,7 +1874,7 @@ pub(crate) mod tests {
         assert_eq!(top[4]["sidecar"]["sizeInBytes"], json!(size));
         let paths = ["a0", "r1", "a2"].map(str::to_string).to_vec();
         assert_eq!(in_sidecars(&log, &checkpoint), [(sidecar.path.clone(), paths)]);
-        let last: Value = serde_json::from_slice(&log.get("_last_checkpoint").unwrap().unwrap().0).unwrap();
+        let last = last_checkpoint_file(&log);
         let bytes = checkpoint.files[0].size as i64 + size;
         assert_eq!(last, json!({"version": 2, "size": 8, "sizeInBytes": bytes}));
         assert_eq!(load(&log).checkpoint.unwrap().sidecars, checkpoint.sidecars);
@@ -1905,7 +1924,7 @@ pub(crate) mod tests {
         assert_eq!(third[0], second[1]);
         assert_eq!(third[1].1, ["a0"]);
         assert_eq!(third[2].1, ["b0"]);
-        let last: Value = serde_json::from_slice(&log.get("_last_checkpoint").unwrap().unwrap().0).unwrap();
+        let last = last_checkpoint_file(&log);
         // Four actions of the table's state, three sidecars and the three file actions in them.
         assert_eq!(last["size"], 10);
 
@@ -2278,7 +2297,7 @@ pub(crate) mod tests {
 
         write(&log, &early).unwrap();
 
-        let last: Value = serde_json::from_slice(&log.get("_last_checkpoint").unwrap().unwrap().0).unwrap();
+        let last = last_checkpoint_file(&log);
         assert_eq!(last["version"], 2);
     }
 

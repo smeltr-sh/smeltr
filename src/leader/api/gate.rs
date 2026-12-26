@@ -176,16 +176,17 @@ pub(crate) fn refuse(status: StatusCode, message: &str) -> Response {
 
 /// The account store could not answer. What it said is logged where it failed, not answered: it names the store's
 /// files.
-pub(crate) fn store_unavailable() -> Response {
-    refuse(StatusCode::SERVICE_UNAVAILABLE, "the account store is unavailable")
+pub(crate) fn store_unavailable() -> Refusal {
+    Refusal::unavailable("the account store is unavailable")
 }
 
-/// [`store_unavailable`], with `what` failed and how as the answer's reason: the layer that shapes the answer logs
-/// it with the call, once a minute while it repeats, and the body still names no file.
-pub(crate) fn store_unavailable_because(what: &str, e: &dyn std::fmt::Display) -> Response {
-    let mut response = store_unavailable();
-    response.extensions_mut().insert(Reason(format!("{what}: {e}")));
-    response
+/// [`store_unavailable`], with `what` failed and how kept for the log. The call's log line has it, once a minute while
+/// the failure repeats. The answer names no file.
+pub(crate) fn store_unavailable_because(what: &str, e: &dyn std::fmt::Display) -> Refusal {
+    Refusal {
+        logged: Some(format!("{what}: {e}")),
+        ..store_unavailable()
+    }
 }
 
 /// The session token this request carries, if any.
@@ -275,9 +276,9 @@ pub(crate) async fn require_principal(
     };
 
     if !is_safe(&method)
-        && let Err(response) = check_browser_protections(&auth, req.headers(), &session.csrf)
+        && let Err(refusal) = check_browser_protections(&auth, req.headers(), &session.csrf)
     {
-        return *response;
+        return refusal.into_response();
     }
 
     // The account as it is now, not as it was when the session was issued. A store that cannot answer makes this
@@ -303,7 +304,7 @@ pub(crate) async fn require_principal(
     .await;
     let user = match looked_up {
         Ok(user) => user,
-        Err(e) => return store_unavailable_because("the account store could not be read", &e),
+        Err(e) => return store_unavailable_because("the account store could not be read", &e).into_response(),
     };
 
     let Some((user, access)) = user.filter(|(u, _)| u.generation == session.generation) else {
@@ -437,10 +438,9 @@ async fn key_account_of(
             "this key was revoked or has expired, or its account is disabled",
         ))),
         Ok(None) => Err(Box::new(refuse(StatusCode::UNAUTHORIZED, "this key is not known"))),
-        Err(e) => Err(Box::new(store_unavailable_because(
-            "the account store could not be read",
-            &e,
-        ))),
+        Err(e) => Err(Box::new(
+            store_unavailable_because("the account store could not be read", &e).into_response(),
+        )),
     }
 }
 
@@ -582,7 +582,7 @@ pub(crate) fn access_of(store: &Store, user: &UserRecord) -> Result<Access, Stor
 }
 
 /// `access`, as a session and the roster report it: `areas` is empty for an administrator, who holds everything.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct AccessDto {
     pub administrator: bool,
     pub areas: std::collections::BTreeMap<String, Level>,
@@ -627,19 +627,14 @@ pub(crate) fn check_browser_protections(
     auth: &Auth,
     headers: &axum::http::HeaderMap,
     csrf: &str,
-) -> Result<(), Box<Response>> {
-    auth.origin
-        .check(headers)
-        .map_err(|why| Box::new(refuse(StatusCode::FORBIDDEN, &why)))?;
+) -> Result<(), Refusal> {
+    auth.origin.check(headers).map_err(Refusal::forbidden)?;
 
     let presented = headers.get(CSRF_HEADER).and_then(|v| v.to_str().ok()).unwrap_or("");
     // An unequal length is refused at once, so timing tells whether the presented value is as long as the token,
     // whose length is fixed, and nothing of the token's bytes.
     if verify_slices_are_equal(presented.as_bytes(), csrf.as_bytes()).is_err() {
-        return Err(Box::new(refuse(
-            StatusCode::FORBIDDEN,
-            "this request carried no valid CSRF token",
-        )));
+        return Err(Refusal::forbidden("this request carried no valid CSRF token"));
     }
     Ok(())
 }

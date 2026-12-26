@@ -152,10 +152,6 @@ document's systems.
 The API's contract (`api.md`) is ahead of its routes. Not built:
 
 - `/api/worker/enroll` answering the envelope at its status.
-- The rest of the route list (`api::route_list`). The operations that are not on
-  it are in `NOT_LISTED`, in the tests of `api::agent_catalog`. Each is
-  registered in `api::router` and described by hand, in `api::agent_catalog` and
-  in the website's `operator-api.json`.
 
 ### Control plane
 
@@ -197,7 +193,6 @@ catalog's volume entry both wait on it.
 - **Unroll's output is not bounded at hand-over.** One poll's records can fan out without bound, and a turn's whole output for a destination is handed over in one call; only `MemoryBudget` bounds it.
 - **Writes of one `_id` are not ordered.** Two versions of one `_id`, in one batch or in two, can land in either order: a batch can go out as several requests, and an item the cluster asks for again is sent again alone.
 - **Elasticsearch: not attempted.** Creating a plain index, removing a template, `update`/`upsert` actions, OpenSearch-specific behavior.
-- **The registry never evicts a retired thread** of a permanent worker, and `thread_id` is whatever the caller sends, so one credential can grow the map.
 - **A decode exception is not counted:** `GuessedEncoding` and `InvalidUtf8` mark the record, but no counter rates them per source.
 - **Mutual recursion and escaping closures** (Language) are outside the language.
 - **Scaling past one bundle** (Scope): nothing tells an operator a source is a consumer group rather than a topic.

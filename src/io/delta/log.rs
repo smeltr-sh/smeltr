@@ -413,6 +413,8 @@ pub struct FileAction {
     pub(crate) deleted: Option<i64>,
     /// Whether its commit changed the table's rows, and not only which files hold them.
     pub(crate) data_change: bool,
+    /// Its file's size in bytes. None for a remove without `extendedFileMetadata`.
+    pub(crate) size: Option<i64>,
     pub(crate) json: Box<RawValue>,
 }
 
@@ -428,6 +430,8 @@ impl FileAction {
             deletion_timestamp: Option<i64>,
             #[serde(default)]
             data_change: Option<bool>,
+            size: Option<i64>,
+            extended_file_metadata: Option<bool>,
         }
         let fields: Fields = serde_json::from_str(json.get()).map_err(|e| format!("a file action in the log: {e}"))?;
         Ok(FileAction {
@@ -435,6 +439,10 @@ impl FileAction {
             key: file_key(&fields.path, fields.deletion_vector.as_ref()),
             deleted: fields.deletion_timestamp,
             data_change: fields.data_change.unwrap_or(true),
+            // The size of a remove without this flag may be a default, and not the file's.
+            size: fields
+                .size
+                .filter(|_| add || fields.extended_file_metadata == Some(true)),
             json,
         })
     }
@@ -450,10 +458,10 @@ impl FileAction {
     }
 }
 
-/// A live data file, as its add action has it.
+/// A live data file as its add action has it, or a change data file as its cdc action has it.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Live {
+pub struct Live {
     pub(crate) path: String,
     #[serde(default)]
     pub(crate) partition_values: BTreeMap<String, Option<String>>,
@@ -501,6 +509,8 @@ pub enum Action {
     CheckpointMetadata(CheckpointMetadata),
     File(FileAction),
     CommitInfo(CommitInfo),
+    /// A change data file: the rows its commit changed.
+    Changes(Live),
     /// An action this writer does not read.
     Other,
 }
@@ -509,7 +519,8 @@ pub enum Action {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommitInfo {
-    in_commit_timestamp: Option<i64>,
+    pub(super) in_commit_timestamp: Option<i64>,
+    pub(super) operation: Option<String>,
 }
 
 impl Action {
@@ -526,6 +537,7 @@ impl Action {
             add: Option<Box<RawValue>>,
             remove: Option<Box<RawValue>>,
             commit_info: Option<CommitInfo>,
+            cdc: Option<Live>,
         }
         let line: Line = serde_json::from_str(line).map_err(|e| format!("a line of the log: {e}"))?;
         Ok(if let Some(p) = line.protocol {
@@ -546,6 +558,8 @@ impl Action {
             Action::File(FileAction::parse(false, remove)?)
         } else if let Some(c) = line.commit_info {
             Action::CommitInfo(c)
+        } else if let Some(cdc) = line.cdc {
+            Action::Changes(cdc)
         } else {
             Action::Other
         })
@@ -573,7 +587,7 @@ pub(crate) struct Checkpoint {
 }
 
 /// The first and the last version of each compacted commit that is read instead of the commits it contains.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Compacted(pub(crate) Vec<(i64, i64)>);
 
 impl Compacted {
@@ -688,9 +702,11 @@ pub(crate) fn reconciled(log: &Log, first: i64, last: i64) -> Result<(Vec<u8>, M
                 Action::Txn(t) => ("txn", t.app_id),
                 Action::Domain(d) => ("domainMetadata", d.domain),
                 Action::File(f) => ("file", f.key),
-                Action::Sidecar(_) | Action::CheckpointMetadata(_) | Action::CommitInfo(_) | Action::Other => {
-                    return Ok(());
-                }
+                Action::Sidecar(_)
+                | Action::CheckpointMetadata(_)
+                | Action::CommitInfo(_)
+                | Action::Changes(_)
+                | Action::Other => return Ok(()),
             };
             // Twice the line: the map holds it, and then the bytes returned.
             held.take_more(replaces.1.len() + 2 * line.len())?;
@@ -705,7 +721,7 @@ pub(crate) fn reconciled(log: &Log, first: i64, last: i64) -> Result<(Vec<u8>, M
 }
 
 /// The table at one version, but for its file list.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Snapshot {
     pub(crate) version: i64,
     pub(crate) protocol: Protocol,
@@ -811,50 +827,44 @@ impl Snapshot {
 
     /// Reads the commit after this version; false when there is none yet.
     fn read_next(&mut self, log: &Log) -> Result<bool, String> {
-        let version = self.version + 1;
-        let mut state = State {
-            txns: std::mem::take(&mut self.txns),
-            domains: std::mem::take(&mut self.domains),
-            ..State::default()
-        };
-        let read = self.compacted.read(log, version, &mut state);
-        self.txns = std::mem::take(&mut state.txns);
-        self.domains = std::mem::take(&mut state.domains);
-        let Some(last) = read? else {
-            return Ok(false);
-        };
-        if let Some(p) = state.protocol {
-            self.protocol = p;
+        let mut state = self.take_state();
+        let read = self.compacted.read(log, self.version + 1, &mut state);
+        if let Ok(Some(last)) = read {
+            self.set_state(last, state);
+        } else {
+            (self.txns, self.domains) = (state.txns, state.domains);
         }
-        if let Some(m) = state.metadata {
-            self.metadata = m;
-        }
-        self.in_commit_timestamp = state.in_commit_timestamp;
-        self.version = last;
-        Ok(true)
+        Ok(read?.is_some())
     }
 
     /// Takes this writer's own commit of `actions` as the table's next version.
     pub(crate) fn committed(&mut self, actions: Vec<Action>) {
-        self.in_commit_timestamp = None;
-        for action in actions {
-            match action {
-                Action::Protocol(p) => self.protocol = p,
-                Action::Metadata(m) => self.metadata = *m,
-                Action::Txn(t) => {
-                    self.txns.insert(t.app_id.clone(), t);
-                }
-                Action::Domain(d) if d.removed => {
-                    self.domains.remove(&d.domain);
-                }
-                Action::Domain(d) => {
-                    self.domains.insert(d.domain.clone(), d);
-                }
-                Action::CommitInfo(c) => self.in_commit_timestamp = c.in_commit_timestamp,
-                Action::File(_) | Action::Sidecar(_) | Action::CheckpointMetadata(_) | Action::Other => {}
-            }
+        let mut state = self.take_state();
+        actions.into_iter().for_each(|action| state.apply(action));
+        self.set_state(self.version + 1, state);
+    }
+
+    /// The state to apply the next version's actions to. It takes this table's transactions and domains, and the table
+    /// does not have them again until [`Snapshot::set_state`].
+    pub(super) fn take_state(&mut self) -> State {
+        State {
+            txns: std::mem::take(&mut self.txns),
+            domains: std::mem::take(&mut self.domains),
+            ..State::default()
         }
-        self.version += 1;
+    }
+
+    /// Makes this the table at `version`, whose actions were applied to `state`.
+    pub(super) fn set_state(&mut self, version: i64, state: State) {
+        self.version = version;
+        (self.txns, self.domains) = (state.txns, state.domains);
+        if let Some(protocol) = state.protocol {
+            self.protocol = protocol;
+        }
+        if let Some(metadata) = state.metadata {
+            self.metadata = metadata;
+        }
+        self.in_commit_timestamp = state.in_commit_timestamp;
     }
 
     /// The first version after its checkpoint.
@@ -915,9 +925,9 @@ pub(crate) fn each_sidecar(log: &Log, mut each: impl FnMut(Sidecar) -> Result<()
     Ok(())
 }
 
-/// What reading a checkpoint or a commit gathers.
+/// What the actions of a checkpoint or a commit add up to.
 #[derive(Default)]
-struct State {
+pub(super) struct State {
     protocol: Option<Protocol>,
     metadata: Option<Metadata>,
     txns: BTreeMap<String, Txn>,
@@ -952,7 +962,7 @@ impl State {
         })
     }
 
-    fn apply(&mut self, action: Action) {
+    pub(super) fn apply(&mut self, action: Action) {
         match action {
             Action::Protocol(p) => self.protocol = Some(p),
             Action::Metadata(m) => self.metadata = Some(*m),
@@ -971,7 +981,7 @@ impl State {
             }
             Action::CheckpointMetadata(_) => self.sidecars = true,
             Action::CommitInfo(c) => self.in_commit_timestamp = c.in_commit_timestamp,
-            Action::File(_) | Action::Other => {}
+            Action::File(_) | Action::Changes(_) | Action::Other => {}
         }
     }
 }
@@ -1356,7 +1366,7 @@ mod tests {
             matches!(Action::parse(&info.to_string()).unwrap(), Action::CommitInfo(c) if c.in_commit_timestamp == Some(7))
         );
         let cdc = json!({"cdc": {"path": "c", "size": 1, "dataChange": false}});
-        assert!(matches!(Action::parse(&cdc.to_string()).unwrap(), Action::Other));
+        assert!(matches!(Action::parse(&cdc.to_string()).unwrap(), Action::Changes(_)));
         assert!(Action::parse("not json").is_err());
     }
 

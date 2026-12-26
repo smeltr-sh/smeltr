@@ -4,6 +4,7 @@
 //!
 //! | the commit | the rows sent |
 //! |---|---|
+//! | has change data files | the rows those files say it inserted, and the new values of those it updated |
 //! | only rearranges rows (`dataChange` is false), as compaction does | none |
 //! | adds files and removes none | every row of the files |
 //! | gives a file a deletion vector | none of that file: its rows were in the table before |
@@ -28,7 +29,7 @@ use crate::core::column::DataType;
 use crate::io::IoError;
 use crate::io::arrow_values;
 use crate::io::compact::Inherited;
-use crate::io::object_source::TableFile;
+use crate::io::object_source::{Kept, TableFile};
 use crate::io::objects::{Location, Objects};
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{DeltaTable, RewrittenFiles, StartPosition, TableSourceConfig, Tls};
@@ -93,8 +94,22 @@ struct Columns {
 pub(crate) struct File {
     live: Live,
     columns: Arc<Columns>,
-    /// Send only the rows this commit changed or added, or None for every row.
-    changed_in: Option<i64>,
+    rows: Rows,
+}
+
+/// The rows of a file to send.
+#[derive(Clone)]
+enum Rows {
+    All,
+    /// Those whose row version is this commit's.
+    ChangedIn {
+        version: i64,
+        /// The file's column of row versions, and the version of a row that has none there.
+        name: String,
+        base: i64,
+    },
+    /// Those that a change data file says its commit inserted, and the new values of those it updated.
+    Changes,
 }
 
 impl DeltaLog {
@@ -186,7 +201,7 @@ impl DeltaLog {
                 File {
                     live,
                     columns,
-                    changed_in: None,
+                    rows: Rows::All,
                 },
             );
         };
@@ -238,6 +253,7 @@ impl DeltaLog {
         };
         let (mut protocol, mut metadata) = (None, None);
         let (mut adds, mut removed, mut files_held) = (Vec::<FileAction>::new(), HashSet::new(), self.log.grant());
+        let mut changes = Vec::new();
         let there = self.log.lines(&commit_name(version), |line| {
             match Action::parse(line)? {
                 Action::Protocol(p) => protocol = Some(p),
@@ -248,6 +264,10 @@ impl DeltaLog {
                         true => adds.push(f),
                         false => drop(removed.insert(f.path().to_string())),
                     }
+                }
+                Action::Changes(file) => {
+                    files_held.take_more(line.len() + size_of::<Live>())?;
+                    changes.push(file);
                 }
                 _ => {}
             }
@@ -274,19 +294,31 @@ impl DeltaLog {
             table.version = version;
         }
         table.made = made;
+        // Change data files have every change of their commit, so its adds and removes are not read too.
+        if !changes.is_empty() {
+            for live in changes {
+                let path = live.path.clone();
+                let columns = table.columns.clone();
+                let rows = Rows::Changes;
+                each(&path, File { live, columns, rows });
+            }
+            return Ok(true);
+        }
         // A file removed and added again under its own path only gains a deletion vector.
         adds.retain(|add| !removed.remove(add.path()));
         let rewrites = !removed.is_empty();
         for add in adds {
             let live = add.live()?;
-            let tracked = table.columns.row_version.is_some() && live.default_row_commit_version.is_some();
-            if rewrites && !tracked && self.config.rewritten_files == RewrittenFiles::Skip {
-                continue;
-            }
+            let row_version = table.columns.row_version.clone();
+            let rows = match row_version.zip(live.default_row_commit_version) {
+                Some((name, base)) => Rows::ChangedIn { version, name, base },
+                None if rewrites && self.config.rewritten_files == RewrittenFiles::Skip => continue,
+                None => Rows::All,
+            };
             let file = File {
                 live,
                 columns: table.columns.clone(),
-                changed_in: tracked.then_some(version),
+                rows,
             };
             each(add.path(), file);
         }
@@ -386,24 +418,35 @@ impl TableLog for DeltaLog {
     }
 
     fn open(&self, file: &File) -> Result<TableFile, String> {
-        let File {
-            live,
-            columns,
-            changed_in,
-        } = file;
+        let File { live, columns, rows } = file;
         let mut held = self.log.grant();
         let mut input = checkpoint::input(&self.log, &self.root, live, &mut held)?;
         let (mut in_file, by) = table::in_file(&columns.protocol, &columns.metadata, &columns.fields, live)?;
-        let versions = changed_in.zip(columns.row_version.as_ref());
-        if let Some(((_, name), base)) = versions.zip(live.default_row_commit_version) {
-            input.inherited.push(Inherited {
-                column: in_file.len(),
-                base,
-                by_position: false,
-            });
-            in_file.push(Field::new(name, Arrow::Int64, true));
-        }
-        let changed = input.inherited.first().map(|i| i.column).zip(*changed_in);
+        let chosen_by = in_file.len();
+        let kept: Kept = match rows {
+            Rows::All => Box::new(|_| Ok(None)),
+            Rows::ChangedIn { version, name, base } => {
+                input.inherited.push(Inherited {
+                    column: chosen_by,
+                    base: *base,
+                    by_position: false,
+                });
+                in_file.push(Field::new(name, Arrow::Int64, true));
+                let version = *version;
+                Box::new(move |batch| {
+                    let versions = batch.column(chosen_by).as_primitive::<Int64Type>();
+                    Ok(Some(versions.iter().map(|v| Some(v == Some(version))).collect()))
+                })
+            }
+            Rows::Changes => {
+                in_file.push(Field::new("_change_type", Arrow::Utf8, true));
+                Box::new(move |batch| {
+                    let types = batch.column(chosen_by).as_string::<i32>();
+                    let sent = |ty| matches!(ty, Some("insert" | "update_postimage"));
+                    Ok(Some(types.iter().map(|ty| Some(sent(ty))).collect()))
+                })
+            }
+        };
         Ok(TableFile {
             fields: self.config.fields.clone(),
             columns: (columns.fields.iter().cloned())
@@ -415,12 +458,7 @@ impl TableLog for DeltaLog {
             schema: Arc::new(ArrowSchema::new(in_file)),
             by,
             input,
-            kept: Box::new(move |batch| {
-                Ok(changed.map(|(column, version)| {
-                    let versions = batch.column(column).as_primitive::<Int64Type>();
-                    versions.iter().map(|v| Some(v == Some(version))).collect()
-                }))
-            }),
+            kept,
             _held: held,
         })
     }
@@ -492,10 +530,11 @@ pub(super) fn needs(what: &str) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
-    use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+    use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, StringArray};
     use object_store::memory::InMemory;
     use object_store::path::Path;
     use object_store::{ObjectStore, ObjectStoreExt};
@@ -503,10 +542,13 @@ pub(crate) mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::fuzz::{Coverage, Rng};
     use crate::io::delta::fake_store::FakeStore;
     use crate::io::object_source::ObjectSource;
     use crate::io::objects;
-    use crate::io::table_source::tests::{DEADLINE, POLL, at_commit, found, keep, lapsing, read, replaced, stopped};
+    use crate::io::table_source::tests::{
+        DEADLINE, POLL, Turns, at_commit, found, keep, lapsing, read, replaced, stopped,
+    };
     use crate::io::{Progress, Source};
 
     /// A Delta table in memory, whose log and files a test writes.
@@ -580,16 +622,15 @@ pub(crate) mod tests {
         }
 
         /// Writes a file of `columns`, each under its field id when it has one, and gives its add action.
-        fn file_of_ids(&self, path: &str, columns: &[(Option<i32>, &str, Int64Array)]) -> Value {
+        fn file_of_ids(&self, path: &str, columns: &[(Option<i32>, &str, ArrayRef)]) -> Value {
             let fields: Vec<Field> = (columns.iter())
-                .map(|(id, name, _)| {
+                .map(|(id, name, column)| {
                     let id = id.map(|id| (parquet::arrow::PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string()));
-                    Field::new(*name, Arrow::Int64, true).with_metadata(id.into_iter().collect::<HashMap<_, _>>())
+                    Field::new(*name, column.data_type().clone(), true)
+                        .with_metadata(id.into_iter().collect::<HashMap<_, _>>())
                 })
                 .collect();
-            let columns = (columns.iter())
-                .map(|(_, _, c)| Arc::new(c.clone()) as ArrayRef)
-                .collect();
+            let columns = columns.iter().map(|(_, _, column)| column.clone()).collect();
             self.batch(
                 path,
                 &RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap(),
@@ -659,8 +700,8 @@ pub(crate) mod tests {
     }
 
     fn remove(add: &Value) -> Value {
-        json!({"remove": {"path": add["add"]["path"], "deletionTimestamp": 1,
-                          "dataChange": add["add"]["dataChange"]}})
+        json!({"remove": {"path": add["add"]["path"], "deletionTimestamp": 1, "dataChange": add["add"]["dataChange"],
+                          "deletionVector": add["add"]["deletionVector"]}})
     }
 
     /// `add` as a commit that only rearranges rows has it.
@@ -843,6 +884,48 @@ pub(crate) mod tests {
         b["add"]["defaultRowCommitVersion"] = json!(2);
         lake.commit(&[remove(&a), b]);
         assert_eq!(read(&mut source, 2), [2, 9]);
+    }
+
+    #[test]
+    fn a_commit_with_change_data_files_sends_the_rows_they_insert_and_update_and_no_others() {
+        let tracking = json!({"delta.enableChangeDataFeed": "true", "delta.enableRowTracking": "true",
+                              "delta.rowTracking.materializedRowCommitVersionColumnName": "_row_version"});
+        for configuration in [json!({"delta.enableChangeDataFeed": "true"}), tracking] {
+            for rewritten_files in [RewrittenFiles::Read, RewrittenFiles::Skip] {
+                let mut lake = Lake::new(configuration.clone(), &[]);
+                let mut a = lake.rows("a.parquet", &[1, 2, 3]);
+                a["add"]["defaultRowCommitVersion"] = json!(1);
+                lake.commit(std::slice::from_ref(&a));
+                let mut source = lake.source(TableSourceConfig {
+                    rewritten_files,
+                    ..config(StartPosition::Latest)
+                });
+                assert_eq!(read(&mut source, 0), [0; 0]);
+                // The commit deletes row 1, updates row 2, carries row 3 over and inserts row 9.
+                let mut b = lake.rows("b.parquet", &[2, 3, 9]);
+                b["add"]["defaultRowCommitVersion"] = json!(2);
+                let types = ["delete", "update_preimage", "update_postimage", "insert"];
+                let ids: [i64; 4] = [1, 20, 2, 9];
+                let changes = lake.file(
+                    "_change_data/c.parquet",
+                    &[
+                        ("id", Arc::new(Int64Array::from(ids.to_vec())) as ArrayRef),
+                        (
+                            "body",
+                            Arc::new(StringArray::from_iter_values(ids.map(|id| format!("row {id}")))),
+                        ),
+                        ("_change_type", Arc::new(StringArray::from(types.to_vec()))),
+                    ],
+                );
+                let cdc = json!({"cdc": rearranged(changes)["add"]});
+                lake.commit(&[remove(&a), b, cdc]);
+                assert_eq!(read(&mut source, 2), [2, 9], "{rewritten_files:?} {configuration}");
+                // A later commit without them is read from its own files.
+                let c = lake.rows("c.parquet", &[10]);
+                lake.commit(&[c]);
+                assert_eq!(read(&mut source, 1), [10]);
+            }
+        }
     }
 
     #[test]
@@ -1227,10 +1310,15 @@ pub(crate) mod tests {
                               "delta.rowTracking.materializedRowCommitVersionColumnName": "_row_version"});
         let mut lake = mapped_by_id(tracking, &["body"]);
         // The file names the table's column `id` otherwise, and gives its name to a column the table does not have.
+        let ids = |ids: Vec<i64>| Arc::new(Int64Array::from(ids)) as ArrayRef;
         let columns = [
-            (Some(9), "id", Int64Array::from(vec![70, 80])),
-            (Some(1), "other", Int64Array::from(vec![7, 7])),
-            (None, "_row_version", Int64Array::from(vec![Some(1), None])),
+            (Some(9), "id", ids(vec![70, 80])),
+            (Some(1), "other", ids(vec![7, 7])),
+            (
+                None,
+                "_row_version",
+                Arc::new(Int64Array::from(vec![Some(1), None])) as ArrayRef,
+            ),
         ];
         let mut add = lake.file_of_ids("a.parquet", &columns);
         add["add"]["partitionValues"] = json!({"body": "row 7"});
@@ -1244,6 +1332,21 @@ pub(crate) mod tests {
         changed["add"]["defaultRowCommitVersion"] = json!(3);
         lake.commit(&[changed]);
         assert_eq!(read(&mut source, 1), [7], "the first row is as commit 1 left it");
+
+        // `_change_type` has no field id, in a data file, where it means nothing, or in a change data file.
+        let typed = |id: Vec<i64>, types: Vec<Option<&str>>| {
+            let types = Arc::new(StringArray::from(types)) as ArrayRef;
+            [(Some(1), "id", ids(id)), (None, "_change_type", types)]
+        };
+        let mut data = lake.file_of_ids("c.parquet", &typed(vec![8, 8], vec![None, Some("delete")]));
+        data["add"]["partitionValues"] = json!({"body": "row 8"});
+        lake.commit(&[data]);
+        assert_eq!(read(&mut source, 2), [8, 8]);
+        let types = vec![Some("insert"), Some("delete")];
+        let mut changes = lake.file_of_ids("_change_data/d.parquet", &typed(vec![9, 9], types));
+        changes["add"]["partitionValues"] = json!({"body": "row 9"});
+        lake.commit(&[json!({"cdc": rearranged(changes)["add"]})]);
+        assert_eq!(read(&mut source, 1), [9]);
     }
 
     #[test]
@@ -1343,5 +1446,404 @@ pub(crate) mod tests {
             self.files(read, &mut |path, _| paths.push(path.to_string()))?;
             Ok(paths)
         }
+    }
+
+    /// A row of a fuzzed table, and the commit that last changed it.
+    #[derive(Clone, Copy)]
+    struct Row {
+        id: i64,
+        version: i64,
+    }
+
+    /// A data file of a fuzzed table.
+    struct Data {
+        add: Value,
+        rows: Vec<Row>,
+        /// The positions its deletion vector names, and that vector's file.
+        deleted: BTreeSet<u64>,
+        vector: Option<String>,
+    }
+
+    impl Data {
+        /// The rows no commit deleted, each with its position.
+        fn live(&self) -> Vec<(u64, Row)> {
+            let rows = (0..).zip(self.rows.iter().copied());
+            rows.filter(|(at, _)| !self.deleted.contains(at)).collect()
+        }
+    }
+
+    /// The table another engine changes in the fuzzer.
+    struct Fuzzed {
+        lake: Lake,
+        /// `delta.columnMapping.mode`.
+        mode: &'static str,
+        tracks: bool,
+        /// The change data feed is on.
+        feeds: bool,
+        /// By `body`, so a file has the rows of one id.
+        partitioned: bool,
+        rewritten_files: RewrittenFiles,
+        files: Vec<Data>,
+        /// How many files were written.
+        written: usize,
+        /// The files that commits since the last [`Fuzzed::clean`] no longer need, change data files among them.
+        unused: Vec<String>,
+        /// The rows the source has still to send.
+        expected: Vec<i64>,
+        reached: Vec<String>,
+    }
+
+    impl Fuzzed {
+        fn new(rng: &mut Rng) -> Fuzzed {
+            let mode = *rng.pick(&["none", "name", "id"]);
+            let (tracks, feeds, partitioned) = (rng.chance(2), rng.chance(2), rng.chance(3));
+            let mut lake = Lake::new(json!({}), &["columnMapping", "deletionVectors"]);
+            let columns = [("id", "long", 1), ("body", "string", 2)].map(|(name, ty, id)| {
+                let mut column = column(name, ty);
+                if mode != "none" {
+                    column["metadata"] = json!({"delta.columnMapping.physicalName": format!("col-{id}"),
+                                                "delta.columnMapping.id": id});
+                }
+                column
+            });
+            let configuration = json!({
+                "delta.columnMapping.mode": mode,
+                "delta.enableDeletionVectors": "true",
+                "delta.enableChangeDataFeed": feeds.to_string(),
+                "delta.enableRowTracking": tracks.to_string(),
+                "delta.rowTracking.materializedRowIdColumnName": "_row_id",
+                "delta.rowTracking.materializedRowCommitVersionColumnName": "_row_version",
+            });
+            let partition_by: &[&str] = if partitioned { &["body"] } else { &[] };
+            lake.commit(&[metadata(&json!(columns), configuration, partition_by)]);
+            Fuzzed {
+                lake,
+                mode,
+                tracks,
+                feeds,
+                partitioned,
+                rewritten_files: *rng.pick(&[RewrittenFiles::Read, RewrittenFiles::Skip]),
+                files: Vec::new(),
+                written: 0,
+                unused: Vec::new(),
+                expected: Vec::new(),
+                reached: Vec::new(),
+            }
+        }
+
+        /// `count` rows no table had before, which the next commit adds.
+        fn new_rows(&self, count: usize) -> Vec<Row> {
+            let first = self.lake.next * 100;
+            let version = self.lake.next;
+            (first..).take(count).map(|id| Row { id, version }).collect()
+        }
+
+        fn name(&mut self, folder: &str, extension: &str) -> String {
+            self.written += 1;
+            format!("{folder}{}.{extension}", self.written)
+        }
+
+        /// Writes `rows` for the next commit, each with its `_change_type` if the file has that column.
+        fn write(&mut self, rng: &mut Rng, folder: &str, rows: &[(Row, Option<&str>)]) -> Vec<Data> {
+            let mut parts = BTreeMap::<Option<i64>, Vec<_>>::new();
+            for row in rows {
+                let part = self.partitioned.then_some(row.0.id);
+                parts.entry(part).or_default().push(*row);
+            }
+            let next = self.lake.next;
+            let mut written = Vec::new();
+            for (part, rows) in parts {
+                let path = self.name(folder, "parquet");
+                // A file's own names mean nothing in a table that maps columns by id, so the fuzzer swaps them.
+                let [id, body] = match self.mode {
+                    "none" => ["id", "body"],
+                    "name" => ["col-1", "col-2"],
+                    _ => ["body", "id"],
+                };
+                let by_id = self.mode == "id";
+                let ids: Int64Array = rows.iter().map(|(row, _)| Some(row.id)).collect();
+                let mut columns = vec![(by_id.then_some(1), id, Arc::new(ids) as ArrayRef)];
+                if part.is_none() || rng.chance(2) {
+                    let bodies = StringArray::from_iter_values(rows.iter().map(|(row, _)| format!("row {}", row.id)));
+                    columns.push((by_id.then_some(2), body, Arc::new(bodies)));
+                }
+                // A row this commit changed may leave its version to the file's default.
+                let versions: Int64Array = (rows.iter())
+                    .map(|(row, _)| (row.version != next || rng.chance(2)).then_some(row.version))
+                    .collect();
+                if self.tracks && folder.is_empty() && (versions.null_count() < rows.len() || rng.chance(2)) {
+                    columns.push((None, "_row_version", Arc::new(versions)));
+                }
+                if !folder.is_empty() || self.feeds && rng.chance(2) {
+                    let types: StringArray = rows.iter().map(|(_, ty)| *ty).collect();
+                    columns.push((None, "_change_type", Arc::new(types)));
+                }
+                let first = rng.below(columns.len());
+                columns.rotate_left(first);
+                let mut add = self.lake.file_of_ids(&path, &columns);
+                if let Some(id) = part {
+                    let physical = if self.mode == "none" { "body" } else { "col-2" };
+                    add["add"]["partitionValues"] = json!({physical: format!("row {id}")});
+                }
+                if self.tracks {
+                    add["add"]["defaultRowCommitVersion"] = json!(next);
+                }
+                written.push(Data {
+                    add,
+                    rows: rows.iter().map(|(row, _)| *row).collect(),
+                    deleted: BTreeSet::new(),
+                    vector: None,
+                });
+            }
+            written
+        }
+
+        /// Writes a data file of `rows`, or one for each partition, for the next commit.
+        fn data(&mut self, rng: &mut Rng, rows: &[Row]) -> Vec<Data> {
+            // The change data feed's column in a data file means nothing.
+            let rows: Vec<_> = (rows.iter())
+                .map(|row| (*row, *rng.pick(&[None, Some("insert"), Some("delete")])))
+                .collect();
+            self.write(rng, "", &rows)
+        }
+
+        /// Commits `actions`, with the change data files of `changes` if the table has a change data feed.
+        fn commit(&mut self, rng: &mut Rng, mut actions: Vec<Value>, changes: &[(Row, &str)]) {
+            if self.feeds {
+                let changes: Vec<_> = changes.iter().map(|(row, ty)| (*row, Some(*ty))).collect();
+                for file in self.write(rng, "_change_data/", &changes) {
+                    self.unused.push(path_of(&file.add));
+                    actions.push(json!({"cdc": rearranged(file.add)["add"]}));
+                }
+            }
+            let first = rng.below(actions.len());
+            actions.rotate_left(first);
+            self.lake.commit(&actions);
+        }
+
+        /// Takes a file out of the table, and returns it.
+        fn take(&mut self, at: usize) -> Data {
+            let file = self.files.swap_remove(at);
+            self.unused.push(path_of(&file.add));
+            self.unused.extend(file.vector.clone());
+            file
+        }
+
+        fn append(&mut self, rng: &mut Rng) {
+            let count = 1 + rng.below(4);
+            let rows = self.new_rows(count);
+            let files = self.data(rng, &rows);
+            let actions = files.iter().map(|file| file.add.clone()).collect();
+            self.files.extend(files);
+            // A commit that only adds rows need not have change data files.
+            let changes: Vec<_> = rows.iter().map(|row| (*row, "insert")).collect();
+            let changes = if rng.chance(2) { &changes[..] } else { &[] };
+            self.commit(rng, actions, changes);
+            self.expected.extend(rows.iter().map(|row| row.id));
+            self.reached.push("append".to_string());
+        }
+
+        /// Marks rows of a file deleted. When `updates`, it also writes them again in a file of their own.
+        fn mark(&mut self, rng: &mut Rng, at: usize, updates: bool) {
+            let version = self.lake.next;
+            let doomed: Vec<_> = (self.files[at].live().into_iter()).filter(|_| rng.chance(2)).collect();
+            if doomed.is_empty() {
+                return;
+            }
+            let name = self.name("", "bin");
+            let file = &mut self.files[at];
+            file.deleted.extend(doomed.iter().map(|(at, _)| at));
+            let positions: Vec<u64> = file.deleted.iter().copied().collect();
+            let removed = remove(&file.add);
+            file.add = self.lake.deleting(&file.add, &name, &positions);
+            self.unused.extend(file.vector.replace(name));
+            let mut actions = vec![removed, file.add.clone()];
+            let mut changes = Vec::new();
+            if updates {
+                let new: Vec<_> = doomed.iter().map(|(_, row)| Row { version, ..*row }).collect();
+                changes.extend(doomed.iter().map(|(_, row)| (*row, "update_preimage")));
+                changes.extend(new.iter().map(|row| (*row, "update_postimage")));
+                let files = self.data(rng, &new);
+                actions.extend(files.iter().map(|file| file.add.clone()));
+                self.files.extend(files);
+                self.expected.extend(new.iter().map(|row| row.id));
+            } else {
+                changes.extend(doomed.iter().map(|(_, row)| (*row, "delete")));
+            }
+            self.commit(rng, actions, &changes);
+            let name = if updates {
+                "update by vector"
+            } else {
+                "delete by vector"
+            };
+            self.reached.push(name.to_string());
+        }
+
+        /// Writes a file again, with some of its rows as they were, some updated and some left out, and new ones.
+        fn rewrite(&mut self, rng: &mut Rng, at: usize) {
+            let version = self.lake.next;
+            let old = self.take(at);
+            let (mut rows, mut changes) = (Vec::new(), Vec::new());
+            for (_, row) in old.live() {
+                match rng.below(3) {
+                    0 => rows.push(row),
+                    1 => {
+                        let new = Row { version, ..row };
+                        rows.push(new);
+                        changes.extend([(row, "update_preimage"), (new, "update_postimage")]);
+                    }
+                    _ => changes.push((row, "delete")),
+                }
+            }
+            let count = 1 + rng.below(3);
+            let new = self.new_rows(count);
+            rows.extend(&new);
+            changes.extend(new.iter().map(|row| (*row, "insert")));
+            let changed = rows.iter().filter(|row| row.version == version);
+            let (sent, way): (Vec<Row>, _) = match (self.feeds, self.tracks, self.rewritten_files) {
+                (true, ..) => (changed.copied().collect(), "change data"),
+                (_, true, _) => (changed.copied().collect(), "row tracking"),
+                (.., RewrittenFiles::Read) => (rows.clone(), "read"),
+                (.., RewrittenFiles::Skip) => (Vec::new(), "skip"),
+            };
+            self.expected.extend(sent.iter().map(|row| row.id));
+            let files = self.data(rng, &rows);
+            let actions = std::iter::once(remove(&old.add)).chain(files.iter().map(|file| file.add.clone()));
+            let actions = actions.collect();
+            self.files.extend(files);
+            self.commit(rng, actions, &changes);
+            self.reached.push(format!("rewrite, {way}, mapping {}", self.mode));
+        }
+
+        /// Puts new rows in the place of every row, in a commit that only adds and removes, with no change data files.
+        fn overwrite(&mut self, rng: &mut Rng) {
+            let count = 1 + rng.below(4);
+            let new = self.new_rows(count);
+            let replaces = !self.files.is_empty();
+            let skips = replaces && !self.tracks && matches!(self.rewritten_files, RewrittenFiles::Skip);
+            let mut actions: Vec<_> = self.files.iter().map(|file| remove(&file.add)).collect();
+            while !self.files.is_empty() {
+                self.take(0);
+            }
+            self.files = self.data(rng, &new);
+            actions.extend(self.files.iter().map(|file| file.add.clone()));
+            self.commit(rng, actions, &[]);
+            if !skips {
+                self.expected.extend(new.iter().map(|row| row.id));
+            }
+            let name = if skips { "overwrite, skipped" } else { "overwrite, sent" };
+            self.reached.push(name.to_string());
+        }
+
+        /// Moves the rows of some of the files into new ones.
+        fn compact(&mut self, rng: &mut Rng) {
+            let count = 1 + rng.below(self.files.len());
+            let old: Vec<_> = (0..count).map(|_| self.take(0)).collect();
+            let rows: Vec<_> = old.iter().flat_map(Data::live).map(|(_, row)| row).collect();
+            let files = self.data(rng, &rows);
+            let removed = old.iter().map(|file| remove(&rearranged(file.add.clone())));
+            let added = files.iter().map(|file| rearranged(file.add.clone()));
+            let actions = removed.chain(added).collect();
+            self.files.extend(files);
+            self.commit(rng, actions, &[]);
+            self.reached.push("compaction".to_string());
+        }
+
+        /// Removes a file whole.
+        fn drop_file(&mut self, rng: &mut Rng, at: usize) {
+            let old = self.take(at);
+            let deleted: Vec<_> = old.live().iter().map(|(_, row)| (*row, "delete")).collect();
+            let changes = if rng.chance(2) { &deleted[..] } else { &[] };
+            self.commit(rng, vec![remove(&old.add)], changes);
+            self.reached.push("delete of a file".to_string());
+        }
+
+        /// Writes a checkpoint, and deletes every commit but the newest and every file the table does not use.
+        fn clean(&mut self) {
+            checkpoint_and_clean(&self.lake, self.lake.next - 1);
+            for path in std::mem::take(&mut self.unused) {
+                self.lake.delete(&path);
+            }
+            self.reached.push("checkpoint".to_string());
+        }
+    }
+
+    fn path_of(add: &Value) -> String {
+        add["add"]["path"].as_str().unwrap().to_string()
+    }
+
+    /// The engine's offline fuzzer: another engine adds, changes, deletes, overwrites and compacts the rows of a table
+    /// in each way, with or without column mapping, row tracking, a change data feed and partitions, and deletes the
+    /// files it no longer needs, while workers take turns to read it. A source must send the rows the table has, and
+    /// then those each commit changed or added.
+    #[test]
+    fn a_delta_table_fuzz_sends_what_each_commit_changes() {
+        let mut expected: Vec<String> = [
+            "append",
+            "update by vector",
+            "delete by vector",
+            "overwrite, sent",
+            "overwrite, skipped",
+            "compaction",
+            "delete of a file",
+            "checkpoint",
+            "another worker",
+            "partitions",
+        ]
+        .map(String::from)
+        .to_vec();
+        for way in ["change data", "row tracking", "read", "skip"] {
+            expected.extend(["none", "name", "id"].map(|mode| format!("rewrite, {way}, mapping {mode}")));
+        }
+        let mut coverage = Coverage::new(expected);
+        for reached in crate::fuzz::run_parallel_on(16, 0..96, fuzzed) {
+            reached.into_iter().for_each(|name| coverage.reach(name));
+        }
+        coverage.assert_complete();
+    }
+
+    /// Runs one seed of the fuzzer, and returns what it reached.
+    fn fuzzed(seed: u64) -> Result<Vec<String>, String> {
+        let mut rng = Rng::seeded(seed);
+        let mut table = Fuzzed::new(&mut rng);
+        if table.partitioned {
+            table.reached.push("partitions".to_string());
+        }
+        let config = TableSourceConfig {
+            rewritten_files: table.rewritten_files,
+            ..config(StartPosition::Earliest)
+        };
+        let (mut turns, mut first) = (Turns::default(), true);
+        for step in 0..=24 {
+            let at = rng.index(table.files.len());
+            // The last step is a read, so the source sends what every step before it changed.
+            match (if step == 24 { 9 } else { rng.below(12) }, at) {
+                (0 | 1, _) => table.append(&mut rng),
+                (2, Some(at)) => table.mark(&mut rng, at, false),
+                (3, Some(at)) => table.mark(&mut rng, at, true),
+                (4 | 5, Some(at)) => table.rewrite(&mut rng, at),
+                (6, _) => table.overwrite(&mut rng),
+                (7, Some(_)) => table.compact(&mut rng),
+                (8, Some(at)) => table.drop_file(&mut rng, at),
+                _ => {
+                    // The first worker reads the whole table.
+                    if std::mem::take(&mut first) {
+                        table.expected = (table.files.iter().flat_map(Data::live))
+                            .map(|(_, row)| row.id)
+                            .collect();
+                    }
+                    (turns.read(|| table.lake.source(config.clone()), &mut table.expected))
+                        .map_err(|why| format!("{why}, after {:?}", table.reached))?;
+                    if rng.chance(3) {
+                        table.clean();
+                    }
+                    if rng.chance(2) {
+                        turns.worker = None;
+                        table.reached.push("another worker".to_string());
+                    }
+                }
+            }
+        }
+        Ok(table.reached)
     }
 }

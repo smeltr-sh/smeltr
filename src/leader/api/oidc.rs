@@ -28,8 +28,8 @@ use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, header};
+use axum::response::{AppendHeaders, Redirect};
 
 use crate::leader::access::{Access, Level, Role, given_by};
 use crate::leader::envelope::{self, Envelope, Refusal};
@@ -40,9 +40,56 @@ use crate::leader::store::{Actor, OidcSignIn, SecretSave, Store, StoreError, Sto
 use crate::leader::{accounts, blocking};
 
 use crate::leader::api::accounts::unprintable;
-use crate::leader::api::auth::bounded;
+use crate::leader::api::auth::{NO_AREA, bounded};
 use crate::leader::api::gate::{Auth, store_unavailable_because};
 use crate::leader::api::route_list::{Methods, Routes};
+
+/// The routes of a sign-in through the provider.
+pub(crate) fn public_routes() -> Routes<Auth> {
+    Routes::new()
+        .route(
+            "/api/auth/oidc",
+            Methods::new().get(
+                "Check whether sign-in through the OpenID provider is on",
+                "`offered` is true if OpenID sign-in is turned on and its settings are \
+                     complete. The leader does not contact the provider to answer, so `offered` can \
+                     be true while the provider is down.",
+                offered,
+            ),
+        )
+        .route(
+            START_PATH,
+            Methods::new().get(
+                "Start a sign-in through the OpenID provider",
+                "Open this address in a browser. A script cannot sign in this way, so send a \
+                     key instead.\n\n\
+                     The browser is sent to the provider. If the sign-in cannot start, the browser \
+                     is sent to `/?oidc=unavailable` or `/?oidc=provider` on the leader. \
+                     `unavailable` means that OpenID sign-in is off, its settings are not complete, \
+                     or the leader could not read them. `provider` means that the leader could not \
+                     read the provider's configuration.",
+                start,
+            ),
+        )
+        .route(
+            CALLBACK_PATH,
+            Methods::new().get(
+                "Finish a sign-in through the OpenID provider",
+                "Do not send this request yourself. The provider sends the browser here after a \
+                     person signs in. Register this address with the provider. It is `redirectUri` \
+                     in `GET /api/settings/oidc`.\n\n\
+                     The browser is sent to `/` with a session cookie. If the sign-in fails, the \
+                     browser is sent to `/?oidc=` followed by the reason. `refused` means that the \
+                     provider or the leader refused the sign-in, for example because no group of \
+                     the person gives a role. `expired` means that the sign-in took more than 10 \
+                     minutes, or started in another browser. `provider` means that the leader could \
+                     not reach the provider, or the provider did not accept the sign-in code. \
+                     `unavailable` means that OpenID sign-in was turned off in the meantime, or \
+                     that the leader could not open a session.",
+                callback,
+            ),
+        )
+}
 
 pub(crate) fn routes() -> Routes<Auth> {
     Routes::new().route(
@@ -277,16 +324,17 @@ impl Oidc {
         }
         let jwks = oidc::fetch_jwks(&known.client, &known.provider.jwks_uri)
             .await
-            .map_err(Unverified::KeysUnavailable)?;
+            .map_err(|why| {
+                tracing::warn!(name: "provider", target: "accounts", issuer = %known.issuer, error = %why, "the OIDC provider's keys could not be read");
+                Unverified::KeysUnavailable
+            })?;
         let checked = oidc::verify_id_token(token, &jwks, expect, groups_claim);
         if let Some(held) = self.cache().known.as_mut().filter(|k| k.issuer == known.issuer) {
             held.jwks = jwks;
         }
         checked.map_err(|refusal| {
             Unverified::Refused(match refusal {
-                oidc::Refusal::UnknownKey => {
-                    "the ID token was signed with a key the provider does not publish".to_string()
-                }
+                oidc::Refusal::UnknownKey => "it was signed with a key the provider does not publish".to_string(),
                 oidc::Refusal::Invalid(why) => why,
             })
         })
@@ -298,15 +346,7 @@ enum Unverified {
     /// The token is not one to believe.
     Refused(String),
     /// It names a key the provider's set could not be read for, so nothing is known of the token.
-    KeysUnavailable(String),
-}
-
-impl std::fmt::Display for Unverified {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Unverified::Refused(why) | Unverified::KeysUnavailable(why) => f.write_str(why),
-        }
-    }
+    KeysUnavailable,
 }
 
 /// Discovery for `issuer`, and the keys it names.
@@ -390,27 +430,21 @@ impl Ended {
 }
 
 /// Back to the GUI, saying why. Clears the binding cookie of the flow `state` names, when there is one.
-fn back_to_gui(auth: &Auth, ended: Ended, state: Option<&str>) -> Response {
-    let mut response = see_other(&format!("/?oidc={}", ended.code()));
-    if let Some(state) = state {
-        append_cookie(&mut response, &binding_cookie(auth, state, "", 0));
-    }
-    response
+fn back_to_gui(auth: &Auth, ended: Ended, state: Option<&str>) -> Onward {
+    let cookies = state.map(|state| binding_cookie(auth, state, "", 0));
+    onward(&format!("/?oidc={}", ended.code()), cookies)
 }
 
-fn see_other(location: &str) -> Response {
-    let mut response = StatusCode::SEE_OTHER.into_response();
-    let headers = response.headers_mut();
-    if let Ok(location) = HeaderValue::from_str(location) {
-        headers.insert(header::LOCATION, location);
-    }
-    response
-}
+/// Another address for the browser to go to, and the cookies it takes along.
+type Onward = (AppendHeaders<Vec<(HeaderName, HeaderValue)>>, Redirect);
 
-fn append_cookie(response: &mut Response, cookie: &str) {
-    if let Ok(cookie) = HeaderValue::from_str(cookie) {
-        response.headers_mut().append(header::SET_COOKIE, cookie);
-    }
+/// A cookie that no header can contain is left out: a caller chooses the `state` that a cookie's name is made from.
+fn onward(location: &str, cookies: impl IntoIterator<Item = String>) -> Onward {
+    let held = cookies
+        .into_iter()
+        .filter_map(|cookie| HeaderValue::try_from(cookie).ok());
+    let headers = held.map(|cookie| (header::SET_COOKIE, cookie)).collect();
+    (AppendHeaders(headers), Redirect::to(location))
 }
 
 /// The settings a sign-in or a refresh uses: OIDC turned on, with an issuer, a client id and a client secret.
@@ -440,7 +474,7 @@ async fn usable(auth: &Auth) -> Result<Option<Usable>, StoreError> {
     .await
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct OfferedDto {
     /// Whether the sign-in screen offers OIDC sign-in.
@@ -449,22 +483,20 @@ pub(crate) struct OfferedDto {
 
 /// `GET /api/auth/oidc`: whether a sign-in through the provider can start. Public, since the sign-in screen asks
 /// before anyone is signed in. Says nothing about which provider.
-pub(crate) async fn offered(State(auth): State<Auth>) -> Response {
-    match usable(&auth).await {
-        Ok(settings) => Envelope::ok(OfferedDto {
-            offered: settings.is_some(),
-        })
-        .into_response(),
-        Err(e) => store_unavailable_because("the OIDC settings could not be read", &e),
-    }
+async fn offered(State(auth): State<Auth>) -> Result<Envelope<OfferedDto>, Refusal> {
+    let settings = usable(&auth).await;
+    let settings = settings.map_err(|e| store_unavailable_because("the OIDC settings could not be read", &e))?;
+    Ok(Envelope::ok(OfferedDto {
+        offered: settings.is_some(),
+    }))
 }
 
 /// `GET /api/auth/oidc/start`: send this browser to the provider.
 ///
 /// Public, and a `GET`, because it is a link the sign-in screen follows. It changes nothing but the flows held.
-pub(crate) async fn start(State(auth): State<Auth>, headers: HeaderMap) -> Response {
+async fn start(State(auth): State<Auth>, headers: HeaderMap) -> Onward {
     if at_alias(&auth, &headers) {
-        return see_other(&format!("{}{START_PATH}", auth.origin.value));
+        return onward(&format!("{}{START_PATH}", auth.origin.value), None);
     }
     let settings = match usable(&auth).await {
         Ok(Some(settings)) => settings,
@@ -493,11 +525,7 @@ pub(crate) async fn start(State(auth): State<Auth>, headers: HeaderMap) -> Respo
         &nonce,
         &pkce.challenge,
     );
-    let mut response = see_other(&url);
-    append_cookie(
-        &mut response,
-        &binding_cookie(&auth, &state, &binding, FLOW_LIFE.as_secs()),
-    );
+    let bound = binding_cookie(&auth, &state, &binding, FLOW_LIFE.as_secs());
     auth.oidc.hold(
         state,
         Flow {
@@ -507,10 +535,10 @@ pub(crate) async fn start(State(auth): State<Auth>, headers: HeaderMap) -> Respo
             started: Instant::now(),
         },
     );
-    response
+    onward(&url, Some(bound))
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 pub(crate) struct CallbackQuery {
     code: Option<String>,
     state: Option<String>,
@@ -521,11 +549,7 @@ pub(crate) struct CallbackQuery {
 ///
 /// Public, and a `GET` that issues a session, because that is how the provider returns. The flow it names must have
 /// been started by this browser, so nobody can finish a sign-in somebody else began.
-pub(crate) async fn callback(
-    State(auth): State<Auth>,
-    headers: HeaderMap,
-    Query(query): Query<CallbackQuery>,
-) -> Response {
+async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query): Query<CallbackQuery>) -> Onward {
     let Some(state) = query.state else {
         return back_to_gui(&auth, Ended::Expired, None);
     };
@@ -539,20 +563,19 @@ pub(crate) async fn callback(
     }
     // Said only for a flow this browser started. Anyone can start one, so a refusal here costs what any refused
     // request costs: a log line.
-    let refused = async |target: &str| {
-        accounts::record_async(
-            auth.store.clone(),
-            &Actor::anonymous(),
-            "login",
-            &bounded(target),
-            "refused",
-        )
-        .await;
+    let refused = async |subject: &str, claims: Option<&oidc::Claims>, reason: &str| {
+        let subject = bounded(subject);
+        let login = claims.and_then(fit_login);
+        // The groups as the provider sent them: the one place an administrator sees the names a role's groups must
+        // match before anybody has been let in.
+        let groups = claims.map(|claims| bounded(&claims.groups.join(", ")));
+        tracing::warn!(name: "sign_in_refused", target: "accounts", subject, login, groups, reason, "an OIDC sign-in was refused");
+        accounts::record_async(auth.store.clone(), &Actor::anonymous(), "login", &subject, "refused").await;
         back_to_gui(&auth, Ended::Refused, Some(state))
     };
     if let Some(error) = query.error {
-        tracing::warn!(name: "sign_in_refused", target: "accounts", provider_error = %bounded(&error), "the OIDC provider refused a sign-in");
-        return refused("oidc").await;
+        let reason = format!("the provider refused the sign-in: {}", bounded(&error));
+        return refused("oidc", None, &reason).await;
     }
     let Some(code) = query.code else {
         return back_to_gui(&auth, Ended::Expired, Some(state));
@@ -604,10 +627,10 @@ pub(crate) async fn callback(
         .await
     {
         Ok(claims) => claims,
-        Err(e) => {
-            tracing::warn!(name: "sign_in_refused", target: "accounts", error = %e, "an OIDC ID token was refused");
-            return refused(&settings.issuer).await;
+        Err(Unverified::Refused(why)) => {
+            return refused(&settings.issuer, None, &format!("the ID token was refused: {why}")).await;
         }
+        Err(Unverified::KeysUnavailable) => return back_to_gui(&auth, Ended::Provider, Some(state)),
     };
     let store = auth.store.clone();
     let roles = match blocking(move || store.list_roles()).await {
@@ -618,16 +641,7 @@ pub(crate) async fn callback(
         }
     };
     if !admitted(&roles, &claims.groups) {
-        // The groups as the provider sent them: the one place an administrator sees the names a role's groups must
-        // match before anybody has been let in.
-        tracing::warn!(
-            name: "sign_in_refused", target: "accounts",
-            subject = %bounded(&claims.subject),
-            login = %fit_login(&claims).unwrap_or_default(),
-            groups = %bounded(&claims.groups.join(", ")),
-            "an OIDC sign-in is in no group that has a role"
-        );
-        return refused(&claims.subject).await;
+        return refused(&claims.subject, Some(&claims), NO_AREA).await;
     }
 
     let store = auth.store.clone();
@@ -661,7 +675,7 @@ pub(crate) async fn callback(
         }
     };
     if !user.enabled {
-        return refused(&user.id).await;
+        return refused(&user.id, Some(&claims), "the account is disabled").await;
     }
     let Some(issued) = auth.sessions.issue(&user.id, user.generation, false, Instant::now()) else {
         tracing::warn!(name: "sign_in_refused", target: "accounts", "too many sessions are open for an OIDC sign-in");
@@ -684,10 +698,11 @@ pub(crate) async fn callback(
         "ok",
     )
     .await;
-    let mut response = see_other("/");
-    append_cookie(&mut response, &binding_cookie(&auth, state, "", 0));
-    append_cookie(&mut response, &auth.origin.set_cookie(&issued.token));
-    response
+    let cookies = [
+        binding_cookie(&auth, state, "", 0),
+        auth.origin.set_cookie(&issued.token),
+    ];
+    onward("/", cookies)
 }
 
 /// Refresh every OIDC session whose grant is `every` old, so what the provider says of each person now reaches the
@@ -799,8 +814,7 @@ async fn refreshed_one(
         Err(Unverified::Refused(why)) => {
             return end_session(auth, &d, &format!("its refreshed ID token was refused: {why}")).await;
         }
-        Err(Unverified::KeysUnavailable(why)) => {
-            tracing::warn!(name: "provider", target: "accounts", issuer = %settings.issuer, error = %why, "the OIDC provider's keys could not be read");
+        Err(Unverified::KeysUnavailable) => {
             // Renewed rather than retried, so a refresh token the provider rotated is the one spent next time.
             return auth.sessions.renewed(&d.key, refreshed.refresh_token, Instant::now());
         }
@@ -1043,6 +1057,8 @@ pub async fn refresh_oidc_sessions(auth: Auth) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
 
     fn role(name: &str) -> Role {
         Role {
@@ -1050,6 +1066,16 @@ mod tests {
             groups: vec![name.to_string()],
             areas: [("shared".to_string(), Level::Viewer)].into(),
         }
+    }
+
+    /// The callback clears the cookie of whatever `state` its caller sends.
+    #[test]
+    fn a_cookie_that_no_header_can_hold_is_left_out() {
+        let answer = onward("/?oidc=expired", ["good=1".to_string(), "bad\n=1".to_string()]).into_response();
+        assert_eq!(answer.status(), StatusCode::SEE_OTHER);
+        assert_eq!(answer.headers()[header::LOCATION], "/?oidc=expired");
+        let cookies: Vec<_> = answer.headers().get_all(header::SET_COOKIE).iter().collect();
+        assert_eq!(cookies, ["good=1"]);
     }
 
     #[test]

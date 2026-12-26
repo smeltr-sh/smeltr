@@ -2,231 +2,156 @@
   {
     "group": "access",
     "method": "GET",
-    "path": "/api/accounts",
-    "summary": "List accounts, roles and key metadata",
-    "access": "Administrator",
-    "note": "The list excludes credential values."
+    "path": "/api/accounts"
   },
   {
     "group": "access",
     "method": "POST",
     "path": "/api/accounts",
-    "summary": "Create a local user or a key account",
-    "access": "Administrator",
     "body": {
       "authSource": "key",
       "displayName": "Reporter",
       "roles": []
-    },
-    "note": "201. For authSource local, also supply username. Save the returned temporaryPassword securely.",
-    "schema": "authSource: string, displayName: string, roles?: array"
+    }
   },
   {
     "group": "access",
     "method": "PATCH",
     "path": "/api/accounts/{id}",
-    "summary": "Change an account’s name, roles or enabled state",
-    "access": "Administrator",
     "body": {
       "displayName": "Daily report"
-    },
-    "note": "Send one or more fields to change. If one change is refused, none is saved. enabled is Boolean and roles replaces the role name array.",
-    "schema": "displayName?: string, enabled?: boolean, roles?: string[]"
+    }
   },
   {
     "group": "access",
     "method": "DELETE",
-    "path": "/api/accounts/{id}",
-    "summary": "Delete an account",
-    "access": "Administrator",
-    "note": "Check ownership and active jobs before removal."
+    "path": "/api/accounts/{id}"
   },
   {
     "group": "access",
     "method": "POST",
     "path": "/api/accounts/{id}/keys",
-    "summary": "Issue a Bearer key for an enabled key account",
-    "access": "Administrator",
     "body": {
       "label": "Report",
       "expiresInDays": 30
-    },
-    "note": "201. Both fields are optional. Set expiresInDays to the number of days the key works, 1 or more. If you omit it, the key expires after 90 days. Set it to null for a key that never expires. Copy key once.",
-    "schema": "label?: string, expiresInDays?: integer|null"
+    }
   },
   {
     "group": "access",
     "method": "DELETE",
-    "path": "/api/accounts/{id}/keys/{key}",
-    "summary": "Revoke one API key",
-    "access": "Administrator",
-    "note": "Use the key ID in the path. Never put the credential in the URL."
+    "path": "/api/accounts/{id}/keys/{key}"
   },
   {
     "group": "access",
     "method": "POST",
-    "path": "/api/accounts/{id}/reset-password",
-    "summary": "Reset a local password and issue a temporary one",
-    "access": "Administrator",
-    "note": "Deliver the temporary password privately."
+    "path": "/api/accounts/{id}/reset-password"
   },
   {
     "group": "access",
     "method": "POST",
-    "path": "/api/accounts/{id}/revoke-sessions",
-    "summary": "End the account’s browser sessions",
-    "access": "Administrator",
-    "note": "Use the key revocation operation for scripts."
+    "path": "/api/accounts/{id}/revoke-sessions"
   },
   {
     "group": "access",
     "method": "POST",
     "path": "/api/auth/login",
-    "summary": "Sign in with a local password",
-    "access": "Public browser flow",
     "body": {
       "username": "alex",
       "password": "REDACTED"
-    },
-    "note": "Keep the session cookie and csrf token together. Use the browser login flow for single sign-on.",
-    "schema": "username: string, password: string"
+    }
   },
   {
     "group": "access",
     "method": "GET",
-    "path": "/api/auth/oidc",
-    "summary": "Check whether single sign-on is offered",
-    "access": "Public browser flow",
-    "note": "Use the start route only when offered is true."
+    "path": "/api/auth/oidc"
   },
   {
     "group": "access",
     "method": "GET",
     "path": "/api/auth/oidc/callback",
-    "summary": "Finish the identity provider’s sign-in flow",
-    "access": "Public browser flow",
     "query": "code=CODE&state=STATE",
-    "format": "redirect",
-    "note": "The provider supplies code and state or an error. Let the browser complete this redirect."
+    "format": "redirect"
   },
   {
     "group": "access",
     "method": "GET",
     "path": "/api/auth/oidc/start",
-    "summary": "Start sign-in at the configured identity provider",
-    "access": "Public browser flow",
-    "format": "redirect",
-    "note": "Open this URL in the browser to preserve state through the callback."
+    "format": "redirect"
   },
   {
     "group": "access",
     "method": "PUT",
     "path": "/api/auth/password",
-    "summary": "Change your local password and end existing sessions",
-    "access": "Browser session",
     "body": {
       "username": "alex",
       "currentPassword": "REDACTED",
       "newPassword": "REDACTED"
-    },
-    "note": "Omit currentPassword only for a forced password change. Set csrf to the value from GET /api/auth/session.",
-    "schema": "username: string, currentPassword?: string, newPassword: string"
+    }
   },
   {
     "group": "access",
     "method": "GET",
-    "path": "/api/auth/session",
-    "summary": "Check the current browser session",
-    "access": "Public browser flow",
-    "note": "When signed in, set the shell variable csrf from the response before submitting browser-session changes."
+    "path": "/api/auth/session"
   },
   {
     "group": "access",
     "method": "DELETE",
-    "path": "/api/auth/session",
-    "summary": "Sign out the current browser session",
-    "access": "Browser session",
-    "note": "Set csrf from the session response. Discard the session cookie after logout."
+    "path": "/api/auth/session"
   },
   {
     "group": "access",
     "method": "POST",
-    "path": "/api/auth/session/activity",
-    "summary": "Report user activity for the current session",
-    "access": "Browser session",
-    "note": "Set csrf from the session response. A 401 means the browser must sign in again."
+    "path": "/api/auth/session/activity"
   },
   {
     "group": "access",
     "method": "GET",
-    "path": "/api/me/agent-permissions",
-    "summary": "Read the access you have granted your agent",
-    "access": "Signed-in account"
+    "path": "/api/me/agent-permissions"
   },
   {
     "group": "access",
     "method": "PUT",
     "path": "/api/me/agent-permissions",
-    "summary": "Set the access your agent can use",
-    "access": "Signed-in account",
     "body": {
       "default": "viewer",
       "areas": {
         "shared": "editor"
       }
-    },
-    "note": "An agent cannot grant itself access. areas overrides the default level for individual areas.",
-    "schema": "default: string, areas?: object, administrator?: boolean"
+    }
   },
   {
     "group": "access",
     "method": "GET",
-    "path": "/api/me/agent-instructions",
-    "summary": "Read the instructions your agent follows",
-    "access": "Signed-in account",
-    "note": "Administrator instructions are set by an administrator for every agent."
+    "path": "/api/me/agent-instructions"
   },
   {
     "group": "access",
     "method": "PUT",
     "path": "/api/me/agent-instructions",
-    "summary": "Set the instructions your agent follows",
-    "access": "Signed-in account",
     "body": {
       "instructions": "Answer in French."
-    },
-    "note": "Your agent follows them from your next message. They can be at most 16 KiB. Send an empty string to remove them. An agent cannot send this request.",
-    "schema": "instructions: string"
+    }
   },
   {
     "group": "access",
     "method": "GET",
-    "path": "/api/roles",
-    "summary": "List built-in and custom roles",
-    "access": "Administrator"
+    "path": "/api/roles"
   },
   {
     "group": "access",
     "method": "PUT",
     "path": "/api/roles/{name}",
-    "summary": "Create or replace a named role",
-    "access": "Administrator",
     "body": {
       "groups": [],
       "areas": {
         "shared": "viewer"
       }
-    },
-    "note": "groups contains provider group names. Map area IDs to viewer, editor or deployer.",
-    "schema": "groups?: array, areas?: object"
+    }
   },
   {
     "group": "access",
     "method": "DELETE",
-    "path": "/api/roles/{name}",
-    "summary": "Delete a custom role",
-    "access": "Administrator",
-    "note": "Check account assignments before deleting the role."
+    "path": "/api/roles/{name}"
   },
   {
     "group": "admin",
@@ -551,99 +476,70 @@
   {
     "group": "docs",
     "method": "GET",
-    "path": "/api/agent/conversations",
-    "summary": "List your agent conversations",
-    "access": "Signed-in account"
+    "path": "/api/agent/conversations"
   },
   {
     "group": "docs",
     "method": "POST",
     "path": "/api/agent/conversations",
-    "summary": "Start a conversation with a first message",
-    "access": "Signed-in account",
     "body": {
       "message": "Which groups can I view?"
-    },
-    "note": "202. Optional model, effort and page provide model selection and context. Poll the conversation for the answer.",
-    "schema": "message: string, model?: string, effort?: string, page?: object"
+    }
   },
   {
     "group": "docs",
     "method": "GET",
     "path": "/api/agent/conversations/{id}",
-    "summary": "Read turns or search your conversation",
-    "access": "Signed-in account",
-    "query": "from=0&to=3",
-    "note": "All parameters optional. to is exclusive. Alternatively use since for incremental reads or q and skip for search."
+    "query": "from=0&to=3"
   },
   {
     "group": "docs",
     "method": "DELETE",
-    "path": "/api/agent/conversations/{id}",
-    "summary": "Delete a conversation you own",
-    "access": "Signed-in account",
-    "note": "Save any needed turns before deleting."
+    "path": "/api/agent/conversations/{id}"
   },
   {
     "group": "docs",
     "method": "POST",
     "path": "/api/agent/conversations/{id}/context",
-    "summary": "Restart conversation context with or without a summary",
-    "access": "Signed-in account",
     "body": {
       "summarize": true
-    },
-    "note": "202. Check the conversation for completion.",
-    "schema": "summarize: boolean"
+    }
   },
   {
     "group": "docs",
     "method": "POST",
     "path": "/api/agent/conversations/{id}/messages",
-    "summary": "Submit another message to the agent",
-    "access": "Signed-in account",
     "body": {
       "message": "Summarize these warnings."
-    },
-    "note": "202. Optional model, effort and page. Wait for an active turn to finish.",
-    "schema": "message: string, model?: string, effort?: string, page?: object"
+    }
   },
   {
     "group": "docs",
     "method": "POST",
-    "path": "/api/agent/conversations/{id}/stop",
-    "summary": "Stop the current agent turn",
-    "access": "Signed-in account",
-    "note": "Read the conversation again for the final state."
+    "path": "/api/agent/conversations/{id}/stop"
   },
   {
     "group": "docs",
     "method": "GET",
-    "path": "/api/agent/models",
-    "summary": "List models and the provider’s default",
-    "access": "Signed-in account",
-    "note": "409 when disabled or unconfigured. 502 on an upstream failure."
+    "path": "/api/agent/models"
   },
   {
     "group": "docs",
     "method": "GET",
     "path": "/api/agent/web-page",
-    "summary": "Read a web page on a site that agents may read",
-    "access": "Signed-in account",
     "query": "url=https%3A%2F%2Fdocs.example.com%2Flogs",
     "nextPart": {
       "query": "url=https%3A%2F%2Fdocs.example.com%2Flogs&from=30720"
-    },
-    "note": "A long page comes in parts. If the response has a next value, send that value as the from query parameter to read the next part. 403 when the address is not allowed, such as when its site is not listed. 409 when agents are off. 502 when the page cannot be read."
+    }
   },
   {
     "group": "docs",
     "method": "GET",
     "path": "/api/docs",
-    "summary": "List documentation pages or search their sections",
-    "access": "Public",
     "query": "q=worker",
     "result": {
+      "ok": true,
+      "errors": [],
       "hits": [
         {
           "heading": "Enroll a worker on a host",
@@ -653,21 +549,19 @@
           "title": "Enroll a worker on a host"
         }
       ]
-    },
-    "note": "Omit q to receive pages and headings instead."
+    }
   },
   {
     "group": "docs",
     "method": "GET",
     "path": "/api/docs/page",
-    "summary": "Read a page introduction or a named section",
-    "access": "Public",
     "query": "path=%2Fdocs%2Fapi&section=key",
     "result": {
+      "ok": true,
+      "errors": [],
       "path": "/docs/api",
       "text": "## Make a first request…"
-    },
-    "note": "Use path from the page list. Omit section to receive the opening and heading IDs."
+    }
   },
   {
     "group": "configuration",

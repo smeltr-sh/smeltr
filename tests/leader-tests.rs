@@ -893,8 +893,8 @@ fn an_answer_is_compressed_as_the_client_takes_it() {
 }
 
 /// A token names exactly one worker, so a heartbeat reporting a different id is
-/// refused rather than recorded. The registry is keyed by `(worker_id,
-/// thread_id)` and never evicts, so a credential that could claim any id could
+/// refused rather than recorded. The registry keeps every worker's
+/// latest heartbeat, so a credential that could claim any id could
 /// grow it without bound -- and could report freshness for a worker that is
 /// revoked, or gone.
 #[test]
