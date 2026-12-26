@@ -19,8 +19,8 @@
 //! size of the inbox, so what a receiver holds is bounded by twice its inbox and never by how many senders there are.
 //! A sender's token is checked before any of its body is read.
 //!
-//! A receiver whose protocol streams records over a connection it holds open ([`serve_streams`]) has no busy answer:
-//! it waits for room before it reads on, and the sender's TCP window fills instead.
+//! A receiver whose protocol streams records over a connection it holds open (`streams::serve_streams`) has no busy
+//! answer: it waits for room before it reads on, and the sender's TCP window fills instead.
 //!
 //! A runtime is replaced on every deploy, so its supervisor binds each receiver's address and hands the socket to
 //! every runtime it starts ([`Sockets`]): across a deploy, a connection waits in the kernel's queue rather than being
@@ -2000,7 +2000,6 @@ pub(crate) fn refuse_senders(receiver: &ReceiverConfig) {
 
 #[cfg(test)]
 mod tests {
-    use super::streams::tests::closed;
     use super::*;
 
     /// The batch every take in these tests is, unless a test names its own.
@@ -2691,6 +2690,15 @@ mod tests {
         assert_eq!(refusal(&grpc_answer(0, "", Some(Vec::new()))), None);
         assert_eq!(refusal(&grpc_answer(16, "no token", None)), Some("token"));
         assert_eq!(refusal(&grpc_answer(14, "busy", None)), Some("busy"));
+    }
+
+    /// Whether the receiver closes `sender`'s connection within `within`. It reads and discards any answer the receiver
+    /// sends first.
+    pub(super) async fn closed(sender: &mut tokio::net::TcpStream, within: Duration) -> bool {
+        use tokio::io::AsyncReadExt;
+        let mut read = [0; 16];
+        let ends = async { while let Ok(1..) = sender.read(&mut read).await {} };
+        tokio::time::timeout(within, ends).await.is_ok()
     }
 
     /// An HTTP server holds its connections to its limits as a receiver that streams does. Its idle timeout closes a

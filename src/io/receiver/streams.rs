@@ -337,7 +337,7 @@ impl Shared {
 /// elsewhere is closed before its TLS handshake, so it is shown nothing; so is a connection `limits` leave no room
 /// for. `limits` also say which held connection to close ([`connections`]). A connection that fails to arrive or to
 /// complete its handshake ends alone. Runs until dropped, which ends every connection it holds.
-pub(super) async fn serve_streams<H, F>(
+async fn serve_streams<H, F>(
     listener: tokio::net::TcpListener,
     allow_from: Vec<ipnetwork::IpNetwork>,
     limits: ConnectionLimits,
@@ -440,8 +440,8 @@ pub(super) async fn serve_streams<H, F>(
 }
 
 #[cfg(test)]
-pub(super) mod tests {
-    use super::super::tests::{BATCH, answered, lines, remote, taken};
+mod tests {
+    use super::super::tests::{BATCH, answered, closed, lines, remote, taken};
     use super::*;
 
     /// A connection takes the receiver's reserve first while no other connection holds it, then borrows past it, so
@@ -605,15 +605,6 @@ pub(super) mod tests {
             },
         ));
         (at, shared)
-    }
-
-    /// Whether the receiver closes `sender`'s connection within `within`. It reads and discards any answer the receiver
-    /// sends first.
-    pub(in super::super) async fn closed(sender: &mut tokio::net::TcpStream, within: Duration) -> bool {
-        use tokio::io::AsyncReadExt;
-        let mut read = [0; 16];
-        let ends = async { while let Ok(1..) = sender.read(&mut read).await {} };
-        tokio::time::timeout(within, ends).await.is_ok()
     }
 
     /// At its cap, with no connection idle long enough to give way, a receiver closes the new one and serves the
