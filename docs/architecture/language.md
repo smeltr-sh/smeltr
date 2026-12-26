@@ -434,9 +434,10 @@ b)`; and `??` binds below `&&` and `||`, so `a ?? b || c` is `a ?? (b || c)`
 where TypeScript refuses the mix. An array literal nests: `[[1]]` is
 `array<array<i64>>`. Its items meet as a ternary's branches do, so `[1, "a"]`
 is an `array<variant>`, and so are `[1] + ["a"]` and `push([1], "a")`. `a[i]`
-reads element `i` and `a[i] = x` writes it; a negative `i` counts from the
-end, as it does for `at`, `insert` and `remove`. Past the array's end the read is null, the write does nothing, and the record
-carries an `IndexOutOfRange` exception.
+reads element `i` and `a[i] = x` writes it; a negative `i` counts from the end,
+as it does for `at`, `insert` and `remove`. Past the array's end the read is
+null, the write does nothing, and the record carries an `IndexOutOfRange`
+exception.
 
 ```ts
 status: i64;                       // declares a field

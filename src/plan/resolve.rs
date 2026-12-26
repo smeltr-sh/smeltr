@@ -1301,8 +1301,8 @@ pub(crate) fn coercible(from: &DataType, to: &DataType) -> bool {
     }
 }
 
-/// `array[index] = value`, as the array with that position set. The value meets the element type as a push's does: a
-/// `null` array or element takes the value's type, and `i64` beside `f64` widens to `f64`. The index is `i64`.
+/// `array[index] = value`, as the array with that position set. The value must meet the element type: a `null` array
+/// or element takes the value's type, and `i64` beside `f64` widens to `f64`. The index is `i64`.
 fn resolve_set_element(
     array: &Expr,
     index: &Expr,
