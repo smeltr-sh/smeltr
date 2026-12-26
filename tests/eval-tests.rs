@@ -1,7 +1,4 @@
 //! Evaluator tests: hand-built `Ir` over real batches.
-//!
-//! No parser yet — the trees are constructed directly, which is exactly the
-//! phase-2 milestone. This is the first code in the project that computes.
 
 use smeltr::core::batch::{Batch, raw_layout};
 use smeltr::core::bits;
@@ -297,9 +294,6 @@ fn unresolved_field_yields_null_not_a_crash() {
     b.reclaim(&mut env.pool);
 }
 
-/// An `i64` sum that overflows is null on that row and marked `Overflow`; the
-/// column stays `i64` and the other rows keep their values. The null flows up
-/// through the outer Add like any other null.
 #[test]
 fn an_unbound_input_makes_a_kernels_result_null_unless_it_reads_one() {
     let mut env = Env::new();
