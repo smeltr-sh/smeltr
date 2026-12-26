@@ -138,9 +138,9 @@ also write fields that none of them lists. Each schema is checked on its own,
 over every field the pipeline can write in any branch, and every finding
 counts. So a field that several schemas name is held to the strictest
 requirement among them, and to the type each gives it. A pipeline whose records
-each keep one of several schemas, such as two OCSF classes, is held to all of
-them together: a required field that one branch writes and another leaves out is
-no finding.
+match one of several schemas (such as two OCSF classes) is evaluated against
+all of them: a required field written by one branch and omitted by another does
+not trigger a finding.
 
 ## An Elasticsearch data stream takes its fields from its pipelines
 

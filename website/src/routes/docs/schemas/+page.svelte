@@ -189,8 +189,8 @@
   <h2 id="produces">Hold a pipeline to a schema</h2>
   <p>
     Open the pipeline. In the <strong>Produces</strong> bar under its name, choose
-    <strong>+ add schema</strong>. If you add several, the pipeline must write the required fields
-    of every one, though not all in the same record.
+    <strong>+ add schema</strong>. If you add multiple, the pipeline must write the required fields
+    for all of them, though not necessarily in the same record.
   </p>
   <ProductScreenshot
     source="schema-produces"
