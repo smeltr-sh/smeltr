@@ -10,7 +10,7 @@ use std::sync::Arc;
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, RecordBatch, new_null_array};
 use arrow_buffer::NullBuffer;
-use arrow_row::{OwnedRow, RowConverter, Rows, SortField};
+use arrow_row::{OwnedRow, Row, RowConverter, Rows, SortField};
 use arrow_schema::{DataType as Arrow, Schema as ArrowSchema, SortOptions};
 
 use crate::io::table::ROWS_PER_BATCH;
@@ -154,10 +154,13 @@ impl Sorter {
     /// Calls `each` with the rows of `batches`, sorted, a batch at a time. Rows of one key stay in the order they came in.
     pub(crate) fn sort(&self, batches: &[RecordBatch], mut each: impl FnMut(RecordBatch)) -> Result<(), String> {
         let keys = batches.iter().map(|b| self.keys(b)).collect::<Result<Vec<_>, _>>()?;
-        let mut rows: Vec<At> = (batches.iter().enumerate())
-            .flat_map(|(batch, b)| (0..b.num_rows()).map(move |row| (batch, row)))
+        // Each row's key is kept beside it, because looking it up for each comparison takes about as long as the rest of
+        // the sort.
+        let mut rows: Vec<(Row, At)> = (keys.iter().enumerate())
+            .flat_map(|(batch, keys)| keys.iter().enumerate().map(move |(row, key)| (key, (batch, row))))
             .collect();
-        rows.sort_by(|a, b| keys[a.0].row(a.1).cmp(&keys[b.0].row(b.1)));
+        rows.sort_by_key(|(key, _)| *key);
+        let rows: Vec<At> = rows.into_iter().map(|(_, at)| at).collect();
         let batches: Vec<&RecordBatch> = batches.iter().collect();
         for batch in gather(&batches, &rows) {
             each(batch?);
