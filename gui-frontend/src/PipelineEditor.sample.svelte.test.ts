@@ -31,6 +31,8 @@ let sortColumns: [string, string, string | null][];
 let partitionedBy: Record<string, string[]>;
 let long: string[];
 let suggested: string[];
+/** What the leader answers a request for the steps that parse a sample. */
+let proposal: object;
 /** The steps each saved pipeline opens with. */
 let saved: object[];
 
@@ -50,6 +52,7 @@ beforeEach(async () => {
   partitionedBy = {};
   long = [];
   suggested = ['source.ip', 'user.name'];
+  proposal = { ok: false, errors: [] };
   saved = [];
   const kept = new Map<string, string>();
   vi.stubGlobal('localStorage', {
@@ -101,6 +104,8 @@ beforeEach(async () => {
           long_text: long,
           sort_columns: sortColumns,
         };
+      } else if (path === '/api/preview/onboard') {
+        answer = proposal;
       } else if (path === '/api/areas/shared') {
         answer = {
           ok: true,
@@ -261,25 +266,19 @@ describe('an answer that comes after a newer one', () => {
     expect(downloadRecords.mock.lastCall![1]).toEqual([{ _raw: 's2' }]);
   });
 
-  it('proposes no steps from a sample put away before its records came', async () => {
-    const { promise: held, resolve: answer } = Promise.withResolvers<void>();
-    let proposals = 0;
-    let pasted = false;
-    gate = (path, body) => {
-      if (path === '/api/preview/onboard') proposals += 1;
-      const read = body === '' && /\/samples\/(?!s\d$)/.test(path);
-      pasted ||= read;
-      return read ? held : undefined;
-    };
-    vi.useFakeTimers();
+  /** Opens the editor for a new pipeline, and closes the capture panel that it starts with. */
+  async function openNew() {
     editor = mount(PipelineEditor, {
       target,
       props: { id: 'new', pipelineId: 'a', for: { source: 'in' } },
     });
     await lastRan(null);
-    // A pipeline being made opens on a capture.
     named('Cancel').click();
     await tick();
+  }
+
+  /** Saves a sample of one pasted record. */
+  async function paste() {
     button('Choose a sample').click();
     await tick();
     named('Add sample').click();
@@ -296,6 +295,21 @@ describe('an answer that comes after a newer one', () => {
     records.dispatchEvent(new Event('input', { bubbles: true }));
     await tick();
     named('Save sample').click();
+  }
+
+  it('proposes no steps from a sample put away before its records came', async () => {
+    const { promise: held, resolve: answer } = Promise.withResolvers<void>();
+    let proposals = 0;
+    let pasted = false;
+    gate = (path, body) => {
+      if (path === '/api/preview/onboard') proposals += 1;
+      const read = body === '' && /\/samples\/(?!s\d$)/.test(path);
+      pasted ||= read;
+      return read ? held : undefined;
+    };
+    vi.useFakeTimers();
+    await openNew();
+    await paste();
     await vi.waitFor(() => expect(pasted).toBe(true));
 
     button('Choose a sample').click();
@@ -307,6 +321,31 @@ describe('an answer that comes after a newer one', () => {
     answer();
     await vi.advanceTimersByTimeAsync(RECOMPUTE_MS);
     expect(proposals).toBe(0);
+  });
+
+  it("does not put an earlier sample's proposal over a newer one's", async () => {
+    const { promise: held, resolve: answer } = Promise.withResolvers<void>();
+    let proposals = 0;
+    gate = (path) => {
+      if (path !== '/api/preview/onboard') return undefined;
+      proposals += 1;
+      return proposals === 1 ? held : undefined;
+    };
+    vi.useFakeTimers();
+    await openNew();
+    proposal = { read: 1, of: 1, structured: true };
+    await paste();
+    await vi.waitFor(() => expect(proposals).toBe(1));
+
+    proposal = { read: 0, of: 1, structured: false };
+    await paste();
+    await vi.waitFor(() => expect(target.textContent).toContain('No format read nearly all'));
+
+    answer();
+    await vi.advanceTimersByTimeAsync(RECOMPUTE_MS);
+    expect(proposals).toBe(2);
+    expect(target.textContent).toContain('No format read nearly all');
+    expect(target.textContent).not.toContain('These records arrive as fields');
   });
 });
 

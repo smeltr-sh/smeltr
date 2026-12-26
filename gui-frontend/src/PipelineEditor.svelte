@@ -1333,40 +1333,28 @@
 
   /** What the proposal read, said over the steps it made. */
   let proposed = $state('');
-  /** Why no proposal was made. Its calls are quiet: this is said beside the samples. */
-  let proposeError = $state('');
-
-  /** Counts proposals asked for, so only the latest one's answer lands. */
-  let proposals = 0;
+  /** Why no proposal was made is said beside the samples, not in the error bar. */
+  const proposing = new Latest();
   /** The steps a proposal made and when, until the first run after it. That run can retype a field the proposal typed
    * from the sample, where a schema the pipeline produces gives it another type. */
   let proposedSteps: { at: number; signature: string } | null = null;
 
-  async function proposeFrom(records: SampleRecordDto[]) {
-    const asked = ++proposals;
-    proposeError = '';
-    try {
-      const p = await proposeOnboard(records);
-      if (asked !== proposals) return;
-      // Each capture's proposal replaces the last one's, a proposal of no steps too.
-      steps = stepsFromDto(p.steps ?? []);
-      proposedSteps = { at: Date.now() * 1000, signature: signatureOf(steps) };
-      proposed = '';
-      if (p.structured) {
-        proposed = 'These records arrive as fields, so they need no parser.';
-        return;
-      }
-      if (!steps.length) {
-        if (p.of > 0)
+  function proposeFrom(records: SampleRecordDto[]) {
+    return proposing.ask(
+      () => proposeOnboard(records),
+      (p) => {
+        // Each capture's proposal replaces the last one's, a proposal of no steps too.
+        steps = stepsFromDto(p.steps ?? []);
+        proposedSteps = { at: Date.now() * 1000, signature: signatureOf(steps) };
+        proposed = '';
+        if (p.structured) proposed = 'These records arrive as fields, so they need no parser.';
+        else if (steps.length === 0 && p.of > 0)
           proposed =
             'No format read nearly all of these records, so they need a parser of your own.';
-        return;
-      }
-      if (p.format)
-        proposed = `${p.read} of ${p.of} records read as ${PROPOSED_FORMAT_NAMES[p.format]}`;
-    } catch (e) {
-      if (asked === proposals) proposeError = unreported(e);
-    }
+        else if (steps.length > 0 && p.format)
+          proposed = `${p.read} of ${p.of} records read as ${PROPOSED_FORMAT_NAMES[p.format]}`;
+      },
+    );
   }
 
   // svelte-ignore state_referenced_locally
@@ -1800,7 +1788,7 @@
           onassign={readOnly ? undefined : assignField}
           preview={(steps, sample, filter) => fetchPreview(steps, sample, { filter })}
         >
-          {#snippet head()}<InlineError message={proposeError} />{/snippet}
+          {#snippet head()}<InlineError message={proposing.error} />{/snippet}
           {#snippet sampleMenu()}
             <SampleMenu
               samples={choices.samples}

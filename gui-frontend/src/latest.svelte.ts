@@ -9,8 +9,12 @@ export class Latest {
   error = $state('');
   #asks = 0;
 
-  /** Makes `call`. If it is still the newest when it ends, `took` gets its answer, or `failed` runs if it threw. */
-  async ask<T>(call: () => Promise<T>, took: (answer: T) => void, failed = () => {}) {
+  /** Makes `call`. If it is still the newest when it ends, `took` gets its answer, or `failed` gets the error it threw. */
+  async ask<T>(
+    call: () => Promise<T>,
+    took: (answer: T) => void,
+    failed: (e: unknown) => void = () => {},
+  ) {
     const ask = ++this.#asks;
     this.running = true;
     try {
@@ -21,7 +25,7 @@ export class Latest {
     } catch (e) {
       if (ask !== this.#asks) return;
       this.error = errorMessage(e);
-      failed();
+      failed(e);
     } finally {
       if (ask === this.#asks) this.running = false;
     }

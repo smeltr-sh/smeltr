@@ -10,7 +10,7 @@ function twoAsks() {
     latest.ask(
       () => call.promise,
       (answer) => took.push(answer),
-      () => took.push('failed'),
+      (e) => took.push(`failed: ${(e as Error).message}`),
     );
   const asks = [ask(older), ask(newer)];
   return { latest, took, older, newer, asks };
@@ -33,7 +33,7 @@ it('keeps running after an older answer, until the newest', async () => {
   expect([latest.running, latest.error, took]).toEqual([true, '', []]);
   newer.reject(new Error('newer'));
   await asks[1];
-  expect([latest.running, latest.error, took]).toEqual([false, 'newer', ['failed']]);
+  expect([latest.running, latest.error, took]).toEqual([false, 'newer', ['failed: newer']]);
 });
 
 it('keeps an error until the next answer', async () => {
