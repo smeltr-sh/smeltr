@@ -151,7 +151,7 @@ async fn put_sender_fields(
     actor: Option<axum::Extension<Actor>>,
     Path((group, source)): Path<(String, String)>,
     Json(edits): Json<WatchedFields>,
-) -> Envelope<Empty> {
+) -> Result<Envelope<Empty>, Refusal> {
     let marking = Marking {
         group,
         source,
@@ -206,7 +206,7 @@ async fn reset_history(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Path((group, source)): Path<(String, String)>,
-) -> Envelope<Empty> {
+) -> Result<Envelope<Empty>, Refusal> {
     let marking = Marking {
         group,
         source,
@@ -243,7 +243,7 @@ pub(crate) async fn put_preset(
     actor: Option<axum::Extension<Actor>>,
     Path((group, source)): Path<(String, String)>,
     Json(picking): Json<Picking>,
-) -> Envelope<Empty> {
+) -> Result<Envelope<Empty>, Refusal> {
     let marking = Marking {
         group,
         source,
@@ -283,7 +283,7 @@ async fn mark(
     actor: Option<axum::Extension<Actor>>,
     Path((group, source)): Path<(String, String)>,
     Json(marked): Json<Marked>,
-) -> Envelope<Empty> {
+) -> Result<Envelope<Empty>, Refusal> {
     let marking = Marking {
         group,
         source,
@@ -304,7 +304,7 @@ async fn mark_sender(
         since_millis,
         was,
     }): Json<SenderMarked>,
-) -> Envelope<Empty> {
+) -> Result<Envelope<Empty>, Refusal> {
     let marking = Marking {
         group,
         source,
@@ -320,7 +320,7 @@ async fn mark_sender(
 async fn past(
     State(state): State<AppState>,
     Path((group, source)): Path<(String, String)>,
-) -> Envelope<throughput::Past> {
+) -> Result<Envelope<throughput::Past>, Refusal> {
     past_of(state, group, source, None).await
 }
 
@@ -329,7 +329,7 @@ async fn past_sender(
     State(state): State<AppState>,
     Path((group, source)): Path<(String, String)>,
     Query(sender): Query<Sender>,
-) -> Envelope<throughput::Past> {
+) -> Result<Envelope<throughput::Past>, Refusal> {
     past_of(state, group, source, Some(sender)).await
 }
 
@@ -349,7 +349,7 @@ async fn chart(
     State(state): State<AppState>,
     Path((group, source)): Path<(String, String)>,
     Query(asked): Query<ChartQuery>,
-) -> Envelope<throughput::Chart> {
+) -> Result<Envelope<throughput::Chart>, Refusal> {
     chart_of(state, group, source, None, asked).await
 }
 
@@ -360,7 +360,7 @@ async fn chart_sender(
     Path((group, source)): Path<(String, String)>,
     Query(sender): Query<Sender>,
     Query(asked): Query<ChartQuery>,
-) -> Envelope<throughput::Chart> {
+) -> Result<Envelope<throughput::Chart>, Refusal> {
     chart_of(state, group, source, Some(sender), asked).await
 }
 
@@ -370,34 +370,39 @@ async fn chart_of(
     source: String,
     sender: Option<Sender>,
     asked: ChartQuery,
-) -> Envelope<throughput::Chart> {
-    crate::leader::blocking_answer(move || {
+) -> Result<Envelope<throughput::Chart>, Refusal> {
+    crate::leader::blocking(move || {
         let Some(store) = state.registry.series() else {
-            return Envelope::ok(throughput::Chart::default());
+            return Ok(Envelope::ok(throughput::Chart::default()));
         };
         let learning = Marks::read(&state.store);
         let now_ms = now_millis();
-        throughput::chart(
+        let chart = throughput::chart(
             store,
             throughput::Subject::new(&group, &source, sender.as_ref()),
             asked.from_millis..asked.to_millis,
             now_ms,
             asked.window_millis,
             &learning,
-        )
-        .into()
+        )?;
+        Ok(Envelope::ok(chart))
     })
     .await
 }
 
-async fn past_of(state: AppState, group: String, source: String, sender: Option<Sender>) -> Envelope<throughput::Past> {
-    crate::leader::blocking_answer(move || {
+async fn past_of(
+    state: AppState,
+    group: String,
+    source: String,
+    sender: Option<Sender>,
+) -> Result<Envelope<throughput::Past>, Refusal> {
+    crate::leader::blocking(move || {
         let learning = Marks::read(&state.store);
         let Some(store) = state.registry.series() else {
-            return Envelope::ok(throughput::Past {
+            return Ok(Envelope::ok(throughput::Past {
                 preset: learning.presets_of(&group, &source).of(sender.as_ref()),
                 ..throughput::Past::default()
-            });
+            }));
         };
         let answer = || -> Result<throughput::Past, Refusal> {
             let now_ms = now_millis();
@@ -411,7 +416,7 @@ async fn past_of(state: AppState, group: String, source: String, sender: Option<
             }
             Ok(past)
         };
-        answer().into()
+        answer().map(Envelope::ok)
     })
     .await
 }

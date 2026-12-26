@@ -138,13 +138,13 @@ fn carried<'a>(
 
 /// The releases of the standards smeltr carries, each newest first, for a schema to be read from one with
 /// `ReadRequest::built_in` and `ReadRequest::release`.
-#[derive(Debug, Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 pub struct Standards {
     ecs: Vec<Release>,
     ocsf: Vec<Release>,
 }
 
-#[derive(Debug, Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 struct Release {
     version: String,
     /// Where the release is published.
@@ -198,7 +198,7 @@ pub struct ExportRequest {
 }
 
 /// A schema written in an export format.
-#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct ExportedSchema {
     document: Value,
 }

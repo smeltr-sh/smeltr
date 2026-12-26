@@ -1316,7 +1316,7 @@
     // Unreadable connections leave the form on its own first target.
     const upstream = loadedId
       ? await getConnections('pipeline', loadedId).then(
-          (res) => res.upstream,
+          (res) => (res.ok ? res.upstream : []),
           () => [],
         )
       : [];

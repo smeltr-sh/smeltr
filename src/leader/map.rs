@@ -257,7 +257,7 @@ pub struct GroupError {
 /// The fleet's map. Its envelope is not `ok` only for a problem that stopped every group from being read at all --
 /// the repository, the branch, or `shared/` itself; one group failing to compile does not clear `nodes`, it is
 /// reported in `group_errors` while every other group still draws (module doc).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Map {
     pub nodes: Vec<MapNode>,

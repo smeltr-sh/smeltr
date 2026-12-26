@@ -481,7 +481,7 @@ pub fn delete_branch(data_dir: &Path, branch: &str, at: Option<&str>) -> Result<
     let repo = repo_path(data_dir);
     if !branch_exists(&repo, branch)? {
         // `update-ref -d` is content to delete what is not there, so this is said here or not at all.
-        return Err(GitError::not_found(format!("there is no branch {branch:?}")));
+        return Err(GitError::not_found(format!("there is no branch {branch}")));
     }
     let git = open(&repo)?;
     let at = at.map(|at| resolve(&git, at)).transpose()?;
@@ -2167,7 +2167,7 @@ pub(crate) fn squash_change_from(
     }
     let repo = repo_path(data_dir);
     let Some(tip) = branch_tip(&repo, branch) else {
-        return Err(GitError::not_found(format!("there is no branch {branch:?}")));
+        return Err(GitError::not_found(format!("there is no branch {branch}")));
     };
     if expected.is_some_and(|expected| expected != tip) {
         return Err(GitError::conflict(format!(
@@ -5446,7 +5446,7 @@ mod tests {
     fn deleting_a_branch_that_is_not_there_is_refused() {
         let data = data_with_branch("delete-missing", "work");
         let err = delete_branch(&data, "never-existed", None).expect_err("there is no such branch");
-        assert!(err.to_string().contains("no branch \"never-existed\""), "{err}");
+        assert!(err.to_string().contains("no branch never-existed"), "{err}");
     }
 
     #[test]
@@ -6900,7 +6900,7 @@ mod tests {
             deploy_change(&data, "gone", &Actor::system()).unwrap_err(),
             bring_current(&data, "gone", &Actor::system(), None).unwrap_err(),
         ] {
-            assert!(err.to_string().contains("no branch \"gone\""), "{err}");
+            assert!(err.to_string().contains("no branch gone"), "{err}");
         }
     }
 

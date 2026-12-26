@@ -18,7 +18,7 @@ use crate::leader::api::route_list::{Methods, Routes, Shaped, Shapes, Types};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::store::Actor;
 use crate::leader::tree::TreeFiles;
-use crate::leader::{AppState, blocking, blocking_answer};
+use crate::leader::{AppState, blocking};
 
 use crate::leader::api::config::{Addressed, Touches, Writing, group_of, merged_file};
 use crate::leader::api::lookups::{Naming, store_lookup_file};
@@ -70,14 +70,13 @@ const MAX_ENTRIES: usize = 10_000;
 
 /// What an import answers: each object it holds and how it stands, the credentials it names, and the commit the area
 /// was read at, which the answers are sent against.
-#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Import {
     listed: Vec<Listed>,
     /// What the sources and destinations that are not the same as one here name.
     credentials: Vec<Credential>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    at: Option<String>,
+    at: String,
     /// The commit the import was saved in. Absent until it is.
     #[serde(skip_serializing_if = "Option::is_none")]
     commit: Option<String>,
@@ -137,7 +136,7 @@ async fn import(
     actor: Extension<Actor>,
     at: Addressed,
     Answered(multipart): Answered,
-) -> Envelope<Import> {
+) -> Result<Envelope<Import>, Refusal> {
     received(state, actor, at, multipart, Go::Write).await
 }
 
@@ -148,7 +147,7 @@ async fn preview_import(
     actor: Extension<Actor>,
     at: Addressed,
     multipart: Multipart,
-) -> Envelope<Import> {
+) -> Result<Envelope<Import>, Refusal> {
     received(state, actor, at, multipart, Go::List).await
 }
 
@@ -158,72 +157,58 @@ async fn received(
     at: Addressed,
     mut multipart: Multipart,
     go: Go,
-) -> Envelope<Import> {
+) -> Result<Envelope<Import>, Refusal> {
     // Opened first: the zip is unpacked beside the repository, which a first save creates.
-    let writing = match blocking(move || at.open()).await {
-        Ok(writing) => writing,
-        Err(e) => return Envelope::refused(e),
-    };
-    let unpacking = match Unpacking::new(writing.repo()) {
-        Ok(unpacking) => unpacking,
-        Err(e) => return Envelope::refused(Refusal::internal(format!("couldn't receive the export: {e}"))),
-    };
+    let writing = blocking(move || at.open()).await?;
+    let not_received = |e: std::io::Error| Refusal::internal(format!("couldn't receive the export: {e}"));
+    let unpacking = Unpacking::new(writing.repo()).map_err(not_received)?;
     let mut answers: Option<Answers> = None;
     let mut received = false;
     loop {
         let mut field = match multipart.next_field().await {
             Ok(Some(field)) => field,
             Ok(None) => break,
-            Err(e) => return Envelope::refused(Refusal::bad_request(format!("malformed upload: {e}"))),
+            Err(e) => return Err(Refusal::bad_request(format!("malformed upload: {e}"))),
         };
         match field.name() {
             Some("file") => {
-                let mut zip = match std::fs::File::create(unpacking.zip()) {
-                    Ok(zip) => zip,
-                    Err(e) => return Envelope::refused(Refusal::internal(format!("couldn't receive the export: {e}"))),
-                };
+                let mut zip = std::fs::File::create(unpacking.zip()).map_err(not_received)?;
                 // Streamed to disk as it arrives: an export holds its lookup files, which can be large.
                 loop {
                     match field.chunk().await {
                         Ok(Some(chunk)) => {
-                            if let Err(e) = tokio::task::block_in_place(|| zip.write_all(&chunk)) {
-                                let message = format!("couldn't receive the export: {e}");
-                                return Envelope::refused(Refusal::internal(message));
-                            }
+                            tokio::task::block_in_place(|| zip.write_all(&chunk)).map_err(not_received)?;
                         }
                         Ok(None) => break,
-                        Err(e) => return Envelope::refused(Refusal::bad_request(format!("couldn't read upload: {e}"))),
+                        Err(e) => return Err(Refusal::bad_request(format!("couldn't read upload: {e}"))),
                     }
                 }
                 received = true;
             }
             Some("answers") => match field.bytes().await.map(|b| serde_json::from_slice(&b)) {
                 Ok(Ok(parsed)) => answers = Some(parsed),
-                Ok(Err(e)) => return Envelope::refused(Refusal::bad_request(format!("malformed answers: {e}"))),
-                Err(e) => return Envelope::refused(Refusal::bad_request(format!("couldn't read upload: {e}"))),
+                Ok(Err(e)) => return Err(Refusal::bad_request(format!("malformed answers: {e}"))),
+                Err(e) => return Err(Refusal::bad_request(format!("couldn't read upload: {e}"))),
             },
             _ => {}
         }
     }
     if !received {
-        return Envelope::refused(Refusal::bad_request("no `file` field in this upload"));
+        return Err(Refusal::bad_request("no `file` field in this upload"));
     }
     match (go, &answers) {
         (Go::Write, None) => {
             let message = "no `answers` field in this upload: preview/imports lists what an export holds";
-            return Envelope::refused(Refusal::bad_request(message));
+            return Err(Refusal::bad_request(message));
         }
         (Go::List, Some(_)) => {
-            return Envelope::refused(Refusal::bad_request("a preview takes no `answers`: imports saves them"));
+            return Err(Refusal::bad_request("a preview takes no `answers`: imports saves them"));
         }
         _ => {}
     }
     let store = state.store.clone();
-    let imported = blocking_answer(move || {
-        let secrets = match store.list_secrets() {
-            Ok(records) => records,
-            Err(e) => return Envelope::refused(Refusal::internal(e.to_string())),
-        };
+    let imported = blocking(move || {
+        let secrets = store.list_secrets()?;
         imported(writing, &unpacking, answers, &secrets, &actor)
     })
     .await;
@@ -239,15 +224,9 @@ fn imported(
     answers: Option<Answers>,
     secrets_here: &[crate::leader::store::SecretRecord],
     author: &Actor,
-) -> Envelope<Import> {
-    let objects = match unpacking.unpack().and_then(|()| unpacking.objects()) {
-        Ok(objects) => objects,
-        Err(e) => return Envelope::refused(e),
-    };
-    let (here, in_shared) = match here(&writing, &objects) {
-        Ok(found) => found,
-        Err(e) => return Envelope::refused(e),
-    };
+) -> Result<Envelope<Import>, Refusal> {
+    let objects = unpacking.unpack().and_then(|()| unpacking.objects())?;
+    let (here, in_shared) = here(&writing, &objects)?;
     let listed = || {
         let mut listed = objects.list(&here);
         for l in &mut listed {
@@ -258,24 +237,24 @@ fn imported(
     let listing = Import {
         listed: listed(),
         credentials: objects.unlike(&here).credentials(),
-        at: Some(writing.parent.clone()),
+        at: writing.parent.clone(),
         commit: None,
     };
     let Some(answers) = answers else {
-        return Envelope::ok(listing);
+        return Ok(Envelope::ok(listing));
     };
     let still_needed = |errors: Vec<String>| {
         let errors = errors.into_iter().map(crate::leader::envelope::ApiError::new).collect();
-        Envelope::with(
+        Ok(Envelope::with(
             Import {
                 listed: listed(),
                 credentials: objects.unlike(&here).credentials(),
-                at: Some(writing.parent.clone()),
+                at: writing.parent.clone(),
                 commit: None,
             },
             StatusCode::CONFLICT,
             errors,
-        )
+        ))
     };
 
     let replaces_shared: Vec<String> = (answers.taken.iter())
@@ -331,10 +310,8 @@ fn imported(
 
     let mut staged = Vec::new();
     for table in &mut written.file.lookup_tables {
-        match stored(&writing, unpacking, table) {
-            Ok(Some(edit)) => staged.push(Ok(edit)),
-            Ok(None) => {}
-            Err(e) => return Envelope::refused(e),
+        if let Some(edit) = stored(&writing, unpacking, table)? {
+            staged.push(Ok(edit));
         }
     }
     for sample in &written.samples {
@@ -349,18 +326,15 @@ fn imported(
             config_file::test_bytes(test),
         ));
     }
-    match staged.into_iter().collect() {
-        Ok(staged) => writing.stage(staged),
-        Err(e) => return Envelope::refused(e),
-    }
+    writing.stage(staged.into_iter().collect::<Result<_, _>>()?);
     let message = match objects.root() {
         Some(root) => format!("import pipeline {root}"),
         None => "import an export".to_string(),
     };
-    let saved = writing.save(Touches::Every, &message, author, |file| upsert(file, written.file));
+    let saved = writing.save(Touches::Every, &message, author, |file| upsert(file, written.file))?;
     let commit = saved.body.commit().map(str::to_string);
     let imported = Import { commit, ..listing };
-    Envelope::with(imported, saved.status, saved.errors)
+    Ok(Envelope::with(imported, saved.status, saved.errors))
 }
 
 /// The reference a match to `record` writes: its latest version when the leader holds it, its name otherwise.
@@ -700,11 +674,11 @@ mod tests {
         zip.finish().unwrap().into_inner()
     }
 
-    fn import_into(data: &Path, zip: &[u8], answers: Option<Answers>) -> Envelope<Import> {
+    fn import_into(data: &Path, zip: &[u8], answers: Option<Answers>) -> Result<Envelope<Import>, Refusal> {
         import_to(data, "west", zip, answers)
     }
 
-    fn import_to(data: &Path, area: &str, zip: &[u8], answers: Option<Answers>) -> Envelope<Import> {
+    fn import_to(data: &Path, area: &str, zip: &[u8], answers: Option<Answers>) -> Result<Envelope<Import>, Refusal> {
         let writing = Writing::open_in(data, "work", None, area).unwrap();
         let unpacking = Unpacking::new(writing.repo()).unwrap();
         std::fs::write(unpacking.zip(), zip).unwrap();
@@ -721,7 +695,7 @@ mod tests {
     fn without_answers_an_import_lists_what_it_holds_and_writes_nothing() {
         let data = leader("listing");
         let head = git::branch_tip(&git::repo_path(&data), "work").unwrap();
-        let answer = import_into(&data, &export_zip(&[]), None);
+        let answer = import_into(&data, &export_zip(&[]), None).unwrap();
         assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.errors);
         use config_file::Standing::*;
         assert_eq!(
@@ -743,7 +717,7 @@ mod tests {
         let answers: Answers = serde_json::from_value(json!({
             "taken": [{"part": "lookupTable", "id": "sites", "keep": "renamed", "as": "sites-2"}]}))
         .unwrap();
-        let answer = import_into(&data, &export_zip(&[]), Some(answers));
+        let answer = import_into(&data, &export_zip(&[]), Some(answers)).unwrap();
         assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.errors);
         assert!(answer.body.commit.is_some());
         let reading = crate::leader::api::config::Reading::open_in(&data, "work", "west").unwrap();
@@ -791,7 +765,7 @@ mod tests {
         let answers: Answers = serde_json::from_value(json!({
             "taken": [{"part": "grokPattern", "id": "IP4", "keep": "renamed", "as": "IP\"4"}]}))
         .unwrap();
-        let answer = import_into(&data, &zip, Some(answers));
+        let answer = import_into(&data, &zip, Some(answers)).unwrap();
         assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.errors);
         let messages: Vec<&str> = answer.errors.iter().map(|e| e.message.as_str()).collect();
         assert!(
@@ -805,7 +779,7 @@ mod tests {
     #[test]
     fn a_taken_id_without_an_answer_is_asked_again() {
         let data = leader("unanswered");
-        let answer = import_into(&data, &export_zip(&[]), Some(Answers::default()));
+        let answer = import_into(&data, &export_zip(&[]), Some(Answers::default())).unwrap();
         assert_eq!(answer.status, StatusCode::CONFLICT);
         assert!(answer.body.commit.is_none() && !answer.body.listed.is_empty());
         assert_eq!(
@@ -820,13 +794,13 @@ mod tests {
         let answers: Answers = serde_json::from_value(json!({
             "taken": [{"part": "lookupTable", "id": "sites", "keep": "imported"}]}))
         .unwrap();
-        let answer = import_into(&data, &export_zip(&[]), Some(answers));
+        let answer = import_into(&data, &export_zip(&[]), Some(answers)).unwrap();
         assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.errors);
         let reading = crate::leader::api::config::Reading::open_in(&data, "work", "west").unwrap();
         let raw = reading.raw();
         let path = raw.file.lookup_tables[0].source.file().unwrap();
         assert_ne!(&**path, "lookups/848eac143ba4496d-sites.csv");
-        let again = import_into(&data, &export_zip(&[]), None);
+        let again = import_into(&data, &export_zip(&[]), None).unwrap();
         assert!(standings(&again).contains(&(Part::LookupTable, "sites".into(), config_file::Standing::Same)));
     }
 
@@ -854,14 +828,14 @@ mod tests {
             &Actor::system(),
         )
         .unwrap();
-        let listing = import_into(&data, &export_zip(&[]), None);
+        let listing = import_into(&data, &export_zip(&[]), None).unwrap();
         let audit = (listing.body.listed.iter()).find(|l| l.id == "audit").unwrap();
         assert!(audit.in_shared && audit.standing == config_file::Standing::Taken);
         let answers: Answers = serde_json::from_value(json!({"taken": [
             {"part": "pipeline", "id": "audit", "keep": "imported"},
             {"part": "lookupTable", "id": "sites", "keep": "here"}]}))
         .unwrap();
-        let answer = import_into(&data, &export_zip(&[]), Some(answers));
+        let answer = import_into(&data, &export_zip(&[]), Some(answers)).unwrap();
         assert_eq!(answer.status, StatusCode::CONFLICT);
         assert_eq!(
             answer.errors[0].message,
@@ -877,7 +851,7 @@ mod tests {
             "taken": [{"part": "lookupTable", "id": "sites", "keep": "renamed", "as": "sites-2"}],
             "leftOut": [{"part": "sample", "id": "s1"}]}))
         .unwrap();
-        let answer = import_into(&data, &export_zip(&[]), Some(answers));
+        let answer = import_into(&data, &export_zip(&[]), Some(answers)).unwrap();
         assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.errors);
         let reading = crate::leader::api::config::Reading::open_in(&data, "work", "west").unwrap();
         let file = reading.raw().file;
@@ -893,7 +867,7 @@ mod tests {
         let data = leader("broken");
         let answers: Answers =
             serde_json::from_value(json!({"leftOut": [{"part": "pipeline", "id": "common"}]})).unwrap();
-        let answer = import_to(&data, "shared", &export_zip(&[]), Some(answers));
+        let answer = import_to(&data, "shared", &export_zip(&[]), Some(answers)).unwrap();
         assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.errors);
         assert!(answer.body.commit.is_some());
         assert!(
@@ -906,7 +880,9 @@ mod tests {
     #[test]
     fn an_entry_named_outside_the_export_is_refused() {
         let data = leader("slip");
-        let answer = import_into(&data, &export_zip(&[("../escaped.json", b"{}")]), None);
+        let answer = import_into(&data, &export_zip(&[("../escaped.json", b"{}")]), None)
+            .err()
+            .unwrap();
         assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", answer.errors);
         assert!(answer.errors[0].message.contains("names a place outside the export"));
         assert!(!data.join("escaped.json").exists());
@@ -928,7 +904,7 @@ mod tests {
             files.push(("lookup-tables.json".into(), table.to_string().into_bytes()));
             let zip = zip_of(files);
             for answers in [None, Some(Answers::default())] {
-                let answer = import_into(&data, &zip, answers);
+                let answer = import_into(&data, &zip, answers).err().unwrap();
                 assert_eq!(
                     answer.status,
                     StatusCode::UNPROCESSABLE_ENTITY,

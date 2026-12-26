@@ -22574,20 +22574,10 @@
                 "schema": {
                   "properties": {
                     "commit": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
+                      "type": "string"
                     },
                     "config": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerFileConfig"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerFileConfig"
                     },
                     "errors": {
                       "items": {
@@ -22602,7 +22592,8 @@
                   "required": [
                     "ok",
                     "errors",
-                    "config"
+                    "config",
+                    "commit"
                   ],
                   "type": "object"
                 }
@@ -22616,20 +22607,10 @@
                 "schema": {
                   "properties": {
                     "commit": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
+                      "type": "string"
                     },
                     "config": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerFileConfig"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerFileConfig"
                     },
                     "errors": {
                       "items": {
@@ -22984,10 +22965,7 @@
                 "schema": {
                   "properties": {
                     "commit": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
+                      "type": "string"
                     },
                     "errors": {
                       "items": {
@@ -23009,7 +22987,8 @@
                     "ok",
                     "errors",
                     "path",
-                    "text"
+                    "text",
+                    "commit"
                   ],
                   "type": "object"
                 }
@@ -23023,10 +23002,7 @@
                 "schema": {
                   "properties": {
                     "commit": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
+                      "type": "string"
                     },
                     "errors": {
                       "items": {
@@ -23428,10 +23404,7 @@
                 "schema": {
                   "properties": {
                     "at": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
+                      "type": "string"
                     },
                     "commit": {
                       "type": [
@@ -23465,7 +23438,8 @@
                     "ok",
                     "errors",
                     "listed",
-                    "credentials"
+                    "credentials",
+                    "at"
                   ],
                   "type": "object"
                 }
@@ -23479,10 +23453,7 @@
                 "schema": {
                   "properties": {
                     "at": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
+                      "type": "string"
                     },
                     "commit": {
                       "type": [
@@ -24215,10 +24186,7 @@
                 "schema": {
                   "properties": {
                     "commit": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
+                      "type": "string"
                     },
                     "errors": {
                       "items": {
@@ -24230,15 +24198,14 @@
                       "const": true
                     },
                     "path": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
+                      "type": "string"
                     }
                   },
                   "required": [
                     "ok",
-                    "errors"
+                    "errors",
+                    "path",
+                    "commit"
                   ],
                   "type": "object"
                 }
@@ -24252,10 +24219,7 @@
                 "schema": {
                   "properties": {
                     "commit": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
+                      "type": "string"
                     },
                     "errors": {
                       "items": {
@@ -24267,10 +24231,7 @@
                       "const": false
                     },
                     "path": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -24415,7 +24376,8 @@
                     "ok",
                     "errors",
                     "rows",
-                    "exceptions"
+                    "exceptions",
+                    "at"
                   ],
                   "type": "object"
                 }
@@ -24625,10 +24587,7 @@
                 "schema": {
                   "properties": {
                     "commit": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
+                      "type": "string"
                     },
                     "errors": {
                       "items": {
@@ -24649,7 +24608,8 @@
                   "required": [
                     "ok",
                     "errors",
-                    "pipelines"
+                    "pipelines",
+                    "commit"
                   ],
                   "type": "object"
                 }
@@ -24663,10 +24623,7 @@
                 "schema": {
                   "properties": {
                     "commit": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
+                      "type": "string"
                     },
                     "errors": {
                       "items": {
@@ -24895,10 +24852,7 @@
                 "schema": {
                   "properties": {
                     "commit": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
+                      "type": "string"
                     },
                     "errors": {
                       "items": {
@@ -24923,7 +24877,8 @@
                   "required": [
                     "ok",
                     "errors",
-                    "pipeline"
+                    "pipeline",
+                    "commit"
                   ],
                   "type": "object"
                 }
@@ -24937,10 +24892,7 @@
                 "schema": {
                   "properties": {
                     "commit": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
+                      "type": "string"
                     },
                     "errors": {
                       "items": {
@@ -25932,10 +25884,7 @@
                 "schema": {
                   "properties": {
                     "at": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
+                      "type": "string"
                     },
                     "commit": {
                       "type": [
@@ -25969,7 +25918,8 @@
                     "ok",
                     "errors",
                     "listed",
-                    "credentials"
+                    "credentials",
+                    "at"
                   ],
                   "type": "object"
                 }
@@ -25983,10 +25933,7 @@
                 "schema": {
                   "properties": {
                     "at": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
+                      "type": "string"
                     },
                     "commit": {
                       "type": [
@@ -26158,7 +26105,8 @@
                     "ok",
                     "errors",
                     "rows",
-                    "exceptions"
+                    "exceptions",
+                    "at"
                   ],
                   "type": "object"
                 }
@@ -27121,10 +27069,7 @@
                 "schema": {
                   "properties": {
                     "commit": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
+                      "type": "string"
                     },
                     "errors": {
                       "items": {
@@ -27145,7 +27090,8 @@
                   "required": [
                     "ok",
                     "errors",
-                    "samples"
+                    "samples",
+                    "commit"
                   ],
                   "type": "object"
                 }
@@ -27159,10 +27105,7 @@
                 "schema": {
                   "properties": {
                     "commit": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
+                      "type": "string"
                     },
                     "errors": {
                       "items": {
@@ -27278,10 +27221,7 @@
                 "schema": {
                   "properties": {
                     "commit": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
+                      "type": "string"
                     },
                     "errors": {
                       "items": {
@@ -27295,15 +27235,14 @@
                     "records": {
                       "format": "uint",
                       "minimum": 0,
-                      "type": [
-                        "integer",
-                        "null"
-                      ]
+                      "type": "integer"
                     }
                   },
                   "required": [
                     "ok",
-                    "errors"
+                    "errors",
+                    "commit",
+                    "records"
                   ],
                   "type": "object"
                 }
@@ -27317,10 +27256,7 @@
                 "schema": {
                   "properties": {
                     "commit": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
+                      "type": "string"
                     },
                     "errors": {
                       "items": {
@@ -27334,10 +27270,7 @@
                     "records": {
                       "format": "uint",
                       "minimum": 0,
-                      "type": [
-                        "integer",
-                        "null"
-                      ]
+                      "type": "integer"
                     }
                   },
                   "required": [
@@ -27552,10 +27485,7 @@
                 "schema": {
                   "properties": {
                     "commit": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
+                      "type": "string"
                     },
                     "errors": {
                       "items": {
@@ -27579,7 +27509,8 @@
                   },
                   "required": [
                     "ok",
-                    "errors"
+                    "errors",
+                    "commit"
                   ],
                   "type": "object"
                 }
@@ -27593,10 +27524,7 @@
                 "schema": {
                   "properties": {
                     "commit": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
+                      "type": "string"
                     },
                     "errors": {
                       "items": {
@@ -30197,14 +30125,7 @@
                       "const": true
                     },
                     "test": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerTestDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerTestDto"
                     }
                   },
                   "required": [
@@ -30233,14 +30154,7 @@
                       "const": false
                     },
                     "test": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerTestDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerTestDto"
                     }
                   },
                   "required": [
@@ -30667,10 +30581,7 @@
                 "schema": {
                   "properties": {
                     "commit": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
+                      "type": "string"
                     },
                     "errors": {
                       "items": {
@@ -30691,7 +30602,8 @@
                   "required": [
                     "ok",
                     "errors",
-                    "files"
+                    "files",
+                    "commit"
                   ],
                   "type": "object"
                 }
@@ -30705,10 +30617,7 @@
                 "schema": {
                   "properties": {
                     "commit": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
+                      "type": "string"
                     },
                     "errors": {
                       "items": {
@@ -34156,10 +34065,7 @@
                     "deadlineSecs": {
                       "format": "uint64",
                       "minimum": 0,
-                      "type": [
-                        "integer",
-                        "null"
-                      ]
+                      "type": "integer"
                     },
                     "errors": {
                       "items": {
@@ -34170,32 +34076,27 @@
                     "maxBytes": {
                       "format": "uint",
                       "minimum": 0,
-                      "type": [
-                        "integer",
-                        "null"
-                      ]
+                      "type": "integer"
                     },
                     "maxMatches": {
                       "format": "uint",
                       "minimum": 0,
-                      "type": [
-                        "integer",
-                        "null"
-                      ]
+                      "type": "integer"
                     },
                     "ok": {
                       "const": true
                     },
                     "session": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
+                      "type": "string"
                     }
                   },
                   "required": [
                     "ok",
-                    "errors"
+                    "errors",
+                    "session",
+                    "maxMatches",
+                    "maxBytes",
+                    "deadlineSecs"
                   ],
                   "type": "object"
                 }
@@ -34211,10 +34112,7 @@
                     "deadlineSecs": {
                       "format": "uint64",
                       "minimum": 0,
-                      "type": [
-                        "integer",
-                        "null"
-                      ]
+                      "type": "integer"
                     },
                     "errors": {
                       "items": {
@@ -34225,27 +34123,18 @@
                     "maxBytes": {
                       "format": "uint",
                       "minimum": 0,
-                      "type": [
-                        "integer",
-                        "null"
-                      ]
+                      "type": "integer"
                     },
                     "maxMatches": {
                       "format": "uint",
                       "minimum": 0,
-                      "type": [
-                        "integer",
-                        "null"
-                      ]
+                      "type": "integer"
                     },
                     "ok": {
                       "const": false
                     },
                     "session": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -35654,14 +35543,7 @@
                 "schema": {
                   "properties": {
                     "code": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerMintedEnrollmentCode"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerMintedEnrollmentCode"
                     },
                     "errors": {
                       "items": {
@@ -35690,14 +35572,7 @@
                 "schema": {
                   "properties": {
                     "code": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerMintedEnrollmentCode"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerMintedEnrollmentCode"
                     },
                     "errors": {
                       "items": {
@@ -39835,14 +39710,7 @@
                       "const": true
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerSettingsDto"
                     }
                   },
                   "required": [
@@ -39871,14 +39739,7 @@
                       "const": false
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerSettingsDto"
                     }
                   },
                   "required": [
@@ -39992,14 +39853,7 @@
                       "const": true
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerSettingsDto"
                     }
                   },
                   "required": [
@@ -40028,14 +39882,7 @@
                       "const": false
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerSettingsDto"
                     }
                   },
                   "required": [
@@ -40084,14 +39931,7 @@
                       "const": true
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerAlertSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerAlertSettingsDto"
                     }
                   },
                   "required": [
@@ -40120,14 +39960,7 @@
                       "const": false
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerAlertSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerAlertSettingsDto"
                     }
                   },
                   "required": [
@@ -40197,14 +40030,7 @@
                       "const": true
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerAlertSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerAlertSettingsDto"
                     }
                   },
                   "required": [
@@ -40233,14 +40059,7 @@
                       "const": false
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerAlertSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerAlertSettingsDto"
                     }
                   },
                   "required": [
@@ -40339,14 +40158,7 @@
                       "const": true
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerAlertSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerAlertSettingsDto"
                     }
                   },
                   "required": [
@@ -40375,14 +40187,7 @@
                       "const": false
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerAlertSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerAlertSettingsDto"
                     }
                   },
                   "required": [
@@ -40808,14 +40613,7 @@
                       "const": true
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerRemoteSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerRemoteSettingsDto"
                     }
                   },
                   "required": [
@@ -40844,14 +40642,7 @@
                       "const": false
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerRemoteSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerRemoteSettingsDto"
                     }
                   },
                   "required": [
@@ -40936,14 +40727,7 @@
                       "const": true
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerRemoteSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerRemoteSettingsDto"
                     }
                   },
                   "required": [
@@ -40972,14 +40756,7 @@
                       "const": false
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerRemoteSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerRemoteSettingsDto"
                     }
                   },
                   "required": [
@@ -41028,14 +40805,7 @@
                       "const": true
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerRemoteSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerRemoteSettingsDto"
                     }
                   },
                   "required": [
@@ -41064,14 +40834,7 @@
                       "const": false
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerRemoteSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerRemoteSettingsDto"
                     }
                   },
                   "required": [
@@ -41129,14 +40892,7 @@
                       "type": "array"
                     },
                     "levels": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerLogLevels"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerLogLevels"
                     },
                     "ok": {
                       "const": true
@@ -41186,14 +40942,7 @@
                       "type": "array"
                     },
                     "levels": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerLogLevels"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerLogLevels"
                     },
                     "ok": {
                       "const": false
@@ -41283,14 +41032,7 @@
                       "type": "array"
                     },
                     "levels": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerLogLevels"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerLogLevels"
                     },
                     "ok": {
                       "const": true
@@ -41340,14 +41082,7 @@
                       "type": "array"
                     },
                     "levels": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerLogLevels"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerLogLevels"
                     },
                     "ok": {
                       "const": false
@@ -41405,14 +41140,7 @@
                       "const": true
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerSettingsDto2"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerSettingsDto2"
                     }
                   },
                   "required": [
@@ -41441,14 +41169,7 @@
                       "const": false
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerSettingsDto2"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerSettingsDto2"
                     }
                   },
                   "required": [
@@ -41533,14 +41254,7 @@
                       "const": true
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerSettingsDto2"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerSettingsDto2"
                     }
                   },
                   "required": [
@@ -41569,14 +41283,7 @@
                       "const": false
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerSettingsDto2"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerSettingsDto2"
                     }
                   },
                   "required": [
@@ -44141,14 +43848,7 @@
                       "const": true
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerChecking"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerChecking"
                     }
                   },
                   "required": [
@@ -44177,14 +43877,7 @@
                       "const": false
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerChecking"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerChecking"
                     }
                   },
                   "required": [
@@ -44249,14 +43942,7 @@
                       "const": true
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerChecking"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerChecking"
                     }
                   },
                   "required": [
@@ -44285,14 +43971,7 @@
                       "const": false
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerChecking"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerChecking"
                     }
                   },
                   "required": [
@@ -44341,14 +44020,7 @@
                       "const": true
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerChecking"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerChecking"
                     }
                   },
                   "required": [
@@ -44377,14 +44049,7 @@
                       "const": false
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerChecking"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerChecking"
                     }
                   },
                   "required": [
@@ -44433,14 +44098,7 @@
                       "const": true
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerWorkerSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerWorkerSettingsDto"
                     }
                   },
                   "required": [
@@ -44469,14 +44127,7 @@
                       "const": false
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerWorkerSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerWorkerSettingsDto"
                     }
                   },
                   "required": [
@@ -44543,14 +44194,7 @@
                       "const": true
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerWorkerSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerWorkerSettingsDto"
                     }
                   },
                   "required": [
@@ -44579,14 +44223,7 @@
                       "const": false
                     },
                     "settings": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/AnswerWorkerSettingsDto"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                      "$ref": "#/components/schemas/AnswerWorkerSettingsDto"
                     }
                   },
                   "required": [

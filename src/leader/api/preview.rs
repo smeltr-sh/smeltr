@@ -11,7 +11,7 @@ use crate::leader::preview::{
     Formatted, LineBreakerRequest, Preview, PreviewRequest, RoutePreview, RoutePreviewRequest, check_capture_filter,
     format_code, line_breaker_verdict, route_run, run_preview, run_route_preview, single_origin_declared_at,
 };
-use crate::leader::{AppState, api, blocking_answer};
+use crate::leader::{AppState, api, blocking};
 
 pub(crate) fn routes() -> Routes<AppState> {
     Routes::new()
@@ -157,14 +157,10 @@ async fn route_preview(
     axum::extract::Path(area): axum::extract::Path<String>,
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
     Json(body): Json<OverCapture<RoutePreviewRequest>>,
-) -> Envelope<RoutePreview> {
-    let (req, given) = match body.opened(&state, &access, &actor) {
-        Ok(opened) => opened,
-        Err(message) => return Envelope::refused(Refusal::conflict(message)),
-    };
+) -> Result<Envelope<RoutePreview>, Refusal> {
+    let (req, given) = body.opened(&state, &access, &actor).map_err(Refusal::conflict)?;
     let branch = q.name().to_string();
-    blocking_answer(move || route_preview_on(&crate::startup_config::leader_data_dir(), &branch, &area, req, given))
-        .await
+    blocking(move || route_preview_on(&crate::startup_config::leader_data_dir(), &branch, &area, req, given)).await
 }
 
 /// The route preview of `req.config` on `branch`, over `given` or else its sample read from that branch. A group's
@@ -177,33 +173,27 @@ fn route_preview_on(
     scope: &str,
     mut req: RoutePreviewRequest,
     given: Option<config_file::SampleDto>,
-) -> Envelope<RoutePreview> {
-    let reading = match api::config::Reading::open_in(data_dir, branch, scope) {
-        Ok(reading) => reading,
-        Err(e) => return Envelope::refused(e),
-    };
+) -> Result<Envelope<RoutePreview>, Refusal> {
+    let reading = api::config::Reading::open_in(data_dir, branch, scope)?;
     // A test is compared only over its own sample: over another, its rows are other rows.
     let locked = (req.test.as_deref())
         .filter(|_| given.is_none())
         .and_then(|id| config_file::read_test(&mut reading.files(), id).ok().flatten())
         .filter(|test| Some(&test.sample) == req.sample.as_ref() && test.pipeline.is_none());
-    match sample_to_run(&reading, given, req.sample.as_deref()) {
-        Ok(Some(mut sample)) => {
+    match sample_to_run(&reading, given, req.sample.as_deref())? {
+        Some(mut sample) => {
             sample.source = sample.source.or(req.source.clone());
             let rows_in = sample.table.rows.len();
             let declared_at = as_it_runs(&mut req.config, &reading);
-            let mut answer = run_route_preview(&req.config, sample, declared_at);
-            if answer.succeeded()
-                && let Some(test) = locked
-            {
+            let mut answer = run_route_preview(&req.config, sample, declared_at)?;
+            if let Some(test) = locked {
                 answer.body.verdict = route_run(&answer)
                     .ok()
                     .map(|run| config_file::compare(&test, rows_in, &run));
             }
-            answer
+            Ok(answer)
         }
-        Ok(None) => Envelope::refused(Refusal::invalid("name a sample or a held capture to route")),
-        Err(refusal) => Envelope::refused(refusal),
+        None => Err(Refusal::invalid("name a sample or a held capture to route")),
     }
 }
 
@@ -223,9 +213,9 @@ async fn capture_filter(
     axum::extract::Path(area): axum::extract::Path<String>,
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
     Json(mut req): Json<CaptureFilterRequest>,
-) -> Envelope<CaptureFilterCheck> {
+) -> Result<Envelope<CaptureFilterCheck>, Refusal> {
     let branch = q.name().to_string();
-    blocking_answer(move || {
+    blocking(move || {
         as_it_runs_on(
             &crate::startup_config::leader_data_dir(),
             &branch,
@@ -233,7 +223,7 @@ async fn capture_filter(
             &mut req.config,
         )
         .and_then(|(_, declared_at)| check_capture_filter(&req, &declared_at))
-        .into()
+        .map(Envelope::ok)
     })
     .await
 }
@@ -259,14 +249,11 @@ async fn completions(
     axum::extract::Path(area): axum::extract::Path<String>,
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
     Json(body): Json<OverCapture<CompletionsRequest>>,
-) -> Envelope<Completions> {
-    let (req, given) = match body.opened(&state, &access, &actor) {
-        Ok(opened) => opened,
-        Err(message) => return Envelope::refused(Refusal::conflict(message)),
-    };
+) -> Result<Envelope<Completions>, Refusal> {
+    let (req, given) = body.opened(&state, &access, &actor).map_err(Refusal::conflict)?;
     let branch = q.name().to_string();
     let data_dir = crate::startup_config::leader_data_dir();
-    blocking_answer(move || completions_on(&data_dir, &branch, &area, req, given).into()).await
+    blocking(move || completions_on(&data_dir, &branch, &area, req, given).map(Envelope::ok)).await
 }
 
 /// The completions `req` asks for, over its config on `branch` and the columns of `given`, or of its sample if there is
@@ -326,7 +313,7 @@ async fn format(Json(req): Json<FormatRequest>) -> Envelope<Formatted> {
 }
 
 /// Whether a save would take a line breaker, asked as it is typed: the save's own check, with no bundle around it.
-async fn line_breaker(Json(req): Json<LineBreakerRequest>) -> Envelope {
+async fn line_breaker(Json(req): Json<LineBreakerRequest>) -> Result<Envelope, Refusal> {
     line_breaker_verdict(req)
 }
 
@@ -367,14 +354,14 @@ async fn preview(
     axum::extract::Path(area): axum::extract::Path<String>,
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
     Json(body): Json<OverCapture<PreviewRequest>>,
-) -> Envelope<Preview> {
+) -> Result<Envelope<Preview>, Refusal> {
     let (req, given) = match body.opened(&state, &access, &actor) {
         Ok(opened) => opened,
-        Err(message) => return Preview::failed("sample", vec![ApiError::new(message)], vec![]),
+        Err(message) => return Ok(Preview::failed("sample", vec![ApiError::new(message)], vec![])),
     };
     // Reading the branch reads the repository from disk, so it goes off the async executor.
     let branch = q.name().to_string();
-    blocking_answer(move || preview_on(&crate::startup_config::leader_data_dir(), &branch, &area, req, given)).await
+    blocking(move || preview_on(&crate::startup_config::leader_data_dir(), &branch, &area, req, given)).await
 }
 
 /// A preview of what the editor is looking at on `branch`: its sample and any lookup path in it resolve the same way
@@ -388,11 +375,8 @@ fn preview_on(
     scope: &str,
     mut req: PreviewRequest,
     given: Option<config_file::SampleDto>,
-) -> Envelope<Preview> {
-    let reading = match api::config::Reading::open_in(data_dir, branch, scope) {
-        Ok(reading) => reading,
-        Err(e) => return Envelope::refused(e),
-    };
+) -> Result<Envelope<Preview>, Refusal> {
+    let reading = api::config::Reading::open_in(data_dir, branch, scope)?;
     // A test is compared only over its own sample: over another, its rows are other rows.
     req.locked = (req.test.as_deref())
         .filter(|_| given.is_none())
@@ -401,14 +385,14 @@ fn preview_on(
     // An editor with no sample chosen yet previews over none.
     let sample =
         sample_to_run(&reading, given, req.sample.as_deref()).map(|sample| sample.map(|s| s.table).unwrap_or_default());
-    match sample {
+    Ok(match sample {
         Ok(table) => {
             with_branch_schemas(&mut req.config, &reading);
             let declared_at = merge_shared_into(&mut req, &reading);
             run_preview(req, declared_at, &table)
         }
         Err(refusal) => Preview::failed("sample", vec![ApiError::new(refusal.message())], vec![]),
-    }
+    })
 }
 
 /// A schema imported by a pipeline: `pipeline` of `config` run over the records of `text`, an uploaded file, on
@@ -433,13 +417,11 @@ async fn import_schema(
     axum::extract::Path(area): axum::extract::Path<String>,
     axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
     Json(req): Json<ImportRequest>,
-) -> Envelope<crate::leader::schema_catalog::ReadSchema> {
+) -> Result<Envelope<crate::leader::schema_catalog::ReadSchema>, Refusal> {
     let branch = q.name().to_string();
-    blocking_answer(move || {
-        let records = match crate::leader::schema_catalog::records_of(&req.text, req.line_breaker.as_deref()) {
-            Ok(records) => records,
-            Err(message) => return Envelope::refused(Refusal::invalid(message)),
-        };
+    blocking(move || {
+        let records = crate::leader::schema_catalog::records_of(&req.text, req.line_breaker.as_deref())
+            .map_err(Refusal::invalid)?;
         let preview = preview_on(
             &crate::startup_config::leader_data_dir(),
             &branch,
@@ -464,13 +446,13 @@ async fn import_schema(
                 table: crate::heartbeat::CaptureBatch::pasted(records),
                 unknown: NoUnknownKeys {},
             }),
-        );
+        )?;
         if !preview.succeeded() {
-            return Envelope::refused(Refusal::all(preview.status, preview.errors));
+            return Err(Refusal::all(preview.status, preview.errors));
         }
         crate::leader::schema_catalog::from_rows(&req.id, &req.title, &preview.body.rows)
+            .map(Envelope::ok)
             .map_err(Refusal::invalid)
-            .into()
     })
     .await
 }
@@ -1145,9 +1127,8 @@ mod tests {
             line_breaker_verdict(LineBreakerRequest {
                 pattern: pattern.to_string(),
             })
-            .errors
-            .pop()
-            .map(|e| e.message)
+            .err()
+            .map(|refused| refused.message())
         };
         assert_eq!(verdict(r"([\r\n]+)\d{4}-"), None);
         assert!(
@@ -1340,7 +1321,8 @@ mod tests {
                 locked: None,
             },
             None,
-        );
+        )
+        .unwrap();
 
         assert!(
             response.succeeded(),
@@ -1360,26 +1342,29 @@ mod tests {
         );
 
         // A group with no pipeline of its own does not preview one of shared's.
-        let response = super::preview_on(
-            &data,
-            "work",
-            "west",
-            super::PreviewRequest {
-                config: serde_json::to_string(&empty_file()).unwrap(),
-                pipeline: None,
-                sample: Some(sample.id.clone()),
-                show_internal: false,
-                filter: None,
-                attribution: false,
-                stops_early: false,
-                as_sample: None,
-                dictionary: false,
-                test: None,
-                locked: None,
-            },
-            None,
+        assert!(
+            !super::preview_on(
+                &data,
+                "work",
+                "west",
+                super::PreviewRequest {
+                    config: serde_json::to_string(&empty_file()).unwrap(),
+                    pipeline: None,
+                    sample: Some(sample.id.clone()),
+                    show_internal: false,
+                    filter: None,
+                    attribution: false,
+                    stops_early: false,
+                    as_sample: None,
+                    dictionary: false,
+                    test: None,
+                    locked: None,
+                },
+                None,
+            )
+            .unwrap()
+            .succeeded()
         );
-        assert!(!response.succeeded(), "{} rows", response.rows.len());
         std::fs::remove_dir_all(&data).ok();
     }
 
@@ -1529,7 +1514,8 @@ mod tests {
                 locked: None,
             },
             None,
-        );
+        )
+        .unwrap();
 
         assert!(
             response.succeeded(),
@@ -1581,7 +1567,8 @@ mod tests {
                 test: None,
             },
             None,
-        );
+        )
+        .unwrap();
 
         assert!(
             response.succeeded(),
@@ -1615,30 +1602,27 @@ mod tests {
             id: "c1".to_string(),
             ..sample.clone()
         };
-        let captured = super::route_preview_on(&data, "work", "west", request(None), Some(held.clone()));
+        let captured = super::route_preview_on(&data, "work", "west", request(None), Some(held.clone())).unwrap();
         assert_eq!(captured.route_ids, vec!["audit-orders"]);
         assert_eq!(captured.rows[0].through.len(), 1, "the held capture was routed");
-        let neither = super::route_preview_on(&data, "work", "west", request(None), None);
-        assert!(!neither.succeeded());
-
+        assert!(super::route_preview_on(&data, "work", "west", request(None), None).is_err());
         // Records that name no source, as a capture at a destination holds, route from the source the request names;
         // records that name one keep it.
         let sourceless = config_file::SampleDto {
             source: None,
             ..held.clone()
         };
-        let unnamed = super::route_preview_on(&data, "work", "west", request(None), Some(sourceless.clone()));
         assert!(
-            !unnamed.succeeded(),
+            super::route_preview_on(&data, "work", "west", request(None), Some(sourceless.clone())).is_err(),
             "with no source anywhere, routing has nothing to select on"
         );
-        let named = super::route_preview_on(&data, "work", "west", request(Some("orders")), Some(sourceless));
+        let named = super::route_preview_on(&data, "work", "west", request(Some("orders")), Some(sourceless)).unwrap();
         assert_eq!(
             named.rows[0].through.len(),
             1,
             "routed from the source the request names"
         );
-        let kept = super::route_preview_on(&data, "work", "west", request(Some("elsewhere")), Some(held));
+        let kept = super::route_preview_on(&data, "work", "west", request(Some("elsewhere")), Some(held)).unwrap();
         assert_eq!(kept.rows[0].through.len(), 1, "the sample's own source wins");
         std::fs::remove_dir_all(&data).ok();
     }
@@ -1680,7 +1664,7 @@ mod tests {
         let at = config_file::BundleAt::Dir(std::path::PathBuf::from("."));
         let declared_at = super::single_origin_declared_at(config, &at);
 
-        let response = super::run_route_preview(config, sample, declared_at);
+        let response = super::run_route_preview(config, sample, declared_at).unwrap();
 
         assert!(
             response.succeeded(),

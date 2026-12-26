@@ -1141,7 +1141,7 @@ export class DemoLeader {
     if (name === 'main')
       return refused(422, [bareError('main is what deploys move and is not deleted')]);
     if (!this.state.branches[name]) {
-      return refused(404, [bareError(`there is no branch ${JSON.stringify(name)}`)]);
+      return refused(404, [bareError(`there is no branch ${name}`)]);
     }
     delete this.state.branches[name];
     this.save();
@@ -1163,7 +1163,7 @@ export class DemoLeader {
   ): { branch: Branch; change: Change } | { refusal: Answer } {
     const branch = name === 'main' ? undefined : this.state.branches[name];
     const q = JSON.stringify(name);
-    if (!branch) return { refusal: refused(404, [bareError(`there is no branch ${q}`)]) };
+    if (!branch) return { refusal: refused(404, [bareError(`there is no branch ${name}`)]) };
     if (!branch.change) {
       return { refusal: refused(409, [bareError(`${q} was never opened for review`)]) };
     }
@@ -1190,7 +1190,7 @@ export class DemoLeader {
   private open(name: string, req: { title?: string; description?: string }): Answer {
     const branch = name === 'main' ? undefined : this.state.branches[name];
     const q = JSON.stringify(name);
-    if (!branch) return refused(404, [bareError(`there is no branch ${q}`)]);
+    if (!branch) return refused(404, [bareError(`there is no branch ${name}`)]);
     if (branch.commits === 0) {
       return refused(409, [bareError(`${q} has no changes yet; save some work first`)]);
     }
@@ -1389,7 +1389,7 @@ export class DemoLeader {
    * alone. The service writes both sides as the leader stores them. */
   private diff(name: string, path: string | null): Promise<Answer> | Answer {
     const branch = name === 'main' ? undefined : this.state.branches[name];
-    if (!branch) return refused(404, [bareError(`there is no branch ${JSON.stringify(name)}`)]);
+    if (!branch) return refused(404, [bareError(`there is no branch ${name}`)]);
     return this.ask('/diff', {
       base: scopesOf(this.state.branches.main),
       branch: scopesOf(branch),

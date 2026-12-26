@@ -60,9 +60,9 @@ pub(crate) struct MintRequest {
     lifetime_hours: Option<i64>,
 }
 
-#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct Minted {
-    code: Option<MintedEnrollmentCode>,
+    code: MintedEnrollmentCode,
 }
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
@@ -88,18 +88,18 @@ async fn mint(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Json(request): Json<MintRequest>,
-) -> Envelope<Minted> {
+) -> Result<Envelope<Minted>, Refusal> {
     let actor = actor.map(|a| a.0).unwrap_or_else(Actor::system);
     let kind = request.kind.unwrap_or(WorkerKind::Permanent);
     let (max_uses, lifetime_hours) = match kind {
         WorkerKind::Permanent => {
             let max_uses = request.max_uses.unwrap_or(DEFAULT_USES);
             if max_uses < 1 {
-                return Envelope::refused(Refusal::invalid("an enrollment code brings in at least one worker."));
+                return Err(Refusal::invalid("an enrollment code brings in at least one worker."));
             }
             let lifetime_hours = request.lifetime_hours.unwrap_or(DEFAULT_LIFETIME_HOURS);
             if lifetime_hours < 1 {
-                return Envelope::refused(Refusal::invalid("an enrollment code lasts at least an hour."));
+                return Err(Refusal::invalid("an enrollment code lasts at least an hour."));
             }
             (Some(max_uses), Some(lifetime_hours))
         }
@@ -107,7 +107,7 @@ async fn mint(
         // night with nobody watching. Refused rather than ignored, so nobody believes they bounded one.
         WorkerKind::Ephemeral => {
             if request.max_uses.is_some() || request.lifetime_hours.is_some() {
-                return Envelope::refused(Refusal::invalid(
+                return Err(Refusal::invalid(
                     "an ephemeral enrollment code has no cap and no expiry: it brings in workers until it is withdrawn.",
                 ));
             }
@@ -119,14 +119,12 @@ async fn mint(
     // command, spends a use, and buys a credential -- and then every deployment is refused for a name chosen
     // minutes earlier and long forgotten. Empty is the worker naming its own.
     if !request.group_id.is_empty() {
-        if let Err(e) = crate::config_file::group_subtree(&request.group_id) {
-            return Envelope::refused(Refusal::invalid(e));
-        }
+        crate::config_file::group_subtree(&request.group_id).map_err(Refusal::invalid)?;
         // Syntax alone would also accept a group only proposed on a branch, or deleted from `main` since. A worker
         // taking this enrollment code can name no group but the one baked into its command, so one `main` does not yet
         // or no longer serve is exactly the credential no deployment will ever answer for.
         if !crate::leader::deployed_groups(&state.data_dir).contains(&request.group_id) {
-            return Envelope::refused(Refusal::invalid(format!(
+            return Err(Refusal::invalid(format!(
                 "{:?} is not a deployed worker group. Deploy it, or mint without naming one.",
                 request.group_id
             )));
@@ -140,19 +138,16 @@ async fn mint(
     // ends of it.
     match tls::rotation(&tls::dir_of(&state.data_dir)) {
         Ok(Some(_)) => {
-            return Envelope::refused(Refusal::conflict(
+            return Err(Refusal::conflict(
                 "this leader is rotating its certificate authority, and an enrollment code minted now would name a \
                  root it is about to stop serving. Cut the rotation over, or abandon it, and mint again.",
             ));
         }
         Ok(None) => {}
-        Err(e) => return Envelope::refused(Refusal::internal(e)),
+        Err(e) => return Err(Refusal::internal(e)),
     }
 
-    let (authority, authority_expires) = match authority_of(&state) {
-        Ok(answered) => answered,
-        Err(e) => return Envelope::refused(Refusal::internal(e)),
-    };
+    let (authority, authority_expires) = authority_of(&state).map_err(Refusal::internal)?;
 
     let secret = auth::generate_secret();
     // Named independently of what it holds. An id derived from the secret's hash would be a public prefix of it,
@@ -165,7 +160,7 @@ async fn mint(
     let lasts_until = lifetime_hours.map(|hours| now_ms.saturating_add(hours.saturating_mul(60 * 60 * 1000)));
     let expires_at = match authority_expires {
         Some(root_expires) if root_expires <= now_ms => {
-            return Envelope::refused(Refusal::conflict(
+            return Err(Refusal::conflict(
                 "this leader's certificate authority has expired, so an enrollment code minted now would pin a worker \
                  to a certificate it will refuse. Replace the authority first.",
             ));
@@ -189,13 +184,10 @@ async fn mint(
     };
 
     let event = crate::leader::accounts::event_for(&actor, "enrollment-code-minted", &id, "ok");
-    let written = run_store(state.store, move |s| s.create_enrollment_code_recorded(&record, &event)).await;
-    if let Err(e) = written {
-        return Envelope::refused(e);
-    }
+    run_store(state.store, move |s| s.create_enrollment_code_recorded(&record, &event)).await?;
 
-    Envelope::ok(Minted {
-        code: Some(MintedEnrollmentCode {
+    Ok(Envelope::ok(Minted {
+        code: MintedEnrollmentCode {
             id,
             value: EnrollmentCode {
                 authority,
@@ -206,8 +198,8 @@ async fn mint(
             kind: kind.as_str(),
             expires_at_millis: expires_at,
             max_uses,
-        }),
-    })
+        },
+    }))
 }
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
@@ -233,16 +225,18 @@ struct EnrollmentCodeDto {
 /// What `GET /api/enrollment-codes` answers with, carrying `ok` like every other listing. An empty list and a leader
 /// that cannot read its enrollment code table are different answers, and a page handed a bare array cannot tell them
 /// apart.
-#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct EnrollmentCodes {
     codes: Vec<EnrollmentCodeDto>,
 }
 
 /// `GET /api/enrollment-codes`: what is outstanding, and what brought a worker in.
-async fn list(State(state): State<AppState>) -> Envelope<EnrollmentCodes> {
+async fn list(State(state): State<AppState>) -> Result<Envelope<EnrollmentCodes>, Refusal> {
     let presenting = Presenting::read(&tls::dir_of(&state.data_dir));
     let now_ms = now_millis();
-    let listed = match run_store(state.store, move |s| {
+    // An empty list reads as "nothing outstanding", which is the one answer a leader that cannot read its own enrollment
+    // code table must not give.
+    let listed = run_store(state.store, move |s| {
         let codes = s.list_enrollment_codes(now_ms)?;
         // Resolved here rather than on the page: the page has no roster, and an account id names nobody.
         let mut named = Vec::with_capacity(codes.len());
@@ -254,21 +248,13 @@ async fn list(State(state): State<AppState>) -> Envelope<EnrollmentCodes> {
         }
         Ok(named)
     })
-    .await
-    {
-        Ok(listed) => listed,
-        // An empty list reads as "nothing outstanding", which is the one answer a leader that cannot read its own
-        // enrollment code table must not give.
-        Err(e) => {
-            return Envelope::refused(e);
-        }
-    };
-    Envelope::ok(EnrollmentCodes {
+    .await?;
+    Ok(Envelope::ok(EnrollmentCodes {
         codes: listed
             .into_iter()
             .map(|(code, minted_by)| dto(code, minted_by, &presenting))
             .collect(),
-    })
+    }))
 }
 
 fn dto(code: EnrollmentCodeRecord, minted_by: String, presenting: &Presenting) -> EnrollmentCodeDto {
@@ -297,16 +283,15 @@ async fn withdraw(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Path(id): Path<String>,
-) -> Envelope {
+) -> Result<Envelope, Refusal> {
     let actor = actor.map(|a| a.0).unwrap_or_else(Actor::system);
     let event = crate::leader::accounts::event_for(&actor, "enrollment-code-withdrawn", &id, "ok");
     // One transaction, like minting: an enrollment code that is gone with nobody recorded as having withdrawn it is the
     // same hole in the audit read from the other end.
     let result = run_store(state.store, move |s| s.withdraw_enrollment_code_recorded(&id, &event)).await;
-    match result {
-        Ok(true) => Envelope::done(),
-        Ok(false) => Envelope::refused(Refusal::not_found("that enrollment code is already gone")),
-        Err(e) => Envelope::refused(e),
+    match result? {
+        true => Ok(Envelope::done()),
+        false => Err(Refusal::not_found("that enrollment code is already gone")),
     }
 }
 

@@ -288,7 +288,7 @@ pub struct FormatRequest {
 }
 
 /// The code laid out in the style (`expr::pretty`), or null where it does not parse yet.
-#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct Formatted {
     pub code: Option<String>,
 }
@@ -377,7 +377,7 @@ pub struct RoutePreviewRequest {
     pub test: Option<String>,
 }
 
-#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct RoutePreview {
     /// The pipeline each route dispatches to, by route index. A `RouteConfig` has no name of its own, and what a
     /// reader needs of a matched route is where it sent the row.
@@ -485,9 +485,9 @@ pub fn run_route_preview(
     config: &str,
     sample: config_file::SampleDto,
     declared_at: config_file::DeclaredAt,
-) -> Envelope<RoutePreview> {
+) -> Result<Envelope<RoutePreview>, Refusal> {
     let Some(source_name) = sample.source.clone() else {
-        return Envelope::refused(Refusal::invalid(
+        return Err(Refusal::invalid(
             "these records do not say which source they stand for, and routing selects on a source -- \
              send the source they stand for in `source` to route them",
         ));
@@ -495,10 +495,10 @@ pub fn run_route_preview(
 
     let system = match config_file::load_str_at(config, &declared_at) {
         Ok(system) => system,
-        Err(e) => return Envelope::refused(Refusal::invalid(e.to_string())),
+        Err(e) => return Err(Refusal::invalid(e.to_string())),
     };
     let Some(source) = system.topology.sources.iter().find(|s| s.name == source_name) else {
-        return Envelope::refused(Refusal::invalid(format!(
+        return Err(Refusal::invalid(format!(
             "this sample stands for source {source_name:?}, which this config does not declare"
         )));
     };
@@ -506,7 +506,7 @@ pub fn run_route_preview(
     let compiled = match system.compile_topology() {
         Ok(compiled) => compiled,
         Err(errs) => {
-            return Envelope::refused(Refusal::all(
+            return Err(Refusal::all(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 errs.into_iter()
                     .map(|e| ApiError::from_validation(&system.to_validation_error(e)))
@@ -518,10 +518,8 @@ pub fn run_route_preview(
 
     // A sample's byte records hold their text already decoded, so nothing decodes. A record with no coordinates gets
     // the empty ones a pasted record has; the source's own `SourceMeta` decides whether a route may read them at all.
-    let SampleRead { records, texts } = match read_sample(&compiled.meta_for(source.id), &sample.table) {
-        Ok(read) => read,
-        Err(e) => return Envelope::refused(Refusal::invalid(e)),
-    };
+    let SampleRead { records, texts } =
+        read_sample(&compiled.meta_for(source.id), &sample.table).map_err(Refusal::invalid)?;
 
     let previewed = crate::runtime::preview::preview_routes_at(
         &compiled,
@@ -544,7 +542,7 @@ pub fn run_route_preview(
             .map(|p| p.name.clone())
             .unwrap_or_else(|| format!("pipeline {id}"))
     };
-    Envelope::ok(RoutePreview {
+    Ok(Envelope::ok(RoutePreview {
         route_pipelines: compiled.routes.iter().map(|r| pipeline_name(r.pipeline)).collect(),
         route_pipeline_ids: compiled
             .routes
@@ -591,15 +589,15 @@ pub fn run_route_preview(
             })
             .collect(),
         verdict: None,
-    })
+    }))
 }
 
 /// Not `ok` when a save would refuse the pattern, with why, word for word as the save says it.
-pub fn line_breaker_verdict(req: LineBreakerRequest) -> Envelope {
+pub fn line_breaker_verdict(req: LineBreakerRequest) -> Result<Envelope, Refusal> {
     let refusal = config_file::line_breaker_refusal("this line breaker", &req.pattern);
     match refusal {
-        Some(refusal) => Envelope::refused(Refusal::invalid(refusal)),
-        None => Envelope::done(),
+        Some(refusal) => Err(Refusal::invalid(refusal)),
+        None => Ok(Envelope::done()),
     }
 }
 
@@ -1642,11 +1640,8 @@ pub fn run_route_actual(
     declared_at: config_file::DeclaredAt,
     sample: config_file::SampleDto,
 ) -> Result<config_file::Run, String> {
-    let resp = run_route_preview(config, sample, declared_at);
-    if let Some(why) = resp.why_failed() {
-        return Err(why);
-    }
-    route_run(&resp)
+    let previewed = run_route_preview(config, sample, declared_at).map_err(|refusal| refusal.message())?;
+    route_run(&previewed)
 }
 
 /// What a route preview made, as an end-to-end test compares it: per record, per route that carried it, per document,

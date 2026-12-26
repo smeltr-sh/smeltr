@@ -31,7 +31,7 @@ use crate::leader::api::route_list::{Methods, Routes, Shaped, Shapes, Types};
 use crate::leader::envelope::{ApiError, Envelope, Refusal};
 use crate::leader::store::Actor;
 use crate::leader::tree::TreeFiles;
-use crate::leader::{AppState, blocking, blocking_answer, git};
+use crate::leader::{AppState, blocking, git};
 use crate::startup_config::leader_data_dir;
 use crate::topology::TopologyConfig;
 
@@ -235,9 +235,7 @@ impl<S: Send + Sync> FromRequestParts<S> for Addressed {
             .find(|(name, _)| *name == "area")
             .map(|(_, area)| area.to_string());
         // A route under `/api/areas/{area}` always has one; its absence is the router's mistake, not the caller's.
-        let area = area.ok_or_else(|| {
-            Envelope::<Save>::refused(Refusal::internal("Route is missing an area parameter")).into_response()
-        })?;
+        let area = area.ok_or_else(|| Refusal::internal("Route is missing an area parameter").into_response())?;
         let Query(q) = Query::<BranchQuery>::from_request_parts(parts, state)
             .await
             .map_err(IntoResponse::into_response)?;
@@ -270,8 +268,8 @@ impl Addressed {
         touches: Touches,
         message: String,
         mutate: impl FnOnce(&mut FileConfig) + Send + 'static,
-    ) -> Envelope<Save> {
-        blocking_answer(move || {
+    ) -> Result<Envelope<Save>, Refusal> {
+        blocking(move || {
             self.open()
                 .map_or_else(Save::refused, |writing| writing.save(touches, &message, &actor, mutate))
         })
@@ -605,11 +603,10 @@ impl Writing {
             &edits,
             message,
             author,
-        ) {
-            Ok(git::Committed::At(commit)) => Ok(commit),
-            Ok(git::Committed::Unchanged) => Ok(self.parent.clone()),
-            Ok(git::Committed::Moved(now)) => Err(moved_since_you_loaded_it(&self.parent, now.as_deref())),
-            Err(e) => Err(e.into()),
+        )? {
+            git::Committed::At(commit) => Ok(commit),
+            git::Committed::Unchanged => Ok(self.parent.clone()),
+            git::Committed::Moved(now) => Err(moved_since_you_loaded_it(&self.parent, now.as_deref())),
         }
     }
 
@@ -646,11 +643,10 @@ impl Writing {
             &[edit],
             message,
             author,
-        ) {
-            Ok(git::Committed::At(commit)) => Ok(commit),
-            Ok(git::Committed::Unchanged) => Ok(self.parent.clone()),
-            Ok(git::Committed::Moved(now)) => Err(moved_since_you_loaded_it(&self.parent, now.as_deref())),
-            Err(e) => Err(e.into()),
+        )? {
+            git::Committed::At(commit) => Ok(commit),
+            git::Committed::Unchanged => Ok(self.parent.clone()),
+            git::Committed::Moved(now) => Err(moved_since_you_loaded_it(&self.parent, now.as_deref())),
         }
     }
 }
@@ -733,7 +729,7 @@ pub fn startup_validate(reading: &Reading) {
 }
 
 /// What a save answers with.
-#[derive(Debug, Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct Save {
     /// The commit this save produced, so the editor can send it as its base on the next one.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -749,28 +745,32 @@ impl Save {
         self.commit.as_deref()
     }
 
-    pub(crate) fn done(commit: String) -> Envelope<Save> {
-        Save::done_with(commit, Vec::new())
-    }
-
-    /// A save that was written, with the problems it added to the bundles it reaches, which the author sees as
-    /// warnings.
-    pub(crate) fn done_with(commit: String, added: Vec<config_file::ValidationError>) -> Envelope<Save> {
-        let save = Save {
-            commit: Some(commit),
-            conflict: None,
+    /// The answer for a commit that was tried. `added` are the problems it added to the bundles it reaches, which the
+    /// author sees as warnings.
+    pub(crate) fn answer(
+        written: Result<String, NotWritten>,
+        added: &[config_file::ValidationError],
+    ) -> Result<Envelope<Save>, Refusal> {
+        let commit = match written {
+            Ok(commit) => Some(commit),
+            Err(e) => return Save::refused(e),
         };
-        Envelope::with(
-            save,
-            StatusCode::OK,
-            added.iter().map(ApiError::from_validation).collect(),
-        )
+        let save = Save { commit, conflict: None };
+        let warnings = added.iter().map(ApiError::from_validation).collect();
+        Ok(Envelope::with(save, StatusCode::OK, warnings))
     }
 
-    /// A save that was not written, with the two commits when the branch moving is why.
-    pub(crate) fn refused(not_written: NotWritten) -> Envelope<Save> {
+    /// The answer for a save that was not written: the refusal or, when the branch has moved, a body with the two
+    /// commits.
+    pub(crate) fn refused(not_written: NotWritten) -> Result<Envelope<Save>, Refusal> {
         let NotWritten { refusal, conflict } = not_written;
-        Envelope::with(Save { commit: None, conflict }, refusal.status, refusal.errors)
+        match conflict {
+            None => Err(refusal),
+            Some(_) => {
+                let save = Save { commit: None, conflict };
+                Ok(Envelope::with(save, refusal.status, refusal.errors))
+            }
+        }
     }
 }
 
@@ -1195,25 +1195,16 @@ impl Writing {
         message: &str,
         author: &Actor,
         mutate: impl FnOnce(&mut FileConfig),
-    ) -> Envelope<Save> {
+    ) -> Result<Envelope<Save>, Refusal> {
         let old = self.read();
 
         let mut file = old.file.clone();
         mutate(&mut file);
 
-        let mut edits = match self.edits(&file, &old, touches) {
-            Ok(edits) => edits,
-            Err(e) => return Envelope::refused(e),
-        };
+        let mut edits = self.edits(&file, &old, touches)?;
         edits.extend(self.staged.iter().cloned());
-        let added = match added_errors(self, &self.in_repo(edits.clone())) {
-            Ok(added) => added,
-            Err(e) => return Envelope::refused(e),
-        };
-        match self.commit(edits, message, author) {
-            Ok(commit) => Save::done_with(commit, added),
-            Err(e) => Save::refused(e),
-        }
+        let added = added_errors(self, &self.in_repo(edits.clone()))?;
+        Save::answer(self.commit(edits, message, author), &added)
     }
 
     /// Refused when the branch moved between the two reads, of this area and of the area `to`.
@@ -1236,10 +1227,9 @@ impl Writing {
         &mut self,
         to: &mut Writing,
         written: config_file::Objects,
-    ) -> Result<(Vec<git::FileEdit>, Vec<config_file::ValidationError>), Envelope<Save>> {
+    ) -> Result<(Vec<git::FileEdit>, Vec<config_file::ValidationError>), Refusal> {
         use config_file::Part;
         let going = written.ids();
-        let refused = |e: Refusal| Envelope::refused(e);
         let (old_from, old_to) = (self.read(), to.read());
         let mut from = old_from.file.clone();
         config_file::retain_file(&mut from, &|part, id| !going.contains(&(part, id.to_string())));
@@ -1256,16 +1246,15 @@ impl Writing {
                     content: Some(content),
                 }),
                 Ok(None) => {}
-                Err(e) => return Err(refused(Refusal::internal(e.to_string()))),
+                Err(e) => return Err(Refusal::internal(e.to_string())),
             }
         }
 
-        let mut from_edits = self.edits(&from, &old_from, Touches::Every).map_err(refused)?;
-        let mut to_edits = to.edits(&into, &old_to, Touches::Every).map_err(refused)?;
+        let mut from_edits = self.edits(&from, &old_from, Touches::Every)?;
+        let mut to_edits = to.edits(&into, &old_to, Touches::Every)?;
         to_edits.extend(lookups);
 
-        let path =
-            |p: Result<String, config_file::BundleError>| p.map_err(|e| refused(Refusal::invalid(e.to_string())));
+        let path = |p: Result<String, config_file::BundleError>| p.map_err(|e| Refusal::invalid(e.to_string()));
         for (part, id) in &going {
             let gone = match part {
                 Part::Sample => config_file::sample_path(id),
@@ -1292,7 +1281,7 @@ impl Writing {
 
         let mut edits = self.in_repo(from_edits);
         edits.extend(to.in_repo(to_edits));
-        let added = added_errors(self, &edits).map_err(refused)?;
+        let added = added_errors(self, &edits)?;
         Ok((edits, added))
     }
 
@@ -1302,11 +1291,8 @@ impl Writing {
         (edits, added): (Vec<git::FileEdit>, Vec<config_file::ValidationError>),
         message: &str,
         author: &Actor,
-    ) -> Envelope<Save> {
-        match self.commit_in_repo(edits, message, author) {
-            Ok(commit) => Save::done_with(commit, added),
-            Err(e) => Save::refused(e),
-        }
+    ) -> Result<Envelope<Save>, Refusal> {
+        Save::answer(self.commit_in_repo(edits, message, author), &added)
     }
 }
 
@@ -1342,13 +1328,12 @@ fn new_in(
 
 // -- GET /api/areas/{area} -------------------------------------------------
 
-#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct Config {
-    config: Option<FileConfig>,
+    config: FileConfig,
     /// The commit this was read at. An editor sends it back on the save, and a save is refused if the branch has
     /// moved past it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    commit: Option<String>,
+    commit: String,
 }
 
 fn unreadable_errors(raw: &RawBundle) -> Vec<ApiError> {
@@ -1381,27 +1366,24 @@ impl ConfigQuery {
     }
 }
 
-async fn get_config(AxPath(area): AxPath<String>, Query(q): Query<ConfigQuery>) -> Envelope<Config> {
-    blocking_answer(move || config_in(&leader_data_dir(), &area, &q)).await
+async fn get_config(AxPath(area): AxPath<String>, Query(q): Query<ConfigQuery>) -> Result<Envelope<Config>, Refusal> {
+    blocking(move || config_in(&leader_data_dir(), &area, &q)).await
 }
 
-fn config_in(data_dir: &Path, area: &str, q: &ConfigQuery) -> Envelope<Config> {
-    let reading = match q.open_in(data_dir, area) {
-        Ok(reading) => reading,
-        Err(e) => return Envelope::refused(e),
-    };
+fn config_in(data_dir: &Path, area: &str, q: &ConfigQuery) -> Result<Envelope<Config>, Refusal> {
+    let reading = q.open_in(data_dir, area)?;
     let raw = reading.raw();
     let mut errors = unreadable_errors(&raw);
     errors.extend(errors_of_read(&reading).iter().map(ApiError::from_validation));
     let status = read_status(&raw.unreadable);
-    Envelope::with(
+    Ok(Envelope::with(
         Config {
-            config: Some(raw.file),
-            commit: Some(reading.commit),
+            config: raw.file,
+            commit: reading.commit,
         },
         status,
         errors,
-    )
+    ))
 }
 
 /// What a read answers at: a file it could not read is the leader's to fix, and the read still answers what it
@@ -1418,7 +1400,7 @@ pub(crate) fn read_status<T>(unreadable: &[T]) -> StatusCode {
 async fn refuse_unlisted_source_certificates(
     state: &crate::leader::AppState,
     sources: &[SourceDto],
-) -> Option<Envelope<Save>> {
+) -> Result<(), Refusal> {
     let named = (sources.iter())
         .flat_map(|s| {
             s.certificates()
@@ -1490,15 +1472,10 @@ async fn put_sources_and_routes(
     Extension(actor): Extension<Actor>,
     at: Addressed,
     Json(body): Json<SourcesAndRoutes>,
-) -> Envelope<Save> {
-    let message = match body.message_in(&at.area) {
-        Ok(message) => message,
-        Err(refusal) => return Envelope::refused(refusal),
-    };
-    if let Some(sources) = &body.sources
-        && let Some(refused) = refuse_unlisted_source_certificates(&state, sources).await
-    {
-        return refused;
+) -> Result<Envelope<Save>, Refusal> {
+    let message = body.message_in(&at.area)?;
+    if let Some(sources) = &body.sources {
+        refuse_unlisted_source_certificates(&state, sources).await?;
     }
     at.save(actor, Touches::Every, message, |file| body.apply(file)).await
 }
@@ -1508,7 +1485,7 @@ async fn put_destinations(
     Extension(actor): Extension<Actor>,
     at: Addressed,
     Json(destinations): Json<Vec<DestinationDto>>,
-) -> Envelope<Save> {
+) -> Result<Envelope<Save>, Refusal> {
     let named = (destinations.iter())
         .flat_map(|d| {
             d.certificates()
@@ -1516,9 +1493,7 @@ async fn put_destinations(
                 .map(|(_, name)| (format!("destination {:?}", d.id), name))
         })
         .collect();
-    if let Some(refused) = refuse_unlisted_certificates(&state, named).await {
-        return refused;
-    }
+    refuse_unlisted_certificates(&state, named).await?;
     at.save(actor, Touches::Destinations, "edit destinations".into(), |file| {
         file.destinations = destinations
     })
@@ -1530,14 +1505,14 @@ async fn put_destinations(
 async fn refuse_unlisted_certificates(
     state: &crate::leader::AppState,
     named: Vec<(String, String)>,
-) -> Option<Envelope<Save>> {
+) -> Result<(), Refusal> {
     if named.is_empty() {
-        return None;
+        return Ok(());
     }
     let store = state.store.clone();
     let listed = blocking(move || {
-        let records = store.list_secrets().map_err(|e| e.to_string())?;
-        Ok::<_, String>(
+        let records = store.list_secrets()?;
+        Ok::<_, Refusal>(
             records
                 .into_iter()
                 .filter(|r| r.certificate)
@@ -1545,11 +1520,7 @@ async fn refuse_unlisted_certificates(
                 .collect::<Vec<_>>(),
         )
     })
-    .await;
-    let listed = match listed {
-        Ok(listed) => listed,
-        Err(e) => return Some(Envelope::refused(Refusal::internal(e))),
-    };
+    .await?;
     let unlisted: Vec<ApiError> = (named.into_iter())
         .filter(|(_, name)| !listed.contains(name))
         .map(|(what, name)| {
@@ -1558,7 +1529,10 @@ async fn refuse_unlisted_certificates(
             ))
         })
         .collect();
-    (!unlisted.is_empty()).then(|| Envelope::refused(Refusal::all(StatusCode::UNPROCESSABLE_ENTITY, unlisted)))
+    match unlisted.is_empty() {
+        true => Ok(()),
+        false => Err(Refusal::all(StatusCode::UNPROCESSABLE_ENTITY, unlisted)),
+    }
 }
 
 /// What a PEM says about itself, so the editor can show a subject and an expiry beside the field it was pasted
@@ -1570,24 +1544,24 @@ pub(crate) struct DescribeRequest {
     pub pem: String,
 }
 
-#[derive(serde::Serialize, Default, schemars::JsonSchema)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct DescribeResponse {
     pub certificates: Vec<crate::leader::tls::Described>,
 }
 
 /// Refused with why the PEM could not be read, in the words the save would use.
-async fn describe_certificates(Json(req): Json<DescribeRequest>) -> Envelope<DescribeResponse> {
+async fn describe_certificates(Json(req): Json<DescribeRequest>) -> Result<Envelope<DescribeResponse>, Refusal> {
     crate::leader::tls::describe_each(req.pem.as_bytes(), "this")
         .map(|certificates| DescribeResponse { certificates })
         .map_err(Refusal::invalid)
-        .into()
+        .map(Envelope::ok)
 }
 
 async fn put_grok_patterns(
     Extension(actor): Extension<Actor>,
     at: Addressed,
     Json(patterns): Json<Vec<config_file::GrokPatternDto>>,
-) -> Envelope<Save> {
+) -> Result<Envelope<Save>, Refusal> {
     at.save(actor, Touches::GrokPatterns, "edit grokPatterns".into(), |file| {
         file.grok_patterns = patterns
     })
@@ -1598,7 +1572,7 @@ async fn put_schemas(
     Extension(actor): Extension<Actor>,
     at: Addressed,
     Json(schemas): Json<Vec<config_file::SchemaDto>>,
-) -> Envelope<Save> {
+) -> Result<Envelope<Save>, Refusal> {
     at.save(actor, Touches::Schemas, "edit schemas".into(), |file| {
         file.schemas = schemas
     })
@@ -1607,64 +1581,62 @@ async fn put_schemas(
 
 // -- pipelines --------------------------------------------------------------
 
-#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct Pipelines {
     pipelines: Vec<PipelineDto>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    commit: Option<String>,
+    commit: String,
 }
 
-async fn list_pipelines(AxPath(area): AxPath<String>, Query(branch): Query<BranchQuery>) -> Envelope<Pipelines> {
+async fn list_pipelines(
+    AxPath(area): AxPath<String>,
+    Query(branch): Query<BranchQuery>,
+) -> Result<Envelope<Pipelines>, Refusal> {
     let q = ConfigQuery { branch, at: None };
-    blocking_answer(move || pipelines_in(&leader_data_dir(), &area, &q)).await
+    blocking(move || pipelines_in(&leader_data_dir(), &area, &q)).await
 }
 
 /// The area's pipelines, read as [`config_in`] reads the whole area, with the same problems beside them, at the same
 /// status.
-fn pipelines_in(data_dir: &Path, area: &str, q: &ConfigQuery) -> Envelope<Pipelines> {
-    let read = config_in(data_dir, area, q);
+fn pipelines_in(data_dir: &Path, area: &str, q: &ConfigQuery) -> Result<Envelope<Pipelines>, Refusal> {
+    let read = config_in(data_dir, area, q)?;
     let body = Pipelines {
-        pipelines: read.body.config.map(|file| file.pipelines).unwrap_or_default(),
+        pipelines: read.body.config.pipelines,
         commit: read.body.commit,
     };
-    Envelope::with(body, read.status, read.errors)
+    Ok(Envelope::with(body, read.status, read.errors))
 }
 
-#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct Pipeline {
     pipeline: Option<PipelineDto>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    commit: Option<String>,
+    commit: String,
 }
 
 async fn get_pipeline(
     AxPath((area, id)): AxPath<(String, String)>,
     Query(q): Query<ConfigQuery>,
-) -> Envelope<Pipeline> {
-    blocking_answer(move || pipeline_in(&leader_data_dir(), &area, &id, &q)).await
+) -> Result<Envelope<Pipeline>, Refusal> {
+    blocking(move || pipeline_in(&leader_data_dir(), &area, &id, &q)).await
 }
 
 /// Pipeline `id` as `q` reads the area. Missing, it answers not found with the commit read, which a read that failed
 /// does not: a caller comparing two commits tells "not there yet" from "could not look".
-fn pipeline_in(data_dir: &Path, area: &str, id: &str, q: &ConfigQuery) -> Envelope<Pipeline> {
-    let reading = match q.open_in(data_dir, area) {
-        Ok(reading) => reading,
-        Err(e) => return Envelope::refused(e),
-    };
+fn pipeline_in(data_dir: &Path, area: &str, id: &str, q: &ConfigQuery) -> Result<Envelope<Pipeline>, Refusal> {
+    let reading = q.open_in(data_dir, area)?;
     let raw = reading.raw();
     match raw.file.pipelines.iter().find(|p| p.id == id).cloned() {
-        Some(pipeline) => Envelope::ok(Pipeline {
+        Some(pipeline) => Ok(Envelope::ok(Pipeline {
             pipeline: Some(pipeline),
-            commit: Some(reading.commit),
-        }),
+            commit: reading.commit,
+        })),
         None => {
             let mut errors = vec![ApiError::new(format!("no pipeline {id:?}"))];
             errors.extend(unreadable_errors(&raw));
             let body = Pipeline {
                 pipeline: None,
-                commit: Some(reading.commit),
+                commit: reading.commit,
             };
-            Envelope::with(body, StatusCode::NOT_FOUND, errors)
+            Ok(Envelope::with(body, StatusCode::NOT_FOUND, errors))
         }
     }
 }
@@ -1675,7 +1647,7 @@ async fn put_pipeline(
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
     Json(pipeline): Json<PipelineDto>,
-) -> Envelope<Save> {
+) -> Result<Envelope<Save>, Refusal> {
     // The History page shows this; a person knows a pipeline by its name, not its id.
     let message = format!("edit pipeline {}", pipeline.name);
     at.save(actor, Touches::OnlyPipelines, message, move |file| {
@@ -1697,8 +1669,8 @@ async fn delete_pipeline(
     Extension(actor): Extension<Actor>,
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
-) -> Envelope<Save> {
-    blocking_answer(move || {
+) -> Result<Envelope<Save>, Refusal> {
+    blocking(move || {
         // The history names what was deleted, and a pipeline's id is not shown to its author.
         let name = open_for_read(&at.branch, &at.area)
             .ok()
@@ -1940,19 +1912,15 @@ pub(crate) mod tests {
     fn a_pipeline_list_answers_as_the_area_s_read_does() {
         let data = a_repo_with_files_that_do_not_load("pipelines-listed");
         let work = read_of("work", None);
-        let area = config_in(&data, "west", &work);
-        let listed = pipelines_in(&data, "west", &work);
+        let area = config_in(&data, "west", &work).unwrap();
+        let listed = pipelines_in(&data, "west", &work).unwrap();
         assert_eq!(listed.status, area.status);
         assert!(!listed.errors.is_empty());
         assert_eq!(listed.errors, area.errors);
         assert_eq!(listed.body.commit, area.body.commit);
-        assert_eq!(
-            as_json(&listed.body.pipelines),
-            as_json(&area.body.config.as_ref().map(|file| &file.pipelines))
-        );
+        assert_eq!(as_json(&listed.body.pipelines), as_json(&area.body.config.pipelines));
 
-        let refused = pipelines_in(&data, ".hidden", &work);
-        assert!(!refused.succeeded() && refused.body.commit.is_none() && refused.body.pipelines.is_empty());
+        assert!(pipelines_in(&data, ".hidden", &work).is_err());
         std::fs::remove_dir_all(&data).ok();
     }
 
@@ -1992,12 +1960,12 @@ pub(crate) mod tests {
             produces: vec![],
         };
         let save = |id: &str, pipeline| {
-            let response = Writing::open_in(&data, "work", None, "west").unwrap().save(
-                Touches::OnlyPipelines,
-                "save pipeline",
-                &Actor::system(),
-                |file| replace_pipeline(file, id, pipeline),
-            );
+            let response = Writing::open_in(&data, "work", None, "west")
+                .unwrap()
+                .save(Touches::OnlyPipelines, "save pipeline", &Actor::system(), |file| {
+                    replace_pipeline(file, id, pipeline)
+                })
+                .unwrap();
             assert!(response.succeeded(), "{response:?}");
         };
         let steps = vec![config_file::StepDto::Comment {
@@ -2033,19 +2001,17 @@ pub(crate) mod tests {
             deliver: vec![],
             on_exception: None,
         };
-        let response = Writing::open_in(&data, "work", None, "west").unwrap().save(
-            Touches::Routes,
-            "add reference",
-            &Actor::system(),
-            |file| {
+        let response = Writing::open_in(&data, "work", None, "west")
+            .unwrap()
+            .save(Touches::Routes, "add reference", &Actor::system(), |file| {
                 file.sources.push(SourceDto {
                     folder: None,
                     id: "source-a".into(),
                     kind: config_file::SourceKindDto::Metrics(MetricsSourceDto { bucket_seconds: 10 }),
                 });
                 file.routes.push(route);
-            },
-        );
+            })
+            .unwrap();
         assert!(response.succeeded(), "{response:?}");
         save("pipeline-a", pipeline("Renamed", steps));
         let raw = Reading::open_in(&data, "work", "west").unwrap().raw();
@@ -2086,18 +2052,16 @@ pub(crate) mod tests {
             )
             .expect("seeded");
 
-        let response = Writing::open_in(&data, "work", None, "west").unwrap().save(
-            Touches::Sources,
-            "a sources save",
-            &Actor::system(),
-            |file| {
+        let response = Writing::open_in(&data, "work", None, "west")
+            .unwrap()
+            .save(Touches::Sources, "a sources save", &Actor::system(), |file| {
                 file.sources = vec![SourceDto {
                     folder: None,
                     id: "source-1".to_string(),
                     kind: config_file::SourceKindDto::Metrics(MetricsSourceDto { bucket_seconds: 10 }),
                 }]
-            },
-        );
+            })
+            .unwrap();
         assert!(response.succeeded(), "saved: {response:?}");
 
         let saved = Reading::open_in(&data, "work", "west").unwrap().raw().file;
@@ -2110,17 +2074,15 @@ pub(crate) mod tests {
     #[test]
     fn a_source_renamed_with_its_routes_saves_without_errors() {
         let data = main_with_routes("rename-with-routes");
-        let response = Writing::open_in(&data, "work", None, "shared").unwrap().save(
-            Touches::Every,
-            "a rename",
-            &Actor::system(),
-            |file| {
+        let response = Writing::open_in(&data, "work", None, "shared")
+            .unwrap()
+            .save(Touches::Every, "a rename", &Actor::system(), |file| {
                 file.sources = vec![a_source("s2")];
                 for route in &mut file.routes {
                     route.source = "s2".to_string();
                 }
-            },
-        );
+            })
+            .unwrap();
         assert!(response.succeeded(), "saved: {response:?}");
         assert!(
             response.errors.is_empty(),
@@ -2138,12 +2100,12 @@ pub(crate) mod tests {
         let data = a_repo("every-manifest");
         let exceptions: config_file::OnExceptionDto =
             serde_json::from_str(r#"{"kinds":{"Unmatched":"drop"}}"#).unwrap();
-        let response = Writing::open_in(&data, "work", None, "west").unwrap().save(
-            Touches::Every,
-            "exceptions",
-            &Actor::system(),
-            |file| file.on_exception = Some(exceptions.clone()),
-        );
+        let response = Writing::open_in(&data, "work", None, "west")
+            .unwrap()
+            .save(Touches::Every, "exceptions", &Actor::system(), |file| {
+                file.on_exception = Some(exceptions.clone())
+            })
+            .unwrap();
         assert!(response.succeeded(), "saved: {response:?}");
         let saved = Reading::open_in(&data, "work", "west").unwrap().raw().file;
         assert_eq!(saved.on_exception, Some(exceptions));
@@ -2180,12 +2142,10 @@ pub(crate) mod tests {
         let data = a_repo("parts-left-out");
         let save = |json: &str| {
             let body: SourcesAndRoutes = serde_json::from_str(json).unwrap();
-            let response = Writing::open_in(&data, "work", None, "west").unwrap().save(
-                Touches::Every,
-                "a part",
-                &Actor::system(),
-                |file| body.apply(file),
-            );
+            let response = Writing::open_in(&data, "work", None, "west")
+                .unwrap()
+                .save(Touches::Every, "a part", &Actor::system(), |file| body.apply(file))
+                .unwrap();
             assert!(response.succeeded(), "saved: {response:?}");
             Reading::open_in(&data, "work", "west").unwrap().raw().file
         };
@@ -2218,18 +2178,16 @@ pub(crate) mod tests {
             )
             .expect("seeded");
 
-        let response = Writing::open_in(&data, "work", None, "west").unwrap().save(
-            Touches::Sources,
-            "a sources save",
-            &Actor::system(),
-            |file| {
+        let response = Writing::open_in(&data, "work", None, "west")
+            .unwrap()
+            .save(Touches::Sources, "a sources save", &Actor::system(), |file| {
                 file.sources = vec![SourceDto {
                     folder: None,
                     id: "source-1".to_string(),
                     kind: config_file::SourceKindDto::Metrics(MetricsSourceDto { bucket_seconds: 10 }),
                 }]
-            },
-        );
+            })
+            .unwrap();
         assert!(response.succeeded(), "saved: {response:?}");
 
         let reading = Reading::open_in(&data, "work", "west").unwrap();
@@ -2267,11 +2225,13 @@ pub(crate) mod tests {
             };
             write(Some(broken.clone()));
             let writing = Writing::open_in(&data, "work", None, "west").unwrap();
-            let refused = writing.save(touches, "a save", &Actor::system(), |file| {
-                let new = serde_json::json!([{ "id": "new", "name": "new", "steps": [] }]);
-                file.pipelines = serde_json::from_value(new).unwrap();
-                file.schemas = serde_json::from_value(serde_json::json!([{ "id": "new" }])).unwrap();
-            });
+            let refused = writing
+                .save(touches, "a save", &Actor::system(), |file| {
+                    let new = serde_json::json!([{ "id": "new", "name": "new", "steps": [] }]);
+                    file.pipelines = serde_json::from_value(new).unwrap();
+                    file.schemas = serde_json::from_value(serde_json::json!([{ "id": "new" }])).unwrap();
+                })
+                .unwrap_err();
             assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY, "{path}: {refused:?}");
             let said = &refused.errors[0].message;
             assert!(
@@ -2317,12 +2277,10 @@ pub(crate) mod tests {
             )
             .expect("seeded");
         let save = |touches, mutate: &dyn Fn(&mut FileConfig)| {
-            let response = Writing::open_in(&data, "work", None, "west").unwrap().save(
-                touches,
-                "a save",
-                &Actor::system(),
-                mutate,
-            );
+            let response = Writing::open_in(&data, "work", None, "west")
+                .unwrap()
+                .save(touches, "a save", &Actor::system(), mutate)
+                .unwrap();
             assert!(response.succeeded(), "saved: {response:?}");
         };
         save(Touches::Sources, &|file| {
@@ -2425,12 +2383,12 @@ pub(crate) mod tests {
 
         let body: SourcesAndRoutes =
             serde_json::from_str(r#"{"exceptions":{"categories":{"math":"drop"}}}"#).expect("an exceptions body");
-        let response = Writing::open_in(&data, "work", None, "west").unwrap().save(
-            Touches::OnlyManifest,
-            "edit manifest",
-            &Actor::system(),
-            |file| body.apply(file),
-        );
+        let response = Writing::open_in(&data, "work", None, "west")
+            .unwrap()
+            .save(Touches::OnlyManifest, "edit manifest", &Actor::system(), |file| {
+                body.apply(file)
+            })
+            .unwrap();
         assert!(response.succeeded(), "saved: {response:?}");
 
         let raw = Reading::open_in(&data, "work", "west").unwrap().raw();
@@ -2624,7 +2582,7 @@ pub(crate) mod tests {
         to: &str,
         part: Part,
         id: &str,
-    ) -> Envelope<crate::leader::api::moves::MoveAnswer> {
+    ) -> Result<Envelope<crate::leader::api::moves::MoveAnswer>, Refusal> {
         let from = Writing::open_in(data, "work", None, from).unwrap();
         let to_writing = Writing::open_in(data, "work", None, to).unwrap();
         let ask = crate::leader::api::moves::MoveAsk {
@@ -2675,7 +2633,7 @@ pub(crate) mod tests {
     fn a_source_moves_with_its_routes_in_one_commit() {
         let data = a_shared_repo("move-source");
         let before = Reading::open_in(&data, "work", "shared").unwrap().commit;
-        let response = move_to(&data, "shared", "west", Part::Source, "fleet-audit");
+        let response = move_to(&data, "shared", "west", Part::Source, "fleet-audit").unwrap();
         assert!(response.succeeded(), "moved: {response:?}");
 
         assert_eq!(ids_in(&data, "shared", Part::Source), Vec::<String>::new());
@@ -2706,7 +2664,7 @@ pub(crate) mod tests {
         let route = serde_json::json!([{"id": "r2", "source": "fleet-audit", "pipeline": "passthrough"}]);
         seed(&data, "east", serde_json::json!({ "routes.json": route }));
 
-        let response = move_to(&data, "shared", "west", Part::Source, "fleet-audit");
+        let response = move_to(&data, "shared", "west", Part::Source, "fleet-audit").unwrap();
         assert!(response.succeeded(), "moved: {response:?}");
         assert_eq!(ids_in(&data, "west", Part::Source), ["fleet-audit"]);
         let said = format!("{:?}", response.errors);
@@ -2727,7 +2685,7 @@ pub(crate) mod tests {
             "rowsIn": 1, "table": {"columns": [], "rows": []}, "shown": [],
         });
         seed(&data, "west", serde_json::json!({ "tests/t1.json": own }));
-        let response = move_to(&data, "shared", "west", Part::Sample, "logins");
+        let response = move_to(&data, "shared", "west", Part::Sample, "logins").unwrap();
         assert!(response.succeeded(), "moved: {response:?}");
 
         assert_eq!(ids_in(&data, "shared", Part::Sample), Vec::<String>::new());
@@ -2772,7 +2730,7 @@ pub(crate) mod tests {
             }),
         );
 
-        let response = move_to(&data, "west", "east", Part::Source, "fw");
+        let response = move_to(&data, "west", "east", Part::Source, "fw").unwrap();
         assert!(response.succeeded(), "moved: {response:?}");
         let (subject, files) = last_commit(&data);
         assert_eq!(subject, "move source fw to east");
@@ -2813,7 +2771,7 @@ pub(crate) mod tests {
         let data = a_shared_repo("move-into-unreadable");
         seed(&data, "west", serde_json::json!({ "sources.json": "[{ broken" }));
         let before = Reading::open_in(&data, "work", "shared").unwrap().commit;
-        let response = move_to(&data, "shared", "west", Part::Source, "fleet-audit");
+        let response = move_to(&data, "shared", "west", Part::Source, "fleet-audit").unwrap();
         let after = Reading::open_in(&data, "work", "shared").unwrap().commit;
         assert_eq!(after, before, "nothing written: {response:?}");
         let said = &response.errors[0].message;
@@ -2829,12 +2787,12 @@ pub(crate) mod tests {
     #[test]
     fn a_move_names_what_it_cannot_find_and_where_it_already_is() {
         let data = a_shared_repo("move-refusals");
-        let response = move_to(&data, "shared", "west", Part::Source, "nowhere");
+        let response = move_to(&data, "shared", "west", Part::Source, "nowhere").unwrap_err();
         assert_eq!(
             response.errors[0].message, "shared has no source \"nowhere\"",
             "{response:?}"
         );
-        let response = move_to(&data, "shared", "shared", Part::Source, "fleet-audit");
+        let response = move_to(&data, "shared", "shared", Part::Source, "fleet-audit").unwrap_err();
         assert_eq!(
             response.errors[0].message, "source \"fleet-audit\" is in shared already",
             "{response:?}"
@@ -3233,12 +3191,12 @@ pub(crate) mod tests {
         );
         let body: SourcesAndRoutes =
             serde_json::from_str(r#"{"exceptions":{"categories":{"math":"drop"}}}"#).expect("an exceptions body");
-        let response = Writing::open_in(&data, "work", None, "shared").unwrap().save(
-            Touches::OnlyManifest,
-            "edit manifest",
-            &Actor::system(),
-            |file| body.apply(file),
-        );
+        let response = Writing::open_in(&data, "work", None, "shared")
+            .unwrap()
+            .save(Touches::OnlyManifest, "edit manifest", &Actor::system(), |file| {
+                body.apply(file)
+            })
+            .unwrap();
         assert!(response.succeeded(), "saved: {response:?}");
 
         let raw = Reading::open_in(&data, "work", "shared").unwrap().raw();
@@ -3330,10 +3288,10 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn save_work(data: &Path, touches: Touches, mutate: impl FnOnce(&mut FileConfig)) {
-        let response =
-            Writing::open_in(data, "work", None, "shared")
-                .unwrap()
-                .save(touches, "an edit", &Actor::system(), mutate);
+        let response = Writing::open_in(data, "work", None, "shared")
+            .unwrap()
+            .save(touches, "an edit", &Actor::system(), mutate)
+            .unwrap();
         assert!(response.succeeded(), "saved: {response:?}");
     }
 
@@ -3352,9 +3310,11 @@ pub(crate) mod tests {
         });
         let moved = git::branch_tip(&git::repo_path(&data), "work").unwrap();
 
-        let refused = writing.save(Touches::OnlyPipelines, "undo", &Actor::system(), |file| {
-            file.pipelines = vec![pipeline_p(None)]
-        });
+        let refused = writing
+            .save(Touches::OnlyPipelines, "undo", &Actor::system(), |file| {
+                file.pipelines = vec![pipeline_p(None)]
+            })
+            .unwrap();
         assert!(!refused.succeeded(), "{refused:?}");
         let conflict = refused.body.conflict.expect("a branch that moved says which commits");
         assert_eq!((conflict.base, conflict.now), (read_at, Some(moved)));
@@ -3380,7 +3340,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn config_at(data: &Path, branch: &str, at: Option<&str>) -> Envelope<Config> {
+    fn config_at(data: &Path, branch: &str, at: Option<&str>) -> Result<Envelope<Config>, Refusal> {
         config_in(data, config_file::SHARED_DIR, &read_of(branch, at))
     }
 
@@ -3395,24 +3355,20 @@ pub(crate) mod tests {
         commit_to(&data, "other", &[("sources.json", b"[]".to_vec())]);
         let elsewhere = git::branch_tip(&repo, "other").unwrap();
 
-        let tip = config_at(&data, "work", None);
-        assert_eq!(tip.commit, git::branch_tip(&repo, "work"));
-        assert_eq!(tip.body.config.unwrap().sources.len(), 2);
+        let tip = config_at(&data, "work", None).unwrap();
+        assert_eq!(Some(tip.commit.as_str()), git::branch_tip(&repo, "work").as_deref());
+        assert_eq!(tip.body.config.sources.len(), 2);
 
-        let base = config_at(&data, "work", Some(&left_at));
-        assert_eq!(base.commit.as_deref(), Some(left_at.as_str()));
-        assert_eq!(base.body.config.unwrap().sources.len(), 1, "as the branch started");
+        let base = config_at(&data, "work", Some(&left_at)).unwrap();
+        assert_eq!(base.commit, left_at);
+        assert_eq!(base.body.config.sources.len(), 1, "as the branch started");
         assert!(
-            config_at(&data, "work", Some(&deployed)).config.is_some(),
+            config_at(&data, "work", Some(&deployed)).is_ok(),
             "main's history is readable"
         );
 
         for refused in [elsewhere.as_str(), &left_at[..12], "main"] {
-            let read = config_at(&data, "work", Some(refused));
-            assert!(
-                !read.succeeded() && read.config.is_none() && read.commit.is_none(),
-                "{refused}"
-            );
+            assert!(config_at(&data, "work", Some(refused)).is_err(), "{refused}");
         }
         std::fs::remove_dir_all(&data).ok();
     }
@@ -3434,29 +3390,21 @@ pub(crate) mod tests {
         });
         let read = |id: &str, at: Option<&str>| pipeline_in(&data, config_file::SHARED_DIR, id, &read_of("work", at));
 
-        let tip = read("p", None);
-        assert_eq!(tip.commit, git::branch_tip(&repo, "work"));
+        let tip = read("p", None).unwrap();
+        assert_eq!(Some(tip.commit.as_str()), git::branch_tip(&repo, "work").as_deref());
         assert_eq!(as_json(&tip.body.pipeline), as_json(&Some(pipeline_p(Some("1")))));
-        let base = read("p", Some(&left_at));
-        assert_eq!(base.commit.as_deref(), Some(left_at.as_str()));
+        let base = read("p", Some(&left_at)).unwrap();
+        assert_eq!(base.commit, left_at);
         assert_eq!(
             as_json(&base.body.pipeline),
             as_json(&Some(pipeline_p(None))),
             "as the branch started"
         );
 
-        let not_yet = read("q", Some(&left_at));
+        let not_yet = read("q", Some(&left_at)).unwrap();
         assert!(!not_yet.succeeded() && not_yet.body.pipeline.is_none());
-        assert_eq!(
-            not_yet.commit.as_deref(),
-            Some(left_at.as_str()),
-            "missing at a commit it read"
-        );
-        let refused = read("p", Some("main"));
-        assert!(
-            !refused.succeeded() && refused.commit.is_none(),
-            "a read that failed names no commit"
-        );
+        assert_eq!(not_yet.commit, left_at, "missing at a commit it read");
+        assert!(read("p", Some("main")).is_err(), "a read that failed names no commit");
         std::fs::remove_dir_all(&data).ok();
     }
 

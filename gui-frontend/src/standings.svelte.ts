@@ -20,9 +20,7 @@ export class Standings {
     let found: Record<string, Standing> | undefined;
     try {
       const res = await runTests({ ids });
-      if (res.ok || res.results.length > 0) {
-        found = Object.fromEntries(res.results.map((r) => [r.id, standingOf(r)]));
-      }
+      if (res.ok) found = Object.fromEntries(res.results.map((r) => [r.id, standingOf(r)]));
     } catch {
       // A failed run leaves `of` absent.
     }

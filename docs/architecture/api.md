@@ -74,9 +74,10 @@ is not cut off.
 
 Every JSON route of the operator and public families answers
 `{ok, errors[], ...fields}`. `ok` repeats the status: a 2xx answers `true`, a
-4xx or 5xx `false`, and no failure is answered at 200. On a 2xx, `errors` holds
-warnings. The gate, a body that cannot be parsed, a wrong method and an unknown
-path answer the same shape.
+4xx or 5xx `false`, and no failure is answered at 200. A refusal has the route's
+own fields only when they tell the caller something, such as the two commits of
+a save that conflicts. On a 2xx, `errors` holds warnings. The gate, a body that
+cannot be parsed, a wrong method and an unknown path answer the same shape.
 
 | status | means |
 |---|---|

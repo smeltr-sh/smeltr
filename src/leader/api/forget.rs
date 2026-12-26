@@ -63,21 +63,21 @@ pub(crate) struct WorkerSettingsDto {
     max_seconds: u64,
 }
 
-fn answer(forget_after: Result<Duration, Refusal>) -> Envelope<Settings<WorkerSettingsDto>> {
-    let shown = forget_after.map(|forget_after| WorkerSettingsDto {
+fn answer(forget_after: Duration) -> Envelope<Settings<WorkerSettingsDto>> {
+    let shown = WorkerSettingsDto {
         forgetting: Forgetting { forget_after },
         default_seconds: DEFAULT_FORGET_AFTER.as_secs(),
         min_seconds: MIN_FORGET_AFTER.as_secs(),
         max_seconds: MAX_FORGET_AFTER.as_secs(),
-    });
+    };
     Envelope::settings(shown, None)
 }
 
 /// `GET /api/settings/workers`.
-async fn get_settings(State(state): State<AppState>) -> Envelope<Settings<WorkerSettingsDto>> {
+async fn get_settings(State(state): State<AppState>) -> Result<Envelope<Settings<WorkerSettingsDto>>, Refusal> {
     // A stored setting the bounds no longer allow is the form's to correct.
-    let read = run_store(state.store, |s| Ok(forget_after(s).map_err(Refusal::invalid))).await;
-    answer(read.unwrap_or_else(|e| Err(e.into())))
+    let read = run_store(state.store, |s| Ok(forget_after(s))).await?;
+    Ok(answer(read.map_err(Refusal::invalid)?))
 }
 
 /// `PUT /api/settings/workers`. Recorded with who set it, in the transaction that sets it.
@@ -87,20 +87,17 @@ async fn put_settings(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Json(request): Json<Forgetting>,
-) -> Envelope<Settings<WorkerSettingsDto>> {
+) -> Result<Envelope<Settings<WorkerSettingsDto>>, Refusal> {
     let actor = actor.map(|a| a.0).unwrap_or_else(Actor::system);
-    let forget_after = match checked(request.forget_after) {
-        Ok(forget_after) => forget_after,
-        Err(e) => return answer(Err(Refusal::invalid(e))),
-    };
+    let forget_after = checked(request.forget_after).map_err(Refusal::invalid)?;
     let event = crate::leader::accounts::event_for(
         &actor,
         "worker-settings-change",
         &format!("{}s", forget_after.as_secs()),
         "ok",
     );
-    let written = run_store(state.store, move |s| s.put_settings(&[request.entry()], Some(&event))).await;
-    answer(written.map(|()| forget_after).map_err(Refusal::from))
+    run_store(state.store, move |s| s.put_settings(&[request.entry()], Some(&event))).await?;
+    Ok(answer(forget_after))
 }
 
 /// Removes a worker that is not heartbeating, or is revoked, for good: revoked, and gone from every list. Its id
@@ -112,7 +109,7 @@ pub(crate) async fn remove_worker(
     State(state): State<AppState>,
     actor: Option<axum::Extension<store::Actor>>,
     Path(worker_id): Path<String>,
-) -> Envelope {
+) -> Result<Envelope, Refusal> {
     let event = accounts::event_for(&asked_by(actor), "worker-remove", &worker_id, "ok");
     let id = worker_id.clone();
     let revoked = run_store(state.store.clone(), move |s| {
@@ -121,26 +118,20 @@ pub(crate) async fn remove_worker(
             .any(|c| c.worker_id == id && c.revoked))
     })
     .await;
-    match revoked {
-        Ok(true) => {}
-        Ok(false) if state.registry.heartbeating(&worker_id, heartbeat_window()) => {
-            return Envelope::refused(Refusal::conflict("this worker is heartbeating; shut it down first"));
-        }
-        Ok(false) => {}
-        Err(e) => return Envelope::refused(e),
+    if !revoked? && state.registry.heartbeating(&worker_id, heartbeat_window()) {
+        return Err(Refusal::conflict("this worker is heartbeating; shut it down first"));
     }
     let id = worker_id.clone();
     let now_ms = now_millis();
-    match run_store(state.store.clone(), move |s| s.remove_worker(&id, now_ms, Some(&event))).await {
-        Ok(true) => {
+    match run_store(state.store.clone(), move |s| s.remove_worker(&id, now_ms, Some(&event))).await? {
+        true => {
             tracing::info!(name: "removed", target: "enrollment", subject = %worker_id, "a worker was removed");
             state.registry.forget_worker(&worker_id);
             state.directives.forget(&worker_id);
             free_assignments(&state, &worker_id).await;
-            Envelope::done()
+            Ok(Envelope::done())
         }
-        Ok(false) => Envelope::refused(Refusal::not_found("no such worker has ever enrolled")),
-        Err(e) => Envelope::refused(e),
+        false => Err(Refusal::not_found("no such worker has ever enrolled")),
     }
 }
 
@@ -150,20 +141,19 @@ pub(crate) async fn revoke_worker(
     State(state): State<AppState>,
     actor: Option<axum::Extension<store::Actor>>,
     Path(worker_id): Path<String>,
-) -> Envelope {
+) -> Result<Envelope, Refusal> {
     let id = worker_id.clone();
     let event = accounts::event_for(&asked_by(actor), "worker-revoke", &worker_id, "ok");
     let result = run_store(state.store.clone(), move |s| {
         s.revoke_worker_credential(&id, Some(&event))
     })
     .await;
-    match result {
-        Ok(true) => {
+    match result? {
+        true => {
             tracing::info!(name: "revoked", target: "enrollment", subject = %worker_id, "a worker was revoked");
             free_assignments(&state, &worker_id).await;
-            Envelope::done()
+            Ok(Envelope::done())
         }
-        Ok(false) => Envelope::refused(Refusal::not_found("no such worker has ever enrolled")),
-        Err(e) => Envelope::refused(e),
+        false => Err(Refusal::not_found("no such worker has ever enrolled")),
     }
 }

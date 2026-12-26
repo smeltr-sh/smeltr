@@ -802,7 +802,7 @@ pub(crate) fn tidy(mut channel: Channel) -> Channel {
 }
 
 /// What a test send found.
-#[derive(Debug, Default, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Tested {
     /// The host that took it.
