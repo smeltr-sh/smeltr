@@ -21542,7 +21542,7 @@
         "x-smeltr-query": null
       },
       "post": {
-        "description": "The status of the answer is 202, and `id` is the new conversation. The agent has not answered yet. Send `GET /api/agent/conversations/{id}` until `running` is false, and then read the agent's answer there.\n\nWhat the agent may do is in `GET /api/me/agent-permissions`. To choose a model, send an `id` from `GET /api/agent/models` as `model`, and one of its `efforts` as `effort`. `page` tells the agent which page of the GUI you are on, so a script leaves it out.\n\nIf AI agents are turned off, the request is refused with 409.",
+        "description": "The status of the answer is 202, and `id` is the new conversation's ID. The agent has not answered yet. Send `GET /api/agent/conversations/{id}` until `running` is false, and then read the agent's answer there.\n\nWhat the agent may do is in `GET /api/me/agent-permissions`. To choose a model, send an `id` from `GET /api/agent/models` as `model`, and one of its `efforts` as `effort`. `page` tells the agent which page of the GUI you are on, so a script leaves it out.\n\nIf AI agents are turned off, the request is refused with 409.",
         "parameters": [],
         "requestBody": {
           "content": {
@@ -21900,7 +21900,7 @@
     },
     "/api/agent/conversations/{id}/context": {
       "post": {
-        "description": "From now on, the agent does not read what was said before in this conversation. If `summarize` is true, it reads a summary of it instead. You can still read the whole conversation.\n\nThe status of the answer is 202, and writing a summary takes a while. Send `GET /api/agent/conversations/{id}` until `running` is false. If nothing was said since the last time, the request is refused with 409.",
+        "description": "From now on, the agent does not read what was said before in this conversation. If `summarize` is true, it reads a summary of it instead. You can still read the whole conversation.\n\nThe status of the answer is 202. Send `GET /api/agent/conversations/{id}` until `running` is false. If nothing was said since the agent last forgot or summarized the conversation, the request is refused with 409.",
         "parameters": [
           {
             "in": "path",
@@ -36943,7 +36943,7 @@
         "x-smeltr-query": null
       },
       "put": {
-        "description": "Your agent never has more access than your own account. `default` is the most that it may do in an area: `viewer`, `editor` or `deployer`. To set another limit for an area, add it to `areas`. Each key in `areas` is `shared` or a worker group's ID.\n\nThe request replaces all the permissions, so if you leave out `areas`, every area gets the `default`. Set `administrator` to true only if your agent may do everything that you may do as an administrator. For any other account, it changes nothing.\n\nIf AI agents are turned off, the request is refused with 409. An agent cannot send this request.",
+        "description": "Your agent never has more access than your own account. `default` is the most that it may do in an area: `viewer`, `editor` or `deployer`. To set another limit for an area, add it to `areas`. Each key in `areas` is `shared` or a worker group's ID.\n\nThe request replaces all the permissions, so if you leave out `areas`, every area gets the `default`. Set `administrator` to true only if your agent may do everything that you may do as an administrator. If your account is not an administrator, `administrator` changes nothing.\n\nIf AI agents are turned off, the request is refused with 409. An agent cannot send this request.",
         "parameters": [],
         "requestBody": {
           "content": {

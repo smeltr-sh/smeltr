@@ -50,9 +50,9 @@ pub(crate) fn routes() -> Routes<Auth> {
                 )
                 .post(
                     "Start a conversation with your AI agent",
-                    "The status of the answer is 202, and `id` is the new conversation. The agent \
-                     has not answered yet. Send `GET /api/agent/conversations/{id}` until `running` \
-                     is false, and then read the agent's answer there.\n\n\
+                    "The status of the answer is 202, and `id` is the new conversation's ID. The \
+                     agent has not answered yet. Send `GET /api/agent/conversations/{id}` until \
+                     `running` is false, and then read the agent's answer there.\n\n\
                      What the agent may do is in `GET /api/me/agent-permissions`. To choose a \
                      model, send an `id` from `GET /api/agent/models` as `model`, and one of its \
                      `efforts` as `effort`. `page` tells the agent which page of the GUI you are \
@@ -119,9 +119,9 @@ pub(crate) fn routes() -> Routes<Auth> {
                 "From now on, the agent does not read what was said before in this \
                      conversation. If `summarize` is true, it reads a summary of it instead. You \
                      can still read the whole conversation.\n\n\
-                     The status of the answer is 202, and writing a summary takes a while. Send \
-                     `GET /api/agent/conversations/{id}` until `running` is false. If nothing was \
-                     said since the last time, the request is refused with 409.",
+                     The status of the answer is 202. Send `GET /api/agent/conversations/{id}` \
+                     until `running` is false. If nothing was said since the agent last forgot or \
+                     summarized the conversation, the request is refused with 409.",
                 context,
             ),
         )
@@ -297,7 +297,7 @@ pub(crate) struct ConversationDto {
     /// Why the last turn failed, when it did.
     error: Option<String>,
     items: Vec<ConversationItem>,
-    /// How many turns the conversation holds.
+    /// How many turns the conversation has.
     turns: usize,
     /// With `q`, how many items hold every word; the answer holds the newest [`SEARCH_HITS`] of them past `skip`.
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -44,8 +44,8 @@ pub(crate) fn routes() -> Routes<Auth> {
                      worker group's ID.\n\n\
                      The request replaces all the permissions, so if you leave out `areas`, every \
                      area gets the `default`. Set `administrator` to true only if your agent may do \
-                     everything that you may do as an administrator. For any other account, it \
-                     changes nothing.\n\n\
+                     everything that you may do as an administrator. If your account is not an \
+                     administrator, `administrator` changes nothing.\n\n\
                      If AI agents are turned off, the request is refused with 409. An agent cannot \
                      send this request.",
                     put_permissions,
