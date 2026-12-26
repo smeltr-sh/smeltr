@@ -46,8 +46,9 @@ pub(crate) fn routes() -> Routes<Auth> {
                     "The conversation with the newest message comes first. The answer has only your \
                      own conversations. Each account has its own AI agent. If a script sends a key, \
                      these are the conversations of the key account, not yours.\n\n\
-                     The leader deletes a conversation some days after its last message. An \
-                     administrator sets how many as `keepDays` in `PUT /api/settings/agent`.",
+                     By default, the leader deletes a conversation 90 days after its last message. \
+                     An administrator can change the number of days as `keepDays` in `PUT \
+                     /api/settings/agent`.",
                     list,
                 )
                 .post(
@@ -84,8 +85,8 @@ pub(crate) fn routes() -> Routes<Auth> {
                      it.\n\n\
                      To search, send `q`. The answer has a `snippet` of each item that contains \
                      every word of `q`, for the newest 20 matches, and `found` is how many items \
-                     match. With `from` or `to`, only those turns are searched. To read older \
-                     matches, send in `skip` how many of the newest to pass over.\n\n\
+                     match. To search only some of the turns, send `from` or `to` as well. To read \
+                     older matches, send in `skip` how many of the newest to pass over.\n\n\
                      An agent can read only the conversation it works in. It sends `this` as the \
                      ID, and at least one of `from`, `to` and `q`.",
                     read,
