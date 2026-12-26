@@ -122,8 +122,8 @@
           it are missed.
         </li>
       </ul>
-      {#if source.type === 'delta'}When row tracking is on or the commit has change data files{:else}From
-        format version 3{/if}, the source sends only the rows that the commit changed or added.
+      {#if source.type === 'delta'}When row tracking is on or the commit has change data files{:else}Starting
+        with format version 3{/if}, the source sends only the rows that the commit changed or added.
     {/snippet}
     <select
       bind:value={
