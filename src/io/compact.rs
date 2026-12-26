@@ -1225,7 +1225,8 @@ impl Rewrite<'_> {
         }
     }
 
-    /// Starts a new file named `name`, written through `writer`. Its row groups end at `most_in_progress` bytes or sooner.
+    /// Starts a new file named `name`, written through `writer`. Its row groups end at `most_in_progress` bytes or
+    /// sooner.
     fn new_file(
         &self,
         writer: FileWriter,
