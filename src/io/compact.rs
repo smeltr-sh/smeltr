@@ -202,7 +202,9 @@ impl<F> Group<F> {
                 false => spread.and_then(|spread| spread.ranges()).map(Arc::new),
             });
         }
-        let ranges = self.ranges.get().cloned().flatten();
+        let kept = self.ranges.get().cloned().flatten();
+        // Another tool may have changed the table's sort order since the group's last rewrite.
+        let ranges = kept.filter(|ranges| ranges.sorts(table));
         let in_order = theirs && ranges.is_some();
         let order = SortOrder {
             ranges: ranges.or(table.ranges.clone()),
@@ -2861,6 +2863,14 @@ mod tests {
         for file in rewrite(&old, (order, in_order)).unwrap().files {
             let now = file_order(&changed, file.path.as_ref(), || false);
             assert_eq!(now, FileOrder::Table, "on the new order's ranges");
+        }
+        // So does the rest of a group when the columns change places between two of its rewrites.
+        for onto in [Onto::Theirs, Onto::Together] {
+            let group = Group::new(vec![vec![copy(&files[0])]], onto);
+            let (before, _) = group.order(&table, &objects, order_of, object).unwrap();
+            assert_ne!(before.ranges_id(), table.ranges_id(), "ranges of the group's own");
+            let (order, in_order) = group.order(&changed, &objects, order_of, object).unwrap();
+            assert_eq!((order.ranges_id(), in_order), (changed.ranges_id(), false), "{onto:?}");
         }
 
         // The daily run, which commits what each rewrite made, and is stopped after `stop` of them.

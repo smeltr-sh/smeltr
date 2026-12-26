@@ -157,7 +157,7 @@ impl Ranges {
     }
 
     /// Whether they put rows on a curve in `order`.
-    fn sorts(&self, order: &SortOrder) -> bool {
+    pub(crate) fn sorts(&self, order: &SortOrder) -> bool {
         *self.order == *order.name
             && is_object_id(&self.id)
             && self.starts.len() == order.keys.len()
