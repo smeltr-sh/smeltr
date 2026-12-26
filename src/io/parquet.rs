@@ -43,12 +43,13 @@ use arrow_array::{
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType as Arrow, Field, FieldRef, Fields, Schema as ArrowSchema, TimeUnit};
-use parquet::arrow::arrow_writer::ArrowWriterOptions;
+use parquet::arrow::arrow_writer::{ArrowColumnWriter, ArrowRowGroupWriterFactory, ArrowWriterOptions, compute_leaves};
 use parquet::arrow::{ArrowSchemaConverter, ArrowWriter};
 use parquet::basic::{Compression as Codec, LogicalType};
 use parquet::bloom_filter::{BITSET_MIN_LENGTH, Sbbf};
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::properties::{WriterProperties, WriterPropertiesBuilder};
+use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::types::{ColumnPath, SchemaDescriptor, Type as ParquetType, TypePtr};
 
 use crate::core::bits;
@@ -1402,8 +1403,12 @@ fn add_sizes(array: &ArrayRef, sizes: &mut [u32]) {
 /// Writes one Parquet file a row group at a time, so a file larger than memory streams out as it grows.
 pub(crate) struct FileWriter {
     opening: Opening,
-    /// `None` until the rows that choose how the file's variants are shredded have come.
-    open: Option<Open>,
+    /// `None` until the rows that decide how the file's variants are shredded have arrived, and while the file is
+    /// `away`.
+    open: Option<Box<Open>>,
+    away: Option<Away>,
+    /// What the file had when it was last `open`.
+    encoded: EncodedBytes,
     /// Rows not yet written: all of them until the file is open, and a sorted file's until its row group ends.
     held: Vec<RecordBatch>,
     held_bytes: usize,
@@ -1425,6 +1430,24 @@ pub(crate) struct FileWriter {
     compacted: bool,
 }
 
+/// An open file while another thread encodes a block of rows into it ([`FileWriter::write_beside`]). If the writer is
+/// dropped meanwhile, as when a merge fails, that thread ends once it has encoded the block.
+struct Away {
+    thread: std::thread::JoinHandle<Box<Open>>,
+    /// The block's size in Arrow.
+    bytes: usize,
+}
+
+/// The bytes that an open file has encoded, and what its codecs hold.
+#[derive(Clone, Copy, Default)]
+struct EncodedBytes {
+    /// The row group in progress: its pages, compressed, and an estimate of what is not yet in a page.
+    row_group: usize,
+    /// The row groups before it.
+    file: usize,
+    codecs: usize,
+}
+
 /// What a file is opened with.
 struct Opening {
     /// The file's schema, its variants whole: the written columns, then the computed ones.
@@ -1441,7 +1464,13 @@ struct Opening {
 
 /// A file whose columns are chosen.
 pub(crate) struct Open {
-    writer: ArrowWriter<Sink>,
+    /// Its columns, the variants shredded.
+    schema: Arc<ArrowSchema>,
+    writer: SerializedFileWriter<Sink>,
+    row_groups: ArrowRowGroupWriterFactory,
+    /// The row group in progress: for each column of `schema`, the writers of its Parquet columns. Empty before the row
+    /// group's first row.
+    columns: Vec<Vec<ArrowColumnWriter>>,
     sink: Sink,
     /// For each variant column it names, the type that column is shredded into (`parquet_variant::shape`).
     shapes: Vec<(usize, Arrow)>,
@@ -1678,15 +1707,108 @@ impl Opening {
         }
         // Writing to memory fails only on a schema Parquet cannot hold, and `Schema::new` refuses those.
         let options = options.with_properties(self.props.clone());
-        let writer = ArrowWriter::try_new_with_options(sink.clone(), file, options).expect("a writable schema");
+        let writer = ArrowWriter::try_new_with_options(sink.clone(), file.clone(), options);
+        let (writer, row_groups) = (writer.and_then(ArrowWriter::into_serialized_writer)).expect("a writable schema");
         Open {
+            schema: file,
             writer,
+            row_groups,
+            columns: Vec::new(),
             sink,
             shapes,
             codec_bytes,
         }
     }
 }
+
+impl Open {
+    /// Writes `batches` to the row group in progress. This thread and `more` others each encode one column after
+    /// another.
+    fn write(&mut self, batches: impl IntoIterator<Item = RecordBatch>, more: usize) {
+        let batches: Vec<_> = (batches.into_iter())
+            .filter(|batch| batch.num_rows() > 0)
+            .map(|batch| shredded(batch, &self.shapes))
+            .collect();
+        if batches.is_empty() {
+            return;
+        }
+        if self.columns.is_empty() {
+            let at = self.writer.flushed_row_groups().len();
+            self.columns.resize_with(self.schema.fields().len(), Vec::new);
+            let writers = self.row_groups.create_column_writers(at).expect("a writable schema");
+            for (leaf, writer) in writers.into_iter().enumerate() {
+                self.columns[self.writer.schema_descr().get_column_root_idx(leaf)].push(writer);
+            }
+        }
+        let mut left: Vec<_> = self.schema.fields().iter().zip(&mut self.columns).enumerate().collect();
+        if more > 0 {
+            // Taken from the end, so the largest column is encoded first and is less likely to be still running when the
+            // others are done.
+            left.sort_by_cached_key(|(_, (_, writers))| encoded_bytes(writers));
+        }
+        let (left, span) = (Mutex::new(left), tracing::Span::current());
+        let encode = || {
+            while let Some((at, (field, writers))) = { left.lock().pop() } {
+                for batch in &batches {
+                    let leaves = compute_leaves(field, batch.column(at)).expect("a column of the writer's own schema");
+                    for (writer, leaf) in writers.iter_mut().zip(&leaves) {
+                        writer.write(leaf).expect("a column of the writer's own schema");
+                    }
+                }
+            }
+        };
+        std::thread::scope(|threads| {
+            for _ in 0..more {
+                (encoder_thread().spawn_scoped(threads, || span.in_scope(encode))).expect("a thread");
+            }
+            encode();
+        });
+    }
+
+    /// Ends the row group in progress, if it has a row.
+    fn end_row_group(&mut self) {
+        if self.columns.is_empty() {
+            return;
+        }
+        let mut group = self.writer.next_row_group().expect("writing to memory");
+        for writer in self.columns.drain(..).flatten() {
+            let chunk = writer.close().expect("writing to memory");
+            chunk.append_to_row_group(&mut group).expect("writing to memory");
+        }
+        group.close().expect("writing to memory");
+    }
+
+    /// Hands back every byte written so far and not yet taken.
+    fn take(&mut self) -> Vec<u8> {
+        // The bytes sit in the writer's own buffer until it is flushed.
+        self.writer.flush().expect("writing to memory");
+        self.sink.drain()
+    }
+
+    fn encoded(&self) -> EncodedBytes {
+        EncodedBytes {
+            row_group: self.columns.iter().map(|writers| encoded_bytes(writers)).sum(),
+            // The writer counts every byte it has encoded, taken or still buffered on its way to the sink.
+            file: self.writer.bytes_written(),
+            codecs: self.codec_bytes,
+        }
+    }
+}
+
+/// A thread that encodes a block of rows. Its panic reaches the thread that writes the file, so it does not end the
+/// process as a panic of a [`crate::sync::spawn`] thread does.
+fn encoder_thread() -> std::thread::Builder {
+    std::thread::Builder::new().name("smeltr-block-encoder".into())
+}
+
+/// The bytes that the writers of a column have encoded, with an estimate of what is not yet in a page.
+fn encoded_bytes(writers: &[ArrowColumnWriter]) -> usize {
+    writers.iter().map(|writer| writer.get_estimated_total_bytes()).sum()
+}
+
+/// The most bytes of rows, as Arrow holds them, that are encoded in one go on other threads. Smaller blocks spend more
+/// on starting the threads, and larger ones gain nothing.
+const BLOCK_BYTES: usize = 4 << 20;
 
 impl FileWriter {
     /// Returns a writer for rows of chunks cut to `schema`, its bytes written as `props` say: each column whose
@@ -1732,6 +1854,8 @@ impl FileWriter {
         let sorter = cut.as_ref().and_then(|schema| schema.sorter.clone());
         FileWriter {
             open: None,
+            away: None,
+            encoded: EncodedBytes::default(),
             held: Vec::new(),
             rows: 0,
             sketching: Sketching::of(&opening.file, cut.as_ref().map_or(&[][..], |schema| &schema.sketched)),
@@ -1854,6 +1978,14 @@ impl FileWriter {
 
     /// Appends `batch`, of the writer's own schema, to the row group in progress.
     pub(crate) fn write_batch(&mut self, batch: RecordBatch) {
+        self.write_beside(batch, 0);
+    }
+
+    /// Appends `batch` as [`FileWriter::write_batch`] does, and encodes on `threads` other threads while the caller
+    /// goes on. The rows wait until they make a block, and a block waits for the one before it, so the file keeps at
+    /// most [`FileWriter::blocks_bytes`] of rows, plus one batch for each block, in memory for this. A file
+    /// that sorts its rows encodes them when its row group ends, on the caller's thread.
+    pub(crate) fn write_beside(&mut self, batch: RecordBatch, threads: usize) {
         self.sketching.update(&batch);
         if let Some(spreading) = &mut self.spreading {
             (spreading.add(&batch)).expect("columns of types that sort");
@@ -1863,35 +1995,90 @@ impl FileWriter {
         let held = |column: &ArrayRef| column.to_data().get_slice_memory_size().expect("a type Parquet holds");
         self.row_bytes += batch.columns().iter().map(held).sum::<usize>();
         self.held.push(batch);
-        if self.open.is_none() && self.rows >= self.opening.sampled() {
-            self.open = Some(self.opening.open(&self.held));
+        if !self.is_open() && self.rows >= self.opening.sampled() {
+            self.keep(Box::new(self.opening.open(&self.held)));
         }
-        if self.open.is_some() && !self.is_sorted() {
+        if !self.is_open() || self.is_sorted() {
+            return;
+        }
+        match threads.checked_sub(1) {
+            None => {
+                self.opened();
+            }
+            Some(more) if self.held_bytes >= self.blocks_bytes() / 2 => self.encode_beside(more),
+            Some(_) => {}
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        self.open.is_some() || self.away.is_some()
+    }
+
+    fn keep(&mut self, open: Box<Open>) -> &mut Open {
+        self.encoded = open.encoded();
+        self.open.insert(open)
+    }
+
+    /// Starts to encode the rows in `held` on another thread and `more` beside it.
+    fn encode_beside(&mut self, more: usize) {
+        let mut open = self.take_open();
+        self.encoded = open.encoded();
+        let held = std::mem::take(&mut self.held);
+        let bytes = std::mem::take(&mut self.held_bytes);
+        let span = tracing::Span::current();
+        let encode = move || {
+            span.in_scope(|| open.write(held, more));
+            open
+        };
+        let thread = encoder_thread().spawn(encode).expect("a thread");
+        self.away = Some(Away { thread, bytes });
+    }
+
+    /// The open file, once no other thread encodes into it. If it is not open yet, the rows in `held` choose its
+    /// columns.
+    fn take_open(&mut self) -> Box<Open> {
+        match self.away.take() {
+            // If that thread panics, this one panics too.
+            Some(away) => away
+                .thread
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            None => (self.open.take()).unwrap_or_else(|| Box::new(self.opening.open(&self.held))),
+        }
+    }
+
+    /// The most bytes that [`FileWriter::write_beside`] keeps in memory as rows, not counting the one batch by which
+    /// each block can pass its half: the block being encoded, and the one that fills meanwhile.
+    pub(crate) fn blocks_bytes(&self) -> usize {
+        2 * BLOCK_BYTES.min(self.opening.row_groups.bytes / 32)
+    }
+
+    /// Whether `full` is true of this file when its rows are counted at their encoded size.
+    pub(crate) fn is_full(&mut self, full: impl Fn(&FileWriter) -> bool) -> bool {
+        if full(self) && self.is_open() && !self.is_sorted() {
             self.opened();
         }
+        full(self)
     }
 
     /// The open file, with every row in `held` written to it, sorted first if the file is sorted. If it is not open yet,
     /// those rows choose its columns first.
     pub(crate) fn opened(&mut self) -> &mut Open {
-        let open = self.open.get_or_insert_with(|| self.opening.open(&self.held));
-        let write = |batch| {
-            let batch = shredded(batch, &open.shapes);
-            open.writer.write(&batch).expect("a batch of the writer's own schema");
-        };
+        let mut open = self.take_open();
         self.held_bytes = 0;
         let held = std::mem::take(&mut self.held);
         match &self.sorter {
-            Some(sorter) => (sorter.sort(&held, write)).expect("columns of the types the sorter was made for"),
-            None => held.into_iter().for_each(write),
+            Some(sorter) => (sorter.sort(&held, |batch| open.write([batch], 0)))
+                .expect("columns of the types the sorter was made for"),
+            None => open.write(held, 0),
         }
-        open
+        self.keep(open)
     }
 
     /// Bytes of the row group in progress: its pages, compressed, and what is not yet in a page, encoded. Rows still
     /// in `held` count at their size in Arrow.
     pub(crate) fn in_progress_bytes(&self) -> usize {
-        self.held_bytes + self.open.as_ref().map_or(0, |open| open.writer.in_progress_size())
+        self.held_bytes + self.away.as_ref().map_or(0, |away| away.bytes) + self.encoded.row_group
     }
 
     /// How many more bytes the row group in progress takes before it ends.
@@ -1906,8 +2093,12 @@ impl FileWriter {
     /// The memory this file uses besides the bytes it has encoded: its columns' codecs and bloom filters until the row
     /// group in progress is taken, and its sketches until the file is finished.
     pub fn codec_bytes(&self) -> usize {
-        let open = self.open.as_ref().filter(|_| self.in_progress_bytes() > 0);
-        open.map_or(0, |open| open.codec_bytes) + self.sketch_bytes()
+        let codecs = if self.in_progress_bytes() > 0 {
+            self.encoded.codecs
+        } else {
+            0
+        };
+        codecs + self.sketch_bytes()
     }
 
     fn sketch_bytes(&self) -> usize {
@@ -1926,22 +2117,21 @@ impl FileWriter {
     /// in progress and nothing is pending.
     pub(crate) fn take_row_group(&mut self) -> Vec<u8> {
         self.row_bytes = 0;
-        let Open { writer, sink, .. } = self.opened();
+        let open = self.opened();
         // Only the file's magic is pending before the first row, and it goes out with the first row group.
-        if writer.in_progress_rows() == 0 {
+        if open.columns.is_empty() {
             return Vec::new();
         }
-        writer.flush().expect("writing to memory");
-        // The row group's bytes sit in the writer's own buffer until it is synced.
-        writer.sync().expect("writing to memory");
-        sink.drain()
+        open.end_row_group();
+        let bytes = open.take();
+        self.encoded = open.encoded();
+        bytes
     }
 
     /// Bytes the finished file will have had so far: taken bytes plus what `take_row_group` would return now
     /// (an estimate for the row group in progress).
     pub(crate) fn bytes_written(&self) -> usize {
-        // The writer counts every byte it has encoded, taken or still buffered on its way to the sink.
-        self.open.as_ref().map_or(0, |open| open.writer.bytes_written()) + self.in_progress_bytes()
+        self.encoded.file + self.in_progress_bytes()
     }
 
     /// Row count written, in progress included.
@@ -1954,13 +2144,13 @@ impl FileWriter {
         let sort_order = self.sort_order().cloned();
         let spreading = self.spreading.take();
         let (rows, compacted) = (self.rows, self.compacted);
-        let Open { writer, sink, .. } = self.opened();
+        let open = self.opened();
+        open.end_row_group();
         if let Some(spreading) = spreading {
-            writer.append_key_value_metadata(spreading.footer(rows, compacted));
+            open.writer.append_key_value_metadata(spreading.footer(rows, compacted));
         }
-        let metadata = writer.finish().expect("writing to memory");
-        writer.sync().expect("writing to memory");
-        let bytes = sink.drain();
+        let metadata = open.writer.finish().expect("writing to memory");
+        let bytes = open.take();
         let sketches = self.sketching.finish();
         let written = Written {
             metadata,
@@ -2834,7 +3024,9 @@ pub(crate) mod tests {
         assert_eq!(w.codec_bytes(), filter);
         assert_eq!(w.most_codec_bytes(), filter);
         assert_eq!(codec_bytes(&schema, &options), filter, "counted before a file opens");
-        let held = w.open.as_ref().unwrap().writer.memory_size();
+        let held: usize = (w.open.as_ref().unwrap().columns.iter().flatten())
+            .map(|column| column.memory_size())
+            .sum();
         assert!(held >= filter, "the writer holds {held}");
         assert!(w.in_progress_bytes() < filter, "and leaves it out of the encoded size");
         w.take_row_group();
@@ -4928,6 +5120,109 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>(),
             ["x", "y"]
         );
+    }
+
+    #[test]
+    fn a_file_has_the_bytes_that_arrows_writer_gives_it_whatever_threads_encode_it() {
+        const ROWS: usize = 1_000;
+        let number = Field::new("n", Arrow::Int64, true);
+        let pair = Fields::from(vec![number.clone(), Field::new("text", Arrow::Utf8, true)]);
+        let schema = Arc::new(ArrowSchema::new(vec![
+            number,
+            Field::new("text", Arrow::Utf8, true),
+            Field::new("pair", Arrow::Struct(pair.clone()), true),
+            Field::new("doc", variant_group(), true),
+        ]));
+        let mut rng = crate::fuzz::Rng::seeded(1);
+        let batches: Vec<RecordBatch> = (0..40)
+            .map(|_| {
+                let numbers: ArrayRef = Arc::new((0..ROWS).map(|_| rng.below(1 << 40) as i64).collect::<Int64Array>());
+                let texts = (0..ROWS).map(|_| (!rng.chance(5)).then(|| format!("text {}", rng.below(5_000))));
+                let texts: ArrayRef = Arc::new(texts.collect::<StringArray>());
+                let both = StructArray::new(pair.clone(), vec![numbers.clone(), texts.clone()], None);
+                let docs: Vec<String> = (0..ROWS)
+                    .map(|i| format!(r#"{{"at": {i}, "name": "{}"}}"#, rng.below(9)))
+                    .collect();
+                let docs =
+                    crate::io::parquet_variant::tests::docs(&docs.iter().map(String::as_str).collect::<Vec<_>>());
+                let docs = crate::io::parquet_variant::whole(&docs).unwrap();
+                RecordBatch::try_new(schema.clone(), vec![numbers, texts, Arc::new(both), docs]).unwrap()
+            })
+            .collect();
+        let properties = properties(Compression::Zstd(1), None)
+            .set_bloom_filter_enabled(true)
+            .build();
+        // The file, with how many threads each batch had to encode on. Then how many batches came while a block was being
+        // encoded, the batches that ended a row group, and how the variant is shredded.
+        let written = |threads: &dyn Fn(usize) -> usize| {
+            let row_groups = RowGroups {
+                bytes: 300_000,
+                uncompressed: false,
+            };
+            let shredding = Shredding { rows: 100, columns: 10 };
+            let mut writer = FileWriter::of_table(schema.clone(), &properties, &[], Some(shredding), row_groups);
+            let (mut bytes, mut away, mut ends) = (Vec::new(), 0, Vec::new());
+            for (at, batch) in batches.iter().enumerate() {
+                let batch_bytes = batch.get_array_memory_size();
+                writer.write_beside(batch.clone(), threads(at));
+                if let Some(block) = &writer.away {
+                    away += 1;
+                    assert!(writer.held_bytes + block.bytes <= writer.blocks_bytes() + 2 * batch_bytes);
+                }
+                if writer.is_full(|writer| writer.row_group_room() == 0) {
+                    bytes.extend(writer.take_row_group());
+                    ends.push(at);
+                }
+            }
+            let shapes = writer.opened().shapes.clone();
+            bytes.extend(writer.finish().0);
+            (bytes, away, ends, shapes)
+        };
+        let (alone, away, ends, shapes) = written(&|_| 0);
+        assert!(ends.len() > 2, "{ends:?}");
+        assert_eq!(away, 0);
+
+        let first = shredded(batches[0].clone(), &shapes);
+        let options = ArrowWriterOptions::new().with_properties(properties.clone());
+        let mut arrow = ArrowWriter::try_new_with_options(Vec::new(), first.schema(), options).unwrap();
+        for (at, batch) in batches.iter().enumerate() {
+            arrow.write(&shredded(batch.clone(), &shapes)).unwrap();
+            if ends.contains(&at) {
+                arrow.flush().unwrap();
+            }
+        }
+        assert!(
+            arrow.into_inner().unwrap() == alone,
+            "Arrow's own writer makes another file"
+        );
+
+        for threads in [&|_| 1, &|_| 3, &|at| at % 3] as [&dyn Fn(usize) -> usize; 3] {
+            let (beside, away, ..) = written(threads);
+            assert!(away > 0, "no block was encoded on another thread");
+            assert!(
+                beside == alone,
+                "{} bytes, and {} on its own thread",
+                beside.len(),
+                alone.len()
+            );
+        }
+    }
+
+    #[test]
+    fn a_panic_on_an_encoding_thread_goes_on_in_the_thread_that_writes_the_file() {
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new("n", Arrow::Int64, true)]));
+        let row_groups = RowGroups {
+            bytes: 1 << 10,
+            uncompressed: false,
+        };
+        for threads in [1, 2] {
+            let mut writer = FileWriter::of_table(schema.clone(), &Compression::None.into(), &[], None, row_groups);
+            let text: ArrayRef = Arc::new(StringArray::from(vec!["not a number"; 1_000]));
+            writer.write_beside(RecordBatch::try_from_iter([("n", text)]).unwrap(), threads);
+            assert!(writer.away.is_some());
+            let finish = std::panic::AssertUnwindSafe(|| writer.finish());
+            assert!(std::panic::catch_unwind(finish).is_err());
+        }
     }
 
     /// A writer of a table's files whose one column is a variant, shredded by its first `rows` rows.
