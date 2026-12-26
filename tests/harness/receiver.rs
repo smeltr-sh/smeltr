@@ -9,6 +9,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use serde_json::Value;
 use smeltr::core::error::ExceptionKind;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{ConnectionLimits, Receiver, ReceiverConfig, SecretRef, SourceConfig, SourceKind};
@@ -459,6 +460,21 @@ pub fn undecoded(source: &mut Box<dyn Source>, meta: &SourceMeta) -> String {
     decoded.batch.reclaim(&mut pool);
     commit(source, &payloads);
     why.flatten().expect("a request that does not decode")
+}
+
+/// The bytes of the records a socket receiver reading `format` took, or an error naming the first not recorded as sent
+/// from `remote`.
+pub fn read_back(records: &[SourceRecord], format: &str, remote: &str) -> Result<Vec<Vec<u8>>, String> {
+    let objects = SourceMeta::SOCKET_RECEIVER.objects(records, Some(format));
+    (records.iter().zip(objects))
+        .map(|(r, object)| {
+            let text = |key: &str| object.get(key).and_then(Value::as_str).map(str::to_string);
+            if text("remote").as_deref() != Some(remote) || text("type").as_deref() != Some("socketReceiver") {
+                return Err(format!("a record filed as from another: {object:?}"));
+            }
+            Ok(r.bytes().unwrap().to_vec())
+        })
+        .collect()
 }
 
 /// Commits every batch of `polled`.

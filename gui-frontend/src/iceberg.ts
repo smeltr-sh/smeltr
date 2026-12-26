@@ -1,7 +1,7 @@
 // What an Iceberg source or destination may be, in the terms the form asks it in.
 //
-// The Rust side is the authority: `config_file::load::check_iceberg` refuses each of these. Everything here says the
-// same thing earlier, in the field that caused it.
+// The Rust side is the authority: `config_file::load::destination::iceberg` refuses each of these. Everything here says
+// the same thing earlier, in the field that caused it.
 
 import type { DestinationDto, IcebergTable } from './api';
 import { accessModified, credentialOf } from './ConnectorAccess.svelte';
@@ -21,7 +21,7 @@ export const SIGN_INS: Record<CatalogSignIn, string> = {
 };
 
 /** The services an Iceberg catalog signed with AWS signatures answers as: Glue's Iceberg endpoint, and S3 Tables
- * (`config_file::load::SIGNING_NAMES`). */
+ * (`config_file::load::destination::iceberg::SIGNING_NAMES`). */
 export const SIGNING_NAMES = ['glue', 's3tables'] as const;
 
 /** Whether the table looks like one in S3 Tables, so maintain table is off by default. Mirrors

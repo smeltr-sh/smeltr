@@ -20,7 +20,8 @@ use crate::leader::store::Actor;
 use crate::leader::tree::TreeFiles;
 use crate::leader::{AppState, blocking, blocking_answer};
 
-use crate::leader::api::config::{Addressed, Naming, Touches, Writing, group_of, merged_file, store_lookup_file};
+use crate::leader::api::config::{Addressed, Touches, Writing, group_of, merged_file};
+use crate::leader::api::lookups::{Naming, store_lookup_file};
 use crate::leader::api::moves::Go;
 
 pub(crate) fn routes() -> Routes<AppState> {

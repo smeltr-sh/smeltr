@@ -4,6 +4,7 @@ import { mount, tick, unmount } from 'svelte';
 import PipelineEditor from './PipelineEditor.svelte';
 import { setBranch, setScope, SHARED_SCOPE } from './api';
 import { dropAll } from './edits';
+import { editorAnswer } from './editorAnswers';
 import { load, signedOut } from './session';
 
 let editor: ReturnType<typeof mount> | undefined;
@@ -44,23 +45,7 @@ beforeEach(async () => {
         };
         return new Response(JSON.stringify(answer), { status: 200 });
       }
-      if (url.pathname === '/api/captures/c1/records') {
-        answer = {
-          ok: true,
-          errors: [],
-          columns: [{ name: '_raw', type: 'str' }],
-          rows: [{ values: ['one'] }, { values: ['two'] }],
-        };
-        return new Response(JSON.stringify(answer), { status: 200 });
-      }
-      if (url.pathname === '/api/auth/session') {
-        answer = {
-          authenticated: true,
-          administrator: false,
-          mustChangePassword: false,
-          access: { administrator: false, areas: { shared: 'viewer' } },
-        };
-      } else if (url.pathname === '/api/areas/shared') {
+      if (url.pathname === '/api/areas/shared') {
         answer = {
           ok: true,
           config: {
@@ -69,30 +54,17 @@ beforeEach(async () => {
           },
           errors: [],
         };
-      } else if (url.pathname === '/api/worker-groups') {
-        answer = { ok: true, groups: [], errors: [] };
-      } else if (url.pathname.endsWith('/connections')) {
-        answer = {
-          ok: true,
-          errors: [],
-          upstream: [],
-          downstream: [],
-          groups: [],
-          drawnIn: [],
-          iceberg: false,
-          delta: false,
-          partitionedBy: {},
-        };
       } else if (url.pathname === '/api/areas/shared/pipelines/audit') {
         answer = { ok: true, pipeline: { id: 'audit', name: 'Audit', steps: [] }, errors: [] };
-      } else if (url.pathname === '/api/areas/shared/samples') {
-        answer = { ok: true, samples: [], errors: [] };
       } else if (url.pathname === '/api/areas/shared/tests') {
         answer = { ok: true, tests: [], errors: [] };
       } else if (url.pathname === '/api/areas/shared/preview/pipeline') {
         previews.push(JSON.parse(init!.body as string));
         answer = { ok: true, stage: null, errors: [], rows: [], parsers: [] };
       } else {
+        answer = editorAnswer(url.pathname, { administrator: false, areas: { shared: 'viewer' } });
+      }
+      if (!answer) {
         // What an editor alone may ask for.
         return new Response(JSON.stringify({ ok: false, error: 'this needs editor in shared' }), {
           status: 403,
