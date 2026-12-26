@@ -404,9 +404,9 @@ impl Spreading {
         })
     }
 
-    /// Adds the rows of `batches`. When they have many values of a column, only a sample of those goes into its sketch: the
-    /// values are divided into groups of one size, and one picked at random from each stands for its group. A pick at a
-    /// fixed place could follow a pattern that repeats in the rows.
+    /// Adds the rows of `batches`. When they have many values of a column, only a sample of those goes into its sketch:
+    /// the values are divided into groups of equal size, and one picked at random from each stands for its group. A pick
+    /// at a fixed place could follow a pattern that repeats in the rows.
     pub(crate) fn add(&mut self, batches: &[RecordBatch]) -> Result<(), String> {
         if self.merge.is_some() {
             return Ok(());
