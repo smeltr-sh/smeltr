@@ -330,7 +330,7 @@
               >{expires(key.expiresAt)}</td
             >
             <td class="dim">{when(key.lastUsedAt)}</td>
-            <td class="right">
+            <td class="row-actions">
               <Button type="button" disabled={busy ? BUSY : ''} onclick={() => revoke(key)}
                 >Revoke</Button
               >
@@ -374,10 +374,6 @@
   .dim {
     color: var(--dim);
     font-size: var(--text-body);
-  }
-
-  .right {
-    text-align: right;
   }
 
   .row {

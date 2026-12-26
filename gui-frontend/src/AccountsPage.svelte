@@ -530,126 +530,131 @@
     {:else if shownRoles.length === 0}
       <p class="dim">No roles yet.</p>
     {:else}
-      <table class="readings">
-        <thead>
-          <tr>
-            <th>Role</th>
-            <th>SSO groups</th>
-            <th>Access</th>
-            <th></th>
-          </tr>
-        </thead>
-        <tbody>
-          {#each shownRoles as role (role.name)}
-            <tr class:expanded={openRole === role.name}>
-              <td><div class="name mono">{role.name}</div></td>
-              <td>
-                <div class="pills">
-                  {#each role.groups as group (group)}
-                    <span class="pill mono">{group}</span>
-                  {:else}
-                    <span class="dim">—</span>
-                  {/each}
-                </div>
-              </td>
-              <td>
-                <div class="pills">
-                  {#if role.builtIn}
-                    <span class="pill">everything</span>
-                  {:else}
-                    {#each heldBy(role) as [area, level] (area)}
-                      <span class="pill area"
-                        ><span
-                          class="dot"
-                          class:hued={hueOf(area) !== null}
-                          style:--h={hueOf(area)}
-                          aria-hidden="true"
-                        ></span>{area}
-                        <span class="level">{level}</span></span
-                      >
-                    {/each}
-                  {/if}
-                </div>
-              </td>
-              <td class="right">
-                <button
-                  type="button"
-                  aria-expanded={openRole === role.name}
-                  onclick={() => openRow(role)}
-                >
-                  {openRole === role.name ? 'Close' : 'Manage'}
-                </button>
-              </td>
+      <div class="table-wrap">
+        <table class="readings">
+          <thead>
+            <tr>
+              <th>Role</th>
+              <th>SSO groups</th>
+              <th>Access</th>
+              <th></th>
             </tr>
-            {#if openRole === role.name}
-              <tr class="fold">
-                <td colspan="4">
-                  <form class="panel" onsubmit={(e) => saveRole(e, role.name)}>
-                    <Field label="SSO groups">
-                      {#snippet help()}
-                        One to a line, exactly as your provider names it. An SSO account in any of
-                        them holds this role.
-                      {/snippet}
-                      <textarea rows="3" bind:value={draft.groups} autocomplete="off"></textarea>
-                    </Field>
-                    {#if role.builtIn}
-                      <p class="dim">The administrator role holds everything, in every area.</p>
+          </thead>
+          <tbody>
+            {#each shownRoles as role (role.name)}
+              <tr class:expanded={openRole === role.name}>
+                <td><div class="name mono">{role.name}</div></td>
+                <td data-label="SSO groups">
+                  <div class="pills">
+                    {#each role.groups as group (group)}
+                      <span class="pill mono">{group}</span>
                     {:else}
-                      <Field label="Access" group>
-                        {#snippet help()}
-                          Viewers read, editors save on branches, deployers approve and deploy.
-                          Holding any area gives viewer in shared too.
-                        {/snippet}
-                        <div class="levels">
-                          {#each formAreas as area (area.id)}
-                            <span class="area-name"
-                              ><span
-                                class="dot"
-                                class:hued={area.hue !== null}
-                                style:--h={area.hue}
-                                aria-hidden="true"
-                              ></span>{area.id}</span
-                            >
-                            <select aria-label="{area.id} level" bind:value={draft.areas[area.id]}>
-                              <option value="">—</option>
-                              {#each LEVELS as level (level)}<option value={level}>{level}</option
-                                >{/each}
-                            </select>
-                          {/each}
-                        </div>
-                      </Field>
+                      <span class="dim">—</span>
+                    {/each}
+                  </div>
+                </td>
+                <td data-label="Access">
+                  <div class="pills">
+                    {#if role.builtIn}
+                      <span class="pill">everything</span>
+                    {:else}
+                      {#each heldBy(role) as [area, level] (area)}
+                        <span class="pill area"
+                          ><span
+                            class="dot"
+                            class:hued={hueOf(area) !== null}
+                            style:--h={hueOf(area)}
+                            aria-hidden="true"
+                          ></span>{area}
+                          <span class="level">{level}</span></span
+                        >
+                      {/each}
                     {/if}
-                    <InlineError message={roleError} />
-                    <div class="actions split">
-                      {#if role.builtIn}
-                        <span></span>
-                      {:else}
-                        <Button
-                          type="button"
-                          onclick={() => removeRole(role.name)}
-                          disabled={busy ? BUSY : ''}>Remove role</Button
-                        >
-                      {/if}
-                      <span class="buttons">
-                        <button type="button" onclick={closeRow}>Cancel</button>
-                        <Button
-                          class="primary"
-                          type="submit"
-                          disabled={busy
-                            ? BUSY
-                            : !givesSomething
-                              ? 'Give the role at least one permission first.'
-                              : ''}>Save</Button
-                        >
-                      </span>
-                    </div>
-                  </form>
+                  </div>
+                </td>
+                <td class="row-actions">
+                  <button
+                    type="button"
+                    aria-expanded={openRole === role.name}
+                    onclick={() => openRow(role)}
+                  >
+                    {openRole === role.name ? 'Close' : 'Manage'}
+                  </button>
                 </td>
               </tr>
-            {/if}
-          {/each}
-        </tbody>
-      </table>
+              {#if openRole === role.name}
+                <tr class="fold">
+                  <td class="whole" colspan="4">
+                    <form class="panel" onsubmit={(e) => saveRole(e, role.name)}>
+                      <Field label="SSO groups">
+                        {#snippet help()}
+                          One to a line, exactly as your provider names it. An SSO account in any of
+                          them holds this role.
+                        {/snippet}
+                        <textarea rows="3" bind:value={draft.groups} autocomplete="off"></textarea>
+                      </Field>
+                      {#if role.builtIn}
+                        <p class="dim">The administrator role holds everything, in every area.</p>
+                      {:else}
+                        <Field label="Access" group>
+                          {#snippet help()}
+                            Viewers read, editors save on branches, deployers approve and deploy.
+                            Holding any area gives viewer in shared too.
+                          {/snippet}
+                          <div class="levels">
+                            {#each formAreas as area (area.id)}
+                              <span class="area-name"
+                                ><span
+                                  class="dot"
+                                  class:hued={area.hue !== null}
+                                  style:--h={area.hue}
+                                  aria-hidden="true"
+                                ></span>{area.id}</span
+                              >
+                              <select
+                                aria-label="{area.id} level"
+                                bind:value={draft.areas[area.id]}
+                              >
+                                <option value="">—</option>
+                                {#each LEVELS as level (level)}<option value={level}>{level}</option
+                                  >{/each}
+                              </select>
+                            {/each}
+                          </div>
+                        </Field>
+                      {/if}
+                      <InlineError message={roleError} />
+                      <div class="actions split">
+                        {#if role.builtIn}
+                          <span></span>
+                        {:else}
+                          <Button
+                            type="button"
+                            onclick={() => removeRole(role.name)}
+                            disabled={busy ? BUSY : ''}>Remove role</Button
+                          >
+                        {/if}
+                        <span class="buttons">
+                          <button type="button" onclick={closeRow}>Cancel</button>
+                          <Button
+                            class="primary"
+                            type="submit"
+                            disabled={busy
+                              ? BUSY
+                              : !givesSomething
+                                ? 'Give the role at least one permission first.'
+                                : ''}>Save</Button
+                          >
+                        </span>
+                      </div>
+                    </form>
+                  </td>
+                </tr>
+              {/if}
+            {/each}
+          </tbody>
+        </table>
+      </div>
     {/if}
   {:else}
     {#if message}<p class="message" role="status">{message}</p>{/if}
@@ -680,99 +685,101 @@
       {#if sortedAccounts.length === 0}
         <p class="dim">No account matches.</p>
       {:else}
-        <table class="readings">
-          <thead>
-            <tr>
-              <th aria-sort={accountSort.aria('account')}
-                ><SortButton sort={accountSort} key="account">Account</SortButton></th
-              >
-              <th aria-sort={accountSort.aria('state')}
-                ><SortButton sort={accountSort} key="state">State</SortButton></th
-              >
-              <th class="wide" aria-sort={accountSort.aria('signIn')}
-                ><SortButton sort={accountSort} key="signIn">Sign-in</SortButton></th
-              >
-              <th aria-sort={accountSort.aria('roles')}
-                ><SortButton sort={accountSort} key="roles">Roles</SortButton></th
-              >
-              <th></th>
-            </tr>
-          </thead>
-          <tbody>
-            {#each sortedAccounts as account (account.id)}
-              <tr class:expanded={open === account.id}>
-                <td>
-                  <div class="name">{account.displayName}{account.id === me ? ' · you' : ''}</div>
-                  <!-- An OIDC account is known by its provider's login, which the
-                   provider may not share. -->
-                  {#if account.authSource === 'oidc'}
-                    {#if account.providerLogin}<div class="dim mono">
-                        {account.providerLogin}
-                      </div>{/if}
-                  {:else if account.authSource === 'key'}
-                    <div class="dim">{keyCount(account)}</div>
-                  {:else}
-                    <div class="dim mono">{account.username ?? '—'}</div>
-                  {/if}
-                </td>
-                <td
-                  ><span class="pill" class:off={!account.enabled}
-                    >{account.enabled ? 'Enabled' : 'Disabled'}</span
-                  ></td
+        <div class="table-wrap">
+          <table class="readings">
+            <thead>
+              <tr>
+                <th aria-sort={accountSort.aria('account')}
+                  ><SortButton sort={accountSort} key="account">Account</SortButton></th
                 >
-                <td class="wide dim">{signIn(account)}</td>
-                <td>
-                  <div class="pills">
-                    {#each account.roles as role (role)}
-                      <span class="pill mono">{role}</span>
-                    {/each}
-                    {#each account.groups.filter((g) => !givesRole(g)) as group (group)}
-                      <button type="button" class="pill ghost mono" onclick={() => roleFor(group)}
-                        >+ {group}</button
-                      >
-                    {/each}
-                  </div>
-                </td>
-                <td class="right">
-                  <button
-                    type="button"
-                    aria-expanded={open === account.id}
-                    onclick={() => {
-                      const closing = open === account.id;
-                      reset();
-                      message = '';
-                      open = closing ? null : account.id;
-                    }}
-                  >
-                    {open === account.id ? 'Close' : 'Manage'}
-                  </button>
-                </td>
+                <th aria-sort={accountSort.aria('state')}
+                  ><SortButton sort={accountSort} key="state">State</SortButton></th
+                >
+                <th aria-sort={accountSort.aria('signIn')}
+                  ><SortButton sort={accountSort} key="signIn">Sign-in</SortButton></th
+                >
+                <th aria-sort={accountSort.aria('roles')}
+                  ><SortButton sort={accountSort} key="roles">Roles</SortButton></th
+                >
+                <th></th>
               </tr>
-              {#if open === account.id}
-                <tr class="fold">
-                  <td colspan="5">
-                    <AccountFold
-                      {account}
-                      {roles}
-                      {me}
-                      onchanged={accountChanged}
-                      onkey={(created) =>
-                        (keyHandovers = [
-                          ...keyHandovers,
-                          { ...created, account: account.displayName },
-                        ])}
-                      onpassword={(result) =>
-                        (handovers = [
-                          ...handovers.filter((h) => h.userId !== result.userId),
-                          result,
-                        ])}
-                    />
+            </thead>
+            <tbody>
+              {#each sortedAccounts as account (account.id)}
+                <tr class:expanded={open === account.id}>
+                  <td>
+                    <div class="name">{account.displayName}{account.id === me ? ' · you' : ''}</div>
+                    <!-- An OIDC account is known by its provider's login, which the
+                   provider may not share. -->
+                    {#if account.authSource === 'oidc'}
+                      {#if account.providerLogin}<div class="dim mono">
+                          {account.providerLogin}
+                        </div>{/if}
+                    {:else if account.authSource === 'key'}
+                      <div class="dim">{keyCount(account)}</div>
+                    {:else}
+                      <div class="dim mono">{account.username ?? '—'}</div>
+                    {/if}
+                  </td>
+                  <td
+                    ><span class="pill" class:off={!account.enabled}
+                      >{account.enabled ? 'Enabled' : 'Disabled'}</span
+                    ></td
+                  >
+                  <td class="dim" data-label="Sign-in">{signIn(account)}</td>
+                  <td data-label="Roles">
+                    <div class="pills">
+                      {#each account.roles as role (role)}
+                        <span class="pill mono">{role}</span>
+                      {/each}
+                      {#each account.groups.filter((g) => !givesRole(g)) as group (group)}
+                        <button type="button" class="pill ghost mono" onclick={() => roleFor(group)}
+                          >+ {group}</button
+                        >
+                      {/each}
+                    </div>
+                  </td>
+                  <td class="row-actions">
+                    <button
+                      type="button"
+                      aria-expanded={open === account.id}
+                      onclick={() => {
+                        const closing = open === account.id;
+                        reset();
+                        message = '';
+                        open = closing ? null : account.id;
+                      }}
+                    >
+                      {open === account.id ? 'Close' : 'Manage'}
+                    </button>
                   </td>
                 </tr>
-              {/if}
-            {/each}
-          </tbody>
-        </table>
+                {#if open === account.id}
+                  <tr class="fold">
+                    <td class="whole" colspan="5">
+                      <AccountFold
+                        {account}
+                        {roles}
+                        {me}
+                        onchanged={accountChanged}
+                        onkey={(created) =>
+                          (keyHandovers = [
+                            ...keyHandovers,
+                            { ...created, account: account.displayName },
+                          ])}
+                        onpassword={(result) =>
+                          (handovers = [
+                            ...handovers.filter((h) => h.userId !== result.userId),
+                            result,
+                          ])}
+                      />
+                    </td>
+                  </tr>
+                {/if}
+              {/each}
+            </tbody>
+          </table>
+        </div>
       {/if}
     {/if}
   {/if}
@@ -784,13 +791,16 @@
     vertical-align: top;
   }
 
-  tr.expanded td {
+  tr.expanded,
+  tr.fold {
     background: var(--panel);
+  }
+
+  tr.expanded td {
     border-bottom-color: transparent;
   }
 
   .fold td {
-    background: var(--panel);
     padding: 0 0.75rem 1rem;
   }
 
@@ -807,12 +817,6 @@
   .dim {
     color: var(--dim);
     font-size: var(--text-body);
-  }
-
-  /* A paragraph is a sentence someone reads, so it takes the text color around it
-     (ink, or the handover's own); a username or an auth source in a row stays dim. */
-  .right {
-    text-align: right;
   }
 
   .pill {
@@ -984,9 +988,6 @@
   }
 
   @media (max-width: 720px) {
-    .wide {
-      display: none;
-    }
     .pair {
       grid-template-columns: 1fr;
     }

@@ -266,102 +266,104 @@
         : 'Nothing has been delivered yet. A worker sends what it has said on its next heartbeat.'}
     </p>
   {:else}
-    <table class="readings">
-      <thead>
-        <tr>
-          <th>when</th>
-          <th>level</th>
-          <th>about</th>
-          <th>message</th>
-          <th>worker</th>
-        </tr>
-      </thead>
-      <tbody>
-        {#each rows as row (row.id)}
-          {@const detail = fields(row)}
-          <tr class:open={opened[row.id]}>
-            <td class="mono when">{clockTime(row.atMillis)}</td>
-            <td><span class="chip {row.level} on">{row.level}</span></td>
-            <td class="mono about">
-              {#each detail.filter( (d) => OBJECT_KINDS.includes(d.name as MapNodeKind) ) as o (`${o.name}:${o.value}`)}
-                <span class="dim">{o.name}</span>
-                <button
-                  type="button"
-                  class="link"
-                  onclick={() =>
-                    go({
-                      ...resetCursor(filters),
-                      [o.name]: o.value,
-                      ...(o.name === 'pipeline' && {
-                        pipelineId: detail.find((d) => d.name === 'pipeline_id')?.value,
-                      }),
-                    })}
-                >
-                  {o.value}
-                </button>
-              {:else}
-                {#if row.class}
-                  <span class="dim">class</span>
+    <div class="table-wrap">
+      <table class="readings">
+        <thead>
+          <tr>
+            <th>when</th>
+            <th>level</th>
+            <th>about</th>
+            <th>message</th>
+            <th>worker</th>
+          </tr>
+        </thead>
+        <tbody>
+          {#each rows as row (row.id)}
+            {@const detail = fields(row)}
+            <tr class:open={opened[row.id]}>
+              <td class="mono when">{clockTime(row.atMillis)}</td>
+              <td><span class="chip {row.level} on">{row.level}</span></td>
+              <td class="mono about">
+                {#each detail.filter( (d) => OBJECT_KINDS.includes(d.name as MapNodeKind) ) as o (`${o.name}:${o.value}`)}
+                  <span class="dim">{o.name}</span>
                   <button
                     type="button"
                     class="link"
-                    onclick={() => go({ ...resetCursor(filters), class: row.class ?? undefined })}
+                    onclick={() =>
+                      go({
+                        ...resetCursor(filters),
+                        [o.name]: o.value,
+                        ...(o.name === 'pipeline' && {
+                          pipelineId: detail.find((d) => d.name === 'pipeline_id')?.value,
+                        }),
+                      })}
                   >
-                    {row.class}
+                    {o.value}
+                  </button>
+                {:else}
+                  {#if row.class}
+                    <span class="dim">class</span>
+                    <button
+                      type="button"
+                      class="link"
+                      onclick={() => go({ ...resetCursor(filters), class: row.class ?? undefined })}
+                    >
+                      {row.class}
+                    </button>
+                  {/if}
+                {/each}
+              </td>
+              <td class="whole">
+                {row.message}{#if wasTruncated(row.message, messageLimit)}<span
+                    class="dim"
+                    title="cut to {messageLimit} characters on delivery">…</span
+                  >{/if}
+                {#each detail.filter((d) => d.name === 'error') as e, at (at)}
+                  <div class="mono error-field"><span class="dim">error:</span> {e.value}</div>
+                {/each}
+                {#if detail.length > 0}
+                  <button
+                    type="button"
+                    class="link fields"
+                    onclick={() => (opened[row.id] = !opened[row.id])}
+                  >
+                    {opened[row.id]
+                      ? 'hide'
+                      : `${detail.length} field${detail.length === 1 ? '' : 's'}`}
                   </button>
                 {/if}
-              {/each}
-            </td>
-            <td>
-              {row.message}{#if wasTruncated(row.message, messageLimit)}<span
-                  class="dim"
-                  title="cut to {messageLimit} characters on delivery">…</span
-                >{/if}
-              {#each detail.filter((d) => d.name === 'error') as e, at (at)}
-                <div class="mono error-field"><span class="dim">error:</span> {e.value}</div>
-              {/each}
-              {#if detail.length > 0}
+                {#if opened[row.id]}
+                  <dl class="detail">
+                    {#each detail as field, at (at)}
+                      <dt class="mono">{field.name}</dt>
+                      <dd class="mono">{field.value}</dd>
+                    {/each}
+                  </dl>
+                {/if}
+              </td>
+              <td class="mono who" data-label="worker">
                 <button
                   type="button"
-                  class="link fields"
-                  onclick={() => (opened[row.id] = !opened[row.id])}
+                  class="link"
+                  onclick={() => go({ ...resetCursor(filters), worker: row.workerId })}
                 >
-                  {opened[row.id]
-                    ? 'hide'
-                    : `${detail.length} field${detail.length === 1 ? '' : 's'}`}
+                  {row.workerId}
                 </button>
-              {/if}
-              {#if opened[row.id]}
-                <dl class="detail">
-                  {#each detail as field, at (at)}
-                    <dt class="mono">{field.name}</dt>
-                    <dd class="mono">{field.value}</dd>
-                  {/each}
-                </dl>
-              {/if}
-            </td>
-            <td class="mono who">
-              <button
-                type="button"
-                class="link"
-                onclick={() => go({ ...resetCursor(filters), worker: row.workerId })}
-              >
-                {row.workerId}
-              </button>
-              {#if row.group}
-                <button
-                  type="button"
-                  class="link dim"
-                  onclick={() => go({ ...resetCursor(filters), group: row.group ?? undefined })}
-                >
-                  {row.group}
-                </button>
-              {/if}
-            </td>
-          </tr>
-        {/each}
-      </tbody>
-    </table>
+                {#if row.group}
+                  <button
+                    type="button"
+                    class="link dim"
+                    onclick={() => go({ ...resetCursor(filters), group: row.group ?? undefined })}
+                  >
+                    {row.group}
+                  </button>
+                {/if}
+              </td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    </div>
     {#if nextAfter != null || nextBefore != null}
       <div class="pager">
         <Button
@@ -435,13 +437,11 @@
   td {
     vertical-align: top;
   }
-  .about {
-    white-space: nowrap;
-  }
   .error-field {
     color: var(--error);
   }
   .when,
+  .about,
   .who {
     white-space: nowrap;
   }

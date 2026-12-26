@@ -338,3 +338,25 @@ test("a parser's help opens the entry under its format", async ({ admin, api, le
   await expect(entries.last()).toBeInViewport();
   await expect(entries.first()).not.toBeInViewport();
 });
+
+test('a table beside the widest docs can be scrolled or folded to its last column', async ({
+  admin,
+  leader,
+}) => {
+  await admin.setViewportSize({ width: 1100, height: 900 });
+  await goto(admin, leader, '#/status/logs');
+  await admin.getByRole('button', { name: 'Docs', exact: true }).click();
+  await drag(admin, admin.getByRole('separator', { name: 'Resize the docs panel' }), 0, 300);
+  for (const [hash, name] of [
+    ['#/status/logs', 'leader'],
+    ['#/admin/accounts', 'Manage'],
+    ['#/admin/accounts/roles', 'Manage'],
+  ]) {
+    await goto(admin, leader, hash);
+    const last = admin.locator('table.readings td:last-child').getByRole('button', { name });
+    const box = (await last.first().boundingBox())!;
+    const docs = (await admin.getByRole('complementary', { name: 'Docs' }).boundingBox())!;
+    expect(box.x + box.width, hash).toBeLessThanOrEqual(docs.x);
+    await last.first().click();
+  }
+});
