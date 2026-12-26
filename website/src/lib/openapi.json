@@ -1490,9 +1490,13 @@
             ]
           },
           "ended": {
-            "type": [
-              "string",
-              "null"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnswerEnded"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "error": {
@@ -2689,6 +2693,22 @@
           },
           {
             "const": "tls",
+            "type": "string"
+          }
+        ]
+      },
+      "AnswerEnded": {
+        "oneOf": [
+          {
+            "const": "answered",
+            "type": "string"
+          },
+          {
+            "const": "stopped",
+            "type": "string"
+          },
+          {
+            "const": "rounds",
             "type": "string"
           }
         ]
@@ -21461,7 +21481,7 @@
     },
     "/api/agent/conversations": {
       "get": {
-        "description": "The conversation with the newest message comes first. The answer has only your own conversations. Each account has its own AI agent. If a script sends a key, these are the conversations of the key account, not yours.\n\nThe leader deletes a conversation `keepDays` after its last message. `keepDays` is in `GET /api/settings/agent`.",
+        "description": "The conversation with the newest message comes first. The answer has only your own conversations. Each account has its own AI agent. If a script sends a key, these are the conversations of the key account, not yours.\n\nThe leader deletes a conversation some days after its last message. An administrator sets how many as `keepDays` in `PUT /api/settings/agent`.",
         "parameters": [],
         "responses": {
           "2XX": {
@@ -21746,7 +21766,7 @@
         "x-smeltr-query": null
       },
       "get": {
-        "description": "If `running` is true, the agent is still answering. After that, `ended` is `answered`, `stopped` or `rounds`. `rounds` means that the agent stopped because it had made too many requests for one message. To let it go on, send another message.\n\nIf `ended` is null, `error` says why the answer failed. If both are null, the leader has restarted since, so check `items` for the answer.\n\nWithout query fields, `items` has the whole conversation. Each item says in `turn` which turn it is from, counted from 0. To get only what is new, send the last `turns` you got as `since`.\n\nTo read a range, send `from` and `to`. `to` is the turn to stop before. With only `from`, you get that one turn. With only `to`, you get every turn before it.\n\nTo search, send `q`. The answer has a `snippet` of each item that contains every word of `q`, for the newest 20 matches, and `found` is how many items match. To read older matches, send in `skip` how many of the newest to pass over.\n\nAn agent can read only the conversation it works in. It sends `this` as the ID, and at least one of `from`, `to` and `q`.",
+        "description": "If `running` is true, the agent is still answering. After that, `ended` is `answered`, `stopped` or `rounds`. `rounds` means that the agent stopped because it had made too many requests for one message. To let it go on, send another message.\n\nIf `ended` is null, `error` says why the answer failed. If both are null, the leader has restarted since, so check `items` for the answer.\n\nWithout query fields, `items` has the whole conversation. Each item says in `turn` which turn it is from, counted from 0. To get only what is new, send the last `turns` you got as `since`.\n\nTo read a range, send `from` and `to`. `to` is the turn to stop before. With only `from`, you get that one turn. With only `to`, you get every turn before it.\n\nTo search, send `q`. The answer has a `snippet` of each item that contains every word of `q`, for the newest 20 matches, and `found` is how many items match. With `from` or `to`, only those turns are searched. To read older matches, send in `skip` how many of the newest to pass over.\n\nAn agent can read only the conversation it works in. It sends `this` as the ID, and at least one of `from`, `to` and `q`.",
         "parameters": [
           {
             "in": "path",
@@ -22297,7 +22317,7 @@
     },
     "/api/agent/web-page": {
       "get": {
-        "description": "This reads the page at `url` and does not search the web. The page must be on one of the `sites` in `GET /api/settings/agent`, or on a subdomain of one. If it is not, the request is refused with 403. The leader does not follow a redirect. It refuses the request with 502, and the error names the address to send instead.\n\nAn HTML page comes without scripts, styles, or any attribute but `href`.\n\nA long page comes in parts. If the answer has `next`, send that number as `from` to read on.\n\nIf AI agents are turned off, the request is refused with 409. If the leader cannot read the page, it is refused with 502.",
+        "description": "This reads the page at `url` and does not search the web. The page must be on a site that an administrator lists, or on a subdomain of one. If it is not, the request is refused with 403. An administrator can read the list as `sites` in `GET /api/settings/agent`. The leader does not follow a redirect. It refuses the request with 502, and the error names the address to send instead.\n\nAn HTML page comes without scripts, styles, or any attribute but `href`.\n\nA long page comes in parts. If the answer has `next`, send that number as `from` to read on.\n\nIf AI agents are turned off, the request is refused with 409. If the leader cannot read the page, it is refused with 502.",
         "parameters": [
           {
             "in": "query",

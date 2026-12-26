@@ -73,6 +73,14 @@ mod tests {
         assert!(route.what.contains(&hits), "{}", route.what);
     }
 
+    #[test]
+    fn what_is_left_out_is_on_the_route_list() {
+        let listed = listed_routes();
+        for (method, path) in LEFT_OUT {
+            assert!(listed.iter().any(|route| route.is(method, path)), "{method} {path}");
+        }
+    }
+
     /// The routes still registered outside the route list. A route that moves onto the list leaves this one, and no
     /// route is added to this one.
     const NOT_LISTED: &[&str] = &["GET /api/docs", "GET /api/docs/page"];
