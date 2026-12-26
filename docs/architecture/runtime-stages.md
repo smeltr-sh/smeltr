@@ -78,7 +78,7 @@ What divides a source's input among workers is one of three things:
 | single-worker | the leader, which assigns the source to one worker ([control plane](control-plane.md#assignments)) | stops reading |
 | receiver | the senders, or a balancer in front of the group | answers busy at once, or stops reading a streaming connection |
 
-### A shared source
+### A shared client
 
 Sources of one group and connection share one client, so a worker pays for
 one membership however many sources read through it.
@@ -101,6 +101,8 @@ the slowest of them.
 A single-worker source hands over its progress after each commit, and
 whichever worker it is assigned to next resumes from there.
 
+### A stopping object source
+
 A stopping object source finishes objects it has already started and fetches
 no new ones. An object it cannot finish before the stop's time runs out is
 read again from its start.
@@ -113,7 +115,7 @@ on a destination. What the inbox holds then has no other copy:
 - a stop delivers it;
 - a crash loses it;
 - a destination that is down loses it when it [gives back its
-  memory](#queues-are-the-memory-budget).
+  memory](#giving-memory-back).
 
 Set to answer after delivery, a receiver answers once every batch holding the
 request's records is done. A protocol whose answer is its acknowledgement
@@ -153,10 +155,9 @@ These happen in this order:
    egress.
 2. Egress tells the reader once it is acknowledged, on the same channel, so
    the reader never reads an acknowledgment before the delivery unit it
-   answers.
-3. A delivery unit with records refused goes back to transform, which answers
-   for them first.
-4. A done batch goes back to its source by its id, and the source commits
+   answers. A delivery unit with records refused goes back to transform
+   instead, which answers for them first and then tells the reader.
+3. A done batch goes back to its source by its id, and the source commits
    what the batch read by its own rule.
 
 Each source commits by its own rule:
@@ -302,12 +303,12 @@ that is not down is refused room in the same bank or has a claim waiting
 there, and it keeps its reserve. So an outage never stops another source or
 destination for good.
 
+The exception is what a receiver's open connections have read and not yet
+queued: they keep it.
+
 It gives back nothing until it has been down for `WANTED_FOR`. Others stopped
 by the same outage within that time are already down, and it gives back
 nothing for them.
-
-The exception is what a receiver's open connections have read and not yet
-queued: they keep it.
 
 What counts as down:
 
@@ -372,7 +373,7 @@ An admin sets the weights in a worker's startup settings.
 - Workers of one worker group can be given different weights, so the size of
   a table's merges can change when another worker is assigned the table.
 
-### What no queue bounds
+### What pacing does not cover
 
 A file destination is not paced: it commits its files before what it holds
 fills its share. When its codecs' state and bloom filters need more than its
