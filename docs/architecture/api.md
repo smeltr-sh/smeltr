@@ -95,7 +95,10 @@ path answer the same shape.
 | 503 | try later |
 
 An operator request whose body has a field the leader does not know is refused
-with 422, so a misspelled field is never ignored.
+with 422, so a misspelled field is not silently ignored. Two parts of a body are
+exceptions: the rows and columns of a sample, and the page a message to an AI
+agent was sent from. Workers and stored conversations use the same types, and
+those must accept a field from another build.
 
 The routes that answer bytes are the exceptions: the authority's PEM (public),
 and a lookup file, the ledger stream and the git repository (worker). A failure

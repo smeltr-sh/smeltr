@@ -62,7 +62,7 @@ struct ListedPage {
 }
 
 #[derive(Serialize, JsonSchema)]
-pub struct Heading {
+struct Heading {
     id: &'static str,
     level: u8,
     heading: &'static str,

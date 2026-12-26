@@ -215,8 +215,8 @@ fn too_many(wait: std::time::Duration, what: &str) -> Response {
         .into_response()
 }
 
-/// Reads the body of a request that holds a password. Where the body is not what the handler takes, the refusal says only
-/// `expected`, because serde's own message can contain a value that was sent.
+/// Reads the body of a request that holds a password. Where the body is not what the handler takes, the refusal says
+/// only `expected`, because serde's own message can contain a value that was sent.
 fn read<T>(body: Result<Json<T>, JsonRejection>, expected: &str) -> Result<T, Refusal> {
     match body {
         Ok(Json(request)) => Ok(request),

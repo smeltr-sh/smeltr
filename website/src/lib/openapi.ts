@@ -15,7 +15,8 @@ export const types: Record<string, string> = openapi['x-smeltr-types'];
 
 /** What an operation does, who may call it and the fields it takes. */
 export function listed(method: string, path: string) {
-  const operation = paths[path][method.toLowerCase()];
+  const operation = paths[path]?.[method.toLowerCase()];
+  if (!operation) throw Error(`Not on the leader's route list: ${method} ${path}`);
   return {
     summary: operation.summary,
     note: operation.description,
