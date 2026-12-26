@@ -709,10 +709,10 @@ cryptography:
 ### The validated module
 
 Every build links AWS-LC's validated module, and its TLS, apart from Kafka's,
-offers only what that validation covers. Both are settled when the binary is built, so a deployment
-is eligible to claim the module without being configured for it, and nothing
-rustls offers falls outside the claim. That TLS has one algorithm set, and there is
-no way to select another.
+offers only what that validation covers. Both are settled when the binary is
+built, so a deployment is eligible to claim the module without being configured
+for it, and nothing rustls offers falls outside the claim. That TLS has one
+algorithm set, and there is no way to select another.
 
 A claim reaches as far as that set does. It stops at Kafka's transport, whose
 set is librdkafka's, and at every part that runs outside the module. A
