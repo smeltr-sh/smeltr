@@ -426,8 +426,10 @@ row barrier. Every call is
 inlined; recursion is accepted only as a tail call of a declared function,
 which becomes a loop. A call standing alone is a statement, and its value is
 dropped. A call in an operand of `?:`, `&&`, `||` or `??` runs only on the records
-that reach it. A loop that cannot be bounded at compile time
-carries a budget per record. Precedence is TypeScript's, three times excepted:
+that reach it. A loop that cannot be bounded at compile time stops when its
+time budget runs out. Every such loop in a `Code` block shares one budget, and
+so do all the records that run together: a batch, or one slice of a large one.
+Precedence is TypeScript's, three times excepted:
 bitwise binds tighter than comparison, so `flags & 3 == 3` is `(flags & 3) ==
 3`; exponentiation binds tighter than unary minus, so `-a ** b` is `-(a **
 b)`; and `??` binds below `&&` and `||`, so `a ?? b || c` is `a ?? (b || c)`
