@@ -767,20 +767,13 @@ pub fn run_preview(
 
     let pipeline_names: Vec<String> = system.pipelines.iter().map(|p| p.name.clone()).collect();
 
-    let pipeline_cfg = match &req.pipeline {
-        Some(id) => system.pipeline(id),
-        None => system.pipelines.first(),
+    let Some(pipeline_id) = req.pipeline.clone().or(system.pipeline_ids.first().cloned()) else {
+        let error = ApiError::new("this config has no pipelines to run");
+        return Preview::failed("config", vec![error], pipeline_names);
     };
-    let pipeline_id = match &req.pipeline {
-        Some(id) => id.clone(),
-        None => system.pipeline_ids.first().cloned().unwrap_or_default(),
-    };
-    let Some(pipeline_cfg) = pipeline_cfg else {
-        return Preview::failed(
-            "config",
-            vec![ApiError::new("this config has no pipelines to run")],
-            pipeline_names,
-        );
+    let Some(pipeline_cfg) = system.pipeline(&pipeline_id) else {
+        let error = ApiError::new(format!("this config has no pipeline {pipeline_id:?}"));
+        return Preview::failed("config", vec![error], pipeline_names);
     };
 
     // A pipeline preview is of the pipeline alone, over the columns its sample was captured under, each read from the
@@ -1785,6 +1778,24 @@ mod tests {
             table,
         )
         .body
+    }
+
+    #[test]
+    fn a_pipeline_the_config_lacks_is_named_in_the_refusal() {
+        let refused = |pipelines: serde_json::Value, pipeline: Option<&str>| {
+            let config = serde_json::json!({"version": 1, "pipelines": pipelines}).to_string();
+            let asked = serde_json::json!({"config": config, "pipeline": pipeline});
+            let table = crate::heartbeat::CaptureBatch::pasted(Vec::new());
+            let answer = run_preview(serde_json::from_value(asked).unwrap(), Default::default(), &table);
+            assert_eq!(answer.body.stage, Some("config"));
+            answer.errors[0].message.clone()
+        };
+        let one = serde_json::json!([{"id": "p", "name": "P", "steps": []}]);
+        assert_eq!(refused(one, Some("nope")), r#"this config has no pipeline "nope""#);
+        assert_eq!(
+            refused(serde_json::json!([]), None),
+            "this config has no pipelines to run"
+        );
     }
 
     /// The fields `code` makes of `n` that a preview over `records` numbered records suggests bloom filters for.

@@ -8,13 +8,13 @@ use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
+use smeltr::io::Source;
 use smeltr::io::framing::Framing;
 use smeltr::io::raw::{RawRead, RawTap};
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     HttpReceiverConfig, Receiver, ReceiverConfig, SocketReceiverConfig, SourceConfig, SourceKind, Tls, Transport,
 };
-use smeltr::io::{Source, build_source};
 
 use crate::certs::Authority;
 use crate::harness::port::free_loopback;
@@ -100,16 +100,7 @@ fn http(listen: SocketAddr) -> SourceConfig {
 
 /// `config` opened as a deployment opens it.
 fn deployed(config: &SourceConfig, secrets: &HeldSecrets) -> Result<Box<dyn Source>, smeltr::io::IoError> {
-    let registry = Arc::new(smeltr::metrics::Metrics::new());
-    let subjects = Arc::new(smeltr::metrics::Subjects::default());
-    build_source(
-        config,
-        &registry,
-        &subjects,
-        secrets,
-        &smeltr::memory_bank::MemoryBank::new(0),
-        &crate::harness::ledgers(),
-    )
+    crate::harness::open_source(config, secrets, smeltr::io::receiver::INBOX_BYTES)
 }
 
 /// `config` opened as a deployment opens it, tapped by what is returned beside it.

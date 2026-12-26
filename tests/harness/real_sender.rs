@@ -6,41 +6,13 @@
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::process::Command;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use smeltr::io::{Source, SourceRecord};
 
-use crate::harness::docker::{Container, Hook, Scratch, container_logs, share};
+use crate::harness::docker::{Container, Scratch, container_logs, share};
 use crate::harness::fuzz::Rng;
-use crate::harness::receiver::{self, Pki, Tls};
-
-/// Whether a receiver has panicked. A panic on a receiver's threads drops a connection and fails no test by itself.
-pub struct Panics {
-    seen: Arc<AtomicBool>,
-    _hook: Hook,
-}
-
-impl Panics {
-    /// Watches every receiver in this process until dropped.
-    pub fn watch() -> Panics {
-        let seen = Arc::new(AtomicBool::new(false));
-        let panicked = seen.clone();
-        let hook = Hook::set(Box::new(move |info| {
-            if std::thread::current().name() == Some("smeltr-receiver") {
-                panicked.store(true, Ordering::Relaxed);
-            }
-            eprintln!("{info}");
-        }));
-        Panics { seen, _hook: hook }
-    }
-
-    /// Forgets the panics so far, so the next is the next seed's.
-    pub fn forget(&self) {
-        self.seen.store(false, Ordering::Relaxed);
-    }
-}
+use crate::harness::receiver::{self, Panics, Pki, Tls};
 
 /// Moves a receiver that listens on `listen` and is sent to at `connect` to where a sender on the host's network
 /// reaches it: over IPv4, by the name its certificate is for.
@@ -159,9 +131,7 @@ impl RealSender {
                 }
                 *arrived.entry(line).or_default() += 1;
             }
-            if panics.seen.load(Ordering::Relaxed) {
-                return Err("the receiver panicked".to_string());
-            }
+            panics.none()?;
             Ok(arrived.len() == lines.len())
         };
         let (wait, settle) = (Duration::from_millis(200), Duration::from_secs(3));

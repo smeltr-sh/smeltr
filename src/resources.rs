@@ -244,7 +244,7 @@ pub(crate) fn take_spare_core() -> bool {
     free
 }
 
-/// The extra threads that a job of many short steps runs on free cores, beside its own thread. The job takes a core
+/// The extra threads that a job of many steps runs on free cores, beside its own thread. The job takes a core
 /// only after a second reading in a row finds one free, so a caller of [`take_spare_core`] can take it first. The job's
 /// own threads count as busy cores, so a job alone on a worker gives up a thread whenever it fills every core, and gets
 /// it back two readings later.

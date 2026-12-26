@@ -46,7 +46,9 @@ use smeltr::core::ctx::Ctx;
 use smeltr::core::error::ErrorSink;
 use smeltr::core::id::{DestId, FunctionId, SlotId, SourceId};
 use smeltr::format::encoding::Encoding;
+use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{DestinationConfig, DestinationKind, SourceConfig, SourceKind};
+use smeltr::io::{IoError, Source};
 use smeltr::plan::compile::{Plan, compile};
 use smeltr::plan::config::Answer;
 use smeltr::plan::config::{CompileError, FunctionConfig, FunctionKind, PipelineConfig, Step};
@@ -102,6 +104,23 @@ pub fn queue_account() -> std::sync::Arc<smeltr::memory_bank::MemoryAccount> {
 /// The folder this test process's sources keep their ledgers in.
 pub fn ledgers() -> std::path::PathBuf {
     std::env::temp_dir().join(format!("smeltr-ledgers-{}", std::process::id()))
+}
+
+/// `config` opened with `secrets`, its sources' bank that of a worker whose memory is unknown.
+pub fn opened(config: SourceConfig, secrets: &HeldSecrets) -> Box<dyn Source> {
+    open_source(&config, secrets, smeltr::io::receiver::INBOX_BYTES).expect("opens")
+}
+
+/// `config` opened with `secrets`, its sources' bank holding `bank` bytes.
+pub fn open_source(config: &SourceConfig, secrets: &HeldSecrets, bank: usize) -> Result<Box<dyn Source>, IoError> {
+    smeltr::io::build_source(
+        config,
+        &std::sync::Arc::new(smeltr::metrics::Metrics::new()),
+        &std::sync::Arc::new(smeltr::metrics::Subjects::default()),
+        secrets,
+        &smeltr::memory_bank::MemoryBank::new(bank),
+        &ledgers(),
+    )
 }
 
 /// Captures charged to a bank that always has room, for a test that is not about memory.

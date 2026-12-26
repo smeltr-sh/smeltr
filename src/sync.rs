@@ -1,7 +1,8 @@
 //! The locks smeltr takes. A thread that panics while it holds one leaves the lock poisoned; these locks hand the
-//! data over all the same. What a panic means is decided once, by the thread it happened on: a caught panic fails
-//! its one batch or request, a panic on a thread started with [`spawn`] ends the process, so nothing runs on beside
-//! a dead thread, and a panic in a task run with [`keep_running`] starts that task again.
+//! data over all the same. What a panic means is decided once, by the thread it happened on. A caught panic fails its
+//! one batch or request. A panic on a thread started with [`spawn`] ends the process, so nothing runs on beside a dead
+//! thread. A panic on one started with [`spawn_joined`] reaches the thread that joins it. A panic in a task run with
+//! [`keep_running`] starts that task again.
 
 use std::sync::PoisonError;
 pub use std::sync::{MutexGuard, RwLockReadGuard, RwLockWriteGuard, WaitTimeoutResult};
@@ -124,6 +125,20 @@ pub fn spawn<T: Send + 'static>(
     })
 }
 
+/// Starts a thread whose result the caller takes with [`joined`], inside the span it was started in. If `body` panics,
+/// so does the thread that joins it.
+pub(crate) fn spawn_joined<T: Send + 'static>(name: &str, body: impl FnOnce() -> T + Send + 'static) -> JoinHandle<T> {
+    let span = tracing::Span::current();
+    (std::thread::Builder::new().name(name.into()))
+        .spawn(move || span.in_scope(body))
+        .expect("a thread")
+}
+
+/// What a [`spawn_joined`] thread returns, once it ends.
+pub(crate) fn joined<T>(thread: JoinHandle<T>) -> T {
+    thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
 /// Dropped as a panic unwinds its thread, it ends the process. The panic hook has already logged the panic.
 struct EndsTheProcess;
 
@@ -193,6 +208,14 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_joined_threads_result_or_panic_reaches_the_thread_that_joins_it() {
+        assert_eq!(joined(spawn_joined("helper", || 7)), 7);
+        let panics = spawn_joined("helper", || panic!("at once"));
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| joined::<()>(panics))).unwrap_err();
+        assert_eq!(panic.downcast_ref(), Some(&"at once"));
+    }
 
     /// The environment variable that makes the second run of this test panic on a thread started with [`spawn`].
     const PANIC_ON_A_THREAD: &str = "SMELTR_TEST_PANIC_ON_A_THREAD";

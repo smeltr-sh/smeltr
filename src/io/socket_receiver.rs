@@ -21,7 +21,7 @@
 //! inbox to take what it read, which is its backpressure, and never for delivery.
 //!
 //! Over UDP each datagram is one message (RFC 5426), and nothing makes a sender wait: what the inbox has no room for
-//! is dropped (`receiver::serve_datagrams`).
+//! is dropped (`receiver::streams::serve_datagrams`).
 
 use std::future::Future;
 use std::net::IpAddr;

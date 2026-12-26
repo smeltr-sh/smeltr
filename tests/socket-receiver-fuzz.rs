@@ -19,10 +19,10 @@ use smeltr::io::framing::{ByteOrder, Counts, Framing, LengthPrefix};
 use smeltr::io::line_breaker::{BREAK_SLACK, LineBreaker};
 use smeltr::io::settings::{ConnectionLimits, Receiver, SocketReceiverConfig, Transport};
 
-use crate::harness::docker::{Container, Hook, Scratch, container_logs, share};
+use crate::harness::docker::{Container, Scratch, container_logs, share};
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::port;
-use crate::harness::receiver::{self, Pki, Presents, Tls};
+use crate::harness::receiver::{self, Panics, Pki, Presents, Tls};
 use crate::harness::sender::{self, End, Speaks};
 
 /// One receiver's settings, as an operator could save them.
@@ -156,7 +156,7 @@ fn open(settings: &Settings, pki: &Pki) -> Box<dyn Source> {
     );
     receiver::receiver_of(&mut config).connections = settings.connections;
     config.encoding = settings.encoding;
-    receiver::opened(config, &secrets)
+    crate::harness::opened(config, &secrets)
 }
 
 /// What one connection writes, and the records the receiver must take of it.
@@ -503,7 +503,7 @@ fn every_framing_takes_each_frame_once_however_it_is_written() {
             Duration::from_millis(200),
             deadline,
             |batch| {
-                records.extend(receiver::read_back(batch, "raw", &remote).map_err(|why| format!("{what}: {why}"))?);
+                records.extend(receiver::read_back(batch, &remote).map_err(|why| format!("{what}: {why}"))?);
                 Ok(records.len() >= expected.len())
             },
         )?;
@@ -666,14 +666,7 @@ fn live_misbehaving_senders_never_get_a_record_invented_or_lost() {
     let Some(image) = crate::live::socket_sender(TEST) else {
         return;
     };
-    let panicked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let seen = panicked.clone();
-    let _hook = Hook::set(Box::new(move |info| {
-        if std::thread::current().name() == Some("smeltr-receiver") {
-            seen.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        eprintln!("{info}");
-    }));
+    let panics = Panics::watch();
     crate::certs::install_provider();
     let pki = Pki::new();
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/live/socket-sender/send.py");
@@ -1023,10 +1016,8 @@ fn live_misbehaving_senders_never_get_a_record_invented_or_lost() {
             Duration::from_millis(1500),
             deadline,
             |batch| {
-                records.extend(receiver::read_back(batch, "raw", &remote).map_err(|why| format!("{what}: {why}"))?);
-                if panicked.load(std::sync::atomic::Ordering::Relaxed) {
-                    return Err(format!("{what}: the receiver panicked"));
-                }
+                records.extend(receiver::read_back(batch, &remote).map_err(|why| format!("{what}: {why}"))?);
+                panics.none().map_err(|why| format!("{what}: {why}"))?;
                 Ok(records.len() >= must.len() && report_path.exists())
             },
         )?;

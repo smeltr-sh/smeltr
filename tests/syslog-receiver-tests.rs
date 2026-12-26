@@ -13,7 +13,7 @@ use smeltr::io::senders::{Fingerprint, Hash};
 use smeltr::io::settings::{
     Receiver, ReceiverConfig, Senders, SocketReceiverConfig, SourceConfig, SourceKind, Tls, Transport,
 };
-use smeltr::io::{Source, SourceRecord, build_source};
+use smeltr::io::{Source, SourceRecord};
 
 use crate::certs::{Authority, Issued};
 use crate::harness::fake;
@@ -57,20 +57,13 @@ fn open(
         answer_after_delivery: false,
         connections: Default::default(),
     };
-    let registry = Arc::new(smeltr::metrics::Metrics::new());
-    let subjects = Arc::new(smeltr::metrics::Subjects::default());
-    build_source(
-        &SourceConfig {
+    crate::harness::opened(
+        SourceConfig {
             tls,
             ..crate::harness::source(SourceKind::Receiver(config))
         },
-        &registry,
-        &subjects,
         secrets,
-        &smeltr::memory_bank::MemoryBank::new(0),
-        &crate::harness::ledgers(),
     )
-    .expect("opens")
 }
 
 /// A socket sending datagrams to `to` from the loopback address.
