@@ -42,8 +42,8 @@ use super::catalog::{Auth, Catalog, CommitFailure, Loaded, Requirement, Signer, 
 use super::expiry::{Expiry, gc_enabled};
 use super::manifest::{self, DataFileEntry, FileContent, ManifestFile, Metrics, Status};
 use super::metadata::{
-    FIRST_PARTITION_ID, FORMAT_VERSION, FORMAT_VERSIONS, MAIN, NestedField, PartitionField, PartitionSpec, Primitive,
-    ROW_LINEAGE_VERSION, Schema, Snapshot, SnapshotRef, TableMetadata, Transform, Type,
+    FIRST_PARTITION_ID, FORMAT_VERSION, FORMAT_VERSIONS, Literal, MAIN, NestedField, PartitionField, PartitionSpec,
+    Primitive, ROW_LINEAGE_VERSION, Schema, Snapshot, SnapshotRef, TableMetadata, Transform, Type,
 };
 use super::puffin;
 use super::read::{Files, REQUESTS_AT_ONCE, ReadFailure};
@@ -1847,6 +1847,11 @@ impl Fit {
             .zip(&file.partition.values)
             .map(|((result, transform), (_, text))| literal_of(result, transform, text))
             .collect::<Result<Vec<_>, String>>()?;
+        Ok(self.entry_in(snapshot_id, file, partition))
+    }
+
+    /// `file`'s manifest entry, in `partition`.
+    fn entry_in(&self, snapshot_id: i64, file: &DataFile, partition: Vec<Option<Literal>>) -> DataFileEntry {
         let stats = file
             .metadata
             .as_deref()
@@ -1861,7 +1866,7 @@ impl Fit {
             stats,
         );
         entry.sort_order_id = file.sort_order.as_ref().and_then(SortOrder::declared_id);
-        Ok(entry)
+        entry
     }
 
     /// Writes a manifest of `entries`, partitioned by `spec`, and gives its list entry.
@@ -2052,7 +2057,6 @@ mod tests {
     use super::*;
     use crate::io::files::Partition;
     use crate::io::iceberg::manifest::Status;
-    use crate::io::iceberg::metadata::Literal;
     use crate::io::settings::{AccessKey, Compression};
 
     /// What goes wrong with the fake catalog's next commit.

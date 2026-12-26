@@ -159,7 +159,7 @@ fn encoded(rows: &[OwnedRecord]) -> usize {
 
 /// A table's partition for one row: the schema its file holds, the directory its file goes under, and the values a
 /// commit records.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Partition {
     /// The table a row names (`__destination.table`), or `None` for the default table. The file writer sets it.
     pub table: Option<Arc<str>>,
@@ -184,12 +184,7 @@ pub struct Unpartitioned;
 
 impl Partitioner for Unpartitioned {
     fn partition(&self, _row: &OwnedRecord) -> Result<Partition, String> {
-        Ok(Partition {
-            table: None,
-            part: 0,
-            path: Vec::new(),
-            values: Vec::new(),
-        })
+        Ok(Partition::default())
     }
 }
 
@@ -511,7 +506,10 @@ impl FileFormat for ParquetFormat {
             (*schema).clone().with_sorted(&order).ok()
         });
         let file = FileWriter::of_partition(sorted.as_ref().unwrap_or(&schema), options, &partition.values);
-        Box::new(ParquetEncoder(file, self.codec_bytes.clone()))
+        Box::new(ParquetEncoder {
+            writer: file,
+            most_codec_bytes: self.codec_bytes.clone(),
+        })
     }
 
     fn codec_bytes(&self) -> CodecBytes {
@@ -526,62 +524,69 @@ impl FileFormat for ParquetFormat {
     }
 }
 
-/// A Parquet file being written, and its format's `codec_bytes`; `take` ends a row group.
-struct ParquetEncoder(FileWriter, Arc<AtomicUsize>);
+/// A Parquet file being written; `take` ends a row group.
+pub(crate) struct ParquetEncoder {
+    pub(crate) writer: FileWriter,
+    /// The most memory, in bytes, that the codecs of any file of its format hold (`ParquetFormat::codec_bytes`). The file
+    /// raises it when its own codecs hold more.
+    pub(crate) most_codec_bytes: Arc<AtomicUsize>,
+}
 
 impl ParquetEncoder {
     /// Shapes the file by the rows it has, before it ends a row group, so that its codecs are counted.
     fn shape(&mut self) {
-        self.0.opened();
-        self.1.fetch_max(self.0.codec_bytes(), Ordering::Relaxed);
+        self.writer.opened();
+        self.most_codec_bytes
+            .fetch_max(self.writer.codec_bytes(), Ordering::Relaxed);
     }
 }
 
 impl FileEncoder for ParquetEncoder {
     fn new_name(&self) -> String {
-        compact::name_alone(self.0.sort_order())
+        compact::name_alone(self.writer.sort_order())
     }
 
     fn write(&mut self, rows: &[FileRow]) {
-        self.0.write(rows.iter().map(|row| match row {
+        self.writer.write(rows.iter().map(|row| match row {
             FileRow::Columns(c) => c,
             FileRow::Line(_) => unreachable!("ParquetFormat admits only columns"),
         }));
-        self.1.fetch_max(self.0.codec_bytes(), Ordering::Relaxed);
+        self.most_codec_bytes
+            .fetch_max(self.writer.codec_bytes(), Ordering::Relaxed);
     }
 
     fn in_progress_bytes(&self) -> usize {
-        self.0.in_progress_bytes()
+        self.writer.in_progress_bytes()
     }
 
     fn take_room(&self) -> usize {
-        self.0.row_group_room()
+        self.writer.row_group_room()
     }
 
     fn codec_bytes(&self) -> usize {
-        self.0.codec_bytes()
+        self.writer.codec_bytes()
     }
 
     fn take(&mut self) -> Vec<u8> {
         self.shape();
-        self.0.take_row_group()
+        self.writer.take_row_group()
     }
 
     fn ends_at_take(&self) -> bool {
-        self.0.is_sorted()
+        self.writer.is_sorted()
     }
 
     fn bytes_written(&self) -> usize {
-        self.0.bytes_written()
+        self.writer.bytes_written()
     }
 
     fn rows(&self) -> u64 {
-        self.0.rows()
+        self.writer.rows()
     }
 
     fn finish(mut self: Box<Self>) -> (Vec<u8>, Option<Written>) {
         self.shape();
-        let (tail, written) = self.0.finish();
+        let (tail, written) = self.writer.finish();
         (tail, Some(written))
     }
 }
@@ -1076,15 +1081,13 @@ impl Drop for FileDestination {
 }
 
 /// A data file being written: its encoder's output going out as one put, or as multipart parts once it outgrows one.
-struct OpenFile {
-    encoder: Box<dyn FileEncoder>,
-    upload: Upload,
-    path: String,
-    partition: Partition,
+pub(crate) struct OpenFile<E: FileEncoder + ?Sized = dyn FileEncoder> {
+    pub(crate) encoder: Box<E>,
+    pub(crate) upload: Upload,
+    pub(crate) path: String,
+    pub(crate) partition: Partition,
     /// Bytes handed to the upload so far.
-    uploaded: usize,
-    last_written: Instant,
-    _slot: Slot,
+    pub(crate) uploaded: usize,
 }
 
 impl OpenFile {
@@ -1095,6 +1098,13 @@ impl OpenFile {
         let ended = self.encoder.ends_at_take() && self.uploaded > 0;
         self.encoder.rows() > 0 && (ended || self.encoder.bytes_written() + max_bytes / 64 >= max_bytes)
     }
+}
+
+/// A file that a destination's encoder thread has open.
+struct EncoderFile {
+    file: OpenFile,
+    last_written: Instant,
+    _slot: Slot,
 }
 
 /// What the writer and its encoders share.
@@ -1607,7 +1617,7 @@ struct Encoder {
     shared: Arc<Shared>,
     /// See `Lane::queued`.
     queued: Arc<AtomicUsize>,
-    open: HashMap<Partition, OpenFile>,
+    open: HashMap<Partition, EncoderFile>,
     closed: Vec<DataFile>,
     /// A write failed: the writes after it are skipped until the writer aborts this encoder.
     broken: bool,
@@ -1631,7 +1641,10 @@ impl Encoder {
                         && let Err(why) = self.write(&target, partition, &rows)
                     {
                         self.broken = true;
-                        Upload::abort(&self.shared.runtime, self.open.drain().map(|(_, file)| file.upload));
+                        Upload::abort(
+                            &self.shared.runtime,
+                            self.open.drain().map(|(_, open)| open.file.upload),
+                        );
                         self.shared.fault.lock().get_or_insert(why);
                     }
                     let bytes = rows.iter().map(FileRow::bytes).sum();
@@ -1650,13 +1663,16 @@ impl Encoder {
                     let _ = reply.send(closed);
                 }
                 Some(Order::Abort(reply)) => {
-                    Upload::abort(&self.shared.runtime, self.open.drain().map(|(_, file)| file.upload));
+                    Upload::abort(
+                        &self.shared.runtime,
+                        self.open.drain().map(|(_, open)| open.file.upload),
+                    );
                     self.broken = false;
                     let _ = reply.send(std::mem::take(&mut self.closed));
                 }
             }
             let open = (self.open.values())
-                .map(|f| f.encoder.in_progress_bytes() + f.upload.pending())
+                .map(|open| open.file.encoder.in_progress_bytes() + open.file.upload.pending())
                 .sum();
             self.shared.open_bytes.fetch_add(open, Ordering::Relaxed);
             self.shared
@@ -1695,8 +1711,9 @@ impl Encoder {
             if self.close_full(target, &partition)? {
                 continue;
             }
-            let file = self.open.get_mut(&partition).expect("opened above");
-            file.last_written = Instant::now();
+            let open = self.open.get_mut(&partition).expect("opened above");
+            open.last_written = Instant::now();
+            let file = &mut open.file;
             let room = (file.encoder.take_room())
                 .min(pooled)
                 .min(target.max_file_bytes.saturating_sub(file.encoder.bytes_written()));
@@ -1723,7 +1740,7 @@ impl Encoder {
 
     /// Closes the open file of `partition` when it is full, and returns whether it did.
     fn close_full(&mut self, target: &Target, partition: &Partition) -> Result<bool, String> {
-        if !self.open[partition].is_full(target.max_file_bytes) {
+        if !self.open[partition].file.is_full(target.max_file_bytes) {
             return Ok(false);
         }
         let file = self.open.remove(partition).expect("found just now");
@@ -1740,17 +1757,17 @@ impl Encoder {
     fn make_room(&mut self, writing: &Partition) -> Result<usize, String> {
         let share = self.shared.files_room() / self.shared.started.load(Ordering::Relaxed).max(1);
         let encoder = self.shared.codec_bytes().encoder;
-        let held = |file: &OpenFile| file.encoder.in_progress_bytes() + file.encoder.codec_bytes();
+        let held = |open: &EncoderFile| open.file.encoder.in_progress_bytes() + open.file.encoder.codec_bytes();
         loop {
             let total = encoder + self.open.values().map(held).sum::<usize>();
             let most = (self.open.iter())
-                .filter(|(p, f)| held(f) > 0 && (*p != writing || f.encoder.in_progress_bytes() > 0))
+                .filter(|(p, f)| held(f) > 0 && (*p != writing || f.file.encoder.in_progress_bytes() > 0))
                 .max_by_key(|(_, f)| held(f))
                 .map(|(p, _)| p.clone());
             let Some(most) = most.filter(|_| total >= share) else {
                 return Ok(share.saturating_sub(total));
             };
-            let file = self.open.get_mut(&most).expect("found just now");
+            let file = &mut self.open.get_mut(&most).expect("found just now").file;
             if file.encoder.in_progress_bytes() > 0 {
                 upload_taken(file)?;
             } else {
@@ -1761,7 +1778,7 @@ impl Encoder {
         }
     }
 
-    fn open_file(&mut self, target: &Target, partition: Partition) -> Result<OpenFile, String> {
+    fn open_file(&mut self, target: &Target, partition: Partition) -> Result<EncoderFile, String> {
         let shared = &self.shared;
         let encoder = target.layout().format.open(&partition);
         let path = (target.committer.lock()).file_path(&partition, &encoder.new_name());
@@ -1774,12 +1791,14 @@ impl Encoder {
             &shared.subject,
             &path,
         )?;
-        Ok(OpenFile {
-            encoder,
-            upload,
-            path,
-            partition,
-            uploaded: 0,
+        Ok(EncoderFile {
+            file: OpenFile {
+                encoder,
+                upload,
+                path,
+                partition,
+                uploaded: 0,
+            },
             last_written: Instant::now(),
             _slot: Slot::new(shared.clone()),
         })
@@ -1787,10 +1806,13 @@ impl Encoder {
 
     /// Ends `files` and their uploads, which land side by side; the files wait closed for the next commit. A file whose
     /// upload failed, or did not answer within `stall_after`, is left out of `closed`.
-    fn close(&mut self, files: Vec<OpenFile>) -> Result<(), String> {
+    fn close(&mut self, files: Vec<EncoderFile>) -> Result<(), String> {
         // Every file is sealed before any starts to land, so a seal that fails drops every upload of this close, which
         // aborts it.
-        let sealed: Vec<_> = files.into_iter().map(seal).collect::<Result<_, _>>()?;
+        let sealed: Vec<_> = files
+            .into_iter()
+            .map(|open| seal(open.file))
+            .collect::<Result<_, _>>()?;
         let (sealed, uploads): (Vec<_>, Vec<_>) = sealed.into_iter().unzip();
         // Each upload waits up to `stall_after` on its own, so the ones that landed are kept when another does not
         // answer.
@@ -1808,7 +1830,7 @@ impl Encoder {
 }
 
 /// Ends `file`'s encoding and hands its tail to its upload, which is left to land.
-fn seal(file: OpenFile) -> Result<(DataFile, Upload), String> {
+pub(crate) fn seal<E: FileEncoder + ?Sized>(file: OpenFile<E>) -> Result<(DataFile, Upload), String> {
     let record_count = file.encoder.rows();
     let (tail, written) = file.encoder.finish();
     let (metadata, sketches, sort_order) = match written {
@@ -2065,7 +2087,7 @@ impl MultipartUpload for Counted {
 }
 
 /// Takes what `file`'s encoder has encoded and sends it to the upload.
-fn upload_taken(file: &mut OpenFile) -> Result<(), String> {
+pub(crate) fn upload_taken<E: FileEncoder + ?Sized>(file: &mut OpenFile<E>) -> Result<(), String> {
     let bytes = file.encoder.take();
     file.uploaded += bytes.len();
     file.upload.write(bytes)
