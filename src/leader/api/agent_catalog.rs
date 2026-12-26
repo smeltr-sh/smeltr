@@ -1,6 +1,6 @@
 //! The routes the AI agent can call, as its system prompt describes them (`leader::agent`).
 //!
-//! Every route on the route list is here, but the uploads, which an agent cannot send, and those in [`LEFT_OUT`].
+//! Every route on the route list is here, except the uploads, which an agent cannot send, and those in [`LEFT_OUT`].
 
 use std::sync::LazyLock;
 
@@ -15,7 +15,7 @@ pub static CATALOG: LazyLock<Vec<Route>> = LazyLock::new(|| {
 });
 
 /// Routes that are not the agent's to call: its person's conversations, except reading the one it works in; what a
-/// person sets for their own agent, which no agent changes; the instructions its system prompt already holds; signing
+/// person sets for their own agent, which no agent changes; the instructions its system prompt already has; signing
 /// in and out; and the health check.
 const LEFT_OUT: &[(&str, &str)] = &[
     ("POST", "/api/agent/conversations"),
@@ -48,7 +48,7 @@ mod tests {
     use super::*;
 
     /// The catalog entry of a search names the most hits it answers with. A string cannot be built from the constant,
-    /// so this test holds them together.
+    /// so this test checks that they agree.
     #[test]
     fn a_search_says_how_many_hits_it_gives() {
         let conversation = format!("the newest {} matches", crate::leader::api::chat::SEARCH_HITS);

@@ -18,10 +18,10 @@ pub(crate) fn routes() -> Routes<Auth> {
             Methods::new().get(
                 "Search the docs, or list their pages",
                 "These are the docs of the release that the leader runs.\n\n\
-                     To search, send `q`. `hits` has the sections that contain every word of `q`. \
-                     The best match comes first, and there are at most 20. To read a section, send \
-                     its `path` and `section` to `GET /api/docs/page`. If `section` is empty, leave \
-                     it out.\n\n\
+                     To search, send `q`. `hits` has the sections that contain every word of `q`, \
+                     at most 20. The best match comes first, but sections of the API pages come \
+                     last unless `q` has the word `API`. To read a section, send its `path` and \
+                     `section` to `GET /api/docs/page`. If `section` is empty, leave it out.\n\n\
                      Without `q`, `pages` has every page and its headings.",
                 list,
             ),
@@ -32,9 +32,9 @@ pub(crate) fn routes() -> Routes<Auth> {
                 "Read a page of the docs",
                 "Send the `path` of a page from `GET /api/docs`, such as `/docs/api`. `text` is \
                      the opening of the page, and `headings` has an `id` for each heading.\n\n\
-                     To read what is under a heading, send its `id` as `section`. To read the whole \
-                     page at once, send `whole` as true. The answer then has `sections`, and each \
-                     has its own `text`.",
+                     To read one heading, send its `id` as `section`. `text` is then what is under \
+                     that heading, with its subheadings. To read the whole page at once, send \
+                     `whole` as true. The answer then has `sections`, and each has its own `text`.",
                 page,
             ),
         )

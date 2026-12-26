@@ -1,5 +1,5 @@
-//! The leader's routes under `/api/`, as its sources register them. Shared by the route list's test, which holds the list
-//! to them, and `gate-tests`, which holds the gate to them.
+//! The leader's routes under `/api/`, as its sources register them. Shared by the route list's test, which checks the
+//! list against them, and `gate-tests`, which checks the gate against them.
 
 /// Every `(method, path)` the sources under `src/` register under `/api/`, read from the sources: axum lists no
 /// routes of a router.
