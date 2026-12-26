@@ -208,7 +208,7 @@ pub enum Said {
 }
 
 /// The page a person was on when they said something, which tells what "this" means.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct Page {
     /// The page's breadcrumb labels, outermost first.
     pub(crate) trail: Vec<String>,
@@ -306,7 +306,7 @@ pub struct Usage {
 }
 
 /// How hard a model works at an answer: how long it thinks before it answers. Unset, the provider's default.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Effort {
     Low,
@@ -908,7 +908,7 @@ pub async fn context_of(endpoint: &Endpoint) -> Option<u64> {
 }
 
 /// A model `endpoint`'s key reaches. Only Anthropic says how much it holds and which efforts it takes.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Listed {
     pub id: String,

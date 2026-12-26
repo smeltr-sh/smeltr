@@ -17,7 +17,6 @@ use std::time::Instant;
 use axum::body::Body;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use futures_util::FutureExt;
 use serde_json::{Value, json};
@@ -35,6 +34,109 @@ use crate::leader::api::accounts::{store_call, unavailable};
 use crate::leader::api::agent_catalog::CATALOG;
 use crate::leader::api::agents::{AGENTS_ARE_OFF, agents_are_on};
 use crate::leader::api::gate::{Auth, CSRF_HEADER, presented_key, presented_token};
+use crate::leader::api::route_list::{Methods, Routes};
+
+pub(crate) fn routes() -> Routes<Auth> {
+    Routes::new()
+        .route(
+            "/api/agent/conversations",
+            Methods::new()
+                .get(
+                    "List your conversations with your AI agent",
+                    "The conversation with the newest message comes first. The answer has only your \
+                     own conversations. The leader deletes a conversation `keepDays` after its last \
+                     message. `keepDays` is in `GET /api/settings/agent`.",
+                    list,
+                )
+                .post(
+                    "Start a conversation with your AI agent",
+                    "The status of the answer is 202, and `id` is the new conversation. The agent \
+                     has not answered yet. Send `GET /api/agent/conversations/{id}` until `running` \
+                     is false, and then read the agent's answer there.\n\n\
+                     What the agent may do is in `GET /api/me/agent-permissions`. To choose a \
+                     model, send an `id` from `GET /api/agent/models` as `model`, and one of its \
+                     `efforts` as `effort`. `page` tells the agent which page of the GUI you are \
+                     on, so a script leaves it out.\n\n\
+                     If AI agents are turned off, the request is refused with 409.",
+                    start,
+                ),
+        )
+        .route(
+            "/api/agent/conversations/{id}",
+            Methods::new()
+                .get(
+                    "Read a conversation with an AI agent",
+                    "If `running` is true, the agent is still answering. After that, `ended` is \
+                     `answered`, `stopped` or `rounds`. `rounds` means that the agent stopped \
+                     because it had made too many requests for one message. If the answer failed, \
+                     `error` says why.\n\n\
+                     Without query fields, `items` has the whole conversation. To get only what is \
+                     new, send the last `turns` you got as `since`.\n\n\
+                     To read a range, send `from` and `to`. Turns are counted from 0, and `to` is \
+                     the turn to stop before. With only `from`, you get that one turn. With only \
+                     `to`, you get every turn before it.\n\n\
+                     To search, send `q`. The answer has a `snippet` of each item that contains \
+                     every word of `q`, for the newest 20 matches, and `found` is how many items \
+                     match. To read older matches, send in `skip` how many of the newest to pass \
+                     over.\n\n\
+                     An agent can read only the conversation it works in. It sends `this` as the \
+                     ID, and at least one of `from`, `to` and `q`.",
+                    read,
+                )
+                .delete(
+                    "Delete a conversation with your AI agent",
+                    "You cannot undo this. If the agent is still answering, it stops.",
+                    delete,
+                ),
+        )
+        .route(
+            "/api/agent/conversations/{id}/messages",
+            Methods::new().post(
+                "Send your AI agent another message",
+                "The status of the answer is 202, and the agent has not answered yet. Send `GET \
+                     /api/agent/conversations/{id}` until `running` is false. If the agent is still \
+                     answering your last message, the request is refused with 409.\n\n\
+                     If you leave out `model` and `effort`, the agent uses those of its last \
+                     answer.",
+                add_message,
+            ),
+        )
+        .route(
+            "/api/agent/conversations/{id}/stop",
+            Methods::new().post(
+                "Stop your AI agent's answer",
+                "The agent stops before its next step, so it can still finish the request it is \
+                     making. Send `GET /api/agent/conversations/{id}` until `running` is false. If \
+                     the agent is not answering, nothing changes.",
+                stop,
+            ),
+        )
+        .route(
+            "/api/agent/conversations/{id}/context",
+            Methods::new().post(
+                "Make your AI agent forget a conversation",
+                "From now on, the agent does not read what was said before in this \
+                     conversation. If `summarize` is true, it reads a summary of it instead. You \
+                     can still read the whole conversation.\n\n\
+                     The status of the answer is 202. The agent writes the summary first, so send \
+                     `GET /api/agent/conversations/{id}` until `running` is false. If nothing was \
+                     said since the last time, the request is refused with 409.",
+                context,
+            ),
+        )
+        .route(
+            "/api/agent/models",
+            Methods::new().get(
+                "List the models that your AI agent can use",
+                "The leader asks the provider for the list. `default` is the model that an \
+                     administrator set. A new conversation uses it unless you choose another. \
+                     `efforts` and `contextTokens` are there only if the provider reports them.\n\n\
+                     If AI agents are turned off, the request is refused with 409. If the provider \
+                     does not answer, it is refused with 502.",
+                models,
+            ),
+        )
+}
 
 /// The most of a request's answer read back from the router. Far beyond any JSON answer the API gives; the model
 /// reads only [`agent::MAX_RESULT`] of it.
@@ -112,7 +214,7 @@ struct Run {
     writing: String,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Message {
     pub message: String,
@@ -129,7 +231,7 @@ pub(crate) struct Message {
 
 /// `POST /api/agent/conversations/{id}/context`: whether the model's reading begins again from a summary of the
 /// conversation, or from nothing.
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Restart {
     pub summarize: bool,
@@ -174,7 +276,7 @@ impl Message {
     }
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ConversationSummary {
     id: String,
@@ -184,7 +286,7 @@ pub(crate) struct ConversationSummary {
     running: bool,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ConversationDto {
     #[serde(flatten)]
@@ -193,7 +295,7 @@ pub(crate) struct ConversationDto {
     ended: Option<&'static str>,
     /// Why the last turn failed, when it did.
     error: Option<String>,
-    items: Vec<Value>,
+    items: Vec<Shown>,
     /// How many turns the conversation holds. Read by a range or a search, each item says which turn it is of.
     turns: usize,
     /// With `q`, how many items hold every word; the answer holds the newest [`SEARCH_HITS`] of them past `skip`.
@@ -206,10 +308,77 @@ pub(crate) struct ConversationDto {
     effort: Option<Effort>,
     /// How much of its model's context the last request filled.
     #[serde(skip_serializing_if = "Option::is_none")]
-    context: Option<Value>,
+    context: Option<Filled>,
     /// While a turn runs, the answer its model is writing, so far.
     #[serde(skip_serializing_if = "Option::is_none")]
     writing: Option<String>,
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct Conversations {
+    conversations: Vec<ConversationSummary>,
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct Conversation {
+    conversation: ConversationDto,
+}
+
+/// A conversation that began.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct Started {
+    id: String,
+}
+
+/// How many tokens of its model's context a conversation fills, and how many the model reads at once.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct Filled {
+    used: u64,
+    window: u64,
+}
+
+/// An item as a read answers it: whole, or for a search the part of it that matches.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+#[serde(untagged)]
+enum Shown {
+    Whole {
+        /// Which turn it is of, where the read named its turns.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        turn: Option<usize>,
+        #[serde(flatten)]
+        item: Item,
+    },
+    Hit {
+        turn: usize,
+        kind: Value,
+        snippet: String,
+    },
+}
+
+/// One thing said, asked for or returned in a conversation.
+#[derive(Debug, PartialEq, serde::Serialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+enum Item {
+    /// What the person said.
+    Message { text: String },
+    /// The page the person was on when they said it.
+    Page { trail: Vec<String> },
+    /// What the leader answered to a call.
+    Result {
+        call_id: String,
+        output: String,
+        is_error: bool,
+    },
+    /// Where the model's reading of the conversation began again.
+    Fresh { summary: Option<String> },
+    /// Where OpenAI summarized the conversation. Its summary is sealed, so only its place can be shown.
+    Compacted,
+    /// What the agent said.
+    Answer { text: String },
+    /// A request that the agent made.
+    Call { id: String, input: Value },
+    /// A stored turn that this build cannot read.
+    Unreadable { error: String },
 }
 
 /// What every chat route but reading one refuses first: an agent, since a conversation is its person's, and anyone
@@ -251,13 +420,13 @@ fn summary(c: ConversationRecord, running: bool) -> ConversationSummary {
 }
 
 /// `POST /api/agent/conversations`: start a conversation with its first message.
-pub(crate) async fn start(
+async fn start(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
     by_agent: Option<Extension<ByAgent>>,
     headers: HeaderMap,
     Json(request): Json<Message>,
-) -> Result<Response, Refusal> {
+) -> Result<(StatusCode, Envelope<Started>), Refusal> {
     may_chat(&auth, &by_agent).await?;
     let message = said(&request)?;
     let at = now_millis();
@@ -273,36 +442,36 @@ pub(crate) async fn start(
     store_call(move || store.create_conversation(&kept)).await?;
     let job = Job::Message(request.asked(message));
     begin(&auth, &actor, &headers, &conversation.id, job, request.picked(), any).await?;
-    Ok((StatusCode::ACCEPTED, Envelope::ok(json!({"id": conversation.id}))).into_response())
+    Ok((StatusCode::ACCEPTED, Envelope::ok(Started { id: conversation.id })))
 }
 
 /// `POST /api/agent/conversations/{id}/messages`: say something more, once the turn before has ended.
-pub(crate) async fn add_message(
+async fn add_message(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
     by_agent: Option<Extension<ByAgent>>,
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(request): Json<Message>,
-) -> Result<Response, Refusal> {
+) -> Result<(StatusCode, Envelope), Refusal> {
     may_chat(&auth, &by_agent).await?;
     let message = said(&request)?;
     owned(&auth, &actor, &id).await?;
     let job = Job::Message(request.asked(message));
     begin(&auth, &actor, &headers, &id, job, request.picked(), any).await?;
-    Ok((StatusCode::ACCEPTED, Envelope::done()).into_response())
+    Ok((StatusCode::ACCEPTED, Envelope::done()))
 }
 
 /// `POST /api/agent/conversations/{id}/context`: begin the model's reading of the conversation again, from a summary
 /// of it or from nothing. The conversation is still shown whole; a summary is written in the background, like a turn.
-pub(crate) async fn context(
+async fn context(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
     by_agent: Option<Extension<ByAgent>>,
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(request): Json<Restart>,
-) -> Result<Response, Refusal> {
+) -> Result<(StatusCode, Envelope), Refusal> {
     may_chat(&auth, &by_agent).await?;
     owned(&auth, &actor, &id).await?;
     let job = Job::Fresh {
@@ -313,7 +482,7 @@ pub(crate) async fn context(
             .then_some("nothing has been said since the conversation began again")
     };
     begin(&auth, &actor, &headers, &id, job, Picked::default(), said_nothing).await?;
-    Ok((StatusCode::ACCEPTED, Envelope::done()).into_response())
+    Ok((StatusCode::ACCEPTED, Envelope::done()))
 }
 
 /// No refusal: any conversation can take a message.
@@ -461,7 +630,7 @@ async fn client(host: &Turned, turns: &[Turn]) -> Result<(Box<dyn model::Model>,
 
 /// How much of its model's context the conversation fills: what the last request read and wrote, or since a fresh
 /// start, what it holds of the conversation before.
-fn filled(turns: &[Turn]) -> Option<Value> {
+fn filled(turns: &[Turn]) -> Option<Filled> {
     let window = last_answer(turns)?.context?;
     let from = turns.iter().rposition(|t| matches!(t, Turn::Fresh(_))).unwrap_or(0);
     let used = match (last_answer(&turns[from..]), &turns[from]) {
@@ -469,7 +638,7 @@ fn filled(turns: &[Turn]) -> Option<Value> {
         (None, Turn::Fresh(fresh)) => fresh.tokens,
         (None, _) => 0,
     };
-    Some(json!({"used": used, "window": window}))
+    Some(Filled { used, window })
 }
 
 /// The conversation's last answer.
@@ -617,15 +786,15 @@ impl Host for Turned {
 }
 
 /// `GET /api/agent/conversations`: the caller's conversations, the one added to last first.
-pub(crate) async fn list(
+async fn list(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
     by_agent: Option<Extension<ByAgent>>,
-) -> Result<Response, Refusal> {
+) -> Result<Envelope<Conversations>, Refusal> {
     may_chat(&auth, &by_agent).await?;
     let store = auth.store.clone();
     let user_id = actor.id.clone();
-    let conversations: Vec<ConversationSummary> = store_call(move || store.conversations_of(&user_id))
+    let conversations = store_call(move || store.conversations_of(&user_id))
         .await?
         .into_iter()
         .map(|c| {
@@ -633,12 +802,18 @@ pub(crate) async fn list(
             summary(c, running)
         })
         .collect();
-    Ok(Envelope::ok(json!({"conversations": conversations})).into_response())
+    Ok(Envelope::ok(Conversations { conversations }))
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct Models {
+    models: Vec<model::Listed>,
+    default: String,
 }
 
 /// `GET /api/agent/models`: the models the stored key reaches, and the administrator's, which a new conversation
 /// starts from. Asked of the provider each time, so a model it adds shows without a restart.
-pub(crate) async fn models(State(auth): State<Auth>) -> Result<Response, Refusal> {
+async fn models(State(auth): State<Auth>) -> Result<Envelope<Models>, Refusal> {
     agents_are_on(&auth).await?;
     let store = auth.store.clone();
     let endpoint = store_call(move || Settings::read(store.as_ref()).map(|s| s.endpoint()))
@@ -647,12 +822,15 @@ pub(crate) async fn models(State(auth): State<Auth>) -> Result<Response, Refusal
     let models = model::models(&endpoint)
         .await
         .map_err(|why| Refusal::new(StatusCode::BAD_GATEWAY, why))?;
-    Ok(Envelope::ok(json!({"models": models, "default": endpoint.model})).into_response())
+    Ok(Envelope::ok(Models {
+        models,
+        default: endpoint.model,
+    }))
 }
 
 /// `GET /api/agent/conversations/{id}?from=&to=&q=`: some of a conversation's turns, as its agent reads them back
 /// once it outgrows the model's context. `?since=` is the GUI's: the turns after those it holds.
-#[derive(Default, serde::Deserialize)]
+#[derive(Default, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Reading {
     /// The first turn read, counted from 0. Without it, the first.
@@ -683,13 +861,13 @@ impl Reading {
 /// reads the one conversation it works in, by a range of turns or a search; the GUI reads the turns after those it
 /// holds. Only the turns read are loaded, and the model, effort and context answered are those of the last answer
 /// among them.
-pub(crate) async fn read(
+async fn read(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
     by_agent: Option<Extension<ByAgent>>,
     Path(id): Path<String>,
     Query(reading): Query<Reading>,
-) -> Result<Response, Refusal> {
+) -> Result<Envelope<Conversation>, Refusal> {
     // The agent names the conversation it works in as `this`, so its prompt is the same in every conversation.
     let id = match &by_agent {
         Some(Extension(mark)) if id == THIS => mark.conversation.clone(),
@@ -724,9 +902,12 @@ pub(crate) async fn read(
     let last = last_answer(&parsed);
     let (items, found) = match named {
         true => read_items(&turns, from, &reading),
-        false => (turns.iter().flat_map(|t| items(t)).collect(), None),
+        false => {
+            let whole = |item| Shown::Whole { turn: None, item };
+            (turns.iter().flat_map(|t| items(t)).map(whole).collect(), None)
+        }
     };
-    let body = ConversationDto {
+    let conversation = ConversationDto {
         summary: summary(conversation, running),
         ended: run.as_ref().and_then(|r| r.ended).map(Ended::as_str),
         writing: run
@@ -741,43 +922,39 @@ pub(crate) async fn read(
         effort: last.and_then(|r| r.effort),
         context: filled(&parsed),
     };
-    Ok(Envelope::ok(json!({"conversation": body})).into_response())
+    Ok(Envelope::ok(Conversation { conversation }))
 }
 
 /// The items of `turns`, read for `reading` from turn `from`, each saying which turn it is of: whole, or with `q` a
 /// snippet of each that matches, the newest [`SEARCH_HITS`] past `skip`, and how many match.
-fn read_items(turns: &[String], from: usize, reading: &Reading) -> (Vec<Value>, Option<usize>) {
-    let numbered = turns.iter().enumerate().flat_map(|(n, t)| {
-        items(t).into_iter().map(move |mut item| {
-            item["turn"] = json!(from + n);
-            item
-        })
-    });
-    let words: Vec<String> = reading
-        .q
-        .as_deref()
-        .unwrap_or_default()
-        .split_whitespace()
-        .map(str::to_lowercase)
-        .collect();
-    if reading.q.is_none() {
-        return (numbered.collect(), None);
-    }
-    let hits: Vec<Value> = numbered
-        .filter_map(|item| {
+fn read_items(turns: &[String], from: usize, reading: &Reading) -> (Vec<Shown>, Option<usize>) {
+    let turns = turns.iter().enumerate();
+    let numbered = turns.flat_map(|(n, t)| items(t).into_iter().map(move |item| (from + n, item)));
+    let Some(q) = &reading.q else {
+        let whole = |(turn, item)| Shown::Whole { turn: Some(turn), item };
+        return (numbered.map(whole).collect(), None);
+    };
+    let words: Vec<String> = q.split_whitespace().map(str::to_lowercase).collect();
+    let mut hits: Vec<Shown> = numbered
+        .filter_map(|(turn, item)| {
+            let item = json!(item);
             let text = said_in(&item);
             let lower = text.to_lowercase();
             if !words.iter().all(|w| lower.contains(w.as_str())) {
                 return None;
             }
             let first = words.first().map_or("", String::as_str);
-            let snippet = snippet(&text, &lower, first, SNIPPET);
-            Some(json!({"kind": item["kind"], "turn": item["turn"], "snippet": snippet}))
+            Some(Shown::Hit {
+                turn,
+                kind: item["kind"].clone(),
+                snippet: snippet(&text, &lower, first, SNIPPET),
+            })
         })
         .collect();
-    let end = hits.len().saturating_sub(reading.skip.unwrap_or(0));
-    let page = hits[end.saturating_sub(SEARCH_HITS)..end].to_vec();
-    (page, Some(hits.len()))
+    let found = hits.len();
+    hits.truncate(found.saturating_sub(reading.skip.unwrap_or(0)));
+    let page = hits.split_off(hits.len().saturating_sub(SEARCH_HITS));
+    (page, Some(found))
 }
 
 /// The words of an item a search looks in: what was said, answered, asked for and returned.
@@ -793,65 +970,61 @@ fn said_in(item: &Value) -> String {
 }
 
 /// One stored turn as what the GUI shows: the person's messages, the agent's answers, its calls and their results.
-fn items(stored: &str) -> Vec<Value> {
+fn items(stored: &str) -> Vec<Item> {
     match serde_json::from_str::<Turn>(stored) {
         Ok(Turn::Asked(said)) => said
             .into_iter()
             .map(|s| match s {
-                Said::Text(text) => json!({"kind": "message", "text": text}),
-                Said::Page(page) => json!({"kind": "page", "trail": page.trail}),
+                Said::Text(text) => Item::Message { text },
+                Said::Page(page) => Item::Page { trail: page.trail },
                 Said::Result {
                     call_id,
                     output,
                     is_error,
-                } => json!({"kind": "result", "callId": call_id, "output": output, "isError": is_error}),
+                } => Item::Result {
+                    call_id,
+                    output,
+                    is_error,
+                },
             })
             .collect(),
-        Ok(Turn::Fresh(fresh)) => vec![json!({"kind": "fresh", "summary": fresh.summary})],
+        Ok(Turn::Fresh(fresh)) => vec![Item::Fresh { summary: fresh.summary }],
         Ok(Turn::Answered(reply)) => {
-            let mut items = Vec::new();
-            // OpenAI's summary is sealed: only where it is can be shown.
-            if reply.compacted() {
-                items.push(json!({"kind": "compacted"}));
-            }
-            if !reply.text.is_empty() {
-                items.push(json!({"kind": "answer", "text": reply.text}));
-            }
-            items.extend(
-                reply
-                    .calls
-                    .into_iter()
-                    .map(|c| json!({"kind": "call", "id": c.id, "input": c.input})),
-            );
-            items
+            let compacted = reply.compacted().then_some(Item::Compacted);
+            let answer = (!reply.text.is_empty()).then_some(Item::Answer { text: reply.text });
+            let calls = reply.calls.into_iter().map(|c| Item::Call {
+                id: c.id,
+                input: c.input,
+            });
+            compacted.into_iter().chain(answer).chain(calls).collect()
         }
-        Err(e) => vec![json!({"kind": "unreadable", "error": e.to_string()})],
+        Err(e) => vec![Item::Unreadable { error: e.to_string() }],
     }
 }
 
 /// `POST /api/agent/conversations/{id}/stop`: stop the running turn before its next step.
-pub(crate) async fn stop(
+async fn stop(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
     by_agent: Option<Extension<ByAgent>>,
     Path(id): Path<String>,
-) -> Result<Response, Refusal> {
+) -> Result<Envelope, Refusal> {
     may_chat(&auth, &by_agent).await?;
     owned(&auth, &actor, &id).await?;
     let slot = auth.chats.slots().get(&id).cloned();
     if let Some(run) = slot.as_ref().and_then(|slot| hold(slot).clone()) {
         run.stop.store(true, Ordering::SeqCst);
     }
-    Ok(Envelope::done().into_response())
+    Ok(Envelope::done())
 }
 
 /// `DELETE /api/agent/conversations/{id}`: delete a conversation and its turns, stopping one that runs.
-pub(crate) async fn delete(
+async fn delete(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
     by_agent: Option<Extension<ByAgent>>,
     Path(id): Path<String>,
-) -> Result<Response, Refusal> {
+) -> Result<Envelope, Refusal> {
     may_chat(&auth, &by_agent).await?;
     owned(&auth, &actor, &id).await?;
     let (chats, store, gone) = (auth.chats.clone(), auth.store.clone(), id.clone());
@@ -872,7 +1045,7 @@ pub(crate) async fn delete(
     crate::leader::accounts::audited(auth.store.clone(), deleted, move |_| Some(event))
         .await
         .map_err(unavailable)?;
-    Ok(Envelope::done().into_response())
+    Ok(Envelope::done())
 }
 
 /// Delete conversations nobody has added to for the days the settings keep them, on a schedule.
@@ -960,11 +1133,11 @@ mod tests {
         );
         let stored = serde_json::to_string(&Turn::Asked(said)).unwrap();
         assert_eq!(
-            items(&stored),
-            [
-                json!({"kind": "page", "trail": ["Build", "Destinations"]}),
-                json!({"kind": "message", "text": "Why is this failing?"}),
-            ]
+            json!(items(&stored)),
+            json!([
+                {"kind": "page", "trail": ["Build", "Destinations"]},
+                {"kind": "message", "text": "Why is this failing?"},
+            ])
         );
         let unplaced: Message = serde_json::from_value(json!({"message": "Hi"})).unwrap();
         assert_eq!(unplaced.asked("Hi".to_string()), [Said::Text("Hi".to_string())]);
@@ -984,9 +1157,12 @@ mod tests {
         let (newest, found) = read_items(&turns, 0, &search(None));
         assert_eq!(found, Some(SEARCH_HITS + 5));
         assert_eq!(newest.len(), SEARCH_HITS);
-        assert_eq!(newest[0]["turn"], 5);
+        assert_eq!(
+            json!(newest)[0],
+            json!({"turn": 5, "kind": "message", "snippet": "hit 5"})
+        );
         let (older, _) = read_items(&turns, 0, &search(Some(SEARCH_HITS)));
-        let older: Vec<&Value> = older.iter().map(|i| &i["turn"]).collect();
+        let older: Vec<Value> = older.iter().map(|hit| json!(hit)["turn"].clone()).collect();
         assert_eq!(older, [0, 1, 2, 3, 4]);
     }
 }

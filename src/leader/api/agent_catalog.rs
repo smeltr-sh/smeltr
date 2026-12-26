@@ -9,8 +9,11 @@ use crate::leader::agent::Route;
 use crate::leader::api::{listed_routes, route_list};
 
 /// Every route the agent can call: those on the route list, and those not on it yet.
-pub static CATALOG: LazyLock<Vec<Route>> =
-    LazyLock::new(|| [route_list::for_agent(&listed_routes()), UNLISTED.to_vec()].concat());
+pub static CATALOG: LazyLock<Vec<Route>> = LazyLock::new(|| {
+    let mut list = listed_routes();
+    list.retain(|route| !LEFT_OUT.iter().any(|(method, path)| route.is(method, path)));
+    [route_list::for_agent(&list), UNLISTED.to_vec()].concat()
+});
 
 /// The routes not on the route list.
 const UNLISTED: &[Route] = &[
@@ -26,37 +29,12 @@ const UNLISTED: &[Route] = &[
         what: "One page of the user docs: its opening text, and its headings as `headings`, each with the id that `section` takes; or with section one heading's text and what is under it. Query: path (/docs/...), section (a heading's id).",
         body: "",
     },
-    Route {
-        method: "GET",
-        path: "/api/agent/models",
-        what: "The models the person can pick from, as `models`, and the default, as `default`. No query.",
-        body: "",
-    },
-    Route {
-        method: "GET",
-        path: "/api/agent/web-page",
-        what: "A web page. HTML comes without scripts, styles, or any attribute but `href`. Only pages on the sites this prompt lists can be read; you cannot search the web. Long pages come in parts: to read on, send `next` as `from`. Query: url (http:// or https://), from.",
-        body: "",
-    },
-    Route {
-        method: "GET",
-        path: "/api/agent/conversations/{id}",
-        what: "Read back this conversation, the only one you can read, with `this` as its id, by a range of turns or a search: `items`, each with the `turn` it is of, and `turns`, how many there are. Query, at least one of: from (the first turn, counted from 0), to (stop before this turn; without it, only the `from` turn is read, or with no `from` every turn through the last), q (instead of whole turns, a snippet of each item whose text holds every word of q, within the turns from and to name: the newest 20 hits, and `found`, how many items match), skip (with q, pass over that many of the newest hits to read older ones).",
-        body: "",
-    },
-    Route {
-        method: "GET",
-        path: "/api/me/agent-permissions",
-        what: "What the caller lets their own agent use. No query.",
-        body: "",
-    },
 ];
 
-#[cfg(test)]
 /// Gated paths the agent cannot call: its person's conversations, except reading the one it works in; a file upload
 /// that is no JSON request; what a person sets for their own agent, which no agent changes; and the instructions its
 /// system prompt already holds.
-pub const LEFT_OUT: &[(&str, &str)] = &[
+const LEFT_OUT: &[(&str, &str)] = &[
     ("POST", "/api/agent/conversations"),
     ("GET", "/api/agent/conversations"),
     ("DELETE", "/api/agent/conversations/{id}"),
@@ -91,29 +69,13 @@ mod tests {
             .iter()
             .find(|r| r.path == "/api/agent/conversations/{id}")
             .unwrap();
-        let hits = format!("the newest {} hits", crate::leader::api::chat::SEARCH_HITS);
+        let hits = format!("the newest {} matches", crate::leader::api::chat::SEARCH_HITS);
         assert!(route.what.contains(&hits), "{}", route.what);
     }
 
     /// The routes still registered outside the route list. A route that moves onto the list leaves this one, and no
     /// route is added to this one.
-    const NOT_LISTED: &[&str] = &[
-        "GET /api/agent/conversations",
-        "POST /api/agent/conversations",
-        "DELETE /api/agent/conversations/{id}",
-        "GET /api/agent/conversations/{id}",
-        "POST /api/agent/conversations/{id}/context",
-        "POST /api/agent/conversations/{id}/messages",
-        "POST /api/agent/conversations/{id}/stop",
-        "GET /api/agent/models",
-        "GET /api/agent/web-page",
-        "GET /api/docs",
-        "GET /api/docs/page",
-        "GET /api/me/agent-instructions",
-        "PUT /api/me/agent-instructions",
-        "GET /api/me/agent-permissions",
-        "PUT /api/me/agent-permissions",
-    ];
+    const NOT_LISTED: &[&str] = &["GET /api/docs", "GET /api/docs/page"];
 
     #[test]
     fn a_new_route_goes_on_the_route_list() {
