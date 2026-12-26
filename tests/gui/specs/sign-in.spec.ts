@@ -86,7 +86,7 @@ test('a person who loses their last role is signed out, and is told why they can
   const { accounts } = await api.get('/api/accounts');
   const alex = accounts.find((a: { username?: string }) => a.username === 'alex');
   await api.call('PATCH', `/api/accounts/${alex.id}`, { roles: [] });
-  await page.getByRole('link', { name: 'Map', exact: true }).click();
+  await goto(page, leader, '#/map');
   await signInThroughGui(page, 'alex', 'alex-chosen-password');
   await expect(page.getByRole('alert')).toContainText('ask an administrator to give it a role');
   await expect(page.getByRole('button', { name: 'Sign in' })).toBeVisible();
