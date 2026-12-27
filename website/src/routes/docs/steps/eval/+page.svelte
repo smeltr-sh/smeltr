@@ -82,6 +82,8 @@
     <dd>
       Check the type of the first value written to the target. Declare the field in the parser or
       <a href="/docs/code-reference#types">convert</a> the value to that type.
+      To change the field's type instead, write the new type after the target, such as
+      <code>customer: str</code>.
     </dd>
   </dl>
 

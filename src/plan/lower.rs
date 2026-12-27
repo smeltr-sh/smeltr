@@ -6,7 +6,7 @@ use std::borrow::Cow;
 
 use crate::core::column::DataType;
 use crate::expr::ast::{Expr, ExprKind, Span, Stmt, Value};
-use crate::expr::parse::{declared, move_stmts, read_as};
+use crate::expr::parse::{declared, move_stmts, parse_type, read_as};
 use crate::plan::config::{
     DeclaredField, FunctionKind, LookupOutput, LookupStep, MatchKind, Multiplicity, ParserKind, TimeSource,
 };
@@ -49,11 +49,6 @@ pub(crate) fn names(kind: &FunctionKind) -> Result<FunctionKind, String> {
     };
     let mut kind = kind.clone();
     match &mut kind {
-        FunctionKind::Eval { assignments } => {
-            for (target, _) in assignments {
-                *target = tree::parse_name(target)?;
-            }
-        }
         FunctionKind::Rename { pairs } => {
             for (from, to) in pairs {
                 (*from, *to) = (name(from)?, name(to)?);
@@ -86,9 +81,33 @@ pub(crate) fn names(kind: &FunctionKind) -> Result<FunctionKind, String> {
             step.into = tree::parse_name(&step.into)?;
         }
         FunctionKind::Unroll { field, .. } => *field = name(field)?,
-        FunctionKind::Comment { .. } | FunctionKind::Code { .. } | FunctionKind::Drop { .. } => {}
+        FunctionKind::Comment { .. }
+        | FunctionKind::Code { .. }
+        | FunctionKind::Drop { .. }
+        | FunctionKind::Eval { .. } => {}
     }
     Ok(kind)
+}
+
+/// `target = value;`, or `name: type = value;` where `target` is `name: type`. A colon begins a type where a space or a
+/// type follows it, so `soap:Body` is a name. `Err` says what is wrong with `target`.
+pub(crate) fn assignment(target: &str, value: Expr) -> Result<Stmt, String> {
+    let typed = target.match_indices(':').find_map(|(colon, _)| {
+        let name = tree::parse_name(target[..colon].trim_end()).ok()?;
+        let ty = &target[colon + 1..];
+        (ty.starts_with(' ') || parse_type(ty).is_ok()).then_some((name, ty))
+    });
+    let (target, ty) = match typed {
+        Some((name, ty)) => (name, Some(parse_type(ty).map_err(|e| e.message)?)),
+        None => (tree::parse_name(target)?, None),
+    };
+    // An empty span, which no part of the expression has: an error at it is the target's.
+    Ok(Stmt::Assign {
+        typed: ty.is_some(),
+        value: declared(&target, ty, value),
+        target,
+        target_span: Span::default(),
+    })
 }
 
 /// `move(from, to)` for each pair that names two places.
@@ -298,12 +317,7 @@ fn declare_around<'f>(
     let open = || DataType::Struct(Vec::new(), true);
     let declare =
         |name: &str, ty: DataType| match tree::ancestors(name).any(|above| matches!(held(above), Held::Bound(_))) {
-            true => Stmt::Assign {
-                target: name.to_string(),
-                target_span: Span::default(),
-                value: declared(name, Some(ty), null()),
-                typed: true,
-            },
+            true => Stmt::typed(name.to_string(), declared(name, Some(ty), null())),
             false => Stmt::Declare {
                 name: name.to_string(),
                 name_span: Span::default(),
@@ -318,12 +332,7 @@ fn declare_around<'f>(
             Some(top) => objects.push((top, vec![(tree::key_under(top, into).to_string(), open())])),
             None => objects.push((into, Vec::new())),
         },
-        Held::Key => lowered.body.push(Stmt::Assign {
-            target: into.to_string(),
-            target_span: Span::default(),
-            value: declared(into, Some(open()), field(into)),
-            typed: true,
-        }),
+        Held::Key => (lowered.body).push(Stmt::typed(into.to_string(), declared(into, Some(open()), field(into)))),
     }
     let names: Vec<_> = fields
         .map(|(key, ty, time)| (key, tree::join(into, key), ty, time))
@@ -355,12 +364,7 @@ fn declare_around<'f>(
             // conversion runs after it. Any other parse reads its own text in the declared format, through
             // `formats`, so the key is converted before it.
             Held::Key => {
-                let convert = Stmt::Assign {
-                    target: name.to_string(),
-                    target_span: Span::default(),
-                    value: read_as(name, ty, time.cloned(), field(name)),
-                    typed: true,
-                };
+                let convert = Stmt::typed(name.to_string(), read_as(name, ty, time.cloned(), field(name)));
                 match dynamic {
                     true => {
                         lowered.after.push(convert);

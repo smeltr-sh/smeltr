@@ -4771,17 +4771,13 @@ impl Compiler<'_> {
                     let before = self.recorded();
                     match parse(src, Some(id)) {
                         Ok(value) => {
-                            // The target is a setting of its own, with no place in `expr`, so it is given an empty
-                            // span that no part of `expr` has; an error at that span is the target's.
-                            let at_target = Span::default();
-                            let assign = Stmt::Assign {
-                                target: target.clone(),
-                                target_span: at_target,
-                                value,
-                                typed: false,
-                            };
-                            self.code(&[assign], here);
-                            for e in self.since(before).filter(|e| e.span == Some(at_target)) {
+                            // The target is a setting of its own, so an error at its empty span is the target's.
+                            let at_target = Some(Span::default());
+                            match lower::assignment(target, value) {
+                                Ok(assign) => self.code(&[assign], here),
+                                Err(message) => (self.errors).push(CompileError::new(Some(id), message).at(at_target)),
+                            }
+                            for e in self.since(before).filter(|e| e.span == at_target) {
                                 (e.field, e.span) = (Some("target"), None);
                             }
                         }
@@ -5927,6 +5923,42 @@ mod tests {
             "{}",
             errs[0].message
         );
+    }
+
+    /// A target with a type is the typed assignment a Code step takes: it changes the type a name keeps.
+    #[test]
+    fn an_eval_target_takes_a_type() {
+        let types = |target, value| {
+            let p = eval_pipeline(&[("customer", r#"{number: "5"}"#), (target, value)]);
+            compile(&p, &SourceMeta::NONE).map_err(|e| (e[0].field, e[0].assignment_index, e[0].message.clone()))
+        };
+        let (_, _, advice) = types("customer", "customer.number").unwrap_err();
+        assert!(advice.ends_with("write `customer: str = customer.number`"), "{advice}");
+        for target in [
+            "customer: str",
+            "customer:str",
+            "customer : str",
+            r#"["customer"]: str"#,
+            "$.customer: str",
+        ] {
+            let plan = types(target, "customer.number").unwrap_or_else(|e| panic!("{target}: {e:?}"));
+            assert!(column_type(&plan, "customer") == Some(Some(&DataType::Str)), "{target}");
+        }
+        // What follows the colon and a space is a type, so a type that does not exist is an error on the target.
+        let (field, row, message) = types("customer: string", "customer.number").unwrap_err();
+        assert_eq!((field, row), (Some("target"), Some(1)), "{message}");
+    }
+
+    /// A key that holds a colon is still a name.
+    #[test]
+    fn an_eval_target_with_a_colon_in_its_key_is_a_name() {
+        for target in ["soap:Body", r#"["soap: Body"]"#, r#"["soap:str"]"#, "@timestamp"] {
+            let name = tree::parse_name(target).unwrap();
+            let plan = compile(&eval_pipeline(&[(target, "1")]), &SourceMeta::NONE).unwrap();
+            assert!(column_type(&plan, &name) == Some(Some(&DataType::I64)), "{target}");
+        }
+        let plan = compile(&eval_pipeline(&[(r#"["soap:Body"]: str"#, "\"a\"")]), &SourceMeta::NONE).unwrap();
+        assert!(column_type(&plan, "soap:Body") == Some(Some(&DataType::Str)));
     }
 
     /// Two assignments can share a target -- `Eval` clobbers-always, so a reassignment is ordinary -- and only one
