@@ -294,6 +294,10 @@ impl Destination for PostgresTable {
             None => return Err(Unsent::Waits),
             Some(shape) => shape,
         };
+        // Read again before the next batch, so a table the admin fixes is written to without a restart.
+        if shape.is_err() {
+            *self.shape.write() = None;
+        }
         let mut refused = Vec::new();
         let mut sent = Vec::new();
         for (i, row) in rows.iter().enumerate() {
@@ -322,10 +326,6 @@ impl Destination for PostgresTable {
 
     /// Reads the table, the first time and after a send found it changed.
     fn prepare(&self, _records: &[OwnedRecord]) -> Result<(), IoError> {
-        // A table that did not fit is read again, so a table the admin fixes is written to without a restart.
-        if matches!(*self.shape.read(), Some(Ok(_))) {
-            return Ok(());
-        }
         let shape = match &self.record {
             None => Err(crate::io::files::UNKNOWN_RECORD.to_string()),
             Some(record) => self.read(record)?,

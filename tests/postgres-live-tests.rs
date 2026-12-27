@@ -1099,10 +1099,16 @@ fn deliver(d: &dyn Destination, rows: &[OwnedRecord]) -> Vec<(usize, String)> {
     deliver_as(d, 1, rows)
 }
 
-/// `deliver`, as `batch`.
+/// `deliver`, as `batch`, which prepares the destination only when a hand-over waits for it, as egress does.
 fn deliver_as(d: &dyn Destination, batch: u64, rows: &[OwnedRecord]) -> Vec<(usize, String)> {
-    d.prepare(rows).expect("prepared");
-    let mut refused: Vec<(usize, String)> = (d.send(batch, rows).expect("handed over").into_iter())
+    let handed_over = match d.send(batch, rows) {
+        Err(Unsent::Waits) => {
+            d.prepare(rows).expect("prepared");
+            d.send(batch, rows)
+        }
+        answered => answered,
+    };
+    let mut refused: Vec<(usize, String)> = (handed_over.expect("handed over").into_iter())
         .map(|r| (r.doc, r.reason))
         .collect();
     let done = harness::wait_for("the delivery unit to commit", COMMITTED, || {
