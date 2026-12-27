@@ -4806,7 +4806,7 @@ impl Compiler<'_> {
                             let at_target = Some(Span::default());
                             match lower::assignment(target, value) {
                                 Ok(assign) => self.code(&[assign], here),
-                                Err(message) => (self.errors).push(CompileError::new(Some(id), message).at(at_target)),
+                                Err(message) => self.errors.push(CompileError::new(Some(id), message).at(at_target)),
                             }
                             for e in self.since(before).filter(|e| e.span == at_target) {
                                 (e.field, e.span) = (Some("target"), None);
@@ -5983,7 +5983,6 @@ mod tests {
         assert!(advice.ends_with("write `customer: str = customer.number`"), "{advice}");
         for target in [
             "customer: str",
-            "customer:str",
             "customer : str",
             r#"["customer"]: str"#,
             "$.customer: str",
@@ -5999,7 +5998,13 @@ mod tests {
     /// A key that holds a colon is still a name.
     #[test]
     fn an_eval_target_with_a_colon_in_its_key_is_a_name() {
-        for target in ["soap:Body", r#"["soap: Body"]"#, r#"["soap:str"]"#, "@timestamp"] {
+        for target in [
+            "soap:Body",
+            "net:bytes",
+            r#"["soap: Body"]"#,
+            r#"["soap:str"]"#,
+            "@timestamp",
+        ] {
             let name = tree::parse_name(target).unwrap();
             let plan = compile(&eval_pipeline(&[(target, "1")]), &SourceMeta::NONE).unwrap();
             assert!(column_type(&plan, &name) == Some(Some(&DataType::I64)), "{target}");

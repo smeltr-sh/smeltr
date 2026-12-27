@@ -89,14 +89,11 @@ pub(crate) fn names(kind: &FunctionKind) -> Result<FunctionKind, String> {
     Ok(kind)
 }
 
-/// `target = value;`, or `name: type = value;` where `target` is `name: type`. A colon begins a type where a space or a
-/// type follows it, so `soap:Body` is a name. `Err` says what is wrong with `target`.
+/// `target = value;`, or `name: type = value;` where `target` is `name: type`. A colon and a space begin a type, so
+/// `soap:Body` is a name. `Err` says what is wrong with `target`.
 pub(crate) fn assignment(target: &str, value: Expr) -> Result<Stmt, String> {
-    let typed = target.match_indices(':').find_map(|(colon, _)| {
-        let name = tree::parse_name(target[..colon].trim_end()).ok()?;
-        let ty = &target[colon + 1..];
-        (ty.starts_with(' ') || parse_type(ty).is_ok()).then_some((name, ty))
-    });
+    let typed = (target.match_indices(": "))
+        .find_map(|(colon, _)| Some((tree::parse_name(target[..colon].trim_end()).ok()?, &target[colon + 1..])));
     let (target, ty) = match typed {
         Some((name, ty)) => (name, Some(parse_type(ty).map_err(|e| e.message)?)),
         None => (tree::parse_name(target)?, None),
@@ -332,7 +329,9 @@ fn declare_around<'f>(
             Some(top) => objects.push((top, vec![(tree::key_under(top, into).to_string(), open())])),
             None => objects.push((into, Vec::new())),
         },
-        Held::Key => (lowered.body).push(Stmt::typed(into.to_string(), declared(into, Some(open()), field(into)))),
+        Held::Key => lowered
+            .body
+            .push(Stmt::typed(into.to_string(), declared(into, Some(open()), field(into)))),
     }
     let names: Vec<_> = fields
         .map(|(key, ty, time)| (key, tree::join(into, key), ty, time))
