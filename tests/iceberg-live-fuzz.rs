@@ -571,6 +571,8 @@ fn live_generated_tables_hold_every_row_once() {
             "sort order of the destination",
             "file in the sort order",
             "sorted file cluster size",
+            "comments given again",
+            "comments with evolve schema off",
         ]
         .map(String::from),
     );
@@ -610,6 +612,10 @@ fn live_generated_tables_hold_every_row_once() {
         if seen.expired {
             coverage.reach("snapshots expired");
         }
+        coverage.reach(match case.changes.evolve_schema {
+            true => "comments given again",
+            false => "comments with evolve schema off",
+        });
         if seen.sorted {
             coverage.reach("file in the sort order");
         }
@@ -678,8 +684,15 @@ fn run(polaris: &Polaris, principal: &(String, String), trino: &str, seed: u64, 
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
     let build = |config: &IcebergDestinationConfig, columns: &[(&str, &str)]| {
         let plan = plan(columns);
-        let records =
-            smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), harness::record(&plan).into())]);
+        let texts: Vec<(String, String)> = (leaves(columns).into_iter())
+            .map(|(leaf, _)| (leaf.clone(), format!("the {leaf}\n of a row")))
+            .collect();
+        let described: Vec<(&str, &str)> = texts
+            .iter()
+            .map(|(leaf, text)| (leaf.as_str(), text.as_str()))
+            .collect();
+        let written = harness::described(&plan, &described);
+        let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), written)]);
         let destination = smeltr::io::build_destination(
             &crate::harness::destination(DestinationKind::Iceberg(config.clone())),
             &crate::harness::queue_account(),
@@ -801,6 +814,32 @@ fn run(polaris: &Polaris, principal: &(String, String), trino: &str, seed: u64, 
     if !matches!(case.compression, Compression::Lz4(_)) {
         read_by_trino(trino, &namespace, &case.table, &sent);
     }
+    let reopened = || {
+        let (d, plan) = build(&config, &case.columns);
+        let rows = handed(&plan, has_tags(&case.columns), &case.writers[0][0]);
+        d.prepare(&rows).expect("opened");
+        comments(polaris, &namespace, &case.table)
+    };
+    let given: BTreeMap<String, String> = (leaves(&case.columns).into_iter())
+        .map(|(leaf, _)| (leaf.clone(), format!("the {leaf} of a row")))
+        .collect();
+    let before = comments(polaris, &namespace, &case.table);
+    let after = reopened();
+    if case.changes.evolve_schema {
+        assert_eq!(after, given, "the columns' comments");
+        let (name, _) = case
+            .columns
+            .iter()
+            .find(|(name, _)| given.contains_key(*name))
+            .unwrap_or(&("id", "i64"));
+        let table = quoted_table(&namespace, &case.table);
+        live::trino_query(trino, &format!("COMMENT ON COLUMN {table}.\"{name}\" IS NULL"))
+            .unwrap_or_else(|e| panic!("Trino clears a comment: {e}"));
+        assert!(!comments(polaris, &namespace, &case.table).contains_key(*name));
+        assert_eq!(reopened(), given, "the comments given again");
+    } else {
+        assert_eq!(after, before, "the comments with evolve schema off");
+    }
     seen
 }
 
@@ -861,14 +900,32 @@ fn table_root(polaris: &Polaris, namespace: &[String], table: &str) -> String {
         .to_string()
 }
 
+/// The table's name in Trino's SQL.
+fn quoted_table(namespace: &[String], table: &str) -> String {
+    let quoted = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
+    format!("iceberg.{}.{}", quoted(&namespace.join(".")), quoted(table))
+}
+
+/// The comment of each of the table's columns that has one, at any depth, by the column's path.
+fn comments(polaris: &Polaris, namespace: &[String], table: &str) -> BTreeMap<String, String> {
+    fn walk(of: &Value, path: &str, out: &mut BTreeMap<String, String>) {
+        for field in of["fields"].as_array().into_iter().flatten() {
+            let path = format!("{path}{}", field["name"].as_str().expect("a field has a name"));
+            out.extend(field["doc"].as_str().map(|doc| (path.clone(), doc.to_string())));
+            walk(&field["type"], &format!("{path}."), out);
+        }
+    }
+    let metadata = &polaris.table(namespace, table)["metadata"];
+    let schemas = metadata["schemas"].as_array().expect("schemas");
+    let current = (schemas.iter().find(|s| s["schema-id"] == metadata["current-schema-id"])).expect("a current schema");
+    let mut found = BTreeMap::new();
+    walk(current, "", &mut found);
+    found
+}
+
 /// Trino reads the table through the catalog, and finds each row sent once.
 fn read_by_trino(trino: &str, namespace: &[String], table: &str, sent: &BTreeMap<i64, BTreeMap<String, Val>>) {
-    let quoted = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
-    let sql = format!(
-        "SELECT id FROM iceberg.{}.{}",
-        quoted(&namespace.join(".")),
-        quoted(table)
-    );
+    let sql = format!("SELECT id FROM {}", quoted_table(namespace, table));
     let rows = live::trino_query(trino, &sql).unwrap_or_else(|e| panic!("Trino reads the table: {e}"));
     let mut ids: Vec<i64> = rows.iter().map(|r| r[0].as_i64().expect("an id")).collect();
     ids.sort();

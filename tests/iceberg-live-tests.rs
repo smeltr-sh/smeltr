@@ -262,18 +262,21 @@ fn live_trino_shows_the_descriptions_of_a_tables_fields_as_comments() {
     polaris.make_namespace(std::slice::from_ref(&namespace));
     let body = r#"host: str; own: str; Object.assign($, json(_raw));"#;
     let plan = harness::compile_ok(vec![harness::code(0, body)]);
-    let written = harness::described(&plan, &[("host", "The machine's name.")]);
     let writer = polaris.principal(&namespace, &live::POLARIS_WRITER);
-    let mut d = open(&polaris, writer, &namespace, "described", &[], 2, written);
-    deliver(d.as_mut(), 1, rows(&plan, &[r#"{"host":"a","own":"b"}"#]));
-    let comments = live::trino_comments(&trino, &format!("iceberg.\"{namespace}\".described"));
-    assert_eq!(comments["host"], "The machine's name.");
-    assert_eq!(comments["own"], "");
-    let counted = live::trino_query(
-        &trino,
-        &format!("SELECT count(*) FROM iceberg.\"{namespace}\".described"),
-    );
-    assert_eq!(counted.unwrap()[0][0], 1);
+    let table = format!("iceberg.\"{namespace}\".described");
+    let query = |sql: &str| live::trino_query(&trino, sql).unwrap_or_else(|e| panic!("Trino: {e}"));
+    // The second comment is given after an engine clears the first.
+    for batch in 1..=2 {
+        let written = harness::described(&plan, &[("host", "The machine's name.")]);
+        let mut d = open(&polaris, writer.clone(), &namespace, "described", &[], 2, written);
+        deliver(d.as_mut(), batch, rows(&plan, &[r#"{"host":"a","own":"b"}"#]));
+        let comments = live::trino_comments(&trino, &table);
+        assert_eq!(comments["host"], "The machine's name.", "opening {batch}");
+        assert_eq!(comments["own"], "");
+        assert_eq!(query(&format!("SELECT count(*) FROM {table}"))[0][0], batch);
+        query(&format!("COMMENT ON COLUMN {table}.host IS NULL"));
+        assert_eq!(live::trino_comments(&trino, &table)["host"], "");
+    }
 }
 
 /// A table created at format version 3 holds a variant as Iceberg's, which Trino reads, and its rows have row ids.

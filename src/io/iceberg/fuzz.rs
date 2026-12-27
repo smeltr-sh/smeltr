@@ -56,6 +56,7 @@ use crate::io::iceberg::metadata::{
 use crate::io::parquet::{Chunk, Columns};
 use crate::io::parquet_variant::tests::read as read_variant;
 use crate::io::settings::{Compression, DestinationConfig, RecordOf, SecretRef, TableChanges};
+use crate::io::table::tests::{as_described, describing_some};
 use crate::io::table::{uuid_bytes, uuid_text};
 use crate::io::{Destination, OwnedRecord};
 use crate::plan::config::OtherKeys;
@@ -75,6 +76,11 @@ const SHORT_INTERVAL: Duration = Duration::from_millis(20);
 
 /// What a run must reach over its seeds.
 const COVERED: &[&str] = &[
+    "comments given",
+    "comments given again",
+    "comments kept",
+    "comments not given",
+    "comments with evolve schema off",
     "location s3",
     "location gs",
     "location abfss",
@@ -1135,6 +1141,18 @@ fn writer(
     runtime: &Arc<tokio::runtime::Runtime>,
 ) -> Result<FileDestination, IoError> {
     let committer = committer(config, d, secrets, record, store, runtime)?;
+    writing(config, d, record, committer, store, runtime)
+}
+
+/// A writer of `record` to the table that `committer` commits to, its files in `store`.
+fn writing(
+    config: &IcebergDestinationConfig,
+    d: &DestinationConfig,
+    record: &DataType,
+    committer: IcebergCommitter,
+    store: &Arc<InMemory>,
+    runtime: &Arc<tokio::runtime::Runtime>,
+) -> Result<FileDestination, IoError> {
     let account = crate::memory_bank::MemoryBank::new(1 << 30).open(1 << 30);
     let (table, _) = assemble(config, record, committer, store.clone())?;
     Ok(FileDestination::new(
@@ -1280,6 +1298,112 @@ fn send_rows(
         ));
     }
     Ok(())
+}
+
+/// Opens a table four times and writes to it after each. The columns without a comment take the descriptions of the
+/// pipeline's schemas at each opening, and between openings another writer comments a column or clears its comment. An
+/// opening before the last may meet a fault, and its rows are written with or without the comments.
+fn comments_given(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result<(), String> {
+    let (fake, store) = (Arc::new(Mutex::new(Fake::default())), Arc::new(InMemory::new()));
+    let mut config = IcebergDestinationConfig {
+        table: IcebergTable {
+            catalog: serve(fake.clone()),
+            ..w.config.table.clone()
+        },
+        file_interval: SHORT_INTERVAL,
+        changes: TableChanges::ALL,
+        partition_by: Vec::new(),
+        sort_order: Vec::new(),
+        ..w.config.clone()
+    };
+    let schemas = describing_some(rng, w.record);
+    let comments = || -> Result<BTreeMap<String, String>, String> {
+        let metadata = serde_json::to_value(&fake.lock().table).map_err(|e| e.to_string())?;
+        let mut found = BTreeMap::new();
+        let current = (metadata["schemas"].as_array().into_iter().flatten())
+            .find(|s| s["schema-id"] == metadata["current-schema-id"])
+            .ok_or("the table has no current schema")?;
+        docs(current, "", &mut found);
+        Ok(found)
+    };
+    let mut taken = Vec::new();
+    let mut cleared = false;
+    for opening in 1..=4u64 {
+        config.changes.evolve_schema = opening == 1 || opening == 4 || !rng.chance(4);
+        let mut committer =
+            committer(&config, w.d, w.secrets, w.record, &store, w.runtime).map_err(|e| format!("{e:?}"))?;
+        let had = comments()?;
+        if opening < 4 && rng.chance(2) {
+            let faults = [Fault::Lost, Fault::Late, Fault::Dropped, Fault::Refused, Fault::Denied];
+            fake.lock().faults.push(*rng.pick(&faults));
+        }
+        let said = crate::logs::said(|| committer.describe(&schemas));
+        // A fault that no change met.
+        fake.lock().faults.clear();
+        let has = comments()?;
+        if !config.changes.evolve_schema {
+            if has != had {
+                return Err("columns got comments with evolve schema off".into());
+            }
+            reached.push("comments with evolve schema off".into());
+        } else if said.iter().any(|(_, _, name, _)| name == "column_comments_not_added") {
+            if has != had {
+                return Err(format!("the columns' comments were refused, and are {has:?}"));
+            }
+            reached.push("comments not given".into());
+        } else {
+            as_described(&schemas, &had, &has).map_err(|e| format!("opening {opening}: {e}"))?;
+            if has != had {
+                reached.push("comments given".into());
+                if std::mem::take(&mut cleared) {
+                    reached.push("comments given again".into());
+                }
+            }
+            if has.values().any(|comment| comment == "another writer's") {
+                reached.push("comments kept".into());
+            }
+        }
+        let mut dest = writing(&config, w.d, w.record, committer, &store, w.runtime).map_err(|e| format!("{e:?}"))?;
+        send_rows(&mut dest, rng, w, opening, &mut taken)?;
+        drop(dest);
+        let mut fake = fake.lock();
+        let table = fake.table.as_mut().ok_or("no table was made")?;
+        // As an engine changes a comment: in a schema like the current one, which it adds where the table does not have
+        // it.
+        let mut schema = table.schema().ok_or("the table has no current schema")?.clone();
+        let field = rng.index(schema.fields.len()).ok_or("the table has no columns")?;
+        let doc = rng.chance(2).then(|| "another writer's".to_string());
+        cleared |= doc.is_none() && schema.fields[field].doc.is_some();
+        schema.fields[field].doc = doc;
+        match table.schemas.iter().find(|s| s.fields == schema.fields) {
+            Some(had) => table.current_schema_id = had.schema_id,
+            None => {
+                schema.schema_id = table.next_schema_id();
+                table.current_schema_id = schema.schema_id;
+                table.schemas.push(schema);
+            }
+        }
+    }
+    let ids: Vec<i64> = (live_ids(&fake, &store, w.runtime, w.leaves)?.into_iter())
+        .map(|(id, _)| id)
+        .collect();
+    if ids != taken {
+        return Err(format!("beside the comments, the table holds rows {ids:?}"));
+    }
+    Ok(())
+}
+
+/// Adds to `out` the doc of each field that `of`, a struct or a list's element as a table's metadata spells it, has at
+/// any depth, by its path; empty for a field without one.
+fn docs(of: &serde_json::Value, path: &str, out: &mut BTreeMap<String, String>) {
+    if of["type"] == "list" {
+        docs(&of["element"], path, out);
+    }
+    for field in of["fields"].as_array().into_iter().flatten() {
+        let path = crate::io::parquet::at(path, field["name"].as_str().expect("a field has a name"));
+        docs(&field["type"], &path, out);
+        out.insert(path, field["doc"].as_str().unwrap_or_default().to_string());
+    }
 }
 
 /// Another writer gives the table a sort order between batches, twice. No batch is written again: the files after the
@@ -4262,6 +4386,10 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     }
     if orders.chance(4) {
         order_changes(&mut orders, &w, reached)?;
+    }
+    let mut comments = Rng::seeded(seed.rotate_left(11));
+    if comments.chance(4) {
+        comments_given(&mut comments, &w, reached)?;
     }
     if seed.is_multiple_of(4) {
         shredded_compacted(&mut apart, &w, reached)?;

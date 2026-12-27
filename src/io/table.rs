@@ -1156,6 +1156,7 @@ pub(crate) mod tests {
     use parquet::file::properties::WriterProperties;
 
     use super::*;
+    use crate::fuzz::Rng;
 
     #[test]
     fn a_column_takes_its_own_type_or_one_it_holds_narrower_and_never_a_nested_type() {
@@ -1191,6 +1192,78 @@ pub(crate) mod tests {
         (object.iter())
             .map(|(path, bound)| (path.to_string(), text(bound)))
             .collect()
+    }
+
+    /// One or two schemas that each describe some of `record`'s fields, at any depth, in the kinds of text a person
+    /// writes: blank, on several lines, or too long for a comment.
+    pub(crate) fn describing_some(rng: &mut Rng, record: &DataType) -> Vec<Arc<crate::schema::Schema>> {
+        fn walk(t: &DataType, path: &str, out: &mut Vec<String>) {
+            match t {
+                DataType::Struct(fields, _) => {
+                    for (name, t) in fields {
+                        let path = crate::io::parquet::at(path, name);
+                        walk(t, &path, out);
+                        out.push(path);
+                    }
+                }
+                DataType::Array(element) => walk(element, path, out),
+                _ => {}
+            }
+        }
+        let mut paths = Vec::new();
+        walk(record, "", &mut paths);
+        (0..1 + rng.below(2))
+            .map(|_| {
+                let mut rows: Vec<(&str, &str, String)> = Vec::new();
+                for path in &paths {
+                    let text = match rng.below(6) {
+                        0 => continue,
+                        1 => " \n ".to_string(),
+                        2 => format!("the {path}\n\tof  a <b>record</b>"),
+                        3 => "é".repeat(120 + rng.below(20)),
+                        4 => "word ".repeat(45 + rng.below(20)),
+                        _ => format!("{} {}", rng.next_u64(), path),
+                    };
+                    rows.push((path, "{...}", text));
+                }
+                let rows: Vec<_> = rows
+                    .iter()
+                    .map(|(path, ty, text)| (*path, *ty, text.as_str()))
+                    .collect();
+                crate::schema::tests::describing(&rows)
+            })
+            .collect()
+    }
+
+    /// Whether `after`, each column's comment by its path, is `before` once `schemas` gave the columns without a
+    /// comment theirs. A column without one has an empty one here.
+    pub(crate) fn as_described(
+        schemas: &[Arc<crate::schema::Schema>],
+        before: &BTreeMap<String, String>,
+        after: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        if !before.keys().eq(after.keys()) {
+            return Err(format!("the columns {before:?} became {after:?}"));
+        }
+        for (path, now) in after {
+            let had = &before[path];
+            let words: Vec<&str> = (crate::schema::description(schemas, path).into_iter())
+                .flat_map(str::split_whitespace)
+                .collect();
+            let description = words.join(" ");
+            let right = match had.is_empty() {
+                false => now == had,
+                true if description.len() <= 255 => *now == description,
+                // Cut at the last character that fits, and none is over 4 bytes.
+                true => description.starts_with(now) && (252..=255).contains(&now.len()),
+            };
+            if !right {
+                return Err(format!(
+                    "{path} had the comment {had:?}, its description is {description:?}, and it has {now:?}"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// The footer of a file whose one column, `field`, has the variants `rows`, each in smeltr's own encoding. It is

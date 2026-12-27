@@ -57,6 +57,7 @@ use crate::io::delta::log::{
 use crate::io::parquet::{Chunk, Columns};
 use crate::io::sort::curve::{self, tests::property_for};
 use crate::io::sort::{SortKey, SortOrder, Sorter};
+use crate::io::table::tests::{as_described, describing_some};
 use crate::plan::config::OtherKeys;
 
 /// The seeds a run takes.
@@ -89,6 +90,11 @@ const COVERED: &[&str] = &[
     "auto-create refused",
     "evolve schema off",
     "evolve schema refused",
+    "comments given",
+    "comments given again",
+    "comments with evolve schema off",
+    "other comment",
+    "other comment cleared",
     "new key added",
     "new key refused",
     "narrowed byte",
@@ -1652,15 +1658,19 @@ fn random_rows_schema(committer: &DeltaCommitter) -> Arc<ArrowSchema> {
     Arc::new(ArrowSchema::new(fields.collect::<Vec<_>>()))
 }
 
-/// A Parquet file of `rows` random rows of `schema`, and its footer.
-fn parquet_file(rng: &mut Rng, schema: &Arc<ArrowSchema>, rows: usize) -> (Vec<u8>, Arc<ParquetMetaData>) {
+/// `rows` random rows of `schema`.
+fn random_rows(rng: &mut Rng, schema: &Arc<ArrowSchema>, rows: usize) -> RecordBatch {
     let columns = (schema.fields().iter())
         .map(|f| array(rng, f.data_type(), f.is_nullable(), rows))
         .collect();
-    let batch = RecordBatch::try_new(schema.clone(), columns).expect("the arrays are of the schema's types");
+    RecordBatch::try_new(schema.clone(), columns).expect("the arrays are of the schema's types")
+}
+
+/// A Parquet file of `rows`, and its footer.
+fn parquet_file(rows: &RecordBatch) -> (Vec<u8>, Arc<ParquetMetaData>) {
     let mut bytes = Vec::new();
-    let mut writer = ArrowWriter::try_new(&mut bytes, schema.clone(), None).unwrap();
-    writer.write(&batch).unwrap();
+    let mut writer = ArrowWriter::try_new(&mut bytes, rows.schema(), None).unwrap();
+    writer.write(rows).unwrap();
     let footer = Arc::new(writer.close().unwrap());
     (bytes, footer)
 }
@@ -1845,6 +1855,12 @@ struct Run {
     apart: Rng,
     /// What sort orders are drawn from, apart for the same reason.
     sorts: Rng,
+    /// What column comments are drawn from, apart for the same reason.
+    comments: Rng,
+    /// The pipeline's schemas, whose descriptions the columns take as comments; none for some seeds.
+    schemas: Vec<Arc<crate::schema::Schema>>,
+    /// Whether another writer cleared a column's comment that no opening has given again.
+    cleared: bool,
     table: Table,
     log: Log,
     record: DataType,
@@ -1914,12 +1930,20 @@ fn run(seed: u64) -> Result<(), String> {
         true => Some(sort_order(&mut sorts, &record)),
         false => None,
     };
+    let mut comments = Rng::seeded(seed.rotate_left(11));
+    let schemas = match comments.chance(2) {
+        true => describing_some(&mut comments, &record),
+        false => Vec::new(),
+    };
     let table = Table::new();
     let log = table.log();
     let mut run = Run {
         rng,
         apart,
         sorts,
+        comments,
+        schemas,
+        cleared: false,
         log,
         table,
         record,
@@ -2525,6 +2549,7 @@ impl Run {
                 self.opened_default = self.default_value();
                 self.date_kept(&committer)?;
                 self.committer = Some(committer);
+                self.describe()?;
                 self.ask(missing)?;
                 Ok(true)
             }
@@ -2561,6 +2586,45 @@ impl Run {
         let iceberg = snapshot.metadata.flag("delta.enableIcebergCompatV2") == Some(true);
         if kept && widens && !iceberg && self.config.changes.evolve_schema && !snapshot.protocol.reads("timestampNtz") {
             reach("date kept without timestampNtz");
+        }
+        Ok(())
+    }
+
+    /// The comment of each of the table's columns, at any depth, by its path; empty for a column without one.
+    fn column_comments(&self) -> Result<BTreeMap<String, String>, String> {
+        let text = self.load()?.metadata.schema_string;
+        let mut fields = BTreeMap::new();
+        fields_by_path(&mut serde_json::from_str(&text).unwrap(), "", &mut fields);
+        let comment = |f: &Value| f["metadata"]["comment"].as_str().unwrap_or_default().to_string();
+        Ok((fields.iter())
+            .map(|(path, field)| (path.replace("[]", ""), comment(field)))
+            .collect())
+    }
+
+    /// Gives the open table's columns the descriptions of the pipeline's schemas, as the destination does after each
+    /// opening.
+    fn describe(&mut self) -> Result<(), String> {
+        let (before, had) = (self.latest(), self.column_comments()?);
+        let committer = self.committer.as_mut().expect("the table is open");
+        committer.describe(&self.schemas);
+        self.harvest()?;
+        let has = self.column_comments()?;
+        if !self.config.changes.evolve_schema {
+            if self.latest() != before {
+                return Err("the writer gave columns comments with evolve schema off".into());
+            }
+            if !self.schemas.is_empty() {
+                reach("comments with evolve schema off");
+            }
+            return Ok(());
+        }
+        // The destination commits again after a fault, so every comment is there.
+        as_described(&self.schemas, &had, &has)?;
+        if has != had {
+            reach("comments given");
+            if std::mem::take(&mut self.cleared) {
+                reach("comments given again");
+            }
         }
         Ok(())
     }
@@ -2856,6 +2920,7 @@ impl Run {
             let mut record_count = 1 + self.rng.below(3) as u64;
             let computed = committer.sequences.computed(&committer.schema);
             let mut identity = Vec::new();
+            let mut filled = Vec::new();
             if !computed.is_empty() {
                 let any = Columns {
                     chunk: chunk.clone(),
@@ -2885,13 +2950,19 @@ impl Run {
                 )
                 .unwrap();
                 for c in &computed {
-                    let values = c.fill(&rows);
-                    let values = values.as_primitive::<arrow_array::types::Int64Type>().values().to_vec();
+                    let column = c.fill(&rows);
+                    let values = column.as_primitive::<arrow_array::types::Int64Type>().values().to_vec();
                     identity.push((c.field().name().clone(), values));
+                    filled.push((c.field().clone(), column));
                 }
             }
             // The file is put, for compaction to read; its footer is given to the commit or not, by the draw.
-            let (bytes, footer) = parquet_file(&mut self.rng, &random_rows_schema(committer), record_count as usize);
+            let rows = random_rows(&mut self.rng, &random_rows_schema(committer), record_count as usize);
+            let schema = rows.schema();
+            let columns = (schema.fields().iter().cloned()).zip(rows.columns().iter().cloned());
+            let (fields, columns): (Vec<_>, Vec<_>) = columns.chain(filled).unzip();
+            let rows = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap();
+            let (bytes, footer) = parquet_file(&rows);
             let sorted = sorted_file(&bytes, &committer.order);
             let sort_order = sorted.is_some().then(|| committer.order.clone());
             let (bytes, footer) = sorted.unwrap_or((bytes, footer));
@@ -2979,12 +3050,28 @@ impl Run {
         let sorts = self.config.listed.sort_order.is_some();
         let order = sort::order(&snapshot, &schema, "t");
         match rng.below(12) {
+            _ if !self.schemas.is_empty() && self.comments.chance(8) => {
+                let field = self.comments.index(schema.fields.len()).expect("a table has columns");
+                let comments = &mut schema.fields[field].metadata;
+                match self.comments.chance(2) {
+                    true => {
+                        reach("other comment");
+                        comments.insert("comment".into(), json!("another writer's"));
+                    }
+                    false => {
+                        reach("other comment cleared");
+                        self.cleared |= comments.remove("comment").is_some();
+                    }
+                }
+                metadata.schema_string = schema.to_json();
+                lines.push(json!({"metaData": metadata}));
+            }
             _ if order.keys.len() > 1 && self.sorts.chance(3) => {
                 reach("other sort ranges");
                 let fields = (schema.fields.iter())
                     .map(schema::file_field)
                     .collect::<Result<Vec<_>, _>>()?;
-                let (rows, _) = parquet_file(&mut self.sorts, &Arc::new(ArrowSchema::new(fields)), 40);
+                let (rows, _) = parquet_file(&random_rows(&mut self.sorts, &Arc::new(ArrowSchema::new(fields)), 40));
                 let ranges = property_for(&order, &rows_of(rows.into()));
                 metadata.configuration.insert(curve::PROPERTY.into(), ranges);
                 lines.push(json!({"metaData": metadata}));

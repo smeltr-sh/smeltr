@@ -810,8 +810,8 @@ pub struct TableChanges {
     /// Whether the destination creates the table from the route's record when the table is missing.
     pub auto_create: bool,
     /// Whether the destination adds what an existing table lacks: a column for each field of the record, the sort
-    /// order, and for Iceberg the bloom filters its rows name. It also decides whether
-    /// the destination adds column comments to any table.
+    /// order, and for Iceberg the bloom filters its rows name. It also decides whether the destination adds column
+    /// comments to any table.
     pub evolve_schema: bool,
     /// Whether the destination removes what the table no longer needs: an Iceberg table's old snapshots, a Delta
     /// table's old log entries, and either table's orphan files.

@@ -740,6 +740,8 @@ fn live_generated_tables_hold_every_row_once_in_a_consistent_log() {
                 "file naming no clustering provider",
                 "log cleaned",
                 "orphans removed",
+                "comments given again",
+                "comments with evolve schema off",
             ]
             .map(String::from)
             .into_iter()
@@ -785,6 +787,12 @@ fn live_generated_tables_hold_every_row_once_in_a_consistent_log() {
             if seen.cleaned {
                 coverage.reach("log cleaned");
             }
+            if !case.keep_nothing {
+                coverage.reach(match case.evolve_schema {
+                    true => "comments given again",
+                    false => "comments with evolve schema off",
+                });
+            }
             if seen.orphans_removed {
                 coverage.reach("orphans removed");
             }
@@ -818,7 +826,11 @@ fn run(s3: &str, trino: Option<&str>, seed: u64, case: &Case) -> Seen {
         0,
         &format!("id: i64; {declarations}Object.assign($, json(_raw));"),
     )]);
-    let record = harness::record(&plan);
+    let described: Vec<(&str, String)> = (case.fields.iter())
+        .map(|(name, _)| (name.as_str(), format!("the {name}\n of a row")))
+        .collect();
+    let described: Vec<(&str, &str)> = described.iter().map(|(name, text)| (*name, text.as_str())).collect();
+    let record = harness::described(&plan, &described);
     let config = DeltaDestinationConfig {
         other_keys: Default::default(),
         table: DeltaTable {
@@ -872,7 +884,7 @@ fn run(s3: &str, trino: Option<&str>, seed: u64, case: &Case) -> Seen {
         ("client-secret".to_string(), 1, "s3cr3t".to_string()),
     ]);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
-    let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record.into())]);
+    let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record)]);
     let uncreated = smeltr::io::build_destination(
         &crate::harness::destination(DestinationKind::Delta(config.clone())),
         &crate::harness::queue_account(),
@@ -949,7 +961,8 @@ fn run(s3: &str, trino: Option<&str>, seed: u64, case: &Case) -> Seen {
                 .collect()
         })
         .collect();
-    let rows = &writers[0][0].rows;
+    let some_rows = writers[0][0].rows.clone();
+    let rows = &some_rows;
     let refused = harness::fake::hand_over(&*uncreated, 0, rows).expect("answered");
     assert!(
         refused.len() == rows.len() && refused.iter().all(|r| r.reason.contains("`auto-create` is off")),
@@ -1051,7 +1064,60 @@ fn run(s3: &str, trino: Option<&str>, seed: u64, case: &Case) -> Seen {
         }
     }
     drop(destinations);
+    // With no removed log entry kept, the commit that has the table's columns may be gone.
+    if !case.keep_nothing {
+        let given: BTreeMap<String, String> = (case.fields.iter())
+            .map(|(name, _)| (name.clone(), format!("the {name} of a row")))
+            .collect();
+        made();
+        let expected = match case.evolve_schema {
+            true => given,
+            false => BTreeMap::new(),
+        };
+        assert_eq!(comments(s3, &root), expected, "the columns' comments");
+        clear_comments(s3, &root, case.in_commit_timestamps);
+        made();
+        assert_eq!(comments(s3, &root), expected, "the comments given again");
+    }
     seen
+}
+
+/// The newest metadata in the log of the table at `root`.
+fn metadata(s3: &str, root: &str) -> Value {
+    let versions = log_versions(&keys(s3, &format!("{root}/_delta_log/")), root);
+    let mut commits = versions
+        .iter()
+        .rev()
+        .filter_map(|version| commit(s3, root, *version).ok());
+    let held = |actions: Vec<Value>| actions.iter().find_map(|a| a.get("metaData").cloned());
+    commits.find_map(held).expect("a commit holds the table's metadata")
+}
+
+/// The comment of each of the table's columns that has one, by the column's name.
+fn comments(s3: &str, root: &str) -> BTreeMap<String, String> {
+    let schema: Value = serde_json::from_str(metadata(s3, root)["schemaString"].as_str().unwrap()).unwrap();
+    let text = |value: &Value| value.as_str().map(str::to_string);
+    (schema["fields"].as_array().unwrap().iter())
+        .filter_map(|f| Some((text(&f["name"])?, text(&f["metadata"]["comment"])?)))
+        .collect()
+}
+
+/// Clears every column's comment, as another writer would.
+fn clear_comments(s3: &str, root: &str, timestamps: bool) {
+    let mut metadata = metadata(s3, root);
+    let mut schema: Value = serde_json::from_str(metadata["schemaString"].as_str().unwrap()).unwrap();
+    for field in schema["fields"].as_array_mut().unwrap() {
+        field["metadata"].as_object_mut().unwrap().remove("comment");
+    }
+    metadata["schemaString"] = json!(schema.to_string());
+    let mut info = json!({"timestamp": 0, "operation": "CHANGE COLUMN", "engineInfo": "fuzz"});
+    if timestamps {
+        // A time later than that of every earlier commit. Each of those is this clock's time or one more than the
+        // commit before it.
+        info["inCommitTimestamp"] = json!(now_millis() + 1000);
+    }
+    let actions = [json!({"commitInfo": info}), json!({"metaData": metadata})];
+    put_next(s3, root, &actions);
 }
 
 /// Reads the table of `config`, which writers are filling, with a Delta source, and checks that it sends each of
@@ -1221,7 +1287,7 @@ fn read_by_trino(trino: &str, root: &str, case: &Case) {
     assert_eq!(ids, want, "the rows Trino reads");
 }
 
-/// Sets the table's `properties` in commit 1, adds the identity column `seq` of `identity`'s start and
+/// Sets the table's `properties` in a commit, adds the identity column `seq` of `identity`'s start and
 /// step, enables in-commit timestamps where `timestamps` says, and makes the columns `not_nullable` not nullable, as
 /// another writer would.
 fn amend(
@@ -1233,11 +1299,7 @@ fn amend(
     not_nullable: &[String],
 ) {
     let created = commit(s3, root, 0).expect("commit 0");
-    let mut metadata = created
-        .iter()
-        .find_map(|a| a.get("metaData"))
-        .expect("metaData")
-        .clone();
+    let mut metadata = metadata(s3, root);
     let mut actions = vec![json!({"commitInfo": {"timestamp": 0, "operation": "SET TBLPROPERTIES",
                                                   "engineInfo": "fuzz"}})];
     for (property, value) in properties {
@@ -1271,7 +1333,13 @@ fn amend(
         actions.push(json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 7, "writerFeatures": features}}));
     }
     actions.push(json!({"metaData": metadata}));
-    put_commit(s3, root, 1, &actions);
+    put_next(s3, root, &actions);
+}
+
+/// Writes `actions` as the next commit of the table at `root`. No other writer may be writing to the table.
+fn put_next(s3: &str, root: &str, actions: &[Value]) {
+    let versions = log_versions(&keys(s3, &format!("{root}/_delta_log/")), root);
+    put_commit(s3, root, versions.last().expect("the table has a commit") + 1, actions);
 }
 
 /// Writes `actions` as commit `version` of the table at `root`, which must not be there yet.
@@ -1398,7 +1466,9 @@ fn verify(s3: &str, root: &str, case: &Case) -> Seen {
     for &version in &versions {
         let actions = commit(s3, root, version).unwrap_or_else(|e| panic!("version {version} unreadable: {e}"));
         assert!(!actions.is_empty(), "version {version} is empty");
-        if case.in_commit_timestamps && version > 0 {
+        // From the commit that enables them on.
+        let enables = |a: &Value| a["metaData"]["configuration"]["delta.enableInCommitTimestamps"] == "true";
+        if timestamp.is_some() || actions.iter().any(enables) {
             let t = actions[0]["commitInfo"]["inCommitTimestamp"].as_i64();
             let t = t.unwrap_or_else(|| panic!("version {version} opens with no inCommitTimestamp: {actions:?}"));
             assert!(
@@ -1448,6 +1518,7 @@ fn verify(s3: &str, root: &str, case: &Case) -> Seen {
             at.insert(version, state.clone());
         }
     }
+    assert_eq!(timestamp.is_some(), case.in_commit_timestamps, "in-commit timestamps");
     assert_eq!(state.partition_columns, case.partition_by);
 
     for &version in &checkpoints {

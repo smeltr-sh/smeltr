@@ -1217,13 +1217,22 @@ impl IcebergCommitter {
         let commented = self.change(|table| {
             // If another writer has changed the schema since, the comments wait until the table is next opened.
             (table.current_schema_id == current).then(|| {
-                schema.schema_id = table.next_schema_id();
-                let added = Update::AddSchema {
-                    schema: schema.clone(),
-                    last_column_id: table.last_column_id,
+                let like =
+                    |s: &&Schema| s.fields == schema.fields && s.identifier_field_ids == schema.identifier_field_ids;
+                // A comment cleared and then given again can make a schema the table already has. A catalog may refuse to
+                // add it again, so make that one current.
+                let updates = match table.schemas.iter().find(like) {
+                    Some(had) => vec![Update::SetCurrentSchema(had.schema_id)],
+                    None => {
+                        schema.schema_id = table.next_schema_id();
+                        let added = Update::AddSchema {
+                            schema: schema.clone(),
+                            last_column_id: table.last_column_id,
+                        };
+                        vec![added, Update::SetCurrentSchema(-1)]
+                    }
                 };
-                let first = vec![Requirement::CurrentSchemaId(current)];
-                (first, vec![added, Update::SetCurrentSchema(-1)])
+                (vec![Requirement::CurrentSchemaId(current)], updates)
             })
         });
         // So that the snapshots of the files written from now on name the schema the table now has.
@@ -2338,6 +2347,14 @@ mod tests {
                     let message = "Cannot add a snapshot: first-row-id is null";
                     return (400, json!({"error": {"message": message}}));
                 }
+                // As Iceberg's `TableMetadata.Builder` takes a schema that the table already has: it adds none, and then
+                // refuses to make the last added one current.
+                if (updates.iter().filter(|u| u["action"] == "add-schema"))
+                    .any(|u| table.schemas.iter().any(|s| json!(s.fields) == u["schema"]["fields"]))
+                {
+                    let message = "Cannot set last added schema: no schema has been added";
+                    return (400, json!({"error": {"message": message}}));
+                }
                 fake.log_metadata();
                 let table = fake.table.as_mut().unwrap();
                 for update in updates {
@@ -2387,14 +2404,22 @@ mod tests {
     fn apply(table: &mut TableMetadata, update: &Value, backdate_ms: i64) {
         match update["action"].as_str().unwrap() {
             "add-schema" => {
-                table
-                    .schemas
-                    .push(serde_json::from_value(update["schema"].clone()).unwrap());
+                let added: Schema = serde_json::from_value(update["schema"].clone()).unwrap();
+                table.schemas.push(added);
                 table.last_column_id = update["last-column-id"].as_i64().unwrap() as i32;
             }
             "set-current-schema" => {
-                table.current_schema_id = table.schemas.last().unwrap().schema_id;
-                assert_eq!(update["schema-id"], -1);
+                table.current_schema_id = match update["schema-id"].as_i64().unwrap() {
+                    -1 => table.schemas.last().unwrap().schema_id,
+                    id => {
+                        table
+                            .schemas
+                            .iter()
+                            .find(|s| i64::from(s.schema_id) == id)
+                            .unwrap()
+                            .schema_id
+                    }
+                };
             }
             "add-snapshot" => {
                 let mut snapshot: Snapshot = serde_json::from_value(update["snapshot"].clone()).unwrap();
@@ -3071,10 +3096,17 @@ mod tests {
                 ..config(&url, &[])
             };
             committer(&url, &config, &record, &store);
-            let doc = |at: usize, doc: &str| {
-                fake.lock().table.as_mut().unwrap().schemas.last_mut().unwrap().fields[at].doc = Some(doc.into())
+            // As an engine sets or clears a column's comment: in a schema it adds.
+            let doc = |at: usize, doc: Option<&str>| {
+                let mut fake = fake.lock();
+                let table = fake.table.as_mut().unwrap();
+                let mut schema = table.schema().unwrap().clone();
+                schema.fields[at].doc = doc.map(str::to_string);
+                schema.schema_id = table.next_schema_id();
+                table.current_schema_id = schema.schema_id;
+                table.schemas.push(schema);
             };
-            doc(1, "an analyst's");
+            doc(1, Some("an analyst's"));
             let mut table = committer(&url, &config, &record, &store);
             let commits = fake.lock().commits;
             if !evolve_schema {
@@ -3104,7 +3136,7 @@ mod tests {
             let snapshot = read.current_snapshot().unwrap();
             assert_eq!(snapshot.schema_id, Some(read.current_schema_id));
 
-            doc(0, "");
+            doc(0, None);
             let mut again = committer(&url, &config, &record, &store);
             assert_eq!(described(&mut again, &schemas), ["column_comments_added"]);
             assert_eq!(comments_of(&fake), expected);
