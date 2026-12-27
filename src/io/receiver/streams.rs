@@ -274,11 +274,7 @@ pub(super) async fn serve_datagrams<C>(
     loop {
         let (length, peer) = match socket.recv_from(&mut buffer).await {
             Ok((length, peer)) => {
-                crate::recovered!(
-                    failing.clear(),
-                    name: "receiver_datagrams_read_again", target: "sources",
-                    "a receiver reads datagrams again"
-                );
+                failing.clear();
                 (length.min(keep), peer)
             }
             Err(e) => {
@@ -372,11 +368,7 @@ async fn serve_streams<H, F>(
         };
         let (tcp, peer) = match accepted {
             Ok(accepted) => {
-                crate::recovered!(
-                    accepting.clear(),
-                    name: "receiver_accepts_again", target: "sources",
-                    "a receiver accepts connections again"
-                );
+                accepting.clear();
                 accepted
             }
             Err(e) => {

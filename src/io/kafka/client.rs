@@ -2021,12 +2021,7 @@ impl ClientContext for Routes {
         // librdkafka asks again on its own schedule, so a refusal stalls the client until one is answered.
         match super::entra::token(config) {
             Ok(token) => {
-                crate::recovered!(
-                    self.0.sign_in.lock().clear(),
-                    name: "sign_in_recovered", target: "sources",
-                    "a source signed in to Kafka as the pod's workload identity again",
-                    group = %self.group()
-                );
+                self.0.sign_in.lock().clear();
                 tracing::debug!(name: "token_refreshed", target: "sources", group = %self.group(), principal = %token.principal_name, "signed in to Kafka as the pod's workload identity");
                 Ok(token)
             }
@@ -2360,12 +2355,7 @@ fn list_topics(consumer: &BaseConsumer<Routes>, routes: &Routes, clients: &Weak<
             return;
         }
     };
-    crate::recovered!(
-        routes.0.listing.lock().clear(),
-        name: "topic_list_recovered", target: "sources",
-        "the cluster's topics are listed again",
-        group = %routes.group()
-    );
+    routes.0.listing.lock().clear();
     let listed: Vec<String> = metadata
         .topics()
         .iter()
@@ -2437,11 +2427,6 @@ fn measure_lag(
         }
     }
 
-    if by_slot.is_empty() {
-        unmeasured.clear();
-        return;
-    }
-
     let mut failed = None;
     for (slot, partitions) in by_slot {
         let mut lags = Vec::new();
@@ -2474,8 +2459,7 @@ fn measure_lag(
             slot.lock().lag = lags;
         }
     }
-    // Once for the round, whatever number of partitions failed in it. The partition is a field, not part of the
-    // message: each failing partition would otherwise be a new one.
+    // Once for the round, whatever number of partitions failed in it.
     if let Some((topic, partition, e)) = failed {
         crate::retry_failed!(
             unmeasured.fail_due(format!("a high watermark could not be read: {e}")),
@@ -2486,7 +2470,7 @@ fn measure_lag(
             partition
         );
     } else {
-        crate::recovered!(unmeasured.clear(), name: "lag_measured_again", target: "sources", "a source's lag is measured again", group = %routes.group());
+        unmeasured.clear();
     }
 }
 
@@ -3406,8 +3390,8 @@ mod tests {
         routes.close_queues();
     }
 
-    /// A partition whose lag cannot be measured is logged at warn as it begins and while it lasts, and once it is
-    /// measured again.
+    /// A partition whose lag cannot be measured is logged at warn as it begins and while it lasts, and measuring it
+    /// ends the failure.
     #[test]
     fn lag_that_cannot_be_measured_is_logged_until_it_is() {
         use rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr};
@@ -3432,11 +3416,9 @@ mod tests {
             "a round is one try, however many partitions fail in it"
         );
         mock.clear_request_errors(RDKafkaApiKey::ListOffsets);
-        assert_eq!(measure(false), [("lag_measured_again".to_string(), None)]);
+        assert_eq!(measure(false), []);
         mock.request_errors(RDKafkaApiKey::ListOffsets, &refused);
-        assert_eq!(measure(false), unread(1));
-        consumer.unassign().unwrap();
-        assert_eq!(measure(false), [], "with no partition left nothing is measured");
+        assert_eq!(measure(false), unread(1), "a new failure");
         routes.close_queues();
     }
 

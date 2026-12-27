@@ -38,11 +38,7 @@ pub(crate) async fn tick(state: &AppState, now_ms: i64) {
         let mut failing = FAILING.lock();
         match looked {
             Ok(_) => {
-                crate::recovered!(
-                    failing.clear(),
-                    name: "issues_read_again", target: "status",
-                    "the issues are read again"
-                );
+                failing.clear();
             }
             Err(e) => {
                 crate::retry_failed!(failing.fail_due(e.to_string()), name: "issues_unreadable", target: "status", "the issues could not be read, so none are logged as beginning or ending");

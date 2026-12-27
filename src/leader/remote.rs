@@ -1102,14 +1102,7 @@ pub fn push_all(
             failed(why, logged, false, None)
         };
         match push_branch(repo, remote, branch, tip, last.map(String::as_str)) {
-            Ok(git::Pushed::Done) => {
-                crate::recovered!(
-                    failures.get(branch).and_then(|f| f.logged.clone().clear()),
-                    name: "push_recovered", target: "git",
-                    "a branch was pushed after its pushes failed",
-                    %branch
-                );
-            }
+            Ok(git::Pushed::Done) => {}
             // A deletion the host's branch moved past leaves that branch to whoever moved it.
             Ok(git::Pushed::Refused) if tip.is_none() => {
                 git::record_host_branch(repo, branch, None).map_err(|e| e.message)?;
@@ -2525,13 +2518,10 @@ mod tests {
 
         // Not tried again before the retry is due, then pushed once it is.
         assert_eq!(push_all(&repo, &host.remote(), &failed, 2_000, 60_000).unwrap(), failed);
-        let logged = crate::logs::tried(|| {
-            assert_eq!(
-                push_all(&repo, &host.remote(), &failed, 61_000, 60_000),
-                Ok(HashMap::new())
-            );
-        });
-        assert_eq!(logged, [("push_recovered".to_string(), None)]);
+        assert_eq!(
+            push_all(&repo, &host.remote(), &failed, 61_000, 60_000),
+            Ok(HashMap::new())
+        );
         assert_eq!(git::branch_tip(&host.repo, "al/fix"), Some(tip));
     }
 

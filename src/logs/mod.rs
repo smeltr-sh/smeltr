@@ -189,14 +189,8 @@ impl<K: std::hash::Hash + Eq> PerMinute<K> {
     }
 }
 
-/// How many different messages of one failure are logged as they arrive. A service may put an id of its own in each
-/// answer, which would make every try a new message.
-const MESSAGES_LOGGED: usize = 8;
-
-/// A failure that is tried again, and when to log it: when it begins, when it gives a message it has not given before,
-/// and again every [`RELOG_EVERY`] while it lasts, so its warning stands as long as the failure does. Past
-/// [`MESSAGES_LOGGED`] messages a new one waits for the interval. The log lines stay with the caller, which knows what
-/// to say.
+/// A failure that is tried again, and when to log it: when it begins, and again every [`RELOG_EVERY`] while it lasts,
+/// so its warning stands as long as the failure does. The log lines stay with the caller, which knows what to say.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Relog(Option<Lasting>);
 
@@ -207,8 +201,6 @@ struct Lasting {
     since: Instant,
     /// The tries that failed since `why` was last logged.
     tries: u64,
-    /// The messages it has given, as [`steady`] leaves them.
-    messages: Vec<String>,
     logged: Repeat,
 }
 
@@ -242,17 +234,9 @@ impl Relog {
             why: String::new(),
             since: Instant::now(),
             tries: 0,
-            messages: Vec::new(),
             logged: Repeat::new(),
         });
-        if lasting.why != why {
-            let message = steady(&why);
-            if lasting.messages.len() < MESSAGES_LOGGED && !lasting.messages.iter().any(|m| *m == message) {
-                lasting.messages.push(message.into_owned());
-                lasting.logged.clear();
-            }
-            lasting.why = why;
-        }
+        lasting.why = why;
         lasting
     }
 
@@ -287,19 +271,6 @@ impl Relog {
         let lasting = self.0.as_mut().expect("a failure under way");
         lasting.logged = Repeat(Instant::now().checked_sub(RELOG_EVERY));
     }
-}
-
-/// `text` without the parts of an error that change from one report of the same failure to the next: how long curl or
-/// librdkafka waited ("after 3005ms", "after 30 milliseconds with 0 bytes received"), and how many repeats librdkafka
-/// counted (", 571 identical error(s) suppressed"). For telling two reports apart; the line keeps the text as it was.
-fn steady(text: &str) -> std::borrow::Cow<'_, str> {
-    static VARYING: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(
-            r"(, \d+ identical error\(s\) suppressed)|( ?after \d+ ?(milliseconds|ms)\b( with \d+ (out of \d+ )?bytes received)?)",
-        )
-        .unwrap()
-    });
-    VARYING.replace_all(text, "")
 }
 
 thread_local! {
@@ -1141,40 +1112,10 @@ mod tests {
         );
     }
 
-    /// A report that differs only in how long it waited or how many repeats it counted is the same fault, said once.
+    /// A failure is logged when it begins and again each [`RELOG_EVERY`] while it lasts, with its latest error and how
+    /// many tries failed since the last line. Its end says how long it lasted, once.
     #[test]
-    fn a_relog_reads_past_a_duration_and_a_repeat_count() {
-        let refused = |took: u32, repeats: u32| {
-            format!(
-                "Connect to ipv4#127.0.0.1:9 failed: Connection refused (after {took}ms in state CONNECT, {repeats} \
-                 identical error(s) suppressed)"
-            )
-        };
-        let mut relog = Relog::new();
-        assert!(relog.fail_due(refused(0, 1)).is_some());
-        assert_eq!(
-            relog.fail_due(refused(3005, 571)),
-            None,
-            "only the wait and the count changed"
-        );
-        let unresolved = "unable to access: Could not resolve host after 30 ms";
-        assert_eq!(
-            relog.fail_due(unresolved.into()).unwrap().error,
-            unresolved,
-            "a new message is logged at once, with its text as it was"
-        );
-        assert_eq!(
-            relog.fail_due(
-                "unable to access: Could not resolve host after 2041 milliseconds with 0 bytes received".into()
-            ),
-            None
-        );
-    }
-
-    /// A failure is logged when it begins, at each message new to it, and again each [`RELOG_EVERY`] while it lasts,
-    /// with how many tries failed since the last line. Its end says how long it lasted, once.
-    #[test]
-    fn a_relog_logs_a_failure_as_it_begins_changes_and_lasts_with_its_tries() {
+    fn a_relog_logs_a_failure_as_it_begins_and_lasts_with_its_tries() {
         let due = |error: &str, tries| {
             Some(Due {
                 error: error.into(),
@@ -1192,14 +1133,10 @@ mod tests {
             due("away", 2),
             "a try seen again is no new try"
         );
-        assert_eq!(
-            relog.fail_due("gone".into()),
-            due("gone", 1),
-            "a new message is logged at once"
-        );
-        assert_eq!(relog.fail_due("away".into()), None, "one it gave before waits");
+        assert_eq!(relog.fail_due("gone".into()), None, "a new message waits too");
+        assert_eq!(relog.why(), Some("gone"), "and is the one a page shows");
         relog.age();
-        assert_eq!(relog.due(), due("away", 1), "and is the one logged on the interval");
+        assert_eq!(relog.due(), due("gone", 1), "and the one logged on the interval");
         assert!(relog.clear().is_some(), "the failure ends");
         assert_eq!(relog.clear(), None, "its end is said once");
         assert_eq!(relog.due(), None, "nothing is due after it ends");
@@ -1207,23 +1144,6 @@ mod tests {
             relog.fail_due("away".into()),
             due("away", 1),
             "a failure after that is new"
-        );
-    }
-
-    /// A service that puts an id of its own in each answer makes every message new: the first few are logged as they
-    /// come, and the rest wait for the interval and are counted.
-    #[test]
-    fn a_relog_logs_only_the_first_of_many_messages_at_once() {
-        let mut relog = Relog::new();
-        let logged = (0..100)
-            .filter(|id| relog.fail_due(format!("SlowDown, request {id}")).is_some())
-            .count();
-        assert_eq!(logged, MESSAGES_LOGGED);
-        relog.age();
-        let due = relog.fail_due("SlowDown, request 100".into()).unwrap();
-        assert_eq!(
-            (due.error.as_str(), due.tries),
-            ("SlowDown, request 100", 101 - MESSAGES_LOGGED as u64)
         );
     }
 }

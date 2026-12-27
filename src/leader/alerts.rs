@@ -1189,7 +1189,7 @@ mod tests {
         );
         alerts.held().get_mut("c1").unwrap().logged.age();
         let logged = crate::logs::tried(|| alerts.failed(&c, "the webhook answered 503".to_string(), 11));
-        assert_eq!(logged, [("send_failed".to_string(), Some(3))], "it is while it lasts");
+        assert_eq!(logged, [("send_failed".to_string(), Some(4))], "it is while it lasts");
         assert!(alerts.took("c1").is_some(), "it had been failing");
         assert_eq!(alerts.took("c1"), None);
         assert!(alerts.failing().is_empty());

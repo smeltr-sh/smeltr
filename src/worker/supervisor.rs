@@ -1300,7 +1300,6 @@ impl Supervisor {
     pub(crate) fn discover_forever(&self) -> ! {
         self.check_caches();
         let mut failing = crate::logs::Relog::new();
-        let mut merging = crate::logs::Relog::new();
         loop {
             // What the leader deploys is this worker's to follow only once it has checked in. After that this schedule is its own:
             // a heartbeat that fails cancels no discovery.
@@ -1330,21 +1329,12 @@ impl Supervisor {
                         supervising.discovered_ms = Some(now_millis());
                         supervising.desired_commit = Some(head);
                         drop(supervising);
-                        match merge_packs(&self.repo_dir) {
-                            Err(e) => {
-                                crate::retry_failed!(
-                                    merging.fail_due(e.to_string()),
-                                    name: "packs_not_merged", target: "git",
-                                    "the clone's packs could not be merged, so the merge is tried again after the next fetch"
-                                );
-                            }
-                            Ok(_) => {
-                                crate::recovered!(
-                                    merging.clear(),
-                                    name: "packs_merged_again", target: "git",
-                                    "the clone's packs are merged again"
-                                );
-                            }
+                        if let Err(e) = merge_packs(&self.repo_dir) {
+                            tracing::warn!(
+                                name: "packs_not_merged", target: "git",
+                                error = %e,
+                                "the clone's packs could not be merged, so it is tried again after the next fetch"
+                            );
                         }
                     }
                     Err(e) => {

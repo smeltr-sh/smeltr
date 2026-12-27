@@ -701,11 +701,7 @@ impl KafkaSource {
     fn place_held(&mut self) -> Result<(), IoError> {
         let held: Vec<((String, i32), client::Placing)> = {
             let state = self.slot.lock();
-            if state.unplaced.is_empty() {
-                self.place_failing.clear();
-                return Ok(());
-            }
-            if Instant::now() < self.place_retry_at {
+            if state.unplaced.is_empty() || Instant::now() < self.place_retry_at {
                 return Ok(());
             }
             state
@@ -749,7 +745,7 @@ impl KafkaSource {
         }
         let mut state = self.slot.lock();
         if state.unplaced.iter().all(|k| placed.contains(k)) {
-            crate::recovered!(self.place_failing.clear(), name: "placement_recovered", target: "sources", "a source placed the partitions it was assigned, so it reads them", group = %self.client.routes.group(), topic = %self.topic);
+            self.place_failing.clear();
         }
         for (topic, partition) in placed {
             // Revoked meanwhile: no longer this source's to place.
@@ -2889,7 +2885,7 @@ mod tests {
         );
     }
 
-    /// A partition that still cannot be placed on a later poll is logged, and so is its placing.
+    /// A partition that still cannot be placed on a later poll is logged, and its placing ends the failure.
     #[test]
     fn a_partition_that_stays_unplaced_is_logged_until_it_is_placed() {
         let topic = "stays-unplaced";
@@ -2910,13 +2906,8 @@ mod tests {
                 source.place_held().unwrap();
             }
         });
-        assert_eq!(
-            logged,
-            [
-                ("placement_failed".to_string(), Some(1)),
-                ("placement_recovered".to_string(), None)
-            ]
-        );
+        assert_eq!(logged, [("placement_failed".to_string(), Some(1))]);
+        assert_eq!(source.place_failing.why(), None);
     }
 
     /// What `group` has committed for each of `topic`'s first `partitions`: the offset and its metadata.

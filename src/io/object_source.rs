@@ -629,12 +629,7 @@ impl ObjectSource {
                 );
             }
             None => {
-                crate::recovered!(
-                    self.delete_failing.clear(),
-                    name: "delete_recovered", target: "sources",
-                    "a source deletes its finished messages again",
-                    queue = %self.queue.name()
-                );
+                self.delete_failing.clear();
             }
         }
     }
@@ -939,11 +934,7 @@ fn keep(queue: &dyn Queue, held: &Mutex<HashMap<u64, Held>>, visibility: Duratio
                 failed = failed.len()
             );
         } else {
-            crate::recovered!(
-                failing.clear(),
-                name: "extended_again", target: "sources",
-                "held messages are extended again"
-            );
+            failing.clear();
         }
     }
 }
@@ -2116,7 +2107,7 @@ mod tests {
         }
     }
 
-    /// A queue that refuses to extend a message twice, then does, and then stops its keeper.
+    /// A queue that extends a message only the third time it is asked, and stops its keeper the fourth.
     struct ExtendsThird(Mutex<(usize, Option<std::sync::mpsc::Sender<()>>)>);
 
     impl Queue for ExtendsThird {
@@ -2126,11 +2117,13 @@ mod tests {
         fn extend(&self, handles: &[String], _: Duration) -> Vec<(String, String)> {
             let mut calls = self.0.lock();
             calls.0 += 1;
-            if calls.0 < 3 {
-                return handles.iter().map(|h| (h.clone(), "refused".to_string())).collect();
+            if calls.0 == 3 {
+                return Vec::new();
             }
-            calls.1 = None;
-            Vec::new()
+            if calls.0 == 4 {
+                calls.1 = None;
+            }
+            handles.iter().map(|h| (h.clone(), "refused".to_string())).collect()
         }
         fn delete(&self, _: &[String]) -> Vec<(String, String)> {
             Vec::new()
@@ -2141,7 +2134,7 @@ mod tests {
     }
 
     #[test]
-    fn messages_that_cannot_be_extended_are_logged_once_and_when_they_are_again() {
+    fn messages_that_cannot_be_extended_are_logged_once_until_they_are() {
         let (stop, stopped) = std::sync::mpsc::channel();
         let queue = ExtendsThird(Mutex::new((0, Some(stop))));
         let held = Mutex::new(HashMap::from([(
@@ -2155,7 +2148,7 @@ mod tests {
         )]));
         assert_eq!(
             crate::logs::tried(|| keep(&queue, &held, Duration::from_millis(40), &stopped)),
-            [("extend".to_string(), Some(1)), ("extended_again".to_string(), None)]
+            [("extend".to_string(), Some(1)), ("extend".to_string(), Some(1))]
         );
     }
 
