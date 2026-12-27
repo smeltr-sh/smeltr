@@ -111,17 +111,18 @@ impl Store {
         Ok(())
     }
 
-    /// Every enrollment code still usable, and every enrollment code that brought a worker in, newest first. The second
-    /// is provenance: which workers arrived on an enrollment code outlives the enrollment code itself.
+    /// Every enrollment code still usable, and every one that brought in a worker the leader still has, newest first.
+    /// The second is provenance: which workers to revoke when an enrollment code leaks. Such a code leaves with the last
+    /// of those workers, so the list is never longer than the workers and the usable enrollment codes together.
     pub(crate) fn list_enrollment_codes(&self, now_ms: i64) -> Result<Vec<EnrollmentCodeRecord>, StoreError> {
         let conn = self.conn();
-        // Still usable, or it brought somebody in. The second half is the provenance: which workers arrived on an
-        // enrollment code is the question that outlives the enrollment code, and one that expired unused answers
-        // nothing.
+        // A forgotten worker's use is deleted with it, and a removed one's row stays, marked (`remove_worker`).
         let mut statement = conn.prepare(&format!(
             "SELECT id, fingerprint, group_id, minted_by, minted_at, expires_at, max_uses, uses, withdrawn_at, kind
                FROM enrollment_codes
-              WHERE ({USABLE_CODE}) OR uses > 0
+              WHERE ({USABLE_CODE})
+                 OR id IN (SELECT code_id FROM enrollment_code_uses JOIN worker_credentials USING (worker_id)
+                            WHERE removed_at IS NULL)
               {NEWEST_FIRST}"
         ))?;
         let rows: Vec<EnrollmentCodeRecord> = statement
@@ -1134,6 +1135,44 @@ mod tests {
         );
         assert_eq!(listed[0].used_by, vec!["w1".to_string()]);
         assert_eq!(Some(listed[0].uses), listed[0].max_uses);
+    }
+
+    /// One that can no longer be used stays while any worker it brought in does, revoked or not, and goes with the last.
+    /// One still usable stays whoever is gone.
+    #[test]
+    fn a_dead_enrollment_code_goes_with_the_last_worker_it_brought_in() {
+        let s = store();
+        s.create_enrollment_code(&a_code("spent", "h1", 2, NOW + AN_HOUR))
+            .unwrap();
+        s.create_enrollment_code(&a_code("usable", "h2", 2, NOW + AN_HOUR))
+            .unwrap();
+        s.create_enrollment_code(&NewEnrollmentCode {
+            kind: WorkerKind::Ephemeral,
+            max_uses: None,
+            expires_at: None,
+            ..a_code("fleet", "h3", 1, NOW)
+        })
+        .unwrap();
+        for (hash, worker) in [("h1", "w1"), ("h1", "w2"), ("h2", "w3"), ("h3", "pod-1")] {
+            s.spend_enrollment_code(hash, worker, &format!("t-{worker}"), NOW, "fp", &["fp"])
+                .unwrap();
+        }
+        let listed = || {
+            let mut ids: Vec<String> = (s.list_enrollment_codes(NOW).unwrap().into_iter())
+                .map(|code| code.id)
+                .collect();
+            ids.sort();
+            ids
+        };
+        s.withdraw_enrollment_code("fleet", NOW).unwrap();
+        assert!(s.remove_worker("w1", NOW, None).unwrap());
+        assert!(s.remove_worker("w3", NOW, None).unwrap());
+        s.revoke_worker_credential("w2", None).unwrap();
+        assert_eq!(listed(), ["fleet", "spent", "usable"], "w2 and pod-1 are still here");
+
+        assert!(s.remove_worker("w2", NOW, None).unwrap());
+        assert!(s.forget_worker("pod-1").unwrap());
+        assert_eq!(listed(), ["usable"]);
     }
 
     /// One that brought nobody in says nothing, and goes when it stops being usable.
