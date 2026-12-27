@@ -159,6 +159,10 @@
             "prs": [1981]
           },
           {
+            "text": "Log filters and alerts on the `down_for_secs` field: use `failed_secs` instead. The worker logs `failed_secs` on the `recovered` line of the class `heartbeats`, when the leader answers its heartbeats again.",
+            "prs": [2097]
+          },
+          {
             "text": "Azure Event Hubs sources and destinations: before you upgrade, check that no `namespace` contains `@`.",
             "prs": [1913]
           },
