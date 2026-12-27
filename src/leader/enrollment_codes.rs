@@ -8,7 +8,6 @@
 //! from the address the operator reached the leader at, and lets them correct it.
 
 use crate::enrollment_code::Authority;
-use crate::leader::relogged;
 use crate::leader::{AppState, tls};
 use crate::sync::Mutex;
 
@@ -211,7 +210,7 @@ pub(crate) enum NamesAuthority {
     Replaced,
 }
 
-pub(crate) static ENROLLMENT_RETRIED: Mutex<crate::logs::Relog> = relogged();
+pub(crate) static ENROLLMENT_RETRIED: Mutex<crate::logs::Relog> = Mutex::new(crate::logs::Relog::new());
 
 #[cfg(test)]
 mod tests {

@@ -65,8 +65,7 @@ pub(crate) struct Supervisor {
     /// When the leader last answered. `None` until it has answered once, which is what gates everything else:
     /// a worker runs nothing until it has checked in, and its clone buys speed rather than independence.
     last_contact: Mutex<Option<Instant>>,
-    /// The heartbeat failing, and since when: said once per change and on the interval, not on every beat.
-    heartbeat_failing: Mutex<(crate::logs::Relog, Option<Instant>)>,
+    heartbeat_failing: Mutex<crate::logs::Relog>,
     /// The levels the leader last sent.
     log_levels: Relayed<heartbeat::LogLevels>,
     /// What an editor changed of each source's sender fields, as the leader last sent it.
@@ -796,27 +795,18 @@ impl Supervisor {
         }
     }
 
-    /// A heartbeat the leader did not answer: said once per change and on the interval, not on every beat, and the
-    /// recovery says how long it was.
+    /// A heartbeat the leader did not answer.
     fn heartbeat_failed(&self, error: String) {
-        let mut failing = self.heartbeat_failing.lock();
-        failing.1.get_or_insert_with(Instant::now);
-        if let Some(error) = failing.0.fail_due(error) {
-            tracing::warn!(
-                name: "failed", target: "heartbeats",
-                error,
-                "the heartbeat failed, so the leader has not heard from this worker"
-            );
-        }
+        crate::retry_failed!(
+            self.heartbeat_failing.lock().fail_due(error),
+            name: "failed", target: "heartbeats",
+            "the heartbeat failed, so the leader has not heard from this worker"
+        );
     }
 
     /// A heartbeat the leader answered.
     fn heartbeat_answered(&self, resp: &heartbeat::HeartbeatResponse) {
-        let mut failing = self.heartbeat_failing.lock();
-        if failing.0.clear() {
-            let down_for_secs = failing.1.take().map_or(0, |since| since.elapsed().as_secs());
-            tracing::info!(name: "recovered", target: "heartbeats", down_for_secs, "the leader answers heartbeats again");
-        }
+        crate::recovered!(self.heartbeat_failing.lock().clear(), name: "recovered", target: "heartbeats", "the leader answers heartbeats again");
         tracing::trace!(
             name: "answer_received", target: "heartbeats",
             assignments = resp.assignments.len(),
@@ -1309,8 +1299,7 @@ impl Supervisor {
 
     pub(crate) fn discover_forever(&self) -> ! {
         self.check_caches();
-        // Said once per cause, not once per try: a fetch that keeps failing the same way is one fact.
-        let mut failing: Option<String> = None;
+        let mut failing = crate::logs::Relog::new();
         loop {
             // What the leader deploys is this worker's to follow only once it has checked in. After that this schedule is its own:
             // a heartbeat that fails cancels no discovery.
@@ -1329,12 +1318,11 @@ impl Supervisor {
                             ms = crate::logs::millis(began.elapsed()),
                             "the worker fetched the deployed commit from the leader"
                         );
-                        if failing.take().is_some() {
-                            tracing::info!(
-                                name: "fetch_recovered", target: "deploy",
-                                "fetched what the leader deploys again"
-                            );
-                        }
+                        crate::recovered!(
+                            failing.clear(),
+                            name: "fetch_recovered", target: "deploy",
+                            "fetched what the leader deploys again"
+                        );
                         // Distinct from having looked: a worker whose fetches all fail keeps trying and learns
                         // nothing, and only one of these two moves while that is true.
                         let mut supervising = self.supervising.lock();
@@ -1350,15 +1338,11 @@ impl Supervisor {
                         }
                     }
                     Err(e) => {
-                        let cause = without_timings(&e);
-                        if failing.as_ref() != Some(&cause) {
-                            tracing::warn!(
-                                name: "fetch_failed", target: "deploy",
-                                error = %e,
-                                "could not fetch what the leader deploys, so this worker keeps running what it has"
-                            );
-                            failing = Some(cause);
-                        }
+                        crate::retry_failed!(
+                            failing.fail_due(e),
+                            name: "fetch_failed", target: "deploy",
+                            "could not fetch what the leader deploys, so this worker keeps running what it has"
+                        );
                     }
                 }
             }
@@ -2593,31 +2577,6 @@ pub(crate) fn serve_capture(
             captures.fail(&admitted, format!("starting a capture thread failed: {e}"));
         }
     }
-}
-
-/// A fetch failure with the counts curl puts in it blanked -- how long it waited and how much it got, which differ
-/// on every try of the same failure. Every other number, such as a status code, still tells two failures apart.
-fn without_timings(error: &str) -> String {
-    let words: Vec<&str> = error.split(' ').collect();
-    let counts = |next: Option<&&str>| {
-        next.is_some_and(|unit| {
-            ["ms", "milliseconds", "seconds", "bytes", "out"]
-                .iter()
-                .any(|u| unit.starts_with(u))
-        })
-    };
-    words
-        .iter()
-        .enumerate()
-        .map(|(i, word)| {
-            if !word.is_empty() && word.chars().all(|c| c.is_ascii_digit()) && counts(words.get(i + 1)) {
-                "#"
-            } else {
-                word
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 /// The roots in `pem`, by fingerprint: which authorities this worker would accept.
@@ -4872,23 +4831,6 @@ mod tests {
             "{broken}"
         );
         assert!(receiver.contains("certificate \"rx\""), "{receiver}");
-    }
-
-    /// The same failure on its next try reads the same, and a different status code does not.
-    #[test]
-    fn a_fetch_failure_is_the_same_failure_whatever_it_waited() {
-        assert_eq!(
-            super::without_timings("Failed to connect to leader port 8443 after 2 ms: Couldn't connect"),
-            super::without_timings("Failed to connect to leader port 8443 after 3017 ms: Couldn't connect"),
-        );
-        assert_eq!(
-            super::without_timings("Operation timed out after 30001 milliseconds with 0 out of 0 bytes received"),
-            super::without_timings("Operation timed out after 30000 milliseconds with 12 out of 40 bytes received"),
-        );
-        assert_ne!(
-            super::without_timings("the requested URL returned error: 409"),
-            super::without_timings("the requested URL returned error: 403"),
-        );
     }
 
     /// The supervisor's own captures are charged to the memory a runtime would otherwise be sized to, less the baseline

@@ -49,6 +49,16 @@ pub(crate) use event::{Event, Value};
 pub(crate) use noted::Noted;
 pub(crate) use tracing::Level;
 
+/// Each line said while `f` runs that names its `tries` or its `failed_secs`, as its type and its tries.
+#[cfg(test)]
+pub(crate) fn tried(f: impl FnOnce()) -> Vec<(String, Option<u64>)> {
+    let has = |fields: &[(String, String)], name: &str| fields.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone());
+    (said(f).into_iter())
+        .filter(|(_, _, _, fields)| has(fields, "tries").or(has(fields, "failed_secs")).is_some())
+        .map(|(_, _, kind, fields)| (kind, has(&fields, "tries").map(|t| t.parse().expect("a count"))))
+        .collect()
+}
+
 /// One event as a test reads it: its level, its class and type, and its fields with the sentence under `message`.
 #[cfg(test)]
 type Said = (Level, String, String, Vec<(String, String)>);
@@ -123,7 +133,7 @@ pub(crate) const RELOG_EVERY: Duration = Duration::from_secs(4 * 60);
 
 /// When a thing was last said, so a site says it once, then again every [`RELOG_EVERY`] while it goes on, and
 /// once more as soon as it starts again after [`Repeat::clear`].
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Repeat(Option<std::time::Instant>);
 
 impl Repeat {
@@ -179,71 +189,88 @@ impl<K: std::hash::Hash + Eq> PerMinute<K> {
     }
 }
 
-/// A fault that lasts, and when to log it: when it begins, when its message changes, and again every
-/// [`RELOG_EVERY`] while it lasts, so its warning stands as long as the fault does. The log line itself stays with
-/// the caller, which knows what to say.
-#[derive(Debug, Default)]
-pub(crate) struct Relog {
-    why: Option<String>,
-    /// When `why` was last logged.
+/// A failure that is tried again, and when to log it: when it begins, and again every [`RELOG_EVERY`] while it lasts,
+/// so its warning stands as long as the failure does. The log lines stay with the caller, which knows what to say.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Relog(Option<Lasting>);
+
+/// The failure under way.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Lasting {
+    why: String,
+    since: Instant,
+    /// The tries that failed since the last line.
+    tries: u64,
     logged: Repeat,
 }
 
+/// A failure due its line.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Due {
+    pub(crate) error: String,
+    /// The tries that failed since the last line, this one among them.
+    pub(crate) tries: u64,
+}
+
 impl Relog {
-    /// No fault under way. `const`, so a static can hold one.
+    /// No failure under way. `const`, so a static can hold one.
     pub(crate) const fn new() -> Relog {
-        Relog {
-            why: None,
-            logged: Repeat::new(),
-        }
+        Relog(None)
     }
 
-    /// Keeps `why` as the fault under way. A changed message is due its log at once; one that differs only in what
-    /// [`steady`] drops is the same fault.
+    /// Counts a try that failed for `why`.
     pub(crate) fn fail(&mut self, why: String) {
-        if self.why.as_deref().is_none_or(|old| steady(old) != steady(&why)) {
-            self.logged.clear();
-        }
-        self.why = Some(why);
+        self.lasting(why).tries += 1;
+    }
+
+    /// Keeps `why` as the failure under way, for a failure that is only seen again and not tried again.
+    pub(crate) fn hold(&mut self, why: String) {
+        self.lasting(why);
+    }
+
+    /// The failure under way, begun if there is none, with `why` as its message.
+    fn lasting(&mut self, why: String) -> &mut Lasting {
+        let lasting = self.0.get_or_insert_with(|| Lasting {
+            why: String::new(),
+            since: Instant::now(),
+            tries: 0,
+            logged: Repeat::new(),
+        });
+        lasting.why = why;
+        lasting
     }
 
     /// [`Relog::fail`] and [`Relog::due`] in one, for a site with nothing to do between them.
-    pub(crate) fn fail_due(&mut self, why: String) -> Option<&str> {
+    pub(crate) fn fail_due(&mut self, why: String) -> Option<Due> {
         self.fail(why);
         self.due()
     }
 
-    /// The fault under way, when it is due its log now, and counts it logged.
-    pub(crate) fn due(&mut self) -> Option<&str> {
-        if self.why.is_none() || !self.logged.due() {
-            return None;
-        }
-        self.why.as_deref()
+    /// The failure under way, when it is due its log now, and counts it logged.
+    pub(crate) fn due(&mut self) -> Option<Due> {
+        let lasting = self.0.as_mut()?;
+        lasting.logged.due().then(|| Due {
+            error: lasting.why.clone(),
+            tries: std::mem::take(&mut lasting.tries),
+        })
     }
 
-    /// The fault under way.
+    /// The failure under way.
     pub(crate) fn why(&self) -> Option<&str> {
-        self.why.as_deref()
+        self.0.as_ref().map(|lasting| lasting.why.as_str())
     }
 
-    /// The fault is over. Whether one was under way, for a caller that says so.
-    pub(crate) fn clear(&mut self) -> bool {
-        self.logged.clear();
-        self.why.take().is_some()
+    /// The failure is over. How long it lasted, when one was under way, for the line that says so.
+    pub(crate) fn clear(&mut self) -> Option<Duration> {
+        self.0.take().map(|lasting| lasting.since.elapsed())
     }
-}
 
-/// `text` without the parts of an error that change from one report of the same fault to the next: how long curl or
-/// librdkafka waited ("after 3005ms", "after 30 milliseconds with 0 bytes received"), and how many repeats librdkafka
-/// counted (", 571 identical error(s) suppressed"). For telling two reports apart; the line keeps the text as it was.
-pub(crate) fn steady(text: &str) -> std::borrow::Cow<'_, str> {
-    static VARYING: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(
-            r"(, \d+ identical error\(s\) suppressed)|( ?after \d+ ?(milliseconds|ms)\b( with \d+ (out of \d+ )?bytes received)?)",
-        )
-        .unwrap()
-    });
-    VARYING.replace_all(text, "")
+    /// As though the last line were [`RELOG_EVERY`] ago.
+    #[cfg(test)]
+    pub(crate) fn age(&mut self) {
+        let lasting = self.0.as_mut().expect("a failure under way");
+        lasting.logged = Repeat(Instant::now().checked_sub(RELOG_EVERY));
+    }
 }
 
 thread_local! {
@@ -389,6 +416,28 @@ macro_rules! debug_when {
             ::tracing::debug!($($line)+)
         } else {
             ::tracing::trace!($($line)+)
+        }
+    };
+}
+
+/// Logs at warn a failure that is tried again, when a [`Relog`] gives it as due: its error, and how many tries failed
+/// since its last line. Any fields follow the sentence.
+#[macro_export]
+macro_rules! retry_failed {
+    ($due:expr, name: $name:literal, target: $target:literal, $sentence:literal $(, $($field:tt)+)?) => {
+        if let Some(due) = $due {
+            ::tracing::warn!(name: $name, target: $target, $($($field)+,)? error = due.error, tries = due.tries, $sentence);
+        }
+    };
+}
+
+/// Logs at info that a failure ended, when [`Relog::clear`] ended one, and how long it lasted. Any fields follow the
+/// sentence.
+#[macro_export]
+macro_rules! recovered {
+    ($lasted:expr, name: $name:literal, target: $target:literal, $sentence:literal $(, $($field:tt)+)?) => {
+        if let Some(lasted) = $lasted {
+            ::tracing::info!(name: $name, target: $target, $($($field)+,)? failed_secs = lasted.as_secs(), $sentence);
         }
     };
 }
@@ -633,7 +682,7 @@ pub(crate) fn report_losses() {
                 );
             });
         }
-    } else if last.1.clear() {
+    } else if last.1.clear().is_some() {
         while_delivering(|| {
             tracing::info!(name: "events_kept_again", target: "logs", "no log event has been lost since the last report");
         });
@@ -1063,65 +1112,38 @@ mod tests {
         );
     }
 
-    /// A report that differs only in how long it waited or how many repeats it counted is the same fault, said once.
+    /// A failure is logged when it begins and again each [`RELOG_EVERY`] while it lasts, with its latest error and how
+    /// many tries failed since the last line. Its end says how long it lasted, once.
     #[test]
-    fn a_relog_reads_past_a_duration_and_a_repeat_count() {
-        let refused = |took: u32, repeats: u32| {
-            format!(
-                "Connect to ipv4#127.0.0.1:9 failed: Connection refused (after {took}ms in state CONNECT, {repeats} \
-                 identical error(s) suppressed)"
-            )
+    fn a_relog_logs_a_failure_as_it_begins_and_lasts_with_its_tries() {
+        let due = |error: &str, tries| {
+            Some(Due {
+                error: error.into(),
+                tries,
+            })
         };
         let mut relog = Relog::new();
-        assert!(relog.fail_due(refused(0, 1)).is_some());
-        assert_eq!(
-            relog.fail_due(refused(3005, 571)),
-            None,
-            "only the wait and the count changed"
-        );
-        assert_eq!(
-            relog.fail_due("unable to access: Could not resolve host after 30 ms".into()),
-            Some("unable to access: Could not resolve host after 30 ms"),
-            "a changed fault is said at once, with its text as it was"
-        );
-        assert_eq!(
-            relog.fail_due(
-                "unable to access: Could not resolve host after 2041 milliseconds with 0 bytes received".into()
-            ),
-            None
-        );
-    }
-
-    /// A fault is said when it begins, when its message changes, and again each [`RELOG_EVERY`] while it lasts;
-    /// its end is said once, and a fault after that is a new one.
-    #[test]
-    fn a_relog_says_a_fault_when_it_begins_changes_or_lasts_and_its_end_once() {
-        let mut relog = Relog::new();
-        assert_eq!(relog.fail_due("away".into()), Some("away"));
+        assert_eq!(relog.fail_due("away".into()), due("away", 1));
+        assert_eq!(relog.fail_due("away".into()), None, "not logged again at once");
+        assert_eq!(relog.why(), Some("away"), "the failure stands while it is not logged");
+        relog.hold("away".into());
+        relog.age();
         assert_eq!(
             relog.fail_due("away".into()),
-            None,
-            "the same fault is not said again at once"
+            due("away", 2),
+            "a try seen again is no new try"
         );
-        assert_eq!(relog.why(), Some("away"), "the fault stands while it is not said");
-        relog.logged = Repeat(std::time::Instant::now().checked_sub(RELOG_EVERY));
+        assert_eq!(relog.fail_due("gone".into()), None, "a new message waits too");
+        assert_eq!(relog.why(), Some("gone"), "and is the one a page shows");
+        relog.age();
+        assert_eq!(relog.due(), due("gone", 1), "and the one logged on the interval");
+        assert!(relog.clear().is_some(), "the failure ends");
+        assert_eq!(relog.clear(), None, "its end is said once");
+        assert_eq!(relog.due(), None, "nothing is due after it ends");
         assert_eq!(
             relog.fail_due("away".into()),
-            Some("away"),
-            "a fault that lasts is said again on the interval"
-        );
-        assert_eq!(
-            relog.fail_due("gone".into()),
-            Some("gone"),
-            "a changed message is said at once"
-        );
-        assert!(relog.clear(), "a fault under way ends");
-        assert!(!relog.clear(), "its end is said once");
-        assert_eq!(relog.due(), None, "nothing is due after the fault ends");
-        assert_eq!(
-            relog.fail_due("away".into()),
-            Some("away"),
-            "a fault after a recovery is new"
+            due("away", 1),
+            "a failure after that is new"
         );
     }
 }

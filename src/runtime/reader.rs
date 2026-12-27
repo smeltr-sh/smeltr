@@ -30,7 +30,7 @@ impl Reader {
             reported_in_flight: 0,
             block_reason: None,
             block_cause: None,
-            commit_failing: false,
+            commit_failing: Default::default(),
             poll_failure: None,
             pending: None,
             membership_after: MEMBERSHIP_AFTER,
@@ -145,15 +145,12 @@ impl Reader {
     /// the source readable again, the same as `blocked_fact` clearing once a block ends.
     pub(crate) fn connection_error_fact(&mut self) -> Option<crate::heartbeat::MetricSampleDto> {
         let Some(reason) = self.source.connection_error().or_else(|| self.poll_failure.clone()) else {
-            if self.unreachable.clear() {
-                tracing::info!(name: "source_error_cleared", target: "pipelines", "source error cleared");
-            }
+            crate::recovered!(self.unreachable.clear(), name: "source_error_cleared", target: "pipelines", "source error cleared");
             return None;
         };
-        // One line for every source kind, said once per change and on the interval.
-        if let Some(error) = self.unreachable.fail_due(reason.clone()) {
-            tracing::warn!(name: "source_error", target: "pipelines", error, "source error");
-        }
+        // One line for every source kind. Seen on every turn, and tried only by a poll.
+        self.unreachable.hold(reason.clone());
+        crate::retry_failed!(self.unreachable.due(), name: "source_error", target: "pipelines", "source error");
         Some(crate::heartbeat::MetricSampleDto {
             metric: "smeltr_source_connection_error".to_string(),
             labels: vec![("source".to_string(), self.source_id.to_string())],
@@ -219,7 +216,7 @@ impl Reader {
                 );
                 self.dropped_unsaid = 0;
             }
-        } else if self.losing.clear() {
+        } else if self.losing.clear().is_some() {
             tracing::info!(name: "source_dropping_ended", target: "pipelines", dropped = self.dropped_unsaid, "a source has room for records again");
             self.dropped_unsaid = 0;
         }
@@ -424,26 +421,21 @@ impl Reader {
         if let Err(e) = self.source.commit(done) {
             self.metrics
                 .incr("smeltr_commits_dropped_total", &[("source", source_label.as_str())], 1);
-            if !self.commit_failing {
-                self.commit_failing = true;
-                tracing::warn!(
-                    name: "commit_dropped", target: "pipelines",
-                    error = %e,
-                    "could not commit offsets, so the commit is dropped and reading continues. These records are \
-                     already delivered; whatever reads these partitions next resumes from the last commit that \
-                     landed, so they are redelivered rather than lost. If this persists the source itself is \
-                     unreachable and its polls will say so."
-                );
-            }
+            crate::retry_failed!(
+                self.commit_failing.fail_due(e.to_string()),
+                name: "commit_dropped", target: "pipelines",
+                "could not commit offsets, so the commit is dropped and reading continues. These records are \
+                 already delivered; whatever reads these partitions next resumes from the last commit that landed, \
+                 so they are redelivered rather than lost. If this persists the source itself is unreachable and \
+                 its polls will say so."
+            );
             return Ok(());
         }
-        if self.commit_failing {
-            self.commit_failing = false;
-            tracing::info!(
-                name: "commit_resumed", target: "pipelines",
-                "a source is committing offsets again"
-            );
-        }
+        crate::recovered!(
+            self.commit_failing.clear(),
+            name: "commit_resumed", target: "pipelines",
+            "a source is committing offsets again"
+        );
         self.metrics
             .incr("smeltr_commits_total", &[("source", source_label.as_str())], 1);
         self.release_if_idle();
@@ -459,6 +451,9 @@ impl Reader {
             1,
         );
         self.poll_failure = Some(e.to_string());
+        // What `connection_error_fact` shows, so one failure has one message.
+        let why = self.source.connection_error().unwrap_or_else(|| e.to_string());
+        self.unreachable.fail(why);
     }
 
     /// Nothing it read is outstanding: no batch is tracked, and no transform thread holds a fill it has not reported.
@@ -577,6 +572,7 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::logs::tried;
 
     use std::sync::Arc;
     use std::time::Duration;
@@ -784,11 +780,59 @@ mod tests {
             Ok(Vec::new())
         }
         fn commit(&mut self, _: &[BatchId]) -> Result<(), IoError> {
-            Ok(())
+            self.connection_error().map_or(Ok(()), |e| Err(IoError::transient(e)))
         }
         fn connection_error(&self) -> Option<String> {
             self.error.lock().expect("a test's lock").clone()
         }
+    }
+
+    /// Commits that keep being refused are logged again while they are, with how many were, and once more when one is
+    /// taken.
+    #[test]
+    fn refused_commits_are_logged_again_while_they_last() {
+        let error = Arc::new(std::sync::Mutex::new(Some("Connection refused".to_string())));
+        let mut reader = Reader::new(
+            SourceId::new(7),
+            Box::new(ToggledSource { error: error.clone() }),
+            MAX_IN_FLIGHT,
+            MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "reader-7"),
+        );
+        let dropped = |tries| [("commit_dropped".to_string(), Some(tries))];
+        assert_eq!(tried(|| reader.commit(&[1]).unwrap()), dropped(1));
+        assert_eq!(tried(|| reader.commit(&[2]).unwrap()), [], "logged already");
+        reader.commit_failing.age();
+        assert_eq!(tried(|| reader.commit(&[3]).unwrap()), dropped(2));
+        *error.lock().expect("a test's lock") = None;
+        assert_eq!(
+            tried(|| reader.commit(&[4]).unwrap()),
+            [("commit_resumed".to_string(), None)]
+        );
+    }
+
+    /// A source's error is looked at on every turn, and only a poll that failed counts as a try.
+    #[test]
+    fn a_source_error_counts_the_polls_that_failed() {
+        let error = Arc::new(std::sync::Mutex::new(Some("Connection refused".to_string())));
+        let mut reader = Reader::new(
+            SourceId::new(7),
+            Box::new(ToggledSource { error: error.clone() }),
+            MAX_IN_FLIGHT,
+            MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "reader-7"),
+        );
+        let turn = |reader: &mut Reader, polls| {
+            for _ in 0..polls {
+                reader.poll_failed(&IoError::transient("the poll failed"));
+            }
+            for _ in 0..5 {
+                reader.connection_error_fact();
+            }
+        };
+        let logged = |tries| [("source_error".to_string(), Some(tries))];
+        assert_eq!(tried(|| turn(&mut reader, 1)), logged(1));
+        assert_eq!(tried(|| turn(&mut reader, 2)), []);
+        reader.unreachable.age();
+        assert_eq!(tried(|| turn(&mut reader, 1)), logged(3));
     }
 
     /// A source error logs one line, "source error", with the source's own reason in `error`. When it clears, a
