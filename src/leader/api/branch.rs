@@ -14,6 +14,7 @@ use axum::http::StatusCode;
 
 use crate::config_file;
 use crate::leader::access::{Access, Level};
+use crate::leader::api::remote::REMOTE_FAILED;
 use crate::leader::api::route_list::{Methods, Routes, refusing};
 use crate::leader::git::Diff;
 use crate::leader::store::Actor;
@@ -238,6 +239,9 @@ pub(crate) fn routes() -> Routes<AppState> {
                     409 => "Main on the Git remote is not at the leader's commit. Send `POST \
                         /api/settings/git-remote/sync`, and then merge main into the branch with `POST \
                         /api/branches/{name}/bring-current`.",
+                    422 => "The branch is main. Name a work branch. To deploy a commit that is on main, use `POST \
+                        /api/main/deploy`.",
+                    502 => REMOTE_FAILED,
                 },
             ),
         )
@@ -1429,12 +1433,11 @@ async fn commit_diff(
 ) -> Result<Envelope<Diff>, Refusal> {
     let answered = blocking(move || {
         let repo = repo()?;
-        let files = git::changed_between(&repo, &q.from, &q.to)?;
-        if !sees_all(&access, files.iter().map(|f| f.path.as_str())) {
+        let diff = git::diff_between(&repo, &q.from, &q.to, q.path.as_deref())?;
+        if !sees_all(&access, diff.files.iter().map(|f| f.path.as_str())) {
             return Err(forbidden("this range touches an area you cannot see"));
         }
-        let diff = git::diff_between(&repo, &q.from, &q.to, q.path.as_deref())?;
-        Ok(Diff { files, diff })
+        Ok(diff)
     })
     .await;
     answered.map(Envelope::ok)

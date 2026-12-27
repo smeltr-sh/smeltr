@@ -15,6 +15,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 mod hot_path;
+mod processes;
+mod source;
 
 /// Cited names nothing in this tree defines, because each belongs to another project, with its owner.
 ///

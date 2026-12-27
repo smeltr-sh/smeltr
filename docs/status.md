@@ -13,7 +13,7 @@ document's systems.
 |---|---|
 | Columnar core, compiler, `Code` blocks, inlined functions, tail recursion, `while`, `break`/`continue`, early `return` (Columnar data model, Compiler, Language) | built |
 | Trailing commas, shorthand object keys (Language) | built |
-| `delete`, `move`, `drop()`, `unroll()`, `try`/`catch`/`finally`, `switch`, braceless `if`, `$ = e`, `Object.assign`; `json`, `kv`, `xml`, `csv`, `grok`, `lookup`, `rest` as functions (Language, Compiler) | built; every GUI step lowers to code (`plan::lower`) |
+| `delete`, `move`, `drop()`, `unroll()`, `try`/`catch`/`finally`, `switch`, braceless `if`, `$ = e`, `Object.assign`; `json`, `kv`, `xml`, `csv`, `grok`, `lookup`, `rest` as functions (Language, Compiler) | built |
 | Types: `i64`, `f64`, `variant`, exceptions, function parameter and return types (Language, Compiler) | built |
 | The name tree: leaves, objects, unclaimed fields, open and closed objects (Compiler, Language, Columnar data model) | built |
 | Stdlib: variadic `push`/`insert`/`concat`/`min`/`max`, `+` on arrays; address functions; Elastic's enrichments (`parseUrl`, `registeredDomain`, `parseUserAgent`, hashes, `communityId`, ...) (Language) | built |
@@ -71,7 +71,7 @@ document's systems.
 | Elasticsearch receiver (`elasticReceiver`), the Bulk API (Runtime stages, Config plane, Security) | built. Not built: `update` and `delete`, the single-document paths such as `/{index}/_doc`, and a `filter_path` that excludes a field or matches part of a name |
 | Single-worker sources: assignments and progress (Control plane, Runtime stages) | built (`worker::assigned`, `leader::assignments`) |
 | Decoding a source's text encoding, `auto` detection (Columnar data model) | built |
-| The record object, `RecordFields`, `SourceMeta` (Runtime stages, Compiler) | built. No source declares typed fields yet, and a Parquet destination refuses a typed record no pipeline ran on. The ack direction (per-source nack, non-Kafka commit shapes) is not built |
+| The record object, `RecordFields`, `SourceMeta` (Runtime stages, Compiler) | built |
 
 ### Runtime
 
@@ -110,7 +110,7 @@ document's systems.
 | Worker↔leader authentication, TLS, enrollment codes, authority rotation for every certificate source (Security) | built |
 | A certificate ordered from a certificate authority over ACME and renewed (Security) | built: TLS-ALPN-01, HTTP-01, and DNS-01 through Cloudflare |
 | One list of certificates beside the secrets, the leader serving straight from it (Security) | built (`leader::newest_certificate`, `/api/certificates`, `tls::serve`), and a connector names a certificate from it by name; workers present its newest version and restart on a new one. The leader issues entries under its own authority and renews them unattended (`leader::renew_issued`), each ACME order is a version of the `acme` entry (`acme::list`), a start that cannot serve the chosen version serves the leader's own (`tls::unserved`), and the leader's own certificate is the issued entry `leader` (`tls::own_entry`) |
-| Config distribution (Control plane) | built, in-process: the leader serves, packs and pushes its repository with no `git` installed. A corrupt worker clone is never re-cloned |
+| Config distribution (Control plane) | built, in-process: the leader serves, packs and pushes its repository with no `git` installed |
 | One repository, one `main`, a subtree per group and `shared/` (Control plane) | built |
 | Upgrades (Upgrades) | built. Not built: config file converters (there is one `system.json` version), the *Upgrade config files* action, and a supported floor |
 | Damaged stores (Upgrades) | built. Not built: a copy taken while the leader runs, and rebuilding `config.git` from the host or a worker's clone |
@@ -167,9 +167,6 @@ deploy while the group has live workers would close it.
 fills one in from where the browser reached the leader. A leader reached over
 a bastion offers an address its workers cannot use.
 
-**What normal is has no answer yet** (E3). The map's color channel and the
-catalog's volume entry both wait on it.
-
 ### Worker recovery
 
 - **A non-worker leader keeps its own logs only in its own store.** Nothing ships them anywhere else: no syslog emitter, and no worker to run a smeltr logs source.
@@ -188,7 +185,7 @@ catalog's volume entry both wait on it.
 
 - **Chunked materialization is not built.** `MemoryBudget`'s split stops at a single record.
 - **Some memory parts report no fill:** a Kafka client's queue, which only librdkafka's statistics measure, and a destination's senders, whose size is an estimate.
-- **Two steps are not yet code** (Compiler). An `if` step compiles from `Step::If` rather than lowering to a code `if`. There is no `delete` step.
+- An `if` step compiles from `Step::If` rather than lowering to a code `if`.
 - **Unroll's output is not bounded at hand-over.** One poll's records can fan out without bound, and a turn's whole output for a destination is handed over in one call; only `MemoryBudget` bounds it.
 - **Writes of one `_id` are not ordered.** Two versions of one `_id`, in one batch or in two, can land in either order: a batch can go out as several requests, and an item the cluster asks for again is sent again alone.
 - **Elasticsearch: not attempted.** Creating a plain index, removing a template, `update`/`upsert` actions, OpenSearch-specific behavior.
@@ -198,6 +195,7 @@ catalog's volume entry both wait on it.
 - **Browser tests reach only what a user story names,** and none reads Kafka or Elasticsearch.
 - **The functions that read an array's elements take an array of scalars** (Language). `includes`, `indexOf`, `lastIndexOf`, `sort` and `join` refuse an array of variants, of arrays or of objects.
 - **A typed source's NaN or infinity reaches the language.** The language's `f64` holds neither, but Avro, Postgres, MySQL and the OTLP and Prometheus receivers write one into an `f64` field as it is (`values::column`, `otlp::columns`), so a field `x` holds it while `x + 0` is null with an exception. A source that reads text refuses it.
+- **A guarded write of null under a key keeps the key's plain value** (Language). `if (g) { o.j.z = n; }`, where `n` is null and the record holds `j: 7`, leaves `o.j` at 7 on the records the `if` takes. The same write outside an `if` or a loop removes `j`.
 
 ### GUI
 
@@ -213,4 +211,4 @@ catalog's volume entry both wait on it.
 - **History clips its last column at a 1440 px window.**
 - **A worker's id is `hostname-pid-nanos`** (`worker::enroll::generate_worker_id`). No setting names a worker.
 - **A leader started without a worker still seeds a worker group,** which a fleet that names its own groups carries empty until someone deletes it.
-- **Motion ignores `prefers-reduced-motion`.** The fold chevron (`ChevronIcon.svelte`) and other transitions play for a reader who asks the system for less motion.
+- The fold chevron (`ChevronIcon.svelte`) and other transitions do not respect the user's reduced motion preference.

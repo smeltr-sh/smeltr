@@ -3846,7 +3846,7 @@ export interface EnrollmentCodeDto {
   /** Which authority it names, and so how long it goes on bringing a worker in.
    * `served`: the one the leader serves under and will still serve under once any
    * open rotation finishes. `untilCutover`: the one being rotated away from -- it
-   * works until the cutover, which withdraws it. `replaced`: one the leader has
+   * works until the cutover. `replaced`: one the leader has
    * already stopped serving under, so it brings nobody in. */
   namesAuthority: 'served' | 'untilCutover' | 'replaced';
 }
@@ -4719,7 +4719,7 @@ export type MapNode = {
   authorId: string;
   name: string;
   kind: MapNodeKind;
-  /** Absent for a pipeline. */
+  /** Absent for a pipeline, and for a source or destination whose settings do not load. */
   system?: MapSystem;
   /** A source's or destination's `type`, as its config names it. Absent for a pipeline. */
   type?: SourceDto['type'] | DestinationDto['type'];
@@ -4791,15 +4791,15 @@ export type ExceptionEdge = {
   kinds: string[];
 };
 
-/** Why one group has no graph: every problem `src/leader/map.rs` raised for it, as plain strings:
- * there is no second, structured form of the same message. */
+/** What is wrong in one group: why it did not load, or why a worker would refuse some of its sources
+ * and destinations. Plain strings: there is no second, structured form of the same message. */
 export type MapGroupError = {
   group: string;
   errors: string[];
 };
 
 /** The fleet's map, or why it has none at all. `ok` is false only for a problem that kept every
- * group from being read at all; one group failing to compile does not clear `nodes` -- it is named
+ * group from being read at all; one group failing to load does not clear `nodes` -- it is named
  * in `groupErrors` while every other group still draws. */
 export type MapResponse = {
   ok: boolean;

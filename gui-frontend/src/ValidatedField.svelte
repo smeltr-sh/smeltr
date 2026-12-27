@@ -62,11 +62,13 @@
   import {
     fieldError,
     holdsName,
-    laidSpanRuns,
+    laidSpanMark,
     markRuns,
+    nameMarks,
     quotedTokens,
-    spanRuns,
+    spanMark,
     type ByteSpan,
+    type Mark,
   } from './errorMarks';
   import { formatCode, type Completions } from './api';
   import { beginReconcile, endReconcile } from './owedAnswers';
@@ -107,10 +109,11 @@
   }: {
     value: string;
     errors?: string[];
-    /** Every warning attributed to the enclosing step (`Plan::warnings`), marked in the warning color where no error
-     * is: a colored field marks the names one quotes, any other field all of its text when it holds one. A keyword or
-     * literal it quotes (`break`, `true`) is no name. */
-    warnings?: string[];
+    /** The enclosing step's warnings (`Plan::warnings`) that may be about this field, marked in the warning color where
+     * no error is. One with a `span` marks that part of the text. For one without, a colored field marks the names it
+     * quotes, and any other field marks all of its text if the text has one of those names. A keyword or literal it
+     * quotes (`break`, `true`) is no name. */
+    warnings?: { message: string; span?: ByteSpan | null }[];
     /** An error already known to belong to this exact field -- an eval
      * assignment's own error, say (`CompileError::assignment_index`) --
      * marked regardless of whether its text happens to quote an identifier
@@ -243,30 +246,27 @@
     matched
       ? []
       : warnings
-          .flatMap(quotedTokens)
+          .filter((w) => !w.span)
+          .flatMap((w) => quotedTokens(w.message))
           .filter((t) => !KEYWORDS.has(t) && !LITERALS.has(t) && holdsName(value, t)),
   );
-  let placed = $derived(colored && forced !== null && at !== null ? at : null);
-  let runs = $derived(
-    placed
-      ? spanRuns(value + '\n', placed)
-      : named.length > 0
-        ? markRuns(value + '\n', named)
-        : colored && warned.length > 0
-          ? markRuns(value + '\n', warned)
-          : [],
-  );
+  /** What a colored field marks: the places the compiler gives, and the names quoted by each warning or error that it
+   * gives no place. */
+  let marked = $derived.by((): { places: ByteSpan[]; names: string[] } => {
+    if (!colored) return { places: [], names: [] };
+    if (forced !== null && at !== null) return { places: [at], names: [] };
+    if (matched) return { places: [], names: named };
+    return { places: warnings.flatMap((w) => w.span ?? []), names: warned };
+  });
+  /** `text`, the value or its layout, cut into runs, each place marked where `markOf` finds it. */
+  const runsOf = (text: string, markOf: (place: ByteSpan) => Mark) =>
+    marked.places.length + marked.names.length > 0
+      ? markRuns(text, [...marked.places.map(markOf), ...nameMarks(text, marked.names)])
+      : [];
+  let runs = $derived(runsOf(value + '\n', (span) => spanMark(value + '\n', span)));
   let whole = $derived(!!matched && runs.length === 0);
   // Laid out, the text breaks before its operators: the names are marked where they land in its lines.
-  let restRuns = $derived(
-    placed
-      ? laidSpanRuns(value, restText, placed)
-      : named.length > 0
-        ? markRuns(restText, named)
-        : colored && warned.length > 0
-          ? markRuns(restText, warned)
-          : [],
-  );
+  let restRuns = $derived(runsOf(restText, (span) => laidSpanMark(value, restText, span)));
   // A name box has no painted copy to mark a run in, so a warning that names it marks all of it, as an error does.
   let wholeWarn = $derived(!colored && warned.length > 0);
 

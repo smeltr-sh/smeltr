@@ -40,6 +40,9 @@ pub(crate) fn routes() -> Routes<AppState> {
                         409 => "The leader's authority has expired. If the leader serves the certificate `leader`, \
                             replace the authority with `POST /api/settings/tls/rotation`. If it serves another, \
                             choose a certificate from a valid authority with `PUT /api/settings/tls`.",
+                        409 => "The leader cannot serve the certificate that you chose, and workers cannot verify the \
+                            one it serves instead. `unserved` in `GET /api/settings/tls` says why. Fix the cause and \
+                            choose the certificate again with `PUT /api/settings/tls`, or choose another one.",
                     },
                 ),
         )
@@ -159,7 +162,7 @@ async fn mint(
         Err(e) => return Err(Refusal::internal(e)),
     }
 
-    let (authority, authority_expires) = authority_of(&state).map_err(Refusal::internal)?;
+    let (authority, authority_expires) = authority_of(&state)?;
 
     let secret = auth::generate_secret();
     // Named independently of what it holds. An id derived from the secret's hash would be a public prefix of it,
@@ -383,9 +386,8 @@ pub(crate) async fn enroll(State(state): State<AppState>, Json(req): Json<Enroll
     match spent {
         // Asked again, because the answer above was decided before the code was spent. The roots were read under the
         // lock a certificate replacement holds, and that lock is gone by the time the store commits on another thread,
-        // so a cutover in between spends this enrollment code against a root it has just retired, and no withdrawal can
-        // be in time for a worker already holding the credential. It measures the enrollment code's own fingerprint, as
-        // the leader wrote it down, against what it presents now.
+        // so a cutover in between spends this enrollment code against a root it has just retired. It measures the
+        // enrollment code's own fingerprint, as the leader wrote it down, against what it presents now.
         Ok(Spend::Spent { fingerprint, code_id }) => {
             // Whether the root that fingerprint names is one this leader still presents, and whether it could
             // tell. Not the same question: a rotation landing here retires a root outright, while the files

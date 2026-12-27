@@ -727,9 +727,6 @@ async fn cut_over(
     tls::cut_over_is_possible(&serving.dir)?;
     record(&state.auth, &actor, "authority-cut-over", &req.incoming).await;
     tls::cut_over(&serving.dir, &req.incoming, serving.names.clone(), serving.validity).map_err(Refusal::conflict)?;
-    // The same withdrawal the deadline performs, through the same function: an enrollment code naming the root just
-    // retired brings nobody in, and which of the two paths reached the cutover is not something it should depend on.
-    crate::leader::enrollment_codes::withdraw_off_authority(&serving.leader, &actor).await;
     answer(&state).await
 }
 
@@ -886,6 +883,8 @@ mod renewal_tests {
             tls::current_if_agreed(&dir).is_err(),
             "workers were handed the stand-in's root"
         );
+        let refused = crate::leader::enrollment_codes::authority_of(&state.leader).unwrap_err();
+        assert_eq!(refused.status, axum::http::StatusCode::CONFLICT, "{refused}");
     }
 
     /// A start with the encryption key lost serves a temporary certificate. Once the key is regenerated, the leader

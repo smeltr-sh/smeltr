@@ -39,9 +39,8 @@ mod kerberos;
 pub use client::Clients;
 pub use kerberos::cache_in_memory;
 
-/// How long one attempt to place newly assigned partitions waits on the broker. A partition not placed in time is
-/// held paused and placed again on a later poll, at most every `PLACE_RETRY_EVERY`, so neither the group's hand-over
-/// nor a poll waits long on a broker that does not answer.
+/// How long each of a reader's questions to the broker about where its waiting partitions start may take. While the
+/// broker does not answer them, the reader asks again at most every `PLACE_RETRY_EVERY`.
 const PLACE_TIMEOUT: Duration = Duration::from_secs(5);
 const PLACE_RETRY_EVERY: Duration = Duration::from_secs(5);
 
@@ -500,9 +499,9 @@ pub struct KafkaSource {
     topic: String,
     /// Where each partition ends, before the record there. `None` never ends.
     stop: Option<StopPosition>,
-    /// When `place_held` may next ask the broker.
+    /// When `place_waiting` may next ask the broker.
     place_retry_at: Instant,
-    /// Placing the held partitions failing.
+    /// Placing the waiting partitions failing.
     place_failing: crate::logs::Relog,
     /// Commits dropped because the group had moved on (`is_stale_commit`). Logged once per burst rather than per
     /// commit.
@@ -629,7 +628,8 @@ impl KafkaSource {
         }
         let done = {
             let state = self.slot.lock();
-            !state.owned.is_empty() && state.owned.iter().all(|k| state.exhausted.contains(k))
+            !state.owned.is_empty()
+                && (state.owned.values()).all(|at| matches!(at, client::Partition::Placed { at_stop: true, .. }))
         };
         done && self.slot.left() == 0
     }
@@ -695,76 +695,21 @@ impl KafkaSource {
         }
     }
 
-    /// Places the partitions the group handed over that the broker could not place then, and lets them fetch. Asks
-    /// the broker at most every `PLACE_RETRY_EVERY`, and never under the slot's lock; until it answers they stay
-    /// paused.
-    fn place_held(&mut self) -> Result<(), IoError> {
-        let held: Vec<((String, i32), client::Placing)> = {
-            let state = self.slot.lock();
-            if state.unplaced.is_empty() || Instant::now() < self.place_retry_at {
-                return Ok(());
-            }
-            state
-                .unplaced
-                .iter()
-                .map(|k| (k.clone(), self.slot.placing()))
-                .collect()
+    /// Places the partitions that wait for their start, asking the broker at most every `PLACE_RETRY_EVERY` while it
+    /// does not answer.
+    fn place_waiting(&mut self) {
+        if Instant::now() < self.place_retry_at {
+            return;
+        }
+        let Err(e) = self.slot.place_waiting(&self.consumer()) else {
+            self.place_failing.clear();
+            return;
         };
         self.place_retry_at = Instant::now() + PLACE_RETRY_EVERY;
-        let resolved = match client::resolve_starts(&self.consumer(), &held) {
-            Ok(resolved) => resolved,
-            Err(e) => {
-                self.place_failed(format!("their starts could not be resolved: {e}"));
-                return Ok(());
-            }
-        };
-        // One seek for them all, so one timeout bounds the poll however many partitions are held.
-        let mut placed = Vec::new();
-        let mut refused = None;
-        let mut seeks = TopicPartitionList::new();
-        let mut tags = HashMap::new();
-        for ((topic, partition), off, tag) in resolved {
-            tags.insert((topic.clone(), partition), tag);
-            seeks.add_partition_offset(&topic, partition, off)?;
-        }
-        if seeks.count() > 0 {
-            match self.consumer().seek_partitions(seeks, PLACE_TIMEOUT) {
-                Ok(sought) => {
-                    for e in sought.elements() {
-                        match e.error() {
-                            Ok(()) => placed.push((e.topic().to_string(), e.partition())),
-                            Err(why) => refused = Some(format!("they could not be sought: {why}")),
-                        }
-                    }
-                }
-                Err(e) => refused = Some(format!("they could not be sought: {e}")),
-            }
-        }
-        if let Some(why) = refused {
-            self.place_failed(why);
-        }
-        let mut state = self.slot.lock();
-        if state.unplaced.iter().all(|k| placed.contains(k)) {
-            self.place_failing.clear();
-        }
-        for (topic, partition) in placed {
-            // Revoked meanwhile: no longer this source's to place.
-            if !state.unplaced.remove(&(topic.clone(), partition)) {
-                continue;
-            }
-            let key = (topic.clone(), partition);
-            let tag = tags.get(&key).cloned().unwrap_or_default();
-            state.tags.insert(key, tag);
-        }
-        self.slot.sync(&self.consumer(), &state)
-    }
-
-    /// A try at placing the held partitions failed for `why`.
-    fn place_failed(&mut self, why: String) {
         crate::retry_failed!(
-            self.place_failing.fail_due(why),
+            self.place_failing.fail_due(e.to_string()),
             name: "placement_failed", target: "sources",
-            "a source could not place the partitions it was assigned, so it does not read them; trying again",
+            "a source could not place every partition it was assigned, and does not read the rest until it can; trying again",
             group = %self.client.routes.group(), topic = %self.topic
         );
     }
@@ -868,7 +813,7 @@ impl Source for KafkaSource {
 
     /// Every partition this source owns.
     fn assigned_partitions(&self) -> Vec<(String, i32)> {
-        self.slot.lock().owned.iter().cloned().collect()
+        self.slot.lock().owned.keys().cloned().collect()
     }
 
     /// Serves the source, then fills a batch as a transform thread does, waiting up to `timeout` for records.
@@ -901,7 +846,7 @@ impl Source for KafkaSource {
         }))
     }
 
-    /// Settles it for a resize, brings it back from keeping its membership, places its held partitions, pauses those
+    /// Settles it for a resize, brings it back from keeping its membership, places its waiting partitions, pauses those
     /// its fills found at their stop, and asks the registry for the Avro schemas they found records naming. What it
     /// changes that lets fills take again wakes them.
     fn serve(&mut self) -> Result<(), IoError> {
@@ -921,7 +866,7 @@ impl Source for KafkaSource {
         if wake {
             self.slot.wake_fillers();
         }
-        self.place_held()?;
+        self.place_waiting();
         if asks.is_empty() {
             return Ok(());
         }
@@ -1002,10 +947,7 @@ impl Source for KafkaSource {
     /// next lands. A commit unanswered when the client closes is read by nobody: closing waits for it to land, and one
     /// that does not is a dropped commit like any other, its records redelivered from the commit before it.
     fn commit(&mut self, done: &[BatchId]) -> Result<(), IoError> {
-        let (answers, tags) = {
-            let mut state = self.slot.lock();
-            (std::mem::take(&mut state.commit_results), state.tags.clone())
-        };
+        let answers = std::mem::take(&mut self.slot.lock().commit_results);
         // A refusal among this call's answers is this call's even when a later answer landed, so every refused
         // commit is reported once; the verdict keeps the latest word for the calls after.
         let mut refused = None;
@@ -1015,20 +957,26 @@ impl Source for KafkaSource {
             }
         }
         let through = self.slot.offsets.lock().done(done);
-        // Nothing to commit sends nothing: an empty list is an error to the client.
-        if !through.is_empty() {
-            let mut tpl = TopicPartitionList::new();
+        let mut tpl = TopicPartitionList::new();
+        {
+            let state = self.slot.lock();
             for (tp, offset) in &through {
-                // Kafka commits the next offset to read; `through` holds the last processed one.
-                tpl.add_partition_offset(&tp.topic, tp.partition, Offset::Offset(offset + 1))?;
-                // The tag travels with every commit: the next owner reads from it which `start` the offset descends
-                // from, and under which deployed commit.
-                if let Some(tag) = tags.get(&(tp.topic.to_string(), tp.partition))
-                    && let Some(mut e) = tpl.find_partition(&tp.topic, tp.partition)
+                // The rest are their new owner's to commit.
+                if let Some(client::Partition::Placed { tag, .. }) =
+                    state.owned.get(&(tp.topic.to_string(), tp.partition))
                 {
-                    e.set_metadata(tag.clone());
+                    // Kafka commits the next offset to read; `through` holds the last processed one.
+                    tpl.add_partition_offset(&tp.topic, tp.partition, Offset::Offset(offset + 1))?;
+                    // The tag travels with every commit: the next owner reads from it which `start` the offset descends
+                    // from, and under which deployed commit.
+                    if let Some(mut e) = tpl.find_partition(&tp.topic, tp.partition) {
+                        e.set_metadata(tag.clone());
+                    }
                 }
             }
+        }
+        // Nothing to commit sends nothing: an empty list is an error to the client.
+        if tpl.count() > 0 {
             // `Ok` here means handed to the client, not committed; only the callback's answer counts as committed.
             // The client's close waits for a commit in flight, so a resize may follow this one.
             if let Err(e) = self.commit_async(&tpl)
@@ -2857,57 +2805,140 @@ mod tests {
         assert_eq!(offsets_of(&read, topic, 1), vec![0, 1, 2, 3]);
     }
 
-    /// A partition the broker cannot place when it is handed over waits, paused, and is placed at `start` on a later
-    /// poll: it does not start at the earliest record instead.
+    /// A partition whose start the broker refuses to say, however often, is not read until the broker says it, and is
+    /// then read from what its group committed, or from `start` where it committed nothing. It is logged meanwhile.
     #[test]
-    fn a_partition_the_broker_cannot_place_waits_for_its_start() {
-        let topic = "range-unplaced";
+    fn a_partition_whose_start_is_refused_is_read_from_it_once_found() {
+        let topic = "refused-start";
         let mock = mock_cluster_with_topic(topic);
         produce_range(&mock, topic, 0);
-        // The hand-over's own lookup of the committed offset is the first to ask, and is refused.
-        mock.request_errors(
-            rdkafka::types::RDKafkaApiKey::OffsetFetch,
-            &[rdkafka::types::RDKafkaRespErr::RD_KAFKA_RESP_ERR_GROUP_AUTHORIZATION_FAILED],
-        );
+        let committer: BaseConsumer = ClientConfig::new()
+            .set("bootstrap.servers", mock.bootstrap_servers())
+            .set("group.id", "committed")
+            .create()
+            .unwrap();
+        let mut committed = TopicPartitionList::new();
+        committed.add_partition_offset(topic, 0, Offset::Offset(2)).unwrap();
+        committer
+            .commit(&committed, rdkafka::consumer::CommitMode::Sync)
+            .unwrap();
 
-        let mut source = KafkaSource::new(
-            &range_config(&mock, &[topic], "range-unplaced-group"),
-            None,
-            &Default::default(),
-        )
-        .unwrap();
-        let mut read = Vec::new();
-        drain_until_exhausted(&mut [&mut source], &mut read);
-        assert_eq!(
-            offsets_of(&read, topic, 0),
-            vec![0, 1, 2, 3],
-            "the range from its start, not the earliest record"
-        );
+        for (group, expected) in [("fresh", vec![0, 1, 2, 3]), ("committed", vec![2, 3])] {
+            mock.request_errors(
+                rdkafka::types::RDKafkaApiKey::OffsetFetch,
+                &[rdkafka::types::RDKafkaRespErr::RD_KAFKA_RESP_ERR_GROUP_AUTHORIZATION_FAILED; 3],
+            );
+            let mut source =
+                KafkaSource::new(&range_config(&mock, &[topic], group), None, &Default::default()).unwrap();
+            let mut read = Vec::new();
+            let logged = crate::logs::tried(|| {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while !source.is_exhausted() {
+                    assert!(Instant::now() < deadline, "{group}: the partition was never read");
+                    // Asked again at once, rather than after `PLACE_RETRY_EVERY`.
+                    source.place_retry_at = Instant::now();
+                    read.extend(crate::fake::poll(&mut source, 10, 1 << 20, Duration::from_millis(100)).unwrap());
+                }
+            });
+            assert_eq!(offsets_of(&read, topic, 0), expected, "{group}");
+            assert_eq!(logged, [("placement_failed".to_string(), Some(1))], "{group}");
+        }
     }
 
-    /// A partition that still cannot be placed on a later poll is logged, and its placing ends the failure.
+    /// A partition with no leader holds up no other partition of its source, commits nothing while it waits, and is read
+    /// once it has one.
     #[test]
-    fn a_partition_that_stays_unplaced_is_logged_until_it_is_placed() {
-        let topic = "stays-unplaced";
+    fn a_partition_without_a_leader_holds_up_no_other_partition_of_its_source() {
+        let topic = "one-leaderless";
+        for start in [StartPosition::Earliest, StartPosition::Timestamp(RANGE_STOP - 4_000)] {
+            let mock = rdkafka::mocking::MockCluster::new(1).unwrap();
+            mock.create_topic(topic, 2, 1).unwrap();
+            produce_range(&mock, topic, 0);
+            produce_range(&mock, topic, 1);
+            mock.partition_leader(topic, 1, None).unwrap();
+            let config = KafkaSourceConfig {
+                start,
+                ..range_config(&mock, &[topic], "one-leaderless")
+            };
+            let mut source = KafkaSource::new(&config, None, &Default::default()).unwrap();
+            let mut read = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while source.consumer().assignment().unwrap().count() < 1 {
+                assert!(
+                    Instant::now() < deadline,
+                    "the partition with a leader was never placed"
+                );
+                read.extend(crate::fake::poll(&mut source, 10, 1 << 20, Duration::from_millis(100)).unwrap());
+            }
+            let committed = committed_of(&mock, "one-leaderless", topic, 2);
+            assert!(matches!(committed[0].0, Offset::Offset(_)), "{committed:?}");
+            assert_eq!(committed[1].0, Offset::Invalid);
+
+            mock.partition_leader(topic, 1, Some(1)).unwrap();
+            let restored = Instant::now();
+            while source.consumer().assignment().unwrap().count() < 2 {
+                assert!(
+                    restored.elapsed() < Duration::from_secs(60),
+                    "the other was never placed"
+                );
+                read.extend(crate::fake::poll(&mut source, 10, 1 << 20, Duration::from_millis(100)).unwrap());
+            }
+            // The mock answers a lookup by time with the partition's end, whatever the time.
+            if start == StartPosition::Earliest {
+                drain_until_exhausted(&mut [&mut source], &mut read);
+                assert_eq!(offsets_of(&read, topic, 0), vec![0, 1, 2, 3]);
+                assert_eq!(offsets_of(&read, topic, 1), vec![0, 1, 2, 3]);
+            }
+        }
+    }
+
+    /// A source whose only partition has no leader reads it once it has one.
+    #[test]
+    fn a_source_whose_only_partition_has_no_leader_reads_it_once_it_has_one() {
+        let topic = "only-leaderless";
         let mock = mock_cluster_with_topic(topic);
         produce_range(&mock, topic, 0);
-        let config = range_config(&mock, &[topic], "stays-unplaced-group");
-        let mut source = KafkaSource::new(&config, None, &Default::default()).unwrap();
-        drain_until_exhausted(&mut [&mut source], &mut Vec::new());
+        mock.partition_leader(topic, 0, None).unwrap();
+        let mut source = KafkaSource::new(&range_config(&mock, &[topic], topic), None, &Default::default()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while source.place_failing.why().is_none() {
+            assert!(Instant::now() < deadline, "the lookup never failed");
+            source.serve().unwrap();
+        }
+        mock.partition_leader(topic, 0, Some(1)).unwrap();
+        let mut read = Vec::new();
+        drain_until_exhausted(&mut [&mut source], &mut read);
+        assert_eq!(offsets_of(&read, topic, 0), vec![0, 1, 2, 3]);
+    }
 
-        source.slot.lock().unplaced.insert((topic.to_string(), 0));
-        mock.request_errors(
-            rdkafka::types::RDKafkaApiKey::OffsetFetch,
-            &[rdkafka::types::RDKafkaRespErr::RD_KAFKA_RESP_ERR_GROUP_AUTHORIZATION_FAILED],
-        );
-        let logged = crate::logs::tried(|| {
-            for _ in 0..2 {
-                source.place_retry_at = Instant::now();
-                source.place_held().unwrap();
+    /// A source whose partition's start cannot be found holds up no other source on its client.
+    #[test]
+    fn a_partition_that_cannot_be_placed_holds_up_no_other_source() {
+        let mock = mock_cluster_with_topic("healthy");
+        mock.create_topic("leaderless", 1, 1).unwrap();
+        mock.partition_leader("leaderless", 0, None).unwrap();
+        produce_range(&mock, "healthy", 0);
+        let clients = Arc::new(Clients::default());
+        let open = |topic: &str| {
+            KafkaSource::open(
+                &range_config(&mock, &[topic], "beside-group"),
+                None,
+                &Default::default(),
+                &clients,
+            )
+            .unwrap()
+        };
+        let (mut healthy, mut leaderless) = (open("healthy"), open("leaderless"));
+        let mut read = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !healthy.is_exhausted() {
+            assert!(Instant::now() < deadline, "the healthy source never read its topic");
+            for source in [&mut leaderless, &mut healthy] {
+                read.extend(crate::fake::poll(source, 10, 1 << 20, Duration::from_millis(100)).unwrap());
             }
-        });
-        assert_eq!(logged, [("placement_failed".to_string(), Some(1))]);
-        assert_eq!(source.place_failing.why(), None);
+        }
+        assert_eq!(offsets_of(&read, "healthy", 0), vec![0, 1, 2, 3]);
+        assert_eq!(leaderless.assigned_partitions(), [("leaderless".to_string(), 0)]);
     }
 
     /// What `group` has committed for each of `topic`'s first `partitions`: the offset and its metadata.
@@ -3258,10 +3289,11 @@ mod tests {
         let mut config = range_config(&mock, &[topic], topic);
         config.stop = None;
         config.fetch_bytes = 2 * 1024 * 1024;
-        let source = KafkaSource::new(&config, None, &Default::default()).unwrap();
+        let mut source = KafkaSource::new(&config, None, &Default::default()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
-        while source.slot.lock().owned.len() < partitions as usize {
+        while source.consumer().assignment().unwrap().count() < partitions as usize {
             assert!(Instant::now() < deadline, "the group never assigned the partitions");
+            source.serve().unwrap();
             std::thread::sleep(Duration::from_millis(10));
         }
         std::thread::sleep(QUIET);

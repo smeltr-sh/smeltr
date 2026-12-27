@@ -298,8 +298,11 @@
     </li>
     <li>
       Only after verifying client readiness choose <strong>Cut over now</strong>, or allow the
-      deadline to do so automatically. The leader retires the old authority and withdraws enrollment
-      codes naming it.
+      deadline to do so automatically. The leader then retires the old authority.
+    </li>
+    <li>
+      In the Enrollment codes table, withdraw every enrollment code that names the old authority.
+      Those codes no longer enroll workers. Mint new ones if you need them.
     </li>
     <li>
       Verify heartbeats and browser access after cutover. Before cutover, <strong

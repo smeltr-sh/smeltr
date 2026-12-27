@@ -4890,7 +4890,7 @@ fn an_event_hubs_destination_loads_as_a_kafka_destination_signed_in_with_its_con
             )]
         );
         assert_eq!(
-            smeltr::leader::map::System::from(kind),
+            smeltr::leader::map::System::of_destination(kind).unwrap(),
             smeltr::leader::map::System::EventHubs
         );
     }
