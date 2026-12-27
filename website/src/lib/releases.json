@@ -173,6 +173,10 @@
           {
             "text": "Kafka and Azure Event Hubs sources and destinations that connect over TLS: before you upgrade, check that each broker accepts TLS 1.2 or 1.3 with an AES-GCM cipher suite. With TLS 1.2, the suite must use ECDHE. The broker must also accept the P-256, P-384 or X25519MLKEM768 group, and sign its handshake with SHA-256 or stronger, or with Ed25519. After the upgrade, Smeltr offers a broker nothing else. To keep connecting to a broker that needs something else, name what it accepts in the Kafka connector's `ssl.cipher.suites`, `ssl.curves.list` and `ssl.sigalgs.list` properties. Azure Event Hubs connectors do not have these properties.",
             "prs": [2070]
+          },
+          {
+            "text": "Sources that read files, such as Amazon S3 and Azure Blob sources: in the first week after the upgrade, check for directories that stop sending files. Smeltr learns these sources' directories again under their new names. Until it has, no issue says that one directory is below normal. Issues about a whole source, and about senders named by other fields, are still raised.",
+            "prs": [2089]
           }
         ]
       },
@@ -687,6 +691,10 @@
           {
             "text": "When you remove or change a PostgreSQL or MySQL source while its query runs, the worker now asks the database to cancel the query. Before, the database could keep running it for up to 5 minutes.",
             "prs": [1770]
+          },
+          {
+            "text": "Check the routes that Add route made for sources that read files, such as Amazon S3 and Azure Blob sources. CloudTrail and VPC flow logs in one bucket were both listed as `AWSLogs/`, so such a route took both. The Map now names a stream by all of its directories, with `*` for each one that has a digit in its name, such as `AWSLogs/*/CloudTrail/`. For up to an hour after the upgrade, the Map can still list the old name too. Do not add a route from it.",
+            "prs": [2089]
           }
         ]
       },
