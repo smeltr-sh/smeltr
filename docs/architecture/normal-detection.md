@@ -107,14 +107,13 @@ and is not learned. Reset history forgets what the source read before now, so
 it has no normal until it has a week of records again.
 
 The source's History tab on the Map charts its records against its range. It
-lists the source's warnings of the past year, including the one that is up, and
-the source's longest quiet spells. It says when a new source is not yet judged,
-when every day of its week is judged alike, and how long the source may go
-without a record before it warns. Each warning says why it began and opens on
-the records around it: at the width whose records fell below its range, or, for
-a warning a quiet spell raised, as the History chart draws them. Pointing at a
-warning a width raised, on the chart, draws that width's records and range over
-the chart.
+lists the source's warnings of the past year, including the active warning, and
+its longest quiet spells. It says when a new source is not yet judged, when
+every day of its week is judged alike, and how long the source may go without a
+record before it warns. Each warning says why it began and opens on the records
+around it: at the width whose records fell below its range, or, for a warning a
+quiet spell raised, as the History chart draws them. Pointing at a warning a
+width raised, on the chart, draws that width's records and range over the chart.
 
 The warning that is up can be marked from its row on the Issues page too. A
 mark names a warning by when it began, so every page marks the same warning. A
@@ -177,11 +176,11 @@ as a number or a nested path. New fields are watched until an editor turns off
 Watch new fields; while it is off, a field that comes later is counted but
 watched only once an editor checks it.
 
-The source's Senders tab on the Map lists its fields, what the pick read of
-each, and each watched sender's last day against its range and how many
-warnings it raised in the last 30 days. Each sender opens on its own chart and
-its warnings of the past year, as the History tab shows a source. A field first
-counted since the day's pick is listed the same day, as learning.
+The source's Senders tab on the Map lists its fields, what was read for each,
+and each watched sender's recent status against its range and warning count over
+the last 30 days. Each sender opens on its own chart and its warnings of the
+past year, as the History tab shows a source. A field first counted since the
+day's pick is listed the same day, as learning.
 
 ## Seams
 
