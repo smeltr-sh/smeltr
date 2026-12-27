@@ -15,7 +15,7 @@ use crate::core::column::DataType;
 use crate::core::error::ExceptionKind;
 use crate::core::id::{ById, FunctionId, Id, PatternId, SlotId, Slots};
 use crate::expr::ast::{Catch, Expr, ExprKind, Region, Site, Span, Stmt, Value};
-use crate::expr::inline::typed_null;
+use crate::expr::inline::{PRELUDE_FUNCTIONS, typed_null};
 use crate::expr::ir::{Ir, IrKind, Layer, flatten};
 use crate::expr::parse::parse_block_shaped;
 use crate::format::grok_pattern::Holds;
@@ -30,8 +30,8 @@ use crate::plan::lower;
 use crate::plan::parse_call::{ParseCall, matcher_keys};
 use crate::plan::resolve::{
     Origin, ResourceBuilder, Scope, SlotOrigin, SymbolTable, Unnamed, bind_element, binop_result, blend, coerce_ir,
-    coercible, describe_expr, fits_with, holds_null, is_condition, lay_key, member_ir, object_key, path_under,
-    refuse_variant, resolve, source_ir, split_struct, unclaimed_ir, undeclared_use, variant_use, widen_to,
+    coercible, describe_expr, fits_with, holds_null, is_builtin, is_condition, lay_key, member_ir, object_key,
+    path_under, refuse_variant, resolve, source_ir, split_struct, unclaimed_ir, undeclared_use, variant_use, widen_to,
 };
 use crate::plan::tree::{self, Node, Object, Place};
 
@@ -834,6 +834,21 @@ fn condition_text(e: &Expr) -> String {
         }
         _ => describe_expr(e),
     }
+}
+
+/// Whether `e` runs no code that could do more than give a value. A function the author wrote could, called or passed by
+/// name, and so could an arrow whose body does more than return a value.
+fn only_gives_a_value(e: &Expr) -> bool {
+    let does_more = |e: &Expr| match &e.kind {
+        ExprKind::Call { name, args } => {
+            let method = name.rsplit_once('.').map_or(name.as_str(), |(_, method)| method);
+            let is_arrow = |a: &Expr| matches!(a.kind, ExprKind::Arrow(_));
+            !is_builtin(method) || PRELUDE_FUNCTIONS.contains(&method) && !args.iter().any(is_arrow)
+        }
+        ExprKind::Arrow(f) => !matches!(&f.body[..], [Stmt::Return(value)] if only_gives_a_value(value)),
+        _ => false,
+    };
+    e.find_map(&mut |e| does_more(e).then_some(())).is_none()
 }
 
 /// Whether `a` and `b` read the same value on every row: the same fields and literals, put together the same way.
@@ -4748,6 +4763,18 @@ impl Compiler<'_> {
                         for ender in shape.unreachable {
                             self.warn(id, format!("nothing after `{ender}` in this block runs"));
                         }
+                        Stmt::find_map::<()>(&stmts, &|_| true, &mut |stmt| {
+                            if let Stmt::Expr(e) = stmt
+                                && only_gives_a_value(e)
+                            {
+                                let text = e.span.slice(body);
+                                self.warn(
+                                    id,
+                                    format!("the result of `{text}` is not used, so this statement does nothing"),
+                                );
+                            }
+                            None
+                        });
                         self.code(&stmts, here)
                     }
                     Err(e) => (self.errors).push(
@@ -5410,6 +5437,55 @@ mod tests {
             ["nothing after `continue` in this block runs"]
         );
         assert_eq!(warnings("if (_raw == \"a\") { drop() } x = 1"), Vec::<String>::new());
+    }
+
+    /// A statement that only gives a value is a warning, wherever it stands; one that could do more is not.
+    #[test]
+    fn a_statement_that_does_nothing_is_a_warning() {
+        let given = "a = [1]; x = 1; function set(v) { y = v; return v; }";
+        for statement in [
+            "a.push(2)",
+            "push(a, 2)",
+            "_raw.trim().toLowerCase()",
+            "x == 2",
+            "x + 1 > 2 && x < 3",
+            "(x == 2)",
+            "!(x == 2)",
+            "x == 2 ? 1 : 3",
+            "-x",
+            "a[0]",
+            "x as str",
+            "keys({k: x})",
+            "(x + 1) * 2",
+            "(_raw + _raw).trim()",
+            "a.map(v => v * 2)",
+            "a.filter(v => { return v > 1; })",
+        ] {
+            let want = format!("the result of `{statement}` is not used, so this statement does nothing");
+            for body in [
+                format!("{given} {statement};"),
+                format!("{given} if (_raw == \"a\") {{ {statement} }}"),
+                format!("{given} for (let i of [1, 2]) {{ {statement}; }}"),
+                format!("{given} function f() {{ {statement}; z = 1; }} f();"),
+            ] {
+                assert_eq!(warnings(&body), [want.as_str()], "{body}");
+            }
+        }
+        for statement in [
+            "set(2)",
+            "a.push(set(2))",
+            "a.map(set)",
+            "a.map(v => set(v))",
+            "a.map(v => { y = v; return v; })",
+            "a = a.push(2)",
+            "drop()",
+        ] {
+            assert_eq!(
+                warnings(&format!("{given} {statement};")),
+                Vec::<String>::new(),
+                "{statement}"
+            );
+        }
     }
 
     /// A condition that holds on every row, or on none, is a warning; one a row decides is not.
