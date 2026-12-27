@@ -343,6 +343,12 @@ before its cluster is full. When a merge leaves clusters out for lack of memory
 and has room for fewer than 10, the run logs a warning that says how much memory
 10 would take.
 
+When compaction runs short of memory partway, it ends the row group it is
+writing, which frees that row group's memory, and goes on. The run then logs one
+warning that asks for more memory. A file written this way can have many small
+row groups. A file that is sorted in memory is one row group, so compaction
+cannot end it early, and fails instead.
+
 A file's name says which cluster it is in: `<cluster id>-<place>.parquet`, on
 both formats. The name counts only in a file marked as in the table's order. Any
 other file is a cluster of its own, so files written by another tool or an
