@@ -9,6 +9,15 @@ other key passes through untouched. This file says what a pipeline means. How a
 record is held in memory is the [columnar data model](columnar-data-model.md);
 how a pipeline becomes instructions is the [compiler](compiler.md).
 
+```mermaid
+flowchart LR
+  key["a record's key"] --> read{"a step reads it?"}
+  read -- yes --> field["a declared field, with a type"]
+  read -- no --> pass["an unclaimed field, passed through"]
+  field --> enc["the encoder nests the paths, once"]
+  pass --> enc
+```
+
 ## A record is one tree of paths
 
 A name is a path, and a column holds a leaf. A dot in code is a path step; a
@@ -77,8 +86,8 @@ another.
 `bytes` is not text. A function of text, `trim`, `split`, a regex or
 `parseTime` among them, takes `str`, and `bytes` there is a compile error.
 What reads bytes as bytes takes them: `length` counts bytes, `md5`, `sha1`,
-`sha256` and `sha512` hash either, `==` and `!=` compare two, and a fold's
-`+` joins bytes to bytes, never to text. Bytes have one spelling as text,
+`sha256` and `sha512` hash either, `==` and `!=` compare two, and `concat`
+joins bytes to bytes, never to text. Bytes have one spelling as text,
 base64, wherever they become text without a form named: the encoder,
 `toString`, `as str`, a template literal, `join`, and a field's text, such as an
 Elasticsearch index read from a `bytes` field. `toString(b, form)` names the
@@ -120,7 +129,7 @@ msg = __source.bytes.unpack({version: "u8", len: "u16", host: "str(len)", port: 
 
 ## Null
 
-`null`, `undefined` and missing are one nothing-value. Reading an absent field
+`null` and missing are one nothing-value. Reading an absent field
 yields null; null propagates through arithmetic and never coerces to zero.
 A comparison is true or false on every record: `==` is true where both sides
 are null and false where one is, `!=` is its negation, and an ordering with
@@ -295,8 +304,7 @@ can read from text (`str`, `i64`, `f64`, `bool` or `datetime`). Otherwise a CSV
 header is `str`, and a grok capture takes its pattern's type: `INT` and
 `POSINT` give `i64`, `NUMBER` gives `f64`, and `HTTPDATE`, `SYSLOGTIMESTAMP`
 and `TIMESTAMP_ISO8601` give a `datetime`, read as the pattern writes it. A
-pattern's `datetime` keeps its format where the schemas also say `datetime`. A
-custom pattern that is only `%{NAME}` gives `NAME`'s type. Any other capture is
+pattern's `datetime` keeps its format where the schemas also say `datetime`. Any other capture is
 `str`, and so is one that two of a step's patterns type differently. A `json`,
 `kv`, `cef` or `xml` parse finds its keys only on the record, so it converts each key the
 schemas type as it lays it into the unclaimed fields: a value that does not
@@ -319,8 +327,8 @@ character becomes U+FFFD, and a number an f64 cannot hold becomes no value.
 `csv` and `kv` read their variants the same way, and text no variant reads is
 an `Unparsable`. In `csv`, spaces may follow a closing quote, and a quote the
 record never closes runs to its end; that record is an `Unparsable`, since
-its last field may be cut. In `kv`, a key with no
-`kvSep` is a bare key whose value is `"true"`. Variants that contradict each
+its last field may be cut. In `kv`, a bare key's value is `"true"`: words before the
+first key are bare keys, and, with `nextKey` off, so is any word with no `kvSep`. Variants that contradict each
 other are options: `csv`'s `quote`, an `escape` in place of a doubled quote,
 `squeeze` for runs of the delimiter, and `trim`, and `kv`'s `escapes`, under
 which a backslash escapes any character in any value.
@@ -414,31 +422,44 @@ arrows (`xs.map(x => x * 2)`), and type annotations on a field, a local, a
 parameter and a return. Every list, of arguments,
 parameters, array items, object entries or object type fields, may end in a
 comma, and a plain name alone in an object literal is a key and its value:
-`{level}` is `{level: level}`. It is shared by evaluation steps,
+`{level}` is `{level: level}`.
+
+The language is shared by evaluation steps,
 filters and code blocks, and everything compiles to the same instructions.
-Sugar desugars in the parser and adds no execution mode. A function is a
+Sugar desugars in the parser and adds no execution mode.
+
+A function is a
 value: an arrow, `(a, b) => a + b` or `x => { let y = x * 2; y }`, is bound
 with `let`, passed to a function and called, and so is a declared function's
 name. It reads the names where it was written. A name that holds a function
 holds nothing else. An object body takes parentheses, `x => ({x})`, as in
 TypeScript. `map` and `filter` are functions of the prelude, written in the
-language as a `for...of` loop that pushes. A loop over an array vectorizes
+language as a `for...of` loop that pushes.
+
+A loop over an array vectorizes
 where its trips do not depend on one another: each name its body writes
 outside its own locals is written once, as an associative accumulator, a
 `push` or an overwrite, at the top level or under `if`s, and read nowhere else
 in the body, and nothing in the body leaves the loop. Any other loop body is a
-row barrier. Every call is
+row barrier.
+
+Every call is
 inlined; recursion is accepted only as a tail call of a declared function,
 which becomes a loop. A call standing alone is a statement, and its value is
 dropped. A call in an operand of `?:`, `&&`, `||` or `??` runs only on the records
-that reach it. A loop that cannot be bounded at compile time stops when its
+that reach it.
+
+A loop that cannot be bounded at compile time stops when its
 time budget runs out. Every such loop in a `Code` block shares one budget, and
 so do all the records that run together: a batch, or one slice of a large one.
+
 Precedence is TypeScript's, three times excepted:
 bitwise binds tighter than comparison, so `flags & 3 == 3` is `(flags & 3) ==
 3`; exponentiation binds tighter than unary minus, so `-a ** b` is `-(a **
 b)`; and `??` binds below `&&` and `||`, so `a ?? b || c` is `a ?? (b || c)`
-where TypeScript refuses the mix. An array literal nests: `[[1]]` is
+where TypeScript refuses the mix.
+
+An array literal nests: `[[1]]` is
 `array<array<i64>>`. Its items meet as a ternary's branches do, so `[1, "a"]`
 is an `array<variant>`, and so are `[1] + ["a"]` and `push([1], "a")`. `a[i]`
 reads element `i` and `a[i] = x` writes it; a negative `i` counts from the end,
@@ -655,8 +676,8 @@ An object a write builds without a declaration, `x = {a: 1}` or `x.a = 1`,
 is open, and the compiler knows it holds no other key: a read of one it
 lacks is a compile error, as on a closed object, and a write of one,
 `x[k] = v`, is allowed. Once a parse or a key only the record knows lays keys
-there, a read of one is a variant. A declared object type stays as it is
-declared, closed or open. Two objects meet open where
+there, a read of one is a variant. A declared object type stays closed or open
+as it is declared, and a write of a new field by name adds that field to it. Two objects meet open where
 either is, so an object a guard or a loop opens on some records is open.
 `o: {...} = o` opens an object and converts nothing: each value stays as it
 arrived, and a wrong one is found where a read of it is given a type. A
@@ -686,8 +707,7 @@ nothing binds is a compile error: after `o` becomes `p`, `p.k` is what `o.k`
 was, and nothing is left under `o`. It is `p = o` without the copy, so it
 replaces what was under `p`. A copy `q = o` is a Rename that keeps `o`.
 Unguarded, a Rename rebinds at compile time and emits nothing. Under a guard it
-is `let t = o; o = null; p = t` on the records the guard takes, one move, so `o`
-may become `o.k`. A copy names the same slots, and under a guard or in a loop
+is `let t = o; o = null; p = t` on the records the guard takes, one move. A copy names the same slots, and under a guard or in a loop
 costs one slot per leaf.
 
 ## Locals
