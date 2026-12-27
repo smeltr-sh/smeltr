@@ -183,7 +183,7 @@ catalog's volume entry both wait on it.
 - **A capture with a start other than the latest can hold a record twice.** Workers join its consumer group a beat apart, and nothing commits, so a partition the rebalance moves is read again from the start. The leader does not drop a record two workers sent.
 - **A queued capture invitation can be served while the worker cannot reach its leader.**
 - **An offline stop is not queued while a runtime is starting.**
-- **Outside Linux, a supervisor can spawn a binary that replaced its own,** so a rollback to a build that does not read `SMELTR_RUNTIME_CHILD` times out with nothing to say why.
+- **Outside Linux, a supervisor can spawn a replacement binary,** so a rollback to a build that does not read `SMELTR_RUNTIME_CHILD` times out without explanation.
 
 ### Runtime and compiler
 
