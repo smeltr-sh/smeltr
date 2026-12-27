@@ -7,7 +7,6 @@ use crate::leader::enrollment_codes::{
     DEFAULT_LIFETIME_HOURS, DEFAULT_USES, ENROLLMENT_RETRIED, NamesAuthority, Presenting, Standing, authority_of,
 };
 use crate::leader::envelope::{Envelope, Refusal};
-use crate::leader::relog;
 use crate::leader::secrets::Secret;
 use crate::leader::store::{Actor, EnrollmentCodeRecord, NewEnrollmentCode, Spend, WorkerKind};
 use crate::leader::{AppState, auth, run_store, tls};
@@ -41,6 +40,9 @@ pub(crate) fn routes() -> Routes<AppState> {
                         409 => "The leader's authority has expired. If the leader serves the certificate `leader`, \
                             replace the authority with `POST /api/settings/tls/rotation`. If it serves another, \
                             choose a certificate from a valid authority with `PUT /api/settings/tls`.",
+                        409 => "The leader cannot serve the certificate that you chose, and workers cannot verify the \
+                            one it serves instead. `unserved` in `GET /api/settings/tls` says why. Fix the cause and \
+                            choose the certificate again with `PUT /api/settings/tls`, or choose another one.",
                     },
                 ),
         )
@@ -160,7 +162,7 @@ async fn mint(
         Err(e) => return Err(Refusal::internal(e)),
     }
 
-    let (authority, authority_expires) = authority_of(&state).map_err(Refusal::internal)?;
+    let (authority, authority_expires) = authority_of(&state)?;
 
     let secret = auth::generate_secret();
     // Named independently of what it holds. An id derived from the secret's hash would be a public prefix of it,
@@ -355,8 +357,8 @@ pub(crate) async fn enroll(State(state): State<AppState>, Json(req): Json<Enroll
         // accepting here spends the enrollment code against no check at all, which is what every refusal above exists
         // to prevent.
         return refuse(
-            "this leader cannot read which certificate authority it signs under, so it cannot tell whether that \
-             enrollment code still names one a worker could verify it by. Try again in a moment."
+            "this leader cannot read its signing certificate authority to verify this enrollment code. Try again in a \
+             moment."
                 .to_string(),
         );
     };
@@ -448,8 +450,8 @@ pub(crate) async fn enroll(State(state): State<AppState>, Json(req): Json<Enroll
                     );
                 }
                 refuse(
-                    "this leader cannot read which certificate authority it signs under, so it cannot tell \
-                     whether that enrollment code still names one a worker could verify it by. Try again in a moment."
+                    "this leader cannot read its signing certificate authority to verify this enrollment code. Try \
+                     again in a moment."
                         .to_string(),
                 )
             }
@@ -498,12 +500,12 @@ pub(crate) async fn enroll(State(state): State<AppState>, Json(req): Json<Enroll
 /// An enrollment refused, said here: the worker holding the enrollment code reads it in its own log, and an operator
 /// reading the leader's sees which worker is stuck and whether waiting will help (`retry`).
 fn refused_enrollment(subject: &str, error: String, retry: bool) -> Json<EnrollResult> {
-    // A worker told to retry does, on a backoff, and is refused the same way until this leader mends: said once
-    // per change and on the interval. A settled refusal is each worker's own, and is said each time.
+    // A worker told to retry does, on a backoff, and is refused the same way until this leader mends. A settled
+    // refusal is each worker's own, and is said each time.
     if !retry {
         tracing::warn!(name: "refused", target: "enrollment", %subject, %error, retry, "an enrollment was refused");
-    } else if let Some(error) = relog(&ENROLLMENT_RETRIED, error.clone()) {
-        tracing::warn!(name: "refused", target: "enrollment", %subject, error, retry, "an enrollment was refused");
+    } else {
+        crate::retry_failed!(ENROLLMENT_RETRIED.lock().fail_due(error.clone()), name: "refused", target: "enrollment", "an enrollment was refused", %subject, retry);
     }
     Json(EnrollResult {
         ok: false,

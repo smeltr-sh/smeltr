@@ -66,7 +66,8 @@
   </ul>
   <p>
     Smeltr reads the records again, or their sender sends them again. Some records can then arrive
-    twice. Smeltr drops records that nothing can send again. These come from:
+    twice. For example, if records go to two destinations and one is down, the other can receive
+    them twice. Smeltr drops records that nothing can send again. These come from:
   </p>
   <ul>
     <li>a receiver with <code>answerAfterDelivery</code> off</li>

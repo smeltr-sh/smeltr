@@ -304,9 +304,9 @@ mimalloc = "0.1"
 # `mi_collect`, so an idle thread hands back the pages it holds free. Only mimalloc's owning thread frees them, and an
 # idle thread never gets round to it.
 libmimalloc-sys = { version = "0.1.49", features = ["extended"] }
-# `Win32_System_Diagnostics_ToolHelp`, `Win32_System_ProcessStatus`, `Win32_System_SystemInformation`
-# and `Win32_Storage_FileSystem` are this worker's process tree, its memory footprint, the host's
-# total, and the free space under its state directory (`resources.rs`) -- none is a process-tree-ending mechanism like the rest of this list,
+# `Win32_System_ProcessStatus`, `Win32_System_SystemInformation` and `Win32_Storage_FileSystem` are
+# this worker's memory footprint, the host's total, and the free space under its state directory
+# (`resources.rs`) -- none is a process-tree-ending mechanism like the rest of this list,
 # but they cost no new crate either. `Win32_System_Services` and `Win32_System_Console` run `smeltr` as a Windows
 # service that logs to a file (`service.rs`).
 windows-sys = { version = "0.61", features = [
@@ -314,13 +314,16 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
-    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
     "Win32_System_ProcessStatus",
     "Win32_System_Services",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }
+
+# The worker tests find a worker's runtime in a process snapshot.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Diagnostics_ToolHelp"] }
 
 # Kerberos (GSSAPI), per platform because the providers differ. Windows has
 # one already: librdkafka selects SSPI on `_WIN32` alone, needing nothing

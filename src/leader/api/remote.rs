@@ -14,6 +14,8 @@ use axum::Json;
 use axum::extract::State;
 use std::time::Duration;
 
+pub(crate) const REMOTE_FAILED: &str = "The Git remote refused the push, or the leader could not reach the remote. \
+                                        `errors` says why. Fix the cause, and then send the request again.";
 const NO_REMOTE: &str = "The leader follows no Git remote. Set one with `PUT /api/settings/git-remote`.";
 
 pub(crate) fn routes() -> Routes<AppState> {
@@ -30,6 +32,10 @@ pub(crate) fn routes() -> Routes<AppState> {
                     409 => NO_REMOTE,
                     409 => "The branch is not on the leader, or it has moved on the leader or on the remote since you \
                         read it. Read `GET /api/branches` again before you retry.",
+                    422 => "The branch is main. The leader never replaces main on the remote. Name a work branch.",
+                    422 => "`hostTip` is not a commit ID. Send the branch's `push.hostTip` from `GET /api/branches`. If \
+                        the branch has none, leave out `hostTip`.",
+                    502 => REMOTE_FAILED,
                 },
             ),
         )
@@ -101,13 +107,9 @@ pub(crate) async fn overwrite(
                 "{name} has been updated since it was viewed; review the branch before overwriting"
             )));
         }
-        match push_branch(&repo, &remote, &name, Some(&request.tip), request.host_tip.as_deref())
-            .map_err(Refusal::internal)?
-        {
+        match push_branch(&repo, &remote, &name, Some(&request.tip), request.host_tip.as_deref())? {
             git::Pushed::Done => Ok(None),
-            git::Pushed::Refused => host_branch(&remote, &name)
-                .map(|host_tip| Some((request.tip, host_tip)))
-                .map_err(Refusal::internal),
+            git::Pushed::Refused => Ok(Some((request.tip, host_branch(&remote, &name)?))),
         }
     });
     let pushed = crate::leader::accounts::audited(state.store.clone(), push, move |refused| {
@@ -122,6 +124,7 @@ pub(crate) async fn overwrite(
             let failed = PushFailure {
                 tip: Some(tip),
                 message: refused_push(&branch),
+                logged: Default::default(),
                 refused: true,
                 host_tip,
                 at: now_millis(),

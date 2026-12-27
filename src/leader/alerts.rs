@@ -151,7 +151,9 @@ pub(crate) struct Failing {
     pub(crate) since: i64,
     /// When the last one did.
     last: i64,
-    pub(crate) message: crate::logs::Noted,
+    pub(crate) message: String,
+    #[serde(skip)]
+    logged: crate::logs::Relog,
 }
 
 /// What the leader holds about its alerts between looks.
@@ -172,33 +174,30 @@ impl Alerts {
         self.held().iter().map(|(k, v)| (k.clone(), v.clone())).collect()
     }
 
-    /// Record that `channel` did not take a send, and log why, once for each new reason: a channel that stays down
-    /// for the same reason is not logged again every look.
+    /// Record that `channel` did not take a send, and log why when it is due.
     fn failed(&self, channel: &Channel, why: String, now: i64) {
         let mut held = self.held();
-        let (since, message) = match held.remove(&channel.id) {
-            Some(was) if *was.message == why => (was.since, was.message),
-            was => {
-                let message = crate::noted!(
-                    name: "send_failed", target: "alerts",
-                    "an alert channel did not take what was sent",
-                    why,
-                    channel = %channel.name
-                );
-                (was.map_or(now, |w| w.since), message)
-            }
-        };
+        let was = held.remove(&channel.id).map(|was| (was.since, was.logged));
+        let (since, mut logged) = was.unwrap_or((now, Default::default()));
+        crate::retry_failed!(
+            logged.fail_due(why.clone()),
+            name: "send_failed", target: "alerts",
+            "an alert channel did not take what was sent",
+            channel = %channel.name
+        );
         let failing = Failing {
             channel: channel.name.clone(),
             since,
             last: now,
-            message,
+            message: why,
+            logged,
         };
         held.insert(channel.id.clone(), failing);
     }
 
-    fn took(&self, channel: &str) {
-        self.held().remove(channel);
+    /// `channel` took a send. How long it had been failing, when it was.
+    fn took(&self, channel: &str) -> Option<Duration> {
+        self.held().remove(channel)?.logged.clear()
     }
 
     /// Forget the failures of channels that are gone.
@@ -670,15 +669,17 @@ async fn look(state: &AppState) -> Result<(), StoreError> {
         let (raised, cleared) = (changes.raised.len(), changes.cleared.len());
         match tell(state, channel, mail.as_ref(), changes).await {
             Ok(()) => {
+                // Ended before the line is logged: a line's fields are not evaluated when its level is off.
+                let failed_secs = state.alerts.took(&channel.id).map(|lasted| lasted.as_secs());
                 // Info: an alert sent is something an admin wants to see without asking for detail.
                 tracing::info!(
                     name: "sent", target: "alerts",
                     channel = %channel.name,
                     raised,
                     cleared,
+                    failed_secs,
                     "an alert channel took what was sent"
                 );
-                state.alerts.took(&channel.id)
             }
             Err(Unsent::Later(why)) => {
                 tracing::info!(name: "deferred", target: "alerts", channel = %channel.name, "an alert channel asked to be sent it later: {why}");
@@ -692,26 +693,18 @@ async fn look(state: &AppState) -> Result<(), StoreError> {
 /// Look on the timer for as long as the leader runs, and at once when the channels change.
 pub async fn run(state: AppState) {
     let mut failing = crate::logs::Relog::default();
-    let mut failed_since: Option<std::time::Instant> = None;
     loop {
         match look(&state).await {
             Ok(()) => {
-                if failing.clear() {
-                    let failed_secs = failed_since.take().map_or(0, |at| at.elapsed().as_secs());
-                    tracing::info!(name: "check_recovered", target: "alerts", failed_secs, "checking for issues to send to the alert channels works again");
-                }
+                crate::recovered!(failing.clear(), name: "check_recovered", target: "alerts", "checking for issues to send to the alert channels works again");
             }
             Err(e) => {
-                failed_since.get_or_insert_with(std::time::Instant::now);
-                failing.fail(e.message);
+                crate::retry_failed!(
+                    failing.fail_due(e.message),
+                    name: "check_failed", target: "alerts",
+                    "could not check for issues to send to the alert channels, so none is sent until the check works"
+                );
             }
-        }
-        if let Some(why) = failing.due() {
-            tracing::warn!(
-                name: "check_failed", target: "alerts",
-                error = %why,
-                "could not check for issues to send to the alert channels, so none is sent until the check works"
-            );
         }
         tokio::select! {
             _ = tokio::time::sleep(EVERY) => {}
@@ -1188,8 +1181,42 @@ mod tests {
             "{}",
             w.message
         );
-        alerts.took("c1");
+        alerts.failed(&c, "the webhook answered 500".to_string(), 11);
+        assert_eq!(
+            alerts.failing()["c1"].message,
+            "the webhook answered 500",
+            "the latest, logged or not"
+        );
+        alerts.held().get_mut("c1").unwrap().logged.age();
+        let logged = crate::logs::tried(|| alerts.failed(&c, "the webhook answered 503".to_string(), 11));
+        assert_eq!(logged, [("send_failed".to_string(), Some(4))], "it is while it lasts");
+        assert!(alerts.took("c1").is_some(), "it had been failing");
+        assert_eq!(alerts.took("c1"), None);
         assert!(alerts.failing().is_empty());
+    }
+
+    /// A send that lands ends the channel's failure whatever level is logged: nothing listens to the log here.
+    #[tokio::test]
+    async fn a_send_that_lands_ends_the_failure_when_its_line_is_not_logged() {
+        let app = axum::Router::new().route("/hook", axum::routing::post(|| async {}));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut c = channel(None);
+        c.kind = Kind::Webhook {
+            url: format!("http://{}/hook", listener.local_addr().unwrap()),
+            format: Format::GenericJson,
+            secret_header: None,
+        };
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = crate::leader::secrets_delivery_tests::state("alert-lands-unlogged");
+        // A warning already sent that is now over, so the look has its clearing to send.
+        let told = changes(&c, 5, &[warning(Condition::SourceUnreachable, "orders", None)], &[]).raised;
+        state.store.record_alerts_told(&told, &[]).unwrap();
+        state.store.put_settings(&[vec![c.clone()].entry()], None).unwrap();
+        state.alerts.failed(&c, "the webhook answered 500".to_string(), 5);
+
+        look(&state).await.unwrap();
+        assert!(state.store.alerts_told().unwrap().is_empty(), "the clearing was sent");
+        assert!(state.alerts.failing().is_empty());
     }
 
     #[test]

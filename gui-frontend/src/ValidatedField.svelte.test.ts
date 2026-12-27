@@ -17,7 +17,7 @@ function show(props: {
   wrap?: boolean;
   ariaLabel?: string;
   errors?: string[];
-  warnings?: string[];
+  warnings?: { message: string; span?: { start: number; end: number } }[];
 }) {
   field = mount(ValidatedField, {
     target,
@@ -95,7 +95,7 @@ describe('a name box a warning names', () => {
     bound.value = 'x';
     const input = show({
       autocomplete: null,
-      warnings: ['`x` is written again before it is read'],
+      warnings: [{ message: '`x` is written again before it is read' }],
     });
     expect(input.classList.contains('whole-warn')).toBe(true);
   });
@@ -104,7 +104,7 @@ describe('a name box a warning names', () => {
     bound.value = 'y';
     const input = show({
       autocomplete: null,
-      warnings: ['`x` is written again before it is read'],
+      warnings: [{ message: '`x` is written again before it is read' }],
     });
     expect(input.classList.contains('whole-warn')).toBe(false);
   });
@@ -114,10 +114,42 @@ describe('a name box a warning names', () => {
     const input = show({
       autocomplete: null,
       errors: ['unknown field `x`'],
-      warnings: ['`x` is written again before it is read'],
+      warnings: [{ message: '`x` is written again before it is read' }],
     });
     expect(input.classList.contains('whole-warn')).toBe(false);
     expect(input.classList.contains('field-error')).toBe(true);
+  });
+});
+
+describe('a code field with a warning', () => {
+  const marked = () => {
+    flushSync();
+    return [...target.querySelectorAll('.marks .squiggle.warn')].map((m) => m.textContent);
+  };
+
+  it('marks only the place the warning gives', () => {
+    bound.value = 'found = found.push(port);\nfound.push(port);';
+    show({
+      autocomplete: 'code',
+      multiline: true,
+      warnings: [
+        { message: 'the result of `found.push(port)` is not used', span: { start: 26, end: 42 } },
+      ],
+    });
+    expect(marked()).toEqual(['found.push(port)']);
+  });
+
+  it('marks every quoted name for a warning with no place, beside one with a place', () => {
+    bound.value = 'let n = 1;\nn = 2;\nx.trim();';
+    show({
+      autocomplete: 'code',
+      multiline: true,
+      warnings: [
+        { message: 'the local `n` is never read' },
+        { message: 'the result of `x.trim()` is not used', span: { start: 18, end: 26 } },
+      ],
+    });
+    expect(marked()).toEqual(['n', 'n', 'x.trim()']);
   });
 });
 

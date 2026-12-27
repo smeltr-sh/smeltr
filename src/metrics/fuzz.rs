@@ -1,9 +1,9 @@
 //! The metrics source's offline fuzzer. Threads count, start and set series in one registry, the worker's other
 //! process mirrors its own, the heartbeat reads and commits under its named cursor, orphaned threads retire, and
-//! sources open beside each other and poll with random rows, bytes, buckets and waits. However it goes, each poll that
-//! reads carries what the source owes: each counter's increase since it last read, every gauge's current value,
-//! samples that moved before idle counters, as JSON that reads back as the sample under its author's names, within
-//! the batch it asked for. What a cut batch leaves is gone.
+//! sources open beside each other, poll with random rows, bytes, buckets and waits, and have their batches committed or
+//! given up. However it goes, each poll that reads carries what the source owes: each counter's increase past what its
+//! committed batches and its batches in flight carry, every gauge's current value, samples that moved before idle
+//! counters, as JSON that reads back as the sample under its author's names, within the batch it asked for.
 
 use std::collections::HashMap;
 
@@ -14,6 +14,9 @@ use crate::worker::capture::cold::CAPTURE_LABEL;
 
 /// Metric names, some written as counters and as gauges both.
 const NAMES: [&str; 4] = ["rows_in", "bytes_out", "queue_depth", "lag"];
+
+/// The name of the counters of seconds, which no whole number is counted under.
+const SECONDS_NAME: &str = "busy_seconds";
 
 /// Label keys, those `Subjects` renames among them.
 const KEYS: [&str; 5] = ["source", "destination", "pipeline", "function", "route"];
@@ -27,15 +30,20 @@ const VALUES: [&str; 7] = ["0", "1", "2", "9", "orders", "été \"q\"", ""];
 /// Threads of this process that write.
 const THREADS: [&str; 4] = ["reader-0", "reader-1", "egress-0", CAPTURE_LABEL];
 
-/// Threads of the worker's other process, whose series are mirrored here.
-const MIRRORED_THREADS: [&str; 2] = ["transform-0", "transform-1"];
+/// Threads of the worker's other process, whose series are mirrored here. Either process may run a capture.
+const MIRRORED_THREADS: [&str; 3] = ["transform-0", "transform-1", CAPTURE_LABEL];
 
 /// One source, and where it has read to.
 struct Reader {
     source: MetricsSource,
-    /// Where it has read what this process recorded, and what it mirrors.
+    /// What its batches have carried.
     cursor: Cursor,
-    mirrored: Cursor,
+    /// Its batches neither committed nor given up, and the counts each carries.
+    in_flight: Vec<(BatchId, Vec<MetricSample>)>,
+    /// The counts of its batches given up.
+    given_up: HashMap<MetricKey, MetricValue>,
+    /// The series whose counts a batch given up carried, until a poll carries them.
+    owed_again: std::collections::HashSet<MetricKey>,
     bucket: Duration,
     subjects: Option<Arc<Subjects>>,
     /// When it last read, as late as it could have been.
@@ -114,9 +122,8 @@ fn resolved(
 /// A sample as a record must read: its name, its labels, and its value.
 #[derive(Debug)]
 struct Owed {
-    /// The series as recorded, and whether this process mirrors it: the cursor a carried sample moves.
+    /// The series as recorded.
     key: MetricKey,
-    mirrored: bool,
     name: &'static str,
     labels: Vec<(&'static str, String)>,
     value: MetricValue,
@@ -204,6 +211,26 @@ fn take(values: &HashMap<MetricKey, MetricValue>, cursor: &mut Cursor) -> Vec<(M
         .collect()
 }
 
+/// The worker's series: what this process mirrors with what it recorded, where a counter that both have is their sum
+/// and anything else is this process's own.
+fn whole(
+    values: &HashMap<MetricKey, MetricValue>,
+    mirrored: &HashMap<MetricKey, MetricValue>,
+) -> HashMap<MetricKey, MetricValue> {
+    let mut whole = mirrored.clone();
+    for (key, own) in values {
+        let value = match (mirrored.get(key), own) {
+            (Some(MetricValue::Counter(theirs)), MetricValue::Counter(ours)) => MetricValue::Counter(theirs + ours),
+            (Some(MetricValue::FloatCounter(theirs)), MetricValue::FloatCounter(ours)) => {
+                MetricValue::FloatCounter(theirs + ours)
+            }
+            _ => *own,
+        };
+        whole.insert(key.clone(), value);
+    }
+    whole
+}
+
 #[test]
 fn every_poll_carries_what_its_source_owes_moved_samples_first_within_its_batch() {
     let mut cov = Coverage::new(
@@ -219,6 +246,11 @@ fn every_poll_carries_what_its_source_owes_moved_samples_first_within_its_batch(
             "a mirrored counter",
             "a mirrored gauge",
             "a mirrored counter onto a mirrored gauge",
+            "a counter both processes recorded",
+            "a batch committed",
+            "a batch committed before an earlier one",
+            "a batch given up",
+            "a batch given up and its counts read again",
             "a thread retired",
             "a retired series written again under a reader's old total",
             "a heartbeat committing all it read",
@@ -278,7 +310,9 @@ fn every_poll_carries_what_its_source_owes_moved_samples_first_within_its_batch(
                 readers.push(Reader {
                     source,
                     cursor: Cursor::new(),
-                    mirrored: Cursor::new(),
+                    in_flight: Vec::new(),
+                    given_up: HashMap::new(),
+                    owed_again: Default::default(),
                     bucket,
                     subjects: named,
                     last_drain: None,
@@ -289,10 +323,13 @@ fn every_poll_carries_what_its_source_owes_moved_samples_first_within_its_batch(
                 }
             }
             for _ in 0..rng.below(30) {
-                let name = *rng.pick(&NAMES);
+                let op = rng.below(8);
+                let name = match op {
+                    3 => SECONDS_NAME,
+                    _ => *rng.pick(&NAMES),
+                };
                 let labels = random_labels(&mut rng);
                 let borrowed: Vec<(&'static str, &str)> = labels.iter().map(|(k, v)| (*k, v.as_str())).collect();
-                let op = rng.below(8);
                 // Mirrored series are the other process's threads'; one written straight to the registry has none.
                 let thread = match op {
                     7 => Some(*rng.pick(&MIRRORED_THREADS)),
@@ -459,7 +496,7 @@ fn every_poll_carries_what_its_source_owes_moved_samples_first_within_its_batch(
                     }
                 };
                 registry.commit_delta(SUBSCRIBER_HEARTBEAT, &committed);
-                advance(&mut heartbeat, &committed);
+                fold(&mut heartbeat, committed);
             }
 
             if rng.chance(5) {
@@ -499,6 +536,29 @@ fn every_poll_carries_what_its_source_owes_moved_samples_first_within_its_batch(
                         (true, false) => "a stopping source finished",
                     });
                     reader.stopping = true;
+                }
+                // Any batch in flight may be answered, whatever became of the ones before it.
+                for _ in 0..rng.below(1 + reader.in_flight.len()) {
+                    let at = rng.below(reader.in_flight.len());
+                    let (batch, carried) = reader.in_flight.remove(at);
+                    if rng.chance(2) {
+                        cov.reach("a batch committed");
+                        if at > 0 {
+                            cov.reach("a batch committed before an earlier one");
+                        }
+                        reader.source.commit(&[batch]).unwrap();
+                        continue;
+                    }
+                    cov.reach("a batch given up");
+                    let answer = reader.source.read_again(&[(batch, 1)]).unwrap();
+                    if answer != crate::io::GivenBack::Lost(0) {
+                        return Err(format!(
+                            "round {round}, source {r}: a batch given up answered {answer:?}"
+                        ));
+                    }
+                    reader.owed_again.extend(carried.iter().map(|s| s.key.clone()));
+                    let carried = carried.into_iter().map(|s| (s.key, s.value)).collect();
+                    reader.given_up = whole(&carried, &reader.given_up);
                 }
                 for _ in 0..rng.below(3) {
                     let most_rows = if rng.chance(2) { 4 } else { 500 };
@@ -544,16 +604,16 @@ fn every_poll_carries_what_its_source_owes_moved_samples_first_within_its_batch(
                         cov.reach("a poll waiting out its bucket");
                     }
                     reader.last_drain = Some(Instant::now());
-                    // Where each cursor would be were every sample carried; a cursor moves only past those that are.
-                    let (mut own_past, mut mirrored_past) = (reader.cursor.clone(), reader.mirrored.clone());
-                    let own = take(&values, &mut own_past).into_iter().map(|(k, v)| (false, k, v));
-                    let owed = own.chain(
-                        take(&mirrored, &mut mirrored_past)
-                            .into_iter()
-                            .map(|(k, v)| (true, k, v)),
-                    );
+                    // Where its cursor would be were every sample carried; it moves only past those that are.
+                    let mut past = reader.cursor.clone();
+                    let both = |k: &MetricKey| {
+                        let counts = |held: &HashMap<_, MetricValue>| held.get(k).is_some_and(MetricValue::is_counter);
+                        counts(&values) && counts(&mirrored)
+                    };
+                    let owed = take(&whole(&values, &whole(&mirrored, &reader.given_up)), &mut past);
                     let mut owed: Vec<Owed> = owed
-                        .map(|(is_mirrored, key, value)| {
+                        .into_iter()
+                        .map(|(key, value)| {
                             let labels = match &reader.subjects {
                                 Some(subjects) => {
                                     let labels = resolved(subjects, &key.labels, true);
@@ -587,12 +647,12 @@ fn every_poll_carries_what_its_source_owes_moved_samples_first_within_its_batch(
                                 labels,
                                 value,
                                 key,
-                                mirrored: is_mirrored,
                             }
                         })
                         .collect();
                     let mut seen_idle = false;
                     let mut size = 0;
+                    let mut counts = Vec::new();
                     for record in batch.iter() {
                         let raw = record.bytes().unwrap();
                         let at = owed.iter().position(|o| {
@@ -610,12 +670,20 @@ fn every_poll_carries_what_its_source_owes_moved_samples_first_within_its_batch(
                             ));
                         };
                         let carried = owed.remove(at);
-                        let (cursor, past) = match carried.mirrored {
-                            true => (&mut reader.mirrored, &mirrored_past),
-                            false => (&mut reader.cursor, &own_past),
-                        };
                         if let Some(value) = past.get(&carried.key) {
-                            cursor.insert(carried.key.clone(), *value);
+                            reader.cursor.insert(carried.key.clone(), *value);
+                        }
+                        if carried.value.is_counter() && !idle(carried.value) {
+                            if both(&carried.key) {
+                                cov.reach("a counter both processes recorded");
+                            }
+                            if reader.owed_again.remove(&carried.key) {
+                                cov.reach("a batch given up and its counts read again");
+                            }
+                            counts.push(MetricSample {
+                                key: carried.key.clone(),
+                                value: carried.value,
+                            });
                         }
                         // Moved samples first: a cut drops an idle counter before one that moved.
                         if idle(carried.value) {
@@ -630,6 +698,7 @@ fn every_poll_carries_what_its_source_owes_moved_samples_first_within_its_batch(
                         }
                         size += raw.len();
                     }
+                    reader.in_flight.extend(batch.ids.first().map(|&id| (id, counts)));
                     if batch.len() > 1 && size > max_bytes {
                         return Err(format!("{what}: a batch of {size} bytes, past its limit"));
                     }
