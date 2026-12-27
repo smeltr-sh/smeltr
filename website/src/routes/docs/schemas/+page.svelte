@@ -228,7 +228,7 @@
     </li>
     <li>
       If your catalog refuses a long description, shorten it. Until then, Smeltr logs a warning and
-      adds none of the table's comments.
+      adds no comments to the table.
     </li>
   </ul>
   <h2 id="fields">Fill in a schema's fields</h2>

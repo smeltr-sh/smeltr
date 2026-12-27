@@ -131,10 +131,10 @@ With `evolve schema` on, smeltr gives the columns of an Iceberg or Delta table
 their comments. When a destination opens a table, each column without a
 comment—including nested columns—takes the description of its field. If multiple
 schemas provide a description for a field, the first one produced by the
-pipeline is used. The whole description is written, on one line. Smeltr never
+pipeline is used. The description is written on a single line. Smeltr never
 changes a comment a column has. A comment that someone clears is given again the
-next time a destination opens the table. If a table refuses one comment, it gets
-none of them, and records are still written.
+next time a destination opens the table. If a table refuses a comment, no
+comments are added, but records are still written.
 
 ### A table's sort order
 
