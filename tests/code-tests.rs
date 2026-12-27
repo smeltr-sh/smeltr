@@ -2990,8 +2990,8 @@ fn a_keyed_write_with_a_null_key_writes_nothing() {
     );
 }
 
-/// `keys(o)` is each field that holds a value, then, where `o` is open, each unclaimed key: an object a JSON parser
-/// gives has the record's other keys under it, and an object literal has only its fields.
+/// `keys(o)` is each field that has a value, then, where `o` is open, each unclaimed key that has one: an object a JSON
+/// parser gives has the record's other keys under it, and an object literal has only its fields.
 #[test]
 fn keys_are_the_fields_holding_a_value_then_the_unclaimed_keys() {
     let plan = ok(vec![
@@ -7257,6 +7257,99 @@ fn an_empty_object_claims_its_name() {
     let plan = ok(vec![code(0, JSON), code(1, "a = {};")]);
     let rows = run(&plan, &[r#"{"a":{"x":1}}"#]);
     assert_eq!(fields(&rows[0]), json!({}));
+}
+
+/// An object no field of which holds a value is null wherever it is read: a field declared a variant or left
+/// undeclared, a member, and an element of an array. One that holds a value at any depth, or an empty array, is not.
+#[test]
+fn an_object_with_no_value_in_it_is_null_wherever_it_is_read() {
+    let objects = [
+        (r#"{}"#, true),
+        (r#"{"k":null}"#, true),
+        (r#"{"k":{"j":{}}}"#, true),
+        (r#"{"k":{"j":0}}"#, false),
+        (r#"{"k":[]}"#, false),
+        ("null", true),
+        ("[]", false),
+        ("\"\"", false),
+    ];
+    for (place, record) in [
+        ("v", "{\"v\":@}"),
+        ("v.in", "{\"v\":{\"in\":@,\"z\":1}}"),
+        ("v[1]", "{\"v\":[1,@]}"),
+    ] {
+        for declared in ["", "v: variant;"] {
+            let plan = ok(vec![code(
+                0,
+                &format!(
+                    "{declared} {JSON} none = isNull({place}); eq = {place} == null; ne = {place} != null;
+                     other = isNull({place} ?? \"other\") ? \"null\" : \"value\"; took = ({place} ?? \"other\") as str;"
+                ),
+            )]);
+            let texts: Vec<String> = objects.iter().map(|(o, _)| record.replace('@', o)).collect();
+            let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+            for ((object, null), row) in objects.iter().zip(run(&plan, &texts)) {
+                let what = format!("{declared} {place} of {object}: {row}");
+                assert_eq!(row["none"], *null, "{what}");
+                assert_eq!(row["eq"], *null, "{what}");
+                assert_eq!(row["ne"], !null, "{what}");
+                assert_eq!(row["other"], "value", "{what}");
+                assert_eq!(row["took"] == "other", *null, "{what}");
+            }
+        }
+    }
+}
+
+/// An object whose only field is an empty object in a variant has no value, so it converts to null, not to an array of
+/// one.
+#[test]
+fn an_object_with_no_value_in_it_converts_to_no_array() {
+    let plan = ok(vec![code(
+        0,
+        &format!("{JSON} o = v[0] as {{a: i64, ...}}; none = isNull(o); list = isNull(o as array<{{a: i64, ...}}>);"),
+    )]);
+    let rows = run(&plan, &[r#"{"v":[{"z":{}}]}"#, r#"{"v":[{"z":{"y":0}}]}"#]);
+    for (row, null) in rows.iter().zip([true, false]) {
+        assert_eq!(row["none"], null, "{row}");
+        assert_eq!(row["list"], null, "{row}");
+    }
+}
+
+/// `keys` and `entries` leave out a field whose value is an object with no value in it, whether the type names the field
+/// or not.
+#[test]
+fn keys_and_entries_leave_out_an_object_with_no_value_in_it() {
+    for ty in [
+        "{f: variant, g: variant}",
+        "{...}",
+        "{f: {k: variant}, g: {k: variant}}",
+    ] {
+        let plan = ok(vec![code(
+            0,
+            &format!("{JSON} o = v[0] as {ty}; k = o.keys(); e = o.entries();"),
+        )]);
+        let docs = [
+            r#"{"v":[{"f":{},"g":{"k":1}}]}"#,
+            r#"{"v":[{"f":{"k":{}},"g":{"k":1}}]}"#,
+            r#"{"v":[{"f":{"k":0},"g":{"k":1}}]}"#,
+            r#"{"v":[{"f":{}}]}"#,
+        ];
+        let rows = run(&plan, &docs);
+        let g = json!({"key": "g", "value": {"k": 1}});
+        for row in &rows[..2] {
+            assert_eq!(row["k"], json!(["g"]), "{ty}: {row}");
+            assert_eq!(row["e"], json!([g]), "{ty}: {row}");
+        }
+        assert_eq!(rows[2]["k"], json!(["f", "g"]), "{ty}: {}", rows[2]);
+        assert_eq!(
+            rows[2]["e"],
+            json!([{"key": "f", "value": {"k": 0}}, g]),
+            "{ty}: {}",
+            rows[2]
+        );
+        assert_eq!(rows[3]["k"], json!([]), "{ty}: {}", rows[3]);
+        assert_eq!(rows[3]["e"], json!([]), "{ty}: {}", rows[3]);
+    }
 }
 
 /// A spread of an object lays its unclaimed keys over the fields before it, as it lays its leaves.
