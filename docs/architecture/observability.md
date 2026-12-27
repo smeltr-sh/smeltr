@@ -31,10 +31,20 @@ the registry into ordinary records that route through a pipeline to a real
 destination like any other data, and a worker's **metrics endpoint** answers a
 Prometheus scrape with every counter's total and every gauge's current value.
 A scrape reads totals, beside every cursor rather than through one, and
-Prometheus takes the differences itself. Metrics are the one place smeltr trades
-durability for simplicity: a dropped bucket loses one window of counts,
-never data. The metrics pipeline's own activity increments the registry,
-bounded because draining is timer-driven.
+Prometheus takes the differences itself.
+
+A metrics source remembers the counts each batch carried until the batch
+commits. When a destination [gives a batch up](runtime-stages.md#queues-are-the-memory-budget),
+a later bucket carries its counts. The cost is that a destination that already
+took the batch, whole or in part, gets those counts twice. A gauge's old value
+is not sent again: each bucket carries the current one.
+
+Metrics are the one place smeltr trades durability for simplicity. Counts not
+yet delivered are lost when their process ends, because its registry ends with
+it. A heartbeat past the leader's limit is dropped with its counts.
+
+The metrics pipeline's own activity increments the registry, bounded because
+draining is timer-driven.
 
 ## A worker's two registries
 

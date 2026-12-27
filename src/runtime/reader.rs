@@ -670,7 +670,7 @@ mod tests {
     fn a_new_reader_reports_its_rows_polled_at_zero() {
         let registry = Arc::new(crate::metrics::Metrics::new());
         let _reader = bare_reader(MetricsHandle::new(registry.clone(), "reader-7"));
-        let read = registry.take_delta(&mut crate::metrics::Cursor::default());
+        let read = registry.snapshot();
         let polled = read
             .iter()
             .find(|s| s.key.name == "smeltr_rows_polled_total")

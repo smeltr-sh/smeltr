@@ -128,9 +128,10 @@ A done batch goes back to its source by its id, and the source commits what
 the batch read by its own rule. Kafka, API and SQL sources commit in order,
 so a batch that finishes early waits for its elders. An object source and a
 receiver that answers after delivery settle each object or request on its
-own, once every batch holding its records is done. Smeltr's own logs and
-metrics, and a receiver that answers on receipt, commit nothing. With no
-commit, a record the worker holds is the only copy, so at-least-once ends at
+own, once every batch holding its records is done. A metrics source moves its
+[cursor](observability.md) past a batch's counts when the batch commits.
+Smeltr's own logs, and a receiver that answers on receipt, commit nothing. With
+no commit, a record the worker holds is the only copy, so at-least-once ends at
 the source's edge.
 
 ## Transform
@@ -252,7 +253,8 @@ What happens to records given up depends on who else has them:
 | Kafka | it reads again from its last commit, and keeps its membership |
 | object, API or SQL source | it closes, and reads again from its last progress; a single-worker source waits for the leader to assign it again |
 | receiver whose sender waits for an answer | the sender hears busy, or its connection closes, and it sends them again |
-| receiver that answers on receipt, and smeltr's own logs and metrics | they are lost, counted, and logged as an error |
+| smeltr's own metrics | their counts go in a later bucket, because the registry still has them |
+| receiver that answers on receipt, and smeltr's own logs | they are lost, counted, and logged as an error |
 
 A record is lost only when the worker held the only copy, which a restart
 would lose too. There are two costs. A source reads again everything it had
