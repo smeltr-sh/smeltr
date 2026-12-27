@@ -3781,24 +3781,6 @@ impl Compiler<'_> {
             }
         };
 
-        // A row table's columns are known; an MMDB record's shape is not, so a bad path there is a runtime
-        // miss.
-        if let crate::lookup::Table::Row(t) = &table {
-            for o in spec.outputs.iter() {
-                if t.column(&o.source).is_none() {
-                    self.err(
-                        Some(id),
-                        format!(
-                            "lookup output `{}` reads column `{}`, which is not one of \
-                             this table's columns",
-                            o.field, o.source
-                        ),
-                    );
-                    return;
-                }
-            }
-        }
-
         // The loader admits only these, but a `PipelineConfig` is built by hand too, and the executor's
         // conversion has no arm for anything else.
         for o in spec.outputs.iter() {
@@ -3818,31 +3800,46 @@ impl Compiler<'_> {
             }
         }
 
-        // A typed output over a row table is checked cell by cell here, so the worker never meets text
-        // that does not fit. An MMDB value is met at run time.
-        if let crate::lookup::Table::Row(t) = &table {
-            for o in spec.outputs.iter().filter(|o| o.ty != DataType::Str) {
-                let col = t.column(&o.source).expect("checked above");
-                if t.all_fit(col, &o.ty) {
-                    continue;
-                }
-                if let Some((n, cell)) = t
-                    .cells(col)
-                    .enumerate()
-                    .find(|(_, cell)| !crate::lookup::fits(cell, &o.ty, o.time_source.as_ref()))
-                {
-                    self.err(
-                        Some(id),
-                        format!(
-                            "lookup output `{}` is {}, but column `{}` of this table holds {cell:?} at row {}",
-                            o.field,
-                            o.ty,
-                            o.source,
-                            n + 1
-                        ),
-                    );
-                    return;
-                }
+        // Every text an output can take that is known before a record is read is checked here: its default, and a row
+        // table's cells. An MMDB record's shape and values are known only at run time.
+        for o in spec.outputs.iter() {
+            let misfits = |text: &str| !crate::lookup::fits(text, &o.ty, o.time_source.as_ref());
+            if let Some(default) = o.default.as_ref().filter(|default| misfits(default)) {
+                return self.err(
+                    Some(id),
+                    format!(
+                        "lookup output `{}` has the default {default:?}, which cannot be parsed as {}",
+                        o.field, o.ty
+                    ),
+                );
+            }
+            let crate::lookup::Table::Row(t) = &table else {
+                continue;
+            };
+            let Some(col) = t.column(&o.source) else {
+                return self.err(
+                    Some(id),
+                    format!(
+                        "lookup output `{}` reads column `{}`, which is not one of \
+                         this table's columns",
+                        o.field, o.source
+                    ),
+                );
+            };
+            if o.ty == DataType::Str || t.all_fit(col, &o.ty) {
+                continue;
+            }
+            if let Some((n, cell)) = t.cells(col).enumerate().find(|(_, cell)| misfits(cell)) {
+                return self.err(
+                    Some(id),
+                    format!(
+                        "lookup output `{}` is {}, but column `{}` of this table holds {cell:?} at row {}",
+                        o.field,
+                        o.ty,
+                        o.source,
+                        n + 1
+                    ),
+                );
             }
         }
 
@@ -4852,17 +4849,13 @@ impl Compiler<'_> {
                     let before = self.recorded();
                     match parse(src, Some(id)) {
                         Ok(value) => {
-                            // The target is a setting of its own, with no place in `expr`, so it is given an empty
-                            // span that no part of `expr` has; an error at that span is the target's.
-                            let at_target = Span::default();
-                            let assign = Stmt::Assign {
-                                target: target.clone(),
-                                target_span: at_target,
-                                value,
-                                typed: false,
-                            };
-                            self.code(&[assign], here);
-                            for e in self.since(before).filter(|e| e.span == Some(at_target)) {
+                            // The target is a setting of its own, so an error at its empty span is the target's.
+                            let at_target = Some(Span::default());
+                            match lower::assignment(target, value) {
+                                Ok(assign) => self.code(&[assign], here),
+                                Err(message) => self.errors.push(CompileError::new(Some(id), message).at(at_target)),
+                            }
+                            for e in self.since(before).filter(|e| e.span == at_target) {
                                 (e.field, e.span) = (Some("target"), None);
                             }
                         }
@@ -6107,6 +6100,47 @@ mod tests {
             "{}",
             errs[0].message
         );
+    }
+
+    /// A target with a type is the typed assignment a Code step takes: it changes the type a name keeps.
+    #[test]
+    fn an_eval_target_takes_a_type() {
+        let types = |target, value| {
+            let p = eval_pipeline(&[("customer", r#"{number: "5"}"#), (target, value)]);
+            compile(&p, &SourceMeta::NONE).map_err(|e| (e[0].field, e[0].assignment_index, e[0].message.clone()))
+        };
+        let (_, _, advice) = types("customer", "customer.number").unwrap_err();
+        assert!(advice.ends_with("write `customer: str = customer.number`"), "{advice}");
+        for target in [
+            "customer: str",
+            "customer : str",
+            r#"["customer"]: str"#,
+            "$.customer: str",
+        ] {
+            let plan = types(target, "customer.number").unwrap_or_else(|e| panic!("{target}: {e:?}"));
+            assert!(column_type(&plan, "customer") == Some(Some(&DataType::Str)), "{target}");
+        }
+        // What follows the colon and a space is a type, so a type that does not exist is an error on the target.
+        let (field, row, message) = types("customer: string", "customer.number").unwrap_err();
+        assert_eq!((field, row), (Some("target"), Some(1)), "{message}");
+    }
+
+    /// A key that holds a colon is still a name.
+    #[test]
+    fn an_eval_target_with_a_colon_in_its_key_is_a_name() {
+        for target in [
+            "soap:Body",
+            "net:bytes",
+            r#"["soap: Body"]"#,
+            r#"["soap:str"]"#,
+            "@timestamp",
+        ] {
+            let name = tree::parse_name(target).unwrap();
+            let plan = compile(&eval_pipeline(&[(target, "1")]), &SourceMeta::NONE).unwrap();
+            assert!(column_type(&plan, &name) == Some(Some(&DataType::I64)), "{target}");
+        }
+        let plan = compile(&eval_pipeline(&[(r#"["soap:Body"]: str"#, "\"a\"")]), &SourceMeta::NONE).unwrap();
+        assert!(column_type(&plan, "soap:Body") == Some(Some(&DataType::Str)));
     }
 
     /// Two assignments can share a target -- `Eval` clobbers-always, so a reassignment is ordinary -- and only one

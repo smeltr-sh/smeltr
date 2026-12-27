@@ -69,11 +69,10 @@ test('a fleet rotated onto an ML-DSA-87 authority keeps heartbeating and takes t
   await served.getByRole('button', { name: 'Start rotation' }).click();
   // The worker takes the overlap bundle on a beat, and the beat after cuts the rotation over.
   await expect
-    .poll(async () => (await api.get('/api/settings/tls')).rotation, { timeout: 60_000 })
-    .toBeNull();
-  expect((await api.get('/api/settings/tls')).authority.fingerprint).not.toBe(
-    before.authority.fingerprint,
-  );
+    .poll(async () => (await api.get('/api/settings/tls')).authority.fingerprint, {
+      timeout: 60_000,
+    })
+    .not.toBe(before.authority.fingerprint);
   await expect.poll(() => roots(fs.readFileSync(pinned, 'utf8')), { timeout: 30_000 }).toBe(1);
 
   // A deploy is a git fetch over TLS under the new authority: running it means the worker verified it.

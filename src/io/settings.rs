@@ -228,7 +228,7 @@ pub struct Tls {
 }
 
 /// Whom a receiver admits by a sender's certificate (`io::senders`, RFC 5425 5): any whose certificate is one of
-/// `fingerprints`, and, of those chaining to its authorities, only one issued to a host of `names` when it names any.
+/// `fingerprints` or chains to its authorities, and, when it names any `names`, is issued to one of them.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Senders {
     pub fingerprints: Vec<crate::io::senders::Fingerprint>,

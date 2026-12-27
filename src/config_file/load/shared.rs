@@ -713,8 +713,8 @@ pub(super) fn check_receiver_ports(file: &FileConfig, attributed: &mut Vec<Valid
                     ))
                 } else if tls != theirs {
                     Some(format!(
-                        "source {:?} shares port {port} with source {:?}, which serves it; give both the same \
-                         certificate and trusted authorities, or this one another port",
+                        "source {:?} shares port {port} with source {:?}, which serves it; give both the same TLS \
+                         settings, or this one another port",
                         s.id, first.id
                     ))
                 } else if to_connection_limits(connections) != to_connection_limits(their_limits) {

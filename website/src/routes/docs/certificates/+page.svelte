@@ -106,8 +106,14 @@
     <li>
       <strong>Trusted authorities</strong> are the certificates of the authorities you trust, as PEM,
       pasted into the connector. A source or destination trusts them beside the public roots, Mozilla's
-      and the worker host's own. A receiver with trusted authorities admits only senders whose certificate
-      chains to one of them, and trusts no public root.
+      and the worker host's own. A receiver trusts no public root. With trusted authorities or sender
+      fingerprints, it admits only the senders they trust.
+    </li>
+    <li>
+      A receiver also admits a sender by the sender's own certificate, such as a self-signed one.
+      Paste it into trusted authorities, or add its fingerprint to sender fingerprints. A sender
+      whose certificate has expired is refused, so replace the pasted certificate or the fingerprint
+      when the sender renews its certificate.
     </li>
     <li>
       To accept only certificates from your trusted authorities, turn off <strong
@@ -298,8 +304,11 @@
     </li>
     <li>
       Only after verifying client readiness choose <strong>Cut over now</strong>, or allow the
-      deadline to do so automatically. The leader retires the old authority and withdraws enrollment
-      codes naming it.
+      deadline to do so automatically. The leader then retires the old authority.
+    </li>
+    <li>
+      In the Enrollment codes table, withdraw every enrollment code that names the old authority.
+      Those codes no longer enroll workers. Mint new ones if you need them.
     </li>
     <li>
       Verify heartbeats and browser access after cutover. Before cutover, <strong

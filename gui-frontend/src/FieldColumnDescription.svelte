@@ -70,11 +70,15 @@
     flex: 0 0 42%;
     min-width: 0;
     margin: 0;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+  }
+
+  .described,
+  .add {
     font-family: var(--font-body);
     font-size: var(--text-label);
-    line-height: 1.35;
     color: var(--dim);
-    overflow-wrap: anywhere;
   }
 
   /* As a flex box it meets the field's name on its first line, however many lines the text takes. */
@@ -106,8 +110,5 @@
 
   .add {
     flex-shrink: 0;
-    font-family: var(--font-body);
-    font-size: var(--text-label);
-    color: var(--dim);
   }
 </style>

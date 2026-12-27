@@ -858,7 +858,6 @@ async fn models(State(auth): State<Auth>) -> Result<Envelope<Models>, Refusal> {
 /// `GET /api/agent/conversations/{id}?from=&to=&q=`: some of a conversation's turns, as its agent reads them back
 /// once it outgrows the model's context. `?since=` is the GUI's: the turns after those it holds.
 #[derive(Default, serde::Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct Reading {
     /// The first turn read, counted from 0. Without it, the first.
     #[serde(default)]

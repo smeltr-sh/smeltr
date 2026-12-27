@@ -219,7 +219,7 @@ async function fill(j: Journey, card: Locator, step: StepModel) {
       break;
     case 'eval':
       if (!step.target) {
-        step.target = `f${n}`;
+        step.target = j.rng.pick([`f${n}`, `f${n}: i64`]);
         await card.getByPlaceholder('target field').fill(step.target);
       }
       step.expr = String(n);

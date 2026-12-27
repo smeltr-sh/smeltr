@@ -1044,6 +1044,12 @@ pub(crate) fn table_destination(
     table: &str,
     plan: &smeltr::plan::compile::Plan,
 ) -> Box<dyn Destination> {
+    let records = Records::from([(RecordOf::Route(0), harness::record(plan).into())]);
+    destination_of(host, port, user, table, Some(&records))
+}
+
+/// `table_destination`, writing `records`.
+fn destination_of(host: &str, port: u16, user: &str, table: &str, records: Option<&Records>) -> Box<dyn Destination> {
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([("postgres-password".to_string(), 1, PASSWORD.to_string())]);
     let config = PostgresDestinationConfig {
@@ -1063,13 +1069,12 @@ pub(crate) fn table_destination(
         other_keys: Default::default(),
     };
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "live");
-    let records = Records::from([(RecordOf::Route(0), harness::record(plan).into())]);
     smeltr::io::build_destination(
         &harness::destination(DestinationKind::Postgres(config)),
         &harness::queue_account(),
         metrics,
         &secrets,
-        Some(&records),
+        records,
     )
     .expect("built")
 }
@@ -1099,10 +1104,9 @@ fn deliver(d: &dyn Destination, rows: &[OwnedRecord]) -> Vec<(usize, String)> {
     deliver_as(d, 1, rows)
 }
 
-/// `deliver`, as `batch`.
+/// `deliver` for the batch `batch`.
 fn deliver_as(d: &dyn Destination, batch: u64, rows: &[OwnedRecord]) -> Vec<(usize, String)> {
-    d.prepare(rows).expect("prepared");
-    let mut refused: Vec<(usize, String)> = (d.send(batch, rows).expect("handed over").into_iter())
+    let mut refused: Vec<(usize, String)> = (fake::hand_over(d, batch, rows).expect("handed over").into_iter())
         .map(|r| (r.doc, r.reason))
         .collect();
     let done = harness::wait_for("the delivery unit to commit", COMMITTED, || {
@@ -1357,6 +1361,19 @@ fn a_not_null_other_keys_column_takes_rows_with_other_keys() {
     let d = table_destination(&host, port, READER, &table, &plan);
     assert_eq!(deliver(d.as_ref(), &rows(&plan, &[r#"{"id": 1, "k": "v"}"#])), []);
     assert_eq!(owner.one(&format!("SELECT rest->>'k' FROM {table}")), "v");
+}
+
+/// Needs no database: with no record to write, the destination refuses every row without reading a table.
+#[test]
+fn a_destination_that_refused_a_whole_batch_waits_to_read_its_table_again() {
+    let plan = harness::compile_ok(vec![harness::code(0, "id: i64;")]);
+    let sent = rows(&plan, &[r#"{"id": 1}"#]);
+    let d = destination_of("127.0.0.1", 1, READER, "t", None);
+    for batch in 1..=2 {
+        assert!(matches!(d.send(batch, &sent), Err(Unsent::Waits)), "batch {batch}");
+        d.prepare(&sent).expect("prepared");
+        assert_eq!(d.send(batch, &sent).expect("handed over").len(), 1);
+    }
 }
 
 #[test]

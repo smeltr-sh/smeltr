@@ -4212,7 +4212,7 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities a sender's certificate must chain to, as PEM. With any, every sender must present a certificate."
+            "what": "The authorities that issued the senders' certificates, or a sender's own certificate, as PEM. If any are set, every sender must present a certificate."
           },
           {
             "name": "senderFingerprints",
@@ -4223,14 +4223,14 @@
                 "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
               ]
             ],
-            "what": "Senders it admits by their own certificate, whoever issued it: each the certificate's fingerprint as RFC 5425 writes one, `sha-256:` or `sha-1:` then its hash in hex bytes joined by colons. With any, every sender must present a certificate. The certificate's dates are not checked, so a sender stays admitted after its certificate expires until its fingerprint is removed."
+            "what": "Fingerprints of the senders' own certificates, whoever issued them, as `sha-256:AB:CD:…` or `sha-1:…`. If any are set, every sender must present a certificate. An expired certificate is refused."
           },
           {
             "name": "senderNames",
             "type": "list of strings",
             "absent": "none",
             "examples": [["*.example.com", "syslog-1.example.org"]],
-            "what": "Of the senders whose certificate chains to `trustedAuthorities`, only those issued to one of these hosts: by the certificate's DNS names, or its common name where it has none. `*.example.com` stands for any one host in example.com. Needs `trustedAuthorities`."
+            "what": "Admits only senders whose certificate is issued to one of these hosts, by its DNS names, or its common name where it has none. `*.example.com` stands for any one host in example.com. Needs `trustedAuthorities` or `senderFingerprints`."
           },
           {
             "name": "framing",
@@ -4433,7 +4433,7 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities a sender's certificate must chain to, as PEM. With any, every sender must present a certificate."
+            "what": "The authorities that issued the senders' certificates, or a sender's own certificate, as PEM. If any are set, every sender must present a certificate."
           },
           {
             "name": "senderFingerprints",
@@ -4444,14 +4444,14 @@
                 "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
               ]
             ],
-            "what": "Senders it admits by their own certificate, whoever issued it: each the certificate's fingerprint as RFC 5425 writes one, `sha-256:` or `sha-1:` then its hash in hex bytes joined by colons. With any, every sender must present a certificate. The certificate's dates are not checked, so a sender stays admitted after its certificate expires until its fingerprint is removed."
+            "what": "Fingerprints of the senders' own certificates, whoever issued them, as `sha-256:AB:CD:…` or `sha-1:…`. If any are set, every sender must present a certificate. An expired certificate is refused."
           },
           {
             "name": "senderNames",
             "type": "list of strings",
             "absent": "none",
             "examples": [["*.example.com", "syslog-1.example.org"]],
-            "what": "Of the senders whose certificate chains to `trustedAuthorities`, only those issued to one of these hosts: by the certificate's DNS names, or its common name where it has none. `*.example.com` stands for any one host in example.com. Needs `trustedAuthorities`."
+            "what": "Admits only senders whose certificate is issued to one of these hosts, by its DNS names, or its common name where it has none. `*.example.com` stands for any one host in example.com. Needs `trustedAuthorities` or `senderFingerprints`."
           },
           {
             "name": "sourcetypes",
@@ -4578,7 +4578,7 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities a forwarder's certificate must chain to, as PEM. With any, every forwarder must present a certificate."
+            "what": "The authorities that issued the forwarders' certificates, or a forwarder's own certificate, as PEM. With any, every forwarder must present a certificate."
           },
           {
             "name": "senderFingerprints",
@@ -4589,14 +4589,14 @@
                 "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
               ]
             ],
-            "what": "Senders it admits by their own certificate, whoever issued it: each the certificate's fingerprint as RFC 5425 writes one, `sha-256:` or `sha-1:` then its hash in hex bytes joined by colons. With any, every sender must present a certificate. The certificate's dates are not checked, so a sender stays admitted after its certificate expires until its fingerprint is removed."
+            "what": "Fingerprints of the senders' own certificates, whoever issued them, as `sha-256:AB:CD:…` or `sha-1:…`. If any are set, every sender must present a certificate. An expired certificate is refused."
           },
           {
             "name": "senderNames",
             "type": "list of strings",
             "absent": "none",
             "examples": [["*.example.com", "syslog-1.example.org"]],
-            "what": "Of the senders whose certificate chains to `trustedAuthorities`, only those issued to one of these hosts: by the certificate's DNS names, or its common name where it has none. `*.example.com` stands for any one host in example.com. Needs `trustedAuthorities`."
+            "what": "Admits only senders whose certificate is issued to one of these hosts, by its DNS names, or its common name where it has none. `*.example.com` stands for any one host in example.com. Needs `trustedAuthorities` or `senderFingerprints`."
           },
           {
             "name": "sourcetypes",
@@ -4743,7 +4743,7 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities a sender's certificate must chain to, as PEM. With any, every sender must present a certificate."
+            "what": "The authorities that issued the senders' certificates, or a sender's own certificate, as PEM. If any are set, every sender must present a certificate."
           },
           {
             "name": "senderFingerprints",
@@ -4754,14 +4754,14 @@
                 "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
               ]
             ],
-            "what": "Senders it admits by their own certificate, whoever issued it: each the certificate's fingerprint as RFC 5425 writes one, `sha-256:` or `sha-1:` then its hash in hex bytes joined by colons. With any, every sender must present a certificate. The certificate's dates are not checked, so a sender stays admitted after its certificate expires until its fingerprint is removed."
+            "what": "Fingerprints of the senders' own certificates, whoever issued them, as `sha-256:AB:CD:…` or `sha-1:…`. If any are set, every sender must present a certificate. An expired certificate is refused."
           },
           {
             "name": "senderNames",
             "type": "list of strings",
             "absent": "none",
             "examples": [["*.example.com", "syslog-1.example.org"]],
-            "what": "Of the senders whose certificate chains to `trustedAuthorities`, only those issued to one of these hosts: by the certificate's DNS names, or its common name where it has none. `*.example.com` stands for any one host in example.com. Needs `trustedAuthorities`."
+            "what": "Admits only senders whose certificate is issued to one of these hosts, by its DNS names, or its common name where it has none. `*.example.com` stands for any one host in example.com. Needs `trustedAuthorities` or `senderFingerprints`."
           },
           {
             "name": "maxRequestBytes",
@@ -4945,7 +4945,7 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities a sender's certificate must chain to, as PEM. With any, every sender must present a certificate. A UDP receiver takes none."
+            "what": "The authorities that issued the senders' certificates, or a sender's own certificate, as PEM. If any are set, every sender must present a certificate. A UDP receiver takes none."
           },
           {
             "name": "senderFingerprints",
@@ -4956,14 +4956,14 @@
                 "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
               ]
             ],
-            "what": "Senders it admits by their own certificate, whoever issued it: each the certificate's fingerprint as RFC 5425 writes one, `sha-256:` or `sha-1:` then its hash in hex bytes joined by colons. With any, every sender must present a certificate. The certificate's dates are not checked, so a sender stays admitted after its certificate expires until its fingerprint is removed. A UDP receiver takes none."
+            "what": "Fingerprints of the senders' own certificates, whoever issued them, as `sha-256:AB:CD:…` or `sha-1:…`. If any are set, every sender must present a certificate. An expired certificate is refused. A UDP receiver takes none."
           },
           {
             "name": "senderNames",
             "type": "list of strings",
             "absent": "none",
             "examples": [["*.example.com", "collector-1.example.org"]],
-            "what": "Of the senders whose certificate chains to `trustedAuthorities`, only those issued to one of these hosts: by the certificate's DNS names, or its common name where it has none. `*.example.com` stands for any one host in example.com. Needs `trustedAuthorities`. A UDP receiver takes none."
+            "what": "Admits only senders whose certificate is issued to one of these hosts, by its DNS names, or its common name where it has none. `*.example.com` stands for any one host in example.com. Needs `trustedAuthorities` or `senderFingerprints`. A UDP receiver takes none."
           },
           {
             "name": "maxRequestBytes",
@@ -5090,7 +5090,7 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities a sender's certificate must chain to, as PEM. With any, every sender must present a certificate."
+            "what": "The authorities that issued the senders' certificates, or a sender's own certificate, as PEM. If any are set, every sender must present a certificate."
           },
           {
             "name": "senderFingerprints",
@@ -5101,14 +5101,14 @@
                 "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
               ]
             ],
-            "what": "Senders it admits by their own certificate, whoever issued it: each the certificate's fingerprint as RFC 5425 writes one, `sha-256:` or `sha-1:` then its hash in hex bytes joined by colons. With any, every sender must present a certificate. The certificate's dates are not checked, so a sender stays admitted after its certificate expires until its fingerprint is removed."
+            "what": "Fingerprints of the senders' own certificates, whoever issued them, as `sha-256:AB:CD:…` or `sha-1:…`. If any are set, every sender must present a certificate. An expired certificate is refused."
           },
           {
             "name": "senderNames",
             "type": "list of strings",
             "absent": "none",
             "examples": [["*.example.com", "syslog-1.example.org"]],
-            "what": "Of the senders whose certificate chains to `trustedAuthorities`, only those issued to one of these hosts: by the certificate's DNS names, or its common name where it has none. `*.example.com` stands for any one host in example.com. Needs `trustedAuthorities`."
+            "what": "Admits only senders whose certificate is issued to one of these hosts, by its DNS names, or its common name where it has none. `*.example.com` stands for any one host in example.com. Needs `trustedAuthorities` or `senderFingerprints`."
           },
           {
             "name": "maxRequestBytes",
@@ -5213,7 +5213,7 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities a sender's certificate must chain to, as PEM. With any, every sender must present a certificate."
+            "what": "The authorities that issued the senders' certificates, or a sender's own certificate, as PEM. If any are set, every sender must present a certificate."
           },
           {
             "name": "senderFingerprints",
@@ -5224,14 +5224,14 @@
                 "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
               ]
             ],
-            "what": "Senders it admits by their own certificate, whoever issued it: each the certificate's fingerprint as RFC 5425 writes one, `sha-256:` or `sha-1:` then its hash in hex bytes joined by colons. With any, every sender must present a certificate. The certificate's dates are not checked, so a sender stays admitted after its certificate expires until its fingerprint is removed."
+            "what": "Fingerprints of the senders' own certificates, whoever issued them, as `sha-256:AB:CD:…` or `sha-1:…`. If any are set, every sender must present a certificate. An expired certificate is refused."
           },
           {
             "name": "senderNames",
             "type": "list of strings",
             "absent": "none",
             "examples": [["*.example.com", "syslog-1.example.org"]],
-            "what": "Of the senders whose certificate chains to `trustedAuthorities`, only those issued to one of these hosts: by the certificate's DNS names, or its common name where it has none. `*.example.com` stands for any one host in example.com. Needs `trustedAuthorities`."
+            "what": "Admits only senders whose certificate is issued to one of these hosts, by its DNS names, or its common name where it has none. `*.example.com` stands for any one host in example.com. Needs `trustedAuthorities` or `senderFingerprints`."
           },
           {
             "name": "maxRequestBytes",

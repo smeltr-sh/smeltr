@@ -1,4 +1,4 @@
-//! Bringing a branch current with `main`: git's tree merge, with each section file git could not merge merged by
+//! Bringing a branch current with `main`: git's tree merge, with each section file both sides changed merged by
 //! object (`config_file::merge_section`). What neither can settle is a conflict the author chooses a side for.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -123,33 +123,16 @@ pub fn bring_current(
         .unwrap_or_default();
     let mut found = Found::default();
     let mut conflicted: BTreeSet<String> = conflicted_paths(&merged.tree_merge).into_iter().collect();
+    // Git merges lines, so it can put one side's edit into another object, step or field and call the merge clean. Its
+    // text merge of a section, pipeline or schema file is not used.
+    conflicted.extend(
+        text_merged(&merged.tree_merge)
+            .into_iter()
+            .filter(|p| config_file::is_section_file(p) || config_file::is_object_file(p)),
+    );
     let trees = Trees::of(&repo, work, main)?;
 
-    // A section file git merged as text stands only where it kept what each side did to every object. Otherwise it
-    // is merged like one git could not merge. Without one base there is nothing to check it against. A pipeline or a
-    // schema git merged as text is the author's choice: git can put one side's edit into the other side's copy of a
-    // step or field it changed, and nothing checks its steps or fields by object.
-    for (file, blob) in text_merged(&merged.tree_merge) {
-        if config_file::is_object_file(&file) {
-            conflicted.insert(file);
-            continue;
-        }
-        if !config_file::is_section_file(&file) {
-            continue;
-        }
-        let kept = match (trees.base, trees.bytes(&repo, &file)?) {
-            (Some(_), [Some(b), Some(m), Some(w)]) => {
-                let text = repo.find_blob(blob).map_err(|e| failed(e.to_string()))?;
-                config_file::text_merge_keeps_each_side(&b, &m, &w, &text.data)
-            }
-            _ => false,
-        };
-        if !kept {
-            conflicted.insert(file);
-        }
-    }
-
-    // A section file git could not merge is merged by object, so two edits to different objects of it both stand.
+    // A section file both sides changed is merged by object, so two edits to different objects of it both stand.
     // Only against one base: criss-crossed history has several, and an object both sides match against the wrong one
     // would be taken silently -- so there the file is the author's choice.
     if trees.base.is_some() {
@@ -289,16 +272,16 @@ pub fn bring_current(
     }))
 }
 
-/// The files both sides changed that git merged as text without a conflict, each with the blob it made.
-fn text_merged(merged: &gix::merge::tree::Outcome<'_>) -> Vec<(String, gix::ObjectId)> {
+/// The files both sides changed that git merged as text without a conflict.
+fn text_merged(merged: &gix::merge::tree::Outcome<'_>) -> Vec<String> {
     let unresolved = gix::merge::tree::TreatAsUnresolved::git();
     merged
         .conflicts
         .iter()
         .filter(|c| !c.is_unresolved(unresolved))
         .filter_map(|c| match &c.resolution {
-            Ok(gix::merge::tree::Resolution::OursModifiedTheirsModifiedThenBlobContentMerge { merged_blob }) => {
-                Some((c.ours.location().to_string(), merged_blob.merged_blob_id))
+            Ok(gix::merge::tree::Resolution::OursModifiedTheirsModifiedThenBlobContentMerge { .. }) => {
+                Some(c.ours.location().to_string())
             }
             _ => None,
         })
