@@ -356,6 +356,14 @@ and a delivery never waits on maintenance.
 The cost is that nothing else can use this memory while the worker maintains
 no table. A worker that is assigned no table never uses it.
 
+A worker that writes to a Delta table also keeps a reserve for table
+maintenance, because a table's checkpoint is due even when no destination
+maintains the table. The reserve is in the third bank, or in the egress queues'
+bank when there is no third. A busy destination therefore always leaves room for
+a checkpoint that fits in the reserve. A larger checkpoint borrows the rest.
+Maintenance works on one table at a time, so one reserve serves every table. The
+cost is that no destination can use the reserve while no checkpoint is written.
+
 ### How a worker divides its memory
 
 The columnar budget takes half of what is left after the reserves, up to a

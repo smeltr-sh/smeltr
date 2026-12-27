@@ -6426,7 +6426,7 @@ dependencies = [
 [[package]]
 name = "rdkafka-sys"
 version = "4.11.1+2.16.0"
-source = "git+https://github.com/smeltr-sh/rust-rdkafka?rev=0ecc879462ff44793c78c61e3107bd40d77dcce0#0ecc879462ff44793c78c61e3107bd40d77dcce0"
+source = "git+https://github.com/smeltr-sh/rust-rdkafka?rev=f77e178fa53fe415750ca4f9b7280198a8a39831#f77e178fa53fe415750ca4f9b7280198a8a39831"
 dependencies = [
  "cmake",
  "curl-sys",
