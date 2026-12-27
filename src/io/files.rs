@@ -535,9 +535,8 @@ pub(crate) struct ParquetEncoder {
 impl ParquetEncoder {
     /// Shapes the file by the rows it has, before it ends a row group, so that its codecs are counted.
     fn shape(&mut self) {
-        self.writer.opened();
         self.most_codec_bytes
-            .fetch_max(self.writer.codec_bytes(), Ordering::Relaxed);
+            .fetch_max(self.writer.shaped_codec_bytes(), Ordering::Relaxed);
     }
 }
 

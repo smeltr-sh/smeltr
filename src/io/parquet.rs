@@ -1728,6 +1728,16 @@ impl Opening {
 }
 
 impl Open {
+    /// Makes the column writers of a new row group.
+    fn start_row_group(&mut self) {
+        let at = self.writer.flushed_row_groups().len();
+        self.columns.resize_with(self.schema.fields().len(), Vec::new);
+        let writers = self.row_groups.create_column_writers(at).expect("a writable schema");
+        for (leaf, writer) in writers.into_iter().enumerate() {
+            self.columns[self.writer.schema_descr().get_column_root_idx(leaf)].push(writer);
+        }
+    }
+
     /// Writes `batches` to the row group in progress. This thread and `more` others each encode one column after
     /// another.
     fn write(&mut self, batches: impl IntoIterator<Item = RecordBatch>, more: usize) {
@@ -1739,12 +1749,7 @@ impl Open {
             return;
         }
         if self.columns.is_empty() {
-            let at = self.writer.flushed_row_groups().len();
-            self.columns.resize_with(self.schema.fields().len(), Vec::new);
-            let writers = self.row_groups.create_column_writers(at).expect("a writable schema");
-            for (leaf, writer) in writers.into_iter().enumerate() {
-                self.columns[self.writer.schema_descr().get_column_root_idx(leaf)].push(writer);
-            }
+            self.start_row_group();
         }
         let mut left: Vec<_> = self.schema.fields().iter().zip(&mut self.columns).enumerate().collect();
         if more > 0 {
@@ -1770,6 +1775,32 @@ impl Open {
             }
             encode();
         });
+    }
+
+    /// Writes `batches` as one row group. Each column is encoded and its dictionary freed before the next column starts,
+    /// so only one dictionary grows at a time.
+    fn write_row_group(&mut self, batches: Vec<RecordBatch>) {
+        if batches.is_empty() {
+            return;
+        }
+        self.start_row_group();
+        let mut group = self.writer.next_row_group().expect("writing to memory");
+        let mut batches: Vec<_> = (batches.into_iter())
+            .map(|batch| batch.columns().to_vec().into_iter())
+            .collect();
+        for (field, writers) in self.schema.fields().iter().zip(self.columns.drain(..)) {
+            let leaves: Vec<_> = (batches.iter_mut().filter_map(Iterator::next))
+                .map(|column| compute_leaves(field, &column).expect("a column of the writer's own schema"))
+                .collect();
+            for (leaf, mut writer) in writers.into_iter().enumerate() {
+                for batch in &leaves {
+                    writer.write(&batch[leaf]).expect("a column of the writer's own schema");
+                }
+                let chunk = writer.close().expect("writing to memory");
+                chunk.append_to_row_group(&mut group).expect("writing to memory");
+            }
+        }
+        group.close().expect("writing to memory");
     }
 
     /// Ends the row group in progress, if it has a row.
@@ -1811,6 +1842,12 @@ impl Open {
 
 /// The memory that a numeric column's dictionary uses from its first row (`parquet`'s `DEFAULT_DEDUP_CAPACITY`).
 const DICTIONARY_BYTES: usize = 72 << 10;
+
+/// The most memory that a dictionary uses for each different value.
+const DICTIONARY_ENTRY_BYTES: usize = 64;
+
+/// The fewest bytes that a value uses in a dictionary's page.
+const LEAST_VALUE_BYTES: usize = 4;
 
 /// The name of a thread that encodes a block of rows.
 const BLOCK_ENCODER: &str = "smeltr-block-encoder";
@@ -2076,8 +2113,13 @@ impl FileWriter {
         self.held_bytes = 0;
         let held = std::mem::take(&mut self.held);
         match &self.sorter {
-            Some(sorter) => (sorter.sort(&held, |batch| open.write([batch], 0)))
-                .expect("columns of the types the sorter was made for"),
+            Some(sorter) => {
+                let mut sorted = Vec::new();
+                (sorter.sort(&held, |batch| sorted.push(shredded(batch, &open.shapes))))
+                    .expect("columns of the types the sorter was made for");
+                drop(held);
+                open.write_row_group(sorted);
+            }
             None => open.write(held, 0),
         }
         self.keep(open)
@@ -2113,13 +2155,32 @@ impl FileWriter {
         self.sketching.bytes() + self.spreading.as_ref().map_or(0, Spreading::bytes)
     }
 
-    /// The memory this file uses. A file that sorts its rows encodes them only when its row group ends. Until then, each
-    /// column's dictionary is counted at the size it starts with, and it can grow far past that.
+    /// All the memory this file uses. For a file that sorts its rows, it includes the most that sorting and encoding them
+    /// takes.
     pub(crate) fn memory_bytes(&self) -> usize {
-        let in_progress = self.in_progress_bytes();
-        // Rows stay in memory until their sorted copy is written.
-        let copy = if self.is_sorted() { in_progress } else { 0 };
-        in_progress - self.encoded.row_group + copy + self.encoded.memory + self.sketch_bytes()
+        self.in_progress_bytes() - self.encoded.row_group
+            + self.encoded.memory
+            + self.sketch_bytes()
+            + self.sorting_bytes()
+    }
+
+    /// The memory that sorting and encoding a file's rows takes on top of the rows: a sorted copy, each row's place, and
+    /// the dictionary of the column being encoded, counted as if all its values differ. The encoded bytes replace the
+    /// copy.
+    pub(crate) fn sorting_bytes(&self) -> usize {
+        if !self.is_sorted() {
+            return 0;
+        }
+        let rows = usize::try_from(self.rows).expect("rows in memory");
+        let entries = rows.min(self.opening.props.dictionary_page_size_limit() / LEAST_VALUE_BYTES);
+        self.in_progress_bytes() + rows * crate::io::sort::SORTED_ROW_BYTES + entries * DICTIONARY_ENTRY_BYTES
+    }
+
+    /// Chooses the file's columns from the rows it has. Returns what [`FileWriter::codec_bytes`] gives while rows are in
+    /// progress.
+    pub(crate) fn shaped_codec_bytes(&mut self) -> usize {
+        self.opened();
+        self.encoded.codecs + self.sketch_bytes()
     }
 
     /// The memory to plan for this file besides the bytes it encodes: what its codecs, bloom filters, dictionaries and
@@ -2138,7 +2199,7 @@ impl FileWriter {
         self.row_bytes = 0;
         let open = self.opened();
         // Only the file's magic is pending before the first row, and it goes out with the first row group.
-        if open.columns.is_empty() {
+        if open.columns.is_empty() && open.writer.flushed_row_groups().is_empty() {
             return Vec::new();
         }
         open.end_row_group();
@@ -5294,6 +5355,55 @@ pub(crate) mod tests {
         assert!(grown > COLUMNS * DICTIONARY_BYTES, "the dictionaries grew: {grown}");
         writer.take_row_group();
         assert_eq!(writer.memory_bytes(), least, "the next row group has its own");
+    }
+
+    #[test]
+    fn a_sorted_files_count_covers_the_memory_that_finishing_it_takes() {
+        use crate::core::buffer::allocated_bytes;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // Many columns, one column, and texts, every value of them different.
+        for (columns, rows, ty) in [
+            (100, 24_000, DataType::I64),
+            (1, 800_000, DataType::I64),
+            (10, 80_000, DataType::Str),
+        ] {
+            let names: Vec<String> = (0..columns).map(|c| format!("c{c}")).collect();
+            let fields: Vec<(&str, DataType)> = names.iter().map(|name| (name.as_str(), ty.clone())).collect();
+            let schema = (Schema::new(&st(&fields, false)).unwrap())
+                .with_sorted(&crate::io::sort::tests::ascending(1, &["c0"]))
+                .unwrap();
+            let file = file_schema(&schema);
+            let mut writer = FileWriter::open(&schema, &Compression::Snappy.into());
+            let mut rng = crate::fuzz::Rng::seeded(1);
+            for _ in 0..rows / 8_000 {
+                let mut column = |field: &FieldRef| {
+                    let values: arrow_array::Int64Array = (0..8_000).map(|_| Some(rng.next_u64() as i64)).collect();
+                    arrow_cast::cast(&values, field.data_type()).unwrap()
+                };
+                let batch = file.fields().iter().map(&mut column).collect();
+                writer.write_batch(RecordBatch::try_new(file.clone(), batch).unwrap());
+            }
+            let (held, counted) = (writer.held_bytes, writer.memory_bytes());
+            let (before, done) = (allocated_bytes(), AtomicBool::new(false));
+            let peak = std::thread::scope(|threads| {
+                let watching = threads.spawn(|| {
+                    let mut peak = 0;
+                    while !done.load(Ordering::Relaxed) {
+                        peak = peak.max(allocated_bytes());
+                        std::thread::yield_now();
+                    }
+                    peak
+                });
+                writer.finish();
+                done.store(true, Ordering::Relaxed);
+                watching.join().unwrap()
+            });
+            let used = held + peak.saturating_sub(before);
+            assert!(
+                (used..2 * used).contains(&counted),
+                "{columns} columns: counted {counted}, used {used}"
+            );
+        }
     }
 
     #[test]

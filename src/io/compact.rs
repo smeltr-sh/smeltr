@@ -1370,8 +1370,13 @@ impl OpenFile<ParquetEncoder> {
         let writer = &mut self.encoder.writer;
         writer.check_shreds(&batch)?;
         writer.write_beside(batch, threads);
-        let full =
-            writer.is_full(|writer| writer.row_group_room() == 0 || writer.in_progress_bytes() >= most_in_progress);
+        let full = writer.is_full(|writer| {
+            let in_progress = writer.in_progress_bytes();
+            // A sorted file gets twice `most_in_progress`, for its rows and their copy. Whatever else sorting them takes
+            // comes out of that.
+            let sorting = (in_progress + writer.sorting_bytes()) / 2;
+            writer.row_group_room() == 0 || in_progress.max(sorting) >= most_in_progress
+        });
         if full && !writer.is_sorted() {
             files::upload_taken(self)?;
         }
@@ -3877,6 +3882,41 @@ mod tests {
         assert!(row_groups[0] > 1 && ended_early);
         // Enough for the last input and the file.
         assert!(!rewritten_with(256, &[10_000, 20_000], false, TARGET).1);
+    }
+
+    #[test]
+    fn a_narrow_table_is_sorted_into_files_that_its_memory_can_sort() {
+        const ROWS: usize = 1_000_000;
+        let objects = Objects {
+            memory: crate::memory_bank::MemoryBank::new(32 << 20).open(0),
+            ..objects()
+        };
+        let schema = Arc::new(ArrowSchema::new(vec![longs("c0")]));
+        let mut rng = crate::fuzz::Rng::seeded(1);
+        let values: Int64Array = (0..ROWS).map(|_| Some(rng.next_u64() as i64)).collect();
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(values)]).unwrap();
+        let input = put(&objects, "t/0.parquet", &batch);
+        let rewrite = Rewrite {
+            objects: &objects,
+            beside: &input.path,
+            schema: &schema,
+            by: &By::Name {
+                initial: HashMap::new(),
+            },
+            order: &crate::io::sort::tests::ascending(1, &["c0"]),
+            in_order: false,
+            run: &Run::new(TARGET, u64::MAX, Day::default()),
+            parts_in_flight: 4,
+            subject: "lake",
+        };
+        let options = crate::io::settings::Compression::Snappy.into();
+        let writer = || FileWriter::of_table(schema.clone(), &options, &[], None, table::ROW_GROUPS);
+        let written = rewrite.write(all(std::slice::from_ref(&input)), writer, Ok).unwrap();
+        assert!(written.files.len() > 1);
+        assert_eq!(
+            written.files.iter().map(|file| file.record_count).sum::<u64>(),
+            ROWS as u64
+        );
     }
 
     #[test]
