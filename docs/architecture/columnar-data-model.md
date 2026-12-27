@@ -125,7 +125,7 @@ When no row of the batch takes a side of a guard, neither of these is computed:
 
 Two things skip a masked row:
 
-- Row barriers run row at a time.
+- A loop runs only the rows its guard takes.
 - A parser that walks rows itself may leave a masked row untouched: the blend
   that follows never reads the parsed value on a masked row.
 
