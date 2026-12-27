@@ -8,6 +8,12 @@ A thread does its own work, in order. Threads already run side by side; agents w
 `target/`, queue on its lock and rebuild smeltr for each other. Use an agent only for work that builds nothing:
 reading, searching, reviewing a diff.
 
+## Judging a problem
+
+Judge every problem on two scales: how likely it is to occur, and how bad it is when it does. When it almost never
+occurs and is only mildly inconvenient when it does, do not make the code more complex to avoid it. Look only for a
+solution that simplifies the code and architecture and so avoids the whole class of bug.
+
 ## Scoping a change
 
 `docs/smeltr-design.md` tells what must be true. It carries no status. `docs/status.md` tells what is built. `src/` is the truth about what is.
