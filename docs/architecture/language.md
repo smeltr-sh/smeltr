@@ -667,13 +667,17 @@ error; a conversion to a closed type closes it.
 them: each field that has a value, then, if `o` is open, any unclaimed key with
 a value not named by a field. `entries(o)` pairs each key with its value, as
 `{key, value}`, so the values meet as one type, a variant where `o` is open.
-`fromEntries(pairs)` is an open object with no fields, holding each pair, a
-later key winning. `omit(o, k, ...)` is `o` without those paths: a literal key
-drops its field, and a key only the record knows nulls the field it names
-there, at any depth. `declared(o)` is `o`'s fields as a closed object, and
-`undeclared(o)` its unclaimed fields as an open one, so together they are `o`;
-`undeclared` of a closed object is a compile error. Each is also a method:
-`o.keys()`.
+`entries(o, true)` instead lists each value at any depth that is neither an
+object nor an array. Each value is a variant. Its key is its path from `o`,
+with an array's item named by its position: `peers[0].addr`. Nulls and empty
+objects and arrays are left out. The flag is a literal, because it decides the
+type of the values. `fromEntries(pairs)` is an open object with no fields,
+holding each pair, a later key winning. `omit(o, k, ...)` is `o` without those
+paths: a literal key drops its field, and a key only the record knows nulls the
+field it names there, at any depth. `declared(o)` is `o`'s fields as a closed
+object, and `undeclared(o)` its unclaimed fields as an open one, so together
+they are `o`; `undeclared` of a closed object is a compile error. Each is also
+a method: `o.keys()`.
 
 ## Rename
 
