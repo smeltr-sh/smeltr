@@ -1617,6 +1617,40 @@ test('A1: a source with no route is routed from the map, its pipeline made from 
   expect(made.steps[0].declared ?? []).toEqual([]);
 });
 
+test('a backlog says that it is growing only while the leader warns of it', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await api.put(`/api/areas/default/pipelines/keep${ON}`, { id: 'keep', name: 'keep', steps: [] });
+  await api.put(`/api/areas/default/sources-and-routes${ON}`, {
+    sources: [{ id: 'orders', type: 'kafka', brokers: '127.0.0.1:9', topics: ['t'], groupId: 'g' }],
+    routes: [{ id: 'r', source: 'orders', pipeline: 'keep', deliver: [] }],
+  });
+  const warnings: object[] = [];
+  await admin.route('**/api/map/measurements*', async (route) => {
+    const answer = await (await route.fetch()).json();
+    answer.nodes = [{ group: 'default', kind: 'source', id: 'orders', lag: 1200, warnings }];
+    await route.fulfill({ json: answer });
+  });
+  await goto(admin, leader, '#/map?group=default&kind=source&id=orders&panel=backlog');
+  const panel = admin.getByRole('complementary', { name: 'orders' });
+  await expect(panel.getByText('1,200 records')).toBeVisible();
+  await expect(panel.getByText('growing')).toHaveCount(0);
+
+  warnings.push({
+    condition: 'lagClimbing',
+    severity: 'warning',
+    subjectKind: 'source',
+    subjectId: 'orders',
+    group: 'default',
+    sinceMillis: null,
+    message: 'the lag climbs',
+  });
+  await admin.reload();
+  await expect(panel.getByText('growing', { exact: true })).toBeVisible();
+});
+
 // A1, records from a chosen point rather than only what arrives now.
 test('A1: a capture of a Kafka source starts where it is asked to', async ({
   admin,
