@@ -608,7 +608,7 @@ fn tree_of(repo_path: &Path, commit: &str) -> Result<String, GitError> {
 
 /// Whether `commit` is reachable from `rev`. A commit with no ancestry in common is not, which is the same answer
 /// `merge-base --is-ancestor` gives by failing.
-pub(crate) fn is_ancestor(repo_path: &Path, commit: &str, rev: &str) -> Result<bool, GitError> {
+fn is_ancestor(repo_path: &Path, commit: &str, rev: &str) -> Result<bool, GitError> {
     let repo = open(repo_path)?;
     let commit = resolve(&repo, commit)?;
     let rev = resolve(&repo, rev)?;

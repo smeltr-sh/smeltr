@@ -1259,7 +1259,9 @@ fn seen_history(
     let main = git::main_head(repo).unwrap_or_default();
     let (head, last) = match cursor.map(|cursor| cursor.split_once('-')) {
         None => (main.as_str(), None),
-        Some(Some((head, last))) if git::is_ancestor(repo, head, git::MAIN_BRANCH)? => (head, Some(last)),
+        Some(Some((head, last))) if git::reachable_from(repo, head, git::MAIN_BRANCH).unwrap_or(false) => {
+            (head, Some(last))
+        }
         Some(_) => {
             return Err(git::no_such_page());
         }
@@ -2090,25 +2092,25 @@ mod tests {
             );
             String::from_utf8(out.stdout).unwrap().trim().to_string()
         };
-        let commit = |time, parents: &[&str]| {
-            let mut args = vec!["commit-tree", "main^{tree}", "-m", "host"];
+        let commit = |time, message, parents: &[&str]| {
+            let mut args = vec!["commit-tree", "main^{tree}", "-m", message];
             args.extend(parents.iter().flat_map(|parent| ["-p", parent]));
             git(time, &args)
         };
         // The second and third share a time, and the fourth is older than its parent.
-        let mut line = vec![commit(5_000, &[])];
+        let mut line = vec![commit(5_000, "line", &[])];
         for time in [6_000, 6_000, 1_000, 7_000, 7_000] {
             let parent = line.last().unwrap().clone();
-            line.push(commit(time, &[&parent]));
+            line.push(commit(time, "line", &[&parent]));
         }
         let newest_first: Vec<String> = line.iter().rev().cloned().collect();
         for fork in 0..line.len() {
             for read in 1..line.len() {
                 git(0, &["update-ref", "refs/heads/main", line.last().unwrap()]);
                 let (first, next) = seen_history(&repo, &Access::Administrator, None, read).unwrap();
-                let side = commit(7_000, &[&line[fork]]);
+                let side = commit(7_000, "side", &[&line[fork]]);
                 // The side first, as a pull merges `main` into the branch it is on.
-                let merge = commit(8_000, &[&side, line.last().unwrap()]);
+                let merge = commit(8_000, "merge", &[&side, line.last().unwrap()]);
                 git(0, &["update-ref", "refs/heads/main", &merge]);
                 let mut all: Vec<String> = first.into_iter().map(|c| c.commit).collect();
                 all.extend(read_on(&repo, &Access::Administrator, next, 2).0);
@@ -2134,13 +2136,14 @@ mod tests {
             &format!("{main}-"),
             &format!("{main}-{work}"),
             &format!("{work}-{main}"),
+            &format!("0123456-{main}"),
+            // A revision git would resolve, which could say what is in a commit the caller does not see.
+            &format!("main-{main}"),
+            &format!(":/edit-{main}"),
+            &format!(":/nothing says this-{main}"),
         ] {
-            let refused = seen_history(&repo, &Access::Administrator, Some(cursor), 5);
-            assert_eq!(
-                status_of(refused.map_err(Refusal::from)),
-                StatusCode::NOT_FOUND,
-                "{cursor:?}"
-            );
+            let refused = seen_history(&repo, &Access::Administrator, Some(cursor), 5).unwrap_err();
+            assert_eq!(Refusal::from(refused), git::no_such_page().into(), "{cursor:?}");
         }
     }
 

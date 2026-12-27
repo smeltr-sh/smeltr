@@ -480,10 +480,14 @@ pub fn log_where(
     };
 
     let mut walk = repo.rev_walk([start]).all().map_err(|e| failed(e.to_string()))?;
-    if let Some(after) = after
-        && !walk.any(|info| info.is_ok_and(|info| info.id.to_string() == after))
-    {
-        return Err(no_such_page());
+    if let Some(after) = after {
+        let after = gix::ObjectId::from_hex(after.as_bytes()).map_err(|_| no_such_page())?;
+        loop {
+            let passed = walk.next().ok_or_else(no_such_page)?;
+            if passed.map_err(|e| failed(e.to_string()))?.id == after {
+                break;
+            }
+        }
     }
     let mut commits = Vec::new();
     for info in walk {
