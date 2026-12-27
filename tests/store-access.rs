@@ -466,6 +466,20 @@ pub fn authority_pem() -> &'static str {
     PEM.get_or_init(|| crate::certs::Authority::new("smeltr fuzz").pem)
 }
 
+/// Has `d` trust an authority of its own, or one certificate by its fingerprint.
+pub fn draw_trust(rng: &mut Rng, cov: &mut Reached, d: &mut Map<String, Value>) {
+    if rng.chance(2) {
+        cov.reach("tls.trustedAuthorities");
+        d.insert("trustedAuthorities".into(), json!(authority_pem()));
+    } else {
+        cov.reach("tls.trustedFingerprints");
+        d.insert(
+            "trustedFingerprints".into(),
+            json!([format!("sha-256{}", ":AB".repeat(32))]),
+        );
+    }
+}
+
 /// The certificate a Roles Anywhere sign-in names.
 const ROLES_ANYWHERE_CERTIFICATE: &str = "worker-1";
 

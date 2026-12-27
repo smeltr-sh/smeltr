@@ -29,7 +29,9 @@ use smeltr::io::settings::{DestinationKind, EntraSignIn, LogAnalyticsDestination
 use smeltr::io::{Destination, IoError, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
 
-use crate::harness::destination::{self, AUTHORITIES, Broken, Pki, Reached, connector_secrets, unknown_key_taken};
+use crate::harness::destination::{
+    self, Broken, ClientTls, Pki, Reached, connector_secrets, set_tls, unknown_key_taken,
+};
 use crate::harness::fuzz::Rng;
 use crate::harness::http::{self, Answer, Answers, Id, Seen, Sent, Service, fnv, gunzip, json_array_rows};
 use crate::live;
@@ -76,6 +78,7 @@ const OPTIONS: &[&str] = &[
     "secret.workerLocal",
     "secret.workerLocalUnset",
     "tls.trustedAuthorities",
+    "tls.trustedFingerprints",
     "inFlight",
     "maxRequestBytes",
     "stallAfterSecs",
@@ -127,7 +130,7 @@ enum Target<'a> {
 /// One drawn destination.
 struct Draw {
     destination: Map<String, Value>,
-    /// Whether the destination trusts the service's authority.
+    /// Whether the destination trusts the service's authority, or its certificate by fingerprint.
     tls: bool,
     /// The setting broken, if one was: the field the save must refuse it on.
     broken: Option<&'static str>,
@@ -156,7 +159,8 @@ fn draw(rng: &mut Rng, cov: &mut Reached, target: Target, stored: &mut String) -
     let https = !live && rng.chance(4);
     if https {
         cov.reach("tls.trustedAuthorities");
-        d.insert("trustedAuthorities".into(), json!(AUTHORITIES));
+        set_tls(&mut d, ClientTls::Trusts);
+        destination::draw_fingerprint(rng, cov, &mut d);
     }
     let (endpoint, rule, stream) = match target {
         Target::Live(s) => (s.endpoint.clone(), s.rule_id.clone(), s.stream.clone()),
@@ -392,9 +396,7 @@ fn bundle(draw: &Draw) -> Value {
         "pipelines": [{"id": "p", "name": "p", "steps": []}],
         "routes": [{"id": "r", "source": "s", "pipeline": "p", "deliver": [{"to": ["logAnalytics"]}]}],
     });
-    if let Some(authorities) = b["destinations"][0].get_mut("trustedAuthorities") {
-        *authorities = json!(pki().authority.pem);
-    }
+    destination::put_trust(&mut b["destinations"][0], pki());
     b
 }
 

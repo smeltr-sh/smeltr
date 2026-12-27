@@ -44,7 +44,7 @@ use crate::live;
 use crate::store_access::{
     self, ACCESS_OPTIONS, AZURE_SAS, Broken, Compare, Reached, SFTP_HOST_KEY, SFTP_PASSWORD, Store, Target,
     UNSET_VARIABLE, access_breaks, address, authority_pem, break_access, compare_azure, compare_credentials,
-    compare_gcs, compare_s3, compare_sftp, connector_secrets, draw_access, held, refusals, text, uint,
+    compare_gcs, compare_s3, compare_sftp, connector_secrets, draw_access, draw_trust, held, refusals, text, uint,
 };
 
 const SEEDS: u64 = 1000;
@@ -103,7 +103,7 @@ struct Draw {
     kind: Kind,
     /// The source's object in the bundle.
     source: Map<String, Value>,
-    /// Whether the source trusts an authority of its own.
+    /// Whether the source trusts an authority of its own, or a certificate by its fingerprint.
     tls: bool,
     /// The setting broken, if one was. `Some(None)` is a break the save refuses on no one field of it.
     broken: Option<Option<&'static str>>,
@@ -119,7 +119,8 @@ const OPTIONS: &[&str] = &[
     "kind.azureBlobList",
     "kind.azureBlobQueue",
     "kind.sftp",
-    "tls",
+    "tls.trustedAuthorities",
+    "tls.trustedFingerprints",
     "encoding",
     "framing.lines",
     "framing.object",
@@ -326,8 +327,7 @@ fn draw(rng: &mut Rng, cov: &mut Reached, target: Target, only: Option<Kind>) ->
     // TLS settings are the client's, so only a source reached over https takes them.
     let tls = kind != Kind::Sftp && !target.live() && all_https(&d) && rng.chance(4);
     if tls {
-        cov.reach("tls");
-        d.insert("trustedAuthorities".into(), json!(authority_pem()));
+        draw_trust(rng, cov, &mut d);
     }
     let mut draw = Draw {
         kind,
