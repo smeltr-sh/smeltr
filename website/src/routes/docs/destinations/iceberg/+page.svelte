@@ -438,10 +438,7 @@
     </li>
     <li>
       With two or more sort columns, keep <code>maintainTable</code> on, so that a query that filters
-      on any one of them can skip files. Smeltr's first compaction that reads at least 1,000 rows finds
-      how the values in the sort columns are spread. Files written after that keep rows with close values
-      in every sort column together, along a Hilbert curve. Until then, each file is sorted by the first
-      column, then by the next.
+      on any one of them can skip files.
     </li>
     <li>
       Do not sort a table by a column that partitions it without a transform. For example, do not
