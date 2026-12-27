@@ -91,8 +91,7 @@ its name is its key there: after `http.x = 1`, a parse that finds
 The encoder walks the name tree. At each object it writes the fields, then the
 unclaimed fields' keys that no field claims, as they arrived. So a name a step
 writes claims the record's key of that name on every row, and the key stays
-claimed after a rename takes the name away. A key a step reads is a declared
-field.
+claimed after a rename takes the name away.
 
 ## What a step may be
 
