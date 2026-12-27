@@ -185,6 +185,10 @@ pub struct Preview {
     /// destinations, so the caller decides which columns to warn of.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sort_columns: Vec<(String, String, Option<String>)>,
+    /// Each description the pipeline gives a field in `__destination.columnDescriptions`: the id of the step that gives
+    /// it, the field's path and the text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub column_descriptions: Vec<(String, String, String)>,
     /// How many of `warnings` are where the rows break the schemas the pipeline produces.
     #[serde(skip_serializing_if = "is_zero")]
     pub schema_findings: u32,
@@ -853,6 +857,7 @@ pub fn run_preview(
             }),
             warnings,
             sort_columns: sort_columns(&plan),
+            column_descriptions: column_descriptions(&plan),
             schema_findings: found.len() as u32,
             fixes,
             missing,
@@ -1022,6 +1027,7 @@ pub fn run_preview(
         parsed_fields: parsed_fields(&plan),
         warnings,
         sort_columns: sort_columns(&plan),
+        column_descriptions: column_descriptions(&plan),
         schema_findings: found.len() as u32,
         fixes,
         missing,
@@ -1159,6 +1165,13 @@ fn schema_warnings(
         })
         .collect();
     (warned, fixes, crate::schema::missing(produces, &findings))
+}
+
+/// Each description `plan` gives a field: the step's id, the field's path and the text.
+fn column_descriptions(plan: &Plan) -> Vec<(String, String, String)> {
+    (plan.column_descriptions.iter())
+        .filter_map(|(path, (step, text))| Some((plan.step_ids.get(*step)?.clone(), path.clone(), text.clone())))
+        .collect()
 }
 
 /// Each column that a step of `plan` names in `__destination.sortOrder`: the step's id, the column, and its type where

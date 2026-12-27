@@ -1,0 +1,61 @@
+import { expect, test } from 'vitest';
+import type { PreviewResult } from './api';
+import { describeColumn, describedBy } from './columnDescriptions';
+import type { Step } from './pipeline';
+
+const target = (path: string) => `__destination.columnDescriptions.${path}`;
+
+function evalStep(id: string, given: Record<string, string>, disabled = false): Step {
+  const assignments = Object.entries(given).map(([path, text]) => ({
+    target: target(path),
+    expr: JSON.stringify(text),
+  }));
+  return { type: 'eval', id, filter: '', disabled, assignments };
+}
+
+const assigned = (steps: Step[]) =>
+  steps.map((s) => (s.type === 'eval' ? s.assignments.map((a) => `${a.target} = ${a.expr}`) : []));
+
+test('only a description that an eval step assigns by itself can be changed in the menu', () => {
+  const steps: Step[] = [
+    evalStep('own', { a: 'of a' }),
+    { type: 'eval', id: 'whole', filter: '', disabled: false, assignments: [] },
+    { type: 'code', id: 'code', filter: '', disabled: false, body: '' },
+  ];
+  const column_descriptions = [
+    ['own', 'a', 'of a'],
+    ['whole', 'b', 'of b'],
+    ['code', 'c', 'of c'],
+  ];
+  const found = describedBy(steps, { ok: true, column_descriptions } as unknown as PreviewResult);
+  expect([...found].map(([path, d]) => [path, d.text, d.step, d.own])).toEqual([
+    ['a', 'of a', 'own', true],
+    ['b', 'of b', 'whole', false],
+    ['c', 'of c', 'code', false],
+  ]);
+  expect(describedBy(steps, null).size).toBe(0);
+});
+
+test('a new description goes in the last step that describes a field, or in a new one', () => {
+  const steps: Step[] = [];
+  describeColumn(steps, 'user.name', 'Who "signed" in');
+  expect(assigned(steps)).toEqual([[`${target('user.name')} = "Who \\"signed\\" in"`]]);
+  describeColumn(steps, 'risk', 'Risk');
+  expect(assigned(steps)).toEqual([
+    [`${target('user.name')} = "Who \\"signed\\" in"`, `${target('risk')} = "Risk"`],
+  ]);
+  // A disabled step describes nothing.
+  const off = [evalStep('off', { a: 'x' }, true)];
+  describeColumn(off, 'b', 'of b');
+  expect(off).toHaveLength(2);
+});
+
+test('a description is changed where it is, and an empty one is taken away with a step left empty', () => {
+  const steps = [evalStep('one', { a: 'of a', b: 'of b' }), evalStep('two', { c: 'of c' })];
+  describeColumn(steps, 'a', 'changed', 'one');
+  expect(assigned(steps)[0][0]).toBe(`${target('a')} = "changed"`);
+  describeColumn(steps, 'a', '', 'one');
+  describeColumn(steps, 'c', '', 'two');
+  describeColumn(steps, 'd', '');
+  expect(assigned(steps)).toEqual([[`${target('b')} = "of b"`]]);
+});

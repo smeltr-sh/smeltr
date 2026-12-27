@@ -105,6 +105,9 @@ pub(crate) const DOC_ID: &str = "__destination.id";
 /// The `__destination` field a pipeline sets to give a row's table its comment.
 pub(crate) const TABLE_DESCRIPTION: &str = "__destination.tableDescription";
 
+/// The `__destination` object a pipeline sets to give its table's columns their comments: a key for each field.
+pub(crate) const COLUMN_DESCRIPTIONS: &str = "__destination.columnDescriptions";
+
 /// The `__source` fields that read a record's topic, each under the name its kind gives it.
 pub(crate) const TOPIC_FIELDS: [&str; 4] = ["__source.topic", "__source.url", "__source.remote", "__source.database"];
 

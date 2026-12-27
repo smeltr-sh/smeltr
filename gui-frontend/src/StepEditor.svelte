@@ -1856,13 +1856,13 @@
   }
 
   /* An assignment's target is almost always shorter than its expression, so
-     it stops growing at 220px of a wide row and the expression (flex: 1 via
+     it stops growing at 26rem of a wide row and the expression (flex: 1 via
      ValidatedField's .field-wrap) takes the rest. A narrow row splits evenly:
-     a 220px basis would leave the expression nothing. */
+     a 26rem basis would leave the expression nothing. */
   .row-pair .target-field {
     display: flex;
     flex: 1 1 0;
-    max-width: 220px;
+    max-width: 26rem;
     min-width: 0;
   }
 

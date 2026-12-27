@@ -8,6 +8,7 @@
 <script module lang="ts">
   import type { NumberedStep, Step } from './pipeline';
   import type { Difference } from './api';
+  import type { Describing } from './columnDescriptions';
 
   /** One row: a record on either side of what was done to it. */
   export type GridRow = {
@@ -118,6 +119,7 @@
     touched,
     onjump,
     onassign,
+    describing,
     leads = [],
     test,
     bar,
@@ -148,6 +150,8 @@
     onjump?: (step: Step) => void;
     /** Writes a field in an eval step; absent where there is none to write it in. */
     onassign?: (path: string) => void;
+    /** What describes the pipeline's fields; absent where the records are no pipeline's. */
+    describing?: Describing;
     /** Columns ahead of the fields. */
     leads?: LeadColumn[];
     test?: TestOnScreen;
@@ -693,6 +697,7 @@
     onshow={showFields}
     ondefault={() => chosenFields.clear()}
     {onassign}
+    {describing}
     onhas={(path) => {
       showFields([path], true);
       addChip({ kind: 'has', path });

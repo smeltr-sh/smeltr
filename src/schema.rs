@@ -109,6 +109,26 @@ impl Field {
     }
 }
 
+impl Schema {
+    /// The descriptions a pipeline gives its own fields, by path. It requires nothing of the record.
+    pub(crate) fn of_descriptions<'d>(descriptions: impl Iterator<Item = (&'d String, &'d String)>) -> Schema {
+        let fields = descriptions.map(|(path, description)| Field {
+            path: path.clone(),
+            ty: DataType::Variant,
+            requirement: Requirement::Optional,
+            description: description.clone(),
+            example: String::new(),
+            elasticsearch: None,
+        });
+        Schema {
+            id: String::new(),
+            title: String::new(),
+            description: String::new(),
+            fields: fields.collect(),
+        }
+    }
+}
+
 /// The schema `dto` declares. A path listed twice, a type that does not read, and a field under one that holds no
 /// object are refused.
 pub(crate) fn read(dto: &SchemaDto) -> Result<Schema, String> {

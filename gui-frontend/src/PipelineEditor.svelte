@@ -124,6 +124,7 @@
   import AddSampleDialog from './AddSampleDialog.svelte';
   import LockTestDialog from './LockTestDialog.svelte';
   import { heldCount, heldTable } from './capture';
+  import { describeColumn, describedBy } from './columnDescriptions';
   import RecordsPane, { type PauseRun } from './RecordsPane.svelte';
   import { RECOMPUTE_MS } from './FindBox.svelte';
   import SampleMenu from './SampleMenu.svelte';
@@ -1388,6 +1389,8 @@
     jumpToStepId = step.id;
   }
 
+  let descriptions = $derived(describedBy(steps, lastGoodResult));
+
   /** Adds a step that sets `target`, a list of columns, to `fields`. */
   function assignColumns(target: string, fields: string[]) {
     assignField(target, `[${fields.map((f) => JSON.stringify(f)).join(', ')}]`);
@@ -1786,6 +1789,13 @@
             : undefined}
           onjump={(step) => (jumpToStepId = step.id)}
           onassign={readOnly ? undefined : assignField}
+          describing={{
+            descriptions,
+            ondescribe: readOnly
+              ? undefined
+              : (path, text) => describeColumn(steps, path, text, descriptions.get(path)?.step),
+            onjump: (step) => (jumpToStepId = step),
+          }}
           preview={(steps, sample, filter) => fetchPreview(steps, sample, { filter })}
         >
           {#snippet head()}<InlineError message={proposing.error} />{/snippet}

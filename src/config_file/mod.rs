@@ -493,9 +493,13 @@ impl LoadedSystem {
                 continue; // `compile_topology` already reported this
             };
             let record = crate::plan::dictionary::record_type(plan, &route.on_exception.tag_field);
+            // The pipeline's own descriptions come first, so they win over those of the schemas it produces.
+            let own = (plan.column_descriptions.iter()).map(|(path, (_, text))| (path, text));
+            let mut schemas = vec![Arc::new(crate::schema::Schema::of_descriptions(own))];
+            schemas.extend_from_slice(self.produced_by(route.pipeline));
             let written = WrittenRecord {
                 record,
-                schemas: self.produced_by(route.pipeline).into(),
+                schemas: schemas.into(),
             };
             write(compiled.written_by(route), RecordOf::Route(r as u32), written);
         }
@@ -1662,10 +1666,12 @@ mod tests {
         )
     }
 
-    /// A table's columns take the descriptions in the schemas its route's pipeline produces, in the order it lists them.
+    /// A table's columns take the descriptions its route's pipeline gives, then those in the schemas it produces, in the
+    /// order it lists them.
     #[test]
     fn a_table_destinations_records_carry_the_schemas_of_their_pipeline() {
         let field = |description: &str| serde_json::json!({ "field": "a", "type": "str", "description": description });
+        let own = "$.a = \"1\"; __destination.columnDescriptions = { a: \"its own\" };";
         let json = serde_json::json!({
             "version": CURRENT_VERSION,
             "sources": [{"id": "s", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g"}],
@@ -1674,14 +1680,19 @@ mod tests {
             "destinations": [{"id": "lake", "type": "iceberg", "catalog": "http://c:8181", "namespace": "db", "table": "t"}],
             "pipelines": [
                 {"id": "p", "name": "p", "produces": ["y", "x"], "steps": [{"id": "e", "type": "code", "body": "$.a = \"1\";"}]},
-                {"id": "q", "name": "q", "steps": [{"id": "e", "type": "code", "body": "$.a = \"1\";"}]}],
-            "routes": [{"id": "r", "source": "s", "pipeline": "p", "deliver": [{"to": ["lake"]}]},
+                {"id": "q", "name": "q", "steps": [{"id": "e", "type": "code", "body": "$.a = \"1\";"}]},
+                {"id": "o", "name": "o", "produces": ["x"], "steps": [{"id": "e", "type": "code", "body": own}]}],
+            "routes": [{"id": "u", "source": "s", "pipeline": "o", "deliver": [{"to": ["lake"]}]},
+                       {"id": "r", "source": "s", "pipeline": "p", "deliver": [{"to": ["lake"]}]},
                        {"id": "t", "source": "s", "pipeline": "q", "deliver": [{"to": ["lake"]}]}],
         });
         let compiled = load_str(&json.to_string()).unwrap().compile_topology().unwrap();
         let records = compiled.records.values().next().expect("the one destination's");
         let of = |route| crate::io::table::comment(&records[&RecordOf::Route(route)].schemas, "a");
-        assert_eq!([of(0), of(1)], [Some("of y".into()), None]);
+        assert_eq!(
+            [of(0), of(1), of(2)],
+            [Some("its own".into()), Some("of y".into()), None]
+        );
     }
 
     const TIMED: &str = r#"$["@timestamp"] = now();"#;

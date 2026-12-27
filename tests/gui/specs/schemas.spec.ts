@@ -1390,6 +1390,81 @@ test("the Fields menu lists the produced schema's fields the rows lack, and assi
   await expect(admin.getByPlaceholder('target field').last()).toHaveValue('src_endpoint.ip');
 });
 
+test('the Fields menu describes a field, and shows what its schema and the other steps say', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  const field = (name: string, description: string) => ({ field: name, type: 'str', description });
+  await api.put(`${SHARED}/schemas${ON}`, [
+    { id: 'login', title: 'Login', fields: [field('user', 'Who signed in.')] },
+  ]);
+  await api.put(`${SHARED}/pipelines/described${ON}`, {
+    id: 'described',
+    name: 'Described',
+    produces: ['login'],
+    steps: [
+      {
+        type: 'code',
+        id: 'map',
+        disabled: false,
+        filter: 'true',
+        body: `$ = { user: _raw, risk_score: 7, campus: "North" };
+__destination.columnDescriptions.campus = "The campus of the sensor";`,
+      },
+    ],
+  });
+  await api.put(`${SHARED}/samples/described-sample${ON}`, {
+    id: 'described-sample',
+    name: 'described-sample',
+    ...pasted([{ _raw: 'ana' }]),
+  });
+  await goto(admin, leader, '#/build/pipelines/described/for/described-sample');
+  const menu = admin.getByRole('button', { name: 'Choose fields' });
+  await menu.click();
+  const described = (path: string) =>
+    admin.getByRole('textbox', { name: `description of ${path}` });
+  await expect(described('user')).toHaveAttribute('placeholder', 'Who signed in.');
+  await expect(described('campus')).toHaveCount(0);
+
+  await described('risk_score').fill('Risk from 0 to 100');
+  await admin.keyboard.press('Enter');
+  await described('user').fill('The "real" user');
+  await admin.keyboard.press('Enter');
+  const map = [
+    ['campus', 'The campus of the sensor'],
+    ['risk_score', 'Risk from 0 to 100'],
+    ['user', 'The "real" user'],
+  ];
+  await admin.screenshot({ path: 'results/schemas-field-descriptions.png' });
+  await admin.keyboard.press('Escape');
+  await expect(admin.getByPlaceholder('target field')).toHaveCount(0);
+  await saveAndWait(admin);
+  const assigned = async () => {
+    const saved = await api.get(`${SHARED}/pipelines/described${ON}`);
+    return saved.pipeline.steps.slice(1).map((s: { assignments: unknown }) => s.assignments);
+  };
+  const target = (path: string) => `__destination.columnDescriptions.${path}`;
+  expect(await assigned()).toEqual([
+    [
+      { target: target('risk_score'), expr: JSON.stringify(map[1][1]) },
+      { target: target('user'), expr: JSON.stringify(map[2][1]) },
+    ],
+  ]);
+
+  // Cleared, a field shows its schema's description again.
+  await menu.click();
+  await expect(described('user')).toHaveValue(map[2][1]);
+  await described('user').fill('');
+  await admin.keyboard.press('Enter');
+  await described('risk_score').fill('');
+  await admin.keyboard.press('Enter');
+  await admin.getByText('The campus of the sensor').locator('..').getByRole('button').click();
+  await expect(menu).toBeVisible();
+  await saveAndWait(admin);
+  expect(await assigned()).toEqual([]);
+});
+
 test('the Fields menu lists the first fifty fields, and a button under them lists the rest', async ({
   admin,
   leader,
