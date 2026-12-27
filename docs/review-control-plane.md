@@ -126,15 +126,14 @@ carrying the failure.
 If `main` has moved, the branch is brought current and its tests re-run
 before it can be deployed: merging is deploying, and a stale green
 result would put untested config in front of live data. A conflict
-belongs to the author, who wrote the content, rather than the reviewer,
-who may hold only `deployer` over it.
+belongs to the author, who wrote the content, rather than the reviewer.
 
 Approval merges to `main` as one commit and deletes the branch. There is
 no separate deploy step: approval moves `main` and the deployed pointer
-together, and the pointer is what workers pick up. An
-author may review and deploy their own change, and the history records
-when author and deployer are the same person, as it records a deploy over
-a failing test. Closing a change keeps the branch, so no work is lost.
+together, and the pointer is what workers pick up. An author may review
+and deploy their own change, and the history records when author and
+deployer are the same person. Closing a change keeps the branch, so no
+work is lost.
 
 A deploy squashes the branch away, so the commit it leaves carries both:
 the author in git's own author field, the deployer in a trailer. A deploy
@@ -149,12 +148,11 @@ audit table.
 (transform).
 
 Workers own sources and destinations. A capture is a worker tapping its own
-ingest and reporting what it caught to the leader, outbound only. The
-invitation rides in the heartbeat response, as the design doc's Control plane
-describes. The leader compiles the branch and runs the *transform* over those
-records in process, and the GUI shows output records, which route matched and
-where each record would have gone, and per-function metrics from the leader's
-own registry. A reviewer runs the same preview on a change.
+ingest and reporting what it caught to the leader, outbound only. The invitation
+rides in the heartbeat response, as the design doc's Control plane describes.
+The leader compiles the branch and runs the *transform* over those records in
+process, and the GUI shows output records, which route matched and where each
+record would have gone. A reviewer runs the same preview on a change.
 
 Two ways to get records. A tap on live ingest works for any source a
 worker is running. A read that does not advance the source is something a
@@ -167,18 +165,17 @@ session". The leader needs no source or destination credential.
 
 **Worse:** sampled production data reaches the control plane and sits in
 leader memory for the session: over TLS, never persisted, bounded by
-count and time, taking editor in the source's area, and said out loud
-in the enterprise story. Leader CPU goes to previews, bounded by sample
-size. A bounded sample can miss a rare record shape.
+count and time, and said out loud in the enterprise story. Leader CPU
+goes to previews, bounded by sample size. A bounded sample can miss a
+rare record shape.
 
 ## Identity and access: roles per area
 
 **Architecture:** control plane.
 
 The leader validates OIDC tokens itself for the enterprise, and runs
-with a local user or no auth at all on a laptop. Either way the access
-decision is the leader's. Nothing in the data plane learns a person
-exists.
+with a local user on a laptop. Either way the access decision is the
+leader's. Nothing in the data plane learns a person exists.
 
 An area is `shared` or one worker group. A person holds viewer, editor
 or deployer in each area they may see, from roles that map the
