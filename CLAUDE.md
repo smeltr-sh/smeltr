@@ -10,9 +10,12 @@ reading, searching, reviewing a diff.
 
 ## Judging a problem
 
-Judge every problem on two scales: how likely it is to occur, and how bad it is when it does. When it almost never
-occurs and is only mildly inconvenient when it does, do not make the code more complex to avoid it. Look only for a
-solution that simplifies the code and architecture and so avoids the whole class of bug.
+Judge every problem on two scales: how likely it is to occur, and how bad it is when it does.
+
+- Fix every problem that is likely to occur.
+- Fix every problem that has an immediate bad impact or is difficult to resolve once it occurs, however rare it is.
+- When a problem almost never occurs and is only mildly inconvenient when it does, do not make the code more complex to
+  avoid it. Look only for a solution that simplifies the code and architecture and so avoids the whole class of bug.
 
 ## Scoping a change
 
