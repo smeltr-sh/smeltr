@@ -3001,7 +3001,8 @@ async function deployReached(j: Journey) {
             t.supervising?.phase === 'running',
         );
       },
-      { timeout: 60_000 },
+      // As long as a rollback has: a stalled destination can take a whole graceful stop, then the hard stop.
+      { timeout: 150_000 },
     )
     .toBe(true);
 }
