@@ -200,15 +200,6 @@ An assigned worker that cannot reach the leader keeps reading, as every worker
 keeps running its deployment. So a partition between the two can leave two
 readers until it heals. That costs duplicates, never lost records.
 
-### Tables
-
-Every Delta table, and every table a destination maintains, is assigned the same
-way, by the destination and the table's location. Every worker writing it lists
-it while it has the table open, and only the assigned worker maintains it
-([destinations](destinations.md#table-maintenance)). A table's assignment
-carries no progress, and the leader forgets it once no worker it hears lists the
-table.
-
 ## The deployed pointer
 
 What workers fetch is a pointer to one commit of `main`'s history, not `main`
@@ -425,8 +416,7 @@ The [config plane](config-plane.md) defines what a commit holds; the control
 plane decides which commit runs where. The
 [secrets boundary](security.md#secrets-boundary) rides the authenticated worker
 channel. The heartbeat is [observability](observability.md)'s first consumer,
-and its answer carries the invitation to a [capture](captures.md). An assignment
-names the worker that maintains a [destination](destinations.md)'s table.
+and its answer carries the invitation to a [capture](captures.md).
 [Normal detection](normal-detection.md) judges what a source reads, and what it
 finds is a warning here. [Upgrades](upgrades.md) says which leader's deployments
 a worker takes. The leader keeps each person's conversations with their

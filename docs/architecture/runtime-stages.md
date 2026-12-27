@@ -354,7 +354,7 @@ table maintenance uses it. So maintenance never waits on a slow destination,
 and a delivery never waits on maintenance.
 
 The cost is that nothing else can use this memory while the worker maintains
-no table. A worker that is assigned no table never uses it.
+no table.
 
 A worker that writes to a Delta table also keeps a reserve for table
 maintenance, because a table's checkpoint is due even when no destination
@@ -386,7 +386,7 @@ An admin sets the weights in a worker's startup settings.
 - The memory still adds up to what the worker may use, so a part that gets
   more leaves less for the others.
 - Workers of one worker group can be given different weights, so the size of
-  a table's merges can change when another worker is assigned the table.
+  a table's merges can differ from one worker to another.
 
 ### What pacing does not cover
 

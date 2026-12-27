@@ -1,7 +1,7 @@
 //! The worker↔leader heartbeat (design doc, Control plane): the request a worker POSTs on its interval,
 //! the directive it gets back, and the blocking client that sends it. Every exchange is worker-initiated.
 
-use crate::core::time::millis;
+use crate::core::time::{at_millis, millis};
 
 use crate::core::time::DateTime;
 
@@ -175,7 +175,7 @@ impl LogDto {
     /// build does not know.
     pub(crate) fn into_event(self) -> Option<crate::logs::Event> {
         Some(crate::logs::Event {
-            timestamp: std::time::UNIX_EPOCH + std::time::Duration::from_millis(self.timestamp_ms.max(0) as u64),
+            timestamp: at_millis(self.timestamp_ms),
             level: crate::logs::level_for_label(&self.level)?,
             class: self.class.map(Into::into),
             r#type: self.r#type.into(),
@@ -552,10 +552,6 @@ pub struct HeartbeatRequest {
     /// be assigned. Empty from a worker running none, and from one older than this field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub single_worker: Vec<SourceKey>,
-    /// Every table this worker's deployment writes and may maintain, whether or not it is assigned it. The leader may
-    /// assign this worker any of them. Empty from a worker writing none, and from one older than this field.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tables: Vec<TableKey>,
     /// What each source assigned to this worker has delivered since the leader last acknowledged any, oldest first, up
     /// to `worker::report::PROGRESS_BYTES_PER_HEARTBEAT` bytes of JSON; the rest ride the next beat.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -590,62 +586,6 @@ pub(crate) const MAX_CURSOR: usize = 1024;
 pub struct SourceKey {
     pub(crate) source: String,
     pub(crate) place: String,
-}
-
-/// One table a destination writes, as its maintenance assignment names it: the destination and the table's location,
-/// so a destination pointed at another table has another assignment.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TableKey {
-    pub(crate) destination: String,
-    pub place: String,
-}
-
-/// What an assignment is for: a single-worker source to read, or a table to maintain. Kept in an assignment's key
-/// (`leader.db`, `assignments`), since a source and a destination may share an id.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) enum AssignmentKind {
-    Source,
-    Table,
-}
-
-impl AssignmentKind {
-    /// The kind as `leader.db` stores it.
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            AssignmentKind::Source => "source",
-            AssignmentKind::Table => "table",
-        }
-    }
-}
-
-/// One assignment of either kind: what the leader gives one worker of a group at a time.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) struct AssignmentKey {
-    pub(crate) kind: AssignmentKind,
-    /// The source's id, or the destination's.
-    pub(crate) name: String,
-    pub(crate) place: String,
-}
-
-impl From<&SourceKey> for AssignmentKey {
-    fn from(key: &SourceKey) -> AssignmentKey {
-        AssignmentKey {
-            kind: AssignmentKind::Source,
-            name: key.source.clone(),
-            place: key.place.clone(),
-        }
-    }
-}
-
-impl From<&TableKey> for AssignmentKey {
-    fn from(key: &TableKey) -> AssignmentKey {
-        AssignmentKey {
-            kind: AssignmentKind::Table,
-            name: key.destination.clone(),
-            place: key.place.clone(),
-        }
-    }
 }
 
 /// One item a source has read, by name, and the source's own record of the read: the version it read and how far.
@@ -960,10 +900,6 @@ pub struct HeartbeatResponse {
     /// worker stops reading. An absent key is the empty list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) assignments: Vec<Assignment>,
-    /// Every table assigned to this worker to maintain, whole on every answer. A table this leaves out is one this
-    /// worker stops maintaining. An absent key is the empty list.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) tables: Vec<TableKey>,
     /// The commit the deployed pointer names, so a worker that has already fetched it need not fetch again to learn
     /// it has not moved. A cue, not an order: what the worker runs is what its fetch returns. Absent before anything
     /// is deployed, and from a leader too old to say.
@@ -2654,7 +2590,6 @@ mod tests {
     fn a_heartbeat_request_serializes_to_the_wire_spelling() {
         let req = HeartbeatRequest {
             single_worker: Vec::new(),
-            tables: Vec::new(),
             progress: Vec::new(),
             streams: None,
             streams_window: None,
@@ -2713,7 +2648,6 @@ mod tests {
         // empty list is left off the wire. It is the same two-binary contract as everything else here.
         let carrying = HeartbeatRequest {
             single_worker: Vec::new(),
-            tables: Vec::new(),
             progress: Vec::new(),
             streams: None,
             streams_window: None,
@@ -2746,7 +2680,6 @@ mod tests {
         let resp = HeartbeatResponse {
             sender_fields: Vec::new(),
             assignments: Vec::new(),
-            tables: Vec::new(),
             deployed: None,
             authority: None,
             captures: Vec::new(),
@@ -3053,7 +2986,6 @@ mod tests {
         let response = HeartbeatResponse {
             sender_fields: Vec::new(),
             assignments: Vec::new(),
-            tables: Vec::new(),
             deployed: None,
             authority: None,
             captures: vec![Invited::Readable(Box::new(invitation))],
