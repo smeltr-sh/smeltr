@@ -4,8 +4,8 @@
 //! Every worker of a group runs the same bundle, so each lists the same single-worker sources on its heartbeat. On each
 //! beat the leader settles that worker's share: a source already assigned to it stays with it, one assigned to another
 //! live worker stays with that one, and a free one goes to whichever worker listing it has fewest assignments. Which
-//! worker is assigned what is kept in `leader.db` (`assignments`), so a restart keeps every assignment where it was. Who
-//! is live and what each lists is only in memory, rebuilt by the next round of beats.
+//! worker is assigned what is kept in `leader.db` (`assignments`), so a restart keeps every assignment where it was.
+//! Who is live and what each lists is only in memory, rebuilt by the next round of beats.
 //!
 //! An assigned worker is live while it has beaten, and listed the source, within the grace period, three heartbeat
 //! intervals. So a redeploy that runs nothing for less than the grace period keeps its assignments. Past that:
@@ -225,9 +225,9 @@ impl Assignments {
         workers.gone.insert(worker.to_string());
     }
 
-    /// Forgets the assignment and progress of every source the store keeps that is not in `read` and that no worker heard
-    /// within its grace period listed: nothing reads it, so nothing would resume from it. Returns what was forgotten, by
-    /// group.
+    /// Forgets the assignment and progress of every source the store keeps that is not in `read` and that no worker
+    /// heard within its grace period listed: nothing reads it, so nothing would resume from it. Returns what was
+    /// forgotten, by group.
     ///
     /// Nothing until the leader has been up for [`FORGET_AFTER_UP`], since a worker it has not heard from yet may still
     /// be reading. No beat records progress while it runs, so none is recorded for a source being forgotten. Blocking.

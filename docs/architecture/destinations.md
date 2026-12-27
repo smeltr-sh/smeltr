@@ -2,14 +2,14 @@
 
 A system of the [design document](../smeltr-design.md).
 
-A destination sends the delivery units it is handed
-([runtime stages](runtime-stages.md#destination)). A destination also does table
+A destination sends the delivery units it is handed ([runtime
+stages](runtime-stages.md#destination)). A destination also does table
 maintenance on each Delta table it writes and each Iceberg table it maintains.
 Every worker that writes the table takes part. One of them writes each
 checkpoint of a Delta table. Where the destination maintains the table, each
 maintainer compacts the files it wrote, in the table's sort order. One
-maintainer, the caretaker, also compacts the files at least a day old and removes
-orphan files.
+maintainer, the caretaker, also compacts the files at least a day old and
+removes orphan files.
 
 ```mermaid
 flowchart LR
@@ -66,8 +66,8 @@ A Delta table's files are read from its checkpoint, so a new lowest id is not
 seen until the table's next checkpoint. Until the table has a checkpoint, every
 worker is a caretaker.
 
-Maintenance has its own thread and its own
-[memory account](runtime-stages.md#queues-are-the-memory-budget). It runs while the
+Maintenance has its own thread and its own [memory
+account](runtime-stages.md#queues-are-the-memory-budget). It runs while the
 worker has the table open:
 
 - Within a minute of a commit that takes a multiple of ten, the worker shortens

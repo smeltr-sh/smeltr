@@ -507,8 +507,9 @@ pub(crate) const STEPS: &[&str] = &[
     // offers a secret only where it can work. Additive: an older build stores a value without it, which reads as
     // unknown.
     "ALTER TABLE secret_versions ADD COLUMN format TEXT;",
-    // 23 -- a source is assigned to a worker, and the names say so. The ledgers and their sizes stay in `ledgers.db`; the
-    // triggers that counted `source_ledger` go with that table. Breaking: an older build cannot read the renamed table.
+    // 23 -- a source is assigned to a worker, and the names say so. The ledgers and their sizes stay in `ledgers.db`;
+    // the triggers that counted `source_ledger` go with that table. Breaking: an older build cannot read the renamed
+    // table.
     "CREATE TABLE assignments (
          grp    TEXT NOT NULL,
          source TEXT NOT NULL,

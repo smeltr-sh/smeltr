@@ -1,7 +1,8 @@
 //! Compaction of a Delta table. Each worker takes the live files it merges (`io::writers`) from the table's newest
 //! checkpoint, and rewrites each group of a partition's files (`compact::rewrites`) without the rows their deletion
-//! vectors delete. A group becomes one file, or several when one file would pass twice the target file size. A row keeps
-//! its row id and commit version when the table tracks rows: the new file has them in the table's materialized columns.
+//! vectors delete. A group becomes one file, or several when one file would pass twice the target file size. A row
+//! keeps its row id and commit version when the table tracks rows: the new file has them in the table's materialized
+//! columns.
 //!
 //! In a table with a sort order (`sort`), files tagged with that order are merged, and any others are sorted, in groups
 //! of their own. A new file is tagged only when its rows came out in order, so a wrong tag on an input costs the new

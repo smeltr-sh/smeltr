@@ -751,7 +751,8 @@ fn live_a_table_trino_gave_a_sort_order_is_written_and_compacted_in_it() {
         held.retain(|(host, _)| host == "h3");
         assert_eq!(h3, held);
 
-        // A file Trino wrote stays apart until it is a day old or its snapshot expires. The destination's own are merged.
+        // A file Trino wrote stays apart until it is a day old or its snapshot expires. The destination's own are
+        // merged.
         query(&format!(
             "INSERT INTO {table} (host, n) VALUES ('h9', 1), ('h0', 2), ('h3', 3)"
         ));

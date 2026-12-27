@@ -38,9 +38,9 @@ pub(crate) struct Log {
     dir: String,
     /// The destination as its author named it, for the log's lines. The table's key until [`Log::named`].
     subject: String,
-    /// The versions whose commits make this worker's maintenance shorten the log ([`Log::commit`]). A version stays here
-    /// until the log is shortened. Every committer that this process has on the table shares them, because only the
-    /// newest one's copy runs maintenance.
+    /// The versions whose commits make this worker's maintenance shorten the log ([`Log::commit`]). A version stays
+    /// here until the log is shortened. Every committer that this process has on the table shares them, because only
+    /// the newest one's copy runs maintenance.
     pub(crate) to_shorten: Arc<Mutex<Vec<i64>>>,
 }
 

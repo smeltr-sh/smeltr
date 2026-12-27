@@ -528,8 +528,8 @@ pub(crate) struct Day {
 }
 
 impl Day {
-    /// Counts a file whose rows are ordered by `order` and whose footer says `footer`. Returns whether each batch of its
-    /// rows is still to be counted ([`Day::add`]), because its footer does not have their spread.
+    /// Counts a file whose rows are ordered by `order` and whose footer says `footer`. Returns whether each batch of
+    /// its rows is still to be counted ([`Day::add`]), because its footer does not have their spread.
     /// A file whose rewrite fails after this is counted again when it is tried again.
     pub(crate) fn count(&mut self, order: &SortOrder, footer: Option<Footer>) -> bool {
         if footer.as_ref().is_some_and(|footer| footer.counted) {
@@ -597,8 +597,8 @@ impl Day {
 #[derive(Serialize, Deserialize)]
 pub(super) struct Property {
     pub(super) ranges: Ranges,
-    /// How the rows that workers added on each of the table's newest days are spread, keyed by the day, counted from the
-    /// Unix epoch.
+    /// How the rows that workers added on each of the table's newest days are spread, keyed by the day, counted from
+    /// the Unix epoch.
     newest: BTreeMap<i64, Spread>,
 }
 
@@ -1019,8 +1019,8 @@ pub(crate) mod tests {
         DateTime::from_micros(day * MICROS_PER_DAY + MICROS_PER_DAY / 2)
     }
 
-    /// The property of a table sorted by `order` after a daily run that read one file of `rows`, when it was `stored`: a
-    /// day after its last.
+    /// The property of a table sorted by `order` after a daily run that read one file of `rows`, when it was `stored`:
+    /// a day after its last.
     fn after(stored: Option<&Property>, order: &SortOrder, rows: &RecordBatch) -> Property {
         let next = stored.map_or(0, |stored| stored.newest.last_key_value().unwrap().0 + 1);
         after_on(next, stored, order, rows)
@@ -1093,7 +1093,8 @@ pub(crate) mod tests {
             arrow_select::take::take_record_batch(&rows, &picked).unwrap()
         };
         let first = after(None, &order, &day(rng, 900, &|v| v));
-        // Whether each of several days in turn, of so much data and the `values` of the second column, changes the ranges.
+        // Whether each of several days in turn, of so much data and the `values` of the second column, changes the
+        // ranges.
         let mut changes = |days: &[(u64, &dyn Fn(i64) -> i64)]| {
             let mut property: Property = serde_json::from_str(&json(&first)).unwrap();
             let mut change = |(much, values): &(u64, &dyn Fn(i64) -> i64)| {

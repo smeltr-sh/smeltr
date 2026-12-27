@@ -1,6 +1,7 @@
-//! The version checksum files of a table's log (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#version-checksum-file).
-//! Each has the totals of the table's files at one version, so a reader can check what it reads from the log against
-//! them. The totals start from a checkpoint, and each later commit's adds and removes change them.
+//! The version checksum files of a table's log
+//! (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#version-checksum-file). Each has the totals of the
+//! table's files at one version, so a reader can check what it reads from the log against them. The totals start from a
+//! checkpoint, and each later commit's adds and removes change them.
 
 use arrow_array::Array;
 use arrow_array::cast::AsArray;
