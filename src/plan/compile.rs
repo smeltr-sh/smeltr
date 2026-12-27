@@ -2805,14 +2805,11 @@ impl Compiler<'_> {
     /// Bind `place` to what `r` fills it with. An unguarded copy outside a loop shares the slot.
     fn bind_resolved(&mut self, place: &Place, r: Resolved, here: Here) {
         let Here { guard, id } = here;
+        let held = self.syms.slot_of(place);
         let ir = match r {
             // A spread lays a name's own value back: nothing to write.
-            Resolved::Slot(s) if self.syms.slot_of(place) == Some(s) => return,
-            Resolved::Unclaimed(s, removed)
-                if self.syms.slot_of(place) == Some(s) && self.syms.removed(place.name()) == removed =>
-            {
-                return;
-            }
+            Resolved::Slot(s) if held == Some(s) => return,
+            Resolved::Unclaimed(s, removed) if held == Some(s) && self.syms.removed(place.name()) == removed => return,
             Resolved::Slot(s) if guard.is_none() && !self.in_loop() => {
                 self.syms.put_place(place, s);
                 let made = self.syms.origins.len();
@@ -2837,12 +2834,12 @@ impl Compiler<'_> {
             IrKind::Literal(Value::Null) => true,
             IrKind::Field(s) => self.syms.is_null(s),
             _ => false,
-        } && self.syms.slot_of(place).is_none_or(|s| self.syms.is_null(s));
+        } && held.is_none_or(|s| self.syms.is_null(s));
         // Under a guard the write is `guard ? value : prior`, an unbound prior being null.
         let ir = match guard {
             None => ir,
             Some(g) => {
-                let prior = match (place, self.syms.slot_of(place)) {
+                let prior = match (place, held) {
                     (Place::Unclaimed(name), Some(s)) => unclaimed_ir(s, self.syms.removed(name), ir.span),
                     (_, Some(s)) => Ir::new(self.syms.type_of(s).clone(), ir.span, IrKind::Field(s)),
                     (_, None) => Ir::new(DataType::Null, ir.span, IrKind::Literal(Value::Null)),
