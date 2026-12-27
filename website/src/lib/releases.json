@@ -180,15 +180,15 @@
           },
           {
             "text": "Receivers that admit senders by fingerprint: the receiver now refuses a sender whose certificate has expired. With `senderNames` set, it also refuses a sender whose certificate is issued to none of those names. Before you upgrade, check those senders' certificates. Renew the expired ones, and replace their fingerprints.",
-            "prs": [0]
+            "prs": [2103]
           },
           {
             "text": "Worker groups with workers on 1.5.0 or earlier: upgrade every worker before you save sources, destinations or routes on the upgraded leader. An older worker does not take a configuration that the upgraded leader saved. It keeps running the one it has.",
-            "prs": [0]
+            "prs": [2103]
           },
           {
             "text": "Scripts that send `senderFingerprints` to the leader's API: send `trustedFingerprints` instead. The upgrade renames the setting in the configurations you already have.",
-            "prs": [0]
+            "prs": [2103]
           }
         ]
       },
@@ -494,7 +494,7 @@
           },
           {
             "text": "A source or destination that connects over TLS can now trust a server by its own certificate, such as a self-signed one. Add the certificate's fingerprint to trusted fingerprints, or paste the certificate into trusted authorities. A receiver can trust a sender's own certificate the same ways. Kafka and MySQL connections still verify a server by trusted authorities alone.",
-            "prs": [0]
+            "prs": [2103]
           }
         ]
       },
