@@ -199,7 +199,7 @@ pub(crate) struct Relog(Option<Lasting>);
 struct Lasting {
     why: String,
     since: Instant,
-    /// The tries that failed since `why` was last logged.
+    /// The tries that failed since the last line.
     tries: u64,
     logged: Repeat,
 }
