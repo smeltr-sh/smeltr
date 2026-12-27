@@ -466,7 +466,7 @@
             "prs": [1702]
           },
           {
-            "text": "The Size a worker page in the docs now estimates how many workers you need, and how many cores and how much memory to give each one. Enter how much uncompressed data you get per day, and choose your average record size. The estimate has no extra room, so add some for busy times. It also shows the size you need if Smeltr maintains your Iceberg or Delta tables.",
+            "text": "The Size a worker page in the docs now estimates how many workers you need, and how many cores and how much memory to give each one. Enter how much uncompressed data you get per day, and choose your average record size. The estimate has no extra room, so add some for busy times and for compaction of Iceberg and Delta tables.",
             "prs": [2055]
           },
           {

@@ -22,14 +22,7 @@
     { bytes: 800, logs: 'Suricata, FortiGate or Kubernetes container logs' },
     { bytes: 1600, logs: 'AWS CloudTrail events' },
   ];
-  const estimates = $derived(
-    gigabytes > 0
-      ? [
-          { tables: 'No', ...sizeFor(gigabytes, recordBytes, false) },
-          { tables: 'Yes', ...sizeFor(gigabytes, recordBytes, true) },
-        ]
-      : [],
-  );
+  const size = $derived(gigabytes > 0 ? sizeFor(gigabytes, recordBytes) : undefined);
 </script>
 
 <GuideLayout
@@ -58,17 +51,11 @@
   </div>
   <div class="table-scroll" role="status">
     <table>
-      <thead
-        ><tr
-          ><th
-            ><a href="#maintain-tables"><code>maintainTable</code></a> is on for an Iceberg or Delta table</th
-          ><th>Workers</th><th>Cores per worker</th><th>Memory per worker</th></tr
-        ></thead
-      >
+      <thead><tr><th>Workers</th><th>Cores per worker</th><th>Memory per worker</th></tr></thead>
       <tbody>
-        {#each estimates as e (e.tables)}
-          <tr><td>{e.tables}</td><td>{e.workers}</td><td>{e.cores}</td><td>{e.gib} GiB</td></tr>
-        {/each}
+        {#if size}
+          <tr><td>{size.workers}</td><td>{size.cores}</td><td>{size.gib} GiB</td></tr>
+        {/if}
       </tbody>
     </table>
   </div>
@@ -80,6 +67,7 @@
   <ul>
     <li>Times of day when more data than average arrives</li>
     <li>Pipelines that do a lot of work for each record</li>
+    <li><a href="#maintain-tables">Compaction of Iceberg and Delta tables</a></li>
     <li>Catching up after a worker or a destination was down</li>
   </ul>
 
