@@ -4135,8 +4135,9 @@ mod tests {
 
         *inbox.report.lock() = Some(report(progress_of("a", 3, "a3")));
         supervisor.absorb(&inbox);
-        let slot = supervisor.retire_exited(slot, &mut s);
+        let mut slot = supervisor.retire_exited(slot, &mut s);
         assert!(matches!(slot, Slot::Blocked { .. }), "the runtime's end was confirmed");
+        assert!(slot.handle_mut().is_none(), "a blocked runtime was still handed frames");
         let held = supervisor.runtime.lock().clone().unwrap();
         assert!(
             held.state.single_worker.is_empty(),
