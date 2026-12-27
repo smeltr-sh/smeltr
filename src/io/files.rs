@@ -535,8 +535,9 @@ pub(crate) struct ParquetEncoder {
 impl ParquetEncoder {
     /// Shapes the file by the rows it has, before it ends a row group, so that its codecs are counted.
     fn shape(&mut self) {
+        self.writer.opened();
         self.most_codec_bytes
-            .fetch_max(self.writer.shaped_codec_bytes(), Ordering::Relaxed);
+            .fetch_max(self.writer.codec_bytes(), Ordering::Relaxed);
     }
 }
 
@@ -2168,16 +2169,12 @@ mod tests {
     fn a_format_counts_the_columns_a_shredded_file_gained() {
         use crate::format::tag::{self, Tag};
         use crate::io::parquet::{Shredding, columns_codec_bytes};
-        let record = DataType::Struct(
-            vec![("k".into(), DataType::Str), ("v".into(), DataType::Variant)],
-            false,
-        );
+        let record = DataType::Struct(vec![("v".into(), DataType::Variant)], false);
         let schema = Schema::new(&record).unwrap().with_native_variants();
         let options: WriterProperties = Compression::Zstd(3).into();
         let mut pool = crate::core::buffer::BufferPool::default();
         let v = tag::encode_column(&[Some(Tag::Object(vec![("a".into(), Tag::I64(1))]))], &mut pool);
-        let k = crate::io::columns::str_column(&mut pool, [Some(&b"k"[..])].into_iter());
-        let view = crate::format::record::RecordView::from_named([("k", &k), ("v", &v)]);
+        let view = crate::format::record::RecordView::from_named([("v", &v)]);
         let chunk = Arc::new(super::super::parquet::Chunk::cut(
             &schema,
             &[(&view, &[0])],
@@ -2185,7 +2182,6 @@ mod tests {
             &mut pool,
         ));
         drop(view);
-        k.reclaim(&mut pool);
         v.reclaim(&mut pool);
         let partition = Partition {
             table: None,
@@ -2199,19 +2195,10 @@ mod tests {
             File,
         }
         // The one row is all of a sample of 1. A sample of 2 is cut short when a row group or the file ends.
-        let sorted = (schema.clone())
-            .with_sorted(&crate::io::sort::tests::ascending(1, &["k"]))
-            .unwrap();
-        for (schema, rows, ends) in [
-            (&schema, 1, Ends::Sample),
-            (&schema, 2, Ends::RowGroup),
-            (&schema, 2, Ends::File),
-            (&sorted, 2, Ends::RowGroup),
-            (&sorted, 2, Ends::File),
-        ] {
+        for (rows, ends) in [(1, Ends::Sample), (2, Ends::RowGroup), (2, Ends::File)] {
             let schema = (schema.clone()).with_shredding(Some(Shredding { rows, columns: 600 }));
             let format = ParquetFormat::new(vec![schema], options.clone());
-            let unshredded = format.codec_bytes().file;
+            assert_eq!(format.codec_bytes().file, columns_codec_bytes(2, &options));
             let mut file = format.open(&partition);
             let chunk = chunk.clone();
             file.write(&[FileRow::Columns(Columns { chunk, row: 0 })]);
@@ -2220,7 +2207,7 @@ mod tests {
                 Ends::RowGroup => drop(file.take()),
                 Ends::File => drop(file.finish()),
             }
-            assert_eq!(format.codec_bytes().file - unshredded, columns_codec_bytes(2, &options));
+            assert_eq!(format.codec_bytes().file, columns_codec_bytes(4, &options));
         }
     }
 

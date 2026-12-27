@@ -203,12 +203,13 @@ impl Sorter {
     pub(crate) fn sort(&self, batches: &[RecordBatch], mut each: impl FnMut(RecordBatch)) -> Result<(), String> {
         let keys = batches.iter().map(|b| self.keys(b)).collect::<Result<Vec<_>, _>>()?;
         // Each row's key is kept beside it, so that a comparison does not look up two keys.
-        let mut rows: Vec<(&[u8], At)> = Vec::with_capacity(keys.iter().map(Rows::num_rows).sum());
-        rows.extend((keys.iter().enumerate()).flat_map(|(batch, keys)| {
-            keys.iter()
-                .enumerate()
-                .map(move |(row, key)| (key.data(), (batch, row)))
-        }));
+        let mut rows: Vec<(&[u8], At)> = (keys.iter().enumerate())
+            .flat_map(|(batch, keys)| {
+                keys.iter()
+                    .enumerate()
+                    .map(move |(row, key)| (key.data(), (batch, row)))
+            })
+            .collect();
         rows.sort_by_key(|(key, _)| *key);
         let rows: Vec<At> = rows.into_iter().map(|(_, at)| at).collect();
         let batches: Vec<&RecordBatch> = batches.iter().collect();
@@ -302,9 +303,6 @@ impl Head {
         self.keys.row(self.keys.num_rows() - 1)
     }
 }
-
-/// The memory that [`Sorter::sort`] uses for each row: its key and place, and half as much again to sort them.
-pub(crate) const SORTED_ROW_BYTES: usize = size_of::<(&[u8], At)>() * 3 / 2;
 
 /// The rows of `batches` that `rows` names, in its order, a batch at a time.
 fn gather<'a>(batches: &'a [&RecordBatch], rows: &'a [At]) -> impl Iterator<Item = Result<RecordBatch, String>> + 'a {
