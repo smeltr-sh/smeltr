@@ -1029,9 +1029,10 @@
   }
 
   .gap-row {
-    display: flex;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) max-content;
     align-items: center;
-    justify-content: space-between;
+    overflow-wrap: anywhere;
     gap: 0.5rem;
     padding: 0.2rem 0;
   }
