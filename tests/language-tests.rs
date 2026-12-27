@@ -972,17 +972,33 @@ fn a_literals_value_keeps_its_type_over_a_key_nothing_names() {
     );
 }
 
-/// A merge into the record writes the engine's own fields it names, wherever it stands.
+/// A merge into the record merges each of the engine's own fields into the one the pipeline wrote, wherever it stands. A
+/// key of that name in a record's data is no such field: it never picks where the record goes.
 #[test]
-fn a_merge_into_the_record_writes_the_engines_fields_it_names() {
+fn a_merge_into_the_record_reaches_the_engines_fields_and_never_their_names_in_the_data() {
+    let row = |topic| format!(r#"{{"f": true, "t": {topic}, "__destination": {{"topic": "data"}}}}"#);
     for place in ["#", "if (f) { # }", "try { # } catch { }"] {
-        let merge = place.replace('#', r#"Object.assign($, {__destination: {topic: "a"}});"#);
+        for (made, kept) in [
+            ("__destination = {topic: null as str};", "{}"),
+            (r#"__destination = {topic: "z"};"#, r#"{"r": "z"}"#),
+        ] {
+            let merge = place.replace('#', "Object.assign($, {__destination: {topic: t}});");
+            case(
+                &format!(
+                    "f: bool; t: str; Object.assign($, json(_raw)); {made} {merge} $ = {{r: __destination.topic}};"
+                ),
+                &[&row(r#""a""#), &row("null")],
+                Rows(&[(r#"{"r": "a"}"#, None), (kept, None)]),
+            );
+        }
+        let merge = place.replace(
+            '#',
+            "Object.assign($, {__destination: {topic: t}}); r = __destination.topic;",
+        );
         case(
-            &format!(
-                r#"f: bool; Object.assign($, json(_raw)); __destination = {{topic: "z", key: "k"}}; {merge} $ = {{t: __destination.topic, k: __destination.key}};"#
-            ),
-            &[r#"{"f": true}"#],
-            Rows(&[(r#"{"t": "a", "k": "k"}"#, None)]),
+            &format!("f: bool; t: str; Object.assign($, json(_raw)); {merge} $ = {{r: r}};"),
+            &[&row(r#""a""#), &row("null")],
+            Rows(&[(r#"{"r": "a"}"#, None), ("{}", None)]),
         );
     }
 }
@@ -1000,6 +1016,24 @@ fn an_exception_in_a_literal_names_its_key() {
                 r#"{"o": {"n": 1}}"#,
                 Some(r#"s is "x", which could not convert to i64 in n"#),
             )]),
+        );
+    }
+}
+
+/// An object and a value do not merge, however either is written.
+#[test]
+fn an_object_and_a_value_do_not_merge() {
+    for (made, laid) in [
+        ("x = 5;", "{x: {b: 1}}"),
+        ("x = $.v;", "{x: {b: 1}}"),
+        ("x = {b: 1};", "{x: 5}"),
+        ("x = {b: 1};", "{x: length(s)}"),
+        ("x = {b: 1}; o = {x: 5};", "o"),
+    ] {
+        case(
+            &format!("s: str; Object.assign($, json(_raw)); {made} Object.assign($, {laid});"),
+            &[],
+            Error(&["`x`"]),
         );
     }
 }

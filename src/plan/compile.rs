@@ -442,6 +442,15 @@ impl Plan {
 /// (`inline::lexical`), so the record leaves it out. Code cannot spell it.
 const OBJECT_TEMP: &str = "__loc0_#object";
 
+/// Whether `ir` is a value the code writes out: a literal that is not null, or a list of them.
+fn is_constant(ir: &Ir) -> bool {
+    match &ir.kind {
+        IrKind::Literal(v) => *v != Value::Null,
+        IrKind::Array(items) => items.iter().all(is_constant),
+        _ => false,
+    }
+}
+
 /// The path by which the pipeline's schemas name what a parse writes into `target`. A parse into `OBJECT_TEMP` becomes
 /// the record, so its path is empty.
 fn schema_path(target: &str) -> &str {
@@ -2274,6 +2283,19 @@ impl Compiler<'_> {
                 });
                 continue;
             }
+            // Each of the engine's own fields merges into the one the tree holds: `$` leaves them out.
+            if root
+                && let ExprKind::Field(name) = &source.kind
+                && let Some(o) = self.syms.object(name).cloned()
+            {
+                for key in o.fields.keys().filter(|k| tree::is_internal(k)) {
+                    let field = Expr::new(source.span, ExprKind::Field(tree::child(name, key)));
+                    match self.syms.node(key) {
+                        Some(Node::Object(_)) => self.object_assign(key, &[field], declares, typed, here),
+                        _ => self.assign(key, &field, declares, typed, here),
+                    }
+                }
+            }
             let call = ParseCall::of(source).or_else(|| self.spread_of(source, None));
             match (call, self.syms.node(target)) {
                 (Some(call), _) if root => self.parse_call(
@@ -2408,6 +2430,11 @@ impl Compiler<'_> {
                 ),
             );
         }
+        // The engine's own fields are no part of the record, and `$` keeps the keys of their names that data brought in.
+        let writes: Vec<(Place, Resolved)> = writes
+            .into_iter()
+            .filter(|(p, _)| !tree::is_internal(tree::head(p.name())))
+            .collect();
         // In a construct's typing pass, a field the record first takes here is noted, as any first write is, so the
         // construct declares it ahead, from the record's key, and a row that skips the write keeps the value it had.
         if matches!(self.pass, Pass::Typing(_)) && blended {
@@ -2616,7 +2643,10 @@ impl Compiler<'_> {
     /// computes. `None` means an error was recorded.
     fn resolve_source(&mut self, source: &Source, id: FunctionId) -> Option<Resolved> {
         Some(match source {
-            Source::Slot(s) => Resolved::Slot(*s),
+            Source::Slot(s) => match self.syms.filled.get(s) {
+                Some(constant) => Resolved::Ir(constant.clone()),
+                None => Resolved::Slot(*s),
+            },
             Source::Unclaimed(s, removed) if removed.is_empty() => Resolved::Slot(*s),
             Source::Unclaimed(s, removed) => Resolved::Unclaimed(*s, removed.clone()),
             _ => match source_ir(source, &mut self.syms, &mut self.res) {
@@ -2826,8 +2856,7 @@ impl Compiler<'_> {
             Resolved::Unclaimed(s, removed) => unclaimed_ir(s, &removed, Span::default()),
             Resolved::Ir(ir) => ir,
         };
-        let filled =
-            tree::head(place.name()) == OBJECT_TEMP && matches!(&ir.kind, IrKind::Literal(v) if *v != Value::Null);
+        let filled = (tree::head(place.name()) == OBJECT_TEMP && is_constant(&ir)).then(|| ir.clone());
         // A write of null, or of a copy of what is null on every row, leaves its target null on every row, under any
         // guard, if nothing or only null was there before.
         let null = match ir.kind {
@@ -2859,8 +2888,8 @@ impl Compiler<'_> {
         if null {
             self.syms.note_null(out);
         }
-        if filled {
-            self.syms.filled.insert(out);
+        if let Some(constant) = filled {
+            self.syms.filled.insert(out, constant);
         }
         self.emit(Op::Eval { ir }, out, ty, id);
     }
@@ -5093,6 +5122,9 @@ mod tests {
             r#"for (let x of a.split(",")) { if (x == "y") { __destination.bloomFilters = ["b"]; } }"#,
             r#"__destination.bloomFilters = ["a"]; __destination.bloomFilters = null;"#,
             r#"function on(t) { __destination.table = t; __destination.bloomFilters = ["a"]; } on("t");"#,
+            r#"Object.assign($, { __destination: { bloomFilters: ["a"] } });"#,
+            r#"if (a == "x") { Object.assign($, { __destination: { bloomFilters: ["a"] } }); }"#,
+            r#"__destination.table = "t"; Object.assign(__destination, { bloomFilters: ["b"] });"#,
         ] {
             assert_eq!(check(&format!("{record}{taken}")), None, "{taken}");
         }
