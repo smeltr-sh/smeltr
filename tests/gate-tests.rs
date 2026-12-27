@@ -3351,8 +3351,8 @@ fn a_source_or_group_that_is_not_deployed_is_refused() {
     let sender_mark = serde_json::json!({ "field": "host", "value": "web01", "sinceMillis": 0, "was": "outage" });
     for (area, no_stats) in [
         ("default", "declares no source"),
-        ("nosuch", "there is no worker group"),
-        ("shared", "there is no worker group"),
+        ("nosuch", "Worker group \"nosuch\" not found"),
+        ("shared", "Worker group \"shared\" not found"),
     ] {
         let not_deployed = format!("source nosuch is not deployed in worker group {area}; deploy it first");
         let source = format!("/api/areas/{area}/sources/nosuch");
