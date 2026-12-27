@@ -510,7 +510,6 @@ impl Client {
 fn run(consumer: &BaseConsumer<Routes>, routes: &Routes, stop: &AtomicBool, clients: &Weak<Clients>) {
     let mut cluster_known = false;
     let mut stalls_checked = Instant::now();
-    // A poll failing: said once per change and on the interval, not per poll.
     let mut polling = crate::logs::Relog::default();
     while !stop.load(Ordering::Relaxed) {
         routes.resubscribe_if_due(consumer);
@@ -548,9 +547,7 @@ fn run(consumer: &BaseConsumer<Routes>, routes: &Routes, stop: &AtomicBool, clie
                 // is caught up.
                 Some(Err(KafkaError::MessageConsumption(_) | KafkaError::PartitionEOF(_))) => {}
                 Some(Err(e)) => {
-                    if let Some(error) = polling.fail_due(e.to_string()) {
-                        tracing::warn!(name: "poll_failed", target: "sources", group = %routes.group(), error, "a source could not read from Kafka; trying again");
-                    }
+                    crate::retry_failed!(polling.fail_due(e.to_string()), name: "poll_failed", target: "sources", "a source could not read from Kafka; trying again", group = %routes.group());
                 }
             }
         };
@@ -562,6 +559,12 @@ fn run(consumer: &BaseConsumer<Routes>, routes: &Routes, stop: &AtomicBool, clie
         // A fetched record proves the brokers reachable.
         if rows > 0 {
             routes.clear_error();
+            crate::recovered!(
+                polling.clear(),
+                name: "poll_recovered", target: "sources",
+                "a source reads from Kafka again",
+                group = %routes.group()
+            );
         }
         if let Some(code) = fatal {
             routes.fail(KafkaError::MessageConsumptionFatal(code));
@@ -1328,8 +1331,12 @@ struct RoutesInner {
     changed: Mutex<Option<Instant>>,
     /// The client's most recent global error, until a fetch or an assignment proves it reachable (E4).
     last_error: Mutex<Option<String>>,
-    /// Signing in refused, said once per change and on the interval: librdkafka asks again every few seconds.
+    /// Signing in refused: librdkafka asks again every few seconds.
     sign_in: Mutex<crate::logs::Relog>,
+    /// Listing the cluster's topics failing.
+    listing: Mutex<crate::logs::Relog>,
+    /// Subscribing failing.
+    subscribing: Mutex<crate::logs::Relog>,
     /// The cluster the client is connected to, once it knows.
     cluster: OnceLock<String>,
     /// The client's own queue handles, from its start until its thread has stopped.
@@ -1833,10 +1840,11 @@ impl Routes {
         };
         match sent {
             Err(e) => {
-                tracing::warn!(name: "subscribe_failed", target: "sources", group = %self.group(), error = %e, "a source could not subscribe to its topics; trying again");
+                crate::retry_failed!(self.0.subscribing.lock().fail_due(e.to_string()), name: "subscribe_failed", target: "sources", "a source could not subscribe to its topics; trying again", group = %self.group());
                 self.changed();
             }
             Ok(()) => {
+                self.0.subscribing.lock().clear();
                 tracing::info!(name: "subscribed", target: "sources", group = %self.group(), topics = topics.len(), "the client subscribed to its topics")
             }
         }
@@ -1968,11 +1976,11 @@ impl ClientContext for Routes {
         let sizing = self.sizing();
         if learned <= sizing.brokers {
             last.unnamed.clear();
-        } else if let Some(error) = last.unnamed.fail_due(format!(
+        } else if let Some(due) = last.unnamed.fail_due(format!(
             "the client fetches from {learned} brokers, where memory is sized for the {} its bootstrap list names",
             sizing.brokers
         )) {
-            tracing::warn!(name: "unnamed_brokers", target: "sources", group = %self.group(), error, "a Kafka source reads from more brokers than its `brokers` field names, so its worker may run out of memory; name every broker of the cluster there");
+            tracing::warn!(name: "unnamed_brokers", target: "sources", group = %self.group(), error = due.error, "a Kafka source reads from more brokers than its `brokers` field names, so its worker may run out of memory; name every broker of the cluster there");
         }
         // A broker the client no longer lists takes its count with it.
         if received < last.received {
@@ -1995,13 +2003,13 @@ impl ClientContext for Routes {
             if self.0.resize.fetch_max(measured, Ordering::Relaxed) == 0 {
                 tracing::info!(name: "fetch_resized", target: "sources", group = %self.group(), from = sizing.expansion, to = measured, "a Kafka source's records take more memory for each byte fetched than its client is sized for, so the client stops fetching and, once what its sources handed over has committed, is built again to fetch less at once");
             }
-        } else if let Some(error) = last.over.fail_due(format!(
+        } else if let Some(due) = last.over.fail_due(format!(
             "records took {:.1} times the memory of the bytes fetched for them, where memory is sized for {}",
             // A ratio for a person to read: a tenth is all it shows.
             took as f64 / fetched as f64,
             sizing.expansion
         )) {
-            tracing::warn!(name: "fetch_expansion", target: "sources", group = %self.group(), error, "a Kafka source's records decompress to more than its memory is sized for, so its worker may run out of memory; give the worker more memory");
+            tracing::warn!(name: "fetch_expansion", target: "sources", group = %self.group(), error = due.error, "a Kafka source's records decompress to more than its memory is sized for, so its worker may run out of memory; give the worker more memory");
         }
     }
 
@@ -2013,14 +2021,17 @@ impl ClientContext for Routes {
         // librdkafka asks again on its own schedule, so a refusal stalls the client until one is answered.
         match super::entra::token(config) {
             Ok(token) => {
-                self.0.sign_in.lock().clear();
+                crate::recovered!(
+                    self.0.sign_in.lock().clear(),
+                    name: "sign_in_recovered", target: "sources",
+                    "a source signed in to Kafka as the pod's workload identity again",
+                    group = %self.group()
+                );
                 tracing::debug!(name: "token_refreshed", target: "sources", group = %self.group(), principal = %token.principal_name, "signed in to Kafka as the pod's workload identity");
                 Ok(token)
             }
             Err(e) => {
-                if let Some(error) = self.0.sign_in.lock().fail_due(e.to_string()) {
-                    tracing::warn!(name: "sign_in_failed", target: "sources", group = %self.group(), error, "a source could not sign in to Kafka as the pod's workload identity, so it cannot connect until a sign-in works");
-                }
+                crate::retry_failed!(self.0.sign_in.lock().fail_due(e.to_string()), name: "sign_in_failed", target: "sources", "a source could not sign in to Kafka as the pod's workload identity, so it cannot connect until a sign-in works", group = %self.group());
                 Err(e)
             }
         }
@@ -2302,7 +2313,6 @@ impl Sampler {
                 // Both are due at once: a fresh source should show its backlog on the first heartbeat, and read
                 // what its patterns match without waiting out a listing.
                 let mut sampled: Option<Instant> = None;
-                // Lag that goes unmeasured round after round is said at debug once in a while, not every round.
                 let mut unmeasured = crate::logs::Relog::new();
                 let listed: Cell<Option<Instant>> = Cell::new(None);
                 // Also run between lag queries, so a slow broker behind one partition does not hold back a new
@@ -2346,10 +2356,16 @@ fn list_topics(consumer: &BaseConsumer<Routes>, routes: &Routes, clients: &Weak<
     let metadata = match consumer.fetch_metadata(None, LAG_QUERY_TIMEOUT) {
         Ok(metadata) => metadata,
         Err(e) => {
-            tracing::debug!(name: "topic_list_failed", target: "sources", group = %routes.group(), error = %e, "the cluster's topics could not be listed, so sources on other clients are not checked against them this round");
+            crate::retry_failed!(routes.0.listing.lock().fail_due(e.to_string()), name: "topic_list_failed", target: "sources", "the cluster's topics could not be listed, so a new topic that a pattern matches is not read yet; trying again", group = %routes.group());
             return;
         }
     };
+    crate::recovered!(
+        routes.0.listing.lock().clear(),
+        name: "topic_list_recovered", target: "sources",
+        "the cluster's topics are listed again",
+        group = %routes.group()
+    );
     let listed: Vec<String> = metadata
         .topics()
         .iter()
@@ -2387,9 +2403,6 @@ type Position = (String, i32, i64);
 /// reports through both -- exactly when lag is worth seeing grow. Each source's lag is handed to it as soon as its own
 /// partitions are measured, so a slow broker behind one source does not hold back the others. Nothing is handed over
 /// when the broker did not answer, or once `stopped` turns true.
-///
-/// Each failure is said at trace; while they go on, `unmeasured` says the latest at debug every
-/// [`crate::logs::RELOG_EVERY`].
 fn measure_lag(
     consumer: &BaseConsumer<Routes>,
     routes: &Routes,
@@ -2397,14 +2410,11 @@ fn measure_lag(
     between: &dyn Fn(),
     unmeasured: &mut crate::logs::Relog,
 ) {
-    // Each failure is said at trace, and at debug when it starts and every RELOG_EVERY while it goes on.
-    let mut failed = |why: String| unmeasured.fail_due(why).is_some();
     // Each assigned partition's read position, which the client keeps, so no broker call.
     let positions = match consumer.position() {
         Ok(positions) => positions,
         Err(e) => {
-            let due = failed(format!("the consumer's positions could not be fetched: {e}"));
-            crate::debug_when!(due, name: "lag_unmeasured", target: "sources", group = %routes.group(), error = %e, "the consumer's positions could not be fetched, so lag is not measured this round");
+            crate::retry_failed!(unmeasured.fail_due(format!("the consumer's positions could not be fetched: {e}")), name: "lag_unmeasured", target: "sources", "a source's lag could not be measured, so its lag stays as last measured; trying again", group = %routes.group());
             return;
         }
     };
@@ -2442,8 +2452,7 @@ fn measure_lag(
                 Err(e) => {
                     any_failed = true;
                     // The partition is a field, not part of the fault: each failing partition would otherwise be a new one.
-                    let due = failed(format!("a high watermark could not be read: {e}"));
-                    crate::debug_when!(due, name: "lag_unmeasured", target: "sources", group = %routes.group(), %topic, partition, error = %e, "a partition's high watermark could not be read, so its lag is not measured this round");
+                    crate::retry_failed!(unmeasured.fail_due(format!("a high watermark could not be read: {e}")), name: "lag_unmeasured", target: "sources", "a partition's lag could not be measured; trying again", group = %routes.group(), %topic, partition);
                     continue;
                 }
             };
@@ -2463,7 +2472,7 @@ fn measure_lag(
         }
     }
     if !any_failed {
-        unmeasured.clear();
+        crate::recovered!(unmeasured.clear(), name: "lag_measured_again", target: "sources", "a source's lag is measured again", group = %routes.group());
     }
 }
 
@@ -3380,6 +3389,32 @@ mod tests {
         let (_mock, routes, _consumer) = client_on(&["a"], 3, 1, std::slice::from_ref(&slot));
         assert!(fill_all(&routes, &slot, 1, 10, QUIET).is_empty());
         assert!(slot.offsets.lock().is_empty(), "nothing read, nothing to commit");
+        routes.close_queues();
+    }
+
+    /// A partition whose lag cannot be measured is logged at warn as it begins and while it lasts, and once it is
+    /// measured again.
+    #[test]
+    fn lag_that_cannot_be_measured_is_logged_until_it_is() {
+        use rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr};
+        let slot = Arc::new(Slot::new(&config(&["a"]), 0, 1));
+        let (mock, routes, consumer) = client_on(&["a"], 3, 1, std::slice::from_ref(&slot));
+        assert_eq!(fill_n(&routes, &slot, 3, 3).len(), 3);
+        let mut unmeasured = crate::logs::Relog::new();
+        let mut measure = |age: bool| {
+            if age {
+                unmeasured.age();
+            }
+            crate::logs::tried(|| measure_lag(&consumer, &routes, &|| false, &|| (), &mut unmeasured))
+        };
+        let unread = |tries| [("lag_unmeasured".to_string(), Some(tries))];
+        let refused = [RDKafkaRespErr::RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED; 20];
+        mock.request_errors(RDKafkaApiKey::ListOffsets, &refused);
+        assert_eq!(measure(false), unread(1));
+        assert_eq!(measure(false), [], "logged already");
+        assert_eq!(measure(true), unread(2));
+        mock.clear_request_errors(RDKafkaApiKey::ListOffsets);
+        assert_eq!(measure(false), [("lag_measured_again".to_string(), None)]);
         routes.close_queues();
     }
 

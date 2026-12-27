@@ -1429,8 +1429,8 @@ impl Writer {
         let mut retry = Retry::new(Instant::now(), config.stall_after);
         // The tables whose commit answer was lost: a snapshot that landed may name their files.
         let mut unsure = HashSet::new();
-        // Whether a failure other than a conflict was logged: the table stays unwritten while it is tried again.
-        let mut warned = false;
+        // Tries that failed other than by a conflict.
+        let mut failing = crate::logs::Relog::new();
         // Each table's files commit through its own committer, and a table whose files landed drops out of the tries.
         self.closed.sort_by(|a, b| a.partition.table.cmp(&b.partition.table));
         let (files, rows) = (
@@ -1470,13 +1470,12 @@ impl Writer {
                 );
                 // `committed` is at debug, so tell an administrator who saw the `commit_failed` warning, at info,
                 // that the failure has ended.
-                if warned {
-                    tracing::info!(
-                        name: "recovered", target: "destinations",
-                        destination = %subject,
-                        "a destination recovered"
-                    );
-                }
+                crate::recovered!(
+                    failing.clear(),
+                    name: "recovered", target: "destinations",
+                    "a destination recovered",
+                    destination = %subject
+                );
                 self.reset_said.clear();
                 return Ok(());
             };
@@ -1489,17 +1488,15 @@ impl Writer {
                             destination = %subject,
                             "another writer committed first; committing again"
                         ),
-                        CommitError::Transient(why) | CommitError::Unknown(why) if !warned => {
-                            warned = true;
-                            tracing::warn!(
+                        CommitError::Transient(why) | CommitError::Unknown(why) => {
+                            crate::retry_failed!(
+                                failing.fail_due(why.clone()),
                                 name: "commit_failed", target: "destinations",
-                                destination = %subject,
-                                error = %why,
-                                stall_after_secs = config.stall_after.as_secs(),
-                                "a commit failed; trying again until the destination stalls"
+                                "a commit failed; trying again until the destination stalls",
+                                destination = %subject, stall_after_secs = config.stall_after.as_secs()
                             );
                         }
-                        CommitError::Transient(_) | CommitError::Unknown(_) | CommitError::Unfit(_) => {}
+                        CommitError::Unfit(_) => {}
                     }
                     std::thread::sleep(wait)
                 }

@@ -506,8 +506,8 @@ fn refused_enrollment(subject: &str, error: String, retry: bool) -> Json<EnrollR
     // per change and on the interval. A settled refusal is each worker's own, and is said each time.
     if !retry {
         tracing::warn!(name: "refused", target: "enrollment", %subject, %error, retry, "an enrollment was refused");
-    } else if let Some(error) = relog(&ENROLLMENT_RETRIED, error.clone()) {
-        tracing::warn!(name: "refused", target: "enrollment", %subject, error, retry, "an enrollment was refused");
+    } else {
+        crate::retry_failed!(relog(&ENROLLMENT_RETRIED, error.clone()), name: "refused", target: "enrollment", "an enrollment was refused", %subject, retry);
     }
     Json(EnrollResult {
         ok: false,

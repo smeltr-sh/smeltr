@@ -291,6 +291,7 @@ fn resolve_authority_from(config: &WorkerConfig) -> Result<Option<Vec<u8>>, Unre
 /// so an enrollment code naming an authority this leader does not serve stops the worker rather than retrying forever.
 pub(crate) fn resolve_authority_waiting(config: &WorkerConfig) -> Option<Vec<u8>> {
     let mut backoff = ENROLL_RETRY_MIN;
+    let mut failing = crate::logs::Relog::new();
     loop {
         match resolve_authority(config) {
             Ok(pem) => return pem,
@@ -304,11 +305,11 @@ pub(crate) fn resolve_authority_waiting(config: &WorkerConfig) -> Option<Vec<u8>
                 std::process::exit(1);
             }
             Err(unreachable) => {
-                tracing::warn!(
+                crate::retry_failed!(
+                    failing.fail_due(unreachable.message().to_string()),
                     name: "authority_unreachable", target: "enrollment",
-                    error = %unreachable.message(),
-                    retry_in = ?backoff,
-                    "could not fetch the authority this enrollment code names, and will try again"
+                    "could not fetch the authority this enrollment code names, and will try again",
+                    retry_in = ?backoff
                 );
                 std::thread::sleep(backoff);
                 backoff = (backoff * 2).min(ENROLL_RETRY_MAX);
@@ -328,6 +329,7 @@ pub(crate) fn enroll_waiting(config: &WorkerConfig, worker_id: &str, leader_ca_p
     );
     // A first-boot worker whose leader is not up yet is a startup race, not a misconfiguration.
     let mut backoff = ENROLL_RETRY_MIN;
+    let mut failing = crate::logs::Relog::new();
     let t = loop {
         match enroll(
             &config.leader_url,
@@ -347,11 +349,11 @@ pub(crate) fn enroll_waiting(config: &WorkerConfig, worker_id: &str, leader_ca_p
                 std::process::exit(1);
             }
             Err(unreachable) => {
-                tracing::warn!(
+                crate::retry_failed!(
+                    failing.fail_due(unreachable.message().to_string()),
                     name: "failed", target: "enrollment",
-                    error = %unreachable.message(),
-                    retry_in = ?backoff,
-                    "enrollment failed, and will be retried"
+                    "enrollment failed, and will be retried",
+                    retry_in = ?backoff
                 );
                 std::thread::sleep(backoff);
                 backoff = (backoff * 2).min(ENROLL_RETRY_MAX);

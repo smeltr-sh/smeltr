@@ -185,9 +185,7 @@ pub(crate) async fn ledger(
         let mut after: Option<String> = None;
         loop {
             let page = store.ledger_page(&group, &key, after.as_deref(), LEDGER_PAGE).map_err(|e| {
-                if let Some(error) = relog(&LEDGER_UNREADABLE, e.to_string()) {
-                    tracing::warn!(name: "ledger_unreadable", target: "store", %group, source = %key.source, place = %key.place, error, "what a source has already read could not be listed in full, so the worker may read some of it again");
-                }
+                crate::retry_failed!(relog(&LEDGER_UNREADABLE, e.to_string()), name: "ledger_unreadable", target: "store", "what a source has already read could not be listed in full, so the worker may read some of it again", %group, source = %key.source, place = %key.place);
                 std::io::Error::other(e.to_string())
             })?;
             for entry in &page {

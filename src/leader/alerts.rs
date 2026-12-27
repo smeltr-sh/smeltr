@@ -152,6 +152,8 @@ pub(crate) struct Failing {
     /// When the last one did.
     last: i64,
     pub(crate) message: crate::logs::Noted,
+    #[serde(skip)]
+    logged: crate::logs::Relog,
 }
 
 /// What the leader holds about its alerts between looks.
@@ -172,27 +174,27 @@ impl Alerts {
         self.held().iter().map(|(k, v)| (k.clone(), v.clone())).collect()
     }
 
-    /// Record that `channel` did not take a send, and log why, once for each new reason: a channel that stays down
-    /// for the same reason is not logged again every look.
+    /// Record that `channel` did not take a send, and log why when it is due.
     fn failed(&self, channel: &Channel, why: String, now: i64) {
         let mut held = self.held();
-        let (since, message) = match held.remove(&channel.id) {
-            Some(was) if *was.message == why => (was.since, was.message),
-            was => {
-                let message = crate::noted!(
-                    name: "send_failed", target: "alerts",
-                    "an alert channel did not take what was sent",
-                    why,
-                    channel = %channel.name
-                );
-                (was.map_or(now, |w| w.since), message)
-            }
+        let was = held.remove(&channel.id);
+        let since = was.as_ref().map_or(now, |was| was.since);
+        let mut logged = was.as_ref().map(|was| was.logged.clone()).unwrap_or_default();
+        let message = match (logged.fail_due(why.clone()), was) {
+            (None, Some(was)) => was.message,
+            (due, _) => crate::noted!(
+                name: "send_failed", target: "alerts",
+                "an alert channel did not take what was sent",
+                why,
+                channel = %channel.name, tries = due.map(|due| due.tries)
+            ),
         };
         let failing = Failing {
             channel: channel.name.clone(),
             since,
             last: now,
             message,
+            logged,
         };
         held.insert(channel.id.clone(), failing);
     }
@@ -692,26 +694,18 @@ async fn look(state: &AppState) -> Result<(), StoreError> {
 /// Look on the timer for as long as the leader runs, and at once when the channels change.
 pub async fn run(state: AppState) {
     let mut failing = crate::logs::Relog::default();
-    let mut failed_since: Option<std::time::Instant> = None;
     loop {
         match look(&state).await {
             Ok(()) => {
-                if failing.clear() {
-                    let failed_secs = failed_since.take().map_or(0, |at| at.elapsed().as_secs());
-                    tracing::info!(name: "check_recovered", target: "alerts", failed_secs, "checking for issues to send to the alert channels works again");
-                }
+                crate::recovered!(failing.clear(), name: "check_recovered", target: "alerts", "checking for issues to send to the alert channels works again");
             }
             Err(e) => {
-                failed_since.get_or_insert_with(std::time::Instant::now);
-                failing.fail(e.message);
+                crate::retry_failed!(
+                    failing.fail_due(e.message),
+                    name: "check_failed", target: "alerts",
+                    "could not check for issues to send to the alert channels, so none is sent until the check works"
+                );
             }
-        }
-        if let Some(why) = failing.due() {
-            tracing::warn!(
-                name: "check_failed", target: "alerts",
-                error = %why,
-                "could not check for issues to send to the alert channels, so none is sent until the check works"
-            );
         }
         tokio::select! {
             _ = tokio::time::sleep(EVERY) => {}
@@ -1188,6 +1182,9 @@ mod tests {
             "{}",
             w.message
         );
+        alerts.held().get_mut("c1").unwrap().logged.age();
+        let logged = crate::logs::tried(|| alerts.failed(&c, "the webhook answered 503".to_string(), 11));
+        assert_eq!(logged, [("send_failed".to_string(), Some(2))], "it is while it lasts");
         alerts.took("c1");
         assert!(alerts.failing().is_empty());
     }

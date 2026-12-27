@@ -579,11 +579,9 @@ impl ObjectSource {
     /// Takes a receive that answered meanwhile, and deletes what is finished.
     fn tend(&mut self) {
         if let Err(e) = self.receive(Duration::ZERO, false) {
-            if let Some(error) = self.receive_failing.fail_due(e.message.clone()) {
-                tracing::warn!(name: "receive_failed", target: "sources", queue = %self.queue.name(), error, "a source could not receive from its queue; trying again");
-            }
-        } else if self.receive_failing.clear() {
-            tracing::info!(name: "receive_recovered", target: "sources", queue = %self.queue.name(), "the queue answers receives again");
+            crate::retry_failed!(self.receive_failing.fail_due(e.message.clone()), name: "receive_failed", target: "sources", "a source could not receive from its queue; trying again", queue = %self.queue.name());
+        } else {
+            crate::recovered!(self.receive_failing.clear(), name: "receive_recovered", target: "sources", "the queue answers receives again", queue = %self.queue.name());
         }
         self.delete_finished();
     }
@@ -622,18 +620,15 @@ impl ObjectSource {
         self.messages_finished += deleted as u64;
         match failed.first() {
             Some((_, why)) => {
-                if let Some(error) = self.delete_failing.fail_due(why.clone()) {
-                    tracing::warn!(
-                        name: "delete_failed", target: "sources",
-                        queue = %self.queue.name(),
-                        count = failed.len(),
-                        error,
-                        "a source could not delete its finished messages; trying again"
-                    );
-                }
+                crate::retry_failed!(self.delete_failing.fail_due(why.clone()), name: "delete_failed", target: "sources", "a source could not delete its finished messages; trying again", queue = %self.queue.name(), count = failed.len());
             }
             None => {
-                self.delete_failing.clear();
+                crate::recovered!(
+                    self.delete_failing.clear(),
+                    name: "delete_recovered", target: "sources",
+                    "a source deletes its finished messages again",
+                    queue = %self.queue.name()
+                );
             }
         }
     }
@@ -911,6 +906,7 @@ fn delete(queue: &dyn Queue, held: &Mutex<HashMap<u64, Held>>, which: fn(&Held) 
 /// Extends each message in `held` before it shows again, until `stop` disconnects. On a thread of its own, so a read
 /// blocked on the store cannot let them lapse.
 fn keep(queue: &dyn Queue, held: &Mutex<HashMap<u64, Held>>, visibility: Duration, stop: &Receiver<()>) {
+    let mut failing = Relog::default();
     // A quarter, so each is looked at at least once while between half and a quarter of its time is left.
     while let Err(RecvTimeoutError::Timeout) = stop.recv_timeout(visibility / 4) {
         let now = Instant::now();
@@ -930,19 +926,24 @@ fn keep(queue: &dyn Queue, held: &Mutex<HashMap<u64, Held>>, visibility: Duratio
             }
         }
         if let Some((_, why)) = failed.first() {
-            tracing::warn!(
+            crate::retry_failed!(
+                failing.fail_due(why.clone()),
                 name: "extend", target: "sources",
-                failed = failed.len(),
-                error = %why,
-                "held messages were not extended; trying again"
+                "held messages were not extended; trying again",
+                failed = failed.len()
+            );
+        } else {
+            crate::recovered!(
+                failing.clear(),
+                name: "extended_again", target: "sources",
+                "held messages are extended again"
             );
         }
     }
 }
 
 /// Puts `queue`'s depth in `lag` every [`LAG_SAMPLE_INTERVAL`], the first at once, until `stop` disconnects. Ends at
-/// once for a queue that cannot count its messages or may not. A depth it could not read is logged, and again every
-/// [`crate::logs::RELOG_EVERY`] while it stays unread, so its warning stands as long as the fault does.
+/// once for a queue that cannot count its messages or may not.
 fn sample_lag(queue: &dyn Queue, lag: &Mutex<Vec<PartitionLag>>, stop: &Receiver<()>) {
     let mut failing = Relog::default();
     loop {
@@ -958,20 +959,11 @@ fn sample_lag(queue: &dyn Queue, lag: &Mutex<Vec<PartitionLag>>, stop: &Receiver
                 return;
             }
             Some(Ok(depth)) => {
-                if failing.clear() {
-                    tracing::info!(name: "depth_unread", target: "sources", "the queue's depth is read again");
-                }
+                crate::recovered!(failing.clear(), name: "depth_unread", target: "sources", "the queue's depth is read again");
                 *lag.lock() = vec![depth];
             }
             Some(Err(Unread::Failed(why))) => {
-                failing.fail(why);
-                if let Some(why) = failing.due() {
-                    tracing::warn!(
-                        name: "depth_unread", target: "sources",
-                        error = %why,
-                        "the queue's depth could not be read, so its lag is not reported"
-                    );
-                }
+                crate::retry_failed!(failing.fail_due(why), name: "depth_unread", target: "sources", "the queue's depth could not be read, so its lag is not reported");
             }
         }
         if !matches!(stop.recv_timeout(LAG_SAMPLE_INTERVAL), Err(RecvTimeoutError::Timeout)) {
@@ -2112,6 +2104,49 @@ mod tests {
         fn name(&self) -> &str {
             "table"
         }
+    }
+
+    /// A queue that refuses to extend a message twice, then does, and then stops its keeper.
+    struct ExtendsThird(Mutex<(usize, Option<std::sync::mpsc::Sender<()>>)>);
+
+    impl Queue for ExtendsThird {
+        fn receive(&self, _: usize, _: Duration, _: Duration) -> Result<Vec<Message>, IoError> {
+            Ok(Vec::new())
+        }
+        fn extend(&self, handles: &[String], _: Duration) -> Vec<(String, String)> {
+            let mut calls = self.0.lock();
+            calls.0 += 1;
+            if calls.0 < 3 {
+                return handles.iter().map(|h| (h.clone(), "refused".to_string())).collect();
+            }
+            calls.1 = None;
+            Vec::new()
+        }
+        fn delete(&self, _: &[String]) -> Vec<(String, String)> {
+            Vec::new()
+        }
+        fn name(&self) -> &str {
+            "extends"
+        }
+    }
+
+    #[test]
+    fn messages_that_cannot_be_extended_are_logged_once_and_when_they_are_again() {
+        let (stop, stopped) = std::sync::mpsc::channel();
+        let queue = ExtendsThird(Mutex::new((0, Some(stop))));
+        let held = Mutex::new(HashMap::from([(
+            0,
+            Held {
+                handle: "m".to_string(),
+                until: Instant::now(),
+                open: 1,
+                delete: Backoff::default(),
+            },
+        )]));
+        assert_eq!(
+            crate::logs::tried(|| keep(&queue, &held, Duration::from_millis(40), &stopped)),
+            [("extend".to_string(), Some(1)), ("extended_again".to_string(), None)]
+        );
     }
 
     /// Rows `0..rows` of a table: `id`, the row, `body`, that number as text, padded to `width`, and `ids`, a list of

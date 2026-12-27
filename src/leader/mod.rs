@@ -412,9 +412,7 @@ async fn entitled_now(state: &AppState, group_id: &str) -> (Option<String>, Vec<
                 &entitled(&data_dir, &entitlements, &for_group),
                 // Unreadable, a beat entitles no certificate and the next one tries again.
                 &certificate_versions(&store).unwrap_or_else(|e| {
-                    if let Some(error) = relog(&CERTIFICATES_UNREADABLE, e) {
-                        tracing::warn!(name: "unreadable", target: "certificates", subject = %for_group, error, "the certificate versions could not be read, so this heartbeat is answered with none");
-                    }
+                    crate::retry_failed!(relog(&CERTIFICATES_UNREADABLE, e), name: "unreadable", target: "certificates", "the certificate versions could not be read, so this heartbeat is answered with none", subject = %for_group);
                     Default::default()
                 }),
             ),
@@ -442,9 +440,7 @@ async fn to_run(
     tokio::task::spawn_blocking(move || {
         let captures_for = captures.invitations_for(&worker_id, &group_id, |source| registry.assignments.worker(&group_id, source));
         let secrets = store.secrets_for_delivery(&entitled, &held).unwrap_or_else(|e| {
-            if let Some(error) = relog(&SECRETS_NOT_DELIVERED, e.to_string()) {
-                tracing::warn!(name: "not_delivered", target: "secrets", subject = %worker_id, group = %group_id, error, "the secrets a worker is entitled to could not be read, so this heartbeat delivers none");
-            }
+            crate::retry_failed!(relog(&SECRETS_NOT_DELIVERED, e.to_string()), name: "not_delivered", target: "secrets", "the secrets a worker is entitled to could not be read, so this heartbeat delivers none", subject = %worker_id, group = %group_id);
             Default::default()
         });
         (captures_for, secrets)
@@ -864,10 +860,10 @@ mod blocking_tests {
 
 // -- shared by the leader's modules -----------------------------------------
 
-/// A fault a request path meets on every request while it lasts, said once per change and on the interval
-/// (`logs::Relog`): what is due its log now, with the fault under way as `why`.
-fn relog(failing: &'static Mutex<crate::logs::Relog>, why: String) -> Option<String> {
-    failing.lock().fail_due(why).map(str::to_string)
+/// A failure each request meets while it lasts, logged as [`crate::logs::Relog`] decides. Counts this one, and gives
+/// the line when it is due.
+fn relog(failing: &'static Mutex<crate::logs::Relog>, why: String) -> Option<crate::logs::Due> {
+    failing.lock().fail_due(why)
 }
 
 const fn relogged() -> Mutex<crate::logs::Relog> {

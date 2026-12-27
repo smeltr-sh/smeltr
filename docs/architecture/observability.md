@@ -163,8 +163,14 @@ A line's level is what it asks of whoever reads it:
 
 A failure that begins has a line that ends it: the `cleared` or `recovered`
 line carries how long it held, so a reader of the log alone can see the
-outage whole. A failure that repeats is logged once, with its count, not once
-per retry; what a loop refuses it reports once with a count. A call site
+outage whole. A failure that is retried is logged at warn when it starts, when
+it gives a new message, and again on a timer while it lasts. A failure retried
+at least once a minute is logged often enough to stay on the Issues page until
+it ends. Each line says how many tries failed since the last one. A failure logs
+only a limited number of different messages as they arrive, because a service
+may put an id of its own in each. A later new message waits for the next timed
+line. A commit that will not run, a source's ledger fetch and re-enrollment log
+every try. What a loop refuses it reports once with a count. A call site
 names a literal class and type with one constant sentence, and what varies
 rides in fields: `source`, `destination` or `pipeline` names the object the
 line is about, `subject` names anything else it is about, and `error` carries
@@ -190,9 +196,7 @@ of a name, and gives its ID in a field of its own. A line that knows only a
 capture's ID gives just the ID.
 
 A line names what it is about, so a line deep in a commit names its source and
-batch. A thing that recurs, such as a failure retried every round, is logged at
-trace each time, and at debug when it starts and again while it goes on, often
-enough that its warning lasts while it does.
+batch.
 
 ## What a heartbeat carries
 

@@ -33,15 +33,20 @@ pub(crate) async fn tick(state: &AppState, now_ms: i64) {
         .registry
         .issue_look_due(now_ms, crate::startup_config::leader_heartbeat_interval())
     {
-        static SAID: crate::sync::Mutex<crate::logs::Repeat> = crate::sync::Mutex::new(crate::logs::Repeat::new());
+        static FAILING: crate::sync::Mutex<crate::logs::Relog> = crate::sync::Mutex::new(crate::logs::Relog::new());
         let looked = catalog(state).await;
-        let mut said = SAID.lock();
+        let mut failing = FAILING.lock();
         match looked {
-            Ok(_) => said.clear(),
-            Err(e) if said.due() => {
-                tracing::warn!(name: "issues_unreadable", target: "status", error = %e, "the issues could not be read, so none are logged as beginning or ending")
+            Ok(_) => {
+                crate::recovered!(
+                    failing.clear(),
+                    name: "issues_read_again", target: "status",
+                    "the issues are read again"
+                );
             }
-            Err(_) => {}
+            Err(e) => {
+                crate::retry_failed!(failing.fail_due(e.to_string()), name: "issues_unreadable", target: "status", "the issues could not be read, so none are logged as beginning or ending");
+            }
         }
     }
 
