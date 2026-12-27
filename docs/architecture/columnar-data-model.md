@@ -74,8 +74,9 @@ A key goes to the deepest object the tree holds at its name, and the rest of
 its name is its key there: after `http.x = 1`, a parse that finds
 `http.method` lays `method` into `http`'s unclaimed fields.
 
-- A value at an object's own name that is no object is dropped, and the record
-  carries a warning.
+- A parse can find a value that is not an object where the tree has an object.
+  For example, after `http.x = 1`, it finds `"http": 5`. The value is dropped,
+  and the record carries an exception.
 - A parse lays its keys over the object's unclaimed fields from before it.
   Where both hold a key, the later value replaces it. Where both hold an object
   there, the two are one object.
