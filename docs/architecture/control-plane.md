@@ -52,13 +52,6 @@ which requests leave one. It is logged once its write commits. The leader keeps
 it as long as it keeps those logs. Whoever must keep it longer collects the
 leader's console output.
 
-**The leader keeps each person's conversations with their AI agent.** It deletes
-a conversation nobody has added to for the days an administrator sets. What the
-model is sent of a conversation stays bounded: past a size, a summary stands in
-for its older turns, while the conversation is kept whole. The provider writes
-the summary where it can, and the model writes it at the leader's ask where the
-provider cannot.
-
 **A smeltr process is a leader or a worker.** Both roles compile into one
 binary, and setting a leader address is what makes a process a worker. Running
 both in one process spawns a worker that talks to its own leader over the same
@@ -88,7 +81,7 @@ When running, the worker reports:
 - the metrics accumulated since the last acknowledged heartbeat;
 - the progress of every single-worker source assigned to it.
 
-Down, the leader says only what the leader alone knows, such as:
+The leader's answer carries only what it alone knows, such as:
 
 - every capture it still wants from this worker ([captures](captures.md));
 - the single-worker sources assigned to this worker;
@@ -436,4 +429,5 @@ and its answer carries the invitation to a [capture](captures.md). An assignment
 names the worker that maintains a [destination](destinations.md)'s table.
 [Normal detection](normal-detection.md) judges what a source reads, and what it
 finds is a warning here. [Upgrades](upgrades.md) says which leader's deployments
-a worker takes.
+a worker takes. The leader keeps each person's conversations with their
+[AI agent](ai-agent.md).
