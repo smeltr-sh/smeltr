@@ -441,8 +441,8 @@
     });
   }
 
-  /** Whether it can still bring anybody in, which is the whole of what there is
-   * to withdraw. The leader sends the dates and counts; this reads them. */
+  /** Whether it is not withdrawn, not expired and not used up. Only such a code is
+   * left to withdraw. The leader sends the dates and counts; this reads them. */
   function usable(code: EnrollmentCodeDto): boolean {
     return (
       code.withdrawnAtMillis === null &&

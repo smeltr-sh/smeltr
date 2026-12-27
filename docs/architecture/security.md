@@ -40,9 +40,9 @@ Either kind of code ends with the root it names. A worker spends a code for a
 durable credential that is its identity, and the leader keeps only hashes.
 
 An enrollment code names the root to accept as well as the secret, so the two
-cannot be copied apart. It cannot be re-pointed either, so once
-the leader stops signing under that root, a code naming it brings nobody in. An
-operator withdraws that code and mints another.
+cannot be copied apart. It cannot be re-pointed either, so once the leader stops
+signing under that root, a code naming it brings nobody in. An operator
+withdraws that code and mints another.
 
 ### The roots a worker trusts
 

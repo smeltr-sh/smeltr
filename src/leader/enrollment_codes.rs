@@ -120,7 +120,8 @@ impl Presenting {
     /// The roots an enrollment code may have been minted against and still bring a worker in.
     ///
     /// One list, which [`Presenting::standing_of`] reads rather than deciding again: the page, the warning and the
-    /// spend all turn on this, and the spend is in SQL's company where `standing_of` cannot be called. Two answers to one question is how the page came to call an enrollment code good that the spend refused.
+    /// spend all turn on this, and the spend is in SQL's company where `standing_of` cannot be called. Two answers
+    /// to one question is how the page came to call an enrollment code good that the spend refused.
     ///
     /// Ordered, and the first is the one an enrollment code minted now names -- see [`Presenting::mints_against`].
     ///

@@ -12,9 +12,11 @@ use crate::leader::store::{
 /// answer "already gone" rather than moving the date.
 const WITHDRAW_CODE: &str = "UPDATE enrollment_codes SET withdrawn_at = ?2 WHERE id = ?1 AND withdrawn_at IS NULL";
 
-/// What makes an enrollment code one that can still bring a worker in. Spliced into the two queries that ask it, so the
-/// list an operator reads and the list a warning is derived from cannot come to mean different things.
-/// Named rather than positional, because their other bindings differ.
+/// What makes an enrollment code usable: it is not withdrawn, not expired and not used up. Whether the leader still
+/// serves under the root it names is `leader::enrollment_codes::Presenting`'s to say.
+///
+/// Spliced into the two queries that ask it, so the list an operator reads and the list a warning is derived from
+/// cannot come to mean different things. Named rather than positional, because their other bindings differ.
 const USABLE_CODE: &str = "withdrawn_at IS NULL AND (expires_at IS NULL OR expires_at > :now) \
                            AND (max_uses IS NULL OR uses < max_uses)";
 
@@ -183,7 +185,7 @@ impl Store {
         Ok(withdrawn)
     }
 
-    /// Every enrollment code that can still bring a worker in, newest first.
+    /// Every usable enrollment code (`USABLE_CODE`), newest first.
     pub(crate) fn list_usable_enrollment_codes(&self, now_ms: i64) -> Result<Vec<UsableEnrollmentCode>, StoreError> {
         let conn = self.conn();
         let mut usable = conn.prepare(&format!(
