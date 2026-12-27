@@ -372,9 +372,9 @@ fn supports_gssapi() -> bool {
 /// Everything an operator configured about this client, over smeltr's own keys: the TLS it speaks,
 /// then the properties.
 ///
-/// One function, so a consumer and a producer cannot be set up differently. The order would matter if anything
-/// could set a property its TLS also sets, since `ClientConfig::set` keeps the last value and says nothing;
-/// load-time validation refuses that pair, which is what leaves the order free to be the readable one.
+/// One function, so a consumer and a producer cannot be set up differently. The properties come last because
+/// `ClientConfig::set` keeps the last value: an operator's own TLS lists replace smeltr's (`crypto::KAFKA_TLS`).
+/// Load-time validation refuses a property that names what the TLS settings also name.
 fn apply_client_config(
     config: &mut ClientConfig,
     props: &KafkaProps,
@@ -392,6 +392,9 @@ fn apply_client_config_on(
     secrets: &HeldSecrets,
     in_workload: bool,
 ) -> Result<(), IoError> {
+    for (name, list) in crate::crypto::KAFKA_TLS {
+        config.set(name, list);
+    }
     apply_tls(config, tls, secrets)?;
     // Speaking no TLS of its own, librdkafka would trust the host's store alone. A client given its own roots keeps
     // them.
@@ -4704,6 +4707,101 @@ mod tests {
             let built: Result<BaseProducer, _> = config.create();
             assert!(built.is_ok(), "{:?}: {:?}", props.literal, built.err());
         }
+    }
+
+    /// The ClientHello a librdkafka client set up with `props` sends its broker.
+    fn client_hello(props: &[(&str, &str)]) -> rustls::server::Accepted {
+        let broker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = ClientConfig::new();
+        config.set("bootstrap.servers", broker.local_addr().unwrap().to_string());
+        apply_client_config(&mut config, &literal(props), None, &HeldSecrets::default()).expect("applies");
+        // librdkafka connects from threads of its own while the producer lives.
+        let _producer: BaseProducer = config.create().expect("builds");
+        broker.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut stream = loop {
+            match broker.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) => assert!(Instant::now() < deadline, "no client connected: {e}"),
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut hello = rustls::server::Acceptor::default();
+        loop {
+            assert_ne!(
+                hello.read_tls(&mut stream).expect("a ClientHello in time"),
+                0,
+                "the client hung up"
+            );
+            if let Some(accepted) = hello.accept().map_err(|(e, _)| e).expect("a ClientHello") {
+                return accepted;
+            }
+        }
+    }
+
+    /// `offered`, in an order two lists can be compared in.
+    fn sorted<T: std::fmt::Debug>(offered: impl IntoIterator<Item = T>) -> Vec<String> {
+        let mut names: Vec<String> = offered.into_iter().map(|o| format!("{o:?}")).collect();
+        names.sort();
+        names
+    }
+
+    /// Read from the ClientHello, because librdkafka accepts a list it does not apply to every TLS version.
+    #[test]
+    fn a_broker_is_offered_what_the_rest_of_smeltrs_tls_offers() {
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let accepted = client_hello(&[("security.protocol", "SSL")]);
+        let hello = accepted.client_hello();
+        assert_eq!(
+            sorted(hello.cipher_suites()),
+            sorted(provider.cipher_suites.iter().map(|s| s.suite()))
+        );
+        assert_eq!(
+            sorted(hello.named_groups().expect("groups")),
+            sorted(provider.kx_groups.iter().map(|g| g.name()))
+        );
+        // AWS-LC's OpenSSL API has no name for ML-DSA.
+        assert_eq!(
+            sorted(hello.signature_schemes()),
+            sorted(provider.signature_verification_algorithms.supported_schemes())
+                .into_iter()
+                .filter(|scheme| !scheme.starts_with("ML_DSA"))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// A broker that takes none of the lists stays reachable: its connector names what it does take.
+    #[test]
+    fn a_connectors_own_properties_replace_the_tls_lists() {
+        let accepted = client_hello(&[
+            ("security.protocol", "SSL"),
+            ("ssl.cipher.suites", "ECDHE-RSA-AES128-SHA"),
+            ("ssl.curves.list", "X25519"),
+            ("ssl.sigalgs.list", "rsa_pkcs1_sha1"),
+        ]);
+        let hello = accepted.client_hello();
+        assert!(
+            hello
+                .cipher_suites()
+                .contains(&rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA)
+        );
+        assert_eq!(hello.named_groups(), Some(&[rustls::NamedGroup::X25519][..]));
+        assert_eq!(hello.signature_schemes(), [rustls::SignatureScheme::RSA_PKCS1_SHA1]);
+    }
+
+    /// AWS-LC keeps TLS 1.2 and TLS 1.3 suites in two lists. It accepts a value that names suites for only one of them.
+    #[test]
+    fn a_connector_may_name_only_tls_1_3_suites() {
+        let accepted = client_hello(&[
+            ("security.protocol", "SSL"),
+            ("ssl.cipher.suites", "TLS_AES_256_GCM_SHA384"),
+        ]);
+        assert_eq!(
+            accepted.client_hello().cipher_suites(),
+            [rustls::CipherSuite::TLS13_AES_256_GCM_SHA384]
+        );
     }
 
     /// Counts what librdkafka asks it for a token with.

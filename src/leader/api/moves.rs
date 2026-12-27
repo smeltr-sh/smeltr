@@ -4,7 +4,7 @@
 //! would do.
 
 use crate::leader::AppState;
-use crate::leader::api::route_list::{Methods, Routes};
+use crate::leader::api::route_list::{CONFLICT, Methods, NOT_FOUND, Routes, refusing};
 use std::collections::BTreeSet;
 
 use axum::Json;
@@ -32,7 +32,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  area: `new` is not there, `same` is identical, and `taken` is a different \
                  object with the same ID, which the move replaces. `exceptions` says why the \
                  move cannot be made as sent.",
-                preview_move,
+                refusing!(preview_move, 404 => NOT_FOUND, 409 => CONFLICT),
             ),
         )
         .route(
@@ -46,7 +46,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  sample. `also` lists more objects to move, each with a `part` and an `id`. To \
                  choose exactly what goes with the object, such as its tests, list each one in \
                  `ticked`. A choice that leaves something broken is refused with 409.",
-                move_objects,
+                refusing!(move_objects, 404 => NOT_FOUND, 409 => CONFLICT),
             ),
         )
 }

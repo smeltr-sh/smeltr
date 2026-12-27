@@ -23,7 +23,7 @@ flowchart LR
 Every Delta table, and every table a destination maintains, is assigned to one
 worker of its group ([control plane](control-plane.md#assignments)), and only
 the assigned worker maintains it. Maintenance has its own thread and its own
-[memory bank](runtime-stages.md#queues-are-the-memory-budget):
+[memory account](runtime-stages.md#queues-are-the-memory-budget):
 
 - Every minute, it writes a Delta table's checkpoint if one is due.
   `delta.checkpointInterval` sets the number of commits between checkpoints. It
@@ -261,4 +261,4 @@ not support. The other writers' commits go ahead as before.
 
 The [control plane](control-plane.md) assigns each table to the worker that
 maintains it. The [runtime stages](runtime-stages.md) give table maintenance a
-memory bank of its own.
+memory account of its own.

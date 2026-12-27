@@ -2,7 +2,7 @@
 
 use crate::core::time::now_millis;
 use crate::enrollment_code::{Authority, EnrollmentCode};
-use crate::leader::api::route_list::{Methods, Routes};
+use crate::leader::api::route_list::{Methods, Routes, refusing};
 use crate::leader::enrollment_codes::{
     DEFAULT_LIFETIME_HOURS, DEFAULT_USES, ENROLLMENT_RETRIED, NamesAuthority, Presenting, Standing, authority_of,
 };
@@ -31,7 +31,15 @@ pub(crate) fn routes() -> Routes<AppState> {
                      `lifetimeHours` is 24 when you leave them out. An ephemeral code takes neither. \
                      `groupId` must be a deployed worker group. It is only a label. The worker still names \
                      its own group.",
-                    mint,
+                    refusing! { mint,
+                        409 => "The leader is rotating its authority, and a code issued now would stop working when \
+                            the leader switches to the new authority. Wait until `rotation` in `GET \
+                            /api/settings/tls` is null, or abandon the rotation with `DELETE \
+                            /api/settings/tls/rotation`.",
+                        409 => "The leader's authority has expired. If the leader serves the certificate `leader`, \
+                            replace the authority with `POST /api/settings/tls/rotation`. If it serves another, \
+                            choose a certificate from a valid authority with `PUT /api/settings/tls`.",
+                    },
                 ),
         )
         .route(
@@ -39,7 +47,10 @@ pub(crate) fn routes() -> Routes<AppState> {
             Methods::new().delete(
                 "Withdraw an enrollment code",
                 "Workers that already enrolled keep their own credentials.",
-                withdraw,
+                refusing! { withdraw,
+                    404 => "There is no enrollment code with this ID, or it is already withdrawn. Look it up in `GET \
+                        /api/enrollment-codes`.",
+                },
             ),
         )
 }

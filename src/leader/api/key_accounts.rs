@@ -17,25 +17,28 @@ use crate::leader::{accounts, auth as tokens};
 
 use crate::leader::api::accounts::{AccountDto, current_account, display_name, known_roles, store_call, unprintable};
 use crate::leader::api::gate::Auth;
-use crate::leader::api::route_list::{Methods, Routes};
+use crate::leader::api::route_list::{Methods, Routes, refusing};
 
 pub(crate) fn routes() -> Routes<Auth> {
     Routes::new()
         .route(
             "/api/accounts/{id}/keys",
-            Methods::new().post(
-                "Create a key for a key account",
-                "Save the `key` in the answer, because the leader does not show it again. A \
+            Methods::new()
+                .post(
+                    "Create a key for a key account",
+                    "Save the `key` in the answer, because the leader does not show it again. A \
                      script sends it as `Authorization: Bearer`, followed by the key.\n\n\
                      `expiresInDays` is 1 or more, and 90 if you leave it out. For a key that never \
                      expires, send null. `label` can be up to 128 characters long. An account can \
                      have several keys, so you can give a script a new key before you revoke the \
                      old one.\n\n\
-                     If the account's `authSource` is not `key`, the request is refused with 404. \
-                     If the account is disabled, it is refused with 409.\n\n\
                      The status of the answer is 201.",
-                create_key,
-            ),
+                    refusing! { create_key,
+                        404 => "There is no key account with this ID. Look it up in `GET /api/accounts`.",
+                        409 => "The account is disabled. Enable it with `PATCH /api/accounts/{id}` first.",
+                    },
+                )
+                .succeeds(201),
         )
         .route(
             "/api/accounts/{id}/keys/{key}",
@@ -43,7 +46,10 @@ pub(crate) fn routes() -> Routes<Auth> {
                 "Revoke a key",
                 "You cannot undo this. The leader refuses the key from the next request on. In \
                      the path, use the key's `id` from `GET /api/accounts`, not the key itself.",
-                revoke_key,
+                refusing! { revoke_key,
+                    404 => "The account has no such key, or the key is already revoked. Look it up in `GET \
+                        /api/accounts`.",
+                },
             ),
         )
 }

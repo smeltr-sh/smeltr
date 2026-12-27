@@ -259,13 +259,21 @@ pub(crate) struct Fit {
     pub(crate) columnar: usize,
     /// What the destinations may borrow above their reserves, together. 0 when no destination is delivered to.
     pub(crate) egress: usize,
-    /// The bank table maintenance runs in. 0 when no destination delivered to maintains its table.
+    /// What table maintenance may borrow above its reserve, from a bank of its own. 0 when no destination delivered to
+    /// maintains its table.
     pub(crate) maintenance: usize,
+    /// Table maintenance's reserve: [`CHECKPOINT_RESERVE`] when a Delta destination is delivered to, otherwise 0.
+    pub(crate) maintenance_reserve: usize,
     /// The most raw bytes one batch holds. A lane holds its batches, and each destination's queue reserves one.
     pub(crate) batch_bytes: usize,
     /// What the sources may borrow from their bank above their reserves, together. 0 when no source holds an account.
     pub(crate) sources: usize,
 }
+
+/// What table maintenance keeps to write a Delta table's checkpoint, whatever the destinations hold. It maintains one
+/// table at a time, so one reserve serves every table. The checkpoint of a table of 100,000 files and 32 columns fits
+/// in it, and a larger one borrows the rest.
+pub const CHECKPOINT_RESERVE: usize = 128 * 1024 * 1024;
 
 /// The least a batch may be cut to when memory is short: below it the work per batch outweighs the batch.
 pub const LEAST_BATCH_BYTES: usize = 512 * 1024;
@@ -276,7 +284,8 @@ pub const LEAST_BATCH_BYTES: usize = 512 * 1024;
 /// - the worker's two processes, the reserve of the captures it serves, and the lanes (`lane_batches` batches);
 /// - each destination's reserve, one batch, and the senders each starts with;
 /// - the reserve of each source's memory account (`source_reserve`), which holds the largest payload every worker
-///   takes ([`crate::io::PAYLOAD_RESERVE`]).
+///   takes ([`crate::io::PAYLOAD_RESERVE`]);
+/// - table maintenance's reserve, when a Delta destination is delivered to ([`CHECKPOINT_RESERVE`]).
 ///
 /// Those grow with the count of sources and destinations, so the batch is cut when memory is short: 4 MiB, cut down
 /// to 512 KiB when the lanes and reserves would otherwise take more than half the memory.
@@ -294,7 +303,8 @@ pub const LEAST_BATCH_BYTES: usize = 512 * 1024;
 /// account grows as far as its share of the sources' bank. Only `delivered` destinations are sized: the rest are never built.
 ///
 /// Table maintenance has a bank of its own when a delivered destination maintains its table. So neither the egress
-/// queues nor table maintenance waits on memory the other holds.
+/// queues nor table maintenance waits on memory the other holds. Otherwise its reserve is on the egress bank, and a
+/// checkpoint that needs more borrows there.
 ///
 /// Lookup tables are left out: they are mapped files, whose pages the kernel drops under pressure.
 pub(super) fn fit(
@@ -317,8 +327,10 @@ pub(super) fn fit(
         .iter()
         .filter_map(|s| source_reserve(&s.kind))
         .collect();
+    let checkpoints = delivered_destinations().any(|d| matches!(d.kind, DestinationKind::Delta(_)));
+    let maintenance_reserve = if checkpoints { CHECKPOINT_RESERVE } else { 0 };
     // A worker is two processes, its supervisor and the runtime running the deployment, which serves captures.
-    let fixed = (2 * BASELINE_BYTES + CAPTURE_RESERVE) as u64
+    let fixed = (2 * BASELINE_BYTES + CAPTURE_RESERVE + maintenance_reserve) as u64
         + source_parts(topology.sources.iter().filter(|s| !is_kafka(s)))
             .iter()
             .map(|p| p.bytes)
@@ -377,6 +389,7 @@ pub(super) fn fit(
         columnar,
         egress: parts[1],
         maintenance: parts[2],
+        maintenance_reserve,
         batch_bytes,
         sources: sizes.next().unwrap_or(0),
     }
@@ -878,6 +891,32 @@ mod tests {
         let fitted = fit(&mut topology, &delivered, lane_batches, memory, 16, None, weights);
         assert_eq!(fitted.columnar, 16 * COLUMNAR_BYTES_PER_THREAD);
         [fitted.sources, fitted.egress, fitted.maintenance]
+    }
+
+    /// Every Delta table a worker writes to is checkpointed, whether or not its destination maintains it, so the
+    /// reserve follows the kind alone. It is set aside once, before the rest is shared.
+    #[test]
+    fn a_worker_that_delivers_to_delta_sets_the_checkpoint_reserve_aside_once() {
+        let fitted = |destinations: &str| {
+            let file = format!(r#"{{ "version": 1, "destinations": [{destinations}] }}"#);
+            let mut topology = crate::config_file::load_str(&file).expect("the bundle loads").topology;
+            let delivered = every(&topology);
+            let weights = MemoryWeights::default();
+            fit(&mut topology, &delivered, 0, 4096 * MIB, 1, None, weights)
+        };
+        let delta = |id: &str| {
+            format!(r#"{{ "id": "{id}", "type": "delta", "location": "s3://lake/{id}", "maintainTable": false }}"#)
+        };
+        let object = |id: &str| format!(r#"{{ "id": "{id}", "type": "s3", "bucket": "logs-{id}" }}"#);
+        let two = |a: String, b: String| fitted(&format!("{a}, {b}"));
+
+        let without = two(object("a"), object("b"));
+        assert_eq!(without.maintenance_reserve, 0);
+        for with in [two(delta("a"), object("b")), two(delta("a"), delta("b"))] {
+            assert_eq!(with.maintenance_reserve, CHECKPOINT_RESERVE);
+            assert_eq!(with.maintenance, 0, "no destination maintains its table");
+            assert_eq!(without.egress - with.egress, CHECKPOINT_RESERVE);
+        }
     }
 
     #[test]
