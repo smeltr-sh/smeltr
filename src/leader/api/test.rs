@@ -32,6 +32,9 @@ use crate::leader::api::config::{
     NOT_IN_HISTORY, Save,
 };
 
+const NOT_AN_ID: &str = "The ID has no letter from A to Z and no digit, so no test can have it. Look up the ID in \
+                         `GET /api/areas/{area}/tests`.";
+
 pub(crate) fn routes() -> Routes<AppState> {
     Routes::new()
         .route(
@@ -58,6 +61,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                             /api/areas/{area}/tests`.",
                         404 => NOT_IN_HISTORY,
                         422 => BAD_NAME_OR_COMMIT,
+                        422 => NOT_AN_ID,
                     },
                 )
                 .put(
@@ -87,8 +91,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                         404 => NO_GROUP,
                         409 => BRANCH_MOVED,
                         422 => BAD_WRITE,
-                        422 => "The ID has no letter from A to Z and no digit, so no test can have it. Look up the \
-                            ID in `GET /api/areas/{area}/tests`.",
+                        422 => NOT_AN_ID,
                     },
                 ),
         )
@@ -238,6 +241,7 @@ async fn get_test(
 ) -> Result<Envelope<Test>, Refusal> {
     let read = blocking(move || {
         let reading = q.open_in(&leader_data_dir(), &area)?;
+        config_file::test_path(&id).map_err(|e| Refusal::invalid(e.to_string()))?;
         config_file::read_test(&mut reading.files(), &id).map_err(|e| Refusal::internal(e.to_string()))
     })
     .await;
@@ -289,16 +293,15 @@ fn locked_on(reading: &api::config::Reading, lock: &Lock) -> Result<Locked, Refu
 /// A test naming no pipeline routes its sample by its source, which `SampleDto.source` may not name. Refused here
 /// rather than stored and failed on every later run: whether it is lockable is knowable now, from the sample alone.
 fn check_lockable(files: &mut dyn config_file::FileSet, sample: &str) -> Result<(), Refusal> {
-    match config_file::read_sample(files, sample) {
-        Ok(Some(found)) if found.source.is_some() => Ok(()),
-        Ok(Some(_)) => Err(Refusal::invalid(format!(
+    match api::samples::read_sample(files, sample)? {
+        Some(found) if found.source.is_some() => Ok(()),
+        Some(_) => Err(Refusal::invalid(format!(
             "this test names no pipeline and its sample {sample:?} names no source, so it cannot be routed -- \
              give the test a pipeline, or give the sample a source"
         ))),
-        Ok(None) => Err(Refusal::invalid(format!(
+        None => Err(Refusal::invalid(format!(
             "this test runs over the sample {sample:?}, which is not on this branch"
         ))),
-        Err(e) => Err(Refusal::internal(e.to_string())),
     }
 }
 

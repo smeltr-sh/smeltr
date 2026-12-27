@@ -803,7 +803,8 @@ struct PointsRead {
 }
 
 impl RegistryStore {
-    /// A damaged file is set aside and a fresh one started: what it held comes back with the next heartbeats.
+    /// A damaged file is set aside and a fresh one started. The next heartbeats bring back what workers report now,
+    /// but not the registry's past.
     pub fn open(path: &Path) -> Result<RegistryStore, StoreError> {
         let (mut conn, aside) = super::sqlite_store::open_or_set_aside(path)?;
         if let Some(super::sqlite_store::SetAside { kept, damage }) = aside {

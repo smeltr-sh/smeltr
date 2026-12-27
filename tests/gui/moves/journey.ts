@@ -359,6 +359,7 @@ async function captureTwo(
 ) {
   await form.getByRole('spinbutton', { name: 'records' }).fill('2');
   await form.getByRole('spinbutton', { name: 'seconds' }).fill('45');
+  await deployReached(j);
   await form.getByRole('button', { name: 'Start' }).click();
   const saving = j.page.getByRole('dialog', { name: /^Captured (from|at) / });
   await expect(saving).toBeVisible({ timeout: 60_000 });
@@ -768,6 +769,7 @@ const fillAvro: Move = {
     const capture = page.getByRole('dialog', { name: 'Fill the Avro fields from a message' });
     // The capture runs on a group's workers, and `default` is where the journey's are.
     await capture.getByRole('combobox', { name: 'Worker group' }).selectOption('default');
+    await deployReached(j);
     await capture.getByRole('button', { name: 'Start' }).click();
     const take = capture.getByRole('button', { name: 'Fill fields' });
     await expect(take).toBeVisible({ timeout: 60_000 });
@@ -819,6 +821,7 @@ const readColumns = (type: 'Delta' | 'Iceberg'): Move => ({
     await form.getByRole('textbox', { name: /endpoint/ }).fill(bucket.url);
     await form.getByRole('textbox', { name: /region/ }).fill('us-east-1');
 
+    await deployReached(j);
     await form.getByRole('button', { name: 'Read columns' }).click();
     await expect(form.getByText(/^3 rows from \S+ in /)).toBeVisible({ timeout: 60_000 });
     await expect(form.getByRole('cell', { name: 'c1@example.com' })).toBeVisible();
@@ -3016,7 +3019,6 @@ const capture: Move = {
     const live = new Set(flowing(world).map((r) => r.to));
     const destination = rng.pick(world.editing.destinations.filter((d) => live.has(d)));
     const name = `captured ${world.made++}`;
-    await deployReached(j);
     await goto(page, leader, '#/build/destinations');
     // A capture runs on a group's workers, so it is started from the group's scope.
     await switchScope(page, 'shared', 'default');
