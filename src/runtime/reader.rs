@@ -424,7 +424,10 @@ impl Reader {
             crate::retry_failed!(
                 self.commit_failing.fail_due(e.to_string()),
                 name: "commit_dropped", target: "pipelines",
-                "could not commit offsets, so the commit is dropped and reading continues. These records are already delivered; whatever reads these partitions next resumes from the last commit that landed, so they are redelivered rather than lost. If this persists the source itself is unreachable and its polls will say so."
+                "could not commit offsets, so the commit is dropped and reading continues. These records are \
+                 already delivered; whatever reads these partitions next resumes from the last commit that landed, \
+                 so they are redelivered rather than lost. If this persists the source itself is unreachable and \
+                 its polls will say so."
             );
             return Ok(());
         }

@@ -27,7 +27,7 @@ use super::deploy_checks::PipelineNames;
 use super::series::{HeartbeatRows, LatestRow, RegistryStore, SeriesPoint};
 use super::store::StoreError;
 use super::warnings::Fact;
-use super::{AppState, accounts, enrollment_codes, relog, relogged, run_store, store, tls};
+use super::{AppState, accounts, enrollment_codes, run_store, store, tls};
 
 /// What a worker process says about itself on each heartbeat, apart from its threads' reports.
 #[derive(Debug, Clone, Default)]
@@ -204,8 +204,7 @@ pub struct Registry {
     authorities: Mutex<HashMap<String, Reported>>,
     /// When each currently-true catalog fact was first observed, in epoch milliseconds. See [`Registry::observe_facts`].
     fact_clock: Mutex<HashMap<FactKey, i64>>,
-    /// The durable mirror refusing heartbeats, and refusing logs: each said once per change and then on the
-    /// interval, not on every beat of every worker, and said over when it takes them again.
+    /// The durable mirror refusing heartbeats, and refusing logs.
     mirror_failing: Mutex<crate::logs::Relog>,
     logs_failing: Mutex<crate::logs::Relog>,
     /// The durable mirror. `None` for `Registry::default` -- every read and write above stays in-memory-only, as
@@ -574,8 +573,10 @@ impl Registry {
                     crate::retry_failed!(
                         failing.fail_due(e.to_string()),
                         name: "logs_not_persisted", target: "heartbeats",
-                        "logs from a heartbeat could not be persisted, so that much of the fleet's record is missing",
-                        subject = %worker_id, events = events.len()
+                        "logs from a heartbeat could not be persisted, so that much of the fleet's record is \
+                         missing",
+                        subject = %worker_id,
+                        events = events.len()
                     );
                 }
                 Ok(()) => {
@@ -790,8 +791,13 @@ fn persist_heartbeat(
             crate::retry_failed!(
                 failing.fail_due(e.to_string()),
                 name: "not_persisted", target: "heartbeats",
-                "a heartbeat's durable mirror could not be written, so the worker is refused and sends its window again. `metric` and `subject_key` are the first point it carried, as an example of the shape",
-                subject = %worker_id, threads = threads.len(), points = points.len(), metric = points.first().map(|p| p.metric).unwrap_or_default(), subject_key = points.first().map(|p| p.subject_key.as_str()).unwrap_or_default()
+                "a heartbeat's durable mirror could not be written, so the worker is refused and sends its window \
+                 again. `metric` and `subject_key` are the first point it carried, as an example of the shape",
+                subject = %worker_id,
+                threads = threads.len(),
+                points = points.len(),
+                metric = points.first().map(|p| p.metric).unwrap_or_default(),
+                subject_key = points.first().map(|p| p.subject_key.as_str()).unwrap_or_default()
             );
         }
         Ok(()) => {
@@ -844,7 +850,7 @@ fn due(next_ms: &std::sync::atomic::AtomicI64, now_ms: i64, every: Duration) -> 
             .is_ok()
 }
 
-static ROTATION_UNREADABLE: Mutex<crate::logs::Relog> = relogged();
+static ROTATION_UNREADABLE: Mutex<crate::logs::Relog> = Mutex::new(crate::logs::Relog::new());
 
 /// The trust store to hand this worker, when what it reports holding is not what this leader publishes.
 ///
@@ -950,7 +956,7 @@ pub async fn cut_over_if_due(state: &AppState, now_ms: i64) {
         Ok(Some(rotation)) => rotation,
         Ok(None) => return,
         Err(e) => {
-            crate::retry_failed!(relog(&ROTATION_UNREADABLE, e), name: "rotation_unreadable", target: "enrollment", "the fleet's certificate authority rotation could not be read, so it does not cut over");
+            crate::retry_failed!(ROTATION_UNREADABLE.lock().fail_due(e), name: "rotation_unreadable", target: "enrollment", "the fleet's certificate authority rotation could not be read, so it does not cut over");
             return;
         }
     };

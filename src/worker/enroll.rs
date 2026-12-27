@@ -376,6 +376,7 @@ pub(crate) fn enroll_waiting(config: &WorkerConfig, worker_id: &str, leader_ca_p
     tracing::info!(
         name: "enrolled", target: "enrollment",
         path = %config.state_dir.display(),
+        failed_secs = failing.clear().map(|lasted| lasted.as_secs()),
         "enrolled, and the credential is saved"
     );
     t

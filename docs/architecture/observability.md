@@ -169,13 +169,24 @@ at least once a minute is logged often enough to stay on the Issues page until
 it ends. Each line says how many tries failed since the last one. A failure logs
 only a limited number of different messages as they arrive, because a service
 may put an id of its own in each. A later new message waits for the next timed
-line. A commit that will not run, a source's ledger fetch and re-enrollment log
-every try. What a loop refuses it reports once with a count. A call site
-names a literal class and type with one constant sentence, and what varies
-rides in fields: `source`, `destination` or `pipeline` names the object the
-line is about, `subject` names anything else it is about, and `error` carries
-what failed. Every line about an object names it, whoever logs the line: its
-threads, a library its client uses, and its issues' `began` and `cleared` lines.
+line. What a loop refuses it reports once with a count.
+
+Some retries differ. A commit that will not run, a source's ledger fetch,
+re-enrollment, and a job on a timer of its own, such as table maintenance, log
+every try. A failure the leader meets while answering many workers, such as a
+secret it cannot read, has no line that ends it, because one worker's answer
+does not show that the others get theirs.
+
+A thing that recurs and is no failure, such as a throttled request, is logged
+at trace each time, and at debug when it starts and again on the same timer
+while it goes on.
+
+A call site names a literal class and type with one constant sentence, and what
+varies rides in fields: `source`, `destination` or `pipeline` names the object
+the line is about, `subject` names anything else it is about, and `error`
+carries what failed. Every line about an object names it, whoever logs the
+line: its threads, a library its client uses, and its issues' `began` and
+`cleared` lines.
 Every refused answer the leader gives is logged by the layer
 that shapes it, and every security event by the store, once the change it
 records has committed, so neither depends on the handler remembering to. A

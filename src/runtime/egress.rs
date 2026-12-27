@@ -1044,8 +1044,8 @@ fn abandon<'a>(units: impl Iterator<Item = &'a DeliveryUnit>) {
     }
 }
 
-/// Count a failure, mark the destination unhealthy, and log the stall when it is due. This thread owns the client, so it is the only writer of `smeltr_destination_healthy` and
-/// `smeltr_destination_stalls_total`.
+/// Count a failure, mark the destination unhealthy, and log the stall when it is due. This thread owns the client, so
+/// it is the only writer of `smeltr_destination_healthy` and `smeltr_destination_stalls_total`.
 fn note_stall(queue: &Queue, metrics: &MetricsHandle, id: DestId, name: &str, why: String) {
     let label = id.to_string();
     metrics.incr("smeltr_destination_stalls_total", &[("destination", label.as_str())], 1);
@@ -1061,7 +1061,8 @@ fn log_stall(stall: &mut Stall, name: &str) {
     crate::retry_failed!(
         stall.failing.due(),
         name: "stalled", target: "destinations",
-        "a destination is not taking records: the worker keeps trying until it does. Nothing is committed past the records waiting for it, and each source that sends to it stops reading once its queue is full.",
+        "a destination is not taking records: the worker keeps trying until it does. Nothing is committed past the \
+         records waiting for it, and each source that sends to it stops reading once its queue is full.",
         destination = name
     );
 }

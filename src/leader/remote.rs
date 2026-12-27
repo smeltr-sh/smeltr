@@ -135,8 +135,7 @@ fn is_plain(url: &str) -> bool {
 pub(crate) struct Failure {
     /// The remote's head it was about, when the fetch got that far.
     pub(crate) commit: Option<String>,
-    /// The sync's last logged error.
-    pub(crate) message: crate::logs::Noted,
+    pub(crate) message: String,
     /// When syncs began failing, unix millis.
     pub(crate) since: i64,
     #[serde(skip)]
@@ -946,22 +945,17 @@ pub(crate) async fn sync_now(state: &AppState) -> Result<SyncState, Refusal> {
                 held.synced_at = Some(now);
                 held.remote_head = commit.clone();
             }
-            let was = held.failure.take();
-            let since = was.as_ref().map_or(now, |f| f.since);
-            let mut logged = was.as_ref().map(|f| f.logged.clone()).unwrap_or_default();
-            let message = match (logged.fail_due(message.clone()), was) {
-                (None, Some(was)) => was.message,
-                // The failure is the catalog's "remote not followed" issue, which `issue` says, so the catalog's
-                // "leader logged warnings" entry leaves this line out rather than raising the same thing twice.
-                (due, _) => crate::noted!(
-                    name: "sync_failed", target: "git",
-                    "syncing the remote failed",
-                    message,
-                    issue = super::warnings::Condition::RemoteNotFollowed.name(),
-                    commit = commit.as_deref(),
-                    tries = due.map(|due| due.tries)
-                ),
-            };
+            let was = held.failure.take().map(|f| (f.since, f.logged));
+            let (since, mut logged) = was.unwrap_or((now, Default::default()));
+            // The failure is the catalog's "remote not followed" issue, which `issue` says, so the catalog's
+            // "leader logged warnings" entry leaves this line out rather than raising the same thing twice.
+            crate::retry_failed!(
+                logged.fail_due(message.clone()),
+                name: "sync_failed", target: "git",
+                "syncing the remote failed",
+                issue = super::warnings::Condition::RemoteNotFollowed.name(),
+                commit = commit.as_deref()
+            );
             held.failure = Some(Failure {
                 commit,
                 message,
@@ -1007,8 +1001,7 @@ pub async fn poll(state: AppState) {
 pub struct PushFailure {
     /// The save that did not go out; `None` is the branch's deletion. A newer save is pushed afresh.
     pub tip: Option<String>,
-    /// Logged when the push failed.
-    pub message: crate::logs::Noted,
+    pub message: String,
     #[serde(skip)]
     pub(crate) logged: crate::logs::Relog,
     /// The host's branch is not what this leader last pushed, so the lease refused the push. It stays refused until
@@ -1100,14 +1093,13 @@ pub fn push_all(
         let not_pushed = |why: String| {
             let was = failures.get(branch).filter(|f| f.tip.as_deref() == tip);
             let mut logged = was.map(|f| f.logged.clone()).unwrap_or_default();
-            let message = match (logged.fail_due(why.clone()), was) {
-                (None, Some(was)) => was.message.clone(),
-                (due, _) => {
-                    let tries = due.map(|due| due.tries);
-                    crate::noted!(name: "push_failed", target: "git", "a branch was not pushed", why, %branch, tries)
-                }
-            };
-            failed(message, logged, false, None)
+            crate::retry_failed!(
+                logged.fail_due(why.clone()),
+                name: "push_failed", target: "git",
+                "a branch was not pushed",
+                %branch
+            );
+            failed(why, logged, false, None)
         };
         match push_branch(repo, remote, branch, tip, last.map(String::as_str)) {
             Ok(git::Pushed::Done) => {
@@ -1139,13 +1131,14 @@ pub fn push_all(
 }
 
 /// The host's branch has moved past what this leader pushed, so the lease refused the push.
-pub(crate) fn refused_push(branch: &str) -> crate::logs::Noted {
-    crate::noted!(
+pub(crate) fn refused_push(branch: &str) -> String {
+    let error = format!("{branch} on the remote has commits this leader did not push");
+    tracing::warn!(
         name: "push_refused", target: "git",
-        "the host refused a push: its branch has commits this leader did not push",
-        format!("{branch} on the remote has commits this leader did not push"),
-        %branch
-    )
+        error, %branch,
+        "the host refused a push: its branch has commits this leader did not push"
+    );
+    error
 }
 
 /// Push `tip` to `branch` on the host, or delete it there for `None`, while the host's branch is at `lease`. Lookup
@@ -2513,6 +2506,15 @@ mod tests {
                 .iter()
                 .any(|(_, class, kind, _)| (class.as_str(), kind.as_str()) == ("git", "push_failed")),
             "{said:?}"
+        );
+        let mut elsewhere = down.clone();
+        elsewhere.url = "http://127.0.0.1:19/host.git".to_string();
+        let other = push_all(&repo, &elsewhere, &failed, 61_000, 60_000).unwrap();
+        assert_ne!(other["al/fix"].message, failed["al/fix"].message);
+        let back = push_all(&repo, &down, &other, 121_000, 60_000).unwrap();
+        assert_eq!(
+            back["al/fix"].message, failed["al/fix"].message,
+            "the latest, logged or not"
         );
         let mut lasting = failed.clone();
         lasting.get_mut("al/fix").unwrap().logged.age();

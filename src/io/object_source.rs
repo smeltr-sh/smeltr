@@ -504,9 +504,9 @@ pub struct ObjectSource {
     receiving: Option<Call<Result<Vec<Message>, IoError>>>,
     /// The one delete of finished messages under way, on a thread of its own: a delete can take minutes.
     deleting: Option<Call<Deleted>>,
-    /// A receive failing, said once per change and on the interval.
+    /// Receiving failing.
     receive_failing: Relog,
-    /// Whether deleting finished messages is failing; this is said once per change and on the interval.
+    /// Deleting finished messages failing.
     delete_failing: Relog,
 }
 
@@ -620,7 +620,13 @@ impl ObjectSource {
         self.messages_finished += deleted as u64;
         match failed.first() {
             Some((_, why)) => {
-                crate::retry_failed!(self.delete_failing.fail_due(why.clone()), name: "delete_failed", target: "sources", "a source could not delete its finished messages; trying again", queue = %self.queue.name(), count = failed.len());
+                crate::retry_failed!(
+                    self.delete_failing.fail_due(why.clone()),
+                    name: "delete_failed", target: "sources",
+                    "a source could not delete its finished messages; trying again",
+                    queue = %self.queue.name(),
+                    count = failed.len()
+                );
             }
             None => {
                 crate::recovered!(
@@ -963,7 +969,11 @@ fn sample_lag(queue: &dyn Queue, lag: &Mutex<Vec<PartitionLag>>, stop: &Receiver
                 *lag.lock() = vec![depth];
             }
             Some(Err(Unread::Failed(why))) => {
-                crate::retry_failed!(failing.fail_due(why), name: "depth_unread", target: "sources", "the queue's depth could not be read, so its lag is not reported");
+                crate::retry_failed!(
+                    failing.fail_due(why),
+                    name: "depth_unread", target: "sources",
+                    "the queue's depth could not be read, so its lag is not reported"
+                );
             }
         }
         if !matches!(stop.recv_timeout(LAG_SAMPLE_INTERVAL), Err(RecvTimeoutError::Timeout)) {

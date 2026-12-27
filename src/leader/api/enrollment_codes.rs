@@ -7,7 +7,6 @@ use crate::leader::enrollment_codes::{
     DEFAULT_LIFETIME_HOURS, DEFAULT_USES, ENROLLMENT_RETRIED, NamesAuthority, Presenting, Standing, authority_of,
 };
 use crate::leader::envelope::{Envelope, Refusal};
-use crate::leader::relog;
 use crate::leader::secrets::Secret;
 use crate::leader::store::{Actor, EnrollmentCodeRecord, NewEnrollmentCode, Spend, WorkerKind};
 use crate::leader::{AppState, auth, run_store, tls};
@@ -502,12 +501,12 @@ pub(crate) async fn enroll(State(state): State<AppState>, Json(req): Json<Enroll
 /// An enrollment refused, said here: the worker holding the enrollment code reads it in its own log, and an operator
 /// reading the leader's sees which worker is stuck and whether waiting will help (`retry`).
 fn refused_enrollment(subject: &str, error: String, retry: bool) -> Json<EnrollResult> {
-    // A worker told to retry does, on a backoff, and is refused the same way until this leader mends: said once
-    // per change and on the interval. A settled refusal is each worker's own, and is said each time.
+    // A worker told to retry does, on a backoff, and is refused the same way until this leader mends. A settled
+    // refusal is each worker's own, and is said each time.
     if !retry {
         tracing::warn!(name: "refused", target: "enrollment", %subject, %error, retry, "an enrollment was refused");
     } else {
-        crate::retry_failed!(relog(&ENROLLMENT_RETRIED, error.clone()), name: "refused", target: "enrollment", "an enrollment was refused", %subject, retry);
+        crate::retry_failed!(ENROLLMENT_RETRIED.lock().fail_due(error.clone()), name: "refused", target: "enrollment", "an enrollment was refused", %subject, retry);
     }
     Json(EnrollResult {
         ok: false,

@@ -412,7 +412,7 @@ async fn entitled_now(state: &AppState, group_id: &str) -> (Option<String>, Vec<
                 &entitled(&data_dir, &entitlements, &for_group),
                 // Unreadable, a beat entitles no certificate and the next one tries again.
                 &certificate_versions(&store).unwrap_or_else(|e| {
-                    crate::retry_failed!(relog(&CERTIFICATES_UNREADABLE, e), name: "unreadable", target: "certificates", "the certificate versions could not be read, so this heartbeat is answered with none", subject = %for_group);
+                    crate::retry_failed!(CERTIFICATES_UNREADABLE.lock().fail_due(e), name: "unreadable", target: "certificates", "the certificate versions could not be read, so this heartbeat is answered with none", subject = %for_group);
                     Default::default()
                 }),
             ),
@@ -440,7 +440,7 @@ async fn to_run(
     tokio::task::spawn_blocking(move || {
         let captures_for = captures.invitations_for(&worker_id, &group_id, |source| registry.assignments.worker(&group_id, source));
         let secrets = store.secrets_for_delivery(&entitled, &held).unwrap_or_else(|e| {
-            crate::retry_failed!(relog(&SECRETS_NOT_DELIVERED, e.to_string()), name: "not_delivered", target: "secrets", "the secrets a worker is entitled to could not be read, so this heartbeat delivers none", subject = %worker_id, group = %group_id);
+            crate::retry_failed!(SECRETS_NOT_DELIVERED.lock().fail_due(e.to_string()), name: "not_delivered", target: "secrets", "the secrets a worker is entitled to could not be read, so this heartbeat delivers none", subject = %worker_id, group = %group_id);
             Default::default()
         });
         (captures_for, secrets)
@@ -860,19 +860,10 @@ mod blocking_tests {
 
 // -- shared by the leader's modules -----------------------------------------
 
-/// A failure each request meets while it lasts, logged as [`crate::logs::Relog`] decides. Counts this one, and gives
-/// the line when it is due.
-fn relog(failing: &'static Mutex<crate::logs::Relog>, why: String) -> Option<crate::logs::Due> {
-    failing.lock().fail_due(why)
-}
-
-const fn relogged() -> Mutex<crate::logs::Relog> {
-    Mutex::new(crate::logs::Relog::new())
-}
-
-static CERTIFICATES_UNREADABLE: Mutex<crate::logs::Relog> = relogged();
-static SECRETS_NOT_DELIVERED: Mutex<crate::logs::Relog> = relogged();
-static LEDGER_UNREADABLE: Mutex<crate::logs::Relog> = relogged();
+// Failures each request meets while they last.
+static CERTIFICATES_UNREADABLE: Mutex<crate::logs::Relog> = Mutex::new(crate::logs::Relog::new());
+static SECRETS_NOT_DELIVERED: Mutex<crate::logs::Relog> = Mutex::new(crate::logs::Relog::new());
+static LEDGER_UNREADABLE: Mutex<crate::logs::Relog> = Mutex::new(crate::logs::Relog::new());
 
 /// How recently a worker must have beaten to count as heartbeating: the window past which what it said stops
 /// counting as current.

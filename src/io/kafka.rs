@@ -701,7 +701,11 @@ impl KafkaSource {
     fn place_held(&mut self) -> Result<(), IoError> {
         let held: Vec<((String, i32), client::Placing)> = {
             let state = self.slot.lock();
-            if state.unplaced.is_empty() || Instant::now() < self.place_retry_at {
+            if state.unplaced.is_empty() {
+                self.place_failing.clear();
+                return Ok(());
+            }
+            if Instant::now() < self.place_retry_at {
                 return Ok(());
             }
             state

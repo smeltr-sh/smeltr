@@ -7,7 +7,7 @@ use crate::leader::registry::authority_to_hand;
 use crate::leader::{AppState, BUILD_HEADER, LEDGER_PAGE, LEDGER_UNREADABLE, RELEASE_HEADER};
 use crate::leader::{Refused, record};
 use crate::leader::{auth, blocking, build_name, capture, entitled_now, forget, git};
-use crate::leader::{relog, run_store, settle_assignments, store, streamed, tls, to_run, upload_pack};
+use crate::leader::{run_store, settle_assignments, store, streamed, tls, to_run, upload_pack};
 use axum::Router;
 use axum::extract::{Extension, Json, Path, Query, State};
 use axum::http::{StatusCode, header};
@@ -185,7 +185,7 @@ pub(crate) async fn ledger(
         let mut after: Option<String> = None;
         loop {
             let page = store.ledger_page(&group, &key, after.as_deref(), LEDGER_PAGE).map_err(|e| {
-                crate::retry_failed!(relog(&LEDGER_UNREADABLE, e.to_string()), name: "ledger_unreadable", target: "store", "what a source has already read could not be listed in full, so the worker may read some of it again", %group, source = %key.source, place = %key.place);
+                crate::retry_failed!(LEDGER_UNREADABLE.lock().fail_due(e.to_string()), name: "ledger_unreadable", target: "store", "what a source has already read could not be listed in full, so the worker may read some of it again", %group, source = %key.source, place = %key.place);
                 std::io::Error::other(e.to_string())
             })?;
             for entry in &page {

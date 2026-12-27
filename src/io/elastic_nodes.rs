@@ -67,9 +67,9 @@ struct State {
     looked: Option<Instant>,
     /// A sender is looking up now; the others go on with what is known.
     looking: bool,
-    /// Sniffing never worked: said once per change and on the interval, until it does.
+    /// Sniffing failing, and no nodes known yet.
     failing: Relog,
-    /// A refresh failing while nodes are known: said the same way, cleared by one that lands.
+    /// A refresh failing while nodes are known.
     refreshing: Relog,
 }
 
@@ -190,7 +190,7 @@ impl Nodes {
         state.looked = Some(Instant::now());
         match learned {
             Ok(nodes) => {
-                state.failing.clear();
+                let failed_secs = state.failing.clear().map(|lasted| lasted.as_secs());
                 crate::recovered!(state.refreshing.clear(), name: "refresh_recovered", target: "destinations", "an Elasticsearch destination learned the cluster's nodes again", destination = %self.subject);
                 let before: Vec<&Node> = state.nodes.iter().map(|l| &l.node).collect();
                 if before != nodes.iter().collect::<Vec<_>>() {
@@ -199,6 +199,7 @@ impl Nodes {
                         destination = %self.subject,
                         nodes = nodes.len(),
                         in_zone = nodes.iter().filter(|n| n.in_zone).count(),
+                        failed_secs,
                         "an Elasticsearch destination learned the cluster's nodes"
                     );
                 }

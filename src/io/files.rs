@@ -1493,7 +1493,8 @@ impl Writer {
                                 failing.fail_due(why.clone()),
                                 name: "commit_failed", target: "destinations",
                                 "a commit failed; trying again until the destination stalls",
-                                destination = %subject, stall_after_secs = config.stall_after.as_secs()
+                                destination = %subject,
+                                stall_after_secs = config.stall_after.as_secs()
                             );
                         }
                         CommitError::Unfit(_) => {}

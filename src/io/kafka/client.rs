@@ -1844,8 +1844,8 @@ impl Routes {
                 self.changed();
             }
             Ok(()) => {
-                self.0.subscribing.lock().clear();
-                tracing::info!(name: "subscribed", target: "sources", group = %self.group(), topics = topics.len(), "the client subscribed to its topics")
+                let failed_secs = self.0.subscribing.lock().clear().map(|lasted| lasted.as_secs());
+                tracing::info!(name: "subscribed", target: "sources", group = %self.group(), topics = topics.len(), failed_secs, "the client subscribed to its topics")
             }
         }
     }
@@ -2437,7 +2437,12 @@ fn measure_lag(
         }
     }
 
-    let mut any_failed = false;
+    if by_slot.is_empty() {
+        unmeasured.clear();
+        return;
+    }
+
+    let mut failed = None;
     for (slot, partitions) in by_slot {
         let mut lags = Vec::new();
         for (topic, partition, position) in partitions {
@@ -2450,9 +2455,7 @@ fn measure_lag(
             let (_, high) = match consumer.fetch_watermarks(&topic, partition, LAG_QUERY_TIMEOUT) {
                 Ok(marks) => marks,
                 Err(e) => {
-                    any_failed = true;
-                    // The partition is a field, not part of the fault: each failing partition would otherwise be a new one.
-                    crate::retry_failed!(unmeasured.fail_due(format!("a high watermark could not be read: {e}")), name: "lag_unmeasured", target: "sources", "a partition's lag could not be measured; trying again", group = %routes.group(), %topic, partition);
+                    failed = Some((topic, partition, e));
                     continue;
                 }
             };
@@ -2471,7 +2474,18 @@ fn measure_lag(
             slot.lock().lag = lags;
         }
     }
-    if !any_failed {
+    // Once for the round, whatever number of partitions failed in it. The partition is a field, not part of the
+    // message: each failing partition would otherwise be a new one.
+    if let Some((topic, partition, e)) = failed {
+        crate::retry_failed!(
+            unmeasured.fail_due(format!("a high watermark could not be read: {e}")),
+            name: "lag_unmeasured", target: "sources",
+            "a partition's lag could not be measured; trying again",
+            group = %routes.group(),
+            %topic,
+            partition
+        );
+    } else {
         crate::recovered!(unmeasured.clear(), name: "lag_measured_again", target: "sources", "a source's lag is measured again", group = %routes.group());
     }
 }
@@ -3397,9 +3411,9 @@ mod tests {
     #[test]
     fn lag_that_cannot_be_measured_is_logged_until_it_is() {
         use rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr};
-        let slot = Arc::new(Slot::new(&config(&["a"]), 0, 1));
-        let (mock, routes, consumer) = client_on(&["a"], 3, 1, std::slice::from_ref(&slot));
-        assert_eq!(fill_n(&routes, &slot, 3, 3).len(), 3);
+        let slot = Arc::new(Slot::new(&config(&["a", "b"]), 0, 1));
+        let (mock, routes, consumer) = client_on(&["a", "b"], 3, 1, std::slice::from_ref(&slot));
+        assert_eq!(fill_n(&routes, &slot, 3, 6).len(), 6);
         let mut unmeasured = crate::logs::Relog::new();
         let mut measure = |age: bool| {
             if age {
@@ -3412,9 +3426,17 @@ mod tests {
         mock.request_errors(RDKafkaApiKey::ListOffsets, &refused);
         assert_eq!(measure(false), unread(1));
         assert_eq!(measure(false), [], "logged already");
-        assert_eq!(measure(true), unread(2));
+        assert_eq!(
+            measure(true),
+            unread(2),
+            "a round is one try, however many partitions fail in it"
+        );
         mock.clear_request_errors(RDKafkaApiKey::ListOffsets);
         assert_eq!(measure(false), [("lag_measured_again".to_string(), None)]);
+        mock.request_errors(RDKafkaApiKey::ListOffsets, &refused);
+        assert_eq!(measure(false), unread(1));
+        consumer.unassign().unwrap();
+        assert_eq!(measure(false), [], "with no partition left nothing is measured");
         routes.close_queues();
     }
 

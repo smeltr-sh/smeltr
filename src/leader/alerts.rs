@@ -151,7 +151,7 @@ pub(crate) struct Failing {
     pub(crate) since: i64,
     /// When the last one did.
     last: i64,
-    pub(crate) message: crate::logs::Noted,
+    pub(crate) message: String,
     #[serde(skip)]
     logged: crate::logs::Relog,
 }
@@ -177,30 +177,27 @@ impl Alerts {
     /// Record that `channel` did not take a send, and log why when it is due.
     fn failed(&self, channel: &Channel, why: String, now: i64) {
         let mut held = self.held();
-        let was = held.remove(&channel.id);
-        let since = was.as_ref().map_or(now, |was| was.since);
-        let mut logged = was.as_ref().map(|was| was.logged.clone()).unwrap_or_default();
-        let message = match (logged.fail_due(why.clone()), was) {
-            (None, Some(was)) => was.message,
-            (due, _) => crate::noted!(
-                name: "send_failed", target: "alerts",
-                "an alert channel did not take what was sent",
-                why,
-                channel = %channel.name, tries = due.map(|due| due.tries)
-            ),
-        };
+        let was = held.remove(&channel.id).map(|was| (was.since, was.logged));
+        let (since, mut logged) = was.unwrap_or((now, Default::default()));
+        crate::retry_failed!(
+            logged.fail_due(why.clone()),
+            name: "send_failed", target: "alerts",
+            "an alert channel did not take what was sent",
+            channel = %channel.name
+        );
         let failing = Failing {
             channel: channel.name.clone(),
             since,
             last: now,
-            message,
+            message: why,
             logged,
         };
         held.insert(channel.id.clone(), failing);
     }
 
-    fn took(&self, channel: &str) {
-        self.held().remove(channel);
+    /// `channel` took a send. How long it had been failing, when it was.
+    fn took(&self, channel: &str) -> Option<Duration> {
+        self.held().remove(channel)?.logged.clear()
     }
 
     /// Forget the failures of channels that are gone.
@@ -678,9 +675,9 @@ async fn look(state: &AppState) -> Result<(), StoreError> {
                     channel = %channel.name,
                     raised,
                     cleared,
+                    failed_secs = state.alerts.took(&channel.id).map(|lasted| lasted.as_secs()),
                     "an alert channel took what was sent"
                 );
-                state.alerts.took(&channel.id)
             }
             Err(Unsent::Later(why)) => {
                 tracing::info!(name: "deferred", target: "alerts", channel = %channel.name, "an alert channel asked to be sent it later: {why}");
@@ -1182,10 +1179,17 @@ mod tests {
             "{}",
             w.message
         );
+        alerts.failed(&c, "the webhook answered 500".to_string(), 11);
+        assert_eq!(
+            alerts.failing()["c1"].message,
+            "the webhook answered 500",
+            "the latest, logged or not"
+        );
         alerts.held().get_mut("c1").unwrap().logged.age();
         let logged = crate::logs::tried(|| alerts.failed(&c, "the webhook answered 503".to_string(), 11));
-        assert_eq!(logged, [("send_failed".to_string(), Some(2))], "it is while it lasts");
-        alerts.took("c1");
+        assert_eq!(logged, [("send_failed".to_string(), Some(3))], "it is while it lasts");
+        assert!(alerts.took("c1").is_some(), "it had been failing");
+        assert_eq!(alerts.took("c1"), None);
         assert!(alerts.failing().is_empty());
     }
 
