@@ -237,13 +237,6 @@
       If two of the pipeline's schemas describe one field, the column gets the description from the
       schema listed first in the <strong>Produces</strong> bar.
     </li>
-    <li>
-      If several pipelines write one table, empty column comments get their descriptions from the
-      pipeline that sends the first record after Smeltr opens the table.
-    </li>
-    <li>
-      If records for one table give different table descriptions, the table gets the first one.
-    </li>
     <li>Smeltr cuts a description to 255 bytes.</li>
   </ul>
   <h2 id="fields">Fill in a schema's fields</h2>
