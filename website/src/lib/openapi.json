@@ -28426,7 +28426,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_accounts",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_accounts"
@@ -28446,7 +28446,7 @@
         "x-smeltr-query": null
       },
       "post": {
-        "description": "For a script, create an account with `authSource` set to `key`, then create a key for it with `POST /api/accounts/{id}/keys`. For a person who signs in with a password, set `authSource` to `local`. The answer then has a `temporaryPassword`. Save it, because the leader does not show it again. The person chooses a new password at the first sign-in.\n\nThe account can do only what its `roles` allow. Send names from `GET /api/roles`. Give a person at least one role, because a person with no role cannot sign in. An account for a person who signs in through your OpenID provider is created at the first sign-in, so you cannot create one here.\n\nIf the username is taken, the request is refused with 409.\n\nThe status of the answer is 201.",
+        "description": "For a script, create an account with `authSource` set to `key`, then create a key for it with `POST /api/accounts/{id}/keys`. For a person who signs in with a password, set `authSource` to `local`. The answer then has a `temporaryPassword`. Save it, because the leader does not show it again. The person chooses a new password at the first sign-in.\n\nThe account can do only what its `roles` allow. Send names from `GET /api/roles`. Give a person at least one role, because a person with no role cannot sign in. An account for a person who signs in through your OpenID provider is created at the first sign-in, so you cannot create one here.\n\nThe status of the answer is 201.",
         "parameters": [],
         "requestBody": {
           "content": {
@@ -28609,11 +28609,11 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_accounts",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_accounts",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "Another account already has this username, perhaps a disabled one. Choose another."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_accounts",
@@ -28648,7 +28648,7 @@
     },
     "/api/accounts/{id}": {
       "delete": {
-        "description": "You cannot undo this. The account's keys and AI agent conversations are deleted too.\n\nDisable the account first with `PATCH /api/accounts/{id}`. The request is refused with 409 for an enabled account, and always for the account with the username `admin`.",
+        "description": "You cannot undo this. The account's keys and AI agent conversations are deleted too.\n\nDisable the account first with `PATCH /api/accounts/{id}`.",
         "parameters": [
           {
             "in": "path",
@@ -28695,15 +28695,15 @@
           },
           "403": {
             "$ref": "#/components/responses/DELETE_api_accounts__id_",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/DELETE_api_accounts__id_",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no account with this ID. Look it up in `GET /api/accounts`."
           },
           "409": {
             "$ref": "#/components/responses/DELETE_api_accounts__id_",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The account is enabled. Disable it with `PATCH /api/accounts/{id}` first.\n\nThe account with the username `admin` can never be deleted."
           },
           "default": {
             "$ref": "#/components/responses/DELETE_api_accounts__id_"
@@ -28724,7 +28724,7 @@
         "x-smeltr-query": null
       },
       "patch": {
-        "description": "Send only the fields to change, and at least one. If one change is refused, none is saved. `roles` replaces the whole list.\n\nIf you set `enabled` to false, the account's sessions end and all its keys are revoked. If you enable it again, a key account needs new keys.\n\nThe request is refused with 409 if it would leave no enabled administrator who signs in with a password. It is also refused with 409 if you send `roles` for an account with `authSource` set to `oidc`, because the groups at the OpenID provider decide its roles.",
+        "description": "Send only the fields to change, and at least one. If one change is refused, none is saved. `roles` replaces the whole list.\n\nIf you set `enabled` to false, the account's sessions end and all its keys are revoked. If you enable it again, a key account needs new keys.",
         "parameters": [
           {
             "in": "path",
@@ -28871,15 +28871,15 @@
           },
           "403": {
             "$ref": "#/components/responses/PATCH_api_accounts__id_",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/PATCH_api_accounts__id_",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no account with this ID. Look it up in `GET /api/accounts`."
           },
           "409": {
             "$ref": "#/components/responses/PATCH_api_accounts__id_",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "This change would leave no enabled administrator who signs in with a password. First give the role `administrator` to another enabled account with `authSource` set to `local`.\n\nYou sent `roles`, but the groups at the OpenID provider decide this account's roles. Leave `roles` out, and change its groups there."
           },
           "413": {
             "$ref": "#/components/responses/PATCH_api_accounts__id_",
@@ -28914,7 +28914,7 @@
     },
     "/api/accounts/{id}/keys": {
       "post": {
-        "description": "Save the `key` in the answer, because the leader does not show it again. A script sends it as `Authorization: Bearer`, followed by the key.\n\n`expiresInDays` is 1 or more, and 90 if you leave it out. For a key that never expires, send null. `label` can be up to 128 characters long. An account can have several keys, so you can give a script a new key before you revoke the old one.\n\nIf the account's `authSource` is not `key`, the request is refused with 404. If the account is disabled, it is refused with 409.\n\nThe status of the answer is 201.",
+        "description": "Save the `key` in the answer, because the leader does not show it again. A script sends it as `Authorization: Bearer`, followed by the key.\n\n`expiresInDays` is 1 or more, and 90 if you leave it out. For a key that never expires, send null. `label` can be up to 128 characters long. An account can have several keys, so you can give a script a new key before you revoke the old one.\n\nThe status of the answer is 201.",
         "parameters": [
           {
             "in": "path",
@@ -29012,15 +29012,15 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_accounts__id__keys",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_accounts__id__keys",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no key account with this ID. Look it up in `GET /api/accounts`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_accounts__id__keys",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The account is disabled. Enable it with `PATCH /api/accounts/{id}` first."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_accounts__id__keys",
@@ -29110,11 +29110,11 @@
           },
           "403": {
             "$ref": "#/components/responses/DELETE_api_accounts__id__keys__key_",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/DELETE_api_accounts__id__keys__key_",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The account has no such key, or the key is already revoked. Look it up in `GET /api/accounts`."
           },
           "default": {
             "$ref": "#/components/responses/DELETE_api_accounts__id__keys__key_"
@@ -29137,7 +29137,7 @@
     },
     "/api/accounts/{id}/reset-password": {
       "post": {
-        "description": "The old password stops working and the account's sessions end. Save the `temporaryPassword` in the answer, because the leader does not show it again. The person chooses a new password at the next sign-in.\n\nOnly an account with `authSource` set to `local` has a password. For any other account, the request is refused with 409.",
+        "description": "The old password stops working and the account's sessions end. Save the `temporaryPassword` in the answer, because the leader does not show it again. The person chooses a new password at the next sign-in.",
         "parameters": [
           {
             "in": "path",
@@ -29196,15 +29196,15 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_accounts__id__reset-password",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_accounts__id__reset-password",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no account with this ID. Look it up in `GET /api/accounts`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_accounts__id__reset-password",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The account has no password, because its `authSource` is not `local`. For a key account, create a new key with `POST /api/accounts/{id}/keys`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_accounts__id__reset-password"
@@ -29280,11 +29280,11 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_accounts__id__revoke-sessions",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_accounts__id__revoke-sessions",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no account with this ID. Look it up in `GET /api/accounts`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_accounts__id__revoke-sessions"
@@ -29352,7 +29352,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_agent_conversations",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "409": {
             "$ref": "#/components/responses/GET_api_agent_conversations",
@@ -29466,7 +29466,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_agent_conversations",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_agent_conversations",
@@ -29556,7 +29556,7 @@
           },
           "403": {
             "$ref": "#/components/responses/DELETE_api_agent_conversations__id_",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/DELETE_api_agent_conversations__id_",
@@ -29704,7 +29704,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_agent_conversations__id_",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "404": {
             "$ref": "#/components/responses/GET_api_agent_conversations__id_",
@@ -29800,7 +29800,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__context",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__context",
@@ -29938,7 +29938,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__messages",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__messages",
@@ -30028,7 +30028,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__stop",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__stop",
@@ -30108,7 +30108,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_agent_models",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "409": {
             "$ref": "#/components/responses/GET_api_agent_models",
@@ -30212,7 +30212,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_agent_web-page",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "409": {
             "$ref": "#/components/responses/GET_api_agent_web-page",
@@ -30319,7 +30319,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_areas__area_",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "404": {
             "$ref": "#/components/responses/GET_api_areas__area_",
@@ -30443,7 +30443,7 @@
           },
           "403": {
             "$ref": "#/components/responses/PUT_api_areas__area__destinations",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/PUT_api_areas__area__destinations",
@@ -30575,7 +30575,7 @@
           },
           "403": {
             "$ref": "#/components/responses/DELETE_api_areas__area__files__path_",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/DELETE_api_areas__area__files__path_",
@@ -30686,7 +30686,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_areas__area__files__path_",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "404": {
             "$ref": "#/components/responses/GET_api_areas__area__files__path_",
@@ -30822,7 +30822,7 @@
           },
           "403": {
             "$ref": "#/components/responses/PUT_api_areas__area__files__path_",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/PUT_api_areas__area__files__path_",
@@ -30959,7 +30959,7 @@
           },
           "403": {
             "$ref": "#/components/responses/PUT_api_areas__area__grok-patterns",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/PUT_api_areas__area__grok-patterns",
@@ -31114,7 +31114,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_areas__area__imports",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_areas__area__imports",
@@ -31247,7 +31247,7 @@
           },
           "403": {
             "$ref": "#/components/responses/PUT_api_areas__area__lookups",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/PUT_api_areas__area__lookups",
@@ -31400,7 +31400,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_areas__area__lookups_columns",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "404": {
             "$ref": "#/components/responses/GET_api_areas__area__lookups_columns",
@@ -31515,7 +31515,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_areas__area__lookups_file",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "404": {
             "$ref": "#/components/responses/GET_api_areas__area__lookups_file",
@@ -31670,7 +31670,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_areas__area__lookups_mmdb",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "404": {
             "$ref": "#/components/responses/GET_api_areas__area__lookups_mmdb",
@@ -31803,7 +31803,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_areas__area__lookups_upload",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_areas__area__lookups_upload",
@@ -31975,7 +31975,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_areas__area__moves",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_areas__area__moves",
@@ -32086,7 +32086,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_areas__area__pipeline-callers",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "404": {
             "$ref": "#/components/responses/GET_api_areas__area__pipeline-callers",
@@ -32185,7 +32185,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_areas__area__pipelines",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "404": {
             "$ref": "#/components/responses/GET_api_areas__area__pipelines",
@@ -32304,7 +32304,7 @@
           },
           "403": {
             "$ref": "#/components/responses/DELETE_api_areas__area__pipelines__id_",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/DELETE_api_areas__area__pipelines__id_",
@@ -32429,7 +32429,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_areas__area__pipelines__id_",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "404": {
             "$ref": "#/components/responses/GET_api_areas__area__pipelines__id_",
@@ -32589,7 +32589,7 @@
           },
           "403": {
             "$ref": "#/components/responses/PUT_api_areas__area__pipelines__id_",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/PUT_api_areas__area__pipelines__id_",
@@ -32711,7 +32711,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_areas__area__pipelines__id__export",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "404": {
             "$ref": "#/components/responses/GET_api_areas__area__pipelines__id__export",
@@ -32902,7 +32902,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_areas__area__pipelines__id__export_contents",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "404": {
             "$ref": "#/components/responses/GET_api_areas__area__pipelines__id__export_contents",
@@ -33030,7 +33030,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_capture-filter",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_capture-filter",
@@ -33214,7 +33214,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_completions",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_completions",
@@ -33365,7 +33365,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_imports",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_imports",
@@ -33537,7 +33537,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_moves",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_moves",
@@ -33854,7 +33854,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_pipeline",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_pipeline",
@@ -34062,7 +34062,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_routes",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_routes",
@@ -34219,7 +34219,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_schema-import",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_schema-import",
@@ -34327,7 +34327,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_areas__area__samples",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "404": {
             "$ref": "#/components/responses/GET_api_areas__area__samples",
@@ -34467,7 +34467,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_areas__area__samples",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_areas__area__samples",
@@ -34599,7 +34599,7 @@
           },
           "403": {
             "$ref": "#/components/responses/DELETE_api_areas__area__samples__id_",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/DELETE_api_areas__area__samples__id_",
@@ -34723,7 +34723,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_areas__area__samples__id_",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "404": {
             "$ref": "#/components/responses/GET_api_areas__area__samples__id_",
@@ -34882,7 +34882,7 @@
           },
           "403": {
             "$ref": "#/components/responses/PUT_api_areas__area__samples__id_",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/PUT_api_areas__area__samples__id_",
@@ -35019,7 +35019,7 @@
           },
           "403": {
             "$ref": "#/components/responses/PUT_api_areas__area__schemas",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/PUT_api_areas__area__schemas",
@@ -35185,7 +35185,7 @@
           },
           "403": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources-and-routes",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources-and-routes",
@@ -35344,7 +35344,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_areas__area__sources__id__chart",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_areas__area__sources__id__chart"
@@ -35445,7 +35445,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_areas__area__sources__id__mark",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_areas__area__sources__id__mark",
@@ -35578,7 +35578,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_areas__area__sources__id__past",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_areas__area__sources__id__past"
@@ -35688,7 +35688,7 @@
           },
           "403": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources__id__preset",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources__id__preset",
@@ -35782,7 +35782,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_areas__area__sources__id__reset-history",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_areas__area__sources__id__reset-history",
@@ -35879,7 +35879,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_areas__area__sources__id__senders",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_areas__area__sources__id__senders"
@@ -36033,7 +36033,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_areas__area__sources__id__senders_chart",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_areas__area__sources__id__senders_chart"
@@ -36146,7 +36146,7 @@
           },
           "403": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources__id__senders_fields",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources__id__senders_fields",
@@ -36272,7 +36272,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_areas__area__sources__id__senders_mark",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_areas__area__sources__id__senders_mark",
@@ -36421,7 +36421,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_areas__area__sources__id__senders_past",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_areas__area__sources__id__senders_past"
@@ -36590,7 +36590,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_areas__area__stats",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "404": {
             "$ref": "#/components/responses/GET_api_areas__area__stats",
@@ -36715,7 +36715,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_areas__area__test-runs",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_areas__area__test-runs",
@@ -36819,7 +36819,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_areas__area__tests",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "404": {
             "$ref": "#/components/responses/GET_api_areas__area__tests",
@@ -36938,7 +36938,7 @@
           },
           "403": {
             "$ref": "#/components/responses/DELETE_api_areas__area__tests__id_",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/DELETE_api_areas__area__tests__id_",
@@ -37052,7 +37052,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_areas__area__tests__id_",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "404": {
             "$ref": "#/components/responses/GET_api_areas__area__tests__id_",
@@ -37221,7 +37221,7 @@
           },
           "403": {
             "$ref": "#/components/responses/PUT_api_areas__area__tests__id_",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/PUT_api_areas__area__tests__id_",
@@ -37384,7 +37384,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_areas__area__undo",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_areas__area__undo",
@@ -37507,7 +37507,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_areas__area__unreadable",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "404": {
             "$ref": "#/components/responses/GET_api_areas__area__unreadable",
@@ -37666,7 +37666,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_areas__area___section___id__connections",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "404": {
             "$ref": "#/components/responses/GET_api_areas__area___section___id__connections",
@@ -38343,7 +38343,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_branches",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_branches"
@@ -38448,7 +38448,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_branches",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_branches",
@@ -38562,7 +38562,7 @@
           },
           "403": {
             "$ref": "#/components/responses/DELETE_api_branches__name_",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/DELETE_api_branches__name_",
@@ -38695,7 +38695,7 @@
           },
           "403": {
             "$ref": "#/components/responses/PATCH_api_branches__name_",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/PATCH_api_branches__name_",
@@ -38836,7 +38836,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_branches__name__bring-current",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_branches__name__bring-current",
@@ -38971,7 +38971,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_branches__name__close",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_branches__name__close",
@@ -39124,7 +39124,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_branches__name__comments",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_branches__name__comments",
@@ -39259,7 +39259,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_branches__name__deploy",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_branches__name__deploy",
@@ -39371,7 +39371,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_branches__name__diff",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "404": {
             "$ref": "#/components/responses/GET_api_branches__name__diff",
@@ -39499,7 +39499,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_branches__name__open",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_branches__name__open",
@@ -39614,7 +39614,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_branches__name__overwrite",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_branches__name__overwrite",
@@ -39751,7 +39751,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_branches__name__reviews",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_branches__name__reviews",
@@ -39848,7 +39848,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_branches__name__schema-findings",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "404": {
             "$ref": "#/components/responses/GET_api_branches__name__schema-findings",
@@ -39962,7 +39962,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_branches__name__test-runs",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_branches__name__test-runs",
@@ -40055,7 +40055,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_branches__name__tests",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "404": {
             "$ref": "#/components/responses/GET_api_branches__name__tests",
@@ -40187,7 +40187,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_branches__name__threads__id_",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_branches__name__threads__id_",
@@ -40284,7 +40284,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_branches__name__timeline",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "404": {
             "$ref": "#/components/responses/GET_api_branches__name__timeline",
@@ -40464,7 +40464,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_captures",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_captures",
@@ -40547,7 +40547,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_captures_mine",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_captures_mine"
@@ -40651,7 +40651,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_captures_paste",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_captures_paste",
@@ -40737,7 +40737,7 @@
           },
           "403": {
             "$ref": "#/components/responses/DELETE_api_captures__session_",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/DELETE_api_captures__session_",
@@ -40819,7 +40819,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_captures__session_",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "404": {
             "$ref": "#/components/responses/GET_api_captures__session_",
@@ -40942,7 +40942,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_captures__session__records",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "404": {
             "$ref": "#/components/responses/GET_api_captures__session__records",
@@ -41025,7 +41025,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_captures__session__stop",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_captures__session__stop",
@@ -41097,7 +41097,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_certificates",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_certificates"
@@ -41232,7 +41232,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_certificates",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_certificates",
@@ -41341,7 +41341,7 @@
           },
           "403": {
             "$ref": "#/components/responses/PUT_api_certificates__name_",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/PUT_api_certificates__name_",
@@ -41616,7 +41616,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_enrollment-codes",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_enrollment-codes"
@@ -41721,11 +41721,11 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_enrollment-codes",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_enrollment-codes",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The leader is rotating its authority, and a code issued now would stop working when the leader switches to the new authority. Wait until `rotation` in `GET /api/settings/tls` is null, or abandon the rotation with `DELETE /api/settings/tls/rotation`.\n\nThe leader's authority has expired. If the leader serves the certificate `leader`, replace the authority with `POST /api/settings/tls/rotation`. If it serves another, choose a certificate from a valid authority with `PUT /api/settings/tls`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_enrollment-codes",
@@ -41807,11 +41807,11 @@
           },
           "403": {
             "$ref": "#/components/responses/DELETE_api_enrollment-codes__id_",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/DELETE_api_enrollment-codes__id_",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no enrollment code with this ID, or it is already withdrawn. Look it up in `GET /api/enrollment-codes`."
           },
           "default": {
             "$ref": "#/components/responses/DELETE_api_enrollment-codes__id_"
@@ -41879,7 +41879,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_flow",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_flow"
@@ -42241,7 +42241,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_logs",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_logs"
@@ -42352,7 +42352,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_main_deploy",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_main_deploy",
@@ -42472,7 +42472,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_main_diff",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "404": {
             "$ref": "#/components/responses/GET_api_main_diff",
@@ -42577,7 +42577,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_main_history",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_main_history"
@@ -42704,7 +42704,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_map",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "404": {
             "$ref": "#/components/responses/GET_api_map",
@@ -42814,7 +42814,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_map_measurements",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "404": {
             "$ref": "#/components/responses/GET_api_map_measurements",
@@ -42890,7 +42890,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_me_agent-instructions",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_me_agent-instructions"
@@ -42967,7 +42967,7 @@
           },
           "403": {
             "$ref": "#/components/responses/PUT_api_me_agent-instructions",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/PUT_api_me_agent-instructions",
@@ -43065,7 +43065,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_me_agent-permissions",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_me_agent-permissions"
@@ -43170,7 +43170,7 @@
           },
           "403": {
             "$ref": "#/components/responses/PUT_api_me_agent-permissions",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/PUT_api_me_agent-permissions",
@@ -43232,7 +43232,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_metrics",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_metrics"
@@ -43318,7 +43318,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_preview_certificate",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_preview_certificate",
@@ -43421,7 +43421,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_preview_format",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_preview_format",
@@ -43513,7 +43513,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_preview_line-breaker",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_preview_line-breaker",
@@ -43651,7 +43651,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_preview_onboard",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_preview_onboard",
@@ -43749,7 +43749,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_preview_schema-export",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_preview_schema-export",
@@ -43916,7 +43916,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_preview_schema-read",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_preview_schema-read",
@@ -44003,7 +44003,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_preview_schema-standards",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_preview_schema-standards"
@@ -44118,7 +44118,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_preview_sql",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_preview_sql",
@@ -44198,7 +44198,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_roles",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_roles"
@@ -44220,7 +44220,7 @@
     },
     "/api/roles/{name}": {
       "delete": {
-        "description": "Check who has the role first, with `GET /api/accounts`, because the request is not refused when accounts still have it. The role is taken from every account that has it. From its next request on, an account loses what only that role allowed. A person who has no other role can no longer sign in.\n\nIf you create the role again, you must give it to `local` and `key` accounts again. The role `administrator` cannot be deleted.",
+        "description": "Check who has the role first, with `GET /api/accounts`, because the request is not refused when accounts still have it. The role is taken from every account that has it. From its next request on, an account loses what only that role allowed. A person who has no other role can no longer sign in.\n\nIf you create the role again, you must give it to `local` and `key` accounts again.",
         "parameters": [
           {
             "in": "path",
@@ -44267,15 +44267,15 @@
           },
           "403": {
             "$ref": "#/components/responses/DELETE_api_roles__name_",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/DELETE_api_roles__name_",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no role with this name. Look it up in `GET /api/roles`."
           },
           "409": {
             "$ref": "#/components/responses/DELETE_api_roles__name_",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The role `administrator` can never be deleted."
           },
           "default": {
             "$ref": "#/components/responses/DELETE_api_roles__name_"
@@ -44392,7 +44392,7 @@
           },
           "403": {
             "$ref": "#/components/responses/PUT_api_roles__name_",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_roles__name_",
@@ -44472,7 +44472,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_secrets",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_secrets"
@@ -44564,7 +44564,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_secrets",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_secrets",
@@ -44650,7 +44650,7 @@
           },
           "403": {
             "$ref": "#/components/responses/DELETE_api_secrets__name_",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/DELETE_api_secrets__name_",
@@ -44783,7 +44783,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_secrets__name__references",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_secrets__name__references",
@@ -44901,7 +44901,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_secrets__name__verify",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_secrets__name__verify",
@@ -45014,7 +45014,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_secrets__name__versions",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_secrets__name__versions",
@@ -45112,7 +45112,7 @@
           },
           "403": {
             "$ref": "#/components/responses/DELETE_api_secrets__name__versions__version_",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/DELETE_api_secrets__name__versions__version_",
@@ -45276,7 +45276,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_series",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_series"
@@ -45343,7 +45343,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_series_metrics",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_series_metrics"
@@ -45407,7 +45407,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_settings_agent",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_settings_agent"
@@ -45537,7 +45537,7 @@
           },
           "403": {
             "$ref": "#/components/responses/PUT_api_settings_agent",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_settings_agent",
@@ -45618,7 +45618,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_settings_alerts",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_settings_alerts"
@@ -45704,7 +45704,7 @@
           },
           "403": {
             "$ref": "#/components/responses/PUT_api_settings_alerts_channels",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_settings_alerts_channels",
@@ -45835,7 +45835,7 @@
           },
           "403": {
             "$ref": "#/components/responses/PUT_api_settings_alerts_mail",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_settings_alerts_mail",
@@ -45985,7 +45985,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_settings_alerts_test",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_settings_alerts_test",
@@ -46080,7 +46080,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_settings_encryption-key",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_settings_encryption-key"
@@ -46162,7 +46162,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_settings_encryption-key_regenerate",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_settings_encryption-key_regenerate",
@@ -46231,7 +46231,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_settings_git-remote",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_settings_git-remote"
@@ -46332,7 +46332,7 @@
           },
           "403": {
             "$ref": "#/components/responses/PUT_api_settings_git-remote",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_settings_git-remote",
@@ -46413,7 +46413,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_settings_git-remote_sync",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_settings_git-remote_sync",
@@ -46503,7 +46503,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_settings_log-levels",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_settings_log-levels"
@@ -46612,7 +46612,7 @@
           },
           "403": {
             "$ref": "#/components/responses/PUT_api_settings_log-levels",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_settings_log-levels",
@@ -46689,7 +46689,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_settings_oidc",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_settings_oidc"
@@ -46790,11 +46790,11 @@
           },
           "403": {
             "$ref": "#/components/responses/PUT_api_settings_oidc",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_settings_oidc",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The leader's encryption key is missing or does not match. Check it with `GET /api/settings/encryption-key`."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_settings_oidc",
@@ -46891,7 +46891,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_settings_sessions",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_settings_sessions"
@@ -46999,7 +46999,7 @@
           },
           "403": {
             "$ref": "#/components/responses/PUT_api_settings_sessions",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_settings_sessions",
@@ -47145,7 +47145,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_settings_tls",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_settings_tls"
@@ -47295,7 +47295,7 @@
           },
           "403": {
             "$ref": "#/components/responses/PUT_api_settings_tls",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/PUT_api_settings_tls",
@@ -47490,7 +47490,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_settings_tls_acme",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_settings_tls_acme"
@@ -47736,7 +47736,7 @@
           },
           "403": {
             "$ref": "#/components/responses/PUT_api_settings_tls_acme",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_settings_tls_acme",
@@ -47923,7 +47923,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_settings_tls_acme_order",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_settings_tls_acme_order",
@@ -48084,7 +48084,7 @@
           },
           "403": {
             "$ref": "#/components/responses/DELETE_api_settings_tls_rotation",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "409": {
             "$ref": "#/components/responses/DELETE_api_settings_tls_rotation",
@@ -48263,7 +48263,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_settings_tls_rotation",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_settings_tls_rotation",
@@ -48432,7 +48432,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_settings_tls_rotation_cutover",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_settings_tls_rotation_cutover",
@@ -48606,7 +48606,7 @@
           },
           "403": {
             "$ref": "#/components/responses/PUT_api_settings_tls_rotation_deadline",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_settings_tls_rotation_deadline",
@@ -48687,7 +48687,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_settings_updates",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_settings_updates"
@@ -48768,7 +48768,7 @@
           },
           "403": {
             "$ref": "#/components/responses/PUT_api_settings_updates",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_settings_updates",
@@ -48845,7 +48845,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_settings_updates_check",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_settings_updates_check",
@@ -48914,7 +48914,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_settings_workers",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "422": {
             "$ref": "#/components/responses/GET_api_settings_workers",
@@ -49001,7 +49001,7 @@
           },
           "403": {
             "$ref": "#/components/responses/PUT_api_settings_workers",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_settings_workers",
@@ -49099,7 +49099,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_streams",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_streams"
@@ -49210,7 +49210,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_system",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_system"
@@ -49287,7 +49287,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_warnings",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_warnings"
@@ -49390,7 +49390,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_worker-groups",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "404": {
             "$ref": "#/components/responses/GET_api_worker-groups",
@@ -49524,7 +49524,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_worker-groups",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_worker-groups",
@@ -49644,7 +49644,7 @@
           },
           "403": {
             "$ref": "#/components/responses/DELETE_api_worker-groups__id_",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/DELETE_api_worker-groups__id_",
@@ -49777,7 +49777,7 @@
           },
           "403": {
             "$ref": "#/components/responses/PUT_api_worker-groups__id_",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/PUT_api_worker-groups__id_",
@@ -49889,7 +49889,7 @@
           },
           "403": {
             "$ref": "#/components/responses/PUT_api_worker-groups__id__hue",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/PUT_api_worker-groups__id__hue",
@@ -49979,7 +49979,7 @@
           },
           "403": {
             "$ref": "#/components/responses/GET_api_workers",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_workers"
@@ -50048,7 +50048,7 @@
           },
           "403": {
             "$ref": "#/components/responses/DELETE_api_workers__worker_id_",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/DELETE_api_workers__worker_id_",
@@ -50126,7 +50126,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_workers__worker_id__restart",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_workers__worker_id__restart",
@@ -50204,7 +50204,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_workers__worker_id__revoke",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_workers__worker_id__revoke",
@@ -50278,7 +50278,7 @@
           },
           "403": {
             "$ref": "#/components/responses/POST_api_workers__worker_id__shutdown",
-            "description": "The account needs a role with more access, the key was revoked or has expired, or the key's account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
+            "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
           "404": {
             "$ref": "#/components/responses/POST_api_workers__worker_id__shutdown",
