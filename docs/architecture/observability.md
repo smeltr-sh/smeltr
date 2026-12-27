@@ -2,49 +2,75 @@
 
 A system of the [design document](../smeltr-design.md).
 
-A process keeps two accounts of itself: counters and gauges in one registry,
-and logs in one buffer. The heartbeat carries both to the leader, and a bundle
-can route either through a pipeline to any destination.
+A process keeps two accounts of itself: metrics, in one registry, and logs, in
+one buffer. A worker's runtime keeps a third, streams: what it saw of its data.
+The heartbeat carries all three to the leader, and a bundle can route the first
+two through a pipeline to any destination.
+
+```mermaid
+flowchart LR
+  T[a process's threads] --> R[registry]
+  T --> B[log buffer]
+  TT[a runtime's transform threads] --> A[streams]
+  R -- heartbeat --> L[leader]
+  B -- heartbeat --> L
+  A -- heartbeat --> L
+  R --> MS[metrics source] --> P[a pipeline]
+  B --> LS[logs source] --> P
+  R --> ME[metrics endpoint]
+  B --> C[console]
+```
 
 ## Metrics
 
-Every thread records counters and gauges into one registry per process. A
-counter sums; a gauge keeps the last write. A counter holds a whole number,
-or a float where its total is not one, such as seconds spent. A sample is a
-name plus a label set, recorded once per batch and never threaded through
-kernels.
+Every thread records counters and gauges into one registry per process.
+
+- A counter sums. It holds a whole number, or a float where its total is not
+  one, such as seconds spent.
+- A gauge keeps the last write.
+- A sample is a name plus a label set, recorded once per batch and never
+  threaded through kernels.
 
 A metric is named by the Prometheus standard, so every consumer reads the
 name it was recorded under: a counter's name ends in _total, and a quantity
 is in its base unit, seconds or bytes, named last before that, as in
 `smeltr_tick_poll_seconds_total`. Whatever only goes up is a counter.
 
+### Who reads the registry
+
+Three consumers read it, for three audiences:
+
+- The heartbeat carries metrics to the leader for the live view of the fleet.
+- A **smeltr metrics source** turns the registry into ordinary records that
+  route through a pipeline to a real destination like any other data.
+- A worker's **metrics endpoint** answers a Prometheus scrape with every
+  counter's total and every gauge's current value.
+
 Consumers do not share a read position. Each reads through a **cursor** of
 its own, sees what accumulated since it last committed, and commits only
 once its delivery has landed, so a failed delivery leaves the counts owed.
+A scrape reads totals, beside every cursor rather than through one, and
+Prometheus takes the differences itself.
+
 A counter that did not move reports 0, so every reader tells an idle
 subject from a silent process: only a process that stopped reporting
 leaves a gap, and a subject reports before its first record.
-Three consumers, for three audiences: the heartbeat carries metrics to the
-leader for the live view of the fleet, a **smeltr metrics source** turns
-the registry into ordinary records that route through a pipeline to a real
-destination like any other data, and a worker's **metrics endpoint** answers a
-Prometheus scrape with every counter's total and every gauge's current value.
-A scrape reads totals, beside every cursor rather than through one, and
-Prometheus takes the differences itself. Metrics are the one place smeltr trades
-durability for simplicity: a dropped bucket loses one window of counts,
-never data. The metrics pipeline's own activity increments the registry,
-bounded because draining is timer-driven.
+
+Metrics are the one place smeltr trades durability for simplicity: a dropped
+bucket loses one window of counts, never data. The metrics pipeline's own
+activity increments the registry, bounded because draining is timer-driven.
 
 ## A worker's two registries
 
 A worker is two processes, each with a registry of its own: the supervisor's
 lives as long as the worker, a runtime's as long as its deployment. The leader
-hears every series once, from the process that wrote it. A metrics source runs
-in the runtime and reads the whole worker, because the supervisor mirrors its
-registry to the runtime once a heartbeat. The metrics endpoint runs in the
-supervisor, which outlives every runtime, and reads the whole worker the other
-way round: the supervisor mirrors what each report carries.
+hears every series once, from the process that wrote it.
+
+- A metrics source runs in the runtime and reads the whole worker, because the
+  supervisor mirrors its registry to the runtime once a heartbeat.
+- The metrics endpoint runs in the supervisor, which outlives every runtime,
+  and reads the whole worker the other way round: the supervisor mirrors what
+  each report carries.
 
 ```mermaid
 flowchart LR
@@ -59,17 +85,25 @@ flowchart LR
 ```
 
 A mirror is read by metrics sources and the metrics endpoint, never reported
-onward, so nothing either process wrote reaches the leader twice. Its cost is
-one heartbeat of delay on the supervisor's series in the runtime, and one
-report's on the runtime's series at the endpoint. A runtime that goes takes
-its gauges with it, and leaves its counters, which the next runtime's counts
-add to. A counter at the endpoint so never falls while the supervisor lives,
-and Prometheus reads a reset only when the supervisor restarts. The cost is
-that a counter a removed source wrote stays at its last total until then,
-and that the endpoint loses at most the runtime's last report. A series both
-processes write, like the logs buffer's own gauges, carries a `process` label
-naming the one that wrote it. A capture's carries none, since either process
-may run one: the endpoint adds the two processes' counts, as the leader does.
+onward, so nothing either process wrote reaches the leader twice.
+
+A runtime that goes takes its gauges with it, and leaves its counters, which
+the next runtime's counts add to. A counter at the endpoint so never falls
+while the supervisor lives, and Prometheus reads a reset only when the
+supervisor restarts.
+
+A series both processes write, like the logs buffer's own gauges, carries a
+`process` label naming the one that wrote it. A capture's carries none, since
+either process may run one: the endpoint adds the two processes' counts, as the
+leader does.
+
+What the mirrors cost:
+
+- The supervisor's series reach the runtime one heartbeat late, and the
+  runtime's reach the endpoint one report late.
+- At the endpoint, a counter that a removed source wrote stays at its last
+  total until the supervisor restarts.
+- The endpoint loses at most the runtime's last report.
 
 ## Logs
 
@@ -113,11 +147,13 @@ store, the Logs page and the Smeltr logs source.
   remote. A line from code that several services share has no service.
 
 A library's lines are the one exception to every line having a class and a
-type that says what happened. A library's line takes the class of the part of
-Smeltr it runs for; librdkafka's also get the service kafka. When it runs for
-no part of Smeltr it has no class, and the default level applies to it. A
-library says no type of its own, so its line's type is the library's name
-(`ureq`, `librdkafka`).
+type that says what happened:
+
+- A library's line takes the class of the part of Smeltr it runs for. When it
+  runs for no part of Smeltr it has no class.
+- librdkafka's lines also get the service kafka.
+- A library says no type of its own, so its line's type is the library's name
+  (`ureq`, `librdkafka`).
 
 ### Who reads a line
 
@@ -139,15 +175,19 @@ flowchart LR
 ```
 
 On a Kafka source's line, an override for kafka wins over one for sources. A
-process starts at its startup log level and keeps the leader's levels from its
+library's line with no class is kept at its service's level where one is set,
+and at the default otherwise.
+
+A process starts at its startup log level and keeps the leader's levels from its
 next heartbeat. A line of ours below its level is skipped before it is built.
 
 What bounds output is the call site. A loop that refuses a thousand records
 reports once, with a thousand in a field; occupancy is then a property of the
-code, which can be read, rather than of the traffic, which cannot. A path
-about to exit prints and goes, since a buffer has nothing to offer a process
-that will not outlive the handoff; an orderly exit empties the buffer first,
-bounded so that logs delay an exit no more than they may block a write.
+code, which can be read, rather than of the traffic, which cannot.
+
+A path about to exit prints and goes, since a buffer has nothing to offer a
+process that will not outlive the handoff. An orderly exit empties the buffer
+first, bounded so that logs delay an exit no more than they may block a write.
 
 ### What a line says
 
@@ -161,25 +201,33 @@ A line's level is what it asks of whoever reads it:
 | debug | A decision taken on the way, and a step skipped: what it chose, what it saw, what it left out. |
 | trace | Per record, per frame, per request. |
 
-A failure that begins has a line that ends it: the `cleared` or `recovered`
-line carries how long it held, so a reader of the log alone can see the
-outage whole. A failure that repeats is logged once, with its count, not once
-per retry; what a loop refuses it reports once with a count. A call site
-names a literal class and type with one constant sentence, and what varies
-rides in fields: `source`, `destination` or `pipeline` names the object the
-line is about, `subject` names anything else it is about, and `error` carries
-what failed. Every line about an object names it, whoever logs the line: its
-threads, a library its client uses, and its issues' `began` and `cleared` lines.
-Every refused answer the leader gives is logged by the layer
-that shapes it, and every security event by the store, once the change it
-records has committed, so neither depends on the handler remembering to. A
-security event is a `recorded` line of class `api`, and nothing else holds
-it. Every request a person
-or a key makes that changes something leaves a record of who made it: a
-security event, or a commit signed for them. One that left neither is recorded by the gate, under
-the method and path it came by, and logged at warn, so the handler that forgot
-is found. Every request and its answer are logged at trace, with who asked, the
-status and how long it took, and never a body.
+What a call site writes:
+
+- A call site names a literal class and type with one constant sentence, and
+  what varies rides in fields: `source`, `destination` or `pipeline` names the
+  object the line is about, `subject` names anything else it is about, and
+  `error` carries what failed.
+- Every line about an object names it, whoever logs the line: its threads, a
+  library its client uses, and its issues' `began` and `cleared` lines.
+- A line names what it is about, so a line deep in a commit names its source
+  and batch.
+- A failure that begins has a line that ends it: the `cleared` or `recovered`
+  line carries how long it held, so a reader of the log alone can see the
+  outage whole.
+- What a loop refuses it reports once with a count.
+
+What the leader's API logs:
+
+- Every refused answer the leader gives is logged by the layer that shapes
+  it, and every security event by the store, once the change it records has
+  committed, so neither depends on the handler remembering to. A security
+  event is a `recorded` line of class `api`, and nothing else holds it.
+- Every request a person or a key makes that changes something leaves a record
+  of who made it: a security event, or a commit signed for them. One that left
+  neither is recorded by the gate, under the method and path it came by, and
+  logged at warn, so the handler that forgot is found.
+- Every request and its answer are logged at trace, with who asked, the status
+  and how long it took, and never a body.
 
 A log line names a pipeline, a route or an account as the GUI does, with the
 name it had when the line was logged. Two pipelines, routes or accounts may
@@ -189,22 +237,21 @@ capture and a conversation have no name, so a line describes each one in place
 of a name, and gives its ID in a field of its own. A line that knows only a
 capture's ID gives just the ID.
 
-A line names what it is about, so a line deep in a commit names its source and
-batch. A thing that recurs, such as a failure retried every round, is logged at
-trace each time, and at debug when it starts and again while it goes on, often
-enough that its warning lasts while it does.
-
 ## What a heartbeat carries
 
-A heartbeat is fresh state and one window. The state -- what each thread is
-doing, what the supervisor holds, the commit it runs -- is read again for every
-beat. The window is what accumulates: the metric samples, logs, streams and
-progress gathered since the window before. Each window is numbered in the
-worker process's life and sent again, unchanged, until the leader answers,
-with what arrives meanwhile held for the next; the leader records each number
-once, so a lost answer costs a round trip and counts nothing twice. Logs keep
-their own sequence number and the boot id of the process that wrote them, and
-progress its item, so the leader keeps each once whichever beat carried it.
+A heartbeat is fresh state and one window.
+
+- The state -- what each thread is doing, what the supervisor holds, the
+  commit it runs -- is read again for every beat.
+- The window is what accumulates: the metric samples, logs, streams and
+  progress gathered since the window before.
+
+Each window is numbered in the worker process's life and sent again,
+unchanged, until the leader answers, with what arrives meanwhile held for the
+next; the leader records each number once, so a lost answer costs a round trip
+and counts nothing twice. Logs keep their own sequence number and the boot id
+of the process that wrote them, and progress its item, so the leader keeps each
+once whichever beat carried it.
 
 ```mermaid
 sequenceDiagram
@@ -219,22 +266,27 @@ sequenceDiagram
   W->>L: window 5, state
 ```
 
-Each part of a window has its share of the leader's limit. Logs and progress
-past theirs wait in order for the windows after. Counters go by whole threads:
-past their share, a window takes threads' counters in turn from where the last
-one stopped. What the rest count meanwhile stays owed and arrives summed on
-their turn, so a deployment with more series than fit lands its counts a few
-beats late. Gauges and facts are state, not window: every beat carries them for
-every thread, so what the leader shows of a thread is always its latest.
+Each part of a window has its share of the leader's limit:
 
-A beat past the leader's limit is refused, and its window is dropped rather
-than kept, since sent again it would be refused again; its progress goes back
-for the next window. A beat the leader cannot record is refused too, and its
-window goes again; only streams that will not write are left out and the rest
-recorded, since they would fail the same way every time the window came. One
-loud worker can fill the leader's cap at the expense of the rest. The last
-heartbeat is the notice that the worker is stopping, and nothing is held past
-it: a notice that does not land costs what it carried.
+- Logs and progress past theirs wait in order for the windows after.
+- Counters go by whole threads: past their share, a window takes threads'
+  counters in turn from where the last one stopped. What the rest count
+  meanwhile stays owed and arrives summed on their turn, so a deployment with
+  more series than fit lands its counts a few beats late.
+- Gauges go with the window, every thread's in every window, none waiting a
+  turn. A window sent again carries them as first read.
+- Facts are state: every beat reads them again for every thread.
+
+What a beat that fails costs:
+
+- A beat past the leader's limit is refused, and its window is dropped rather
+  than kept, since sent again it would be refused again. Its progress goes back
+  for the next window.
+- A beat the leader cannot record is refused too, and its window is re-sent.
+  Only streams that will not write are left out and the rest recorded, since
+  they would fail the same way every time the window came.
+- The last heartbeat is the notice that the worker is stopping, and nothing is
+  held past it: a notice that does not land costs what it carried.
 
 A log raised while logs are being delivered reaches the console and stops
 there. Otherwise a delivery that fails reports that it failed, and that report
@@ -269,9 +321,11 @@ flowchart LR
 A mirrored event reaches the runtime's readers only, never its console or its
 queue for the leader, so nothing the supervisor logged is written or delivered
 twice. Its cost is one heartbeat of delay on the supervisor's events, and the
-supervisor keeps them only while a runtime runs. With no runtime, the
-supervisor serves a capture itself, and its buffer is then the whole worker.
-In all-in-one the leader's own events are in that same supervisor buffer.
+supervisor keeps them only while a runtime runs.
+
+With no runtime, the supervisor serves a capture itself, and its buffer is then
+the whole worker. In all-in-one the leader's own events are in that same
+supervisor buffer.
 
 Every reader of a buffer has a queue of its own, as every metrics reader has a
 cursor of its own: a deployed logs source, a capture and the supervisor's
@@ -293,119 +347,173 @@ flowchart LR
   P[Parser, one batch per interval] -- fields, kinds, coverage --> A[account]
   U[records no route took, every batch] -- stream key --> A
   D[records delivered, every batch] -- each sender's records --> A
-  A -- report, then heartbeat --> L[leader: one row per field, per key]
-  A -- report, then heartbeat --> S[leader: a day row per sender]
-  L --> API[/api/streams]
+  A -- report, then heartbeat --> L[leader: by field and by key]
+  A -- report, then heartbeat --> S[leader: each sender's records]
+  L --> API["/api/streams"]
 ```
 
-A Parser tallies one batch per route per heartbeat interval: which fields it
-produced, how many records held each, and as what, and how many of an
-undeclared field's values read as a time: a shape the automatic time reading
-takes, or a count with an epoch's digits. A field all of whose values did is
-proposed as a `datetime`, from a sample or from production alike. The first batch to reach the
-route after the interval tallies, and every
-other batch runs untouched, so the cost follows the configuration and the
-clock rather than the traffic. A record no route took is keyed on every batch,
-because a stream nothing selects is what those records are: a HEC or S2S
-sender's sourcetype, an Elasticsearch sender's index, an object's bucket and
-directories, and otherwise the record's topic, which a receiver fills with the
-sender's address. A date, an account or a sequence number in a directory's name
-would make one stream many, so each directory with a digit in it is written `*`,
-and `*` directories at the end are left out:
-`AWSLogs/123456789012/CloudTrail/2026/10/` is `AWSLogs/*/CloudTrail/`. A batch
-that `Unmatched` blocks is keyed too, before it is held: the stream that blocked
-it is the one to set up. It is held until a new config, so its records are keyed
-once.
+### What a Parser tallies
+
+A Parser tallies one batch per route per heartbeat interval:
+
+- which fields it produced,
+- how many records held each, and as what,
+- how many of an undeclared field's values read as a time: a shape the
+  automatic time reading takes, or a count with an epoch's digits.
+
+A field all of whose values did is proposed as a `datetime`, from a sample or
+from production alike. The first batch to reach the route after the interval
+tallies, and every other batch runs untouched, so the cost follows the
+configuration and the clock rather than the traffic.
+
+### What a record no route took is keyed by
+
+A record no route took is keyed on every batch, representing streams formed by
+unrouted records. Its key is:
+
+- a HEC or S2S sender's sourcetype,
+- an Elasticsearch sender's index,
+- an object's bucket and directories,
+- a table's name,
+- and otherwise the record's topic, which a receiver fills with the sender's
+  address.
+
+A date, an account or a sequence number in a directory's name would make one
+stream many, so each directory with a digit in it is written `*`, and `*`
+directories at the end are left out: `AWSLogs/123456789012/CloudTrail/2026/10/`
+is `AWSLogs/*/CloudTrail/`.
+
+A batch that `Unmatched` blocks is keyed too, before it is held: the stream
+that blocked it is the one to set up. It is held until a new config, so its
+records are keyed once.
+
+### How senders are counted
 
 Senders are counted on every batch, since a sender that goes quiet is what they
 are for: each value of each string field a route delivers at the end of the
-pipeline, and the record's stream key, by the records that held it. A record
-counts once for each field, on the first route that delivers it, so a record two
-routes take is one record of its sender. A field is reported as counted in a window
-even when no record held it, because a sender is judged only where its field was
-counted. A field that passes its cap of values on a worker is counted no more
-there, and every report after says so; a value too long to name is not counted.
-Which fields an editor stopped watching or added (Normal detection) reaches each
-worker whole on every heartbeat answer.
+pipeline, and the record's stream key, by the records that held it.
 
-What one report carries is bounded by the code: a cap on field names per Parser
-and on keys per source, with the rows past either counted rather than named; a
-cap on how many fields of a source have their senders counted; and a cap on the
-values of each. A field name is data, not structure, and without the caps a
-source that invented names would grow a heartbeat without bound.
+- A record counts once for each field, on the first route that delivers it, so
+  a record two routes take is one record of its sender.
+- A field is reported as counted in a window even when no record held it,
+  because a sender is judged only where its field was counted.
+- A field that passes its cap of values on a worker is counted no more there,
+  and every report after says so.
+- A value too long to name is not counted.
+
+Which fields an editor stopped watching or added (Normal detection) reaches
+each worker whole on every heartbeat answer.
+
+### What bounds a report
+
+What one report carries is bounded by the code:
+
+- a cap on field names per Parser and on keys per source, with the rows past
+  either counted rather than named;
+- a cap on how many fields of a source have their senders counted;
+- a cap on the values of each.
+
+A field name is data, not structure, and without the caps a source that
+invented names would grow a heartbeat without bound.
+
+### What the leader accumulates
 
 The worker keeps no baseline. It reports a window and forgets it once the
 leader has it: the heartbeat's window ([What a heartbeat
 carries](#what-a-heartbeat-carries)), so a beat whose answer was lost counts
-nothing twice. The leader sums every window from every worker of a group into
-one row per field and per key, each with when it was first and last seen. It
-also adds a Parser's counts to a day row for the Parser and for each of its
-fields; a day row holds a count per five-minute bucket, the way a sender's rows
-are kept, so a proposed declaration reads production over the range its author
-picks. The day rows are kept as long as the registry's longest tier. The caps on
-field names and keys hold for all of these tables, so they grow with the
-configuration and not with the traffic. That accumulated shape is what a proposed
-declaration, a drift warning and the map's unrouted streams read (design doc,
-Deferred: runtime schema and learning are the leader's, never a worker's).
+nothing twice.
+
+The leader accumulates what every worker of a group reports, by field and by
+key, each with when it was first and last seen. A proposed declaration reads
+production over the range its author picks. A Parser's counts, and those of
+its fields, are kept as long as the registry's longest tier. The caps on field
+names and keys hold at the leader too, so what it holds of Parsers and streams
+grows with the configuration and not with the traffic.
+
+That accumulated shape is what a proposed declaration, a drift warning and the
+map's unrouted streams read (design doc, Deferred: runtime schema and learning
+are the leader's, never a worker's).
+
+### The warnings read from it
 
 A drift warning says production no longer matches a step's declarations, per
-pipeline of a group: a declared field whose values failed to coerce within the
-drift window, or one no record has held while its step read records in as many
-five-minute buckets as the drift window has. The first records after a quiet
-spell therefore raise nothing, and a step that reads rarely takes longer to warn.
-A field is summed over every source and route of the group that ran its step,
-so it is gone only once none of them carries it. A declared field is reported
-on every tallied batch, present or not, so the leader keeps when each was last
-present and last failed apart from when it was last reported.
+pipeline of a group. It names:
 
-A source warns that a stream is unrouted while records no route took arrive under
-it within the drift window, from workers running what its group is deployed at
-now. The warning clears once a window passes with none, or at once when a
-deploy changes what the group runs.
+- a declared field whose values failed to coerce within the drift window, or
+- one no record has held while its step read records in as many five-minute
+  buckets as the drift window has.
+
+The first records after a quiet spell therefore raise nothing, and a step that
+reads rarely takes longer to warn. A field is summed over every source and
+route of the group that ran its step, so it is gone only once none of them
+carries it. A declared field is reported on every tallied batch, present or
+not, so the leader keeps when each was last present and last failed apart from
+when it was last reported.
+
+A source warns that a stream is unrouted while records no route took arrive
+under it within the drift window, from workers running what its group is
+deployed at now. The warning clears once a window passes with none, or at once
+when a deploy changes what the group runs.
 
 ## What the leader keeps
 
 The leader serves back what reaches it, newest first -- which is what holds a
-reader steady against the cap, since the cap takes from the other end. A
-worker states its group on the beat that carries them, so a log keeps the
-group it was delivered under. What a group's workers saw of their streams is
-summed under the group, and served whole by `/api/streams` to whoever holds
-viewer in it.
+reader steady against the cap, since the cap takes from the other end. One
+loud worker can fill the leader's cap on log lines at the expense of the rest.
+A worker states its group on the beat that carries them, so a log keeps the
+group it was delivered under.
 
-A sum holds only while it still describes a running pipeline. A step whose
-declared fields or types differ from what the leader holds for it runs another
-pipeline: reported from the group's deployed commit, its sums start over, and
-reported from any other, as during a rollout, it is left out. A source no kept bundle version reads takes
-all of its streams with it. Whatever has not been seen for the longest series
-tier's window goes with that tier's points, and a worker the leader forgets
-takes its window with it. An undeclared field whose type changes keeps both
-counts; the newest suggestion is the one served.
+### A group's streams
 
-The leader keeps every counter and gauge as a series for thirty days, one per
-worker where it names no source, destination or pipeline, finer for the recent past and coarser for
-the old. Any one of them can be asked of over a window:
-narrowed by its labels, split by one, and drawn per second or as what each
-minute, hour or day added up to on the reader's clock, and over the same
-window a week before (`GET /api/series`).
+What a group's workers saw of their streams is summed under the group, and
+served whole by `/api/streams` to whoever holds viewer in it.
+
+A sum holds only while it still describes a running pipeline:
+
+- A step whose declared fields or types differ from what the leader holds for
+  it runs another pipeline. Reported from the group's deployed commit, its sums
+  start over. Reported from any other, as during a rollout, it is left out.
+- A source no kept bundle version reads takes all of its streams with it.
+- Whatever has not been seen for the longest series tier's window goes with
+  that tier's points.
+- A worker the leader forgets takes its window with it.
+- An undeclared field whose type changes keeps both counts; the newest
+  suggestion is the one served.
+
+### Series
+
+The leader keeps every counter and gauge as a series for thirty days, finer for
+the recent past and coarser for the old. Any one of them can be asked of over a
+window (`GET /api/series`):
+
+- narrowed by its labels and split by any of them,
+- drawn per second, or as what each minute, hour or day added up to on the
+  reader's clock,
+- and over the same window a week before.
+
 The Status page's chart and the Metrics page read it, and the agent links a
 person to the view that answers their question. A reader sees only the groups
 it views.
 
-A leader writes its own logs into the same table, under the
-name `leader`, so an administrator reads them where they read the fleet's, and
-they count against the same cap. Among them is every issue's history: the
-fact clock that times an issue logs its beginning and its end, so what the
-Issues page no longer shows can still be read. Such a line is the issue
-itself, and the catalog's "a worker logged warnings" entry leaves it out.
-A failure a page shows from the leader's own state -- why the last ACME order
-failed, why the remote is not followed, why a save is not on the host, why the
-list of releases was not read -- is logged where it is recorded. A line
-that is a catalog issue's own carries the issue's name, as an issue's lines do,
-so the catalog says it once.
-Every refused API call is logged by the layer that shapes every answer
-(`docs/architecture/api.md`, The answer): a 4xx at debug, since it is the
-caller's and read only when looked for, and a 5xx at error, since it is the
-leader's.
+### The leader's own logs
+
+A leader writes its own logs into the same table, under the name `leader`, so
+an administrator reads them where they read the fleet's, and they count against
+the same cap.
+
+- Among them is every issue's history: the fact clock that times an issue logs
+  its beginning and its end, so what the Issues page no longer shows can still
+  be read. Such a line is the issue itself, and the catalog's "a worker logged
+  warnings" entry leaves it out.
+- A failure a page shows from the leader's own state -- why the last ACME order
+  failed, why the remote is not followed, why a save is not on the host, why
+  the list of releases was not read -- is logged where it is recorded. A line
+  that is a catalog issue's own carries the issue's name, as an issue's lines
+  do, so the catalog says it once.
+- Every refused API call is logged by the layer that shapes every answer
+  (`docs/architecture/api.md`, The answer): a 4xx at debug, since it is the
+  caller's and read only when looked for, and a 5xx at error, since it is the
+  leader's.
 
 ## Seams
 
