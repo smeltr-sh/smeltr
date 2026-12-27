@@ -291,14 +291,10 @@ fn suggested_name(t: &DataType) -> &'static str {
 impl Destination for PostgresTable {
     /// Refuses the rows the table cannot hold, and hands the rest to a sender as one delivery unit.
     fn send(&self, batch: BatchId, rows: &[OwnedRecord]) -> Result<Vec<Rejection>, Unsent> {
-        let shape = match self.shape.read().clone() {
-            None => return Err(Unsent::Waits),
-            Some(shape) => shape,
-        };
-        // Read again before the next batch, so a table the admin fixes is written to without a restart.
-        if shape.is_err() {
-            *self.shape.write() = None;
-        }
+        // The kept refusal is forgotten once it has refused a batch, so a table the admin fixes is written to without a
+        // restart.
+        let unfit = self.shape.write().take_if(|shape| shape.is_err());
+        let shape = unfit.or_else(|| self.shape.read().clone()).ok_or(Unsent::Waits)?;
         let mut refused = Vec::new();
         let mut sent = Vec::new();
         for (i, row) in rows.iter().enumerate() {
@@ -328,6 +324,10 @@ impl Destination for PostgresTable {
     /// Reads the table: the first time, after a send found it changed, and before each batch while the record does not
     /// fit it.
     fn prepare(&self, _records: &[OwnedRecord]) -> Result<(), IoError> {
+        // Several batches may wait for one read.
+        if matches!(*self.shape.read(), Some(Ok(_))) {
+            return Ok(());
+        }
         let shape = match &self.record {
             None => Err(crate::io::files::UNKNOWN_RECORD.to_string()),
             Some(record) => self.read(record)?,
