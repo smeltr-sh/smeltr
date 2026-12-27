@@ -1,4 +1,4 @@
-// What a pipeline says of its own fields (`__destination.columnDescriptions`), which the Fields menu shows and writes.
+// What a pipeline says of its own fields (`__destination.columnDescriptions`), which an opened record shows and writes.
 
 import type { PreviewResult } from './api';
 import { newStep, type Step } from './pipeline';
@@ -10,17 +10,25 @@ export interface ColumnDescription {
   text: string;
   /** The step that gives it. */
   step: string;
-  /** Whether the Fields menu can change it: an eval step assigns it by itself. */
+  /** Whether the description can be changed beside the field: an Eval step assigns it by itself. */
   own: boolean;
 }
 
-/** The descriptions of the fields a Fields menu lists. */
+/** The descriptions of a pipeline's fields. */
 export interface Describing {
   descriptions: Map<string, ColumnDescription>;
   /** Describes the field at `path`; an empty `text` takes the description away. Absent where the pipeline is read
    * only. */
   ondescribe?: (path: string, text: string) => void;
   onjump: (step: string) => void;
+}
+
+/** The field that a description of the record's line at `path` describes. An array's elements share their fields, which
+ * its first element's lines describe. Null for a line that no description names. */
+export function describedField(path: string): string | null {
+  if (path.startsWith('[') || /\[\d+\]$/.test(path)) return null;
+  const field = path.replaceAll('[0]', '');
+  return /\[\d+\]/.test(field) ? null : field;
 }
 
 /** The assignment that describes the field at `path` in the last eval step that does. */

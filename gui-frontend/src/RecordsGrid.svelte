@@ -150,7 +150,7 @@
     onjump?: (step: Step) => void;
     /** Writes a field in an eval step; absent where there is none to write it in. */
     onassign?: (path: string) => void;
-    /** What describes the pipeline's fields; absent where the records are no pipeline's. */
+    /** What describes the pipeline's fields; absent where no descriptions show. */
     describing?: Describing;
     /** Columns ahead of the fields. */
     leads?: LeadColumn[];
@@ -169,8 +169,13 @@
   // changed: a mapping step rewrites most of a record, so the filter is what makes a later step's
   // handful of changes findable without reading the whole thing.
   const VIEW_KEY = 'smeltr-records-view';
-  type View = { changedOnly: boolean; fullPaths: boolean; showTypes: boolean };
-  const VIEW: View = { changedOnly: false, fullPaths: false, showTypes: true };
+  type View = {
+    changedOnly: boolean;
+    fullPaths: boolean;
+    showTypes: boolean;
+    descriptions: boolean;
+  };
+  const VIEW: View = { changedOnly: false, fullPaths: false, showTypes: true, descriptions: true };
   const savedView = storedJson<Record<string, unknown>>(VIEW_KEY, {});
   let view = $state<View>({ ...VIEW });
   for (const k of Object.keys(VIEW) as (keyof View)[]) {
@@ -683,6 +688,9 @@
         >
         <label class="inline-checkbox"><Toggle bind:checked={view.fullPaths} /> Full paths</label>
         <label class="inline-checkbox"><Toggle bind:checked={view.showTypes} /> Types</label>
+        {#if describing}<label class="inline-checkbox"
+            ><Toggle bind:checked={view.descriptions} /> Descriptions</label
+          >{/if}
       </div>
     {/snippet}
   </ChipPicker>
@@ -697,7 +705,6 @@
     onshow={showFields}
     ondefault={() => chosenFields.clear()}
     {onassign}
-    {describing}
     onhas={(path) => {
       showFields([path], true);
       addChip({ kind: 'has', path });
@@ -964,6 +971,7 @@
                           touched={touched?.(row.key)}
                           locked={differs?.fields}
                           {onjump}
+                          describing={view.descriptions ? describing : undefined}
                         />
                         {#each lackingBySchema as [schema, { required, recommended }] (schema)}
                           <div class="missing-fields">

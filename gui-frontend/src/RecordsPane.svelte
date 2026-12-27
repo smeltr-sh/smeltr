@@ -109,7 +109,7 @@
     onjump: (step: Step) => void;
     /** Writes a field in an eval step; absent where the pipeline is read only. */
     onassign?: (path: string) => void;
-    /** What describes the pipeline's fields; absent where the records are no pipeline's. */
+    /** What describes the pipeline's fields; absent where no descriptions show. */
     describing?: Describing;
     /** The rows `filter` keeps of `sample` run through `steps`. */
     preview: (steps: Step[], sample: string, filter: string) => Promise<PreviewResult>;

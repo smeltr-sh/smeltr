@@ -1390,7 +1390,7 @@ test("the Fields menu lists the produced schema's fields the rows lack, and assi
   await expect(admin.getByPlaceholder('target field').last()).toHaveValue('src_endpoint.ip');
 });
 
-test('the Fields menu describes a field, and shows what its schema and the other steps say', async ({
+test('an opened record describes its fields, and shows what their schema and the steps say', async ({
   admin,
   leader,
   api,
@@ -1420,25 +1420,27 @@ __destination.columnDescriptions.campus = "The campus of the sensor";`,
     ...pasted([{ _raw: 'ana' }]),
   });
   await goto(admin, leader, '#/build/pipelines/described/for/described-sample');
-  const menu = admin.getByRole('button', { name: 'Choose fields' });
-  await menu.click();
+  const record = admin.getByRole('row', { name: 'record 0' });
   const described = (path: string) =>
-    admin.getByRole('textbox', { name: `description of ${path}` });
-  await expect(described('user')).toHaveAttribute('placeholder', 'Who signed in.');
-  await expect(described('campus')).toHaveCount(0);
+    record.getByRole('textbox', { name: `description of ${path}` });
+  await expect(record.getByText('The campus of the sensor')).toBeVisible();
 
+  await record.getByRole('button', { name: 'describe risk_score' }).click();
   await described('risk_score').fill('Risk from 0 to 100');
   await admin.keyboard.press('Enter');
+  await record.getByRole('button', { name: 'Who signed in.' }).click();
+  await expect(described('user')).toHaveAttribute('placeholder', 'Who signed in.');
   await described('user').fill('The "real" user');
   await admin.keyboard.press('Enter');
   const map = [
-    ['campus', 'The campus of the sensor'],
     ['risk_score', 'Risk from 0 to 100'],
     ['user', 'The "real" user'],
   ];
-  await admin.screenshot({ path: 'results/schemas-field-descriptions.png' });
+  // Escape leaves the text as it was, and the pipeline open.
+  await record.getByRole('button', { name: map[0][1] }).click();
+  await described('risk_score').fill('not this');
   await admin.keyboard.press('Escape');
-  await expect(admin.getByPlaceholder('target field')).toHaveCount(0);
+  await expect(record.getByRole('button', { name: map[0][1] })).toBeVisible();
   await saveAndWait(admin);
   const assigned = async () => {
     const saved = await api.get(`${SHARED}/pipelines/described${ON}`);
@@ -1447,22 +1449,77 @@ __destination.columnDescriptions.campus = "The campus of the sensor";`,
   const target = (path: string) => `__destination.columnDescriptions.${path}`;
   expect(await assigned()).toEqual([
     [
-      { target: target('risk_score'), expr: JSON.stringify(map[1][1]) },
-      { target: target('user'), expr: JSON.stringify(map[2][1]) },
+      { target: target('risk_score'), expr: JSON.stringify(map[0][1]) },
+      { target: target('user'), expr: JSON.stringify(map[1][1]) },
     ],
   ]);
 
   // Cleared, a field shows its schema's description again.
-  await menu.click();
-  await expect(described('user')).toHaveValue(map[2][1]);
-  await described('user').fill('');
-  await admin.keyboard.press('Enter');
-  await described('risk_score').fill('');
-  await admin.keyboard.press('Enter');
-  await admin.getByText('The campus of the sensor').locator('..').getByRole('button').click();
-  await expect(menu).toBeVisible();
+  for (const [path, text] of map) {
+    await record.getByRole('button', { name: text }).click();
+    await described(path).fill('');
+    await admin.keyboard.press('Enter');
+  }
+  await expect(record.getByRole('button', { name: 'Who signed in.' })).toBeVisible();
+  await record.getByRole('button', { name: 'Show step' }).click();
+  await expect(admin.locator('#step-map').getByRole('textbox', { name: 'body' })).toBeVisible();
+
+  await admin.getByRole('button', { name: 'View', exact: true }).click();
+  await admin.getByText('Descriptions', { exact: true }).click();
+  await expect(record.getByText('The campus of the sensor')).toHaveCount(0);
   await saveAndWait(admin);
   expect(await assigned()).toEqual([]);
+});
+
+test('descriptions show once the pipeline reaches a table that takes them', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await api.put(`${SHARED}/schemas${ON}`, [
+    {
+      id: 'login',
+      title: 'Login',
+      fields: [{ field: 'user', type: 'str', description: 'Who signed in.' }],
+    },
+  ]);
+  await api.put(`${SHARED}/pipelines/plain${ON}`, {
+    id: 'plain',
+    name: 'Plain',
+    produces: ['login'],
+    steps: [{ type: 'code', id: 'map', disabled: false, filter: 'true', body: '$.user = _raw;' }],
+  });
+  await api.put(`${SHARED}/samples/plain-sample${ON}`, {
+    id: 'plain-sample',
+    name: 'plain-sample',
+    ...pasted([{ _raw: 'ana' }]),
+  });
+  const record = admin.getByRole('row', { name: 'record 0' });
+  const open = async () => {
+    await admin.goto('about:blank');
+    await goto(admin, leader, '#/build/pipelines/plain/for/plain-sample');
+    await expect(record.getByText('ana').first()).toBeVisible();
+  };
+  await open();
+  await expect(record.getByText('Who signed in.')).toHaveCount(0);
+
+  await api.put(`${SHARED}/destinations${ON}`, [
+    {
+      id: 'tables',
+      type: 'iceberg',
+      catalog: 'http://127.0.0.1:9',
+      namespace: 'logs',
+      table: 'logins',
+    },
+  ]);
+  await api.put(`${SHARED}/sources-and-routes${ON}`, {
+    sources: [
+      { id: 'web', type: 'kafka', brokers: '127.0.0.1:9', topics: ['logins'], groupId: 'g' },
+    ],
+    routes: [{ id: 'web', source: 'web', pipeline: 'plain', deliver: [{ to: ['tables'] }] }],
+  });
+  await open();
+  await expect(record.getByText('Who signed in.')).toBeVisible();
 });
 
 test('the Fields menu lists the first fifty fields, and a button under them lists the rest', async ({

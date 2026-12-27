@@ -208,9 +208,11 @@
     then makes the description the comment of that column in an Iceberg or Delta table.
   </p>
   <p>
-    To describe a field in one pipeline only, open the <strong>Fields</strong> menu in the pipeline
-    editor and type in the <strong>description</strong> column. Your text takes the place of the
-    schema's. In a Code step, set <code>__destination.columnDescriptions</code>:
+    To describe a field in one pipeline only, open a record in the pipeline editor and click the
+    description beside the field. If the field has none, point at the field and click
+    <strong>+ describe</strong>. If the pipeline has no route to the table yet, add one first. Your
+    text takes the place of the schema's. In a Code step, set
+    <code>__destination.columnDescriptions</code>:
   </p>
   <pre><code
       >{@html highlight(

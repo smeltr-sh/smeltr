@@ -1394,6 +1394,18 @@
   }
 
   let descriptions = $derived(describedBy(steps, lastGoodResult));
+  /** Only a table takes descriptions, so they show once the pipeline reaches one or describes a field. */
+  let describing = $derived(
+    descriptions.size > 0 || connections?.iceberg || connections?.delta
+      ? {
+          descriptions,
+          ondescribe: readOnly
+            ? undefined
+            : (path: string, text: string) => describeColumn(steps, path, text),
+          onjump: (step: string) => (jumpToStepId = step),
+        }
+      : undefined,
+  );
 
   /** Adds a step that sets `target`, a list of columns, to `fields`. */
   function assignColumns(target: string, fields: string[]) {
@@ -1793,11 +1805,7 @@
             : undefined}
           onjump={(step) => (jumpToStepId = step.id)}
           onassign={readOnly ? undefined : assignField}
-          describing={{
-            descriptions,
-            ondescribe: readOnly ? undefined : (path, text) => describeColumn(steps, path, text),
-            onjump: (step) => (jumpToStepId = step),
-          }}
+          {describing}
           preview={(steps, sample, filter) => fetchPreview(steps, sample, { filter })}
         >
           {#snippet head()}<InlineError message={proposing.error} />{/snippet}

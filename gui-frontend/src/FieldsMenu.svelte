@@ -30,7 +30,6 @@
   import { producedSchemas } from './producedSchemas.svelte';
   import RequirementMark from './RequirementMark.svelte';
   import { SvelteSet } from 'svelte/reactivity';
-  import type { Describing } from './columnDescriptions';
   import FieldDoc from './FieldDoc.svelte';
   import Segmented from './Segmented.svelte';
   import ShowAll from './ShowAll.svelte';
@@ -55,7 +54,6 @@
     ondefault,
     onhas,
     onassign,
-    describing,
   }: {
     fields: MenuField[];
     /** How many records there are, or null with none to count. */
@@ -69,8 +67,6 @@
     onhas: (path: string) => void;
     /** Writes `path` in an eval step, where the pipeline can be edited. */
     onassign?: (path: string) => void;
-    /** What describes the pipeline's fields; absent where the records are no pipeline's. */
-    describing?: Describing;
   } = $props();
 
   // A list this long is read by searching it; the rest wait behind one line.
@@ -130,9 +126,6 @@
     return [path.slice(0, at), path.slice(at, at + q.length), path.slice(at + q.length)];
   }
 
-  /** A field that is not set has no column to describe. */
-  let describes = $derived(describing && !uncounted ? describing : undefined);
-
   let exportOpen = $state(false);
   let includeSampled = $state(false);
 </script>
@@ -142,7 +135,7 @@
     Fields <span class="dim">{shownCount} of {fields.length}</span>
   {/snippet}
   {#snippet children()}
-    <div class="menu" class:wide={tree !== null} class:uncounted class:described={describes}>
+    <div class="menu" class:wide={tree !== null} class:uncounted>
       <!-- svelte-ignore a11y_autofocus -->
       <input
         type="search"
@@ -181,7 +174,7 @@
         <div class="row head" aria-hidden="true">
           <span></span><span>field</span><span>type</span>{#if tree}<span>requirement</span
             >{/if}{#if !uncounted}<span class="records">{records === null ? '' : 'records'}</span
-            >{/if}{#if tree}<span></span>{/if}{#if describes}<span>description</span>{/if}
+            >{/if}{#if tree}<span></span>{/if}
         </div>
         {#each setListed as f (f.path)}
           {@const req = tree?.requirement(f.path)}
@@ -218,35 +211,6 @@
                 }}>{f.count} of {records}</Button
               >{:else}<span></span>{/if}
             {#if tree}<span></span>{/if}
-            {#if describes}
-              {@const own = describes.descriptions.get(f.path)}
-              {@const text = own?.text ?? tree?.description(f.path) ?? ''}
-              <!-- A field the steps took away has no column, and a quoted key names none. -->
-              {#if f.type === null || f.path.startsWith('[')}<span></span>
-              {:else if own && !own.own}
-                <span class="elsewhere"
-                  ><span class="ellipsis" title={text}>{text}</span><button
-                    type="button"
-                    class="link"
-                    onclick={() => {
-                      open = false;
-                      describes.onjump(own.step);
-                    }}>Show step</button
-                  ></span
-                >
-              {:else}
-                <input
-                  type="text"
-                  class="description"
-                  aria-label={`description of ${f.path}`}
-                  placeholder={tree?.description(f.path)}
-                  value={own?.text ?? ''}
-                  title={text}
-                  readonly={!describes.ondescribe}
-                  onchange={(e) => describes.ondescribe?.(f.path, e.currentTarget.value.trim())}
-                />
-              {/if}
-            {/if}
           </label>
         {/each}
         {#if unset}
@@ -313,7 +277,6 @@
                   }}>+ assign</button
                 >
               {:else}<span></span>{/if}
-              {#if describes}<span></span>{/if}
             </div>
             {#if c.field && detailed.has(c.path)}
               <div class="details"><FieldDoc field={c.field} /></div>
@@ -392,37 +355,6 @@
 
   .menu.uncounted .row {
     grid-template-columns: 1.2rem minmax(0, 1fr) 7rem 7.5rem 6rem;
-  }
-
-  .menu.described {
-    width: min(64rem, 92vw);
-  }
-
-  .menu.described .row {
-    grid-template-columns: 1.2rem 16rem 6rem 6rem minmax(0, 1fr);
-  }
-
-  .menu.wide.described {
-    width: min(80rem, 92vw);
-  }
-
-  .menu.wide.described .row {
-    grid-template-columns: 1.2rem 16rem 6rem 7.5rem 5rem 6rem minmax(0, 1fr);
-  }
-
-  .description {
-    width: 100%;
-    margin: 0;
-    padding: 0.1rem 0.4rem;
-    font-size: var(--text-label);
-  }
-
-  /* A description another step gives, read here and changed there. */
-  .elsewhere {
-    display: flex;
-    justify-content: space-between;
-    gap: 0.5rem;
-    min-width: 0;
   }
 
   .tally {
@@ -507,8 +439,7 @@
   }
 
   .path,
-  .type,
-  .ellipsis {
+  .type {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;

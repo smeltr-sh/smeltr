@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest';
 import type { PreviewResult } from './api';
-import { describeColumn, describedBy } from './columnDescriptions';
+import { describeColumn, describedBy, describedField } from './columnDescriptions';
 import type { Step } from './pipeline';
 
 const target = (path: string) => `__destination.columnDescriptions.${path}`;
@@ -16,7 +16,7 @@ function evalStep(id: string, given: Record<string, string>, disabled = false): 
 const assigned = (steps: Step[]) =>
   steps.map((s) => (s.type === 'eval' ? s.assignments.map((a) => `${a.target} = ${a.expr}`) : []));
 
-test('only a description that an eval step assigns by itself can be changed in the menu', () => {
+test('only a description that an eval step assigns by itself can be changed beside its field', () => {
   const steps: Step[] = [
     evalStep('own', { a: 'of a' }),
     { type: 'eval', id: 'whole', filter: '', disabled: false, assignments: [] },
@@ -68,4 +68,20 @@ test('a description is changed where it is, and an empty one is taken away with 
   describeColumn(steps, 'c', '');
   describeColumn(steps, 'd', '');
   expect(assigned(steps)).toEqual([[`${target('b')} = "of b"`]]);
+});
+
+test("a line's description is of its field, which an array's first element shows for all of them", () => {
+  const fields = {
+    user: 'user',
+    'source.ip': 'source.ip',
+    tags: 'tags',
+    'users[0].name': 'users.name',
+    'a[0].b[0].c': 'a.b.c',
+    'labels["app.kubernetes.io/name"]': 'labels["app.kubernetes.io/name"]',
+    'tags[0]': null,
+    'users[1].name': null,
+    'a[0].b[2].c': null,
+    '["source.ip"]': null,
+  };
+  for (const [path, field] of Object.entries(fields)) expect(describedField(path)).toBe(field);
 });

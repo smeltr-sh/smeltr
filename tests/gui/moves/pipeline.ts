@@ -21,7 +21,7 @@ export const RAWS = ['1', '2', '3'];
 export const SAMPLED = RAWS.flatMap((_raw) => Array.from({ length: 20 }, () => ({ _raw })));
 const BLOOM_FILTERS = '__destination.bloomFilters';
 const SORT_ORDER = '__destination.sortOrder';
-/** Where a step describes `_raw`, the field the Fields menu always has. */
+/** Where a step describes `_raw`, a field every sampled record has. */
 const DESCRIPTION = '__destination.columnDescriptions._raw';
 /** The callee whose field is an array, which an Unroll step unrolls. */
 export const ARRAY_CALLEE = 'callee-b';
@@ -623,11 +623,15 @@ const describer = (m: Model) => flat(m.editing).findLast((s) => runs(s) && descr
 
 const describeField: Move = {
   name: 'describe-field',
-  // The menu changes only a step at the top, and a field that no step takes away.
+  // A description that a step at the top gives can be changed beside its field. An opened record shows it if no step
+  // drops the record or takes the field away.
   weight: (m) => {
     const step = describer(m);
     const kept = !flat(m.editing).some(
-      (s) => s.type === 'remove' && runs(s) && s.fields.includes('_raw'),
+      (s) =>
+        runs(s) &&
+        ((s.type === 'remove' && s.fields.includes('_raw')) ||
+          (s.type === 'drop' && s.condition === `_raw == "${RAWS[0]}"`)),
     );
     return m.sampled && !brokenStep(m) && kept && (!step || m.editing.includes(step)) ? 2 : 0;
   },
@@ -635,13 +639,13 @@ const describeField: Move = {
     const { page, rng, model } = j;
     const step = describer(model);
     const text = step && rng.chance(3) ? '' : `about ${model.made++}`;
-    await page.getByRole('button', { name: 'Choose fields' }).click();
-    const box = page.getByRole('textbox', { name: 'description of _raw', exact: true });
-    // The menu shows what the last preview found.
-    if (step?.type === 'eval') await expect(box).toHaveValue(JSON.parse(step.expr));
+    // The record shows what the last preview found.
+    const record = page.getByRole('row', { name: 'record 0' });
+    const shown = step?.type === 'eval' ? JSON.parse(step.expr) : 'describe _raw';
+    await record.getByRole('button', { name: shown, exact: true }).click();
+    const box = record.getByRole('textbox', { name: 'description of _raw', exact: true });
     await box.fill(text);
     await box.press('Enter');
-    await page.keyboard.press('Escape');
     if (step?.type === 'eval' && text) step.expr = JSON.stringify(text);
     else if (step) {
       model.editing.splice(model.editing.indexOf(step), 1);
