@@ -227,7 +227,7 @@ fn whole(
 }
 
 /// Takes `carried` back out of `cursor`: the batch that carried it was given up.
-fn owe_again(cursor: &mut Cursor, carried: Vec<MetricSample>) {
+fn take_back(cursor: &mut Cursor, carried: Vec<MetricSample>) {
     for sample in carried {
         match (cursor.get_mut(&sample.key), sample.value) {
             (Some(MetricValue::Counter(read)), MetricValue::Counter(carried)) => *read -= carried,
@@ -356,8 +356,7 @@ fn every_poll_carries_what_its_source_owes_moved_samples_first_within_its_batch(
                     3 => {
                         let seconds = match rng.chance(5) {
                             true => 0.0,
-                            // Sums of these are exact, so the order they are added in changes nothing.
-                            false => (1 + rng.next_u64() % 1_000_000) as f64 / 1024.0,
+                            false => (1 + rng.next_u64() % 1_000_000) as f64 / 1e6,
                         };
                         match &handle {
                             Some(handle) => handle.incr_seconds(name, &borrowed, seconds),
@@ -502,7 +501,7 @@ fn every_poll_carries_what_its_source_owes_moved_samples_first_within_its_batch(
                     }
                 };
                 registry.commit_delta(SUBSCRIBER_HEARTBEAT, &committed);
-                advance(&mut heartbeat, &committed);
+                fold(&mut heartbeat, committed);
             }
 
             if rng.chance(5) {
@@ -563,7 +562,7 @@ fn every_poll_carries_what_its_source_owes_moved_samples_first_within_its_batch(
                         ));
                     }
                     reader.owed_again.extend(carried.iter().map(|s| s.key.clone()));
-                    owe_again(&mut reader.cursor, carried);
+                    take_back(&mut reader.cursor, carried);
                 }
                 for _ in 0..rng.below(3) {
                     let most_rows = if rng.chance(2) { 4 } else { 500 };

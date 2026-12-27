@@ -128,8 +128,8 @@ A done batch goes back to its source by its id, and the source commits what
 the batch read by its own rule. Kafka, API and SQL sources commit in order,
 so a batch that finishes early waits for its elders. An object source and a
 receiver that answers after delivery settle each object or request on its
-own, once every batch holding its records is done. A metrics source moves its
-[cursor](observability.md) past a batch's counts when the batch commits.
+own, once every batch holding its records is done. A metrics source keeps a
+batch's counts until the batch commits, in case it has to send them again.
 Smeltr's own logs, and a receiver that answers on receipt, commit nothing. With
 no commit, a record the worker holds is the only copy, so at-least-once ends at
 the source's edge.

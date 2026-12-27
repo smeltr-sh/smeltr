@@ -123,8 +123,8 @@ fn unprocessable_block_reason(rows: usize, why: &str) -> String {
 /// pool could be working on for it (`Reader::max_in_flight`). A deployed reader takes more when its destinations'
 /// queues hold more (`worker::deploy::reader_depth`).
 ///
-/// A pipelining depth, not a memory bound: an outstanding batch costs the reader its offsets and nothing more, and the
-/// rows are bounded by the destination's egress queue.
+/// A pipelining depth, not a memory bound: an outstanding batch costs the reader its offsets, or for a metrics source
+/// the counts it carried, and the rows are bounded by the destination's egress queue.
 pub const MAX_IN_FLIGHT: usize = 4;
 
 /// What one outstanding batch costs the commit tracker, at most: its entry and its offsets. Each outstanding batch is
