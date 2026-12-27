@@ -84,7 +84,7 @@ pub struct SymbolTable {
     /// Slots null on every row: each was bound to null, or to a copy of another such slot, where nothing or only null
     /// was before.
     pub(crate) nulls: HashSet<SlotId>,
-    /// The constant each slot holds that an object being laid into another fills with one (`Compiler::with_object`).
+    /// The constants, by slot, that an object writes as it is laid into another (`Compiler::with_object`).
     pub(crate) filled: HashMap<SlotId, Ir>,
     /// Slots a parse or a lookup wrote over what its name held before: its output, else the prior.
     pub(crate) blends: HashSet<SlotId>,
@@ -1530,7 +1530,7 @@ pub(crate) fn source_ir(
             blend(None, laid, held)?
         }
         Source::Member(value, member) => {
-            // A value of another type, as a variant, has no member and lays no key.
+            // A value of another type is converted to a variant, where it has no member and lays no key.
             let base = coerce_ir(source_ir(value, syms, res)?, &DataType::Variant, span)?;
             let index = Ir::new(DataType::Str, base.span, IrKind::Literal(Value::Str(member.clone())));
             Ir::new(
@@ -1632,7 +1632,8 @@ fn tree_read_ir(name: &str, span: Span, syms: &mut SymbolTable, res: &mut Resour
 
 /// `name` read through the deepest object on its way to it, where that object is open and has no field of the next
 /// key: the key's value in its unclaimed fields, a variant, and on down the path from there; null where a step took
-/// the key out, and for a field of `__destination` the code has not written (`tree::is_destination`). `None` where that object holds no key besides its fields (`SymbolTable::no_keys`) or has the field.
+/// the key out, and for a field of `__destination` the code has not written (`tree::is_destination`). `None` where that
+/// object holds no key besides its fields (`SymbolTable::no_keys`) or has the field.
 fn open_member_ir(name: &str, span: Span, syms: &SymbolTable) -> Result<Option<Ir>, CompileError> {
     let (o, at, rest) = syms.root().deepest(name);
     if syms.no_keys(o) && !tree::is_destination(name) {

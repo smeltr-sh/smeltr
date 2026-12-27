@@ -1406,7 +1406,7 @@ impl Compiler<'_> {
             if self.syms.node(at).is_some() || self.syms.is_local(at) {
                 continue;
             }
-            // A key taken out of the unclaimed fields holds nothing to keep, and `__destination` takes none.
+            // A key taken out of the unclaimed fields holds nothing to keep, and `__destination` never takes one.
             let u = self.syms.object(parent).and_then(|o| o.unclaimed);
             let u = u.filter(|_| !tree::is_destination(at));
             let Some(u) = u.filter(|_| !self.syms.removed(parent).iter().any(|k| *k == seg)) else {
@@ -2318,8 +2318,8 @@ impl Compiler<'_> {
                 (None, _) => {
                     let field = |name: String| Expr::new(source.span, ExprKind::Field(name));
                     let mut layers = vec![(None, field(target.to_string())), (None, source.clone())];
-                    // `$` leaves `__destination` out, so its fields are named here. On the rows a write skips a variant
-                    // holds any value, so it stays one, and takes the object whole.
+                    // `$` leaves `__destination` out, so its fields are named here. On the rows a write skips, a
+                    // variant holds any value, so it stays one, and takes the object whole.
                     let blended = here.guard.is_some() || self.in_loop();
                     if root
                         && let ExprKind::Field(name) = &source.kind

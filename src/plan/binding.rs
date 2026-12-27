@@ -291,7 +291,7 @@ impl<'e> Draft<'e> {
                     }
                     t => return Err(unmet(key, &t.spell(), "an object")),
                 },
-                // What is beneath keeps the keys it has on the rows it is an object, and any other value gives way.
+                // On the rows where the value beneath is an object, it keeps its keys. Any other value gives way.
                 (Some(Part::Leaf(beneath)), Node::Object(o)) => {
                     let mut child = Draft::default();
                     child.unclaimed.push(beneath);

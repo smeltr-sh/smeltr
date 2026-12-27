@@ -87,11 +87,11 @@ pub(crate) fn is_internal(key: &str) -> bool {
     key.starts_with("__")
 }
 
-/// The object whose fields say where a record goes.
+/// The object whose fields say where a record goes and how its table is set up.
 pub(crate) const DESTINATION: &str = "__destination";
 
 /// Whether `name` is `DESTINATION` or a field of it. Only the pipeline's code writes it: a key of that name in a
-/// record's data is a different thing, and says nothing about where the record goes.
+/// record's data is a different thing, and says nothing about the record's destination.
 pub(crate) fn is_destination(name: &str) -> bool {
     head(name) == DESTINATION
 }

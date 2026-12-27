@@ -502,8 +502,8 @@ switch (c) { case "a": x = 1; break; default: x = 0; }
   local hides among them; the locals stay. It is refused inside an `if`, a
   loop and a `try`.
 - `$ = e` replaces the record's fields and unclaimed fields; the engine's
-  `__` fields and the locals stay, and `_raw` goes unless `e` carries it. An
-  `e` that names a `__` field is a compile error.
+  `__` fields stay unless `e` names them, the locals stay, and `_raw` goes
+  unless `e` carries it.
   Inside an `if`, a loop or a `try` it does so on the records it runs on. In a
   `try`, a record whose parse fails keeps what it had.
 - A `try` stops where an exception happens: the record leaves the body, and every
@@ -567,7 +567,10 @@ A spread `...p` lays `p` over what is before it: each leaf over the leaf of
 its name where it holds a value, each object over the object of its name, and
 its unclaimed fields over the unclaimed fields there, a key at a time. A null
 lays nothing. A key nothing names is converted to the type of the field it
-meets. A variant lays down the keys its value has on each record. A spread
+meets. A variant lays down the keys its value has on each record. An object laid
+over a value that is no object replaces it. Over a variant it does so on the
+records where the variant is no object, and merges into it on the rest. A value
+of a scalar or array type laid over an object is a compile error. A spread
 takes an object or a variant, by name or as a literal; a spread of a scalar is
 a compile error. A spread of a literal is the same as writing its entries there,
 so a null in it clears its field and an object in it replaces. A variant that is
@@ -575,7 +578,9 @@ no object on a record lays down nothing there.
 `Object.assign(p, a)` merges `a` into `p` by that rule, whatever gives `a`: a
 name, a parse or a literal. Into a name it is `p = {...p, ...o} as T`, where `o`
 names what `a` gives and `T` is the type `p` has, so a closed `p` keeps only
-its fields. Into the record it is `$ = {...$, ...o}`. Each source merges in turn.
+its fields. `Object.assign($, o)` is `$ = {...$, ...o}`, and what `o` names under
+`__destination`, which `$` leaves out, merges into `__destination`. Each source
+merges in turn.
 Inside an `if`, a loop or a `try` it merges on the records it runs on, and the
 others keep what they had.
 `y = o` gives `y` the fields and
