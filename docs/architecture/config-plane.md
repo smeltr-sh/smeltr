@@ -115,8 +115,8 @@ a record without it.
 
 A schema is also imported: a pipeline of the bundle run over an uploaded file's
 records writes one row per field, `field`, `type`, `requirement`,
-`description`, `example` and `elasticsearch`, and the rows are the schema. A file no
-reader takes comes in that way.
+`description`, `example` and `elasticsearch`, and the rows are the schema. A
+file no reader takes comes in that way.
 
 ### What a standard's requirements become
 
