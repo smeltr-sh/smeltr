@@ -193,8 +193,8 @@ A destination writing bytes writes one `bytes` field of each record,
 `__source.bytes` unless it names another.
 
 A `str` column holds valid UTF-8 and a `bytes` column holds any bytes, in the
-same layout. Only `str` is text: a text kernel takes `str`, and `bytes` become
-text in one spelling, base64, wherever they are written as text.
+same layout. Only `str` is text: a text kernel takes `str`. A `bytes` value is
+written as text in base64 unless a call names hex or binary.
 
 ### A typed source
 
