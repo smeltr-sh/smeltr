@@ -157,12 +157,13 @@ The catalog leaves out the uploads, and what is not the agent's to call, such
 as signing in. What the route takes and answers is read from its handler's
 types, and who may call it from the gate's table.
 
-The entry also names the statuses the route refuses with, apart from those that
-follow from who may call it and from its path, query and body. The leader adds
-those. 500 and 503 are not listed, because any route can answer them. In a build
-with debug assertions, an answer whose status is not listed becomes a 500 that
-names the route and the status, so a test that gets one fails. The cost is that
-a missing status goes unnoticed until a test gets it.
+The entry also names the statuses the route refuses with and the causes of
+each, apart from those that follow from who may call it and from its path,
+query and body. The leader adds those. 500 and 503 are not listed, because any
+route can answer them. In a build with debug assertions, an answer whose status
+is not listed becomes a 500 that names the route and the status, so a test that
+gets one fails. The cost is that a missing status goes unnoticed until a test
+gets it.
 
 A test calls every listed route on a running leader and checks what it takes and
 answers against that description.
