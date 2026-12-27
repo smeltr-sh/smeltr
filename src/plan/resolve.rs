@@ -1509,11 +1509,12 @@ pub(crate) fn source_ir(
         // `top ?? beneath`, as an author would write it. A key nothing names takes the type of the field it meets, as a
         // key a parse finds does.
         Source::Over(top, beneath) => {
-            let (laid, held) = (source_ir(top, syms, res)?, source_ir(beneath, syms, res)?);
-            let laid = match **top {
-                Source::Member(..) if held.ty != DataType::Null => coerce_ir(laid, &held.ty, span)?,
-                _ => laid,
-            };
+            let (mut laid, mut held) = (source_ir(top, syms, res)?, source_ir(beneath, syms, res)?);
+            match (&**top, &**beneath) {
+                (Source::Member(..), _) if held.ty != DataType::Null => laid = coerce_ir(laid, &held.ty, span)?,
+                (_, Source::Member(..)) if laid.ty != DataType::Null => held = coerce_ir(held, &laid.ty, span)?,
+                _ => {}
+            }
             blend(None, laid, held)?
         }
         Source::Member(value, member) => {

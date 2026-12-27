@@ -949,3 +949,57 @@ fn every_object_merges_alike_wherever_the_merge_stands() {
         }
     }
 }
+
+/// A value a literal lays keeps its type where a parse ran before it, since a key nothing names takes the type of the
+/// field it meets.
+#[test]
+fn a_literals_value_keeps_its_type_over_a_key_nothing_names() {
+    for (value, read) in [("length(s)", "n + 1"), ("-1", "n + 3"), ("[2]", "n[0]")] {
+        case(
+            &format!("s: str; Object.assign($, json(_raw)); Object.assign($, {{n: {value}}}); $ = {{m: {read}}};"),
+            &[r#"{"s": "a", "n": "old"}"#],
+            Rows(&[(r#"{"m": 2}"#, None)]),
+        );
+    }
+    case(
+        "s: str; Object.assign($, json(_raw)); Object.assign($, {n: s as i64}); $ = {n: n};",
+        &[r#"{"s": "5", "n": "old"}"#, r#"{"n": "7"}"#, r#"{"n": "old"}"#],
+        Rows(&[
+            (r#"{"n": 5}"#, None),
+            (r#"{"n": 7}"#, None),
+            ("{}", Some(r#""old", which could not convert to i64 in n"#)),
+        ]),
+    );
+}
+
+/// A merge into the record writes the engine's own fields it names, wherever it stands.
+#[test]
+fn a_merge_into_the_record_writes_the_engines_fields_it_names() {
+    for place in ["#", "if (f) { # }", "try { # } catch { }"] {
+        let merge = place.replace('#', r#"Object.assign($, {__destination: {topic: "a"}});"#);
+        case(
+            &format!(
+                r#"f: bool; Object.assign($, json(_raw)); __destination = {{topic: "z", key: "k"}}; {merge} $ = {{t: __destination.topic, k: __destination.key}};"#
+            ),
+            &[r#"{"f": true}"#],
+            Rows(&[(r#"{"t": "a", "k": "k"}"#, None)]),
+        );
+    }
+}
+
+/// An exception names the key a literal lays, as the author wrote it.
+#[test]
+fn an_exception_in_a_literal_names_its_key() {
+    for target in ["$", "o"] {
+        case(
+            &format!(
+                "s: str; Object.assign($, json(_raw)); o = {{n: 1}}; Object.assign({target}, {{n: parseInt(s)}}); $ = {{o: o}};"
+            ),
+            &[r#"{"s": "x"}"#],
+            Rows(&[(
+                r#"{"o": {"n": 1}}"#,
+                Some(r#"s is "x", which could not convert to i64 in n"#),
+            )]),
+        );
+    }
+}

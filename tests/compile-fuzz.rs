@@ -1330,8 +1330,8 @@ impl Gen {
             .collect();
         let n = 1 + self.rng.below(3);
         let mut out = Vec::new();
-        // Each new field, with the type it has once the write is done. Until then a read of one, its own value's
-        // included, is of a key the record may hold: a variant.
+        // Each new field, with the type it has once the write is done: its value's, which a key the record holds under
+        // its name takes too. Until then a read of one, its own value's included, is of that key: a variant.
         let mut new = Vec::new();
         for _ in 0..n {
             let (id, ty) = match of.is_empty() || (top && self.rng.chance(3)) {
@@ -1347,7 +1347,12 @@ impl Gen {
                     (id, self.bindings[id].ty.clone())
                 }
             };
-            out.push((Some(self.bindings[id].name.clone()), self.expr(&ty, 1)));
+            // A null lays nothing over a field that is there.
+            let value = match new.iter().all(|(n, _)| *n != id) && self.rng.chance(6) {
+                true => E::Lit("null".into()),
+                false => self.expr(&ty, 1),
+            };
+            out.push((Some(self.bindings[id].name.clone()), value));
         }
         for (id, ty) in new {
             self.bindings[id].ty = ty;
@@ -1438,6 +1443,8 @@ impl Gen {
                 };
                 S::Merge(Some(id), from)
             }
+            // An open object, whose keys only a record knows.
+            5 if self.rng.chance(4) => S::Merge(None, E::Var(self.var(&T::Variant)?)),
             5 => {
                 let entries = self.record_entries(top);
                 if entries.is_empty() {
@@ -1445,9 +1452,9 @@ impl Gen {
                 }
                 S::Merge(None, E::Obj(entries))
             }
-            6 if top => {
+            6 => {
                 let mut entries = vec![(None, E::Lit("$".into()))];
-                entries.extend(self.record_entries(true));
+                entries.extend(self.record_entries(top));
                 S::Replace(E::Obj(entries))
             }
             // A record key no field binds, converted: `zz` while it is unbound, else one the record lacks.
@@ -2634,6 +2641,7 @@ const CONSTRUCTS: &[&str] = &[
     "increment",
     "assign object",
     "assign record",
+    "assign open object",
     "replace record",
     "field from itself",
     "convert key",
@@ -2750,6 +2758,7 @@ fn covers(p: &Program) -> BTreeSet<String> {
                     }
                 }
                 Node::S(S::Merge(Some(_), _)) => "assign object".into(),
+                Node::S(S::Merge(None, E::Var(_))) => "assign open object".into(),
                 Node::S(S::Merge(None, _)) => "assign record".into(),
                 Node::S(S::Replace(_)) => "replace record".into(),
                 Node::S(S::Typed(id, e)) => match e {

@@ -5853,7 +5853,7 @@ fn a_later_parsers_declared_name_replaces_what_an_earlier_one_found_under_it() {
     let plan = ok(vec![code(0, &json("inner: str;")), inner(1)]);
     let rows = run(&plan, &[r#"{"o":{"a":1},"inner":"{\"o\":5}"}"#]);
     assert_eq!(rows[0]["o"], 5);
-    // A dynamic parser cannot sit under a guard; a Grok parser can, and declares its names the same way.
+    // A Grok parser declares its names the same way.
     let grok = func(
         1,
         FunctionKind::Parser {

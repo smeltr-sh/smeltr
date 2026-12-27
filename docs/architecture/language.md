@@ -501,8 +501,9 @@ switch (c) { case "a": x = 1; break; default: x = 0; }
   the element. With `keep` false every other field leaves the record, one a
   local hides among them; the locals stay. It is refused inside an `if`, a
   loop and a `try`.
-- `$ = e` replaces the record's fields and unclaimed fields; the engine's
-  `__` fields and the locals stay, and `_raw` goes unless `e` carries it.
+- `$ = e` replaces the record's fields and unclaimed fields. The locals stay,
+  and so does each of the engine's `__` fields that `e` does not name. `_raw`
+  goes unless `e` carries it.
   Inside an `if`, a loop or a `try` it does so on the records it runs on. In a
   `try`, a record whose parse fails keeps what it had.
 - A `try` stops where an exception happens: the record leaves the body, and every
@@ -568,12 +569,12 @@ its unclaimed fields over the unclaimed fields there, a key at a time. A null
 lays nothing. A key nothing names is converted to the type of the field it
 meets. A variant lays down the keys its value has on each record. A spread
 takes an object or a variant, by name or as a literal; a spread of a scalar is
-a compile error. A variant that is no object on a record lays down nothing
-there.
+a compile error. A spread of a literal writes its entries in place, as if they
+stood there. A variant that is no object on a record lays down nothing there.
 `Object.assign(p, a)` merges `a` into `p` by that rule, whatever gives `a`: a
-name, a parse or a literal. Into a name it is `p = {...p, ...a} as T`, `T` the
-type `p` holds, so a closed `p` keeps only its fields. Into the record it is
-`$ = {...$, ...o}`, where `o` names what `a` gives. Each source merges in turn.
+name, a parse or a literal. Into a name it is `p = {...p, ...o} as T`, where `o`
+names what `a` gives and `T` is the type `p` holds, so a closed `p` keeps only
+its fields. Into the record it is `$ = {...$, ...o}`. Each source merges in turn.
 Inside an `if`, a loop or a `try` it merges on the records it runs on, and the
 others keep what they had.
 `y = o` gives `y` the fields and

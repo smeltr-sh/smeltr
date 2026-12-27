@@ -417,7 +417,9 @@ impl Plan {
         // A value computed whole before its pieces are bound is named for the name it was computed for.
         for o in &self.provenance {
             if !names.contains_key(&o.slot) && !o.name.starts_with('<') {
-                names.insert(o.slot, o.name.clone());
+                // A value of an object being laid into another is named by its key.
+                let name = o.name.strip_prefix(OBJECT_TEMP).map(|key| key.trim_start_matches('.'));
+                names.insert(o.slot, name.unwrap_or(&o.name).to_string());
             }
         }
         // A local the inliner renamed is named as the user wrote it. An inlined function's temporaries carry no name a
@@ -1388,8 +1390,7 @@ impl Compiler<'_> {
     /// the new object takes the key of its name from them, where it holds an object, as its own unclaimed fields: a
     /// write under a key keeps the rest of it (Language). Elsewhere it is open, holding no key yet. That split
     /// is no write of the author's, so it runs on every row, ahead of every loop the unclaimed fields were bound before.
-    /// A leaf on the way gives way: a write under one that holds a value is refused before this. A guarded write finds
-    /// its name bound (Language), so no guard reaches here.
+    /// A leaf on the way gives way: a write under one that holds a value is refused before this.
     fn open_path(&mut self, name: &str, id: FunctionId) {
         for at in tree::ancestors(name) {
             let (parent, seg) = tree::parent(at);
@@ -2379,7 +2380,8 @@ impl Compiler<'_> {
     fn assign_root(&mut self, value: &Expr, here: Here) {
         let Here { guard, id } = here;
         let blended = guard.is_some() || self.in_loop();
-        // The text is read before the record it may be in goes, and a row the parse fails on in a `try` keeps its record.
+        // The text is read before the record it may be in goes, and a row the parse fails on in a `try` keeps its
+        // record.
         if ParseCall::of(value).is_some() {
             return self.with_object(value, here, |c, object| c.assign_root(object, here));
         }
@@ -2406,10 +2408,6 @@ impl Compiler<'_> {
                 ),
             );
         }
-        let writes: Vec<(Place, Resolved)> = writes
-            .into_iter()
-            .filter(|(p, _)| !tree::is_internal(tree::head(p.name())))
-            .collect();
         // In a construct's typing pass, a field the record first takes here is noted, as any first write is, so the
         // construct declares it ahead, from the record's key, and a row that skips the write keeps the value it had.
         if matches!(self.pass, Pass::Typing(_)) && blended {
@@ -2810,10 +2808,15 @@ impl Compiler<'_> {
         let ir = match r {
             // A spread lays a name's own value back: nothing to write.
             Resolved::Slot(s) if self.syms.slot_of(place) == Some(s) => return,
+            Resolved::Unclaimed(s, removed)
+                if self.syms.slot_of(place) == Some(s) && self.syms.removed(place.name()) == removed =>
+            {
+                return;
+            }
             Resolved::Slot(s) if guard.is_none() && !self.in_loop() => {
                 self.syms.put_place(place, s);
                 let made = self.syms.origins.len();
-                self.syms.aliases.push((s, place.name().to_string(), made, id));
+                self.syms.aliases.push((s, place.to_string(), made, id));
                 return;
             }
             Resolved::Unclaimed(s, removed)

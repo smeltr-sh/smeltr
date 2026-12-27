@@ -2330,6 +2330,17 @@ mod tests {
         }
     }
 
+    /// A parse that replaces the record is credited with the keys it found, and not with a field a later step writes.
+    #[test]
+    fn a_parse_that_replaces_the_record_is_not_credited_with_later_fields() {
+        let steps = r#"{"id":"a","type":"code","body":"$ = json(_raw);"},
+            {"id":"b","type":"code","body":"x = 1;"}"#;
+        let rows = attributed(steps, &[r#"{"k":2}"#]).rows;
+        let by = rows[0].steps.as_ref().expect("steps changed the row");
+        assert_eq!(by["k"], ["a"]);
+        assert_eq!(by["x"], ["b"]);
+    }
+
     /// A sample of a captured sample's output says how the output was made, in place of how its input was captured:
     /// it was taken from no source.
     #[test]
