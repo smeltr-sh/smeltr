@@ -233,8 +233,11 @@ specifies it, with a batch for a packet and for the send quantum.
   loss. Its rows come back to egress as soon as it is answered and go again
   after the wait the destination asked for. So the model hears a throttle
   within the round trip that drew it, as TCP hears a loss.
-- A destination that delivers a batch in order waits a throttle out itself,
-  since its rows cannot go back behind those after them.
+- With indexer acknowledgement, a Splunk HEC destination waits out a throttled
+  acknowledgement poll itself. Splunk already has the rows, so they do not
+  come back to egress. The model still hears the throttle.
+- A Kafka destination reports no throttle. A broker delays its answer to a
+  throttled producer, so the model sees a longer round trip.
 
 ### The hand-over
 
