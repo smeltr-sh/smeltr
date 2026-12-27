@@ -81,8 +81,9 @@ clustering columns. Any other Delta table keeps the order in the table property
 `smeltr.sortOrder`. Smeltr never turns an existing table into a clustered one. A
 clustered table, whoever created it, is sorted by its clustering columns, and
 not by the property or by what a pipeline or the destination names. Each file
-Smeltr sorts names the order in a tag. The table and the tag name each column by
-its physical path, which stays the same when the column is renamed.
+Smeltr sorts by the columns in turn names the order in a tag, and a file on the
+curve names none. The table and the tag name each column by its physical path,
+which stays the same when the column is renamed.
 
 In a clustered table, each file that compaction merges from sorted files names
 Smeltr as its clustering provider. Any other file that Smeltr writes names no
@@ -128,8 +129,7 @@ flowchart LR
   merged. Ranges made for another sort order are ignored.
 - A file on the curve is not in the table's declared order, so it is not marked
   as sorted. Its name gives the id of its ranges instead.
-- Until a table has ranges, its files are sorted by each column in turn. The
-  first compaction that reads at least 1,000 rows sets them.
+- Until a table has ranges, its files are sorted by each column in turn.
 
 Two rules keep the ranges fitting the data:
 
