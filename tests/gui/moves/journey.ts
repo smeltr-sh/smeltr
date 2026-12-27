@@ -1355,19 +1355,19 @@ const deploy: Move = {
 /** Whether the map, which draws the branch's routes, draws `source`. */
 const mapped = (w: World, source: string) => w.editing.routes.some((r) => r.source === source);
 
-/** The routes the fleet runs that carry rows to the sink, from a source the map draws: from a metrics source, which
- * makes rows of its own, unlike a receiver nothing sends to, into an Elasticsearch destination, which every one the
- * moves add writes. The moves' routes match every row, so only a source's first route takes its rows. */
-const flowing = (w: World) => {
-  const routes = w.deploys[w.running].config.routes;
-  return routes.filter(
-    (r) =>
-      r.source.startsWith('src-') &&
-      /^(dst|ds)-/.test(r.to ?? '') &&
-      mapped(w, r.source) &&
-      routes.find((first) => first.source === r.source) === r,
+/** Whether the rows of `source` keep moving. Every route takes them, so a route to nothing, or to a destination that may
+ * take none, can stop the source. Each Elasticsearch destination the moves add takes them. */
+const moving = (w: World, source: string) =>
+  w.deploys[w.running].config.routes.every(
+    (r) => r.source !== source || /^(dst|ds)-/.test(r.to ?? ''),
   );
-};
+
+/** The routes the fleet runs that carry rows to the sink, from a source the map draws: from a metrics source, which
+ * makes rows of its own, unlike a receiver nothing sends to. */
+const flowing = (w: World) =>
+  w.deploys[w.running].config.routes.filter(
+    (r) => r.source.startsWith('src-') && mapped(w, r.source) && moving(w, r.source),
+  );
 
 const rowsArrive: Move = {
   name: 'rows-arrive',
@@ -3055,6 +3055,7 @@ const capturable = (w: World) =>
   w.deploys[w.running].config.routes.filter(
     (r) =>
       r.source.startsWith('src-') &&
+      moving(w, r.source) &&
       w.editing.sources.includes(r.source) &&
       w.editing.pipelines.includes(r.pipeline),
   );
@@ -3226,7 +3227,7 @@ const addAccount: Move = {
     await openAdmin(page, 'Accounts');
     await page.getByRole('button', { name: '+ Add account' }).click();
     const dialog = page.getByRole('dialog', { name: 'new account' });
-    await dialog.getByRole('textbox', { name: /^Display name\b/ }).fill(`Person ${username}`);
+    await dialog.getByRole('textbox', { name: /^Display name\b/ }).fill(displayed(username));
     await dialog.getByRole('textbox', { name: /^Username\b/ }).fill(username);
     const access = await chooseAccess(j, dialog);
     await dialog.getByRole('button', { name: 'Add' }).click();
@@ -3270,6 +3271,16 @@ const addAccount: Move = {
   },
 };
 
+/** The roster's row for the account shown under exactly `name`. */
+function accountRow(page: Page, name: string): Locator {
+  return page
+    .getByRole('row')
+    .filter({ has: page.locator('.name').getByText(name, { exact: true }) });
+}
+
+/** The name a local account's row shows. */
+const displayed = (username: string) => `Person ${username}`;
+
 const disableAccount: Move = {
   name: 'disable-account',
   leadsTo: ['delete-account'],
@@ -3278,8 +3289,7 @@ const disableAccount: Move = {
     const { page, rng, world } = j;
     const username = rng.pick([...world.accounts].filter(([, e]) => e).map(([u]) => u));
     await openAdmin(page, 'Accounts');
-    const row = page.getByRole('row').filter({ hasText: username });
-    await row.getByRole('button', { name: 'Manage' }).click();
+    await accountRow(page, displayed(username)).getByRole('button', { name: 'Manage' }).click();
     await page.getByRole('button', { name: 'Disable account' }).click();
     await page
       .getByRole('dialog', { name: 'disable account' })
@@ -3305,28 +3315,20 @@ const deleteAccount: Move = {
       .getByRole('group', { name: 'Filter accounts by state' })
       .getByRole('button', { name: /^Disabled/ })
       .click();
-    const row = page.getByRole('row').filter({ hasText: username });
-    await row.getByRole('button', { name: 'Manage' }).click();
+    await accountRow(page, displayed(username)).getByRole('button', { name: 'Manage' }).click();
     await page.getByRole('button', { name: 'Delete account' }).click();
     await page
       .getByRole('dialog', { name: 'delete account' })
       .getByRole('button', { name: 'Delete account' })
       .click();
     await expect(page.getByRole('status')).toHaveText('account deleted');
-    await expect(page.getByRole('row').filter({ hasText: username })).toHaveCount(0);
+    await expect(accountRow(page, displayed(username))).toHaveCount(0);
     world.accounts.delete(username);
     const users: Account[] = await (await j.truth()).get('/api/accounts').then((a) => a.accounts);
     expect(users.some((u) => u.username === username)).toBe(false);
     return `delete ${username}`;
   },
 };
-
-/** The roster's row for the key account `name`, by the name it is shown under. */
-function keyAccountRow(page: Page, name: string): Locator {
-  return page
-    .getByRole('row')
-    .filter({ has: page.locator('.name').getByText(name, { exact: true }) });
-}
 
 const addKeyAccount: Move = {
   name: 'add-key-account',
@@ -3384,7 +3386,7 @@ const revokeKey: Move = {
     const name = rng.pick([...world.keyAccounts].filter(([, k]) => k).map(([n]) => n));
     const key = world.keyAccounts.get(name)!;
     await openAdmin(page, 'Accounts');
-    await keyAccountRow(page, name).getByRole('button', { name: 'Manage' }).click();
+    await accountRow(page, name).getByRole('button', { name: 'Manage' }).click();
     await page
       .getByRole('table', { name: 'Keys' })
       .getByRole('row')
@@ -3419,9 +3421,7 @@ const changeAccess: Move = {
       ...[...world.keyAccounts.keys()].map((n) => ({ local: false, name: n })),
     ]);
     await openAdmin(page, 'Accounts');
-    const row = name.local
-      ? page.getByRole('row').filter({ hasText: name.name })
-      : keyAccountRow(page, name.name);
+    const row = accountRow(page, name.local ? displayed(name.name) : name.name);
     await row.getByRole('button', { name: 'Manage' }).click();
     await page.getByRole('button', { name: 'Change access' }).click();
     const form = page.locator('tr.fold form');
@@ -3781,12 +3781,15 @@ const restartConversation: Move = {
     const summary = `Summary ${world.made++}`;
     if (summarize) model.answer([say(summary)]);
     const before = model.asked.length;
+    // An earlier one stays on the page, so the new one is told by the count.
+    const done = page.getByText(summarize ? /^Summarized\./ : /^Cleared\./);
+    const earlier = await done.count();
     await openRowMenu(page, /^Context \d+% full$/);
     await page
       .getByRole('button', { name: summarize ? 'Summarize now' : 'Clear', exact: true })
       .click();
     if (summarize) {
-      await expect(page.getByText(/^Summarized\./)).toBeVisible();
+      await expect(done).toHaveCount(earlier + 1);
       const asked = JSON.stringify(model.asked[before].messages.at(-1));
       expect(asked).toContain('Summarize the conversation');
     } else {
@@ -3794,7 +3797,7 @@ const restartConversation: Move = {
         .getByRole('dialog', { name: 'clear context' })
         .getByRole('button', { name: 'Clear', exact: true })
         .click();
-      await expect(page.getByText(/^Cleared\./).last()).toBeVisible();
+      await expect(done).toHaveCount(earlier + 1);
       expect(model.asked.length).toBe(before);
     }
     world.restarted.push(title);
