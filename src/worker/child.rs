@@ -461,20 +461,14 @@ fn frames<T: serde::de::DeserializeOwned>(from: impl std::io::Read) -> impl Iter
         })
 }
 
-/// A frame the other process wrote that this one cannot read: a build this one does not know, most likely. Said
-/// once per change and on the interval, with how many since; the console sees it even when nothing else does.
+/// A frame the other process wrote that this one cannot read: a build this one does not know, most likely. The
+/// console sees the line even when nothing else does.
 fn frame_unreadable(e: &serde_json::Error) {
-    static UNREAD: crate::sync::Mutex<(crate::logs::Relog, u64)> =
-        crate::sync::Mutex::new((crate::logs::Relog::new(), 0));
-    let mut unread = UNREAD.lock();
-    unread.1 += 1;
-    let (failing, count) = &mut *unread;
-    if let Some(error) = failing.fail_due(e.to_string()) {
-        let count = *count;
+    static UNREAD: crate::sync::Mutex<crate::logs::Relog> = crate::sync::Mutex::new(crate::logs::Relog::new());
+    if let Some(due) = UNREAD.lock().fail_due(e.to_string()) {
         crate::logs::while_delivering(|| {
-            tracing::warn!(name: "frame_unreadable", target: "pipelines", count, error, "a message between the supervisor and the runtime could not be read, so what it carried is lost");
+            tracing::warn!(name: "frame_unreadable", target: "pipelines", count = due.tries, error = due.error, "a message between the supervisor and the runtime could not be read, so what it carried is lost");
         });
-        unread.1 = 0;
     }
 }
 
