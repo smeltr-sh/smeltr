@@ -6,7 +6,8 @@
 //!
 //! Transform and egress both report on the one channel, so the reader reads a report sent before another before it.
 //! A delivery unit a destination acknowledged with rows refused goes back to transform beside the channel
-//! (`Returned`), and transform reports it acknowledged once it has answered for them.
+//! (`Returned`), and transform reports it acknowledged once it has answered for them. Where the destination is set to
+//! block, egress keeps the rows and reports the unit acknowledged itself.
 
 use crate::sync::{Condvar, Mutex};
 use std::collections::VecDeque;
