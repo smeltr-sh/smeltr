@@ -107,6 +107,10 @@
             "prs": [2022]
           },
           {
+            "text": "Scripts that restart or shut down a worker through the API: handle a 404. The leader now sends it for a worker ID that does not exist. Before, it sent 409, the same as for a worker that is not online.",
+            "prs": [2072]
+          },
+          {
             "text": "Scripts that read `GET /api/map/measurements`: a source's `holder` is now `assignedWorker`, and `holderHeardMillis` is now `assignedWorkerHeardMillis`. Read the new keys instead.",
             "prs": [1648]
           },
@@ -764,6 +768,10 @@
           {
             "text": "When you deploy a configuration with errors, the confirmation now names each source and destination that will not run, and each worker group that will keep its old configuration.",
             "prs": [1799]
+          },
+          {
+            "text": "If the leader cannot run a change's tests, the bar at the bottom of the change's page now says \"Tests could not be run\" and links to the error. Before, it said \"No tests\".",
+            "prs": [2093]
           },
           {
             "text": "A script that configures single sign-on with `PUT /api/settings/oidc` can now omit `groupsClaim` to keep the stored value. To go back to `groups`, send an empty `groupsClaim`. Before, omitting it reset the groups claim to `groups`.",

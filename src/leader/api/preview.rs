@@ -4,7 +4,9 @@
 use axum::extract::Json;
 
 use crate::config_file::{self, NoUnknownKeys};
-use crate::leader::api::route_list::{CONFLICT, Methods, NOT_FOUND, Routes, refusing};
+use crate::leader::api::capture::STILL_RUNNING;
+use crate::leader::api::route_list::{Methods, Routes, refusing};
+use crate::leader::api::samples::NO_SAMPLE;
 use crate::leader::envelope::{ApiError, Envelope, Refusal};
 use crate::leader::preview::{
     self as engine, CaptureFilterCheck, CaptureFilterRequest, Completions, CompletionsRequest, FormatRequest,
@@ -12,6 +14,9 @@ use crate::leader::preview::{
     format_code, line_breaker_verdict, route_run, run_preview, run_route_preview, single_origin_declared_at,
 };
 use crate::leader::{AppState, api, blocking};
+
+const NOT_HELD: &str = "The leader no longer has this capture, or another account started it. Capture or paste the \
+                        records again.";
 
 pub(crate) fn routes() -> Routes<AppState> {
     Routes::new()
@@ -42,7 +47,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  keep. Leave out `fields` to keep every field. To save the sample, add an `id` \
                  and a `name` to the answer's `as_sample` and send it to `PUT \
                  /api/areas/{area}/samples/{id}`.",
-                refusing!(preview, 404 => NOT_FOUND),
+                preview,
             ),
         )
         .route(
@@ -53,7 +58,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  JSON string. `text` is the filter, and `destination` is the destination's ID. \
                  `reads` is how many of the routes to that destination the filter works on, and \
                  `skips` says why it fails on the others.",
-                refusing!(capture_filter, 404 => NOT_FOUND),
+                capture_filter,
             ),
         )
         .route(
@@ -73,7 +78,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  whether each one takes that type. `methods` is empty if the type is a variant, \
                  null or not known, because which functions fit is then unknown. `value` is false \
                  if the `.` does not follow a value, such as a `.` in a string.",
-                refusing!(completions, 404 => NOT_FOUND, 409 => CONFLICT),
+                refusing!(completions, 404 => NO_SAMPLE, 409 => STILL_RUNNING, 409 => NOT_HELD),
             ),
         )
         .route(
@@ -91,7 +96,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  `unmatched` says what happens to a record that no route takes. To check a test, \
                  set `test` to the ID of a test over this sample that has no `pipeline`. \
                  `verdict.passed` then says whether it passes.",
-                refusing!(route_preview, 404 => NOT_FOUND, 409 => CONFLICT),
+                refusing!(route_preview, 404 => NO_SAMPLE, 409 => STILL_RUNNING, 409 => NOT_HELD),
             ),
         )
         .route(
@@ -106,7 +111,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  with `field` and `type`, and can add `requirement` and `description`. The \
                  answer has the schema, with the `id` and `title` you sent. To save it, add it \
                  to the list you send to `PUT /api/areas/{area}/schemas`.",
-                refusing!(import_schema, 404 => NOT_FOUND),
+                import_schema,
             ),
         )
         .route(

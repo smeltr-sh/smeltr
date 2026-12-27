@@ -28925,7 +28925,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_accounts",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_accounts"
@@ -29191,7 +29191,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PATCH_api_accounts__id_",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PATCH_api_accounts__id_"
@@ -29332,7 +29332,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_accounts__id__keys",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_accounts__id__keys"
@@ -29786,7 +29786,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_agent_conversations",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_agent_conversations"
@@ -30120,7 +30120,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__context",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__context"
@@ -30258,7 +30258,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__messages",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__messages"
@@ -30623,11 +30623,11 @@
           },
           "404": {
             "$ref": "#/components/responses/GET_api_areas__area_",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The commit in `at` is not on the branch or on main. Leave out `at` to read the newest commit."
           },
           "422": {
             "$ref": "#/components/responses/GET_api_areas__area_",
-            "description": "The leader does not accept a value in the request. `errors` says which."
+            "description": "The area or `branch` is not a valid name, or `at` is not a full commit ID of 40 characters."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_areas__area_"
@@ -30747,11 +30747,11 @@
           },
           "404": {
             "$ref": "#/components/responses/PUT_api_areas__area__destinations",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The branch has no such worker group. List its worker groups with `GET /api/worker-groups`."
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_areas__area__destinations",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The branch moved after you read it. Read the `commit` in `GET /api/areas/{area}` again, with the same `branch`. Check your change against what is on the branch now. Then send that `commit` as `x-smeltr-base-commit`."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_areas__area__destinations",
@@ -30763,7 +30763,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_areas__area__destinations",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_areas__area__destinations"
@@ -30879,15 +30879,15 @@
           },
           "404": {
             "$ref": "#/components/responses/DELETE_api_areas__area__files__path_",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The branch has no such worker group. List its worker groups with `GET /api/worker-groups`.\n\nThe area has no unreadable file at this path. Look it up in `GET /api/areas/{area}/unreadable`. Leave out `shared/`, or `groups/` and the worker group's ID, from the start of its path."
           },
           "409": {
             "$ref": "#/components/responses/DELETE_api_areas__area__files__path_",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The branch moved after you read it. Read the `commit` in `GET /api/areas/{area}` again, with the same `branch`. Check your change against what is on the branch now. Then send that `commit` as `x-smeltr-base-commit`."
           },
           "422": {
             "$ref": "#/components/responses/DELETE_api_areas__area__files__path_",
-            "description": "The leader does not accept a value in the request. `errors` says which."
+            "description": "A worker group's `system.json` cannot be deleted. Repair it instead.\n\nThe area or `branch` is not a valid name, or `branch` is missing or is main. Name a work branch."
           },
           "default": {
             "$ref": "#/components/responses/DELETE_api_areas__area__files__path_"
@@ -30908,7 +30908,7 @@
         "x-smeltr-query": "branch: string"
       },
       "get": {
-        "description": "`GET /api/areas/{area}/unreadable` lists these files. Leave out `shared/`, or `groups/` and the worker group's ID, from the start of the path. For `groups/east/pipelines/broken.json`, `area` is `east` and `path` is `pipelines/broken.json`. For a file under `shared/`, `area` is `shared`, even if a worker group's list names it. Any other file is refused with 404. Leave out `branch` to read main. To repair the file, use PUT on the same path.",
+        "description": "`GET /api/areas/{area}/unreadable` lists these files. Leave out `shared/`, or `groups/` and the worker group's ID, from the start of the path. For `groups/east/pipelines/broken.json`, `area` is `east` and `path` is `pipelines/broken.json`. For a file under `shared/`, `area` is `shared`, even if a worker group's list names it. Leave out `branch` to read main. To repair the file, use PUT on the same path.",
         "parameters": [
           {
             "in": "path",
@@ -30990,11 +30990,11 @@
           },
           "404": {
             "$ref": "#/components/responses/GET_api_areas__area__files__path_",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The area has no unreadable file at this path. Look it up in `GET /api/areas/{area}/unreadable`. Leave out `shared/`, or `groups/` and the worker group's ID, from the start of its path."
           },
           "422": {
             "$ref": "#/components/responses/GET_api_areas__area__files__path_",
-            "description": "The leader does not accept a value in the request. `errors` says which."
+            "description": "The area or `branch` is not a valid name. Look up a branch in `GET /api/branches`."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_areas__area__files__path_"
@@ -31126,11 +31126,11 @@
           },
           "404": {
             "$ref": "#/components/responses/PUT_api_areas__area__files__path_",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The branch has no such worker group. List its worker groups with `GET /api/worker-groups`.\n\nThe area has no unreadable file at this path. Look it up in `GET /api/areas/{area}/unreadable`. Leave out `shared/`, or `groups/` and the worker group's ID, from the start of its path."
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_areas__area__files__path_",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The branch moved after you read it. Read the `commit` in `GET /api/areas/{area}` again, with the same `branch`. Check your change against what is on the branch now. Then send that `commit` as `x-smeltr-base-commit`."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_areas__area__files__path_",
@@ -31142,7 +31142,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_areas__area__files__path_",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_areas__area__files__path_"
@@ -31263,11 +31263,11 @@
           },
           "404": {
             "$ref": "#/components/responses/PUT_api_areas__area__grok-patterns",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The branch has no such worker group. List its worker groups with `GET /api/worker-groups`."
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_areas__area__grok-patterns",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The branch moved after you read it. Read the `commit` in `GET /api/areas/{area}` again, with the same `branch`. Check your change against what is on the branch now. Then send that `commit` as `x-smeltr-base-commit`."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_areas__area__grok-patterns",
@@ -31279,7 +31279,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_areas__area__grok-patterns",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_areas__area__grok-patterns"
@@ -31302,7 +31302,7 @@
     },
     "/api/areas/{area}/imports": {
       "post": {
-        "description": "Name a work branch in `branch`. Main cannot be edited directly. Preview the zip first. Send it as `file`, and your decisions as JSON in `answers`. Send `{}` if there is nothing to decide. In `taken`, send an entry for each object that the preview gives the standing `taken`. Give its `part`, its `id` and `keep`: `imported` to replace the area's object, `here` to keep it, or `renamed` to import the object under the new ID in `as`. An object listed with `inShared` can only be kept or renamed. `secrets` and `certificates` map each name in the zip to a name on this leader. `leftOut` lists objects not to import, each with a `part` and an `id`. A request that misses a decision is refused with 409.",
+        "description": "Name a work branch in `branch`. Main cannot be edited directly. Preview the zip first. Send it as `file`, and your decisions as JSON in `answers`. Send `{}` if there is nothing to decide. In `taken`, send an entry for each object that the preview gives the standing `taken`. Give its `part`, its `id` and `keep`: `imported` to replace the area's object, `here` to keep it, or `renamed` to import the object under the new ID in `as`. An object listed with `inShared` can only be kept or renamed. `secrets` and `certificates` map each name in the zip to a name on this leader. `leftOut` lists objects not to import, each with a `part` and an `id`.",
         "parameters": [
           {
             "in": "path",
@@ -31418,11 +31418,11 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_areas__area__imports",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The branch has no such worker group. List its worker groups with `GET /api/worker-groups`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_areas__area__imports",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "A `taken` object or a credential has no decision, or a decision cannot be used. Read `errors`, and send the request again with every decision.\n\nThe branch moved after you read it. Read the `commit` in `GET /api/areas/{area}` again, with the same `branch`. Check your change against what is on the branch now. Then send that `commit` as `x-smeltr-base-commit`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_areas__area__imports",
@@ -31430,7 +31430,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_areas__area__imports",
-            "description": "The leader does not accept a value in the request. `errors` says which."
+            "description": "The area or `branch` is not a valid name, or `branch` is missing or is main. Name a work branch.\n\nThe file is not a pipeline export that the leader can read. Download it again with `GET /api/areas/{area}/pipelines/{id}/export`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_areas__area__imports"
@@ -31551,11 +31551,11 @@
           },
           "404": {
             "$ref": "#/components/responses/PUT_api_areas__area__lookups",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The branch has no such worker group. List its worker groups with `GET /api/worker-groups`."
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_areas__area__lookups",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The branch moved after you read it. Read the `commit` in `GET /api/areas/{area}` again, with the same `branch`. Check your change against what is on the branch now. Then send that `commit` as `x-smeltr-base-commit`."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_areas__area__lookups",
@@ -31567,7 +31567,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_areas__area__lookups",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_areas__area__lookups"
@@ -31704,11 +31704,11 @@
           },
           "404": {
             "$ref": "#/components/responses/GET_api_areas__area__lookups_columns",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The area has no file at this `path`. Look up the path in `config.lookupTables` in `GET /api/areas/{area}`.\n\nThe commit in `at` is not on the branch or on main. Leave out `at` to read the newest commit."
           },
           "422": {
             "$ref": "#/components/responses/GET_api_areas__area__lookups_columns",
-            "description": "The leader does not accept a value in the request. `errors` says which."
+            "description": "The area or `branch` is not a valid name, or `at` is not a full commit ID of 40 characters.\n\n`path` is not the path of a lookup file. It must start with `lookups/`.\n\nThe leader cannot read the file as `type` says. Read `errors`, and check `type` and `delimiter`."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_areas__area__lookups_columns"
@@ -31819,11 +31819,11 @@
           },
           "404": {
             "$ref": "#/components/responses/GET_api_areas__area__lookups_file",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The area has no file at this `path`. Look up the path in `config.lookupTables` in `GET /api/areas/{area}`.\n\nThe commit in `at` is not on the branch or on main. Leave out `at` to read the newest commit."
           },
           "422": {
             "$ref": "#/components/responses/GET_api_areas__area__lookups_file",
-            "description": "The leader does not accept a value in the request. `errors` says which."
+            "description": "The area or `branch` is not a valid name, or `at` is not a full commit ID of 40 characters.\n\n`path` is not the path of a lookup file. It must start with `lookups/`.\n\nThe file is not UTF-8 text. Read a MaxMind database with `GET /api/areas/{area}/lookups/mmdb`."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_areas__area__lookups_file"
@@ -31974,11 +31974,11 @@
           },
           "404": {
             "$ref": "#/components/responses/GET_api_areas__area__lookups_mmdb",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The area has no file at this `path`. Look up the path in `config.lookupTables` in `GET /api/areas/{area}`.\n\nThe commit in `at` is not on the branch or on main. Leave out `at` to read the newest commit."
           },
           "422": {
             "$ref": "#/components/responses/GET_api_areas__area__lookups_mmdb",
-            "description": "The leader does not accept a value in the request. `errors` says which."
+            "description": "The area or `branch` is not a valid name, or `at` is not a full commit ID of 40 characters.\n\n`path` is not the path of a lookup file. It must start with `lookups/`.\n\nThe file is not a MaxMind database. Read a CSV file with `GET /api/areas/{area}/lookups/file`.\n\n`ip` is not an IP address."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_areas__area__lookups_mmdb"
@@ -32107,11 +32107,11 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_areas__area__lookups_upload",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The branch has no such worker group. List its worker groups with `GET /api/worker-groups`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_areas__area__lookups_upload",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The branch moved after you read it. Read the `commit` in `GET /api/areas/{area}` again, with the same `branch`. Check your change against what is on the branch now. Then send that `commit` as `x-smeltr-base-commit`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_areas__area__lookups_upload",
@@ -32119,7 +32119,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_areas__area__lookups_upload",
-            "description": "The leader does not accept a value in the request. `errors` says which."
+            "description": "The area or `branch` is not a valid name, or `branch` is missing or is main. Name a work branch.\n\nThe leader cannot read the file as CSV. Read `errors`, and check `delimiter`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_areas__area__lookups_upload"
@@ -32142,7 +32142,7 @@
     },
     "/api/areas/{area}/moves": {
       "post": {
-        "description": "Name a work branch in `branch`. Main cannot be edited directly. Preview the move first, because an object of the other area with the same ID is replaced. You need Editor in both areas. `to` is `shared` or a worker group's ID. The objects that the move needs go with it. Tests do not, unless you move their sample. `also` lists more objects to move, each with a `part` and an `id`. To choose exactly what goes with the object, such as its tests, list each one in `ticked`. A choice that leaves something broken is refused with 409.",
+        "description": "Name a work branch in `branch`. Main cannot be edited directly. Preview the move first, because an object of the other area with the same ID is replaced. You need Editor in both areas. `to` is `shared` or a worker group's ID. The objects that the move needs go with it. Tests do not, unless you move their sample. `also` lists more objects to move, each with a `part` and an `id`. To choose exactly what goes with the object, such as its tests, list each one in `ticked`.",
         "parameters": [
           {
             "in": "path",
@@ -32279,11 +32279,11 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_areas__area__moves",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The branch has no such worker group. List its worker groups with `GET /api/worker-groups`.\n\nThe area has no such object. Check `part` and `id` in `GET /api/areas/{area}`. For a sample or a test, look in `GET /api/areas/{area}/samples` or `GET /api/areas/{area}/tests`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_areas__area__moves",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The move cannot be made as sent, and `exceptions` says why. Change `ticked`, and preview the move again.\n\nThe branch moved after you read it. Read the `commit` in `GET /api/areas/{area}` again, with the same `branch`. Check your change against what is on the branch now. Then send that `commit` as `x-smeltr-base-commit`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_areas__area__moves",
@@ -32295,7 +32295,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_areas__area__moves",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_areas__area__moves"
@@ -32388,13 +32388,9 @@
             "$ref": "#/components/responses/GET_api_areas__area__pipeline-callers",
             "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
-          "404": {
-            "$ref": "#/components/responses/GET_api_areas__area__pipeline-callers",
-            "description": "Something that the request names does not exist. Check its name or ID."
-          },
           "422": {
             "$ref": "#/components/responses/GET_api_areas__area__pipeline-callers",
-            "description": "The leader does not accept a value in the request. `errors` says which."
+            "description": "The area or `branch` is not a valid name. Look up a branch in `GET /api/branches`."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_areas__area__pipeline-callers"
@@ -32487,13 +32483,9 @@
             "$ref": "#/components/responses/GET_api_areas__area__pipelines",
             "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
-          "404": {
-            "$ref": "#/components/responses/GET_api_areas__area__pipelines",
-            "description": "Something that the request names does not exist. Check its name or ID."
-          },
           "422": {
             "$ref": "#/components/responses/GET_api_areas__area__pipelines",
-            "description": "The leader does not accept a value in the request. `errors` says which."
+            "description": "The area or `branch` is not a valid name. Look up a branch in `GET /api/branches`."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_areas__area__pipelines"
@@ -32608,15 +32600,15 @@
           },
           "404": {
             "$ref": "#/components/responses/DELETE_api_areas__area__pipelines__id_",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The branch has no such worker group. List its worker groups with `GET /api/worker-groups`."
           },
           "409": {
             "$ref": "#/components/responses/DELETE_api_areas__area__pipelines__id_",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The branch moved after you read it. Read the `commit` in `GET /api/areas/{area}` again, with the same `branch`. Check your change against what is on the branch now. Then send that `commit` as `x-smeltr-base-commit`."
           },
           "422": {
             "$ref": "#/components/responses/DELETE_api_areas__area__pipelines__id_",
-            "description": "The leader does not accept a value in the request. `errors` says which."
+            "description": "The area or `branch` is not a valid name, or `branch` is missing or is main. Name a work branch."
           },
           "default": {
             "$ref": "#/components/responses/DELETE_api_areas__area__pipelines__id_"
@@ -32733,11 +32725,11 @@
           },
           "404": {
             "$ref": "#/components/responses/GET_api_areas__area__pipelines__id_",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no pipeline with this ID in the area. Look it up in `GET /api/areas/{area}/pipelines`.\n\nThe commit in `at` is not on the branch or on main. Leave out `at` to read the newest commit."
           },
           "422": {
             "$ref": "#/components/responses/GET_api_areas__area__pipelines__id_",
-            "description": "The leader does not accept a value in the request. `errors` says which."
+            "description": "The area or `branch` is not a valid name, or `at` is not a full commit ID of 40 characters."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_areas__area__pipelines__id_"
@@ -32893,11 +32885,11 @@
           },
           "404": {
             "$ref": "#/components/responses/PUT_api_areas__area__pipelines__id_",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The branch has no such worker group. List its worker groups with `GET /api/worker-groups`."
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_areas__area__pipelines__id_",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The branch moved after you read it. Read the `commit` in `GET /api/areas/{area}` again, with the same `branch`. Check your change against what is on the branch now. Then send that `commit` as `x-smeltr-base-commit`."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_areas__area__pipelines__id_",
@@ -32909,7 +32901,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_areas__area__pipelines__id_",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_areas__area__pipelines__id_"
@@ -33015,11 +33007,11 @@
           },
           "404": {
             "$ref": "#/components/responses/GET_api_areas__area__pipelines__id__export",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no pipeline with this ID in the area. Look it up in `GET /api/areas/{area}/pipelines`.\n\nThe commit in `at` is not on the branch or on main. Leave out `at` to read the newest commit."
           },
           "422": {
             "$ref": "#/components/responses/GET_api_areas__area__pipelines__id__export",
-            "description": "The leader does not accept a value in the request. `errors` says which."
+            "description": "The area or `branch` is not a valid name, or `at` is not a full commit ID of 40 characters."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_areas__area__pipelines__id__export"
@@ -33206,11 +33198,11 @@
           },
           "404": {
             "$ref": "#/components/responses/GET_api_areas__area__pipelines__id__export_contents",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no pipeline with this ID in the area. Look it up in `GET /api/areas/{area}/pipelines`.\n\nThe commit in `at` is not on the branch or on main. Leave out `at` to read the newest commit."
           },
           "422": {
             "$ref": "#/components/responses/GET_api_areas__area__pipelines__id__export_contents",
-            "description": "The leader does not accept a value in the request. `errors` says which."
+            "description": "The area or `branch` is not a valid name, or `at` is not a full commit ID of 40 characters."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_areas__area__pipelines__id__export_contents"
@@ -33332,10 +33324,6 @@
             "$ref": "#/components/responses/POST_api_areas__area__preview_capture-filter",
             "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
-          "404": {
-            "$ref": "#/components/responses/POST_api_areas__area__preview_capture-filter",
-            "description": "Something that the request names does not exist. Check its name or ID."
-          },
           "413": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_capture-filter",
             "description": "The body is larger than the leader accepts. Send less in one request."
@@ -33346,7 +33334,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_capture-filter",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_capture-filter"
@@ -33518,11 +33506,11 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_completions",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no sample with this ID in the area. Look it up in `GET /api/areas/{area}/samples`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_completions",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The capture is still running. Stop it with `POST /api/captures/{session}/stop`.\n\nThe leader no longer has this capture, or another account started it. Capture or paste the records again."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_completions",
@@ -33534,7 +33522,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_completions",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_completions"
@@ -33669,11 +33657,11 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_imports",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The branch has no such worker group. List its worker groups with `GET /api/worker-groups`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_imports",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The branch moved after you read it. Read the `commit` in `GET /api/areas/{area}` again, with the same `branch`. Check your change against what is on the branch now. Then send that `commit` as `x-smeltr-base-commit`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_imports",
@@ -33681,7 +33669,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_imports",
-            "description": "The leader does not accept a value in the request. `errors` says which."
+            "description": "The area or `branch` is not a valid name, or `branch` is missing or is main. Name a work branch.\n\nThe file is not a pipeline export that the leader can read. Download it again with `GET /api/areas/{area}/pipelines/{id}/export`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_imports"
@@ -33841,11 +33829,11 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_moves",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The branch has no such worker group. List its worker groups with `GET /api/worker-groups`.\n\nThe area has no such object. Check `part` and `id` in `GET /api/areas/{area}`. For a sample or a test, look in `GET /api/areas/{area}/samples` or `GET /api/areas/{area}/tests`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_moves",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The branch moved after you read it. Read the `commit` in `GET /api/areas/{area}` again, with the same `branch`. Check your change against what is on the branch now. Then send that `commit` as `x-smeltr-base-commit`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_moves",
@@ -33857,7 +33845,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_moves",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_moves"
@@ -34156,10 +34144,6 @@
             "$ref": "#/components/responses/POST_api_areas__area__preview_pipeline",
             "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
-          "404": {
-            "$ref": "#/components/responses/POST_api_areas__area__preview_pipeline",
-            "description": "Something that the request names does not exist. Check its name or ID."
-          },
           "413": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_pipeline",
             "description": "The body is larger than the leader accepts. Send less in one request."
@@ -34170,7 +34154,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_pipeline",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_pipeline"
@@ -34366,11 +34350,11 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_routes",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no sample with this ID in the area. Look it up in `GET /api/areas/{area}/samples`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_routes",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The capture is still running. Stop it with `POST /api/captures/{session}/stop`.\n\nThe leader no longer has this capture, or another account started it. Capture or paste the records again."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_routes",
@@ -34382,7 +34366,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_routes",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_routes"
@@ -34521,10 +34505,6 @@
             "$ref": "#/components/responses/POST_api_areas__area__preview_schema-import",
             "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
-          "404": {
-            "$ref": "#/components/responses/POST_api_areas__area__preview_schema-import",
-            "description": "Something that the request names does not exist. Check its name or ID."
-          },
           "413": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_schema-import",
             "description": "The body is larger than the leader accepts. Send less in one request."
@@ -34535,7 +34515,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_schema-import",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_schema-import"
@@ -34629,13 +34609,9 @@
             "$ref": "#/components/responses/GET_api_areas__area__samples",
             "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
-          "404": {
-            "$ref": "#/components/responses/GET_api_areas__area__samples",
-            "description": "Something that the request names does not exist. Check its name or ID."
-          },
           "422": {
             "$ref": "#/components/responses/GET_api_areas__area__samples",
-            "description": "The leader does not accept a value in the request. `errors` says which."
+            "description": "The area or `branch` is not a valid name. Look up a branch in `GET /api/branches`."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_areas__area__samples"
@@ -34655,7 +34631,7 @@
         "x-smeltr-query": "branch?: string"
       },
       "post": {
-        "description": "Name a work branch in `branch`. Main cannot be edited directly. `capture` is the capture's session ID. Saving ends the capture session. Read the records from the sample afterwards. A capture that is still running, or has no records, is refused with 409. `name` is also the sample's ID unless you send `id`. A sample that already has the ID is replaced. `source` names the source that the records stand for. It is used only when the capture names none.",
+        "description": "Name a work branch in `branch`. Main cannot be edited directly. `capture` is the capture's session ID. Saving ends the capture session. Read the records from the sample afterwards. `name` is also the sample's ID unless you send `id`. A sample that already has the ID is replaced. `source` names the source that the records stand for. It is used only when the capture names none.",
         "parameters": [
           {
             "in": "path",
@@ -34771,11 +34747,11 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_areas__area__samples",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The leader has no capture with this session ID that you can view. It may have been saved, discarded or dropped. Capture or paste the records again.\n\nThe branch has no such worker group. List its worker groups with `GET /api/worker-groups`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_areas__area__samples",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The capture is still running. Stop it with `POST /api/captures/{session}/stop`.\n\nThe capture has no records. Capture or paste some first.\n\nThe branch moved after you read it. Read the `commit` in `GET /api/areas/{area}` again, with the same `branch`. Check your change against what is on the branch now. Then send that `commit` as `x-smeltr-base-commit`.\n\nAnother ID differs from this one only in capital letters, spaces, punctuation or letters outside A to Z. Use an ID with other letters from A to Z, or other digits.\n\nA file that cannot be read is stored under this ID. Delete it with `DELETE /api/areas/{area}/samples/{id}` first, or use another ID."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_areas__area__samples",
@@ -34787,7 +34763,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_areas__area__samples",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_areas__area__samples"
@@ -34903,15 +34879,15 @@
           },
           "404": {
             "$ref": "#/components/responses/DELETE_api_areas__area__samples__id_",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The branch has no such worker group. List its worker groups with `GET /api/worker-groups`."
           },
           "409": {
             "$ref": "#/components/responses/DELETE_api_areas__area__samples__id_",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The branch moved after you read it. Read the `commit` in `GET /api/areas/{area}` again, with the same `branch`. Check your change against what is on the branch now. Then send that `commit` as `x-smeltr-base-commit`."
           },
           "422": {
             "$ref": "#/components/responses/DELETE_api_areas__area__samples__id_",
-            "description": "The leader does not accept a value in the request. `errors` says which."
+            "description": "The area or `branch` is not a valid name, or `branch` is missing or is main. Name a work branch.\n\nThe ID has no letter from A to Z and no digit, so no sample can have it. Look up the ID in `GET /api/areas/{area}/samples`."
           },
           "default": {
             "$ref": "#/components/responses/DELETE_api_areas__area__samples__id_"
@@ -35027,11 +35003,11 @@
           },
           "404": {
             "$ref": "#/components/responses/GET_api_areas__area__samples__id_",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no sample with this ID in the area. Look it up in `GET /api/areas/{area}/samples`.\n\nThe commit in `at` is not on the branch or on main. Leave out `at` to read the newest commit."
           },
           "422": {
             "$ref": "#/components/responses/GET_api_areas__area__samples__id_",
-            "description": "The leader does not accept a value in the request. `errors` says which."
+            "description": "The area or `branch` is not a valid name, or `at` is not a full commit ID of 40 characters."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_areas__area__samples__id_"
@@ -35186,11 +35162,11 @@
           },
           "404": {
             "$ref": "#/components/responses/PUT_api_areas__area__samples__id_",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The branch has no such worker group. List its worker groups with `GET /api/worker-groups`."
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_areas__area__samples__id_",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The branch moved after you read it. Read the `commit` in `GET /api/areas/{area}` again, with the same `branch`. Check your change against what is on the branch now. Then send that `commit` as `x-smeltr-base-commit`.\n\nAnother ID differs from this one only in capital letters, spaces, punctuation or letters outside A to Z. Use an ID with other letters from A to Z, or other digits.\n\nA file that cannot be read is stored under this ID. Delete it with `DELETE /api/areas/{area}/samples/{id}` first, or use another ID."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_areas__area__samples__id_",
@@ -35202,7 +35178,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_areas__area__samples__id_",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_areas__area__samples__id_"
@@ -35323,11 +35299,11 @@
           },
           "404": {
             "$ref": "#/components/responses/PUT_api_areas__area__schemas",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The branch has no such worker group. List its worker groups with `GET /api/worker-groups`."
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_areas__area__schemas",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The branch moved after you read it. Read the `commit` in `GET /api/areas/{area}` again, with the same `branch`. Check your change against what is on the branch now. Then send that `commit` as `x-smeltr-base-commit`."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_areas__area__schemas",
@@ -35339,7 +35315,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_areas__area__schemas",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_areas__area__schemas"
@@ -35489,11 +35465,11 @@
           },
           "404": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources-and-routes",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The branch has no such worker group. List its worker groups with `GET /api/worker-groups`."
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources-and-routes",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The branch moved after you read it. Read the `commit` in `GET /api/areas/{area}` again, with the same `branch`. Check your change against what is on the branch now. Then send that `commit` as `x-smeltr-base-commit`."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources-and-routes",
@@ -35505,7 +35481,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources-and-routes",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources-and-routes"
@@ -35666,7 +35642,7 @@
     },
     "/api/areas/{area}/sources/{id}/mark": {
       "post": {
-        "description": "The area is the source's worker group. For `sinceMillis`, send the warning's `fromMillis` from `GET /api/areas/{area}/sources/{id}/past`. The source's normal range is learned from the time of a warning marked `normal`, and not from the time of one marked `outage`. Either mark makes the warning informational and replaces an earlier mark. If no warning of the past year began at that time, the answer is 404.",
+        "description": "The area is the source's worker group. For `sinceMillis`, send the warning's `fromMillis` from `GET /api/areas/{area}/sources/{id}/past`. The source's normal range is learned from the time of a warning marked `normal`, and not from the time of one marked `outage`. Either mark makes the warning informational and replaces an earlier mark.",
         "parameters": [
           {
             "in": "path",
@@ -35749,7 +35725,7 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_areas__area__sources__id__mark",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The source is not deployed in this worker group. Check the area and the ID, or deploy the source first.\n\nNo warning of the past year began at `sinceMillis`. Look it up in `GET /api/areas/{area}/sources/{id}/past`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_areas__area__sources__id__mark",
@@ -35761,7 +35737,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_areas__area__sources__id__mark",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_areas__area__sources__id__mark"
@@ -35992,7 +35968,7 @@
           },
           "404": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources__id__preset",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The source is not deployed in this worker group. Check the area and the ID, or deploy the source first."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources__id__preset",
@@ -36004,7 +35980,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources__id__preset",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources__id__preset"
@@ -36086,7 +36062,7 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_areas__area__sources__id__reset-history",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The source is not deployed in this worker group. Check the area and the ID, or deploy the source first."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_areas__area__sources__id__reset-history"
@@ -36450,7 +36426,7 @@
           },
           "404": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources__id__senders_fields",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The source is not deployed in this worker group. Check the area and the ID, or deploy the source first."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources__id__senders_fields",
@@ -36462,7 +36438,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources__id__senders_fields",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources__id__senders_fields"
@@ -36576,7 +36552,7 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_areas__area__sources__id__senders_mark",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The source is not deployed in this worker group. Check the area and the ID, or deploy the source first.\n\nNo warning of this sender in the past year began at `sinceMillis`. Look it up in `GET /api/areas/{area}/sources/{id}/senders/past`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_areas__area__sources__id__senders_mark",
@@ -36588,7 +36564,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_areas__area__sources__id__senders_mark",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_areas__area__sources__id__senders_mark"
@@ -36894,11 +36870,11 @@
           },
           "404": {
             "$ref": "#/components/responses/GET_api_areas__area__stats",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The branch has no such worker group. List its worker groups with `GET /api/worker-groups`.\n\nThe worker group has no object of this `kind` with this `id`. Look it up in `GET /api/map`."
           },
           "422": {
             "$ref": "#/components/responses/GET_api_areas__area__stats",
-            "description": "The leader does not accept a value in the request. `errors` says which."
+            "description": "The area or `branch` is not a valid name. Look up a branch in `GET /api/branches`."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_areas__area__stats"
@@ -37017,10 +36993,6 @@
             "$ref": "#/components/responses/POST_api_areas__area__test-runs",
             "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
-          "404": {
-            "$ref": "#/components/responses/POST_api_areas__area__test-runs",
-            "description": "Something that the request names does not exist. Check its name or ID."
-          },
           "413": {
             "$ref": "#/components/responses/POST_api_areas__area__test-runs",
             "description": "The body is larger than the leader accepts. Send less in one request."
@@ -37031,7 +37003,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_areas__area__test-runs",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_areas__area__test-runs"
@@ -37121,13 +37093,9 @@
             "$ref": "#/components/responses/GET_api_areas__area__tests",
             "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
-          "404": {
-            "$ref": "#/components/responses/GET_api_areas__area__tests",
-            "description": "Something that the request names does not exist. Check its name or ID."
-          },
           "422": {
             "$ref": "#/components/responses/GET_api_areas__area__tests",
-            "description": "The leader does not accept a value in the request. `errors` says which."
+            "description": "The area or `branch` is not a valid name. Look up a branch in `GET /api/branches`."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_areas__area__tests"
@@ -37242,15 +37210,15 @@
           },
           "404": {
             "$ref": "#/components/responses/DELETE_api_areas__area__tests__id_",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The branch has no such worker group. List its worker groups with `GET /api/worker-groups`."
           },
           "409": {
             "$ref": "#/components/responses/DELETE_api_areas__area__tests__id_",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The branch moved after you read it. Read the `commit` in `GET /api/areas/{area}` again, with the same `branch`. Check your change against what is on the branch now. Then send that `commit` as `x-smeltr-base-commit`."
           },
           "422": {
             "$ref": "#/components/responses/DELETE_api_areas__area__tests__id_",
-            "description": "The leader does not accept a value in the request. `errors` says which."
+            "description": "The area or `branch` is not a valid name, or `branch` is missing or is main. Name a work branch.\n\nThe ID has no letter from A to Z and no digit, so no test can have it. Look up the ID in `GET /api/areas/{area}/tests`."
           },
           "default": {
             "$ref": "#/components/responses/DELETE_api_areas__area__tests__id_"
@@ -37356,11 +37324,11 @@
           },
           "404": {
             "$ref": "#/components/responses/GET_api_areas__area__tests__id_",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no test with this ID in the area. Look it up in `GET /api/areas/{area}/tests`.\n\nThe commit in `at` is not on the branch or on main. Leave out `at` to read the newest commit."
           },
           "422": {
             "$ref": "#/components/responses/GET_api_areas__area__tests__id_",
-            "description": "The leader does not accept a value in the request. `errors` says which."
+            "description": "The area or `branch` is not a valid name, or `at` is not a full commit ID of 40 characters."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_areas__area__tests__id_"
@@ -37525,11 +37493,11 @@
           },
           "404": {
             "$ref": "#/components/responses/PUT_api_areas__area__tests__id_",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The branch has no such worker group. List its worker groups with `GET /api/worker-groups`."
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_areas__area__tests__id_",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The branch moved after you read it. Read the `commit` in `GET /api/areas/{area}` again, with the same `branch`. Check your change against what is on the branch now. Then send that `commit` as `x-smeltr-base-commit`.\n\nAnother ID differs from this one only in capital letters, spaces, punctuation or letters outside A to Z. Use an ID with other letters from A to Z, or other digits.\n\nA file that cannot be read is stored under this ID. Delete it with `DELETE /api/areas/{area}/tests/{id}` first, or use another ID."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_areas__area__tests__id_",
@@ -37541,7 +37509,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_areas__area__tests__id_",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_areas__area__tests__id_"
@@ -37564,7 +37532,7 @@
     },
     "/api/areas/{area}/undo": {
       "post": {
-        "description": "Name a work branch in `branch`. Main cannot be edited directly. The object goes back to how it was when the branch left main, in a new commit. An object that the branch added is removed. For a sample, a test, a lookup file or a file that cannot be read, send only `path`, its path in the area, such as `samples/example.json`. If nothing changed, the answer is 409.",
+        "description": "Name a work branch in `branch`. Main cannot be edited directly. The object goes back to how it was when the branch left main, in a new commit. An object that the branch added is removed. For a sample, a test, a lookup file or a file that cannot be read, send only `path`, its path in the area, such as `samples/example.json`.",
         "parameters": [
           {
             "in": "path",
@@ -37688,11 +37656,11 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_areas__area__undo",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no such object on the branch, or on main when the branch left it. Check `section` and `id`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_areas__area__undo",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The branch did not change this, so there is nothing to undo.\n\nThe branch moved after you read it. Read the `commit` in `GET /api/areas/{area}` again, with the same `branch`. Check your change against what is on the branch now. Then send that `commit` as `x-smeltr-base-commit`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_areas__area__undo",
@@ -37704,7 +37672,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_areas__area__undo",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_areas__area__undo"
@@ -37811,11 +37779,11 @@
           },
           "404": {
             "$ref": "#/components/responses/GET_api_areas__area__unreadable",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The commit in `at` is not on the branch or on main. Leave out `at` to read the newest commit."
           },
           "422": {
             "$ref": "#/components/responses/GET_api_areas__area__unreadable",
-            "description": "The leader does not accept a value in the request. `errors` says which."
+            "description": "The area or `branch` is not a valid name, or `at` is not a full commit ID of 40 characters."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_areas__area__unreadable"
@@ -37970,11 +37938,11 @@
           },
           "404": {
             "$ref": "#/components/responses/GET_api_areas__area___section___id__connections",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no section with this name. Check the spelling of `section`."
           },
           "422": {
             "$ref": "#/components/responses/GET_api_areas__area___section___id__connections",
-            "description": "The leader does not accept a value in the request. `errors` says which."
+            "description": "The area or `branch` is not a valid name. Look up a branch in `GET /api/branches`."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_areas__area___section___id__connections"
@@ -38131,7 +38099,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_auth_login",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "429": {
             "$ref": "#/components/responses/POST_api_auth_login",
@@ -38355,7 +38323,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_auth_password",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "429": {
             "$ref": "#/components/responses/PUT_api_auth_password",
@@ -38663,7 +38631,7 @@
         "x-smeltr-query": null
       },
       "post": {
-        "description": "Send the returned `head` as the base commit of your first save. A name that is already taken is refused with 409.",
+        "description": "Send the returned `head` as the base commit of your first save.",
         "parameters": [],
         "requestBody": {
           "content": {
@@ -38752,7 +38720,7 @@
           },
           "409": {
             "$ref": "#/components/responses/POST_api_branches",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "A branch already has this name. Use another name.\n\nThis name clashes with another branch's name, as `fix` does with `fix/parser`. Use another name."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_branches",
@@ -38764,7 +38732,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_branches",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_branches"
@@ -38787,7 +38755,7 @@
     },
     "/api/branches/{name}": {
       "delete": {
-        "description": "You cannot undo this. To end the review and keep the changes, send `POST /api/branches/{name}/close` instead. If the leader follows a Git remote, the branch is deleted there too, unless the remote's branch has commits that the leader did not push. Main cannot be deleted.",
+        "description": "You cannot undo this. To end the review and keep the changes, send `POST /api/branches/{name}/close` instead. If the leader follows a Git remote, the branch is deleted there too, unless the remote's branch has commits that the leader did not push.",
         "parameters": [
           {
             "in": "path",
@@ -38866,15 +38834,11 @@
           },
           "404": {
             "$ref": "#/components/responses/DELETE_api_branches__name_",
-            "description": "Something that the request names does not exist. Check its name or ID."
-          },
-          "409": {
-            "$ref": "#/components/responses/DELETE_api_branches__name_",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "There is no branch with this name that you can view. Look it up in `GET /api/branches`."
           },
           "422": {
             "$ref": "#/components/responses/DELETE_api_branches__name_",
-            "description": "The leader does not accept a value in the request. `errors` says which."
+            "description": "Main cannot be deleted.\n\nThis is not a valid branch name. Look up the name in `GET /api/branches`."
           },
           "default": {
             "$ref": "#/components/responses/DELETE_api_branches__name_"
@@ -38999,11 +38963,11 @@
           },
           "404": {
             "$ref": "#/components/responses/PATCH_api_branches__name_",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no branch with this name that you can view. Look it up in `GET /api/branches`."
           },
           "409": {
             "$ref": "#/components/responses/PATCH_api_branches__name_",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The branch is not open for review. Open it with `POST /api/branches/{name}/open`.\n\nAnother request updated this change at the same time. Read `GET /api/branches/{name}/timeline` before you retry."
           },
           "413": {
             "$ref": "#/components/responses/PATCH_api_branches__name_",
@@ -39015,7 +38979,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PATCH_api_branches__name_",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PATCH_api_branches__name_"
@@ -39140,11 +39104,11 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_branches__name__bring-current",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no branch with this name that you can view. Look it up in `GET /api/branches`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_branches__name__bring-current",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "Main and the branch changed the same thing in different ways. Send the request again with `choices`. In its `picks`, set a `side` for each item in `conflicts.conflicts`.\n\nThe branch or main moved, or `picks` names something that is not a conflict. Send `{}` again. If the answer has `conflicts`, choose a side for each."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_branches__name__bring-current",
@@ -39156,7 +39120,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_branches__name__bring-current",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_branches__name__bring-current"
@@ -39179,7 +39143,7 @@
     },
     "/api/branches/{name}/close": {
       "post": {
-        "description": "The branch keeps its changes. To open the change again, send `POST /api/branches/{name}/open`. If the change is not open, the request is refused with 409.",
+        "description": "The branch keeps its changes. To open the change again, send `POST /api/branches/{name}/open`.",
         "parameters": [
           {
             "in": "path",
@@ -39275,11 +39239,11 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_branches__name__close",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no branch with this name that you can view. Look it up in `GET /api/branches`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_branches__name__close",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The branch is not open for review, so there is nothing to close.\n\nAnother request updated this change at the same time. Read `GET /api/branches/{name}/timeline` before you retry."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_branches__name__close",
@@ -39291,7 +39255,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_branches__name__close",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_branches__name__close"
@@ -39314,7 +39278,7 @@
     },
     "/api/branches/{name}/comments": {
       "post": {
-        "description": "The branch must have been opened for review. A closed change can still take comments. To comment on one part of the change, set `anchor`. In an anchor of the kind `object`, `section` is `sources`, `destinations`, `routes`, `lookupTables`, `grokPatterns`, `schemas` or `pipelines`, and `step` is the ID of a pipeline's step. In one of the kind `line`, `path` is a file from `GET /api/branches/{name}/diff`, and `line` is counted from 1. To reply, leave out `anchor` and set `replyTo` to the ID of the comment that started the thread. Read the ID of the new comment from `GET /api/branches/{name}/timeline`.",
+        "description": "A closed change can still take comments. To comment on one part of the change, set `anchor`. In an anchor of the kind `object`, `section` is `sources`, `destinations`, `routes`, `lookupTables`, `grokPatterns`, `schemas` or `pipelines`, and `step` is the ID of a pipeline's step. In one of the kind `line`, `path` is a file from `GET /api/branches/{name}/diff`, and `line` is counted from 1. To reply, leave out `anchor` and set `replyTo` to the ID of the comment that started the thread. Read the ID of the new comment from `GET /api/branches/{name}/timeline`.",
         "parameters": [
           {
             "in": "path",
@@ -39428,11 +39392,11 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_branches__name__comments",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no branch with this name that you can view. Look it up in `GET /api/branches`.\n\nThere is no comment with the ID in `replyTo`. Look it up in `GET /api/branches/{name}/timeline`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_branches__name__comments",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The branch was never opened for review. Open it with `POST /api/branches/{name}/open`.\n\nAnother request updated this change at the same time. Read `GET /api/branches/{name}/timeline` before you retry."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_branches__name__comments",
@@ -39444,7 +39408,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_branches__name__comments",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_branches__name__comments"
@@ -39467,7 +39431,7 @@
     },
     "/api/branches/{name}/deploy": {
       "post": {
-        "description": "This changes what the workers run. The branch must be open for review and must not be behind main. Its changes become one commit on main, `head`, and the branch is deleted.\n\nIf the new configuration has problems, the answer is 409 with `problems`, and nothing is deployed. In `problems`, `why` says what is wrong in a worker group, and `effect` says what its workers will do if you deploy. To deploy anyway, send `confirm` as true.\n\nAfter a rollback, the change goes onto main, but the workers do not run it until you deploy main's newest commit with `POST /api/main/deploy`. If the leader follows a Git remote and `approvePushes` in `GET /api/branches` is false, the request is refused. Merge the change on the remote instead.",
+        "description": "This changes what the workers run. The branch must be open for review and must not be behind main. Its changes become one commit on main, `head`, and the branch is deleted.\n\nIf the new configuration has problems, the answer is 409 with `problems`, and nothing is deployed. In `problems`, `why` says what is wrong in a worker group, and `effect` says what its workers will do if you deploy. To deploy anyway, send `confirm` as true.\n\nAfter a rollback, the change goes onto main, but the workers do not run it until you deploy main's newest commit with `POST /api/main/deploy`.",
         "parameters": [
           {
             "in": "path",
@@ -39563,11 +39527,11 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_branches__name__deploy",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no branch with this name that you can view. Look it up in `GET /api/branches`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_branches__name__deploy",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The configuration has problems, and `problems` lists them. To deploy it anyway, send `confirm` as true.\n\nThe branch is not open for review. Open it with `POST /api/branches/{name}/open`.\n\nThe branch is behind main. Merge main into it with `POST /api/branches/{name}/bring-current`.\n\nThe branch does not change anything on main, so there is nothing to deploy.\n\nThe branch moved while the leader handled the request. Read `GET /api/branches` again before you retry.\n\nThe leader follows a Git remote, and `approvePushes` in `GET /api/branches` is false. Merge the change on the remote instead.\n\nMain on the Git remote is not at the leader's commit. Send `POST /api/settings/git-remote/sync`, and then merge main into the branch with `POST /api/branches/{name}/bring-current`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_branches__name__deploy",
@@ -39579,7 +39543,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_branches__name__deploy",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_branches__name__deploy"
@@ -39675,11 +39639,11 @@
           },
           "404": {
             "$ref": "#/components/responses/GET_api_branches__name__diff",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no branch with this name that you can view. Look it up in `GET /api/branches`."
           },
           "422": {
             "$ref": "#/components/responses/GET_api_branches__name__diff",
-            "description": "The leader does not accept a value in the request. `errors` says which."
+            "description": "This is not a valid branch name. Look up the name in `GET /api/branches`."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_branches__name__diff"
@@ -39701,7 +39665,7 @@
     },
     "/api/branches/{name}/open": {
       "post": {
-        "description": "A branch must be open for review before it can deploy. Opening it does not deploy it. When the change deploys, its commit on main has this title and description. If the branch has no saves, or is already open, the request is refused with 409. A closed change can be opened again.",
+        "description": "A branch must be open for review before it can deploy. Opening it does not deploy it. When the change deploys, its commit on main has this title and description. A closed change can be opened again.",
         "parameters": [
           {
             "in": "path",
@@ -39803,11 +39767,11 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_branches__name__open",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no branch with this name that you can view. Look it up in `GET /api/branches`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_branches__name__open",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The branch has no changes yet. Save some work on it first.\n\nThe branch is already open for review. Change its title or description with `PATCH /api/branches/{name}`.\n\nAnother request updated this change at the same time. Read `GET /api/branches/{name}/timeline` before you retry."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_branches__name__open",
@@ -39819,7 +39783,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_branches__name__open",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_branches__name__open"
@@ -39842,7 +39806,7 @@
     },
     "/api/branches/{name}/overwrite": {
       "post": {
-        "description": "This discards the commits that only the remote's branch has. Use it if `push.state` of the branch in `GET /api/branches` is `refused`. Send the branch's `head` as `tip` and its `push.hostTip` as `hostTip`. Omit `hostTip` if `push.hostTip` is omitted. If either branch has moved since, the request is refused with 409. Read `GET /api/branches` again before you retry.",
+        "description": "This discards the commits that only the remote's branch has. Use it if `push.state` of the branch in `GET /api/branches` is `refused`. Send the branch's `head` as `tip` and its `push.hostTip` as `hostTip`. Omit `hostTip` if `push.hostTip` is omitted.",
         "parameters": [
           {
             "in": "path",
@@ -39918,7 +39882,7 @@
           },
           "409": {
             "$ref": "#/components/responses/POST_api_branches__name__overwrite",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The leader follows no Git remote. Set one with `PUT /api/settings/git-remote`.\n\nThe branch is not on the leader, or it has moved on the leader or on the remote since you read it. Read `GET /api/branches` again before you retry."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_branches__name__overwrite",
@@ -39930,7 +39894,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_branches__name__overwrite",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_branches__name__overwrite"
@@ -40055,11 +40019,11 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_branches__name__reviews",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no branch with this name that you can view. Look it up in `GET /api/branches`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_branches__name__reviews",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The branch is not open for review. Open it with `POST /api/branches/{name}/open`.\n\nAnother request updated this change at the same time. Read `GET /api/branches/{name}/timeline` before you retry."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_branches__name__reviews",
@@ -40071,7 +40035,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_branches__name__reviews",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_branches__name__reviews"
@@ -40152,11 +40116,11 @@
           },
           "404": {
             "$ref": "#/components/responses/GET_api_branches__name__schema-findings",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no branch with this name that you can view. Look it up in `GET /api/branches`."
           },
           "422": {
             "$ref": "#/components/responses/GET_api_branches__name__schema-findings",
-            "description": "The leader does not accept a value in the request. `errors` says which."
+            "description": "This is not a valid branch name. Look up the name in `GET /api/branches`."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_branches__name__schema-findings"
@@ -40266,7 +40230,7 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_branches__name__test-runs",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no branch with this name that you can view. Look it up in `GET /api/branches`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_branches__name__test-runs",
@@ -40278,7 +40242,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_branches__name__test-runs",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_branches__name__test-runs"
@@ -40359,11 +40323,11 @@
           },
           "404": {
             "$ref": "#/components/responses/GET_api_branches__name__tests",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no branch with this name that you can view. Look it up in `GET /api/branches`."
           },
           "422": {
             "$ref": "#/components/responses/GET_api_branches__name__tests",
-            "description": "The leader does not accept a value in the request. `errors` says which."
+            "description": "This is not a valid branch name. Look up the name in `GET /api/branches`."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_branches__name__tests"
@@ -40385,7 +40349,7 @@
     },
     "/api/branches/{name}/threads/{id}": {
       "post": {
-        "description": "`{id}` is the ID of the comment that started the thread. Read it from `GET /api/branches/{name}/timeline`. Send `resolved` as true to resolve the thread, or as false to reopen it. If the thread is already in that state, the request is refused with 409.",
+        "description": "`{id}` is the ID of the comment that started the thread. Read it from `GET /api/branches/{name}/timeline`. Send `resolved` as true to resolve the thread, or as false to reopen it.",
         "parameters": [
           {
             "in": "path",
@@ -40491,11 +40455,11 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_branches__name__threads__id_",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no branch with this name that you can view. Look it up in `GET /api/branches`.\n\nThere is no comment with this ID. Look it up in `GET /api/branches/{name}/timeline`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_branches__name__threads__id_",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The thread is already in the state that `resolved` asks for. There is nothing to do.\n\nAnother request updated this change at the same time. Read `GET /api/branches/{name}/timeline` before you retry."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_branches__name__threads__id_",
@@ -40507,7 +40471,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_branches__name__threads__id_",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "`{id}` is not the ID of a comment that started a thread. If `{id}` is a reply, send that comment's `replyTo` instead.\n\nA field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_branches__name__threads__id_"
@@ -40588,7 +40552,7 @@
           },
           "404": {
             "$ref": "#/components/responses/GET_api_branches__name__timeline",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no branch with this name that you can view. Look it up in `GET /api/branches`."
           },
           "409": {
             "$ref": "#/components/responses/GET_api_branches__name__timeline",
@@ -40596,7 +40560,7 @@
           },
           "422": {
             "$ref": "#/components/responses/GET_api_branches__name__timeline",
-            "description": "The leader does not accept a value in the request. `errors` says which."
+            "description": "This is not a valid branch name. Look up the name in `GET /api/branches`."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_branches__name__timeline"
@@ -40776,7 +40740,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_captures",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_captures"
@@ -40953,10 +40917,6 @@
             "$ref": "#/components/responses/POST_api_captures_paste",
             "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why.\n\nWith a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`."
           },
-          "404": {
-            "$ref": "#/components/responses/POST_api_captures_paste",
-            "description": "Something that the request names does not exist. Check its name or ID."
-          },
           "413": {
             "$ref": "#/components/responses/POST_api_captures_paste",
             "description": "The body is larger than the leader accepts. Send less in one request."
@@ -40967,7 +40927,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_captures_paste",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_captures_paste"
@@ -41041,7 +41001,7 @@
           },
           "404": {
             "$ref": "#/components/responses/DELETE_api_captures__session_",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The leader has no capture with this session ID that you can view. It may have been saved, discarded or dropped."
           },
           "default": {
             "$ref": "#/components/responses/DELETE_api_captures__session_"
@@ -41123,7 +41083,7 @@
           },
           "404": {
             "$ref": "#/components/responses/GET_api_captures__session_",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The leader has no capture with this session ID that you can view. It may have been saved, discarded or dropped. Capture or paste the records again."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_captures__session_"
@@ -41246,7 +41206,7 @@
           },
           "404": {
             "$ref": "#/components/responses/GET_api_captures__session__records",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The leader has no capture with this session ID that you can view. It may have been saved, discarded or dropped. Capture or paste the records again."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_captures__session__records"
@@ -41329,7 +41289,7 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_captures__session__stop",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The leader has no capture with this session ID that you can view. It may have been saved, discarded or dropped. Capture or paste the records again."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_captures__session__stop"
@@ -41548,7 +41508,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_certificates",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_certificates"
@@ -41661,7 +41621,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_certificates__name_",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_certificates__name_"
@@ -42037,7 +41997,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_enrollment-codes",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_enrollment-codes"
@@ -42563,7 +42523,7 @@
     },
     "/api/main/deploy": {
       "post": {
-        "description": "This changes what the workers in every worker group run. You need Deployer in every area that differs between the deployed commit and this one. Send a commit ID from `GET /api/main/history` in `commit`. An older commit is a rollback. The workers stay on it, even when a change deploys, until you deploy main's newest commit. To end a rollback, send the `held.head` that `GET /api/main/history` answers. If the commit is already deployed, the request is refused with 409.\n\nIf the configuration at that commit has problems, the answer is 409 with `problems`, and nothing is deployed. In `problems`, `why` says what is wrong in a worker group, and `effect` says what its workers will do if you deploy. To deploy anyway, send `confirm` as true.",
+        "description": "This changes what the workers in every worker group run. You need Deployer in every area that differs between the deployed commit and this one. Send a commit ID from `GET /api/main/history` in `commit`. An older commit is a rollback. The workers stay on it, even when a change deploys, until you deploy main's newest commit. To end a rollback, send the `held.head` that `GET /api/main/history` answers.\n\nIf the configuration at that commit has problems, the answer is 409 with `problems`, and nothing is deployed. In `problems`, `why` says what is wrong in a worker group, and `effect` says what its workers will do if you deploy. To deploy anyway, send `confirm` as true.",
         "parameters": [],
         "requestBody": {
           "content": {
@@ -42656,11 +42616,11 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_main_deploy",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The leader has no commit with this ID. Look it up in `GET /api/main/history`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_main_deploy",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The configuration has problems, and `problems` lists them. To deploy it anyway, send `confirm` as true.\n\nThe commit is already deployed. There is nothing to do.\n\nThe commit is not on main. Send one from `GET /api/main/history`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_main_deploy",
@@ -42672,7 +42632,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_main_deploy",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_main_deploy"
@@ -42776,11 +42736,7 @@
           },
           "404": {
             "$ref": "#/components/responses/GET_api_main_diff",
-            "description": "Something that the request names does not exist. Check its name or ID."
-          },
-          "422": {
-            "$ref": "#/components/responses/GET_api_main_diff",
-            "description": "The leader does not accept a value in the request. `errors` says which."
+            "description": "The leader has no commit with the ID in `from` or `to`. Look it up in `GET /api/main/history` or `GET /api/branches`."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_main_diff"
@@ -43006,13 +42962,9 @@
             "$ref": "#/components/responses/GET_api_map",
             "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
-          "404": {
-            "$ref": "#/components/responses/GET_api_map",
-            "description": "Something that the request names does not exist. Check its name or ID."
-          },
           "422": {
             "$ref": "#/components/responses/GET_api_map",
-            "description": "The leader does not accept a value in the request. `errors` says which."
+            "description": "This is not a valid branch name. Look up the name in `GET /api/branches`."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_map"
@@ -43116,13 +43068,9 @@
             "$ref": "#/components/responses/GET_api_map_measurements",
             "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
-          "404": {
-            "$ref": "#/components/responses/GET_api_map_measurements",
-            "description": "Something that the request names does not exist. Check its name or ID."
-          },
           "422": {
             "$ref": "#/components/responses/GET_api_map_measurements",
-            "description": "The leader does not accept a value in the request. `errors` says which."
+            "description": "This is not a valid branch name. Look up the name in `GET /api/branches`."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_map_measurements"
@@ -43287,7 +43235,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_me_agent-instructions",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_me_agent-instructions"
@@ -43490,7 +43438,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_me_agent-permissions",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_me_agent-permissions"
@@ -43630,7 +43578,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_preview_certificate",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_preview_certificate"
@@ -43733,7 +43681,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_preview_format",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_preview_format"
@@ -43825,7 +43773,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_preview_line-breaker",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_preview_line-breaker"
@@ -43963,7 +43911,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_preview_onboard",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_preview_onboard"
@@ -44061,7 +44009,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_preview_schema-export",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_preview_schema-export"
@@ -44228,7 +44176,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_preview_schema-read",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_preview_schema-read"
@@ -44430,7 +44378,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_preview_sql",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_preview_sql"
@@ -44704,7 +44652,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_roles__name_",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_roles__name_"
@@ -44880,7 +44828,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_secrets",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_secrets"
@@ -45103,7 +45051,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_secrets__name__references",
-            "description": "`branch` is main, or is not a valid branch name.\n\nA field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "`branch` is main, or is not a valid branch name.\n\nA field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_secrets__name__references"
@@ -45221,7 +45169,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_secrets__name__verify",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "429": {
             "$ref": "#/components/responses/POST_api_secrets__name__verify",
@@ -45334,7 +45282,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_secrets__name__versions",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_secrets__name__versions"
@@ -45853,7 +45801,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_settings_agent",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_settings_agent"
@@ -46008,7 +45956,7 @@
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_settings_alerts_channels",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The leader's encryption key is missing or does not match. Check it with `GET /api/settings/encryption-key`."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_settings_alerts_channels",
@@ -46020,7 +45968,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_settings_alerts_channels",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_settings_alerts_channels"
@@ -46139,7 +46087,7 @@
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_settings_alerts_mail",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The leader's encryption key is missing or does not match. Check it with `GET /api/settings/encryption-key`."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_settings_alerts_mail",
@@ -46151,7 +46099,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_settings_alerts_mail",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_settings_alerts_mail"
@@ -46297,7 +46245,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_settings_alerts_test",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_settings_alerts_test"
@@ -46636,7 +46584,7 @@
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_settings_git-remote",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The leader's encryption key is missing or does not match. Check it with `GET /api/settings/encryption-key`."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_settings_git-remote",
@@ -46648,7 +46596,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_settings_git-remote",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_settings_git-remote"
@@ -46671,7 +46619,7 @@
     },
     "/api/settings/git-remote/sync": {
       "post": {
-        "description": "The answer comes when the sync has ended. If the sync failed, `sync.failure` says why. If no remote is set, the request is refused with 409.",
+        "description": "The answer comes when the sync has ended. If the sync failed, `sync.failure` says why.",
         "parameters": [],
         "responses": {
           "200": {
@@ -46717,7 +46665,7 @@
           },
           "409": {
             "$ref": "#/components/responses/POST_api_settings_git-remote_sync",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The leader follows no Git remote. Set one with `PUT /api/settings/git-remote`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_settings_git-remote_sync"
@@ -46924,7 +46872,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_settings_log-levels",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_settings_log-levels"
@@ -47106,7 +47054,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_settings_oidc",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_settings_oidc"
@@ -47311,7 +47259,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_settings_sessions",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_settings_sessions"
@@ -47615,7 +47563,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_settings_tls",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_settings_tls"
@@ -48048,7 +47996,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_settings_tls_acme",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_settings_tls_acme"
@@ -48400,7 +48348,7 @@
           },
           "422": {
             "$ref": "#/components/responses/DELETE_api_settings_tls_rotation",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/DELETE_api_settings_tls_rotation"
@@ -48579,7 +48527,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_settings_tls_rotation",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_settings_tls_rotation"
@@ -48748,7 +48696,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_settings_tls_rotation_cutover",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_settings_tls_rotation_cutover"
@@ -48922,7 +48870,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_settings_tls_rotation_deadline",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_settings_tls_rotation_deadline"
@@ -49080,7 +49028,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_settings_updates",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_settings_updates"
@@ -49103,7 +49051,7 @@
     },
     "/api/settings/updates/check": {
       "post": {
-        "description": "The answer comes when the check has ended, even if it failed. Then read `releaseCheck` in `GET /api/system`. If it has a `failure`, the check failed. Otherwise, `newerRelease` is there if a newer release is published. The request is refused with 409 if the daily check is off, if the leader's build is not a release, or if the check takes too long.",
+        "description": "The answer comes when the check has ended, even if it failed. Then read `releaseCheck` in `GET /api/system`. If it has a `failure`, the check failed. Otherwise, `newerRelease` is there if a newer release is published.",
         "parameters": [],
         "responses": {
           "200": {
@@ -49149,7 +49097,7 @@
           },
           "409": {
             "$ref": "#/components/responses/POST_api_settings_updates_check",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The daily check is off. Turn it on with `PUT /api/settings/updates`.\n\nThe leader's build is not a release, so it never checks for one.\n\nThe check took too long. Try again later."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_settings_updates_check"
@@ -49218,7 +49166,7 @@
           },
           "422": {
             "$ref": "#/components/responses/GET_api_settings_workers",
-            "description": "The leader does not accept a value in the request. `errors` says which."
+            "description": "The stored time could not be read, or is not between 60 and 2,592,000 seconds. Set another with `PUT /api/settings/workers`."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_settings_workers"
@@ -49313,7 +49261,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_settings_workers",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_settings_workers"
@@ -49692,13 +49640,9 @@
             "$ref": "#/components/responses/GET_api_worker-groups",
             "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
-          "404": {
-            "$ref": "#/components/responses/GET_api_worker-groups",
-            "description": "Something that the request names does not exist. Check its name or ID."
-          },
           "422": {
             "$ref": "#/components/responses/GET_api_worker-groups",
-            "description": "The leader does not accept a value in the request. `errors` says which."
+            "description": "This is not a valid branch name. Look up the name in `GET /api/branches`."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_worker-groups"
@@ -49718,7 +49662,7 @@
         "x-smeltr-query": "branch?: string, deployed?: boolean = false"
       },
       "post": {
-        "description": "Name a work branch in `branch`. Main cannot be edited directly. Deploy the branch to start using the group. Create the group before you save anything in its area. `hue` is the group's map color, from 0 to 359 degrees. Leave it out to get one of 12 default colors, one that no other group has, while any are left. An ID that is already taken is refused with 409.",
+        "description": "Name a work branch in `branch`. Main cannot be edited directly. Deploy the branch to start using the group. Create the group before you save anything in its area. `hue` is the group's map color, from 0 to 359 degrees. Leave it out to get one of 12 default colors, one that no other group has, while any are left.",
         "parameters": [
           {
             "in": "query",
@@ -49828,7 +49772,7 @@
           },
           "409": {
             "$ref": "#/components/responses/POST_api_worker-groups",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The branch already has a worker group with this ID. Use another ID.\n\nThe branch moved after you read it. Read the `commit` in `GET /api/worker-groups` again, with the same `branch`. Check your change against what is on the branch now. Then send that `commit` as `x-smeltr-base-commit`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_worker-groups",
@@ -49840,7 +49784,7 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_worker-groups",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_worker-groups"
@@ -49948,15 +49892,15 @@
           },
           "404": {
             "$ref": "#/components/responses/DELETE_api_worker-groups__id_",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The branch has no such worker group. List its worker groups with `GET /api/worker-groups`."
           },
           "409": {
             "$ref": "#/components/responses/DELETE_api_worker-groups__id_",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The branch moved after you read it. Read the `commit` in `GET /api/worker-groups` again, with the same `branch`. Check your change against what is on the branch now. Then send that `commit` as `x-smeltr-base-commit`."
           },
           "422": {
             "$ref": "#/components/responses/DELETE_api_worker-groups__id_",
-            "description": "The leader does not accept a value in the request. `errors` says which."
+            "description": "The area `shared` is not a worker group, so it cannot be deleted.\n\nThe ID or `branch` is not a valid name, or `branch` is missing or is main. Name a work branch."
           },
           "default": {
             "$ref": "#/components/responses/DELETE_api_worker-groups__id_"
@@ -50081,11 +50025,11 @@
           },
           "404": {
             "$ref": "#/components/responses/PUT_api_worker-groups__id_",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The branch has no such worker group. List its worker groups with `GET /api/worker-groups`."
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_worker-groups__id_",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The branch moved after you read it. Read the `commit` in `GET /api/worker-groups` again, with the same `branch`. Check your change against what is on the branch now. Then send that `commit` as `x-smeltr-base-commit`."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_worker-groups__id_",
@@ -50097,7 +50041,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_worker-groups__id_",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_worker-groups__id_"
@@ -50193,7 +50137,7 @@
           },
           "404": {
             "$ref": "#/components/responses/PUT_api_worker-groups__id__hue",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "No branch has a worker group with this ID. Look it up in `GET /api/worker-groups`."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_worker-groups__id__hue",
@@ -50205,7 +50149,7 @@
           },
           "422": {
             "$ref": "#/components/responses/PUT_api_worker-groups__id__hue",
-            "description": "A field is missing or unknown, or the leader does not accept its value. Read `errors`."
+            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
           },
           "default": {
             "$ref": "#/components/responses/PUT_api_worker-groups__id__hue"
@@ -50352,11 +50296,11 @@
           },
           "404": {
             "$ref": "#/components/responses/DELETE_api_workers__worker_id_",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no worker with this ID. Look it up in `GET /api/workers`."
           },
           "409": {
             "$ref": "#/components/responses/DELETE_api_workers__worker_id_",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The worker is online. Shut it down or revoke it first."
           },
           "default": {
             "$ref": "#/components/responses/DELETE_api_workers__worker_id_"
@@ -50430,11 +50374,11 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_workers__worker_id__restart",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no worker with this ID. Look it up in `GET /api/workers`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_workers__worker_id__restart",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The worker is not online. Check `GET /api/workers`.\n\nThe worker is revoked, so it cannot take a request from the leader. Stop it where it runs. To replace it, enroll a new worker."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_workers__worker_id__restart"
@@ -50508,7 +50452,7 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_workers__worker_id__revoke",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no worker with this ID. Look it up in `GET /api/workers`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_workers__worker_id__revoke"
@@ -50582,11 +50526,11 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_workers__worker_id__shutdown",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no worker with this ID. Look it up in `GET /api/workers`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_workers__worker_id__shutdown",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The worker is not online. Check `GET /api/workers`.\n\nThe worker is revoked, so it cannot take a request from the leader. Stop it where it runs. To replace it, enroll a new worker.\n\nThe worker runs inside the leader. It stops when the leader stops."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_workers__worker_id__shutdown"

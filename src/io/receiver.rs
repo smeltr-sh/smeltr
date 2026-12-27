@@ -15,8 +15,8 @@
 //! ```
 //!
 //! The server runs on the process's receiver runtime and only fills the inbox and waits; the reader drains it on its own thread.
-//! A full inbox, or a blocked source, answers a new request busy at once, and the bodies being read share a budget the
-//! size of the inbox, so what a receiver holds is bounded by twice its inbox and never by how many senders there are.
+//! A full inbox, or a blocked source, answers a new request busy at once. The inbox and the bodies being read take
+//! from one memory account. That account bounds the receiver's memory, however many senders there are.
 //! A sender's token is checked before any of its body is read.
 //!
 //! A receiver whose protocol streams records over a connection it holds open (`streams::serve_streams`) has no busy

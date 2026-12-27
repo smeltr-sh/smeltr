@@ -10,9 +10,9 @@
 //! ```
 //!
 //! A receiver never takes these: whom it admits is its own authorities and fingerprints alone (`io::receiver`), and a
-//! peer trusted by its own certificate is checked in `io::peers`. What a connector
-//! presents, a client's certificate or a receiver's, is read here too ([`presented`]), so every connector says the
-//! same thing about a certificate or a key it cannot use.
+//! peer trusted by its own certificate is checked in `io::peers`. What a connector presents, a client's certificate or
+//! a receiver's, is read here too ([`presented`]), so every connector says the same thing about a certificate or a key
+//! it cannot use.
 
 use std::sync::{Arc, OnceLock};
 
