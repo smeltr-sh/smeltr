@@ -180,14 +180,15 @@ throttle within the round trip that drew it, as TCP hears a loss. A
 destination that delivers a batch in order waits a throttle out itself, since
 its rows cannot go back behind those after them.
 
-A service can also hold requests back without refusing any, as a Kafka broker
-does to a producer over its quota. The destination tells egress when the
-hold ends, and a batch in flight during a hold gives the model no round trip.
-That wait is the quota's, not the path's: it does not shorten when the queue
-drains, so a window sized by it would grow to the destination's limit. The
-draft takes a round trip from every batch whose timing is unambiguous, so this
-departs from it. In every other way the model reads such a batch like any
-other.
+A service can also delay requests without refusing any, as a Kafka broker does
+to a producer over its quota. The destination tells egress when the last delay
+its service reported ends. The model takes the round trip of a batch sent
+before then only if it is shorter than the least it knows. A quota delay does
+not shorten when the queue drains, so a window sized by it would grow to the
+destination's limit. The delay only lengthens a round trip, so a shorter one is
+still the path's. The draft takes a round trip from every batch whose timing is
+unambiguous, so this departs from it. In every other way the model reads such a
+batch like any other.
 
 Every destination is handed each delivery unit by the transform thread that
 made it, once the destination is open and the budget has room for it. A

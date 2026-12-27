@@ -1083,10 +1083,9 @@ pub trait Destination: Send + Sync {
         None
     }
 
-    /// When the service's last hold on this destination's requests ends, for a client that says so: a batch in flight
-    /// before then waited on the service's quota as well as the path. `None` if it never has, or for a kind whose
-    /// service answers a throttled request instead of holding it. Asked by the egress thread after each
-    /// `poll_completions`.
+    /// When the last quota delay the service reported ends: a batch sent before then may have waited on the
+    /// service's quota as well as the path. `None` if none was reported, or for a kind whose service refuses a request
+    /// over its quota instead of delaying it. Asked by the egress thread after each `poll_completions`.
     fn held_back_until(&self) -> Option<std::time::Instant> {
         None
     }

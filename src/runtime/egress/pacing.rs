@@ -36,10 +36,11 @@
 //! - The destination's share of the worker's memory pool, or the buffer it states, bounds what it may hold as a
 //!   receiver's window does: the sender holds to the lesser of it and cwnd, and a link the share holds back reads as
 //!   the bottleneck, not as a source with nothing to send (the draft's receiver flow control limits).
-//! - A batch in flight while the destination's service held back requests gives no round trip sample, so the draft's
-//!   RS.rtt is absent for it: what it waited is the service's quota, not the path. The draft samples the round trip on
-//!   every acknowledgment whose timing is unambiguous, and leaves min_rtt to ProbeRTT, which drains the queue. A hold
-//!   does not drain with the queue, so a sample taken under one would put it in min_rtt, and the window would grow by it.
+//! - A batch sent before a reported quota delay ends gives a round trip sample only if that is shorter than min_rtt;
+//!   otherwise the draft's RS.rtt is absent for it. The draft samples the round trip on every acknowledgment whose
+//!   timing is unambiguous, and leaves min_rtt to ProbeRTT, which drains the queue. A quota delay does not drain with
+//!   the queue, so its sample would stay in min_rtt, and the window would grow by it. The delay only lengthens a round
+//!   trip, so a shorter one is still the path's.
 //! - The initial window is ten batches, within the share.
 //! - A ProbeBW cycle that runs [`MAX_BW_CYCLE_TIMER`] without ending ends the max_bw filter's slot all the same. The
 //!   draft counts the filter's window in cycles and a cycle mostly in round trips, and leaves a fall in capacity to
@@ -234,7 +235,7 @@ struct Pacing {
     app_limited: u64,
     /// C.min_rtt: the least round trip over the flow's life.
     lifetime_min_rtt: Option<Duration>,
-    /// When the last hold by the destination's service ends: a batch sent by then gives no round trip.
+    /// When the last quota delay the destination's service reported ends: a batch sent by then never raises min_rtt.
     held_back_until: Option<Instant>,
     /// Whether cwnd was full at some point in this round trip, and in the last.
     cwnd_limited_now: bool,
@@ -483,7 +484,8 @@ impl Pacing {
         let ack_elapsed = now.saturating_duration_since(p.delivered_time);
         self.first_send_time = p.send_time;
         let held_back = self.held_back_until.is_some_and(|until| p.send_time <= until);
-        let rtt = (!held_back).then(|| now.saturating_duration_since(p.send_time));
+        let rtt = Some(now.saturating_duration_since(p.send_time))
+            .filter(|rtt| !held_back || self.min_rtt.is_some_and(|min| *rtt < min));
         self.lifetime_min_rtt = self.lifetime_min_rtt.into_iter().chain(rtt).min();
         if self.app_limited != 0 && self.delivered > self.app_limited {
             self.app_limited = 0;
@@ -1115,7 +1117,7 @@ impl Pacer {
         self.model.check_app_limited(nothing_to_send);
     }
 
-    /// The destination's service holds back requests until `until`: see [`crate::io::Destination::held_back_until`].
+    /// The destination's service delays requests until `until`: see [`crate::io::Destination::held_back_until`].
     pub(super) fn set_held_back_until(&mut self, until: Option<Instant>) {
         self.model.held_back_until = until;
     }
@@ -1209,8 +1211,8 @@ mod tests {
     /// besides, and each acknowledgment seen up to `late` after it arrives (cycling through that span), as an egress
     /// thread that polls sees it. The source has a batch whenever asked, or offers `offered` bytes a second. A
     /// destination with a `limit` asks to be sent less for each batch sent while more than that was out. A service with
-    /// a `quota` takes the first `quota` bytes of each [`QUOTA_WINDOW`] at once and holds back every later one until
-    /// the next, and tells the model so if it `says_it_holds`.
+    /// a `quota` takes that many bytes at once in each stretch of that length, and delays the rest until the next. If
+    /// it `reports_delays`, the model is told as a Kafka destination tells it.
     #[derive(Clone, Copy)]
     struct Path {
         capacity: f64,
@@ -1218,12 +1220,12 @@ mod tests {
         late: Duration,
         offered: Option<f64>,
         limit: Option<u64>,
-        quota: Option<u64>,
-        says_it_holds: bool,
+        quota: Option<(u64, Duration)>,
+        reports_delays: bool,
     }
 
-    /// As long as a Kafka broker's default quota windows together, and longer than BBR.MinRTTFilterLen.
-    const QUOTA_WINDOW: Duration = Duration::from_secs(11);
+    /// How often a Kafka destination hears of its brokers' quota delays.
+    const REPORT_INTERVAL: Duration = Duration::from_secs(2);
 
     impl Path {
         fn new(capacity: f64, rtt: Duration) -> Path {
@@ -1234,7 +1236,7 @@ mod tests {
                 offered: None,
                 limit: None,
                 quota: None,
-                says_it_holds: false,
+                reports_delays: false,
             }
         }
     }
@@ -1245,8 +1247,11 @@ mod tests {
         start: Instant,
         now: Instant,
         link_free: Instant,
-        /// When the quota's window began, and what of the quota it has taken.
-        window: (Instant, u64),
+        /// When the quota's stretch began, and what of the quota it has taken.
+        stretch: (Instant, u64),
+        /// The quota delays not yet reported: when each began, and how long it is.
+        delays: Vec<(Instant, Duration)>,
+        next_report: Instant,
         /// (acknowledged at, completion, throttled), soonest last.
         out: Vec<(Instant, Completion, bool)>,
         source_next: Instant,
@@ -1266,7 +1271,9 @@ mod tests {
                 start,
                 now: start,
                 link_free: start,
-                window: (start, 0),
+                stretch: (start, 0),
+                delays: Vec::new(),
+                next_report: start + REPORT_INTERVAL,
                 out: Vec::new(),
                 source_next: start,
                 sent: 0,
@@ -1313,7 +1320,7 @@ mod tests {
             let sent = self.p.dispatched(BATCH, self.now);
             let throttled = self.path.limit.is_some_and(|l| held + BATCH as u64 > l);
             self.link_free = self.link_free.max(self.now) + Duration::from_secs_f64(BATCH as f64 / self.path.capacity);
-            self.hold_back();
+            self.delay();
             let span = self.path.late.as_micros() as u64;
             let late = if span == 0 { 0 } else { (self.sent * 7919) % span };
             self.sent += 1;
@@ -1326,23 +1333,39 @@ mod tests {
         }
 
         /// The service takes the batch that has just crossed the link once its quota has room for it.
-        fn hold_back(&mut self) {
-            let Some(quota) = self.path.quota else { return };
-            let (began, taken) = &mut self.window;
-            while self.link_free >= *began + QUOTA_WINDOW || *taken + BATCH as u64 > quota {
-                *began += QUOTA_WINDOW;
+        fn delay(&mut self) {
+            let Some((quota, length)) = self.path.quota else { return };
+            let (began, taken) = &mut self.stretch;
+            while self.link_free >= *began + length || *taken + BATCH as u64 > quota {
+                *began += length;
                 *taken = 0;
             }
             *taken += BATCH as u64;
             if *began > self.link_free {
+                self.delays.push((self.link_free, *began - self.link_free));
                 self.link_free = *began;
-                if self.path.says_it_holds {
-                    self.p.held_back_until = Some(*began);
+            }
+        }
+
+        /// The report that is due tells of the longest delay that has begun since the last.
+        fn report_delays(&mut self) {
+            while self.next_report <= self.now {
+                let at = self.next_report;
+                let longest = self
+                    .delays
+                    .extract_if(.., |(began, _)| *began <= at)
+                    .map(|(_, delay)| delay)
+                    .max();
+                if self.path.reports_delays {
+                    let until = longest.map(|delay| at + delay.max(REPORT_INTERVAL));
+                    self.p.held_back_until = self.p.held_back_until.max(until);
                 }
+                self.next_report += REPORT_INTERVAL;
             }
         }
 
         fn acknowledge(&mut self) {
+            self.report_delays();
             while self.out.last().is_some_and(|(at, ..)| *at <= self.now) {
                 let (at, c, throttled) = self.out.pop().expect("one is due");
                 self.p.check_app_limited(!self.has_batch());
@@ -1625,61 +1648,76 @@ mod tests {
         assert!(carried > 0.09, "the link stays full: {carried:.3} GiB/s");
     }
 
-    /// A service that takes four batches in 11 seconds and holds back the rest. Told of the holds, the model takes
-    /// no round trip from them and its window stays near where it began. Untold, it takes the holds for the path, and
-    /// the window grows with them. The quota sets the throughput either way.
-    #[test]
-    fn a_service_that_holds_back_requests_never_grows_the_window() {
-        let run = |says_it_holds| {
-            let path = Path {
-                quota: Some(4 * BATCH as u64),
-                says_it_holds,
-                ..Path::new(GIB, Duration::from_millis(20))
-            };
-            let mut s = Sim::new(BATCH, 4096 * MIB, path);
-            s.run_to(1200.0);
-            s
+    /// The most batches the window reaches in 20 minutes, sending to a service that takes `batches` in each `length` and
+    /// delays the rest.
+    fn widest_under_quota(batches: u64, length: Duration, reports_delays: bool) -> f64 {
+        let quota = batches * BATCH as u64;
+        let path = Path {
+            quota: Some((quota, length)),
+            reports_delays,
+            ..Path::new(GIB, Duration::from_millis(20))
         };
-        let (told, untold) = (run(true), run(false));
-        let batches = |s: &Sim| s.p.window() / BATCH as f64;
-        assert!(batches(&told) <= 2.0 * INITIAL_CWND, "told: {} batches", batches(&told));
-        assert!(batches(&untold) > 100.0, "untold: {} batches", batches(&untold));
-        assert!(told.states.contains(&State::ProbeRtt), "a hold never stops ProbeRTT");
-        let quota = 4.0 * BATCH as f64 / QUOTA_WINDOW.as_secs_f64();
-        for s in [&told, &untold] {
-            assert!(s.throughput(200.0, 1200.0) > 0.95 * quota, "the quota is used");
+        let mut s = Sim::new(BATCH, 4096 * MIB, path);
+        let mut widest = 0.0f64;
+        for end in (5..=1200).step_by(5) {
+            s.run_to(f64::from(end));
+            widest = widest.max(s.p.window() / BATCH as f64);
         }
+        assert!(s.states.contains(&State::ProbeRtt), "a delay never stops ProbeRTT");
+        let used = s.throughput(200.0, 1200.0) * length.as_secs_f64() / quota as f64;
+        assert!(used > 0.95, "the quota is used: {used}");
+        widest
     }
 
-    /// A batch sent while the service held back requests is acknowledged, and gives no round trip even once min_rtt has
-    /// expired. One sent after the hold does.
+    /// Untold of a quota's delays, the model takes them for the path, and the window grows with them. Told, it stays
+    /// near where it began.
     #[test]
-    fn a_batch_held_back_is_acknowledged_and_gives_no_round_trip() {
+    fn a_quotas_delays_never_grow_the_window() {
+        let length = Duration::from_secs(11);
+        let (told, untold) = (
+            widest_under_quota(4, length, true),
+            widest_under_quota(4, length, false),
+        );
+        assert!(told <= 2.0 * INITIAL_CWND, "told: {told} batches");
+        assert!(untold > 100.0, "untold: {untold} batches");
+    }
+
+    /// Delays shorter than the time between reports begin and end between two of them.
+    #[test]
+    fn delays_too_short_to_be_reported_in_time_never_grow_the_window() {
+        let widest = widest_under_quota(20, Duration::from_millis(500), true);
+        assert!(widest <= 4.0 * INITIAL_CWND, "{widest} batches");
+    }
+
+    /// A batch sent while the service held back requests is acknowledged, and its round trip never raises min_rtt, even
+    /// once that has expired. A shorter one lowers it, since a delay only lengthens a round trip.
+    #[test]
+    fn a_batch_held_back_is_acknowledged_and_only_lowers_the_round_trip() {
         let (mut p, c, start) = one_batch_out();
         let first = Duration::from_millis(10);
         p.completed(c, false, start + first);
         let sent = start + MIN_RTT_FILTER_LEN;
         let held = p.dispatched(BATCH, sent);
-        p.held_back_until = Some(sent + Duration::from_secs(5));
+        p.held_back_until = Some(sent + Duration::from_secs(10));
         let c = Completion {
             bytes: BATCH,
             sent: held,
         };
         p.completed(c, false, sent + Duration::from_secs(5));
         assert_eq!(p.delivered, 2 * BATCH as u64, "delivered");
-        assert_eq!(p.min_rtt, Some(first), "with no round trip taken from it");
+        assert_eq!(p.min_rtt, Some(first), "the longer round trip is not taken");
         assert!(p.min_rtt_expired, "min_rtt expires on time all the same");
         assert_eq!(p.state, State::ProbeRtt, "and is probed for");
 
+        let shorter = Duration::from_millis(5);
         let sent = sent + Duration::from_secs(6);
-        let after = p.dispatched(BATCH, sent);
+        let held = p.dispatched(BATCH, sent);
         let c = Completion {
             bytes: BATCH,
-            sent: after,
+            sent: held,
         };
-        let shorter = Duration::from_millis(5);
         p.completed(c, false, sent + shorter);
-        assert_eq!(p.min_rtt, Some(shorter), "a batch sent after the hold is a sample");
+        assert_eq!(p.min_rtt, Some(shorter), "the shorter one is the path's");
     }
 
     /// A flow with one batch handed over at `now`, and what its answer tells the model.

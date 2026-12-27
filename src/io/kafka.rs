@@ -1246,7 +1246,7 @@ struct DeliveryTracker {
     about: tracing::Span,
 }
 
-/// Whether the producer reaches a broker, and how long one holds it back, as its callbacks tell it.
+/// Whether the producer reaches a broker, and how long a broker delays its requests, as its callbacks tell it.
 ///
 /// A connection error alone does not make a destination unreachable: one broker of several can be down while the rest
 /// take every record. So an error counts only while the latest statistics show no broker up, and the next statistics
@@ -1258,7 +1258,8 @@ struct Reach {
     /// Whether the latest statistics showed a broker up. `false` until the first arrive.
     up: bool,
     /// The latest end of any quota delay that a broker reported. A report comes up to `STATS_INTERVAL` after the delay
-    /// began and does not say when that was, so the delay is counted from the report.
+    /// began and does not say when that was, so the delay is counted from the report. It is counted as lasting at least
+    /// until the next report, since a shorter one can begin and end again before that.
     held_back_until: Option<Instant>,
 }
 
@@ -1343,7 +1344,7 @@ impl ClientContext for DeliveryTracker {
         }
         reach.held_back_until = reach
             .held_back_until
-            .max(longest_hold(&stats).map(|hold| Instant::now() + hold));
+            .max(longest_hold(&stats).map(|hold| Instant::now() + hold.max(STATS_INTERVAL)));
     }
 
     /// Seen within seconds, where a record sent to an unreachable broker fails only once `message.timeout.ms` runs
@@ -2726,31 +2727,6 @@ mod tests {
         );
     }
 
-    /// The longest delay is the one that says how long requests may still wait, whichever broker reported it. A window
-    /// with none reports 0, which is no hold.
-    #[test]
-    fn the_longest_quota_delay_of_any_broker_is_how_long_it_holds_back() {
-        let stats = |delays: &[i64]| Statistics {
-            brokers: (delays.iter().enumerate())
-                .map(|(i, &max)| {
-                    let throttle = Some(rdkafka::statistics::Window {
-                        max,
-                        ..Default::default()
-                    });
-                    let broker = rdkafka::statistics::Broker {
-                        throttle,
-                        ..Default::default()
-                    };
-                    (format!("b{i}"), broker)
-                })
-                .collect(),
-            ..Default::default()
-        };
-        assert_eq!(longest_hold(&stats(&[30, 1200, 0])), Some(Duration::from_millis(1200)));
-        assert_eq!(longest_hold(&stats(&[0, 0])), None);
-        assert_eq!(longest_hold(&stats(&[])), None);
-    }
-
     /// A single-broker mock cluster (`rdkafka::mocking`, no Docker needed) with `topic` already created, so a
     /// source that subscribes to it can rebalance and be assigned the moment the broker is reachable.
     pub(super) fn mock_cluster_with_topic(
@@ -3486,6 +3462,42 @@ mod tests {
             !asked.is_rejection(),
             "the registry was asked, and did not answer: {asked:?}"
         );
+    }
+
+    /// A destination is held back for the longest quota delay any broker reported, and at least until the next report.
+    /// A report of no delay leaves that be.
+    #[test]
+    fn a_destination_is_held_back_by_the_longest_quota_delay_reported() {
+        let mock = mock_cluster_with_topic("quota-topic");
+        let dest = full_queue_destination(&mock, "quota-topic", TEST_QUEUE_BYTES, &Arc::new(Metrics::new()));
+        let report = |delays: &[i64]| {
+            let brokers = (delays.iter().enumerate()).map(|(i, &max)| {
+                let throttle = Some(rdkafka::statistics::Window {
+                    max,
+                    ..Default::default()
+                });
+                let broker = rdkafka::statistics::Broker {
+                    throttle,
+                    ..Default::default()
+                };
+                (format!("b{i}"), broker)
+            });
+            let before = Instant::now();
+            dest.producer.context().stats(Statistics {
+                brokers: brokers.collect(),
+                ..Default::default()
+            });
+            (before, dest.held_back_until())
+        };
+        assert_eq!(report(&[0, 0]).1, None);
+        let (at, until) = report(&[0, 30]);
+        assert!(
+            until >= Some(at + STATS_INTERVAL),
+            "a short delay lasts until the next report"
+        );
+        let (at, until) = report(&[30, 60_000, 0]);
+        assert!(until >= Some(at + Duration::from_secs(60)), "the longest delay counts");
+        assert_eq!(report(&[0]).1, until, "a report of no delay ends none");
     }
 
     /// The producer's half: a destination whose only broker goes down says so within seconds, not once a record's

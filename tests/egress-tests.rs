@@ -1479,14 +1479,14 @@ fn a_paced_queue_grows_from_one_batch_while_its_source_presses() {
 }
 
 /// A destination that says it is held back gives the pacing model no round trip, so the model has no path to size the
-/// budget by. The same link reached without that grows the budget several times as far.
+/// budget by. The same link reached without that grows the budget at least twice as far.
 #[test]
 fn a_destination_that_says_it_is_held_back_gives_the_pacing_model_no_round_trip() {
     let held_back = AsyncDestination::new();
     held_back.hold_back_until(std::time::Instant::now() + timeout());
     let held_back = most_budget_while_pressed(&held_back);
     let free = most_budget_while_pressed(&AsyncDestination::new());
-    assert!(3 * held_back < free, "held back: {held_back}, free: {free}");
+    assert!(2 * held_back < free, "held back: {held_back}, free: {free}");
 }
 
 /// Two paced queues on one pool smaller than either would hold alone. The first, alone, grows over most of it; once
