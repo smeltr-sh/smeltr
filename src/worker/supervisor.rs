@@ -1696,7 +1696,7 @@ impl Supervisor {
         s.incarnation += 1;
         let inbox = Arc::new(child::RuntimeInbox::default());
         let commit = &target.commit;
-        match self.begin(vacant, target, &validated, s.incarnation, &inbox) {
+        match self.begin(vacant, target, &validated, &inbox) {
             Begun::Started(handle) => {
                 tracing::info!(name: "deployed", target: "deploy", subject = %commit, incarnation = s.incarnation, "the runtime is running the commit");
                 // What this process itself may have opened a capture against, it no longer may. Its sources
@@ -1757,14 +1757,7 @@ impl Supervisor {
 
     /// Start a runtime for `target` and wait for it to say the startup steps completed. A process that exists is
     /// not a deployment that runs, so what is waited for is readiness and never liveness.
-    fn begin(
-        &self,
-        vacant: Vacant,
-        target: &Target,
-        validated: &Validated,
-        incarnation: u64,
-        inbox: &Arc<child::RuntimeInbox>,
-    ) -> Begun {
+    fn begin(&self, vacant: Vacant, target: &Target, validated: &Validated, inbox: &Arc<child::RuntimeInbox>) -> Begun {
         tracing::info!(name: "runtime_starting", target: "processes", subject = %target.commit, "starting a runtime for a commit");
         self.phase("starting");
         // Held until the runtime's credentials are chosen, so one that arrives while it starts restarts it.
@@ -1783,7 +1776,6 @@ impl Supervisor {
             // Only what this commit quotes. A runtime is not handed credentials its own bundle does not name,
             // and never the pile of every version this worker has been sent since it started.
             secrets: self.secrets.lock().deliveries_for(&named),
-            incarnation,
         };
         drop(named);
         let mut sockets = self.receiver_sockets.lock();
@@ -4631,7 +4623,6 @@ mod tests {
             heartbeat_interval: Duration::from_secs(1),
             worker_id: "w1".to_string(),
             secrets: vec![],
-            incarnation: 1,
         };
         let mut runtime = child::Runtime::default();
         runtime.secrets.set_stored([("t".to_string(), 1, "T".to_string())]);
@@ -4747,7 +4738,6 @@ mod tests {
             heartbeat_interval: Duration::from_secs(1),
             worker_id: "w1".to_string(),
             secrets: vec![],
-            incarnation: 1,
         };
         let Ok(deployment) = start_deployment(&spec(&good), &runtime) else {
             panic!("an empty bundle runs")
@@ -4830,7 +4820,6 @@ mod tests {
             heartbeat_interval: Duration::from_secs(1),
             worker_id: "w1".to_string(),
             secrets: vec![],
-            incarnation: 1,
         };
         let runtime = child::Runtime::default();
         let deployment = start_deployment(&spec, &runtime).unwrap_or_else(|e| panic!("{e}"));
