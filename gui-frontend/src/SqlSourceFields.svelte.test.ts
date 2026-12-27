@@ -93,7 +93,7 @@ it('stops a Run that waits for its first row, keeping the columns the worker fou
 });
 
 it.each([
-  { indexes: [], says: 'Each poll reads its tables whole' },
+  { indexes: [], says: 'Each poll reads the table in full' },
   { indexes: ['orders_pkey'], says: 'Each poll reads through the index orders_pkey' },
 ])('says what a poll reads through when the plan uses $indexes', async ({ indexes, says }) => {
   const verdict = { type: 'indexed' as const, indexes, rows: 600 };

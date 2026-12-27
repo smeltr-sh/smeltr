@@ -519,8 +519,8 @@
       </p>
     {:else if ran.verdict.type === 'indexed' && ran.verdict.indexes.length === 0}
       <p class="banner good">
-        Each poll reads its tables whole, and they are small enough to need no index. If they will
-        grow, index the position.
+        Each poll reads the table in full; this is fine for small tables. If the table grows, add an
+        index.
       </p>
     {:else if ran.verdict.type === 'indexed'}
       <p class="banner good">
