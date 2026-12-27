@@ -342,9 +342,9 @@ once the grace period passes. If the runtime continues reading, its records are
 delivered twice. In a group with no other worker, those sources wait until the
 runtime is confirmed dead.
 
-A blocked worker refuses new senders to its TCP receivers, as it does after a
-failed start. A connection that is already open stays open until the runtime is
-gone.
+On Linux, a blocked worker refuses new senders to its TCP receivers, as every
+worker does after a failed start. A connection the runtime has already accepted
+stays open until the runtime is gone.
 
 A supervisor that is gone confirmed nothing, so the one thing that must not
 happen anyway is enforced without it: a runtime holds an advisory lock on its
