@@ -102,10 +102,7 @@ impl DeltaMaintainer {
         } = self.live_files(fit, read_at)?;
         let order = sort::order(&fit.snapshot, &fit.schema, self.config.table.name());
         let written = |add: &Value| add["modificationTime"].as_i64();
-        for (live, add) in &files {
-            self.writers
-                .saw(&live.path, at_millis(written(add).unwrap_or_default()));
-        }
+        files.iter().for_each(|(live, _)| self.writers.saw(&live.path));
         let (caretaker, now) = (self.writers.caretaker_is(&self.writer), SystemTime::now());
         let files = (files.into_iter())
             .map(|(live, add)| (live.partition_values.clone(), live.size, written(&add), (live, add)))
@@ -128,39 +125,39 @@ impl DeltaMaintainer {
         // The live files are given back only once every group is rewritten or skipped.
         drop(held);
         self.day = run.day.into_inner();
-        let set = match caretaker {
-            true => self.set_ranges(fit, &order, maintenance, cluster_bytes),
-            false => Ok(()),
-        };
+        let set = self.set_ranges(fit, &order, maintenance, cluster_bytes);
         rewritten.and_then(|rewritten| set.map(|()| rewritten))
     }
 
-    /// Brings the table's ranges up to date with the files that maintenance has read (`Day::property`).
-    fn set_ranges(
+    /// Adds the files that maintenance has read to the table's ranges (`Day::property`).
+    pub(super) fn set_ranges(
         &mut self,
         fit: &mut Fit,
         order: &SortOrder,
         maintenance: Maintenance,
         cluster_bytes: u64,
     ) -> Result<(), String> {
-        let stored = fit.snapshot.metadata.property(curve::PROPERTY);
-        let Some(ranges) = self
-            .day
-            .property(stored, order, maintenance == Maintenance::Daily, cluster_bytes)
-        else {
-            return Ok(());
-        };
+        let mut added = None;
         let set = change(&self.log, &mut fit.snapshot, "the sort ranges", |table| {
             fits(table).map_err(IoError::rejected)?;
-            if table.metadata.property(curve::PROPERTY) == Some(&ranges) {
+            // As the table has it now, because another worker may have added its new files to the
+            // spreads since.
+            let stored = table.metadata.property(curve::PROPERTY);
+            if added.is_some() && added.as_deref() == stored {
                 return Ok(Next::Done(()));
             }
-            let mut metadata = table.metadata.clone();
-            (metadata.configuration).insert(curve::PROPERTY.into(), ranges.clone());
-            Ok(Next::Commit("SET TBLPROPERTIES", Box::new(metadata)))
+            let daily = maintenance == Maintenance::Daily;
+            added = self.day.property(stored, order, daily, cluster_bytes);
+            Ok(added.clone().map_or(Next::Done(()), |ranges| {
+                let mut metadata = table.metadata.clone();
+                (metadata.configuration).insert(curve::PROPERTY.into(), ranges);
+                Next::Commit("SET TBLPROPERTIES", Box::new(metadata))
+            }))
         });
         set.map_err(|e| e.to_string())?;
-        self.day = Day::default();
+        if added.is_some() {
+            self.day = Day::default();
+        }
         Ok(())
     }
 

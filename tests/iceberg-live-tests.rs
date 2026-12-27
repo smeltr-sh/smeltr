@@ -751,37 +751,33 @@ fn live_a_table_trino_gave_a_sort_order_is_written_and_compacted_in_it() {
         held.retain(|(host, _)| host == "h3");
         assert_eq!(h3, held);
 
-        // Trino's own files end in the table's order with the destination's, whether or not they say they are in it.
+        // A file Trino wrote stays apart until it is a day old. The destination's own are merged.
         query(&format!(
             "INSERT INTO {table} (host, n) VALUES ('h9', 1), ('h0', 2), ('h3', 3)"
         ));
         deliver(d.as_mut(), 9, rows(&plan, &[r#"{"host":"h2","n":5}"#]));
-        // The first run sorts what is in no order, and the second merges what it sorted.
         live::maintain_in(&namespace, smeltr::io::table::Maintenance::Daily);
-        let (sorted, files) = in_order();
-        assert_eq!(sorted, files);
-        live::maintain_in(&namespace, smeltr::io::table::Maintenance::Daily);
-        assert_eq!(in_order(), (1, 1));
+        assert_eq!(in_order(), (2, 2));
         let count = query(&format!("SELECT count(*) FROM {table}"));
         assert_eq!(count[0][0].as_u64(), Some(left as u64 + 4));
 
-        // The files of an order the table no longer has are sorted in its new one, and Trino reads the same rows.
+        // The destination's file is sorted in the order the table now has, and Trino reads the same rows.
         let rows = format!("SELECT host, n FROM {table} ORDER BY host, n NULLS FIRST");
         let before = of(&rows);
         query(&format!("ALTER TABLE {table} SET PROPERTIES sorted_by = ARRAY['n']"));
-        assert_eq!(in_order(), (0, 1));
+        assert_eq!(in_order(), (0, 2));
         live::maintain_in(&namespace, smeltr::io::table::Maintenance::Daily);
-        assert_eq!(in_order(), (1, 1));
+        assert_eq!(in_order(), (1, 2));
         assert_eq!(of(&rows), before);
 
-        // The one file is rewritten for the rows Trino deletes from it, and Trino's deletes go with the old file.
+        // The destination's file is rewritten for the rows Trino deletes from it, and Trino's deletes go with the old file.
         let deletes = format!("SELECT count(*) FROM iceberg.\"{namespace}\".\"in_order$files\" WHERE content <> 0");
         query(&format!("DELETE FROM {table} WHERE host = 'h4'"));
         assert_eq!(query(&deletes)[0][0].as_u64(), Some(1));
         let before = of(&rows);
         live::maintain_in(&namespace, smeltr::io::table::Maintenance::Daily);
         assert_eq!(query(&deletes)[0][0].as_u64(), Some(0));
-        assert_eq!(in_order(), (1, 1));
+        assert_eq!(in_order(), (1, 2));
         assert_eq!(of(&rows), before);
     }
 }

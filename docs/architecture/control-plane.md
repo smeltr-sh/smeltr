@@ -152,9 +152,9 @@ The workers that write a Delta or Iceberg table maintain it. They never talk to
 each other about it, and the leader has no part in it. What a worker does
 follows from the table:
 
-- **Its own files.** A worker puts its writer id in the name of each data file
-  it writes. In an Iceberg table it does so only when the destination maintains
-  the table. It compacts the files that have its own id.
+- **Its own files.** When the destination maintains the table, a worker puts its
+  writer id in the name of each data file it writes. It compacts the files that
+  have its own id.
 - **A tenth commit.** A commit that takes a multiple of ten makes its worker
   shorten the Delta table's log. Only one commit can take each version, so only
   one worker does this for it.
@@ -171,27 +171,33 @@ flowchart LR
   T -->|"lowest id: files a day old,<br/>orphan files"| A
 ```
 
+A data file's name starts `<writer id>-<file id>`. The file id is a UUIDv7,
+which records when the worker started the file. When the destination does not
+maintain the table, the name starts with the file id.
+
 A writer id is made from the worker's id, the destination and the table's
 location. So a worker keeps its id through a restart, and has a different one in
 each table, which spreads the caretakers over the workers. A worker that starts
 with an empty state directory gets new ids.
 
-A file is recent when it was written less than two hours before the table's
-newest file. When the caretaker stops writing, the next lowest id takes its
-place. It does so once a file is written two hours after the caretaker's last
-one. Until a worker has read the files, it may take itself for the caretaker
-when it is not. Two workers may then merge the same files, and the later commit
-is dropped. No row is lost. A Delta table's files are read from its checkpoint,
-so a new lowest id is not seen until the table's next checkpoint. Until the
-table has a checkpoint, every worker is a caretaker.
+A file is recent when it was started less than two hours before the table's
+newest file. The names of the files say when each was started. A file dated
+later than now is not counted, because the clock that named it was wrong. When
+the caretaker stops writing, the next lowest id takes its place. It does so once
+a file is started two hours after the caretaker's last one. Until a worker has
+read the files, it may take itself for the caretaker when it is not. Two workers
+may then merge the same files, and the later commit is dropped. No row is lost.
+A Delta table's files are read from its checkpoint, so a new lowest id is not
+seen until the table's next checkpoint. Until the table has a checkpoint, every
+worker is a caretaker.
 
 Maintenance has its own thread and its own
 [memory bank](runtime-stages.md#queues-are-the-memory-budget). It runs while the
 worker has the table open:
 
 - Within a minute of a commit that takes a multiple of ten, the worker shortens
-  the Delta table's log. It does this even when the destination does not maintain
-  the table:
+  the Delta table's log. It does this even when the destination does not
+  maintain the table:
   - It writes a checkpoint if one is due. `delta.checkpointInterval` sets the
     number of commits between checkpoints, and a commit that takes a multiple of
     it counts as a tenth commit does.
@@ -207,8 +213,11 @@ worker has the table open:
 - Every hour, it rewrites its own small files of a partition once they add up to
   the table's target file size. With them it merges its sorted file clusters
   there that are not full. The caretaker also takes every other file that is at
-  least a day old. So the clusters that several workers left in a partition are
-  merged with each other after a day, and so are files that another tool wrote.
+  least a day old. A file's age comes from its name. The age of a file without a
+  writer id comes from the table. In Iceberg, such a file counts as old once the
+  snapshot that added it has expired. So the clusters that several workers left
+  in a partition are merged with each other after a day, and so are files that
+  another tool wrote.
 - Once a day, it also rewrites a partition's small files once there are two.
 - Once a day, the caretaker also removes the table's orphan files.
 - Once a day, it also rewrites any file, whatever its size, with more than 5% of
@@ -263,8 +272,8 @@ columns can skip files:
 
 ```mermaid
 flowchart LR
-  W["workers write files, each<br/>with its rows' spread"] -->|"compaction adds up<br/>the new files"| D["the day's spread"]
-  D -->|"once a day"| P["the table's spread<br/>and ranges"]
+  W["workers write files, each<br/>with its rows' spread"] -->|"compaction adds up<br/>the new files"| D["each maintainer's<br/>spread of the day"]
+  D -->|"once a day, by<br/>each maintainer"| P["the table's spreads<br/>and ranges"]
   P -->|"every writer<br/>uses the ranges"| W
   W -->|"merges of files<br/>on the same ranges"| C["sorted file clusters"]
   P -.->|"new ranges strand clusters<br/>that are not full"| O["clusters on<br/>earlier ranges"]
@@ -282,12 +291,16 @@ flowchart LR
   and the ranges that sorted the file. A merge adds up the sketches of the files
   it reads instead of looking at every row again, so its sketches still count
   rows that have been deleted. Each file it writes has a share of the sum.
-- The table property `smeltr.sortRanges` has the table's ranges and the spread
-  of its newest data, as much as fills one sorted file cluster. Each save
-  replaces the whole property, so it does not grow. Every version checksum file
-  of a Delta table, and every metadata file of an Iceberg table, repeats it.
-  Every writer reads the ranges from it, so files from different writers can be
-  merged. Ranges made for another sort order are ignored.
+- The table property `smeltr.sortRanges` has the table's ranges and up to five
+  spreads of its newest data. New files are added to the newest spread until its
+  data reaches a quarter of the sorted file cluster size. Then another spread
+  starts. When a sixth starts, the oldest is dropped. So the spreads describe
+  about as much data as fills one cluster.
+- The property is up to about 90 KB for each number column and 130 KB for each
+  column of short text. Every version checksum file of a Delta table, and every
+  metadata file of an Iceberg table, repeats it.
+- Every writer reads the ranges from the property, so files from different
+  writers can be merged. Ranges made for another sort order are ignored.
 - A file on the curve is not in the table's declared order, so it is not marked
   as sorted. Its name gives the id of its ranges instead.
 - Until a table has ranges, its files are sorted by each column in turn. The
@@ -295,13 +308,14 @@ flowchart LR
 
 Two rules keep the ranges fitting the data:
 
-1. **Once a day, compaction checks the table's ranges.** It adds the spread of
-   the day's new files to the table's spread, weighted by bytes, so older data
-   counts for less each day. The table gets new ranges when one range of any
-   sort column has more than a ninth of the rows, not counting the range's
+1. **Once a day, each maintainer adds its new files to the table's spreads, and
+   checks the ranges.** It checks them against all the spreads together, in
+   which every row counts the same. The table gets new ranges when one range of
+   any sort column has more than a ninth of the rows, not counting the range's
    commonest value. That value does not count because no new ranges could divide
-   it. New ranges have about a thirty-second of the rows each. When one value has
-   eight ninths of the rows or more, a change among the others is not noticed.
+   it. New ranges have about a thirty-second of the rows each. When one value
+   has eight ninths of the rows or more, a change among the others is not
+   noticed.
 2. **Clusters on earlier ranges are brought together once they add up to the
    sorted file cluster size.** Files on the same ranges are always merged with
    each other, whether or not the table still uses those ranges. When a
@@ -313,10 +327,12 @@ Two rules keep the ranges fitting the data:
    partition that stops growing before they add up to that size, those clusters
    stay apart.
 
-The day's spread is in the memory of the worker that maintains the table. If the
-worker stops, that day's new files are not counted. Saving the property changes
-the table's metadata, so another engine's write to a Delta table at that moment
-can fail and need a retry.
+A worker keeps its spread of the day in memory. If it stops, its new files of
+that day are not counted. When several workers add to a Delta table's spreads at
+the same moment, each addition is kept. In an Iceberg table, a commit can
+replace what another worker added a moment before, so that worker's day is lost.
+Saving the property changes the table's metadata, so another engine's write to a
+Delta table at that moment can fail and need a retry.
 
 Small files on earlier ranges that are too few to make one file are sorted again
 with the partition's other small files.
@@ -391,15 +407,14 @@ and has room for fewer than 10, the run logs a warning that says how much memory
 10 would take.
 
 A file's name says which cluster it is in, on both formats:
-`<writer id>-<cluster id>-<place>.parquet`. The writer id is left out of an
-Iceberg table's files when the destination does not maintain the table. The name
-counts only in a file marked as in the table's order. Any other file is a
-cluster of its own, so files written by another tool or an earlier release are
-merged into clusters too. A file on the curve is named
-`<writer id>-<cluster id>-<place>-<ranges id>.parquet`, and can be merged with
-files whose names give the same ranges. If a name is wrong, every row is kept,
-but the rows can come out of order. Then the new files are not marked as sorted,
-or are copied to names without a ranges id.
+`<writer id>-<file id>-<place>.parquet`. The files of a cluster share one file
+id, and their places count up from 0. The name counts only in a file marked as
+in the table's order. Any other file is a cluster of its own, so files written
+by another tool or an earlier release are merged into clusters too. A file on
+the curve is named `<writer id>-<file id>-<place>-<ranges id>.parquet`, and can
+be merged with files whose names give the same ranges. If a name is wrong, every
+row is kept, but the rows can come out of order. Then the new files are not
+marked as sorted, or are copied to names without a ranges id.
 
 Small files not in the table's sort order (such as files written before the
 order was set, or left unsorted by another writer) are sorted during compaction.

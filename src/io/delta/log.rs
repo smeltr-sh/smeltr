@@ -5,7 +5,6 @@
 //! application's last transaction, the domains, and the last checkpoint's files. No file action is held. Whatever
 //! needs the file actions of the commits since the last checkpoint reads them from the log (`each_since`).
 
-use crate::format::bytes_text::BytesForm;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,6 +21,7 @@ use tokio_util::bytes::Bytes;
 use super::checkpoint;
 use crate::io::files::{Upload, wait};
 use crate::io::objects::Objects;
+use crate::io::table::uuid_text;
 use crate::memory_bank::{MemoryAccount, MemoryGrant};
 
 /// The most a JSON object read whole from the log may hold.
@@ -38,7 +38,8 @@ pub(crate) struct Log {
     dir: String,
     /// The destination as its author named it, for the log's lines. The table's key until [`Log::named`].
     subject: String,
-    /// Whether this worker's maintenance has to shorten the log ([`Log::commit`]). Every clone of the log shares it.
+    /// Whether this worker's maintenance has to shorten the log ([`Log::commit`]). Every committer that
+    /// this process has on the table shares it, because only the newest one's copy runs maintenance.
     pub(crate) to_shorten: Arc<AtomicBool>,
 }
 
@@ -1169,15 +1170,7 @@ pub(crate) fn uuid() -> String {
     let mut b = crate::crypto::random_bytes(16);
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
-    let hex = BytesForm::Hex.text(&b);
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[0..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..32]
-    )
+    uuid_text(&b)
 }
 
 #[cfg(test)]

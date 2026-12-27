@@ -1,15 +1,16 @@
-//! Which worker does what for a table that several workers write, as the names of the table's data files say. A worker
-//! puts its writer id in the name of each data file it writes. In an Iceberg table it does so only when the destination
-//! maintains the table. It merges the files with its own id. The worker with the lowest id on the table's recent files is
-//! the table's caretaker: it also does what needs doing once for the whole table, and merges the files that no other
-//! worker will. Workers read the ids from the table alone, so for a short time two may each take themselves for the
-//! caretaker. That costs a wasted commit or a second listing, and never a row.
+//! Which worker does what for a table that several workers write, as the names of the table's data files say. When the
+//! destination maintains the table, a worker puts its writer id in the name of each data file it writes. It merges the
+//! files with its own id. The worker with the lowest id on the table's recent files is the table's caretaker: it also
+//! does what needs doing once for the whole table, and merges the files that no other worker will. Workers read the ids
+//! from the table alone, so for a short time two may each take themselves for the caretaker. That costs a wasted commit
+//! or a second listing, and never a row.
 
 use std::collections::BTreeMap;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::format::bytes_text::BytesForm;
-use crate::io::table::TableKey;
+use crate::io::objects::is_hex;
+use crate::io::table::{TableKey, uuid_bytes, uuid_text};
 
 /// A file is recent when it was written less than this long before the table's newest file. A writer with no recent
 /// file has stopped writing, so when the caretaker is gone, another worker takes its place after this long.
@@ -18,14 +19,13 @@ const RECENT: Duration = Duration::from_secs(2 * 60 * 60);
 /// How long after a file is written the caretaker merges it, whoever wrote it.
 const SETTLED: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Names a worker as the writer of one table: `CHARS` lowercase hex characters. Each table gives a worker a different
-/// id, so
-/// one worker is not the caretaker of every table.
+/// Names a worker as the writer of one table: `CHARS` lowercase hex characters. Each table gives a worker a
+/// different id, so one worker is not the caretaker of every table.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct WriterId(String);
 
 impl WriterId {
-    const CHARS: usize = 16;
+    const CHARS: usize = 8;
 
     /// How much longer [`WriterId::name`] makes a file's name.
     pub(crate) const PREFIX_CHARS: usize = WriterId::CHARS + 1;
@@ -43,32 +43,68 @@ impl WriterId {
         WriterId(BytesForm::Hex.text(&digest.as_ref()[..WriterId::CHARS / 2]))
     }
 
-    /// `name`, a data file's without its extension, with this writer's id in front.
+    /// `name`, a new data file's without its extension, with this writer's id in front.
     pub(crate) fn name(&self, name: &str) -> String {
         format!("{}-{name}", self.0)
+    }
+
+    /// The name of a new data file, `name` without its extension. It has this writer's id only when the writer
+    /// `maintains` the table, because the lowest id on its files must be of a worker that acts as the caretaker.
+    pub(crate) fn data_name(&self, maintains: bool, name: &str) -> String {
+        match maintains {
+            true => self.name(name),
+            false => name.to_string(),
+        }
     }
 
     /// The writer that the file name `name` gives, and the rest of the name. None when a writer put no id there.
     pub(crate) fn split(name: &str) -> Option<(WriterId, &str)> {
         let (id, rest) = name.split_once('-')?;
-        let is_id = id.len() == WriterId::CHARS && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-        is_id.then(|| (WriterId(id.to_string()), rest))
+        (is_hex(id, WriterId::CHARS) && started(rest).is_some()).then(|| (WriterId(id.to_string()), rest))
     }
 }
 
-/// The writer whose id the name of the file at `path` has.
-fn writer_of(path: &str) -> Option<WriterId> {
-    WriterId::split(path.rsplit('/').next()?).map(|(writer, _)| writer)
+/// The characters of a [`file_id`].
+pub(crate) const FILE_ID_CHARS: usize = 36;
+
+/// A new data file's id: a UUIDv7, which has the time now in it.
+pub(crate) fn file_id() -> String {
+    file_id_at(SystemTime::now())
 }
 
-/// The writers whose ids a table's data files have, each with when its newest file was written.
+/// [`file_id`], with `at` in place of now.
+pub(crate) fn file_id_at(at: SystemTime) -> String {
+    let since_epoch = at.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let mut id = crate::crypto::random_bytes(16);
+    // The low 48 bits of the milliseconds, which last until the year 10889.
+    id[..6].copy_from_slice(&since_epoch.as_millis().to_be_bytes()[10..]);
+    id[6] = (id[6] & 0x0f) | 0x70;
+    id[8] = (id[8] & 0x3f) | 0x80;
+    uuid_text(&id)
+}
+
+/// When the file whose name starts with a [`file_id`] was started. None for any other name.
+pub(crate) fn started(name: &str) -> Option<SystemTime> {
+    let id = uuid_bytes(name.get(..FILE_ID_CHARS)?).filter(|id| id[6] >> 4 == 7)?;
+    let millis = id[..6].iter().fold(0, |millis, byte| millis << 8 | u64::from(*byte));
+    Some(UNIX_EPOCH + Duration::from_millis(millis))
+}
+
+/// The writer whose id the name of the file at `path` has, and when it started the file.
+fn writer_of(path: &str) -> Option<(WriterId, SystemTime)> {
+    let (writer, rest) = WriterId::split(path.rsplit('/').next()?)?;
+    Some((writer, started(rest)?))
+}
+
+/// The writers whose ids a table's data files have, each with when it started its newest file.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Writers(BTreeMap<WriterId, SystemTime>);
 
 impl Writers {
-    /// Counts the data file at `path`, written at `at`.
-    pub(crate) fn saw(&mut self, path: &str, at: SystemTime) {
-        if let Some(writer) = writer_of(path) {
+    /// Counts the data file at `path`. One from a later time than now was named by a clock that is wrong, and would keep
+    /// its writer's place after it stops.
+    pub(crate) fn saw(&mut self, path: &str) {
+        if let Some((writer, at)) = writer_of(path).filter(|(_, at)| *at <= SystemTime::now()) {
             let last = self.0.entry(writer).or_insert(at);
             *last = at.max(*last);
         }
@@ -91,21 +127,20 @@ impl Writers {
     /// Whether `writer` rewrites the file at `path` for its deleted rows alone: its own file, or one whose writer has
     /// stopped writing. Of the latter, a run reads only those that it [`merges`].
     pub(crate) fn drops_deleted(&self, writer: &WriterId, path: &str) -> bool {
-        writer_of(path).is_none_or(|by| by == *writer || !self.writing().any(|writing| *writing == by))
+        writer_of(path).is_none_or(|(by, _)| by == *writer || !self.writing().any(|writing| *writing == by))
     }
 }
 
 /// Whether `writer` merges the file at `path` at the time `now`: its own file, or, when it is the `caretaker`, any that
-/// was written a day ago or longer. `at` is when the file was written, or `None` when that was too long ago for the
-/// table to record.
+/// was written a day ago or longer. `at` is when a file whose name has no writer's id was written, or `None` when that
+/// was too long ago for the table to record.
 pub(crate) fn merges(writer: &WriterId, caretaker: bool, path: &str, at: Option<SystemTime>, now: SystemTime) -> bool {
-    writer_of(path).as_ref() == Some(writer) || (caretaker && at.is_none_or(|at| at + SETTLED <= now))
+    let (by, at) = writer_of(path).map_or((None, at), |(by, at)| (Some(by), Some(at)));
+    by.as_ref() == Some(writer) || (caretaker && at.is_none_or(|at| at + SETTLED <= now))
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::time::UNIX_EPOCH;
-
     use super::*;
 
     const HOUR: Duration = Duration::from_secs(60 * 60);
@@ -119,8 +154,14 @@ pub(crate) mod tests {
         id('0')
     }
 
-    fn path(writer: &WriterId) -> String {
-        format!("host=a-1/{}.parquet", writer.name("0123"))
+    /// The path of a file that `writer` started at `at`.
+    pub(crate) fn path(writer: &WriterId, at: SystemTime) -> String {
+        format!("host=a-1/{}.parquet", writer.name(&file_id_at(at)))
+    }
+
+    /// Whether `writer` named the file at `path`.
+    pub(crate) fn named_by(writer: &WriterId, path: &str) -> bool {
+        writer_of(path).is_some_and(|(by, _)| by == *writer)
     }
 
     #[test]
@@ -143,20 +184,36 @@ pub(crate) mod tests {
     #[test]
     fn a_name_gives_back_the_id_put_in_front_of_it_and_any_other_name_gives_none() {
         let writer = WriterId::of_worker("w-1", &TableKey::default());
-        let name = writer.name("a-1");
-        assert_eq!(name.len(), WriterId::PREFIX_CHARS + 3);
-        assert_eq!(WriterId::split(&name), Some((writer.clone(), "a-1")));
-        assert_eq!(writer_of(&format!("s3://b/t/host=a-1/{name}.parquet")), Some(writer));
-        let object = crate::io::objects::object_id();
+        let at = UNIX_EPOCH + 100 * HOUR;
+        let id = file_id_at(at);
+        let name = writer.name(&id);
+        assert_eq!(name.len(), WriterId::PREFIX_CHARS + FILE_ID_CHARS);
+        assert_eq!(WriterId::split(&name), Some((writer.clone(), id.as_str())));
+        assert_eq!(
+            writer_of(&format!("s3://b/t/host=a-1/{name}.parquet")),
+            Some((writer, at))
+        );
         for other in [
-            format!("{object}.parquet"),
-            format!("{object}-0.parquet"),
+            format!("{id}.parquet"),
+            format!("{id}-0.parquet"),
+            format!("ABCDEF01-{id}.parquet"),
             "part-00000-2f0e6f43-5b5c-4c1c-9d0e-0a5a1d6f9f10-c000.snappy.parquet".into(),
-            format!("{}-1.parquet", "A".repeat(WriterId::CHARS)),
-            "0".repeat(WriterId::CHARS),
+            // A UUIDv4, which has no time in it.
+            "00000001-2f0e6f43-5b5c-4c1c-9d0e-0a5a1d6f9f10.parquet".into(),
+            "00000001-1.parquet".into(),
+            "00000001".into(),
         ] {
             assert_eq!(WriterId::split(&other), None, "{other}");
         }
+    }
+
+    #[test]
+    fn a_file_id_is_a_uuid_of_version_7_that_has_its_time_to_the_millisecond() {
+        let at = UNIX_EPOCH + Duration::from_millis(1_798_331_464_123);
+        let (id, other) = (file_id_at(at), file_id_at(at));
+        assert!(id.starts_with("01a2b4e8-79bb-7") && id != other, "{id} {other}");
+        assert!(matches!(id.as_bytes()[19], b'8' | b'9' | b'a' | b'b'), "{id}");
+        assert_eq!((id.len(), started(&id)), (FILE_ID_CHARS, Some(at)));
     }
 
     #[test]
@@ -168,18 +225,21 @@ pub(crate) mod tests {
             writers.caretaker_is(&low) && writers.caretaker_is(&high),
             "no file has an id"
         );
-        writers.saw("t/written-by-another-tool.parquet", now);
+        writers.saw("t/written-by-another-tool.parquet");
         assert!(writers.caretaker_is(&high));
 
-        writers.saw(&path(&low), now - RECENT);
-        writers.saw(&path(&high), now - RECENT);
+        let mut saw = |writer, at| writers.saw(&path(writer, at));
+        saw(&low, now - RECENT);
+        saw(&high, now - RECENT);
         assert!(writers.caretaker_is(&low) && !writers.caretaker_is(&high));
-        writers.saw(&path(&high), now);
+        writers.saw(&path(&high, now));
         assert!(writers.caretaker_is(&high) && !writers.caretaker_is(&low));
 
-        writers.saw(&path(&low), now - HOUR);
+        writers.saw(&path(&low, SystemTime::now() + HOUR));
+        assert!(!writers.caretaker_is(&low), "a wrong clock named the file");
+        writers.saw(&path(&low, now - HOUR));
         assert!(writers.caretaker_is(&low) && !writers.caretaker_is(&high));
-        writers.saw(&path(&low), now - 9 * HOUR);
+        writers.saw(&path(&low, now - 9 * HOUR));
         assert!(
             writers.caretaker_is(&low),
             "an older file does not make a writer's newest older"
@@ -191,17 +251,19 @@ pub(crate) mod tests {
         let (low, high) = (id('1'), id('2'));
         let now = UNIX_EPOCH + 100 * HOUR;
         let merges = |writer: &WriterId, file: &str, at| merges(writer, *writer == low, file, at, now);
-        for at in [Some(now), Some(now - SETTLED), None] {
-            assert!(merges(&low, &path(&low), at) && merges(&high, &path(&high), at));
-            assert!(!merges(&high, &path(&low), at), "not the caretaker");
+        let file = |writer, at| path(writer, at);
+        for at in [now, now - SETTLED] {
+            assert!(merges(&low, &file(&low, at), None) && merges(&high, &file(&high, at), None));
+            assert!(!merges(&high, &file(&low, at), None), "not the caretaker");
         }
-        for file in [path(&high), "t/written-by-another-tool.parquet".to_string()] {
-            assert!(!merges(&low, &file, Some(now - SETTLED + HOUR)), "{file}");
-            assert!(
-                merges(&low, &file, Some(now - SETTLED)) && merges(&low, &file, None),
-                "{file}"
-            );
-        }
+        assert!(!merges(&low, &file(&high, now - SETTLED + HOUR), None));
+        assert!(
+            merges(&low, &file(&high, now - SETTLED), Some(now)),
+            "its name says when"
+        );
+        let others = "t/written-by-another-tool.parquet";
+        assert!(!merges(&low, others, Some(now - SETTLED + HOUR)));
+        assert!(merges(&low, others, Some(now - SETTLED)) && merges(&low, others, None));
     }
 
     #[test]
@@ -209,12 +271,13 @@ pub(crate) mod tests {
         let (low, high) = (id('1'), id('2'));
         let now = UNIX_EPOCH + 100 * HOUR;
         let mut writers = Writers::default();
-        writers.saw(&path(&low), now);
-        writers.saw(&path(&high), now - RECENT + HOUR);
-        assert!(writers.drops_deleted(&high, &path(&high)));
-        assert!(!writers.drops_deleted(&low, &path(&high)));
-        writers.saw(&path(&low), now + HOUR);
-        assert!(writers.drops_deleted(&low, &path(&high)), "its writer has stopped");
+        let highs = path(&high, now - RECENT + HOUR);
+        writers.saw(&path(&low, now));
+        writers.saw(&highs);
+        assert!(writers.drops_deleted(&high, &highs));
+        assert!(!writers.drops_deleted(&low, &highs));
+        writers.saw(&path(&low, now + HOUR));
+        assert!(writers.drops_deleted(&low, &highs), "its writer has stopped");
         assert!(writers.drops_deleted(&low, "t/written-by-another-tool.parquet"));
     }
 }

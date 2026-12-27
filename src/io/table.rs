@@ -23,6 +23,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime};
 use tokio_util::bytes::{Buf, Bytes};
 
@@ -184,7 +185,8 @@ struct MaintainedTable {
     /// When this process last ran each kind of maintenance.
     done: BTreeMap<Maintenance, Instant>,
     /// The newest open committer's copy, while one is open; None too while the maintenance thread runs it.
-    keeper: Option<Box<dyn Maintain>>,
+    maintainer: Option<Box<dyn Maintain>>,
+    to_shorten: Arc<AtomicBool>,
 }
 
 impl MaintainedTable {
@@ -204,16 +206,22 @@ impl MaintainedTable {
 /// panics holding the lock, what it holds is still used.
 static TABLES: crate::sync::Mutex<BTreeMap<TableKey, MaintainedTable>> = crate::sync::Mutex::new(BTreeMap::new());
 
+/// Whether this process has to shorten the log of the Delta table `key`. It is the same flag for as long as the process
+/// lives.
+pub(crate) fn to_shorten(key: TableKey) -> Arc<AtomicBool> {
+    TABLES.lock().entry(key).or_default().to_shorten.clone()
+}
+
 /// A table that a committer here writes, listed for this process to maintain for as long as the committer lives.
 pub(crate) struct Listed(TableKey);
 
 impl Listed {
-    /// Lists `key`, which `keeper` maintains.
-    pub(crate) fn new(key: TableKey, keeper: Box<dyn Maintain>) -> Listed {
+    /// Lists `key`, which `maintainer` maintains.
+    pub(crate) fn new(key: TableKey, maintainer: Box<dyn Maintain>) -> Listed {
         let mut tables = TABLES.lock();
         let table = tables.entry(key.clone()).or_default();
         table.open += 1;
-        table.keeper = Some(keeper);
+        table.maintainer = Some(maintainer);
         Listed(key)
     }
 }
@@ -224,7 +232,7 @@ impl Drop for Listed {
         if let Some(table) = tables.get_mut(&self.0) {
             table.open -= 1;
             if table.open == 0 {
-                table.keeper = None;
+                table.maintainer = None;
             }
         }
     }
@@ -255,17 +263,17 @@ fn maintain_each(memory: &Arc<MemoryAccount>, due: impl Fn(&TableKey, &mut Maint
     let listed: Vec<TableKey> = TABLES.lock().keys().cloned().collect();
     for key in listed {
         let taken = (TABLES.lock().get_mut(&key))
-            .filter(|t| t.keeper.is_some())
-            .and_then(|t| Some((due(&key, t)?, t.keeper.take()?)));
-        let Some((maintenance, mut keeper)) = taken else {
+            .filter(|t| t.maintainer.is_some())
+            .and_then(|t| Some((due(&key, t)?, t.maintainer.take()?)));
+        let Some((maintenance, mut maintainer)) = taken else {
             continue;
         };
-        // A panic fails this table's run only. The keeper reads the table again at the start of each run, so it is
+        // A panic fails this table's run only. The maintainer reads the table again at the start of each run, so it is
         // kept for the next.
         let started = Instant::now();
         // Each line the run logs names the table.
         let _about = tracing::trace_span!(target: "destinations", "a table's maintenance", destination = %key.destination, place = %key.place).entered();
-        let run = std::panic::AssertUnwindSafe(|| keeper.maintain(maintenance, memory));
+        let run = std::panic::AssertUnwindSafe(|| maintainer.maintain(maintenance, memory));
         if let Err(panic) = std::panic::catch_unwind(run) {
             let panic = crate::logs::panic_text(&*panic);
             tracing::error!(name: "table_maintenance_panicked", target: "destinations", destination = %key.destination, place = %key.place, %panic, "the table's maintenance failed: the worker tries again at its next run");
@@ -273,9 +281,9 @@ fn maintain_each(memory: &Arc<MemoryAccount>, due: impl Fn(&TableKey, &mut Maint
         ran(&key, started.elapsed());
         if let Some(table) = TABLES.lock().get_mut(&key)
             && table.open > 0
-            && table.keeper.is_none()
+            && table.maintainer.is_none()
         {
-            table.keeper = Some(keeper);
+            table.maintainer = Some(maintainer);
         }
     }
 }
@@ -1507,8 +1515,8 @@ pub(crate) mod tests {
 
     #[test]
     fn a_table_is_maintained_daily_hourly_and_every_minute_while_a_committer_has_it_open() {
-        let (keeper, runs) = noted();
-        let listed = Listed::new(table("s3://b/maintained"), keeper);
+        let (maintainer, runs) = noted();
+        let listed = Listed::new(table("s3://b/maintained"), maintainer);
         maintain_due(&crate::memory_bank::ample());
         maintain_due(&crate::memory_bank::ample());
         assert_eq!(
@@ -1587,8 +1595,8 @@ pub(crate) mod tests {
     fn a_panic_in_one_tables_maintenance_fails_its_run_and_the_others_still_run() {
         let runs = Arc::new(crate::sync::Mutex::new(0));
         let _panics = Listed::new(table("s3://b/panics"), Box::new(Panics(runs.clone())));
-        let (keeper, noted) = noted();
-        let _noted = Listed::new(table("s3://b/runs"), keeper);
+        let (maintainer, noted) = noted();
+        let _noted = Listed::new(table("s3://b/runs"), maintainer);
 
         maintain_now(Maintenance::Hourly, "", &crate::memory_bank::ample());
         assert_eq!(*noted.lock(), [Maintenance::Hourly]);
@@ -1599,8 +1607,8 @@ pub(crate) mod tests {
     #[test]
     fn a_table_is_maintained_until_its_last_committer_closes() {
         let first = Listed::new(table("s3://b/shared"), noted().0);
-        let (keeper, runs) = noted();
-        let second = Listed::new(table("s3://b/shared"), keeper);
+        let (maintainer, runs) = noted();
+        let second = Listed::new(table("s3://b/shared"), maintainer);
         let maintain = || maintain_now(Maintenance::Hourly, "", &crate::memory_bank::ample());
         maintain();
         drop(first);
@@ -1608,6 +1616,16 @@ pub(crate) mod tests {
         drop(second);
         maintain();
         assert_eq!(runs.lock().len(), 2);
+    }
+
+    #[test]
+    fn the_flag_to_shorten_a_log_outlives_the_committer_that_set_it() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let first = Listed::new(table("s3://b/shortened"), noted().0);
+        to_shorten(table("s3://b/shortened")).store(true, Relaxed);
+        drop(first);
+        assert!(to_shorten(table("s3://b/shortened")).load(Relaxed));
+        assert!(!to_shorten(table("s3://b/another")).load(Relaxed));
     }
 
     /// A partition on the name of the other keys' column is read from the chunk's `OTHER_KEYS` at that open struct, and

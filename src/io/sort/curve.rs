@@ -6,9 +6,9 @@
 //! are close together on it are close in every column. Rows of one cell are sorted by the columns in turn.
 //!
 //! The ranges come from how the table's values are spread. Each file's footer has the spread of its own rows and the
-//! ranges that put them on the curve ([`Footer`]). Compaction adds up the spread of the new files it reads ([`Day`]). Once
-//! a day it adds that to the spread of the table's newest data, which a property of the table's keeps with the table's
-//! ranges ([`Property`]). When the ranges no longer fit that spread, the table gets new ones.
+//! ranges that put them on the curve ([`Footer`]). A worker's compaction adds up the spread of the new files it reads
+//! ([`Day`]). Once a day it adds that to the spreads of the table's newest data, which a table property keeps with the
+//! table's ranges ([`Property`]). When the ranges no longer fit those spreads, the table gets new ones.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use super::SortOrder;
 use crate::format::bytes_text::BytesForm;
-use crate::io::objects::{is_object_id, object_id};
+use crate::io::objects::is_hex;
 
 /// The table property that has a table's ranges ([`Property`]).
 pub(crate) const PROPERTY: &str = "smeltr.sortRanges";
@@ -37,8 +37,14 @@ const FOOTER_KEY: &str = "smeltr.sortColumns";
 /// How many bits number a column's ranges.
 const BITS: usize = 5;
 
+/// The characters of the id of a table's ranges, which only has to differ from those of the table's other ranges.
+pub(crate) const RANGES_ID_CHARS: usize = 8;
+
 /// How many ranges a column's values are divided into.
 const RANGES: usize = 1 << BITS;
+
+/// How many spreads of its newest data a table keeps ([`Property`]).
+const KEPT: usize = 5;
 
 /// How many values stand for a column's rows when its sketch makes ranges or is added at another weight. Each value
 /// stands for one part in this many of the rows.
@@ -150,7 +156,7 @@ impl Ranges {
     /// possible. The points are in order.
     fn new(order: &str, points: &[Vec<Point<'static>>]) -> Ranges {
         Ranges {
-            id: object_id(),
+            id: BytesForm::Hex.text(&crate::crypto::random_bytes(RANGES_ID_CHARS / 2)),
             order: order.to_string(),
             starts: points.iter().map(|points| starts(points)).collect(),
         }
@@ -159,7 +165,7 @@ impl Ranges {
     /// Whether they put rows on a curve in `order`.
     pub(crate) fn sorts(&self, order: &SortOrder) -> bool {
         *self.order == *order.name
-            && is_object_id(&self.id)
+            && is_hex(&self.id, RANGES_ID_CHARS)
             && self.starts.len() == order.keys.len()
             && self.starts.iter().all(|starts| starts.len() < RANGES)
     }
@@ -489,14 +495,15 @@ impl Day {
         self.spreading.as_mut().map_or(Ok(()), |spreading| spreading.add(batch))
     }
 
-    /// What the property becomes, when it is `stored` and the table's sort order is `order`. None to leave it: until the
-    /// run that is `daily`, unless the table has no ranges yet. The property describes the last `most_bytes` of data.
+    /// What the property becomes, when it is `stored` and the table's sort order is `order`. None to leave it: until
+    /// the run that is `daily`, unless the table has no ranges yet. Each spread that the property keeps is closed once
+    /// its data reaches a quarter of `cluster_bytes`, so together they describe about one cluster's worth of data.
     pub(crate) fn property(
         &self,
         stored: Option<&str>,
         order: &SortOrder,
         daily: bool,
-        most_bytes: u64,
+        cluster_bytes: u64,
     ) -> Option<String> {
         let day = &self.spreading.as_ref()?.spread;
         if !day.is_of(order) {
@@ -510,25 +517,27 @@ impl Day {
         if !is_due {
             return None;
         }
-        let mut bytes = self.bytes.min(most_bytes);
-        let mut spread = Spread::new(order)?;
-        spread.merge_as(day, bytes);
-        if let Some(stored) = &stored {
-            let older_bytes = stored.bytes.min(most_bytes - bytes);
-            spread.merge_as(&stored.spread, older_bytes);
-            bytes += older_bytes;
+        let (present, mut newest) = stored.map_or((None, Vec::new()), |stored| (Some(stored.ranges), stored.newest));
+        match newest.last_mut() {
+            Some(open) if open.bytes < cluster_bytes / (KEPT as u64 - 1) => {
+                open.spread.merge(day);
+                open.bytes += self.bytes;
+            }
+            _ => newest.push(Kept {
+                spread: day.clone(),
+                bytes: self.bytes,
+            }),
         }
-        let points = spread.points();
+        newest.drain(..newest.len().saturating_sub(KEPT));
+        let points = Spread::sum(order, newest.iter().map(|kept| Some(kept.spread.clone())))?.points();
         let fits = |ranges: &Ranges| {
             let mut columns = ranges.starts.iter().zip(&points);
             columns.all(|(starts, points)| fullest(starts, points) <= MOST_IN_RANGE)
         };
-        let present = stored.map(|stored| stored.ranges).filter(fits);
-        Some(json(&Property {
-            ranges: present.unwrap_or_else(|| Ranges::new(&order.name, &points)),
-            bytes,
-            spread,
-        }))
+        let ranges = present
+            .filter(fits)
+            .unwrap_or_else(|| Ranges::new(&order.name, &points));
+        Some(json(&Property { ranges, newest }))
     }
 }
 
@@ -536,9 +545,15 @@ impl Day {
 #[derive(Serialize, Deserialize)]
 pub(super) struct Property {
     pub(super) ranges: Ranges,
-    /// How the rows of the table's newest data are spread.
+    /// How the rows of the table's newest data are spread, the oldest first. The last is open: days are added to it.
+    newest: Vec<Kept>,
+}
+
+/// How the rows of some of a table's data are spread.
+#[derive(Serialize, Deserialize)]
+struct Kept {
     spread: Spread,
-    /// The size of that data.
+    /// The size of the data.
     bytes: u64,
 }
 
@@ -546,7 +561,8 @@ impl Property {
     /// What the property `stored` has, when its ranges put rows on a curve in `order`.
     pub(super) fn read(stored: &str, order: &SortOrder) -> Option<Property> {
         let property: Property = serde_json::from_str(stored).ok()?;
-        (property.ranges.sorts(order) && property.spread.is_of(order)).then_some(property)
+        (property.ranges.sorts(order) && property.newest.iter().all(|kept| kept.spread.is_of(order)))
+            .then_some(property)
     }
 }
 
@@ -573,8 +589,7 @@ pub(crate) mod tests {
         let spread = spread_of(order, rows);
         json(&Property {
             ranges: Ranges::new(&order.name, &spread.points()),
-            bytes: 1,
-            spread,
+            newest: vec![Kept { spread, bytes: 1 }],
         })
     }
 
@@ -799,7 +814,7 @@ pub(crate) mod tests {
         crowded.ranges.starts[1].push(Point::Number(1));
         let crowded = json(&crowded);
         let mut torn: serde_json::Value = serde_json::from_str(&text).unwrap();
-        torn["spread"]["sketches"][0] = "AAAA".into();
+        torn["newest"][0]["spread"]["sketches"][0] = "AAAA".into();
         let torn = torn.to_string();
         for (stored, name) in [
             (None, "o"),
@@ -830,6 +845,17 @@ pub(crate) mod tests {
         assert!(day.count(order, None, bytes));
         day.add(rows).unwrap();
         day
+    }
+
+    /// A day that read 5000 rows of a table sorted by `order`, two columns of numbers.
+    pub(crate) fn day_of_numbers(order: &SortOrder) -> Day {
+        day(order, &rows_with(&mut Rng::seeded(1), |v| v), 1)
+    }
+
+    /// How many rows the property `stored` describes.
+    pub(crate) fn rows_described(stored: &str) -> u64 {
+        let property: Property = serde_json::from_str(stored).unwrap();
+        property.newest.iter().map(|kept| kept.spread.rows()).sum()
     }
 
     const MIB: u64 = 1 << 20;
@@ -898,12 +924,18 @@ pub(crate) mod tests {
     fn ranges_change_once_one_holds_more_than_a_ninth_of_the_rows_besides_its_commonest_value() {
         let order = in_turn(&["a", "b"]).on_curve(None, "o");
         let rng = &mut Rng::seeded(3);
-        let first = after(None, &order, &rows_with(rng, |v| v), 900 * MIB);
+        // A day of so many MiB, of five rows each.
+        let day = |rng: &mut Rng, mib: u64, values: &dyn Fn(i64) -> i64| {
+            let rows = rows_with(rng, values);
+            let picked: arrow_array::UInt64Array = (0..5 * mib).map(|at| at * 1000 / mib).collect();
+            arrow_select::take::take_record_batch(&rows, &picked).unwrap()
+        };
+        let first = after(None, &order, &day(rng, 900, &|v| v), 900 * MIB);
         // Whether each of several days in turn, of so many MiB and the `values` of the second column, changes the ranges.
         let mut changes = |days: &[(u64, &dyn Fn(i64) -> i64)]| {
             let mut property: Property = serde_json::from_str(&json(&first)).unwrap();
             let mut change = |(bytes, values): &(u64, &dyn Fn(i64) -> i64)| {
-                let next = after(Some(&property), &order, &rows_with(rng, values), bytes * MIB);
+                let next = after(Some(&property), &order, &day(rng, *bytes, values), bytes * MIB);
                 let changed = next.ranges.id != property.ranges.id;
                 property = next;
                 changed
@@ -919,7 +951,7 @@ pub(crate) mod tests {
         assert_eq!(
             changes(&[(50, &past_the_end), (300, &past_the_end), (1000, &past_the_end)]),
             [false, true, false],
-            "a twentieth of the data, a third of it, and then all of it, on the third of the ranges it has by then"
+            "a twentieth of the data, a quarter of it, and then most of it, on the quarter of the ranges it has by then"
         );
         assert_eq!(
             changes(&[(300, &|_| 7), (1000, &|_| 7)]),
@@ -930,8 +962,13 @@ pub(crate) mod tests {
         let mostly_53 = |v| if v % 3 < 2 { 53 } else { v };
         let mostly_53_moved = |v| if v % 3 < 2 { 53 } else { v + 1_000_000 };
         assert_eq!(
-            changes(&[(1000, &mostly_53), (1000, &mostly_53), (1000, &mostly_53_moved)]),
-            [false, false, true],
+            changes(&[
+                (1000, &mostly_53),
+                (1000, &mostly_53),
+                (1000, &mostly_53_moved),
+                (1000, &mostly_53_moved)
+            ]),
+            [false, false, false, true],
             "one value becomes common, stays common, and then the rest move"
         );
     }
@@ -968,7 +1005,7 @@ pub(crate) mod tests {
             let rows = rows_with(rng, |v| day * 5000 + v).slice(0, 500);
             property = after(Some(&property), &order, &rows, 10 * MIB);
         }
-        let newest = property.spread.points()[1].last().cloned();
+        let newest = property.newest.last().unwrap().spread.points()[1].last().cloned();
         let least = Point::Number(in_total_order((days * 5000) as f64 - 25_000.0));
         assert!(newest > Some(least), "the newest value is of one of the last few days");
         assert_ne!(
@@ -1017,21 +1054,61 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn older_data_loses_weight_once_the_property_describes_as_much_as_it_may() {
+    fn the_property_keeps_its_newest_five_spreads_and_starts_another_at_a_quarter_of_a_cluster() {
         let order = in_turn(&["a", "b"]).on_curve(None, "o");
         let rng = &mut Rng::seeded(4);
-        let (low, high) = (rows_with(rng, |v| v), rows_with(rng, |v| v + 1_000_000));
-        let share_of_high = |property: &Property| 1.0 - share_below(&property.spread, 1, 500_000);
-        let mut property = after(None, &order, &low, 800 * MIB);
-        for (bytes, described, share) in [(100, 900, 0.11), (500, 1000, 0.56), (5000, 1000, 1.0)] {
-            property = after(Some(&property), &order, &high, bytes * MIB);
-            assert_eq!(property.bytes, described * MIB);
-            assert!(
-                (share_of_high(&property) - share).abs() < 0.05,
-                "{bytes}: {}",
-                share_of_high(&property)
-            );
+        let rows = rows_with(rng, |v| v);
+        let kept = |property: &Property| {
+            let of = |kept: &Kept| (kept.bytes / MIB, kept.spread.rows());
+            property.newest.iter().map(of).collect::<Vec<_>>()
+        };
+        let mut property = after(None, &order, &rows, 100 * MIB);
+        assert_eq!(kept(&property), [(100, 5000)]);
+        // Several workers add their days to the open spread, which counts every row of each.
+        for _ in 0..2 {
+            property = after(Some(&property), &order, &rows, 100 * MIB);
         }
+        assert_eq!(kept(&property), [(300, 15_000)]);
+        for bytes in [250, 260, 270, 280] {
+            property = after(Some(&property), &order, &rows, bytes * MIB);
+        }
+        let five = [(300, 15_000), (250, 5000), (260, 5000), (270, 5000), (280, 5000)];
+        assert_eq!(kept(&property), five);
+        property = after(Some(&property), &order, &rows, 10 * MIB);
+        assert_eq!(kept(&property), [&five[1..], &[(10, 5000)]].concat(), "the oldest goes");
+    }
+
+    #[test]
+    fn the_property_stays_small_however_many_rows_it_describes() {
+        let order = in_turn(&["a", "b"]).on_curve(None, "o");
+        let rng = &mut Rng::seeded(9);
+        let mut rows = || {
+            let hosts = (0..20_000).map(|_| format!("host-{:06}.example.internal", rng.below(100_000)));
+            batch(vec![
+                Arc::new(StringArray::from_iter_values(hosts.collect::<Vec<_>>())),
+                random(rng, 20_000, 1 << 40),
+            ])
+        };
+        let mut property = after(None, &order, &rows(), 300 * MIB);
+        let one = json(&property).len();
+        for _ in 0..KEPT {
+            property = after(Some(&property), &order, &rows(), 300 * MIB);
+        }
+        let column = |at: usize| -> usize {
+            let sketches = property.newest.iter().map(|kept| json(&kept.spread.sketches[at]).len());
+            sketches.sum()
+        };
+        let all = json(&property).len();
+        assert!(
+            all < 256 * 1024 && all < KEPT * one,
+            "{all} bytes, and {one} with one spread"
+        );
+        assert!(
+            column(0) < 150 * 1024 && column(1) < 100 * 1024,
+            "{} and {}",
+            column(0),
+            column(1)
+        );
     }
 
     #[test]

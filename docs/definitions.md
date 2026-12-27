@@ -63,8 +63,9 @@ The five stages a batch passes through, as [runtime stages](architecture/runtime
 | name | what it is |
 |---|---|
 | assignment | The leader's choice of the one worker of a group that reads a single-worker source. That worker is assigned the source, and is its assigned worker ([control plane](architecture/control-plane.md#assignments)). |
-| writer id | What names a worker in the data files that it writes to one table, except to an Iceberg table that the destination does not maintain. A worker has a different one in each table ([control plane](architecture/control-plane.md#table-maintenance)). |
-| caretaker | The worker with the lowest writer id among a table's recent files. It removes the table's orphan files, and compacts the files at least a day old that other workers and tools wrote ([control plane](architecture/control-plane.md#table-maintenance)). |
+| maintainer | A worker that writes a table for a destination that maintains it. Each maintainer compacts the files that it wrote ([control plane](architecture/control-plane.md#table-maintenance)). |
+| writer id | What names a maintainer in the data files that it writes to one table. A worker has a different one in each table ([control plane](architecture/control-plane.md#table-maintenance)). |
+| caretaker | The maintainer with the lowest writer id among a table's recent files. It removes the table's orphan files, and compacts the files at least a day old that other workers and tools wrote ([control plane](architecture/control-plane.md#table-maintenance)). |
 
 ## Parts of a batch
 

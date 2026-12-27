@@ -950,13 +950,14 @@ fn delivered(record: &DataType, leaves: &[(String, &str)], rows: &[Option<BTreeM
 }
 
 /// Hands `batches` to `d` as egress would, each delivered before the next when `commit_each`, and waits until every one
-/// is delivered. Returns the rows refused, by batch.
+/// is delivered. Then runs `maintenance` on every table. Returns the rows refused, by batch.
 fn drive(
     d: &mut dyn Destination,
     record: &DataType,
     leaves: &[(String, &str)],
     batches: &[Batch],
     commit_each: bool,
+    maintenance: Maintenance,
 ) -> Result<BTreeMap<u64, Vec<usize>>, String> {
     let mut refused: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     let mut waiting = Vec::new();
@@ -990,7 +991,7 @@ fn drive(
     d.finish();
     land(d, &mut waiting, &mut refused, true)?;
     // The worker runs maintenance on the table, beside the other writers' commits.
-    crate::io::table::maintain_now(crate::io::table::Maintenance::Daily, "", &crate::memory_bank::ample());
+    crate::io::table::maintain_now(maintenance, "", &crate::memory_bank::ample());
     Ok(refused)
 }
 
@@ -4162,10 +4163,15 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     }
 
     let results: Vec<Result<BTreeMap<u64, Vec<usize>>, String>> = std::thread::scope(|scope| {
+        // The daily run rewrites most tables' files, and with them the manifests that commits merged.
+        let maintenance = match seed % 4 {
+            3 => Maintenance::Hourly,
+            _ => Maintenance::Daily,
+        };
         let handles: Vec<_> = (built.into_iter().zip(&plans))
             .map(|(mut d, batches)| {
                 let (record, leaves) = (&record, &leaves);
-                scope.spawn(move || drive(&mut d, record, leaves, batches, commit_each))
+                scope.spawn(move || drive(&mut d, record, leaves, batches, commit_each, maintenance))
             })
             .collect();
         handles

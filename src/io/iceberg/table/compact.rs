@@ -61,11 +61,7 @@ impl IcebergMaintainer {
             .collect();
         // None once the snapshot that added the file has expired.
         let written = |file: &Listed| (file.entry.snapshot_id).and_then(|id| snapshots.get(&id).copied());
-        for file in &data {
-            if let Some(at) = written(file) {
-                self.writers.saw(&file.entry.file_path, at);
-            }
-        }
+        data.iter().for_each(|file| self.writers.saw(&file.entry.file_path));
         let (writer, writers) = (self.writer.clone(), self.writers.clone());
         let (caretaker, now) = (writers.caretaker_is(&writer), SystemTime::now());
         let merged = |l: &Listed| {
@@ -97,20 +93,23 @@ impl IcebergMaintainer {
         // The listed files are given back only once every group is rewritten or skipped.
         drop(held);
         self.day = run.day.into_inner();
-        let set = match caretaker {
-            true => self.set_ranges(fit, maintenance, cluster_bytes),
-            false => Ok(()),
-        };
+        let set = self.set_ranges(fit, maintenance, cluster_bytes);
         rewritten.and_then(|rewritten| set.map(|()| rewritten))
     }
 
-    /// Brings the table's ranges up to date with the files that maintenance has read (`Day::property`).
+    /// Adds the files that maintenance has read to the table's ranges (`Day::property`). The table is read again right
+    /// before, because another worker may have added its new files to the spreads. What one adds between that read and
+    /// the commit is lost, because a commit cannot require a property to be unchanged.
     fn set_ranges(&mut self, fit: &mut Fit, maintenance: Maintenance, cluster_bytes: u64) -> Result<(), String> {
-        let stored = fit.metadata.properties.get(curve::PROPERTY).map(String::as_str);
-        let Some(ranges) = self
-            .day
-            .property(stored, &fit.order, maintenance == Maintenance::Daily, cluster_bytes)
-        else {
+        let ranges = |day: &Day, fit: &Fit| {
+            let stored = fit.metadata.properties.get(curve::PROPERTY).map(String::as_str);
+            day.property(stored, &fit.order, maintenance == Maintenance::Daily, cluster_bytes)
+        };
+        if ranges(&self.day, fit).is_none() {
+            return Ok(());
+        }
+        *fit = self.read()?;
+        let Some(ranges) = ranges(&self.day, fit) else {
             return Ok(());
         };
         let updates = [Update::SetProperties([(curve::PROPERTY.to_string(), ranges)].into())];
@@ -399,7 +398,7 @@ pub(super) mod tests {
             path: vec![format!("host={host}")],
             values: vec![("host".into(), host.into())],
         };
-        let path = committer.file_path(&partition, &objects::object_id());
+        let path = committer.file_path(&partition, &crate::io::writers::file_id());
         let file = DataFile {
             path: path.clone(),
             partition,
@@ -834,7 +833,7 @@ pub(super) mod tests {
                 path: vec!["host=a".into()],
                 values: vec![("host".into(), "a".into())],
             };
-            let path = committer.file_path(&partition, &objects::object_id());
+            let path = committer.file_path(&partition, &crate::io::writers::file_id());
             let file = DataFile {
                 path: path.clone(),
                 partition,
@@ -1274,11 +1273,50 @@ pub(super) mod tests {
         for (committer, files) in [(&mut one, 3), (&mut other, 2)] {
             assert_eq!(compaction(committer, Maintenance::Daily), Ok(1));
             let live = live_files(committer);
-            let its_name = format!("/{}", committer.writer.name(""));
             let live = data_of(&live, "a");
             assert_eq!(live.len(), files);
-            assert_eq!(live.iter().filter(|file| file.file_path.contains(&its_name)).count(), 1);
+            assert_eq!(
+                live.iter()
+                    .filter(|file| crate::io::writers::tests::named_by(&committer.writer, &file.file_path))
+                    .count(),
+                1
+            );
         }
+    }
+
+    #[test]
+    fn the_days_of_workers_that_read_the_sort_ranges_at_once_are_all_added() {
+        use super::super::super::sort::tests::{declare, field};
+        use crate::io::sort::curve::tests::{day_of_numbers, rows_described};
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let record = st(&[("a", DataType::I64), ("b", DataType::I64)]);
+        let mut committer = committer(&url, &config(&url, &[]), &record, &Arc::new(InMemory::new()));
+        {
+            let mut fake = fake.lock();
+            let table = fake.table.as_mut().unwrap();
+            let columns: Vec<_> = table.schemas[0]
+                .fields
+                .iter()
+                .map(|f| field(f.id, "identity"))
+                .collect();
+            declare(table, 1, columns);
+        }
+        committer.reopen().unwrap();
+        let workers = [(); 3].map(|()| {
+            let mut maintainer = committer.maintainer();
+            maintainer.day = day_of_numbers(&committer.fit.order);
+            let fit = maintainer.read().unwrap();
+            (maintainer, fit)
+        });
+        for (mut maintainer, mut fit) in workers {
+            maintainer.set_ranges(&mut fit, Maintenance::Daily, 1 << 30).unwrap();
+        }
+        let fake = fake.lock();
+        assert_eq!(
+            rows_described(&fake.table.as_ref().unwrap().properties[curve::PROPERTY]),
+            15_000
+        );
     }
 
     #[test]
@@ -1309,11 +1347,11 @@ pub(super) mod tests {
             compaction(&mut committer, Maintenance::Hourly).unwrap();
             let live = live_files(&committer);
             let sorted = data_of(&live, "a").into_iter().filter(|e| e.file_path != first);
-            // After the worker's id, one merge's files have names that are the same up to a dash.
+            // After the worker's id, one merge's files have names that start with the same id.
             let named = sorted.map(|e| {
                 let name = e.file_path.rsplit('/').next().unwrap();
                 let (_, name) = WriterId::split(name).unwrap();
-                name.split_once('-').map_or(name, |(cluster, _)| cluster)
+                &name[..crate::io::writers::FILE_ID_CHARS]
             });
             clusters.push(named.collect::<BTreeSet<_>>().len());
             for file in data_of(&live, "a").iter().filter(|e| e.sort_order_id.is_some()) {
@@ -1697,7 +1735,7 @@ pub(super) mod tests {
                 path: vec!["host=a".into()],
                 values: vec![("host".into(), "a".into())],
             };
-            let path = committer.file_path(&partition, &objects::object_id());
+            let path = committer.file_path(&partition, &crate::io::writers::file_id());
             let file = DataFile {
                 path: path.clone(),
                 partition,

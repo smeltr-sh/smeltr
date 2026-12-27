@@ -104,7 +104,7 @@ impl Lake {
         let (key, bytes) = (
             fit.data_key(&format!(
                 "{}.parquet",
-                self.committer.writer.name(&objects::object_id())
+                self.committer.writer.name(&crate::io::writers::file_id())
             )),
             written(rows),
         );

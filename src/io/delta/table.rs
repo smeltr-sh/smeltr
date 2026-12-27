@@ -204,7 +204,8 @@ fn target(
         stall_after: d.stall_after,
         memory: account.clone(),
     };
-    let log = Log::new(objects, &root.key).named(&d.name);
+    let mut log = Log::new(objects, &root.key).named(&d.name);
+    log.to_shorten = crate::io::table::to_shorten(key(&log, &root));
     let mut committer =
         DeltaCommitter::open(log, root, record, config).map_err(|e| e.prefixed(&format!("delta table {name}")))?;
     // The protocol names no codec and no row group's size; a table names its files' size.
@@ -359,7 +360,7 @@ fn key(log: &Log, root: &Location) -> TableKey {
 struct DeltaCommitter {
     log: Log,
     root: Location,
-    /// This worker's id in the table, which the name of each data file has.
+    /// This worker's id in the table, which the name of each data file has when this worker maintains the table.
     writer: WriterId,
     /// The table as last read or committed.
     snapshot: Snapshot,
@@ -402,7 +403,8 @@ struct DeltaCommitter {
 
 impl Committer for DeltaCommitter {
     fn file_path(&self, partition: &Partition, id: &str) -> String {
-        self.root.key(&relative(partition, &self.writer.name(id)))
+        let id = self.writer.data_name(self.config.changes.maintain_table, id);
+        self.root.key(&relative(partition, &id))
     }
 
     fn commit(&mut self, files: &[DataFile]) -> Result<(), CommitError> {
@@ -1804,7 +1806,8 @@ mod tests {
     use crate::io::delta::log::each_since;
     use crate::io::files::FileRow;
     use crate::io::parquet::{Chunk, Columns};
-    use crate::io::writers::tests::lowest_writer;
+    use crate::io::sort::curve::tests::{day_of_numbers, rows_described};
+    use crate::io::writers::tests::{lowest_writer, named_by, path};
 
     /// 2017-11-16T22:31:08 UTC.
     const SPEC_TIME: i64 = 1_510_871_468_000_000;
@@ -2002,7 +2005,7 @@ mod tests {
                 .collect(),
         };
         DataFile {
-            path: committer.file_path(&partition, &objects::object_id()),
+            path: committer.file_path(&partition, &crate::io::writers::file_id()),
             partition,
             size_bytes: 100,
             record_count: 2,
@@ -3918,6 +3921,17 @@ mod tests {
     }
 
     #[test]
+    fn a_file_has_its_writers_id_only_when_the_destination_maintains_the_table() {
+        let table = Table::new();
+        let mut committer = table.open(&st(&[("a", DataType::Str)]), &[]).unwrap();
+        let file = file(&committer, &[], &[], None);
+        let id = crate::io::writers::file_id();
+        assert!(named_by(&committer.writer, &committer.file_path(&file.partition, &id)));
+        committer.config.changes.maintain_table = false;
+        assert_eq!(committer.file_path(&file.partition, &id), format!("tbl/{id}.parquet"));
+    }
+
+    #[test]
     fn each_worker_merges_its_own_files_and_names_the_merged_file_for_itself() {
         let table = Table::new();
         let open = || table.open(&st(&[("a", DataType::Str)]), &[]).unwrap();
@@ -3938,13 +3952,8 @@ mod tests {
                 files.map(|file| file["path"].as_str().unwrap()).collect()
             };
             assert_eq!((paths("remove").len(), paths("add").len()), (2, 1));
-            let its_name = committer.writer.name("");
-            assert!(
-                [paths("remove"), paths("add")]
-                    .concat()
-                    .iter()
-                    .all(|path| path.starts_with(&its_name))
-            );
+            let paths = [paths("remove"), paths("add")].concat();
+            assert!(paths.iter().all(|path| named_by(&committer.writer, path)));
         }
     }
 
@@ -4013,7 +4022,13 @@ mod tests {
             let open = || table.open(&st(&[("a", DataType::Str)]), &[]).unwrap();
             let (writer, mut caretaker) = (open(), open());
             caretaker.writer = lowest_writer();
-            let mut old = add(&writer, &written(&table, &writer, &["w", "x", "y"]), 0).unwrap();
+            // Its name says that it is years old.
+            let mut old = written(&table, &writer, &["w", "x", "y"]);
+            let path = format!("tbl/{}", path(&writer.writer, std::time::UNIX_EPOCH));
+            let (from, to) = (Path::from(old.path.as_str()), Path::from(path.as_str()));
+            table.runtime.block_on(table.store.inner.copy(&from, &to)).unwrap();
+            old.path = path;
+            let mut old = add(&writer, &old, 0).unwrap();
             old["deletionVector"] = deletion_vector(&table, &[0]);
             let new = add(&caretaker, &written(&table, &caretaker, &["z"]), now_millis()).unwrap();
             table.put(1, &[json!({"add": old}), json!({"add": new})]);
@@ -5952,6 +5967,28 @@ mod tests {
         kept.sort();
         values.sort();
         assert!(kept == values, "every row is kept");
+    }
+
+    #[test]
+    fn the_days_of_workers_that_read_the_sort_ranges_at_once_are_all_added() {
+        let table = Table::new();
+        let record = st(&[("a", DataType::I64), ("b", DataType::I64)]);
+        let mut committer = table.open_as(&record, &sorted_config(&[], &["a", "b"])).unwrap();
+        let order = committer.order.clone();
+        let workers = [(); 3].map(|()| {
+            let mut maintainer = maintainer(&committer);
+            maintainer.day = day_of_numbers(&order);
+            let fit = maintainer.read().unwrap();
+            (maintainer, fit)
+        });
+        for (mut maintainer, mut fit) in workers {
+            maintainer
+                .set_ranges(&mut fit, &order, Maintenance::Daily, 1 << 30)
+                .unwrap();
+        }
+        committer.advance().unwrap();
+        let property = committer.snapshot.metadata.property("smeltr.sortRanges").unwrap();
+        assert_eq!(rows_described(property), 15_000);
     }
 
     #[test]

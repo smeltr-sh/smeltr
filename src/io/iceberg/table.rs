@@ -1038,10 +1038,8 @@ impl Committer for IcebergCommitter {
             Some(Hashed { partitioned: false }) => String::new(),
             _ => partition.path.join("/"),
         };
-        let file = match self.config.changes.maintain_table {
-            true => format!("{}.parquet", self.writer.name(id)),
-            false => format!("{id}.parquet"),
-        };
+        let id = self.writer.data_name(self.config.changes.maintain_table, id);
+        let file = format!("{id}.parquet");
         let key = if folder.is_empty() {
             self.fit.data_key(&file)
         } else {
@@ -2067,7 +2065,7 @@ mod tests {
     use crate::io::iceberg::manifest::Status;
     use crate::io::iceberg::metadata::Literal;
     use crate::io::settings::{AccessKey, Compression};
-    use crate::io::writers::tests::lowest_writer;
+    use crate::io::writers::tests::{lowest_writer, named_by};
 
     /// What goes wrong with the fake catalog's next commit.
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2623,7 +2621,7 @@ mod tests {
             values: values.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect(),
         };
         DataFile {
-            path: committer.file_path(&partition, &objects::object_id()),
+            path: committer.file_path(&partition, &crate::io::writers::file_id()),
             partition,
             size_bytes: 100,
             record_count: rows,
@@ -2791,16 +2789,13 @@ mod tests {
             ]
         );
         assert_eq!(committer.fit.schema, *table.schema().unwrap());
-        assert_eq!(
-            committer.file_path(
-                &file(&committer, &[("host", "a"), ("ts_day", "2026-10-11")], 1).partition,
-                "f"
-            ),
-            format!(
-                "wh/t/data/host=a/ts_day=2026-10-11/{}.parquet",
-                committer.writer.name("f")
-            )
+        let partition = file(&committer, &[("host", "a"), ("ts_day", "2026-10-11")], 1).partition;
+        let path = committer.file_path(&partition, &crate::io::writers::file_id());
+        assert!(
+            path.starts_with("wh/t/data/host=a/ts_day=2026-10-11/") && path.ends_with(".parquet"),
+            "{path}"
         );
+        assert!(named_by(&committer.writer, &path));
     }
 
     #[test]

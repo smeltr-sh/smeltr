@@ -30,13 +30,13 @@ use roaring::RoaringTreemap;
 use tokio_util::bytes::Bytes;
 
 use crate::io::files::{self, PART_BYTES, Upload};
-use crate::io::objects::{self, Objects};
+use crate::io::objects::{Objects, is_hex};
 use crate::io::parquet::{FileWriter, variant_group};
 use crate::io::parquet_variant;
-use crate::io::sort::curve::{Day, Footer, Ranges, Spread};
+use crate::io::sort::curve::{Day, Footer, RANGES_ID_CHARS, Ranges, Spread};
 use crate::io::sort::{SortOrder, Sorter};
 use crate::io::table::{self, Batches, Maintenance};
-use crate::io::writers::WriterId;
+use crate::io::writers::{FILE_ID_CHARS, WriterId, file_id, started};
 use crate::memory_bank::{MemoryAccount, MemoryGrant};
 use crate::resources::SpareThreads;
 use crate::sync;
@@ -78,13 +78,13 @@ fn name_in_cluster(id: &str, at: usize, ranges: Option<&str>) -> String {
 /// The most characters that the name of a file has, without its extension, in a table whose sort order is `order`. On a
 /// curve, it allows for a cluster of up to 10,000 files.
 pub(crate) fn longest_name(order: &SortOrder) -> usize {
-    let in_cluster = "-9999-".len() + 32;
-    WriterId::PREFIX_CHARS + 32 + if order.takes_curve() { in_cluster } else { 0 }
+    let in_cluster = "-9999-".len() + RANGES_ID_CHARS;
+    WriterId::PREFIX_CHARS + FILE_ID_CHARS + if order.takes_curve() { in_cluster } else { 0 }
 }
 
 /// A new name, without its extension or its writer's id, for a file that is a cluster of its own, in `order`.
 pub(crate) fn name_alone(order: Option<&SortOrder>) -> String {
-    let id = objects::object_id();
+    let id = file_id();
     match order.and_then(SortOrder::ranges_id) {
         Some(ranges) => name_in_cluster(&id, 0, Some(ranges)),
         None => id,
@@ -105,13 +105,14 @@ struct Place<'a> {
 fn place_in_cluster(path: &str) -> Option<Place<'_>> {
     let name = path.rsplit('/').next()?.strip_suffix(".parquet")?;
     let name = WriterId::split(name).map_or(name, |(_, rest)| rest);
-    let (cluster, place) = name.split_once('-')?;
+    started(name)?;
+    let (cluster, place) = name.split_at(FILE_ID_CHARS);
+    let place = place.strip_prefix('-')?;
     let (at, ranges) = place
         .split_once('-')
         .map_or((place, None), |(at, ranges)| (at, Some(ranges)));
     let at = at.parse().ok()?;
-    let ids = [Some(cluster), ranges];
-    (ids.into_iter().flatten().all(objects::is_object_id) && name == name_in_cluster(cluster, at, ranges))
+    (ranges.is_none_or(|ranges| is_hex(ranges, RANGES_ID_CHARS)) && name == name_in_cluster(cluster, at, ranges))
         .then_some(Place { cluster, at, ranges })
 }
 
@@ -1021,7 +1022,7 @@ impl Rewrite<'_> {
         let files = RefCell::new(Files::default());
         let mut open: Option<NewFile> = None;
         let mut threads = SpareThreads::default();
-        let cluster = merger.as_ref().map(|_| objects::object_id());
+        let cluster = merger.as_ref().map(|_| file_id());
         let mut write = |batch: RecordBatch| -> Result<(), String> {
             if batch.num_rows() == 0 {
                 return Ok(());
@@ -1559,12 +1560,15 @@ mod tests {
 
     /// The name of the file at place `at` of the cluster numbered `cluster`.
     fn member(cluster: u32, at: usize) -> String {
-        format!("a/{}.parquet", name_in_cluster(&format!("{cluster:032x}"), at, None))
+        format!(
+            "a/{}.parquet",
+            name_in_cluster(&format!("{cluster:08x}-0000-7000-8000-000000000000"), at, None)
+        )
     }
 
     #[test]
     fn only_the_name_a_merge_gives_a_file_places_it_in_a_cluster() {
-        let (id, ranges) = (objects::object_id(), objects::object_id());
+        let (id, ranges) = (file_id(), "0123abcd".to_string());
         let order = SortOrder::default();
         for at in [0, 7, 12] {
             for ranges in [None, Some(ranges.as_str())] {
@@ -1585,16 +1589,13 @@ mod tests {
             // A file that a destination writes, and one name with more to it.
             format!("{id}.parquet"),
             format!("{}.parquet", writer().name(&id)),
-            format!("{id}-0-{id}-0.parquet"),
+            format!("{id}-0-{ranges}-0.parquet"),
+            format!("{id}0-0.parquet"),
             format!("{id}-0-x.parquet"),
             format!("{id}-0.avro"),
             // iceberg-rust's count.
             format!("{id}-00001.parquet"),
             format!("{id}-+1.parquet"),
-            format!(
-                "{}-1.parquet",
-                id.to_uppercase().replace(|c: char| c.is_ascii_digit(), "A")
-            ),
             // Spark's names, in Iceberg and Delta.
             "00000-1-6a2f1c3e-8d4a-4b7e-9f1d-2a5b8c7e4d10-00001.parquet".into(),
             "part-00000-2dd664f9-d2c4-4ffe-878f-c6c70c1fb0cb-c000.snappy.parquet".into(),
@@ -1649,7 +1650,7 @@ mod tests {
         let mut files = Vec::new();
         for (partition, written) in [("yesterday", now - day), ("today", now)] {
             for writer in &workers {
-                let cluster = objects::object_id();
+                let cluster = crate::io::writers::file_id_at(written);
                 files.extend((0..3).map(|at| {
                     let name = writer.name(&name_in_cluster(&cluster, at, None));
                     (partition, 100, written, format!("{partition}/{name}.parquet"))
@@ -1657,9 +1658,8 @@ mod tests {
             }
         }
         let merged = |worker: &WriterId, caretaker: bool| {
-            let its = |(_, _, written, path): &(_, u64, _, String)| {
-                crate::io::writers::merges(worker, caretaker, path, Some(*written), now)
-            };
+            let its =
+                |(_, _, _, path): &(_, u64, _, String)| crate::io::writers::merges(worker, caretaker, path, None, now);
             let its = files.iter().filter(|file| its(file)).cloned();
             let run = sized(100, 10_000);
             let groups = run.rewrites(
@@ -3146,8 +3146,7 @@ mod tests {
     fn only_a_table_on_a_curve_needs_room_for_the_longer_names() {
         let plain = crate::io::sort::tests::in_turn(&["a"]);
         assert_eq!(longest_name(&plain), writer().name(&name_alone(Some(&plain))).len());
-        let ranges = objects::object_id();
-        let in_cluster = name_in_cluster(&objects::object_id(), 9999, Some(&ranges));
+        let in_cluster = name_in_cluster(&file_id(), 9999, Some("0123abcd"));
         let several = crate::io::sort::tests::in_turn(&["a", "b"]);
         assert_eq!(longest_name(&several), writer().name(&in_cluster).len());
     }
@@ -3917,7 +3916,11 @@ mod tests {
                 .collect();
             let values = arrow_array::BinaryArray::from_iter_values(values);
             let file = RecordBatch::try_new(schema.clone(), vec![Arc::new(values)]).unwrap();
-            put(&objects, &format!("t/{}.parquet", objects::object_id()), &file)
+            put(
+                &objects,
+                &format!("t/{}.parquet", crate::io::objects::object_id()),
+                &file,
+            )
         });
         let row_groups = RowGroups {
             bytes: 1 << 30,
@@ -3955,7 +3958,11 @@ mod tests {
         let late = parquet_variant::tests::group_of(&[empty_metadata], &[parquet_variant::tests::timestamp(i64::MAX)]);
         let inputs = [object, late].map(|doc| {
             let file = RecordBatch::try_new(schema.clone(), vec![doc]).unwrap();
-            put(&objects, &format!("t/{}.parquet", objects::object_id()), &file)
+            put(
+                &objects,
+                &format!("t/{}.parquet", crate::io::objects::object_id()),
+                &file,
+            )
         });
         let by = By::Name {
             initial: HashMap::new(),
