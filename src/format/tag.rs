@@ -13,6 +13,7 @@ use crate::core::column::{Column, DataType, StrBuilder, StrRows, VarLen, VarType
 use crate::core::keys::Keys;
 use crate::core::tally::TagCounts;
 use crate::core::variant::{self, Encoded, EncodedBuf, Value};
+use crate::format::row_value::{Read, RowValue};
 use crate::format::typed::Failed;
 use crate::ops::timeparse::{is_epoch_count, reads_as_time};
 use crate::plan::config::TimeSource;
@@ -385,29 +386,29 @@ pub(crate) fn row_tag(col: &Column, row: usize) -> Option<Tag<'_>> {
             let (lo, hi) = (list.offsets[row] as usize, list.offsets[row + 1] as usize);
             Tag::Array((lo..hi).map(|i| row_tag(list.child, i)).collect())
         }
-        DataType::Struct(fields, _) => {
-            let mut object = Vec::new();
-            for (name, _) in &fields {
-                if let Some(value) = col.field(name).and_then(|f| row_tag(f, row)) {
-                    object.push((Cow::Owned(name.to_string()), value));
-                }
-            }
-            // The unclaimed fields follow the declared ones; a key a field holds is the field's.
-            if let Some(Tag::Object(unclaimed_fields)) = col.unclaimed_fields().and_then(|u| row_tag(u, row)) {
-                lay_beneath(&mut object, unclaimed_fields);
-            }
-            if object.is_empty() {
-                return None;
-            }
-            Tag::Object(object)
-        }
+        DataType::Struct(..) => return struct_tag(col, row, |_| true),
     })
 }
 
-/// `unclaimed_fields` laid beneath `object`'s keys: a key `object` holds is its own, and the rest follow it.
-fn lay_beneath<'d>(object: &mut Fields<'d>, unclaimed_fields: Fields<'d>) {
-    let keys: Keys<_, _> = object.drain(..).chain(unclaimed_fields).collect();
-    object.extend(keys);
+/// Row `row` of `col`, a struct, as an object of the keys `keep` takes, or the value of its
+/// unclaimed fields where they are no object and nothing lies over them. `None` where there is neither.
+fn struct_tag(col: &Column, row: usize, keep: impl Fn(&str) -> bool) -> Option<Tag<'_>> {
+    let Read::Object(members) = (RowValue::Cell { col, row }).read() else {
+        return row_tag(col.unclaimed_fields()?, row).filter(|own| !matches!(own, Tag::Object(_)));
+    };
+    let object: Fields<'_> = (members.into_iter().filter(|(key, _)| keep(key)))
+        .filter_map(|(key, member)| Some((key, member_tag(member)?)))
+        .collect();
+    (!object.is_empty()).then_some(Tag::Object(object))
+}
+
+/// A value read from a column, as a tag. `None` for a null.
+pub(crate) fn member_tag(member: RowValue<'_>) -> Option<Tag<'_>> {
+    match member {
+        RowValue::Cell { col, row } => row_tag(col, row),
+        RowValue::Variant(v) => decode(v),
+        RowValue::Object { .. } | RowValue::Scalar(_) => unreachable!("a column's members are cells and variants"),
+    }
 }
 
 /// The keys of `col`, a struct, that `names` does not name, its own unclaimed fields among them: a variant object per
@@ -418,7 +419,6 @@ pub(crate) fn unclaimed_fields_beyond(col: &Column, names: &[(String, DataType)]
         return none;
     };
     let named = |k: &str| names.iter().any(|(m, _)| m == k);
-    let left: Vec<&String> = fields.iter().map(|(n, _)| n).filter(|n| !named(n)).collect();
     let unclaimed = col.unclaimed_fields();
     let names_unclaimed = unclaimed.is_some_and(|u| {
         u.variant().is_ok_and(|v| {
@@ -426,23 +426,11 @@ pub(crate) fn unclaimed_fields_beyond(col: &Column, names: &[(String, DataType)]
                 .any(|r| v.validity.is_valid(r) && names.iter().any(|(n, _)| variant::member(v.get(r), n).is_some()))
         })
     });
-    if left.is_empty() && !names_unclaimed {
+    if fields.iter().all(|(n, _)| named(n)) && !names_unclaimed {
         return unclaimed.map_or(none, |u| u.deep_copy(pool));
     }
     let values: Vec<Option<Tag<'_>>> = (0..col.len())
-        .map(|row| {
-            let mut object = Vec::new();
-            for name in &left {
-                if let Some(value) = col.field(name).and_then(|f| row_tag(f, row)) {
-                    object.push((Cow::Owned(name.to_string()), value));
-                }
-            }
-            if let Some(Tag::Object(mut unclaimed_fields)) = unclaimed.and_then(|u| row_tag(u, row)) {
-                unclaimed_fields.retain(|(k, _)| !named(k));
-                lay_beneath(&mut object, unclaimed_fields);
-            }
-            (!object.is_empty()).then_some(Tag::Object(object))
-        })
+        .map(|row| struct_tag(col, row, |key| !named(key)))
         .collect();
     match values.iter().any(Option::is_some) {
         true => encode_column(&values, pool),
