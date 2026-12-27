@@ -116,8 +116,8 @@ what happened to it; the pushed rollup is what remains.
 ## What changes in the existing documents
 
 - The design doc's Observability durability posture is stated per source
-  rather than per section: at-least-once for logs, a dropped bucket for
-  metrics.
+  rather than per section: at-least-once for logs, and for metrics the
+  loss of counts not yet delivered when their process ends.
 - `review-control-plane.md`'s "the leader owns all new state" carries a
   named exception for worker-internal logs.
 - "One retention problem rather than two" is replaced.

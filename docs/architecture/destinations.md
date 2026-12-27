@@ -2,52 +2,110 @@
 
 A system of the [design document](../smeltr-design.md).
 
-A destination sends the delivery units it is handed
-([runtime stages](runtime-stages.md#destination)). A destination also looks
-after each Delta table it writes, and each Iceberg table it maintains. One
-worker of its group is assigned to the table. It writes a Delta table's
-checkpoints, and where the destination maintains the table, it also keeps the
-files few and the rows in the table's sort order. An Elasticsearch destination
-can create the data streams it writes to.
+A destination sends the delivery units it is handed ([runtime
+stages](runtime-stages.md#destination)). A destination also does table
+maintenance on each Delta table it writes and each Iceberg table it maintains.
+Every worker that writes the table takes part. One of them writes each
+checkpoint of a Delta table. Where the destination maintains the table, each
+maintainer compacts the files it wrote, in the table's sort order. One
+maintainer, the caretaker, also compacts the files at least a day old and
+removes orphan files. An Elasticsearch destination can create the data streams
+it writes to.
 
 ```mermaid
 flowchart LR
-  W[every worker writing the table] -->|lists it on its heartbeat| L[leader]
-  L -->|assigns the table to one of them| A[assigned worker]
-  A --> M["every minute: checkpoint, compacted commits, version checksums"]
-  A --> H["every hour: snapshots or log, small files, sorted file clusters"]
-  A --> D["once a day: orphan files, sidecars, deleted rows, the table's ranges"]
+  W[every worker writing the table] -->|its tenth commit| M["within a minute: checkpoint, compacted commits, version checksums; log cleanup where it maintains the table"]
+  W --> H["every hour: Iceberg snapshots, its small files, its sorted file clusters"]
+  W --> D["once a day: its files with deleted rows, the table's ranges"]
+  W -->|the lowest writer id| C[caretaker]
+  C --> O["every hour: files at least a day old"]
+  C --> P["once a day: orphan files"]
 ```
 
 ## Table maintenance
 
-Every Delta table, and every table a destination maintains, is assigned to one
-worker of its group ([control plane](control-plane.md#assignments)), and only
-the assigned worker maintains it. Maintenance has its own thread and its own
-[memory account](runtime-stages.md#queues-are-the-memory-budget):
+The workers that write a Delta or Iceberg table maintain it. They never talk to
+each other about it, and the leader has no part in it. What a worker does
+follows from the table:
 
-- Every minute, it writes a Delta table's checkpoint if one is due.
-  `delta.checkpointInterval` sets the number of commits between checkpoints. It
-  does this even when the destination does not maintain the table.
-- In the same run, it writes one compacted commit for each group of commits in
-  a row after the checkpoint, so the table is read from fewer files. It does
-  this even when the destination does not maintain the table.
-- In the same run, it writes a version checksum file for the checkpoint's version
-  and for each commit after it, up to a commit whose file changes it cannot count,
-  so a reader can check the table's totals against the log. It does this even when
-  the destination does not maintain the table.
-- Every hour, it expires an Iceberg table's snapshots or cleans a Delta table's
-  log, and rewrites a partition's small files once they add up to the table's
-  target file size. With them it merges the partition's sorted file clusters that
-  are not full.
-- Once a day, it also removes the table's orphan files, and rewrites any
-  partition's small files once there are two.
-- Once a day, it also removes a Delta table's sidecars that no checkpoint
-  references.
+- **Its own files.** When the destination maintains the table, a worker puts its
+  writer id in the name of each data file it writes. It compacts the files that
+  have its own id.
+- **A tenth commit.** A commit that takes a multiple of ten makes its worker
+  shorten the Delta table's log. Only one commit can take each version, so only
+  one worker does this for it.
+- **The lowest writer id.** The worker with the lowest id among the table's
+  recent files is the table's caretaker, which does what one worker must do for
+  the whole table.
+
+```mermaid
+flowchart LR
+  A["worker 1a…"] -->|"1a…-*.parquet"| T[("table")]
+  B["worker 7c…"] -->|"7c…-*.parquet"| T
+  T -->|"files with 1a…"| A
+  T -->|"files with 7c…"| B
+  T -->|"lowest id: files a day old,<br/>orphan files"| A
+```
+
+A data file's name starts `<writer id>-<file id>`. The file id is a UUIDv7,
+which records when the worker started the file. When the destination does not
+maintain the table, the name starts with the file id.
+
+A writer id is made from the worker's id, the destination and the table's
+location. So a worker keeps its id through a restart, and has a different one in
+each table, which spreads the caretakers over the workers. A worker that starts
+with an empty state directory gets new ids.
+
+A file is recent when it was started less than two hours before the table's
+newest file. The names of the files say when each was started. A file dated
+later than now is not counted, because the clock that named it was wrong. When
+the caretaker stops writing, the next lowest id takes its place. It does so once
+a file is started two hours after the caretaker's last one. Until a worker has
+read the files, it may take itself for the caretaker when it is not. Two workers
+may then merge the same files, and the later commit is dropped. No row is lost.
+A Delta table's files are read from its checkpoint, so a new lowest id is not
+seen until the table's next checkpoint. Until the table has a checkpoint, every
+worker is a caretaker.
+
+Maintenance has its own thread and its own [memory
+account](runtime-stages.md#queues-are-the-memory-budget). It runs while the
+worker has the table open:
+
+- Within a minute of a commit that takes a multiple of ten, the worker shortens
+  the Delta table's log. It does this even when the destination does not
+  maintain the table:
+  - It writes a checkpoint when its commit took a multiple of
+    `delta.checkpointInterval`, the number of commits between checkpoints. Such
+    a commit counts as a tenth commit does.
+  - It writes one compacted commit for each ten commits in a row after the
+    checkpoint, so the table is read from fewer files.
+  - It writes a version checksum file for the checkpoint's version and for each
+    commit after it, up to a commit whose file changes it cannot count, so a
+    reader can check the table's totals against the log.
+- After it writes a checkpoint, a worker whose destination maintains the table
+  cleans the log. It also removes the sidecars that no checkpoint references.
+- Every hour, it expires an Iceberg table's snapshots.
+- Every hour, it rewrites its own small files of a partition once they add up to
+  the table's target file size. With them it merges its sorted file clusters
+  there that are not full. The caretaker also takes every other file that is at
+  least a day old. A file's age comes from its name. The age of a file without a
+  writer id comes from the table. In Iceberg, such a file counts as old once the
+  snapshot that added it has expired. So the clusters that several workers left
+  in a partition are merged with each other after a day, and so are files that
+  another tool wrote.
+- Once a day, it also rewrites a partition's small files once there are two.
+- Once a day, the caretaker also removes the table's orphan files.
 - Once a day, it also rewrites any file, whatever its size, with more than 5% of
   its rows deleted. Until then, each query reads the deleted rows and leaves
-  them out. In Iceberg, only deletes that name one data file count, because the
-  count comes from the table's metadata.
+  them out. The file's own writer does this, or the caretaker once that writer
+  has no recent file. In Iceberg, only deletes that name one data file count,
+  because the count comes from the table's metadata.
+
+If a worker stops before it shortens the log, or another tool makes the tenth
+commit, the worker that makes the next tenth commit shortens it. A checkpoint
+that was not written waits for the next multiple of `delta.checkpointInterval`.
+Several workers can each expire snapshots in the same hour, and each commits
+only when it finds some to expire.
 
 ### How long an Iceberg table keeps its snapshots
 
@@ -99,8 +157,8 @@ columns can skip files:
 
 ```mermaid
 flowchart LR
-  W["workers write files, each<br/>with its rows' spread"] -->|"compaction adds up<br/>the new files"| D["the day's spread"]
-  D -->|"once a day"| P["the table's spread<br/>and ranges"]
+  W["workers write files, each<br/>with its rows' spread"] -->|"compaction adds up<br/>the new files"| D["each maintainer's<br/>spread of the day"]
+  D -->|"once a day, from the first worker<br/>and from those that differ"| P["the table's spreads<br/>and ranges"]
   P -->|"every writer<br/>uses the ranges"| W
   W -->|"merges of files<br/>on the same ranges"| C["sorted file clusters"]
   P -.->|"new ranges strand clusters<br/>that are not full"| O["clusters on<br/>earlier ranges"]
@@ -116,30 +174,46 @@ flowchart LR
 - A column's spread is a KLL sketch of its values. A column with many values in
   a file is sampled. Its values are divided into groups of equal size. The
   sketch takes one value from each group, picked at random, and counts it for
-  the whole group. Each file's footer has the sketch of each sort column, up to
-  about 20 KB each for numbers and short text, and the ranges that sorted the
-  file. A merge adds up the sketches of the files it reads instead of looking at
-  every row again, so its sketches still count rows that have been deleted. Each
-  file it writes has a share of the sum.
-- The table property `smeltr.sortRanges` has the table's ranges and the spread
-  of its newest data, as much as fills one sorted file cluster. Each save
-  replaces the whole property, so it does not grow. Every version checksum file
-  of a Delta table, and every metadata file of an Iceberg table, repeats it.
-  Every writer reads the ranges from it, so files from different writers can be
-  merged. Ranges made for another sort order are ignored.
+  the whole group. Each file's footer has the sketch of each sort column, and
+  the ranges that sorted the file. A sketch is up to about 8 KB for numbers and
+  28 KB for short text. A merge adds up the sketches of the files it reads
+  instead of looking at every row again, so its sketches still count rows that
+  have been deleted. Each file it writes has a share of the sum.
+- The table property `smeltr.sortRanges` has the table's ranges and one spread
+  for each of the last five days on which files were added to it. The first
+  worker of a day adds the files it has read to that day's spread. A later
+  worker adds its files only when they are spread differently from it: when, in
+  any sort column, more than a ninth of their rows lie at other values.
+- Workers that write similar values change the property once a day. Workers that
+  write different values each change it, so the ranges fit all their values.
+  Values that are always new, such as times, differ between workers whose daily
+  runs are hours apart, because each run adds the files written since the last
+  run. A day counts for as many rows as were added to it, which can be fewer
+  than the table got that day. A table that gets little data a day has ranges
+  made from little data. When its values keep changing, it gets new ranges
+  often.
+- Each change to the property changes the table's metadata. On a Delta table,
+  that can make another engine's
+  [concurrent write fail](https://docs.delta.io/concurrency-control/#metadatachangedexception).
+- The property is less than 40 KB for each number column and 150 KB for each
+  column of short text. Every version checksum file of a Delta table, and every
+  metadata file of an Iceberg table, repeats it.
+- Every writer reads the ranges from the property, so files from different
+  writers can be merged. Ranges made for another sort order are ignored.
 - A file on the curve is not in the table's declared order, so it is not marked
   as sorted. Its name gives the id of its ranges instead.
 - Until a table has ranges, its files are sorted by each column in turn.
 
 Two rules keep the ranges fitting the data:
 
-1. **Once a day, compaction checks the table's ranges.** It adds the spread of
-   the day's new files to the table's spread, weighted by bytes, so older data
-   counts for less each day. The table gets new ranges when one range of any
-   sort column has more than a ninth of the rows, not counting the range's
-   commonest value. That value does not count because no new ranges could divide
-   it. New ranges have about a thirty-second of the rows each. When one value has
-   eight ninths of the rows or more, a change among the others is not noticed.
+1. **Once a day, each maintainer compares its new files with that day's spread.
+   When it adds them, it checks the ranges.** It checks them against the five
+   days' spreads together, in which every row counts the same. The table gets
+   new ranges when one range of any sort column has more than a ninth of the
+   rows, not counting the range's commonest value. That value does not count
+   because no new ranges could divide it. New ranges have about a thirty-second
+   of the rows each. When one value has eight ninths of the rows or more, a
+   change among the others is not noticed.
 2. **Clusters on earlier ranges are brought together once they add up to the
    sorted file cluster size.** Files on the same ranges are always merged with
    each other, whether or not the table still uses those ranges. When a
@@ -151,9 +225,10 @@ Two rules keep the ranges fitting the data:
    partition that stops growing before they add up to that size, those clusters
    stay apart.
 
-The day's spread is in the memory of the worker that maintains the table. Saving
-the property changes the table's metadata, so another engine's write to a Delta
-table at that moment can fail and need a retry.
+A worker keeps its spread of the day in memory. When several workers add to a
+Delta table's spreads at the same moment, each addition is kept. In an Iceberg
+table, a commit can replace what another worker added a moment before, so that
+worker's day is lost.
 
 Small files on earlier ranges that are too few to make one file are sorted again
 with the partition's other small files.
@@ -233,14 +308,15 @@ and has room for fewer than 10, the run logs a warning that says how much memory
 
 ### What a file's name says
 
-A file's name says which cluster it is in: `<cluster id>-<place>.parquet`, on
-both formats. The name counts only in a file marked as in the table's order. Any
-other file is a cluster of its own, so files written by another tool or an
-earlier release are merged into clusters too. A file on the curve is named
-`<cluster id>-<place>-<ranges id>.parquet`, and can be merged with files whose
-names give the same ranges. If a name is wrong, every row is kept, but the rows
-can come out of order. Then the new files are not marked as sorted, or are
-copied to names without a ranges id.
+A file's name says which cluster it is in, on both formats:
+`<writer id>-<file id>-<place>.parquet`. The files of a cluster share one file
+id, and their places count up from 0. The name counts only in a file marked as
+in the table's order. Any other file is a cluster of its own, so files written
+by another tool or an earlier release are merged into clusters too. A file on
+the curve is named `<writer id>-<file id>-<place>-<ranges id>.parquet`, and can
+be merged with files whose names give the same ranges. If a name is wrong, every
+row is kept, but the rows can come out of order. Then the new files are not
+marked as sorted, or are copied to names without a ranges id.
 
 ### Files that are not in the sort order
 
@@ -314,6 +390,5 @@ cluster after the destination that made it is gone.
 
 ## Seams
 
-The [control plane](control-plane.md) assigns each table to the worker that
-maintains it. The [runtime stages](runtime-stages.md) give table maintenance a
-memory account of its own.
+The [runtime stages](runtime-stages.md) give table maintenance a memory account
+of its own.

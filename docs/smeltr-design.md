@@ -84,7 +84,7 @@ flowchart LR
   observability -- the heartbeat --> control
   security[Security] -- what a bundle may hold --> config
   security -- tokens, roots, credentials --> control
-  control -- which worker maintains a table --> destinations[Destinations]
+  runtime -- delivery units --> destinations[Destinations]
   control -- the invitation --> captures[Captures]
   observability -- what each source and sender read --> normal[Normal detection]
   normal -- below-normal warnings --> control
