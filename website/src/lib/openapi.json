@@ -35366,7 +35366,7 @@
     },
     "/api/areas/{area}/sources/{id}/mark": {
       "post": {
-        "description": "The area is the source's worker group. For `sinceMillis`, send the warning's `fromMillis` from `GET /api/areas/{area}/sources/{id}/past`. The source's normal range is learned from the time of a warning marked `normal`, and not from the time of one marked `outage`. Either mark makes the warning informational and replaces an earlier mark. If no warning of the past year began at that time, the answer is 404.",
+        "description": "The area is the source's worker group. For `sinceMillis`, send the warning's `fromMillis` from `GET /api/areas/{area}/sources/{id}/past`. The source's normal range is learned from the time of a warning marked `normal`, and not from the time of one marked `outage`. Either mark makes the warning informational and replaces an earlier mark.",
         "parameters": [
           {
             "in": "path",
@@ -35449,7 +35449,7 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_areas__area__sources__id__mark",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The source is not deployed in this worker group. Check the area and the ID, or deploy the source first.\n\nNo warning of the past year began at `sinceMillis`. Look it up in `GET /api/areas/{area}/sources/{id}/past`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_areas__area__sources__id__mark",
@@ -35692,7 +35692,7 @@
           },
           "404": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources__id__preset",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The source is not deployed in this worker group. Check the area and the ID, or deploy the source first."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources__id__preset",
@@ -35786,7 +35786,7 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_areas__area__sources__id__reset-history",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The source is not deployed in this worker group. Check the area and the ID, or deploy the source first."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_areas__area__sources__id__reset-history"
@@ -36150,7 +36150,7 @@
           },
           "404": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources__id__senders_fields",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The source is not deployed in this worker group. Check the area and the ID, or deploy the source first."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources__id__senders_fields",
@@ -36276,7 +36276,7 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_areas__area__sources__id__senders_mark",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "The source is not deployed in this worker group. Check the area and the ID, or deploy the source first.\n\nNo warning of this sender in the past year began at `sinceMillis`. Look it up in `GET /api/areas/{area}/sources/{id}/senders/past`."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_areas__area__sources__id__senders_mark",
@@ -39542,7 +39542,7 @@
     },
     "/api/branches/{name}/overwrite": {
       "post": {
-        "description": "This discards the commits that only the remote's branch has. Use it if `push.state` of the branch in `GET /api/branches` is `refused`. Send the branch's `head` as `tip` and its `push.hostTip` as `hostTip`. Omit `hostTip` if `push.hostTip` is omitted. If either branch has moved since, the request is refused with 409. Read `GET /api/branches` again before you retry.",
+        "description": "This discards the commits that only the remote's branch has. Use it if `push.state` of the branch in `GET /api/branches` is `refused`. Send the branch's `head` as `tip` and its `push.hostTip` as `hostTip`. Omit `hostTip` if `push.hostTip` is omitted.",
         "parameters": [
           {
             "in": "path",
@@ -39618,7 +39618,7 @@
           },
           "409": {
             "$ref": "#/components/responses/POST_api_branches__name__overwrite",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The leader follows no Git remote. Set one with `PUT /api/settings/git-remote`.\n\nThe branch is not on the leader, or it has moved on the leader or on the remote since you read it. Read `GET /api/branches` again before you retry."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_branches__name__overwrite",
@@ -45708,7 +45708,7 @@
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_settings_alerts_channels",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The leader's encryption key is missing or does not match. Check it with `GET /api/settings/encryption-key`."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_settings_alerts_channels",
@@ -45839,7 +45839,7 @@
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_settings_alerts_mail",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The leader's encryption key is missing or does not match. Check it with `GET /api/settings/encryption-key`."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_settings_alerts_mail",
@@ -46336,7 +46336,7 @@
           },
           "409": {
             "$ref": "#/components/responses/PUT_api_settings_git-remote",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The leader's encryption key is missing or does not match. Check it with `GET /api/settings/encryption-key`."
           },
           "413": {
             "$ref": "#/components/responses/PUT_api_settings_git-remote",
@@ -46371,7 +46371,7 @@
     },
     "/api/settings/git-remote/sync": {
       "post": {
-        "description": "The answer comes when the sync has ended. If the sync failed, `sync.failure` says why. If no remote is set, the request is refused with 409.",
+        "description": "The answer comes when the sync has ended. If the sync failed, `sync.failure` says why.",
         "parameters": [],
         "responses": {
           "200": {
@@ -46417,7 +46417,7 @@
           },
           "409": {
             "$ref": "#/components/responses/POST_api_settings_git-remote_sync",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The leader follows no Git remote. Set one with `PUT /api/settings/git-remote`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_settings_git-remote_sync"
@@ -48803,7 +48803,7 @@
     },
     "/api/settings/updates/check": {
       "post": {
-        "description": "The answer comes when the check has ended, even if it failed. Then read `releaseCheck` in `GET /api/system`. If it has a `failure`, the check failed. Otherwise, `newerRelease` is there if a newer release is published. The request is refused with 409 if the daily check is off, if the leader's build is not a release, or if the check takes too long.",
+        "description": "The answer comes when the check has ended, even if it failed. Then read `releaseCheck` in `GET /api/system`. If it has a `failure`, the check failed. Otherwise, `newerRelease` is there if a newer release is published.",
         "parameters": [],
         "responses": {
           "200": {
@@ -48849,7 +48849,7 @@
           },
           "409": {
             "$ref": "#/components/responses/POST_api_settings_updates_check",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The daily check is off. Turn it on with `PUT /api/settings/updates`.\n\nThe leader's build is not a release, so it never checks for one.\n\nThe check took too long. Try again later."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_settings_updates_check"
@@ -48918,7 +48918,7 @@
           },
           "422": {
             "$ref": "#/components/responses/GET_api_settings_workers",
-            "description": "The leader does not accept a value in the request. `errors` says which."
+            "description": "The stored time could not be read, or is not between 60 and 2,592,000 seconds. Set another with `PUT /api/settings/workers`."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_settings_workers"
@@ -50052,11 +50052,11 @@
           },
           "404": {
             "$ref": "#/components/responses/DELETE_api_workers__worker_id_",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no worker with this ID. Look it up in `GET /api/workers`."
           },
           "409": {
             "$ref": "#/components/responses/DELETE_api_workers__worker_id_",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The worker is online. Shut it down or revoke it first."
           },
           "default": {
             "$ref": "#/components/responses/DELETE_api_workers__worker_id_"
@@ -50130,11 +50130,11 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_workers__worker_id__restart",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no worker with this ID. Look it up in `GET /api/workers`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_workers__worker_id__restart",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The worker is not online. Check `GET /api/workers`.\n\nThe worker is revoked, so it cannot take a request from the leader. Stop it where it runs. To replace it, enroll a new worker."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_workers__worker_id__restart"
@@ -50208,7 +50208,7 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_workers__worker_id__revoke",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no worker with this ID. Look it up in `GET /api/workers`."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_workers__worker_id__revoke"
@@ -50282,11 +50282,11 @@
           },
           "404": {
             "$ref": "#/components/responses/POST_api_workers__worker_id__shutdown",
-            "description": "Something that the request names does not exist. Check its name or ID."
+            "description": "There is no worker with this ID. Look it up in `GET /api/workers`."
           },
           "409": {
             "$ref": "#/components/responses/POST_api_workers__worker_id__shutdown",
-            "description": "The request does not fit the current state of what it changes. Read that state before you retry."
+            "description": "The worker is not online. Check `GET /api/workers`.\n\nThe worker is revoked, so it cannot take a request from the leader. Stop it where it runs. To replace it, enroll a new worker.\n\nThe worker runs inside the leader. It stops when the leader stops."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_workers__worker_id__shutdown"

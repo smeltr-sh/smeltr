@@ -1,6 +1,6 @@
 //! Whether a newer release is out, and whether the leader checks for one.
 
-use crate::leader::api::route_list::{CONFLICT, Methods, Routes, refusing};
+use crate::leader::api::route_list::{Methods, Routes, refusing};
 use crate::leader::envelope::{Envelope, Refusal, Settings};
 use crate::leader::store::{Actor, StoredSettings};
 use crate::leader::updates::{Checking, TIMEOUT, checking};
@@ -33,10 +33,12 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "Check for a new release now",
                 "The answer comes when the check has ended, even if it failed. Then read \
                  `releaseCheck` in `GET /api/system`. If it has a `failure`, the check \
-                 failed. Otherwise, `newerRelease` is there if a newer release is published. \
-                 The request is refused with 409 if the daily check is off, if the leader's \
-                 build is not a release, or if the check takes too long.",
-                refusing!(post_check, 409 => CONFLICT),
+                 failed. Otherwise, `newerRelease` is there if a newer release is published.",
+                refusing! { post_check,
+                    409 => "The daily check is off. Turn it on with `PUT /api/settings/updates`.",
+                    409 => "The leader's build is not a release, so it never checks for one.",
+                    409 => "The check took too long. Try again later.",
+                },
             ),
         )
 }

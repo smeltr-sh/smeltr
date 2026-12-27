@@ -21,6 +21,7 @@ use crate::format::{cef_scan, csv_scan, kv_scan, xml_scan};
 use crate::heartbeat::STREAM_FIELDS_PER_PARSER;
 use crate::io::RecordObject;
 use crate::plan::config::{GrokConfig, KvConfig};
+use crate::plan::tree::spell_quoted;
 
 /// The delimiters a CSV record is tried on, in the order a tie between them is settled.
 const CSV_DELIMITERS: [u8; 4] = *b",\t;|";
@@ -354,12 +355,11 @@ pub fn propose(records: &[RecordObject], filed: Option<&[serde_json::Value]>) ->
             };
             let mut steps = Vec::new();
             if header.is_some() {
-                let line = serde_json::to_string(texts[0]).expect("a string serializes");
                 steps.push(StepDto::Drop {
                     id: "drop-header".to_string(),
                     filter: None,
                     disabled: false,
-                    condition: format!("_raw == {line}"),
+                    condition: format!("_raw == {}", spell_quoted(texts[0])),
                 });
             }
             steps.push(parser(kind, declared));
@@ -402,8 +402,7 @@ fn stream_condition<'a>(filed: impl IntoIterator<Item = Option<&'a serde_json::V
         if first.is_empty() || !values.all(|v| v == Some(first)) {
             return None;
         }
-        let literal = serde_json::to_string(first).expect("a string serializes");
-        Some(format!("__source.{field} == {literal}"))
+        Some(format!("__source.{field} == {}", spell_quoted(first)))
     })
 }
 
