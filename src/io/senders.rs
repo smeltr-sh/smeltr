@@ -188,7 +188,7 @@ struct SenderVerifier {
 
 impl SenderVerifier {
     /// Whether the receiver names `der` itself. `Err` when it does and `now` is outside its dates.
-    fn names(&self, der: &CertificateDer<'_>, now: UnixTime) -> Result<bool, Error> {
+    fn is_named(&self, der: &CertificateDer<'_>, now: UnixTime) -> Result<bool, Error> {
         if !self.senders.fingerprints.iter().any(|f| f.is_of(der)) {
             return Ok(false);
         }
@@ -222,7 +222,7 @@ impl ClientCertVerifier for SenderVerifier {
         intermediates: &[CertificateDer<'_>],
         now: UnixTime,
     ) -> Result<ClientCertVerified, Error> {
-        if !self.names(end_entity, now)? {
+        if !self.is_named(end_entity, now)? {
             let chained = self.chained.as_ref().ok_or_else(refused)?;
             chained.verify_client_cert(end_entity, intermediates, now)?;
         }
