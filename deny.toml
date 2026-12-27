@@ -90,5 +90,5 @@ deny = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# One exception, pinned to a commit in Cargo.toml: rdkafka-sys with one build.rs change, until a release has it.
+# One exception, pinned to a commit in Cargo.toml, which says what the fork changes.
 allow-git = ["https://github.com/smeltr-sh/rust-rdkafka"]

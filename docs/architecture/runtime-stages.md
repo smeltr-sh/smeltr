@@ -240,14 +240,21 @@ specifies it, with a batch for a packet and for the send quantum.
 - A service can also delay requests without refusing any, as a Kafka broker
   does to a producer over its quota. The destination tells egress when the last
   delay its service reported ends. The model takes the round trip of a batch
-  sent before then only if it is shorter than the least it knows.
+  sent before then only if it knows none yet, or if this one is shorter than
+  the least it knows.
   - A quota delay does not shorten when the queue drains, so a window sized by
     it would grow to the destination's limit. The delay only lengthens a round
     trip, so a shorter one is still the path's.
-  - One broker's delay counts for the whole destination, because a batch whose
-    records have keys goes to many brokers and waits for the slowest.
+  - A model that knows no round trip takes one, because the window cannot grow
+    to fit the path without it. If a delay lengthened it, the first shorter
+    round trip replaces it.
+  - One broker's delay counts for the whole destination, because one window
+    covers all its brokers and the model does not know which broker a batch
+    goes to.
   - If the path gets longer while the service delays requests, the model keeps
-    the shorter round trip until the delays end or pause.
+    the shorter round trip until it expires at a moment when no delay counts. It
+    expires 10 seconds after the model last took it or probed for it, so delays
+    that come regularly can keep it for as long as they last.
   - The draft takes a round trip from every batch whose timing is unambiguous,
     so this departs from it. In every other way the model reads such a batch
     like any other.

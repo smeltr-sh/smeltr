@@ -36,11 +36,12 @@
 //! - The destination's share of the worker's memory pool, or the buffer it states, bounds what it may hold as a
 //!   receiver's window does: the sender holds to the lesser of it and cwnd, and a link the share holds back reads as
 //!   the bottleneck, not as a source with nothing to send (the draft's receiver flow control limits).
-//! - A batch sent before a reported quota delay ends gives a round trip sample only if that is shorter than min_rtt;
-//!   otherwise the draft's RS.rtt is absent for it. The draft samples the round trip on every acknowledgment whose
-//!   timing is unambiguous, and leaves min_rtt to ProbeRTT, which drains the queue. A quota delay does not drain with
-//!   the queue, so its sample would stay in min_rtt, and the window would grow by it. The delay only lengthens a round
-//!   trip, so a shorter one is still the path's.
+//! - A batch sent before a reported quota delay ends gives a round trip sample only if there is no min_rtt yet, or if
+//!   that is shorter than min_rtt; otherwise the draft's RS.rtt is absent for it. The draft samples the round trip on
+//!   every acknowledgment whose timing is unambiguous, and leaves min_rtt to ProbeRTT, which drains the queue. A quota
+//!   delay does not drain with the queue, so its sample would stay in min_rtt, and the window would grow by it. The
+//!   delay only lengthens a round trip, so a shorter one is still the path's. With no min_rtt the window would stay
+//!   near its initial size.
 //! - The initial window is ten batches, within the share.
 //! - A ProbeBW cycle that runs [`MAX_BW_CYCLE_TIMER`] without ending ends the max_bw filter's slot all the same. The
 //!   draft counts the filter's window in cycles and a cycle mostly in round trips, and leaves a fall in capacity to
@@ -485,7 +486,7 @@ impl Pacing {
         self.first_send_time = p.send_time;
         let held_back = self.held_back_until.is_some_and(|until| p.send_time <= until);
         let rtt = Some(now.saturating_duration_since(p.send_time))
-            .filter(|rtt| !held_back || self.min_rtt.is_some_and(|min| *rtt < min));
+            .filter(|rtt| !held_back || self.min_rtt.is_none_or(|min| *rtt < min));
         self.lifetime_min_rtt = self.lifetime_min_rtt.into_iter().chain(rtt).min();
         if self.app_limited != 0 && self.delivered > self.app_limited {
             self.app_limited = 0;
@@ -1212,7 +1213,7 @@ mod tests {
     /// thread that polls sees it. The source has a batch whenever asked, or offers `offered` bytes a second. A
     /// destination with a `limit` asks to be sent less for each batch sent while more than that was out. A service with
     /// a `quota` takes that many bytes at once in each stretch of that length, and delays the rest until the next. If
-    /// it `reports_delays`, the model is told as a Kafka destination tells it.
+    /// it `reports_delays`, the model is told of each as a Kafka destination tells it.
     #[derive(Clone, Copy)]
     struct Path {
         capacity: f64,
@@ -1224,8 +1225,8 @@ mod tests {
         reports_delays: bool,
     }
 
-    /// How often a Kafka destination hears of its brokers' quota delays.
-    const REPORT_INTERVAL: Duration = Duration::from_secs(2);
+    /// The least time a Kafka destination counts a quota delay for.
+    const LEAST_DELAY: Duration = Duration::from_secs(2);
 
     impl Path {
         fn new(capacity: f64, rtt: Duration) -> Path {
@@ -1249,9 +1250,8 @@ mod tests {
         link_free: Instant,
         /// When the quota's stretch began, and what of the quota it has taken.
         stretch: (Instant, u64),
-        /// The quota delays not yet reported: when each began, and how long it is.
+        /// The quota delays not yet reported: when the report of each arrives, and how long it is.
         delays: Vec<(Instant, Duration)>,
-        next_report: Instant,
         /// (acknowledged at, completion, throttled), soonest last.
         out: Vec<(Instant, Completion, bool)>,
         source_next: Instant,
@@ -1273,7 +1273,6 @@ mod tests {
                 link_free: start,
                 stretch: (start, 0),
                 delays: Vec::new(),
-                next_report: start + REPORT_INTERVAL,
                 out: Vec::new(),
                 source_next: start,
                 sent: 0,
@@ -1342,25 +1341,19 @@ mod tests {
             }
             *taken += BATCH as u64;
             if *began > self.link_free {
-                self.delays.push((self.link_free, *began - self.link_free));
+                self.delays
+                    .push((self.link_free + self.path.rtt, *began - self.link_free));
                 self.link_free = *began;
             }
         }
 
-        /// The report that is due tells of the longest delay that has begun since the last.
+        /// Tells the model of each delay whose report has arrived. The service reports a delay as it begins.
         fn report_delays(&mut self) {
-            while self.next_report <= self.now {
-                let at = self.next_report;
-                let longest = self
-                    .delays
-                    .extract_if(.., |(began, _)| *began <= at)
-                    .map(|(_, delay)| delay)
-                    .max();
+            for (at, delay) in self.delays.extract_if(.., |(at, _)| *at <= self.now) {
                 if self.path.reports_delays {
-                    let until = longest.map(|delay| at + delay.max(REPORT_INTERVAL));
+                    let until = Some(at + delay.max(LEAST_DELAY));
                     self.p.held_back_until = self.p.held_back_until.max(until);
                 }
-                self.next_report += REPORT_INTERVAL;
             }
         }
 
@@ -1682,9 +1675,9 @@ mod tests {
         assert!(untold > 100.0, "untold: {untold} batches");
     }
 
-    /// Delays shorter than the time between reports begin and end between two of them.
+    /// Many short delays in a row keep the model from the path's round trip for as long as one long one does.
     #[test]
-    fn delays_too_short_to_be_reported_in_time_never_grow_the_window() {
+    fn short_delays_never_grow_the_window() {
         let widest = widest_under_quota(20, Duration::from_millis(500), true);
         assert!(widest <= 4.0 * INITIAL_CWND, "{widest} batches");
     }
@@ -1718,6 +1711,26 @@ mod tests {
         };
         p.completed(c, false, sent + shorter);
         assert_eq!(p.min_rtt, Some(shorter), "the shorter one is the path's");
+    }
+
+    /// A flow that begins while the service delays requests has only their round trips to size its window by. The first
+    /// is taken, and the first shorter one replaces it.
+    #[test]
+    fn a_batch_held_back_gives_the_first_round_trip() {
+        let (mut p, c, start) = one_batch_out();
+        p.held_back_until = Some(start + Duration::from_secs(10));
+        let delayed = Duration::from_secs(5);
+        p.completed(c, false, start + delayed);
+        assert_eq!(p.min_rtt, Some(delayed), "the first is taken");
+
+        let shorter = Duration::from_millis(10);
+        let sent = start + delayed;
+        let c = Completion {
+            bytes: BATCH,
+            sent: p.dispatched(BATCH, sent),
+        };
+        p.completed(c, false, sent + shorter);
+        assert_eq!(p.min_rtt, Some(shorter), "a shorter one replaces it");
     }
 
     /// A flow with one batch handed over at `now`, and what its answer tells the model.
