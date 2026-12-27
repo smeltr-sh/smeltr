@@ -651,8 +651,8 @@
 
         <div class="setting actions">
           <p class="critical">
-            Cut over only once every worker holds the incoming authority: a worker without it can no
-            longer connect, and enrollment codes minted under the current one stop enrolling
+            Only cut over after every worker holds the incoming authority: a worker without it can
+            no longer connect, and enrollment codes minted under the current one stop enrolling
             workers.
           </p>
           <div class="buttons">
@@ -746,7 +746,7 @@
 
           <div class="setting actions">
             <p class="critical">
-              Cut over only once every worker holds the incoming authority: a worker without it can
+              Only cut over after every worker holds the incoming authority: a worker without it can
               no longer connect, and enrollment codes minted under the current one stop enrolling
               workers.
             </p>
