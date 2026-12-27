@@ -76,7 +76,8 @@ struct Shape {
 }
 
 /// The table as last read, or why the record cannot be written to it: `None` until read, and again once a send finds
-/// the table changed. The destination and each of its senders share it.
+/// the table changed or refuses a batch because the record does not fit. The destination and each of its senders share
+/// it.
 type Known = Arc<RwLock<Option<Result<Arc<Shape>, String>>>>;
 
 /// The PostgreSQL table destination. Its senders each hold a connection of their own.
@@ -324,7 +325,8 @@ impl Destination for PostgresTable {
         Ok(refused)
     }
 
-    /// Reads the table, the first time and after a send found it changed.
+    /// Reads the table: the first time, after a send found it changed, and before each batch while the record does not
+    /// fit it.
     fn prepare(&self, _records: &[OwnedRecord]) -> Result<(), IoError> {
         let shape = match &self.record {
             None => Err(crate::io::files::UNKNOWN_RECORD.to_string()),

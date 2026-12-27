@@ -1099,7 +1099,7 @@ fn deliver(d: &dyn Destination, rows: &[OwnedRecord]) -> Vec<(usize, String)> {
     deliver_as(d, 1, rows)
 }
 
-/// `deliver`, as `batch`, which prepares the destination only when a hand-over waits for it, as egress does.
+/// `deliver` for the batch `batch`. It prepares the destination only when a hand-over waits for it, as egress does.
 fn deliver_as(d: &dyn Destination, batch: u64, rows: &[OwnedRecord]) -> Vec<(usize, String)> {
     let handed_over = match d.send(batch, rows) {
         Err(Unsent::Waits) => {
