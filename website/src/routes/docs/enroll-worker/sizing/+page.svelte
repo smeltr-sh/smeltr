@@ -79,8 +79,8 @@
   </p>
   <ul>
     <li>
-      Only one worker compacts each table, so adding workers does not make the compaction of one
-      table faster.
+      Until a file is a day old, only the worker that wrote it compacts it. So with more workers, a
+      table has more small files during that day.
     </li>
     <li>
       If the table has a sort order, adding cores to each worker can make its compaction faster.
@@ -90,7 +90,7 @@
   <ul>
     <li>Your hosts have no more cores to give a worker</li>
     <li>You want data to keep flowing while a worker is down</li>
-    <li>You have many tables, and compaction falls behind</li>
+    <li>Compaction of your Iceberg or Delta tables falls behind</li>
     <li>
       A source that workers share, such as a Kafka topic, falls behind while the workers have idle
       CPU

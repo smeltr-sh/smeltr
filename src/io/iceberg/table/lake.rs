@@ -102,7 +102,10 @@ impl Lake {
     pub(crate) fn file(&self, rows: &RecordBatch) -> DataFileEntry {
         let fit = &self.committer.fit;
         let (key, bytes) = (
-            fit.data.key(&format!("{}.parquet", objects::object_id())),
+            fit.data_key(&format!(
+                "{}.parquet",
+                self.committer.writer.name(&crate::io::writers::file_id())
+            )),
             written(rows),
         );
         let records = i64::try_from(rows.num_rows()).unwrap();

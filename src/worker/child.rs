@@ -157,9 +157,6 @@ enum ToRuntime {
     SenderFields {
         fields: Vec<crate::heartbeat::SenderFields>,
     },
-    /// Every table the leader has given this worker to maintain, as it last sent them. Sent when they change, and to
-    /// a runtime as it starts.
-    Tables { tables: Vec<crate::heartbeat::TableKey> },
     /// Drain and exit. The supervisor kills the process tree if this is not answered in time.
     Stop,
 }
@@ -258,8 +255,6 @@ pub(crate) struct RuntimeState {
     /// failed.
     pub(crate) granted: Vec<crate::heartbeat::SourceKey>,
     pub(crate) assignments_applied: u64,
-    /// Every table this deployment writes and may maintain, assigned here or not.
-    pub(crate) tables: Vec<crate::heartbeat::TableKey>,
 }
 
 /// What a deployment gathered since its last report, owed to the leader. A later report's adds to an earlier one's,
@@ -447,8 +442,7 @@ impl Frame for ToRuntime {
             | ToRuntime::Assignments { .. }
             | ToRuntime::Backlogged { .. }
             | ToRuntime::LogLevels { .. }
-            | ToRuntime::SenderFields { .. }
-            | ToRuntime::Tables { .. } => MAX_FRAME,
+            | ToRuntime::SenderFields { .. } => MAX_FRAME,
         }
     }
 }
@@ -475,20 +469,14 @@ fn frames<T: serde::de::DeserializeOwned>(from: impl std::io::Read) -> impl Iter
         })
 }
 
-/// A frame the other process wrote that this one cannot read: a build this one does not know, most likely. Said
-/// once per change and on the interval, with how many since; the console sees it even when nothing else does.
+/// A frame the other process wrote that this one cannot read: a build this one does not know, most likely. The
+/// console sees the line even when nothing else does.
 fn frame_unreadable(e: &serde_json::Error) {
-    static UNREAD: crate::sync::Mutex<(crate::logs::Relog, u64)> =
-        crate::sync::Mutex::new((crate::logs::Relog::new(), 0));
-    let mut unread = UNREAD.lock();
-    unread.1 += 1;
-    let (failing, count) = &mut *unread;
-    if let Some(error) = failing.fail_due(e.to_string()) {
-        let count = *count;
+    static UNREAD: crate::sync::Mutex<crate::logs::Relog> = crate::sync::Mutex::new(crate::logs::Relog::new());
+    if let Some(due) = UNREAD.lock().fail_due(e.to_string()) {
         crate::logs::while_delivering(|| {
-            tracing::warn!(name: "frame_unreadable", target: "pipelines", count, error, "a message between the supervisor and the runtime could not be read, so what it carried is lost");
+            tracing::warn!(name: "frame_unreadable", target: "pipelines", count = due.tries, error = due.error, "a message between the supervisor and the runtime could not be read, so what it carried is lost");
         });
-        unread.1 = 0;
     }
 }
 
@@ -621,7 +609,7 @@ pub fn run_runtime_child() -> ! {
         }
     };
     crate::io::table::start_maintaining(deployment.maintenance.clone())
-        .expect("start the thread that maintains the tables assigned to this worker");
+        .expect("start the thread that maintains the tables this worker writes");
     // Before Ready: the supervisor hands this runtime captures once it reads Ready, and a capture of a source this
     // deployment reads must find it deployed and be tapped, not opened cold beside it.
     let facts = deployment.facts();
@@ -756,7 +744,6 @@ fn obey(frame: ToRuntime, runtime: &Runtime) -> bool {
         ToRuntime::Backlogged { full } => assigned.set_upstream_backlogged(full),
         ToRuntime::LogLevels { levels } => levels.apply(),
         ToRuntime::SenderFields { fields } => sender_fields.set(fields),
-        ToRuntime::Tables { tables } => crate::io::table::assign(tables),
         ToRuntime::Start(_) => {}
     }
     true
@@ -845,7 +832,6 @@ fn assigned_state(assigned: &super::assigned::Assigned) -> RuntimeState {
         // shows, never ahead of it, so no grant is judged failed before it was tried.
         assignments_applied: assigned.applied(),
         granted: assigned.granted(),
-        tables: crate::io::table::listed(),
         ..Default::default()
     }
 }
@@ -1072,12 +1058,6 @@ impl RuntimeHandle {
     pub(crate) fn sender_fields(&mut self, fields: Vec<crate::heartbeat::SenderFields>) -> std::io::Result<()> {
         self.control
             .send_within(ToRuntime::SenderFields { fields }, CONTROL_FRAME_BUDGET)
-    }
-
-    /// Tell this runtime the tables the leader has given this worker to maintain.
-    pub(crate) fn tables(&mut self, tables: Vec<crate::heartbeat::TableKey>) -> std::io::Result<()> {
-        self.control
-            .send_within(ToRuntime::Tables { tables }, CONTROL_FRAME_BUDGET)
     }
 
     /// Hand this runtime what the supervisor recorded and said, to mirror.
@@ -1325,7 +1305,7 @@ mod tests {
         cmd.arg("-c").arg("read -r _; exec 0<&-; while true; do sleep 1; done");
         let mut handle = RuntimeHandle::start_as(cmd, spec(), &inbox).expect("a runtime stands up");
         crate::wait::wait_for("the runtime to close its pipe", Duration::from_secs(30), || {
-            handle.tables(Vec::new()).is_err().then_some(())
+            handle.sender_fields(Vec::new()).is_err().then_some(())
         })
         .expect("the runtime closes its pipe");
 

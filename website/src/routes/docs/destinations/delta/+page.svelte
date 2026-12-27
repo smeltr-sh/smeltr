@@ -46,9 +46,9 @@
     00000000000000000100.checkpoint.parquet   the table's whole state at version 100
     _last_checkpoint
   host=web-1/
-    5f0c…e1.parquet
+    3f9a1c07-01a2…48.parquet
   host=__HIVE_DEFAULT_PARTITION__/
-    9a42…07.parquet                           rows whose host is null or empty`;
+    3f9a1c07-01a2…9c.parquet                  rows whose host is null or empty`;
 </script>
 
 <GuideLayout
@@ -211,47 +211,64 @@
     on the table. The table must also have the <code>v2Checkpoint</code> feature. Smeltr writes classic
     checkpoints for every other table.
   </p>
-  <p>
-    Smeltr assigns one worker in the group to maintain each table. The assigned worker runs
-    maintenance in the background while it has the table open:
-  </p>
+  <p>After every tenth commit to the table, Smeltr updates the table's log:</p>
   <ul>
-    <li>Every minute, it writes a checkpoint if one is due.</li>
+    <li>It writes a checkpoint if one is due.</li>
     <li>
-      It also writes a compacted commit for every 10 commits since the last checkpoint. This is a
+      It writes a compacted commit for every 10 commits since the last checkpoint. This is a
       <code>.compacted.json</code> file in <code>_delta_log/</code>. A reader that supports
       compacted commits can then open the table from fewer files.
     </li>
     <li>
-      It also writes a version checksum file for the last checkpoint's version and each version
-      after it. This is a <code>.crc</code> file in <code>_delta_log/</code>. It holds the number of
-      data files in that version and their total size. A reader that supports version checksum files
-      can use it to check that it read the log correctly. If another tool's commit leaves the
-      assigned worker unable to count the table's files, it writes no more version checksum files
-      until the next checkpoint.
+      It writes a version checksum file for the last checkpoint's version and each version after it.
+      This is a <code>.crc</code> file in <code>_delta_log/</code>. It records the number of data
+      files in that version and their total size. A reader that supports version checksum files can
+      use it to check that it read the log correctly. If another tool's commit leaves Smeltr unable
+      to count the table's files, Smeltr writes no more version checksum files until the next
+      checkpoint.
     </li>
-    <li>Every hour, it checks for old log entries to delete and small files to compact.</li>
-    <li>Once a day, it also checks for orphan files and unused sidecar files to delete.</li>
+  </ul>
+  <p>
+    If another tool makes a tenth commit, Smeltr updates the log after the next tenth commit that
+    Smeltr makes.
+  </p>
+  <p>
+    With <code>maintainTable</code> on, every worker that writes to the table also maintains it, in the
+    background while the worker has the table open:
+  </p>
+  <ul>
+    <li>
+      Every hour, each worker checks for small files to compact among the files that it wrote.
+    </li>
+    <li>
+      Smeltr picks one of these workers to also compact the files that are at least a day old,
+      whichever worker or tool wrote them.
+    </li>
+    <li>Once a day, that same worker also checks for orphan files to delete.</li>
+    <li>
+      After Smeltr writes a checkpoint, it also deletes old log entries and unused sidecar files.
+    </li>
   </ul>
   <h3>Old log entries</h3>
   <p>
-    The assigned worker deletes log entries older than <code>delta.logRetentionDuration</code>. The
-    default retention period is 30 days. The assigned worker keeps the checkpoint needed to read the
-    retained history. Set <code>delta.enableExpiredLogCleanup</code> to <code>false</code> to keep every
-    log entry.
+    After each checkpoint, Smeltr deletes log entries older than
+    <code>delta.logRetentionDuration</code>. The default retention period is 30 days. Smeltr keeps
+    the checkpoint needed to read the retained history. Set
+    <code>delta.enableExpiredLogCleanup</code>
+    to <code>false</code> to keep every log entry.
   </p>
   <h3>Unused sidecar files</h3>
   <p>
     V2 checkpoints keep their lists of data files in sidecar files, in <code
       >_delta_log/_sidecars/</code
-    >. Once a day, the assigned worker deletes sidecar files that no checkpoint uses. It keeps every
+    >. After each checkpoint, Smeltr deletes sidecar files that no checkpoint uses. It keeps every
     sidecar file for at least a day. Set <code>delta.enableExpiredLogCleanup</code> to
     <code>false</code> to keep them all, along with old log entries.
   </p>
   <h3>Orphan files</h3>
   <p>
-    Give each table its own storage location. Store no other files there. Once a day, the assigned
-    worker deletes any file there that meets both conditions:
+    Give each table its own storage location. Store no other files there. Once a day, Smeltr deletes
+    any file there that meets both conditions:
   </p>
   <ul>
     <li>The table does not reference the file.</li>
@@ -310,8 +327,8 @@
   </p>
   <p>
     Each new file leaves out deleted rows. If the table uses row tracking, each row keeps its row ID
-    and row commit version. If another writer changes those files during compaction, the assigned
-    worker leaves them for the next compaction.
+    and row commit version. If another writer changes those files during compaction, Smeltr leaves
+    them for the next compaction.
   </p>
   <p>
     Compaction leaves the original files in storage. Orphan removal can delete them once the table
@@ -322,7 +339,7 @@
   <p>
     If another tool often deletes or updates rows in a table that has a <a href="#sort-order"
       >sort order</a
-    >, the assigned worker may keep discarding its merges. To prevent this, do one or more of these:
+    >, Smeltr may keep discarding its merges. To prevent this, do one or more of these:
   </p>
   <ul>
     <li>
@@ -338,14 +355,13 @@
   </ul>
   <p>
     A merge reads a group of files and replaces them with new ones. If another tool deletes or
-    updates a row in any of those files before the merge finishes, the assigned worker discards the
-    whole merge. The other tool's change stays, and no rows are lost. A later check starts the merge
-    again.
+    updates a row in any of those files before the merge finishes, Smeltr discards the whole merge.
+    The other tool's change stays, and no rows are lost. A later check starts the merge again.
   </p>
   <p>
-    If another tool changes the same files at shorter intervals than a large merge takes, the
-    assigned worker may discard every large merge. Queries then keep reading more files. Smeltr does
-    not log a discarded merge.
+    If another tool changes the same files at shorter intervals than a large merge takes, Smeltr may
+    discard every large merge. Queries then keep reading more files. Smeltr does not log a discarded
+    merge.
   </p>
   <p>
     A merge can also finish while the other tool is deleting rows from the same files. Check that
@@ -651,8 +667,8 @@
       >
     </dt>
     <dd>
-      You do not need to do anything. The run finished. The assigned worker maintains one table at a
-      time. The other tables it maintains waited for this run.
+      The run has finished, and you do not need to do anything. A worker maintains one table at a
+      time, so its other tables waited for this run.
     </dd>
     <dt>
       <strong>names both a location and a unityCatalog table</strong>, or
@@ -951,6 +967,14 @@
     A null or empty partition value is written as <code>__HIVE_DEFAULT_PARTITION__</code> in the
     path. A row whose partition values would make a file's key longer than 1024 bytes is
     <a href="/docs/delivery#refused">refused</a>.
+  </p>
+  <p>
+    To see when Smeltr started a data file, decode the
+    <a href="https://www.rfc-editor.org/rfc/rfc9562#name-uuid-version-7">UUIDv7</a> in its name. In
+    <code>3f9a1c07-01a2b4e8-7940-7d42-a335-0e9f71bc2d48.parquet</code>, the UUIDv7 starts after the
+    first dash. Files that compaction wrote together have the same UUIDv7, so they show the same
+    time. The 8 characters before the first dash identify the worker that wrote the file. They are
+    left out when <code>maintainTable</code> is off, so the name then starts with the UUIDv7.
   </p>
   <p>
     Each data file also has the partition columns. Where a partition value is empty, the file has

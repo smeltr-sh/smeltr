@@ -211,10 +211,27 @@ What a call site writes:
   library its client uses, and its issues' `began` and `cleared` lines.
 - A line names what it is about, so a line deep in a commit names its source
   and batch.
-- A failure that begins has a line that ends it: the `cleared` or `recovered`
-  line carries how long it held, so a reader of the log alone can see the
-  outage whole.
+- A failure that has a line that ends it says on that line how long it lasted,
+  so a reader of the log alone can see the outage whole.
 - What a loop refuses it reports once with a count.
+
+How a failure that is retried is logged:
+
+- It is logged at warn when it starts, and again on a timer while it lasts. A
+  failure retried at least once a minute is logged often enough to stay on the
+  Issues page until it ends.
+- Each line gives the latest error and how many tries failed since the last
+  line.
+- A failure that stops something an administrator watches, such as a
+  destination or a worker's heartbeat, also has a line that says when it ended
+  and how long it lasted. For any other failure, the warnings stop.
+- Some retries log every try: a commit that will not run, a source's ledger
+  fetch, re-enrollment, the merge of a clone's packs, and a job on a timer of
+  its own, such as table maintenance.
+
+A thing that recurs and is no failure, such as a throttled request, is logged
+at trace each time, and at debug when it starts and again on the same timer
+while it goes on.
 
 What the leader's API logs:
 
