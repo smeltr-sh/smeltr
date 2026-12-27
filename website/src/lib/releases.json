@@ -776,10 +776,6 @@
           {
             "text": "The audit now shows when a person's agent did something. In `recorded` log lines, `actor` is the person's name followed by `(agent)`. Before, the audit named only the person.",
             "prs": [1771]
-          },
-          {
-            "text": "The Map now draws a worker group even when one of its pipelines has an error. A source that feeds that pipeline is drawn without its routes. Before, the Map showed only the error, even for a shared pipeline that the group does not use.",
-            "prs": [2113]
           }
         ]
       }
