@@ -27,7 +27,7 @@ use super::deploy_checks::PipelineNames;
 use super::series::{HeartbeatRows, LatestRow, RegistryStore, SeriesPoint};
 use super::store::StoreError;
 use super::warnings::Fact;
-use super::{AppState, accounts, enrollment_codes, run_store, store, tls};
+use super::{AppState, accounts, run_store, store, tls};
 
 /// What a worker process says about itself on each heartbeat, apart from its threads' reports.
 #[derive(Debug, Clone, Default)]
@@ -993,7 +993,6 @@ pub async fn cut_over_if_due(state: &AppState, now_ms: i64) {
             &rotation.incoming,
         )
         .await;
-        enrollment_codes::withdraw_off_authority(state, &store::Actor::system()).await;
     }
 }
 

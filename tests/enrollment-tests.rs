@@ -949,14 +949,14 @@ fn an_enrollment_code_naming_the_platforms_roots_puts_aside_a_kept_private_autho
 
 /// An enrollment code names its root inside the value an operator pastes, so it cannot be re-pointed at what a rotation
 /// is moving to. Once the cutover retires the root it names, a worker spending it fetches the authority, matches
-/// nothing and retries against a leader that is answering correctly -- so the cutover withdraws it instead.
+/// nothing and stops. The Enrollment codes page says the leader no longer serves under that root, so an operator knows
+/// to mint another.
 #[test]
-fn a_cutover_withdraws_the_enrollment_codes_that_named_the_authority_it_retired() {
+fn an_enrollment_code_naming_the_authority_a_cutover_retired_brings_nobody_in() {
     let _alone = alone();
     let (base, ca_pem, data_dir) = start_leader_tls_in();
     let agent = smeltr::heartbeat::agent_trusting(Some(&ca_pem), true, smeltr::heartbeat::REQUEST_BUDGET).unwrap();
     let doomed = mint(&base, &ca_pem, serde_json::json!({}));
-    let doomed_id = doomed["id"].as_str().unwrap().to_string();
 
     let outstanding = |agent: &ureq::Agent| -> serde_json::Value {
         agent
@@ -998,20 +998,23 @@ fn a_cutover_withdraws_the_enrollment_codes_that_named_the_authority_it_retired(
         finished(&tls_dir, Duration::from_secs(30)),
         "the rotation did not finish, so nothing here is about a cutover"
     );
-    // Named against the root just promoted. Outstanding beside nothing else: the listing works, so the enrollment code
-    // that is missing from it is missing because it was withdrawn.
     let ca_pem = std::fs::read(tls_dir.join(smeltr::leader::tls::CA_CERT)).unwrap();
     let agent = smeltr::heartbeat::agent_trusting(Some(&ca_pem), true, smeltr::heartbeat::REQUEST_BUDGET).unwrap();
     let fresh = mint(&base, &ca_pem, serde_json::json!({}));
     let listed = outstanding(&agent);
-    let codes = listed["codes"].as_array().unwrap();
-    assert_eq!(
-        codes.len(),
-        1,
-        "the enrollment code naming the retired authority still brings a worker in: {listed}"
+    let names_authority = |code: &serde_json::Value| {
+        let codes = listed["codes"].as_array().unwrap();
+        let listed = codes.iter().find(|listed| listed["id"] == code["id"]);
+        listed.expect("a listed enrollment code")["namesAuthority"].clone()
+    };
+    assert_eq!(names_authority(&fresh), "served");
+    assert_eq!(names_authority(&doomed), "replaced");
+
+    let said = refused(&base, doomed["value"].as_str().unwrap(), &temp_dir("after-the-cutover"));
+    assert!(
+        said.contains("did not offer the certificate authority this enrollment code names"),
+        "{said}"
     );
-    assert_eq!(codes[0]["id"], fresh["id"]);
-    assert_ne!(codes[0]["id"].as_str().unwrap(), doomed_id);
 }
 
 /// A switch of source is a rotation like the leader's own: the uploaded certificate's root reaches a running

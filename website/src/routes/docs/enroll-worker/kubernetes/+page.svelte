@@ -304,9 +304,10 @@ spec:
       need the new one.
     </li>
     <li>
-      Rotating the leader's certificate authority withdraws the enrollment code at cutover, and you
-      cannot mint one while the rotation is open. Mint a new ephemeral enrollment code after cutover
-      and update the Secret; until then new pods cannot enroll.
+      When a rotation of the leader's certificate authority finishes, mint a new ephemeral
+      enrollment code and update the Secret. Until you do, new pods cannot enroll, because the old
+      code stops enrolling workers at the cutover. You cannot mint the new code while the rotation
+      is open.
     </li>
   </ul>
 

@@ -3846,7 +3846,7 @@ export interface EnrollmentCodeDto {
   /** Which authority it names, and so how long it goes on bringing a worker in.
    * `served`: the one the leader serves under and will still serve under once any
    * open rotation finishes. `untilCutover`: the one being rotated away from -- it
-   * works until the cutover, which withdraws it. `replaced`: one the leader has
+   * works until the cutover. `replaced`: one the leader has
    * already stopped serving under, so it brings nobody in. */
   namesAuthority: 'served' | 'untilCutover' | 'replaced';
 }

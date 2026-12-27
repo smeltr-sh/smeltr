@@ -7,11 +7,9 @@
 //! a bind of `127.0.0.1` and a proxy both make that a guess -- so the page that shows an enrollment code fills it in
 //! from the address the operator reached the leader at, and lets them correct it.
 
-use crate::core::time::now_millis;
 use crate::enrollment_code::Authority;
 use crate::leader::envelope::Refusal;
-use crate::leader::store::Actor;
-use crate::leader::{AppState, run_store, tls};
+use crate::leader::{AppState, tls};
 use crate::sync::Mutex;
 
 /// What a permanent enrollment code brings in and how long it lasts, where the operator says nothing: the one machine
@@ -40,16 +38,16 @@ fn serving_its_own(dir: &std::path::Path) -> Result<bool, String> {
 /// What this leader is presenting, as everything that decides whether an enrollment code still brings a worker in.
 ///
 /// One value, read once, because every surface that speaks about an enrollment code has to say the same thing about it:
-/// the page an operator acts on, the warning that alerts them, the withdrawal a cutover performs, and the enrollment
-/// that refuses. Answered apart, those drifted -- each reading its own subset of whether a rotation is open, whether
-/// this leader presents a certificate of its own, and whose certificate it is.
+/// the page an operator acts on, the warning that alerts them, and the enrollment that refuses. Answered apart, those
+/// drifted -- each reading its own subset of whether a rotation is open, whether this leader presents a certificate of
+/// its own, and whose certificate it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Presenting {
     /// A certificate of this leader's own, signed under `signing`, and under `coming` once any open rotation
     /// finishes. The same root whenever none is open.
     Own { signing: String, coming: String },
     /// A certificate an operator supplied, signed under `signing`. An enrollment code naming some other root brings
-    /// nobody in here either, but which of their roots one should name is theirs to say, so nothing is withdrawn on it.
+    /// nobody in here either.
     Theirs { signing: String },
     /// No certificate of this leader's own: it serves plain HTTP, or sits behind a proxy holding somebody else's.
     /// An enrollment code that pins a root pins one no handshake here presents.
@@ -121,9 +119,9 @@ impl Presenting {
 
     /// The roots an enrollment code may have been minted against and still bring a worker in.
     ///
-    /// One list, which [`Presenting::standing_of`] reads rather than deciding again: the page, the warning, the
-    /// withdrawal and the spend all turn on this, and the spend is in SQL's company where `standing_of` cannot be
-    /// called. Two answers to one question is how the page came to call an enrollment code good that the spend refused.
+    /// One list, which [`Presenting::standing_of`] reads rather than deciding again: the page, the warning and the
+    /// spend all turn on this, and the spend is in SQL's company where `standing_of` cannot be called. Two answers
+    /// to one question is how the page came to call an enrollment code good that the spend refused.
     ///
     /// Ordered, and the first is the one an enrollment code minted now names -- see [`Presenting::mints_against`].
     ///
@@ -171,13 +169,6 @@ impl Presenting {
         }
     }
 
-    /// Whether this leader may withdraw an enrollment code on its own account. Only where the root it measures against
-    /// is one it presents itself: between certificates, or holding an operator's, it may be mid-migration, and a
-    /// withdrawal is not something an operator can undo.
-    fn may_withdraw(&self) -> bool {
-        matches!(self, Presenting::Own { .. })
-    }
-
     /// Whether a rotation is open, which is the only time an enrollment code can be [`Standing::UntilCutover`].
     pub(crate) fn rotating(&self) -> bool {
         matches!(self, Presenting::Own { signing, coming } if signing != coming)
@@ -214,93 +205,16 @@ pub(crate) fn authority_of(state: &AppState) -> Result<(Authority, Option<i64>),
 pub(crate) enum NamesAuthority {
     /// The one this leader serves under, and will still serve under when any open rotation finishes.
     Served,
-    /// The one it is rotating away from. This enrollment code brings a worker in until the cutover, which withdraws it.
+    /// The one it is rotating away from. This enrollment code brings a worker in until the cutover.
     UntilCutover,
     /// One it has already stopped serving under. This enrollment code brings nobody in.
     Replaced,
-}
-
-/// Withdraws every outstanding enrollment code that names a root other than the one this leader now signs under.
-///
-/// An enrollment code carries its root's fingerprint inside the value an operator pastes, so it cannot be re-pointed.
-/// Once a cutover retires the root an enrollment code names, a worker spending it fetches the authority, finds nothing
-/// matching, and retries forever against a leader that is answering correctly. Withdrawing it is what turns that into a
-/// refusal the operator can read, and a security event saying who withdrew it.
-///
-/// Tidying, not the guarantee. What keeps a stranded enrollment code from bringing a worker in is [`Presenting`], read
-/// afresh wherever it matters: the enrollment holds the enrollment code to the root this leader signs under, and the
-/// Enrollment codes page reads its standing live. This runs after the files have already moved, so a certificate
-/// replaced between the two, or an enrollment code minted across the gap, leaves one outstanding that this never sees
-/// -- shown as replaced, refused at enrollment, and missing only its security event. Closing that gap means holding one
-/// lock across the files and the store, which is a change to how this leader locks rather than a change here.
-///
-/// Called from both places a cutover happens -- the deadline a heartbeat carries past, and the button an operator
-/// presses -- because an enrollment code left standing after either one is the same dead enrollment. One function
-/// rather than a check at each, so the two cannot come to disagree about which enrollment codes those are.
-///
-/// Which root that is, is read here rather than taken from the caller. Both callers know the rotation they meant
-/// before they act, and between looking and acting that rotation can be abandoned and another begun: a
-/// fingerprint carried across that gap names the root to keep, and withdrawing everything else is the exact
-/// opposite of this.
-///
-/// Asked again at every start, because a cutover is not one act: the files change, and then this runs. A process that
-/// stops in between comes back to a finished cutover with no rotation left to notice it, and would otherwise leave
-/// those enrollment codes outstanding until the next rotation. A store that refused this is the same state, settled the
-/// same way. Nothing else is owed on failure -- a cutover that already happened is not undone by a store that could not
-/// be written.
-///
-/// Asks nothing about whether a rotation is open. Beginning one mints a root and publishes it beside the one
-/// being served; abandoning one takes it back again. Neither moves what this leader signs under, so the answer
-/// here is the same either way -- and a rotation begun in the moment after a cutover cannot make this skip the
-/// enrollment codes that cutover just stranded.
-///
-/// Refuses to decide where an operator supplied the certificate, so no caller has to know it is in that state.
-pub async fn withdraw_off_authority(state: &AppState, actor: &Actor) {
-    let presenting = Presenting::read(&tls::dir_of(&state.data_dir));
-    // Every state where the root to measure against is not one this leader presents itself, held on the value
-    // rather than asked for again here.
-    if !presenting.may_withdraw() {
-        return;
-    }
-    // The same list the spend holds an enrollment code to, so an enrollment code this leader would accept is never one
-    // it withdraws -- including the one it mints for the worker inside its own process, whose refusal stops this
-    // leader.
-    let Some(may_have_named) = presenting.may_have_named() else {
-        return;
-    };
-    let may_have_named: Vec<String> = may_have_named.into_iter().map(str::to_string).collect();
-    let now_ms = now_millis();
-    let actor = actor.clone();
-    let withdrawn = run_store(state.store.clone(), move |s| {
-        let may: Vec<&str> = may_have_named.iter().map(String::as_str).collect();
-        s.withdraw_enrollment_codes_not_naming(&may, now_ms, &|id| {
-            super::accounts::event_for(&actor, "enrollment-code-withdrawn", id, "ok")
-        })
-    })
-    .await;
-    match withdrawn {
-        Ok(ids) if ids.is_empty() => {}
-        Ok(ids) => tracing::info!(
-            name: "codes_withdrawn_on_cutover", target: "enrollment",
-            codes = ids.len(),
-            "these enrollment codes named the authority this leader rotated away from, and were withdrawn: a worker \
-             given one would pin a root nothing here presents"
-        ),
-        Err(e) => tracing::warn!(
-            name: "codes_not_withdrawn", target: "enrollment",
-            error = %e,
-            "this leader rotated away from an authority and could not withdraw the enrollment codes naming it, so they \
-             are still outstanding and bring nobody in"
-        ),
-    }
 }
 
 pub(crate) static ENROLLMENT_RETRIED: Mutex<crate::logs::Relog> = Mutex::new(crate::logs::Relog::new());
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use super::{Presenting, Standing};
 
     const SIGNING: &str = "the root signed under";
@@ -389,19 +303,16 @@ mod tests {
         }
     }
 
-    /// The three states in which the root to measure against is not one this leader is presenting. They are not
-    /// one state: what an enrollment code is worth differs between them, and so does whether this leader may act on it.
+    /// The three states in which the root to measure against is not this leader's own. What an enrollment code is worth
+    /// differs between them.
     #[test]
     fn what_is_not_this_leaders_to_judge_is_told_apart_from_what_is() {
-        // Behind a proxy, or on plain HTTP. Any root an enrollment code pins is one no handshake here presents -- but
-        // this leader may be mid-migration, and a withdrawal is not something an operator can undo.
+        // Behind a proxy, or on plain HTTP. Any root an enrollment code pins is one no handshake here presents.
         let none = Presenting::NothingOfItsOwn;
         assert_eq!(none.standing_of(SIGNING), Standing::Stale);
         assert_eq!(none.may_have_named(), Some(vec![""]));
-        assert!(!none.may_withdraw());
 
-        // An operator's certificate. An enrollment code naming another root brings nobody in here either, so enrollment
-        // holds it to theirs -- but which of their roots one should name is theirs to say.
+        // An operator's certificate. An enrollment code naming another root brings nobody in here either.
         let theirs = Presenting::Theirs {
             signing: SIGNING.to_string(),
         };
@@ -413,7 +324,6 @@ mod tests {
             "an enrollment code naming no root reaches an operator's certificate wherever the platform's roots do, and \
              fails the handshake before it gets here where they do not"
         );
-        assert!(!theirs.may_withdraw());
 
         // Nothing read. What an enrollment code is worth is undecided, so a page does not send an operator to replace
         // one over a fault that is not the enrollment code's -- but spending one is an act, and there is nothing to
@@ -424,54 +334,6 @@ mod tests {
             unreadable.may_have_named(),
             None,
             "an enrollment would be let in against no check at all"
-        );
-        assert!(!unreadable.may_withdraw());
-
-        assert!(
-            Presenting::Own {
-                signing: SIGNING.to_string(),
-                coming: SIGNING.to_string(),
-            }
-            .may_withdraw()
-        );
-    }
-
-    fn source(file: &str) -> String {
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(file))
-            .unwrap_or_else(|e| panic!("{file}: {e}"))
-    }
-
-    /// The deadline's cutover is covered by
-    /// `a_cutover_withdraws_the_enrollment_codes_that_named_the_authority_it_retired`, which drives a running leader.
-    /// The operator's button is behind the gate and a socket, and there is no harness that reaches it, so this test
-    /// reads the button's handler (`api::certificates::cut_over`) and checks that it withdraws the codes too.
-    #[test]
-    fn the_button_that_cuts_over_withdraws_the_enrollment_codes_too() {
-        let handler = source("src/leader/api/certificates.rs");
-        let cut_over = handler
-            .split("async fn cut_over(")
-            .nth(1)
-            .expect("a handler that cuts over");
-        let body = cut_over.split("\nasync fn ").next().unwrap();
-        assert!(
-            body.contains("tls::cut_over("),
-            "this no longer reads the handler that cuts over"
-        );
-        assert!(
-            body.contains("enrollment_codes::withdraw_off_authority("),
-            "the button cuts over without withdrawing the enrollment codes that named the authority it retired, which \
-             the deadline does"
-        );
-    }
-
-    /// A cutover changes the files and then withdraws the enrollment codes, and a process that stops in between comes
-    /// back to a finished cutover with no rotation left to notice it. The start is where that is settled, and the start
-    /// is in the binary too.
-    #[test]
-    fn a_start_settles_a_cutover_whose_withdrawal_never_ran() {
-        assert!(
-            source("src/bin/smeltr/main.rs").contains("enrollment_codes::withdraw_off_authority("),
-            "a leader starts without settling the enrollment codes a cutover it did not finish left outstanding"
         );
     }
 }
