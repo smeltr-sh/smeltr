@@ -13,7 +13,7 @@ document's systems.
 |---|---|
 | Columnar core, compiler, `Code` blocks, inlined functions, tail recursion, `while`, `break`/`continue`, early `return` (Columnar data model, Compiler, Language) | built |
 | Trailing commas, shorthand object keys (Language) | built |
-| `delete`, `move`, `drop()`, `unroll()`, `try`/`catch`/`finally`, `switch`, braceless `if`, `$ = e`, `Object.assign`; `json`, `kv`, `xml`, `csv`, `grok`, `lookup`, `rest` as functions (Language, Compiler) | built; every GUI step lowers to code (`plan::lower`) |
+| `delete`, `move`, `drop()`, `unroll()`, `try`/`catch`/`finally`, `switch`, braceless `if`, `$ = e`, `Object.assign`; `json`, `kv`, `xml`, `csv`, `grok`, `lookup`, `rest` as functions (Language, Compiler) | built |
 | Types: `i64`, `f64`, `variant`, exceptions, function parameter and return types (Language, Compiler) | built |
 | The name tree: leaves, objects, unclaimed fields, open and closed objects (Compiler, Language, Columnar data model) | built |
 | Stdlib: variadic `push`/`insert`/`concat`/`min`/`max`, `+` on arrays; address functions; Elastic's enrichments (`parseUrl`, `registeredDomain`, `parseUserAgent`, hashes, `communityId`, ...) (Language) | built |
@@ -186,7 +186,7 @@ a bastion offers an address its workers cannot use.
 
 - **Chunked materialization is not built.** `MemoryBudget`'s split stops at a single record.
 - **Some memory parts report no fill:** a Kafka client's queue, which only librdkafka's statistics measure, and a destination's senders, whose size is an estimate.
-- **Two steps are not yet code** (Compiler). An `if` step compiles from `Step::If` rather than lowering to a code `if`. There is no `delete` step.
+- An `if` step compiles from `Step::If` rather than lowering to a code `if`.
 - **Unroll's output is not bounded at hand-over.** One poll's records can fan out without bound, and a turn's whole output for a destination is handed over in one call; only `MemoryBudget` bounds it.
 - **Writes of one `_id` are not ordered.** Two versions of one `_id`, in one batch or in two, can land in either order: a batch can go out as several requests, and an item the cluster asks for again is sent again alone.
 - **Elasticsearch: not attempted.** Creating a plain index, removing a template, `update`/`upsert` actions, OpenSearch-specific behavior.
