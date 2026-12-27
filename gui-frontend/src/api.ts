@@ -4508,9 +4508,9 @@ export type WarningReason =
 /** One value of one field of a source's records that sends it rows (`senders::Sender`). */
 export type Sender = { field: string; value: string };
 
-/** The path under a source for it, or for one of its `sender`s, and the query naming the sender. */
+/** The path under a source for it, or for one of its `sender`s, with `query`. */
 function subjectPath(source: string, sender: Sender | undefined, path: string, query = {}): string {
-  const q = new URLSearchParams({ ...(sender ?? {}), ...query });
+  const q = new URLSearchParams(query);
   const at = `/sources/${encodeURIComponent(source)}${sender ? '/senders' : ''}/${path}`;
   return q.size > 0 ? `${at}?${q}` : at;
 }
@@ -4541,7 +4541,7 @@ export function getSourcePast(
   source: string,
   sender?: Sender,
 ): Promise<SourcePastResponse> {
-  return apiJson(inArea(subjectPath(source, sender, 'past'), group));
+  return apiJson(inArea(subjectPath(source, sender, 'past', sender), group));
 }
 
 /** Answers the below normal warning of `group`'s `source`, or of its `sender`, that began at
@@ -4580,12 +4580,13 @@ export function getSourceChart(
   sender?: Sender,
   windowMillis?: number,
 ): Promise<SourceChartResponse> {
-  const span = {
+  const query = {
+    ...sender,
     fromMillis: String(fromMillis),
     toMillis: String(toMillis),
     ...(windowMillis ? { windowMillis: String(windowMillis) } : {}),
   };
-  return apiJson(inArea(subjectPath(source, sender, 'chart', span), group));
+  return apiJson(inArea(subjectPath(source, sender, 'chart', query), group));
 }
 
 /** Picks the preset `group`'s `source` is judged at (`rows`), the one its senders are, or both. */
