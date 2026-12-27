@@ -139,11 +139,11 @@ pub enum Maintenance {
     /// Does what Hourly does. It also removes orphan files. It rewrites any partition's small files once
     /// there are two, and any file with more than 5% of its rows deleted.
     Daily,
-    /// Expires what the table's retention lets go. It rewrites a partition's small files once they add up to the
-    /// table's target file size.
+    /// Once the small files of a partition that this worker compacts add up to the table's target file size, rewrites
+    /// them. For an Iceberg table, it also expires the snapshots that are past the table's retention settings.
     Hourly,
-    /// Writes a Delta table's checkpoint once one is due, and writes its compacted commits and version checksum files,
-    /// as the other two variants also do.
+    /// Shortens a Delta table's log when one of this worker's commits has asked for it (`Log::commit`). `Hourly` and
+    /// `Daily` do this too.
     EveryMinute,
 }
 

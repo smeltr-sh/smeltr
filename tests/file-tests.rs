@@ -173,8 +173,8 @@ struct Recording {
 
 impl Committer for Recording {
     fn file_path(&self, partition: &Partition, id: &str) -> String {
-        assert_eq!(id.len(), 32, "a 32-character id");
-        assert!(id.bytes().all(|b| b.is_ascii_hexdigit()), "a hex id: {id}");
+        assert_eq!(id.len(), 36, "a UUID in text: {id}");
+        assert_eq!(&id[14..15], "7", "a UUIDv7: {id}");
         let mut path = String::from("data");
         for segment in &partition.path {
             path.push('/');

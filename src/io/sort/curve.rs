@@ -122,21 +122,43 @@ fn in_total_order(value: f64) -> i64 {
     if bits < 0 { bits ^ i64::MAX } else { bits }
 }
 
-/// A sketch stores a point as its JSON.
+/// The byte before a number in a sketch.
+const NUMBER: u8 = 0;
+
+/// The byte before a text in a sketch.
+const TEXT: u8 = 1;
+
+/// A sketch stores a point as a byte that says which kind it is, then as the library stores an integer or a text.
 impl KllValue for Point<'static> {
-    const MIN_SERIALIZED_SIZE: usize = String::MIN_SERIALIZED_SIZE;
+    const MIN_SERIALIZED_SIZE: usize = 1 + String::MIN_SERIALIZED_SIZE;
 
     fn serialized_size(point: &Point) -> usize {
-        String::serialized_size(&json(point))
+        1 + match point {
+            Point::Number(number) => i64::serialized_size(number),
+            Point::Text(text) => String::MIN_SERIALIZED_SIZE + text.len(),
+        }
     }
 
     fn serialize(point: &Point, bytes: &mut SketchBytes) {
-        <String as KllValue>::serialize(&json(point), bytes);
+        match point {
+            Point::Number(number) => {
+                bytes.write_u8(NUMBER);
+                <i64 as KllValue>::serialize(number, bytes);
+            }
+            Point::Text(text) => {
+                bytes.write_u8(TEXT);
+                <String as KllValue>::serialize(&text.to_string(), bytes);
+            }
+        }
     }
 
     fn deserialize(input: &mut SketchSlice<'_>) -> Result<Point<'static>, Error> {
-        let text = <String as KllValue>::deserialize(input)?;
-        serde_json::from_str(&text).map_err(|e| Error::new(ErrorKind::InvalidData, e.to_string()))
+        let invalid = |why: String| Error::new(ErrorKind::InvalidData, why);
+        match input.read_u8().map_err(|e| invalid(e.to_string()))? {
+            NUMBER => <i64 as KllValue>::deserialize(input).map(Point::Number),
+            TEXT => <String as KllValue>::deserialize(input).map(|text| Point::Text(text.into())),
+            kind => Err(invalid(format!("no point is of kind {kind}"))),
+        }
     }
 }
 
@@ -526,7 +548,9 @@ impl Day {
 
     /// What the property becomes, when it is `stored` and the table's sort order is `order`. None to leave it: until
     /// the run that is `daily`, unless the table has no ranges yet. Each spread that the property keeps is closed once
-    /// its data reaches a quarter of `cluster_bytes`, so together they describe about one cluster's worth of data.
+    /// its data reaches a quarter of `cluster_bytes`. So together they describe about one cluster's worth of data.
+    /// When each worker writes at least that quarter in a day, they describe the last five such additions instead, one
+    /// worker's day each.
     pub(crate) fn property(
         &self,
         stored: Option<&str>,
@@ -869,6 +893,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_sketch_gives_back_numbers_and_texts_as_it_took_them() {
+        let numbers = [i64::MIN, -1, 0, 1, i64::MAX].map(Point::Number);
+        let texts = ["", "a", "\"\\", "é"].map(|text| Point::Text(text.into()));
+        for points in [&numbers[..], &texts, &numbers[..1], &texts[..1], &[]] {
+            let mut sketch = Sketch::default();
+            points.iter().for_each(|point| sketch.0.update(point.clone()));
+            let read = Sketch::try_from(String::from(sketch.clone())).unwrap();
+            assert_eq!(read.points(), sketch.points());
+            assert_eq!(read.0.total_weight(), points.len() as u64);
+        }
+    }
+
+    /// A file from a build between releases can have its points as JSON. Its sketch is refused, so its rows are counted
+    /// again.
+    #[test]
+    fn a_sketch_of_points_stored_as_json_is_not_read() {
+        for points in [
+            &["0"; 3][..],
+            &["1"],
+            &["4611686018427387904", "-3"],
+            &["\"\"", "\"host\""],
+        ] {
+            let mut sketch = KllSketch::<String>::default();
+            points.iter().for_each(|point| sketch.update(point.to_string()));
+            let stored = BytesForm::Base64.text(&sketch.serialize());
+            assert!(Sketch::try_from(stored).is_err(), "{points:?}");
+        }
+    }
+
+    #[test]
     fn a_property_that_is_not_of_the_tables_order_leaves_a_plain_sort() {
         let rows = batch(vec![longs(0..100), longs(0..100)]);
         let plain = in_turn(&["a", "b"]).on_curve(None, "o");
@@ -1166,11 +1220,11 @@ pub(crate) mod tests {
         };
         let all = json(&property).len();
         assert!(
-            all < 256 * 1024 && all < KEPT * one,
+            all < 190 * 1024 && all < KEPT * one,
             "{all} bytes, and {one} with one spread"
         );
         assert!(
-            column(0) < 150 * 1024 && column(1) < 100 * 1024,
+            column(0) < 150 * 1024 && column(1) < 40 * 1024,
             "{} and {}",
             column(0),
             column(1)

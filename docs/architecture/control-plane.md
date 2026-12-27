@@ -289,17 +289,19 @@ flowchart LR
 - A column's spread is a KLL sketch of its values. A column with many values in
   a file is sampled. Its values are divided into groups of equal size. The
   sketch takes one value from each group, picked at random, and counts it for
-  the whole group. Each file's footer has the sketch of each sort column, up to
-  about 20 KB each for numbers and short text, and the ranges that sorted the
-  file. A merge adds up the sketches of the files it reads instead of looking at
-  every row again, so its sketches still count rows that have been deleted. Each
-  file it writes has a share of the sum.
+  the whole group. Each file's footer has the sketch of each sort column, and
+  the ranges that sorted the file. A sketch is up to about 8 KB for numbers and
+  28 KB for short text. A merge adds up the sketches of the files it reads
+  instead of looking at every row again, so its sketches still count rows that
+  have been deleted. Each file it writes has a share of the sum.
 - The table property `smeltr.sortRanges` has the table's ranges and up to five
   spreads of its newest data. New files are added to the newest spread until its
   data reaches a quarter of the sorted file cluster size. Then another spread
   starts. When a sixth starts, the oldest is dropped. So the spreads describe
-  about as much data as fills one cluster.
-- The property is up to about 90 KB for each number column and 130 KB for each
+  about as much data as fills one cluster. When every worker writes at least
+  that quarter in a day, each spread is one worker's new files of one day. The
+  spreads then describe only the last five of those, however much data that is.
+- The property is up to about 40 KB for each number column and 140 KB for each
   column of short text. Every version checksum file of a Delta table, and every
   metadata file of an Iceberg table, repeats it.
 - Every writer reads the ranges from the property, so files from different

@@ -101,8 +101,8 @@ fn writer_of(path: &str) -> Option<(WriterId, SystemTime)> {
 pub(crate) struct Writers(BTreeMap<WriterId, SystemTime>);
 
 impl Writers {
-    /// Counts the data file at `path`. One from a later time than now was named by a clock that is wrong, and would keep
-    /// its writer's place after it stops.
+    /// Counts the data file at `path`. One from a later time than now was named by a clock that is wrong, and would
+    /// keep its writer's place after it stops.
     pub(crate) fn saw(&mut self, path: &str) {
         if let Some((writer, at)) = writer_of(path).filter(|(_, at)| *at <= SystemTime::now()) {
             let last = self.0.entry(writer).or_insert(at);
@@ -110,8 +110,8 @@ impl Writers {
         }
     }
 
-    /// Whether `writer` is the table's caretaker: the lowest id on the table's recent files is its own. While no file has
-    /// an id, every worker is.
+    /// Whether `writer` is the table's caretaker: the lowest id on the table's recent files is its own. While no file
+    /// has an id, every worker is.
     pub(crate) fn caretaker_is(&self, writer: &WriterId) -> bool {
         self.writing().next().is_none_or(|lowest| lowest == writer)
     }
