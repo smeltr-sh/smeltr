@@ -344,17 +344,25 @@ enum CpuSource {
     /// cgroup this worker is moved to mid-run. Linux alone: Windows has no cgroup.
     #[cfg(target_os = "linux")]
     Cgroup(std::path::PathBuf),
-    /// This process and its descendants, summed one process at a time.
+    /// This worker's own processes, summed one at a time.
     Tree,
+}
+
+/// This worker's processes: its supervisor, which is this process, and the runtime it runs. The parent comes first
+/// (`platform::tree_cpu_time`).
+fn own_processes() -> Vec<u32> {
+    let mut mine = vec![std::process::id()];
+    mine.extend(crate::process::contained());
+    mine
 }
 
 struct CpuReading {
     /// `None` when a process in the tree could not be read: it exited mid-sample.
     time: Option<Duration>,
     /// When `time` was read. Stamped at the counter read itself, not later when [`Sampler::record`]
-    /// runs -- on Linux, a cgroup's reading is followed by a host-wide `/proc` scan to check
-    /// exclusivity, and letting that scan's own duration leak into the elapsed time a rate
-    /// is computed over would skew the rate by however long the scan happened to take.
+    /// runs -- on Linux, a cgroup's reading is followed by a check of every cgroup nested in it, and
+    /// letting that check's own duration leak into the elapsed time a rate is computed over would
+    /// skew the rate by however long the check happened to take.
     at: Instant,
     source: CpuSource,
     limit_cores: f64,
@@ -369,8 +377,7 @@ struct MemoryReading {
 
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::{CpuReading, CpuSource, MemoryReading, host_cores};
-    use std::collections::{HashMap, HashSet};
+    use super::{CpuReading, CpuSource, MemoryReading, host_cores, own_processes};
     use std::path::Path;
     use std::time::Instant;
 
@@ -385,30 +392,16 @@ mod platform {
         let root = Path::new(cgroup::ROOT);
         let cpu_probe = cgroup::cpu(root, &own_cgroup, &mountinfo);
         // Stamped here, immediately after the counter itself is read -- not after the exclusivity
-        // scan below, which walks every process (and every nested cgroup) on the host and can
-        // itself take real wall time on a dense node. Letting that scan's duration leak into an
-        // elapsed-time calculation would skew the rate by however long the scan happened to take.
+        // check below, which reads every nested cgroup. Letting that check's duration leak into an
+        // elapsed-time calculation would skew the rate by however long it happened to take.
         let cpu_read_at = Instant::now();
         let memory_probe = cgroup::memory(root, &own_cgroup, &mountinfo);
 
         // Built on every sample, limit or not: a limit says what the ceiling is, never whose
         // usage the cgroup holds. Several workers sharing one container share its limit, and
         // only this worker's own tree is this worker's figure.
-        // A process started after the tree was read and before `cgroup.procs` was makes an
-        // exclusive cgroup look shared. One rebuild catches it, so one spawn does not flip a
-        // sample between the cgroup's figures and the tree's.
-        let probed: Vec<&Path> = [cpu_probe.as_ref().map(|p| &p.2), memory_probe.as_ref().map(|p| &p.2)]
-            .into_iter()
-            .flatten()
-            .map(std::path::PathBuf::as_path)
-            .collect();
-        let mut tree = own_process_tree();
-        let mut members: HashSet<u32> = tree.iter().copied().collect();
-        if probed.iter().any(|dir| !cgroup::is_exclusive(dir, &members)) {
-            tree = own_process_tree();
-            members = tree.iter().copied().collect();
-        }
-        let exclusive = |dir: &Path| cgroup::is_exclusive(dir, &members);
+        let mine = own_processes();
+        let exclusive = |dir: &Path| cgroup::is_exclusive(dir, &mine);
 
         let cpu = match cpu_probe {
             Some((time, limit, dir)) if exclusive(&dir) => CpuReading {
@@ -421,7 +414,7 @@ mod platform {
             probe => {
                 let limit = probe.and_then(|(_, limit, _)| limit);
                 CpuReading {
-                    time: tree_cpu_time(&tree, carried),
+                    time: tree_cpu_time(&mine, carried),
                     at: Instant::now(),
                     source: CpuSource::Tree,
                     limit_cores: limit.unwrap_or_else(host_cores),
@@ -438,7 +431,7 @@ mod platform {
             probe => {
                 let limit = probe.and_then(|(_, limit, _)| limit);
                 MemoryReading {
-                    used_bytes: tree_memory(&tree),
+                    used_bytes: tree_memory(&mine),
                     limit_bytes: limit.or_else(host_memory_total),
                     limited: limit.is_some(),
                 }
@@ -470,8 +463,9 @@ mod platform {
     }
 
     /// `utime + stime + cutime + cstime` from a `/proc/<pid>/stat` line, the 14th to 17th fields.
-    /// Counted from after the command name's closing paren, as [`parse_ppid`] does: what follows
-    /// it is the 3rd field on.
+    /// The 2nd field, the command name, is in parentheses and may itself contain spaces and
+    /// parentheses, so the fields are counted from the last closing one: what follows it starts at
+    /// the 3rd field.
     pub(super) fn parse_cpu_ticks(stat: &str) -> Option<u64> {
         let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().skip(11).take(4).collect();
         if fields.len() < 4 {
@@ -519,49 +513,8 @@ mod platform {
             .and_then(|n| n.parse().ok())
     }
 
-    /// This process's own pid and every descendant of it -- the process tree a worker's own
-    /// cgroup should hold exclusively, a runtime child included. Built fresh each sample: a
-    /// child spawned or reaped since the last one changes what "exclusive" means.
-    pub(super) fn own_process_tree() -> Vec<u32> {
-        let mut children_of: HashMap<u32, Vec<u32>> = HashMap::new();
-        if let Ok(entries) = std::fs::read_dir("/proc") {
-            for entry in entries.flatten() {
-                let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
-                    continue;
-                };
-                if let Some(ppid) = read_ppid(pid) {
-                    children_of.entry(ppid).or_default().push(pid);
-                }
-            }
-        }
-        let mut seen = HashSet::new();
-        let mut mine = Vec::new();
-        let mut stack = vec![std::process::id()];
-        while let Some(pid) = stack.pop() {
-            if seen.insert(pid) {
-                mine.push(pid);
-                if let Some(children) = children_of.get(&pid) {
-                    stack.extend(children.iter().copied());
-                }
-            }
-        }
-        mine
-    }
-
-    fn read_ppid(pid: u32) -> Option<u32> {
-        parse_ppid(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
-    }
-
-    /// `/proc/<pid>/stat`'s second field (the command name) is parenthesized and may itself hold
-    /// spaces or parens of its own, so this splits after its closing paren rather than counting
-    /// fields from the front. What follows is `state ppid ...`.
-    fn parse_ppid(stat: &str) -> Option<u32> {
-        stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
-    }
-
     mod cgroup {
         use super::host_memory_total;
-        use std::collections::HashSet;
         use std::path::{Path, PathBuf};
         use std::time::Duration;
 
@@ -622,12 +575,12 @@ mod platform {
         /// children at once -- except the root, which the kernel exempts from that rule -- so a
         /// worker placed there directly, sharing it with other cgroups' processes, is exactly the
         /// case this check exists to catch; v1 allows the same split at any level.
-        pub(crate) fn is_exclusive(dir: &Path, mine: &HashSet<u32>) -> bool {
+        pub(crate) fn is_exclusive(dir: &Path, mine: &[u32]) -> bool {
             let mut named_any = false;
             subtree_names_only(dir, mine, &mut named_any) && named_any
         }
 
-        fn subtree_names_only(dir: &Path, mine: &HashSet<u32>, named_any: &mut bool) -> bool {
+        fn subtree_names_only(dir: &Path, mine: &[u32], named_any: &mut bool) -> bool {
             let Ok(procs) = std::fs::read_to_string(dir.join("cgroup.procs")) else {
                 return false;
             };
@@ -1416,7 +1369,7 @@ mod platform {
             fn is_exclusive_when_cgroup_procs_names_only_this_processs_own_tree() {
                 let root = dir("exclusive-yes");
                 std::fs::write(root.join("cgroup.procs"), "10\n11\n").unwrap();
-                let mine = HashSet::from([10, 11, 12]);
+                let mine = [10, 11, 12];
                 assert!(is_exclusive(&root, &mine));
                 let _ = std::fs::remove_dir_all(&root);
             }
@@ -1425,7 +1378,7 @@ mod platform {
             fn is_not_exclusive_when_cgroup_procs_names_an_unrelated_pid() {
                 let root = dir("exclusive-no");
                 std::fs::write(root.join("cgroup.procs"), "10\n999\n").unwrap();
-                let mine = HashSet::from([10]);
+                let mine = [10];
                 assert!(!is_exclusive(&root, &mine));
                 let _ = std::fs::remove_dir_all(&root);
             }
@@ -1433,7 +1386,7 @@ mod platform {
             #[test]
             fn is_not_exclusive_when_cgroup_procs_cannot_be_read() {
                 let root = dir("exclusive-unreadable");
-                assert!(!is_exclusive(&root, &HashSet::new()));
+                assert!(!is_exclusive(&root, &[]));
                 let _ = std::fs::remove_dir_all(&root);
             }
 
@@ -1447,7 +1400,7 @@ mod platform {
                 let child = root.join("other.scope");
                 std::fs::create_dir_all(&child).unwrap();
                 std::fs::write(child.join("cgroup.procs"), "999\n").unwrap();
-                let mine = HashSet::from([10]);
+                let mine = [10];
                 assert!(!is_exclusive(&root, &mine));
                 let _ = std::fs::remove_dir_all(&root);
             }
@@ -1459,7 +1412,7 @@ mod platform {
                 let child = root.join("runtime.scope");
                 std::fs::create_dir_all(&child).unwrap();
                 std::fs::write(child.join("cgroup.procs"), "11\n").unwrap();
-                let mine = HashSet::from([10, 11]);
+                let mine = [10, 11];
                 assert!(is_exclusive(&root, &mine));
                 let _ = std::fs::remove_dir_all(&root);
             }
@@ -1569,11 +1522,8 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
-    use super::{CpuReading, CpuSource, MemoryReading, host_cores};
-    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
-    };
+    use super::{CpuReading, CpuSource, MemoryReading, host_cores, own_processes};
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
     use windows_sys::Win32::System::ProcessStatus::{
         GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
     };
@@ -1584,16 +1534,16 @@ mod platform {
     /// read yet. This measures this process's tree against the whole host, the same as any
     /// unlimited machine.
     pub(super) fn sample(carried: &mut Carried) -> (CpuReading, MemoryReading) {
-        let tree = own_process_tree();
+        let mine = own_processes();
         let cpu = CpuReading {
-            time: tree_cpu_time(&tree, carried),
+            time: tree_cpu_time(&mine, carried),
             at: std::time::Instant::now(),
             source: CpuSource::Tree,
             limit_cores: host_cores(),
             limited: false,
         };
         let memory = MemoryReading {
-            used_bytes: tree_memory(&tree),
+            used_bytes: tree_memory(&mine),
             limit_bytes: host_memory_total(),
             limited: false,
         };
@@ -1665,33 +1615,6 @@ mod platform {
         ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64
     }
 
-    /// This process and every descendant of it, by the parent each process names. Windows does
-    /// not reparent an orphan, and reuses its parent's pid, so a process older than the one its
-    /// parent pid now names is somebody else's child (`super::descendants`).
-    pub(super) fn own_process_tree() -> Vec<u32> {
-        let mut entries = Vec::new();
-        // SAFETY: a process snapshot takes no process id, and an invalid handle is checked.
-        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-        if snapshot != INVALID_HANDLE_VALUE {
-            let snapshot = Handle(snapshot);
-            let mut entry = PROCESSENTRY32W {
-                dwSize: size_of::<PROCESSENTRY32W>() as u32,
-                ..Default::default()
-            };
-            // SAFETY: a live snapshot handle, and an entry whose `dwSize` names its own size.
-            let mut more = unsafe { Process32FirstW(snapshot.0, &mut entry) } != 0;
-            while more {
-                entries.push((entry.th32ProcessID, entry.th32ParentProcessID));
-                // SAFETY: as above.
-                more = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;
-            }
-        }
-        let created = |pid: u32| Handle::open(pid)?.times().map(|(creation, _)| creation);
-        super::descendants(std::process::id(), &entries, created)
-            .into_iter()
-            .collect()
-    }
-
     pub(super) use super::Carried;
 
     /// Every process in `tree`'s CPU time, and what `carried` holds of those that have left it.
@@ -1748,37 +1671,6 @@ impl Carried {
         self.last = live;
         total
     }
-}
-
-/// `root` and every process descending from it, given each process's `(pid, parent pid)`. A
-/// child counts only when `created` says it is no older than the parent it names: a parent pid
-/// outlives its process on Windows, and a pid reused since then would otherwise adopt a
-/// stranger's children. A process `created` cannot answer for has gone, and counts nothing.
-#[cfg(any(windows, test))]
-fn descendants(
-    root: u32,
-    entries: &[(u32, u32)],
-    created: impl Fn(u32) -> Option<u64>,
-) -> std::collections::HashSet<u32> {
-    let mut children_of: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
-    for &(pid, parent) in entries {
-        if pid != parent {
-            children_of.entry(parent).or_default().push(pid);
-        }
-    }
-    let mut mine = std::collections::HashSet::from([root]);
-    let mut stack = vec![(root, created(root).unwrap_or(0))];
-    while let Some((parent, parent_created)) = stack.pop() {
-        for &child in children_of.get(&parent).into_iter().flatten() {
-            match created(child) {
-                Some(child_created) if child_created >= parent_created && mine.insert(child) => {
-                    stack.push((child, child_created))
-                }
-                _ => {}
-            }
-        }
-    }
-    mine
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
@@ -1938,44 +1830,31 @@ pub(crate) mod tests {
         assert_eq!(usage.disk_total_bytes, None);
     }
 
-    /// A child that spins, killed when dropped so a failed assert does not leave it running.
-    struct Spinning(std::process::Child);
-
-    impl Spinning {
-        fn start() -> Spinning {
-            Spinning(
-                crate::process::shell("while :; do :; done", "for /l %i in (0,0,1) do @rem")
-                    .spawn()
-                    .expect("a shell starts"),
-            )
-        }
+    /// A child that spins until it is dropped, started as a runtime is.
+    fn spinning() -> crate::process::Contained {
+        let mut spin = crate::process::shell("while :; do :; done", "for /l %i in (0,0,1) do @rem");
+        crate::process::Contained::spawn(&mut spin).expect("a shell starts")
     }
 
-    impl Drop for Spinning {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
-    /// The runtime is a child of its supervisor, so a worker's tree is what holds it.
     #[test]
-    fn the_process_tree_holds_a_child() {
-        let child = Spinning::start();
-        let tree = platform::own_process_tree();
-        assert!(tree.contains(&std::process::id()), "the tree starts at this process");
-        assert!(tree.contains(&child.0.id()), "and holds its child");
+    fn a_workers_processes_are_itself_and_the_runtime_it_runs() {
+        let own = std::process::id();
+        assert_eq!(own_processes(), [own]);
+        let runtime = spinning();
+        assert_eq!(own_processes(), [own, runtime.id()]);
+        drop(runtime);
+        assert_eq!(own_processes(), [own], "a runtime that is gone is no longer counted");
     }
 
     /// A busy runtime is a busy worker. This process sleeps while its child spins, so only the
-    /// child's time can account for what the tree spent. It waits for that time rather than
+    /// child's time can account for what the two spent. It waits for that time rather than
     /// timing a second: on a loaded machine the child gets less than a core.
     #[test]
-    fn the_process_trees_cpu_counts_a_busy_child() {
-        let _child = Spinning::start();
-        let tree = platform::own_process_tree();
+    fn a_workers_cpu_counts_a_busy_runtime() {
+        let _runtime = spinning();
+        let mine = own_processes();
         let mut carried = Default::default();
-        let mut read = || platform::tree_cpu_time(&tree, &mut carried).expect("every process in the tree is running");
+        let mut read = || platform::tree_cpu_time(&mine, &mut carried).expect("both processes are running");
         let before = read();
         let start = Instant::now();
         let mut spent = Duration::ZERO;
@@ -1985,58 +1864,20 @@ pub(crate) mod tests {
         }
         assert!(
             spent >= Duration::from_millis(300),
-            "a spinning child spent {spent:?} in {:?}, by the tree's count",
+            "a spinning runtime spent {spent:?} in {:?}, by the worker's count",
             start.elapsed()
         );
     }
 
     #[test]
-    fn the_process_trees_memory_counts_a_child() {
-        let child = Spinning::start();
-        let tree = platform::own_process_tree();
-        let alone = platform::tree_memory(&[std::process::id()]);
-        let with_child = platform::tree_memory(&tree);
+    fn a_workers_memory_counts_its_runtime() {
+        let _runtime = spinning();
+        let alone = own_memory_bytes();
+        let with_runtime = platform::tree_memory(&own_processes());
         assert!(alone > 0, "this process has a footprint");
         assert!(
-            with_child > alone,
-            "child {} adds to {alone} bytes, but the tree read {with_child}",
-            child.0.id()
-        );
-    }
-
-    #[test]
-    fn descendants_follow_parents_down_from_the_root() {
-        let entries = [(1, 0), (10, 1), (11, 10), (12, 11), (20, 2)];
-        assert_eq!(
-            descendants(10, &entries, |_| Some(0)),
-            std::collections::HashSet::from([10, 11, 12])
-        );
-    }
-
-    /// Windows keeps a dead parent's pid in its children's entries and reuses it. A process older
-    /// than the one its parent pid now names was some earlier holder's child.
-    #[test]
-    fn descendants_skip_a_child_older_than_the_parent_it_names() {
-        let entries = [(10, 1), (11, 10), (12, 10)];
-        let created = |pid| match pid {
-            10 => Some(500),
-            11 => Some(100),
-            12 => Some(600),
-            _ => None,
-        };
-        assert_eq!(
-            descendants(10, &entries, created),
-            std::collections::HashSet::from([10, 12])
-        );
-    }
-
-    #[test]
-    fn descendants_skip_a_child_that_has_gone() {
-        let entries = [(10, 1), (11, 10), (12, 11)];
-        let created = |pid| (pid != 11).then_some(0);
-        assert_eq!(
-            descendants(10, &entries, created),
-            std::collections::HashSet::from([10])
+            with_runtime > alone,
+            "the runtime adds to {alone} bytes, but the two read {with_runtime}"
         );
     }
 
