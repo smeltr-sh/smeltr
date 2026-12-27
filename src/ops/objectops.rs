@@ -9,13 +9,14 @@ use std::borrow::Cow;
 use crate::core::column::{Column, DataType, Scalar, StrBuilder, VarType};
 use crate::core::ctx::Ctx;
 use crate::core::variant;
+use crate::format::row_value::{Read, RowValue};
 use crate::format::tag::{self, Tag};
 
 /// A function over an object's keys, as `IrKind::ObjectOp` carries it.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum ObjectOp {
-    /// `keys(o)`: the object's keys on each row, in the order the serializer writes them: each field that holds a
-    /// value, then each of its unclaimed fields' keys that no field has.
+    /// `keys(o)`: the object's keys on each row, in the order the serializer writes them: each field that has a value,
+    /// then the key of each unclaimed field that has a value and that no field names.
     Keys,
     /// `entries(o)`: each key `keys` gives, with its value, as `{key, value}`.
     Entries,
@@ -221,23 +222,17 @@ pub(crate) fn get(ctx: &mut Ctx, objects: &Column, key: &Column) -> Column {
 
 /// The keys and values of `object`'s row `row`, in `keys`' order.
 fn each_entry(object: &Column, row: usize) -> Vec<(Cow<'_, str>, Tag<'_>)> {
-    let DataType::Struct(fields, _) = object.data_type() else {
+    let Read::Object(members) = (RowValue::Cell { col: object, row }).read() else {
         return Vec::new();
     };
-    let mut out: Vec<(Cow<'_, str>, Tag<'_>)> = Vec::new();
-    for (name, _) in &fields {
-        if let Some(v) = object.field(name).and_then(|f| tag::row_tag(f, row)) {
-            out.push((Cow::Owned(name.clone()), v));
-        }
-    }
-    if let Some(Tag::Object(unclaimed)) = object.unclaimed_fields().and_then(|u| tag::row_tag(u, row)) {
-        out.extend(
-            unclaimed
-                .into_iter()
-                .filter(|(k, _)| !fields.iter().any(|(n, _)| n == k)),
-        );
-    }
-    out
+    let value = |member| match member {
+        RowValue::Cell { col, row } => tag::row_tag(col, row),
+        RowValue::Variant(v) => tag::decode(v),
+        RowValue::Object { .. } | RowValue::Scalar(_) => unreachable!("a column's members are cells and variants"),
+    };
+    (members.into_iter())
+        .filter_map(|(key, member)| Some((key, value(member)?)))
+        .collect()
 }
 
 /// A column of `ty` holding `values`, each of which fits it.
