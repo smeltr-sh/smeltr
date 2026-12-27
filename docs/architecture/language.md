@@ -4,10 +4,19 @@ A system of the [design document](../smeltr-design.md).
 
 A pipeline's steps are written for one record. They read and write it by name,
 and every name is a path in one tree. Every value has a type the compiler knows
-before anything runs. A record key a step reads is declared, with a type; every
-other key passes through untouched. This file says what a pipeline means. How a
-record is held in memory is the [columnar data model](columnar-data-model.md);
-how a pipeline becomes instructions is the [compiler](compiler.md).
+before anything runs. A record key a step declares has a type; every other key
+passes through untouched. This file says what a pipeline means. How a record is
+held in memory is the [columnar data model](columnar-data-model.md); how a
+pipeline becomes instructions is the [compiler](compiler.md).
+
+```mermaid
+flowchart LR
+  key["a record's key"] --> read{"declared?"}
+  read -- yes --> field["a declared field, with a type"]
+  read -- no --> pass["an unclaimed field, passed through"]
+  field --> enc["the encoder nests the paths, once"]
+  pass --> enc
+```
 
 ## A record is one tree of paths
 
@@ -58,38 +67,39 @@ variant                    a value whose shape only the record knows
 null                       no value
 ```
 
-Arithmetic on two `i64` yields `i64`, and with an `f64` on either side
-yields `f64`: the `i64` widens, wherever an `i64` and an `f64` meet, in a
-comparison, a ternary, `??`, `min` and `max`, an array's elements, a
-struct's field, a push and a write to an `f64` name. `array<i64>` beside
-`array<f64>` is `array<f64>`. `/` yields `f64`; `idiv(a, b)` divides and
-truncates toward zero as `%` does, an `i64` from two `i64`s and an `f64`
-beside an `f64`, and a divisor of zero fails the record. An `i64` result that overflows fails the record: null, with an
-`Overflow` exception. An `f64` result fails it too, since smeltr holds no infinite or NaN `f64`: an infinity is an
-`Overflow`, a NaN, as `(-8) ** 0.5` gives, a `NaN`, and a literal too large for a float is a compile error. A
+Arithmetic on two `i64` yields `i64`, and with an `f64` on either side yields
+`f64`: the `i64` widens, wherever an `i64` and an `f64` meet, in a comparison,
+a ternary, `??`, `min` and `max`, an array's elements, a struct's field, a push
+and a write to an `f64` name. `array<i64>` beside `array<f64>` is `array<f64>`.
+`/` and `**` yield `f64`; `idiv(a, b)` divides and truncates toward zero as `%`
+does, an `i64` from two `i64`s and an `f64` beside an `f64`, and a divisor of
+zero fails the record. An `i64` result that overflows fails the record: null,
+with an `Overflow` exception. An `f64` result fails it too, since smeltr holds
+no infinite or NaN `f64`: an infinity is an `Overflow`, a NaN, as `(-8) ** 0.5`
+gives, a `NaN`, and a literal too large for a float is a compile error. A
 `datetime` or `duration` operand yields the type its operator says.
 
-`+` takes two texts or two numbers; `str + i64` is a compile error. Text
-from a number is a template literal or `toString()`; a number from text is
-`parseInt()` or `parseFloat()`. No operator renders a value to fit beside
-another.
+`+` takes two texts, two numbers, two arrays, a `datetime` and a `duration`, or
+two `duration`s; `str + i64` is a compile error. Text from a number is a
+template literal or `toString()`; a number from text is `parseInt()` or
+`parseFloat()`. No operator renders a value to fit beside another.
 
 `bytes` is not text. A function of text, `trim`, `split`, a regex or
 `parseTime` among them, takes `str`, and `bytes` there is a compile error.
-What reads bytes as bytes takes them: `length` counts bytes, `md5`, `sha1`,
-`sha256` and `sha512` hash either, `==` and `!=` compare two, and a fold's
-`+` joins bytes to bytes, never to text. Bytes have one spelling as text,
-base64, wherever they become text without a form named: the encoder,
-`toString`, `as str`, a template literal, `join`, and a field's text, such as an
-Elasticsearch index read from a `bytes` field. `toString(b, form)` names the
-form, `"base64"`, `"hex"` or `"binary"`, and `parseBytes(text, form)` reads
-it back; `as bytes` and a declared `bytes` field read base64. `decode(b, encoding)` reads bytes as text in an encoding, as a
-source's `encoding` reads its records, and marks the row `InvalidUtf8` where it
-replaces a byte or `GuessedEncoding` where `"auto"` guesses, as a source does;
-`encode(text, encoding)` is the
-text's bytes in a charset. A form or an encoding the call cannot use, text
-that is not the form, or a character the charset cannot spell is null with a
-`CoercionRefused` error.
+Functions that handle bytes operate directly on them: `length` counts bytes,
+`md5`, `sha1`, `sha256` and `sha512` hash either, `==` and `!=` compare two,
+`indexOf`, `lastIndexOf` and `includes` search them, and `concat` joins bytes
+to bytes, never to text. Bytes have one spelling as text, base64, wherever they
+become text without a form named: the encoder, `toString`, `as str`, a template
+literal, `join`, and a field's text, such as an Elasticsearch index read from a
+`bytes` field. `toString(b, form)` names the form, `"base64"`, `"hex"` or
+`"binary"`, and `parseBytes(text, form)` reads it back; `as bytes` and a
+declared `bytes` field read base64. `decode(b, encoding)` reads bytes as text
+in an encoding, as a source's `encoding` reads its records, and marks the row
+`InvalidUtf8` where it replaces a byte or `GuessedEncoding` where `"auto"`
+guesses, as a source does; `encode(text, encoding)` is the text's bytes in a
+charset. A form or an encoding the call cannot use, text that is not the form,
+or a character the charset cannot spell is null with a `CoercionRefused` error.
 
 A binary message is read out of `bytes` by byte position: a number with
 `readInt` or `readFloat`, in the byte order the call names or big, and bytes
@@ -120,7 +130,7 @@ msg = __source.bytes.unpack({version: "u8", len: "u16", host: "str(len)", port: 
 
 ## Null
 
-`null`, `undefined` and missing are one nothing-value. Reading an absent field
+`null` and missing are one nothing-value. Reading an absent field
 yields null; null propagates through arithmetic and never coerces to zero.
 A comparison is true or false on every record: `==` is true where both sides
 are null and false where one is, `!=` is its negation, and an ordering with
@@ -189,67 +199,73 @@ null and Smeltr records an exception.
 
 An `f64` into `i64` rounds, half away from zero: `2.5` is `3` and `-2.5` is
 `-3`; nothing truncates, and a value out of `i64`'s range refuses. Text into
-`i64` reads the number, `"007"`, `"+5"` and `"2.5"` alike, then rounds the
-same way. An epoch's unit
-is read from its magnitude; a duration's count is micros. Bytes and text
-convert through base64, and text that is not base64 refuses. One element that refuses refuses the record's
-whole array; a leaf the object lacks is null, and a key an open object type
-does not name is kept as it arrived, among the object's unclaimed fields. A
-closed object type keeps its fields and drops each such key, silently: the
-type says so. A blank value under a
-declared number, bool, datetime or duration is nothing: the field is null
-and the record is clean. A declared `str` keeps the empty text. A time with no format,
-declared or given to `parseTime`, is recognized from its text, and a batch
-whose rows share one format pays for that search once, not once a row. A
-field declared as an object is its leaves, each declared:
-`source: {ip: str, port: i64};` declares two. A first write binds its
-target to the value's type, so `y = 1` declares `y` as `i64`. `null` and
-`[]` have none: a name first written either takes the type the writes after
-it in the block blend to, so `let out = []; for (let x of xs) { out =
-push(out, x * 2); }` makes `out` an `array<i64>`. A write whose type cannot blend
-with the writes before it is a compile error: `[]` is an array, so `let l =
-[]; l = "s";` is refused. A name so typed before an `if`, a loop or a `try`
-keeps that type inside it, as `let l = [1]` would. With no write after it to give one, the first write names the
-type: `x: i64 = null`, `xs: array<str> = []`. A
-declaration after it of the type it holds restates it and does nothing, so a
-pipeline another calls may declare the fields its caller writes. One of
-another type is a compile error, as is one of a path under it or of a
-key an open object may hold: after `x = $.v`, `x: i64;`, `x.a: str;` and,
-after a JSON parse, `k: str;` each name the conversion instead. A later
-assignment keeps the type and converts nothing: an `i64` widens to `f64`,
-a value holds in a `variant`, and any other value is a compile error naming
-`expr as type`. An object written over an object replaces it, type and all,
-as `$ = e` replaces the record. Inside an `if` or a loop, where the write
+`i64` reads the number, `"007"`, `"+5"` and `"2.5"` alike, then rounds the same
+way. An epoch's unit is read from its magnitude; a duration's count is micros.
+Bytes and text convert through base64, and text that is not base64 refuses. One
+element that refuses refuses the record's whole array; a leaf the object lacks
+is null, and a key an open object type does not name is kept as it arrived,
+among the object's unclaimed fields. A closed object type keeps its fields and
+drops each such key, silently: the type says so.
+
+A blank value under a declared number, bool, datetime or duration is nothing:
+the field is null and the record is clean. A declared `str` keeps the empty
+text. A time with no format, declared or given to `parseTime`, is recognized
+from its text, and a batch whose rows share one format pays for that search
+once, not once a row.
+
+A field declared as an object is its leaves, each declared: `source: {ip: str,
+port: i64};` declares two.
+
+A first write binds its target to the value's type, so `y = 1` declares `y` as
+`i64`. `null` and `[]` have none: a name first written either takes the type
+the writes after it in the block blend to, so `let out = []; for (let x of xs)
+{ out = push(out, x * 2); }` makes `out` an `array<i64>`. A write whose type
+cannot blend with the writes before it is a compile error: `[]` is an array, so
+`let l = []; l = "s";` is refused. A name so typed before an `if`, a loop or a
+`try` keeps that type inside it, as `let l = [1]` would. With no write after it
+to give one, the first write names the type: `x: i64 = null`, `xs: array<str> =
+[]`. A declaration after it of the type it holds restates it and does nothing,
+so a pipeline another calls may declare the fields its caller writes. One of
+another type is a compile error, as is one of a path under it or of a key an
+open object may hold: after `x = $.v`, `x: i64;`, `x.a: str;` and, after a JSON
+parse, `k: str;` each name the conversion instead.
+
+A later assignment keeps the type and converts nothing: an `i64` widens to
+`f64`, a value holds in a `variant`, and any other value is a compile error
+naming `expr as type`. An object written over an object replaces it, type and
+all, as `$ = e` replaces the record. Inside an `if` or a loop, where the write
 reaches only some records, the object keeps its type the same way: its fields
 take the value's, a field the value lacks is null, a key of the value that an
 open object has no field for joins the object's unclaimed fields, and an open
-value does not fit a closed object. `expr as type` converts the value, whatever it is, by the same
-table. Only `name: type = expr` changes a leaf's type, and it converts only a
-variant: `x: i64 = $.v`, `y: array<str> = []`, `x: str = x as str`. An object converted to an object type
-takes each field from the value's field of that name, else from a key of its
-unclaimed fields; an open type keeps the value's other keys, and a closed one
-drops each. A name is bound at the top level. A first write inside an `if`
-or a loop binds the name there, typed by every write to it in that
-construct, and null on a record no arm ran: `if (c) x = 1; else x = "1";` makes
-`x` a variant, and a lone `if (c) x = 1;` an `i64`. The name is declared
-ahead of the construct, so a read inside it that no write there comes before
-reads null, which compiles with a warning. A declaration inside the
-construct states that type instead, once, and the construct's other writes
-keep it; a declaration there of a name bound outside is a compile error, and
-`let` binds the body's own names. Where the record may hold a key of the
-name, a record no write runs on keeps the key, converted: the name is declared
-before the construct as `name: type = name`. A
-parse function that cannot read its text is an exception, as a
-declared field that refuses is.
+value does not fit a closed object.
+
+`expr as type` converts the value, whatever it is, by the same table. Only
+`name: type = expr` changes a leaf's type, and it converts only a variant: `x:
+i64 = $.v`, `y: array<str> = []`, `x: str = x as str`. An object converted to
+an object type takes each field from the value's field of that name, else from
+a key of its unclaimed fields; an open type keeps the value's other keys, and a
+closed one drops each.
+
+A name is bound at the top level. A first write inside an `if` or a loop binds
+the name there, typed by every write to it in that construct, and null on a
+record no arm ran: `if (c) x = 1; else x = "1";` makes `x` a variant, and a
+lone `if (c) x = 1;` an `i64`. The name is declared ahead of the construct, so
+a read inside it that no write there comes before reads null, which compiles
+with a warning. A declaration inside the construct states that type instead,
+once, and the construct's other writes keep it; a declaration there of a name
+bound outside is a compile error, and `let` binds the body's own names. Where
+the record may hold a key of the name, a record no write runs on keeps the key,
+converted: the name is declared before the construct as `name: type = name`.
+
+A parse function that cannot read its text is an exception, as a declared field
+that refuses is.
 
 A record key no field declares passes through untouched in the unclaimed
-fields, and leaves as it arrived: an integer stays an integer, a float a
-float, and records that disagree each keep their own. The object that holds it
-is open ([below](#an-object-is-closed-or-open)), so a read reaches it as a
-variant, and a conversion, `n: i64 = $.k`, is the only path to a typed value
-from it. A
-read of a key a closed object lacks is a compile error, wherever it
-appears.
+fields, and leaves as it arrived: an integer stays an integer, a float a float,
+and records that disagree each keep their own. The object that holds it is open
+([below](#an-object-is-closed-or-open)), so a read reaches it as a variant, and
+a conversion, `n: i64 = $.k`, is the only path to a typed value from it. A read
+of a key a closed object lacks is a compile error, wherever it appears.
 
 ```text
   record key ──► declared?  ── yes ──► coerce ──► typed column
@@ -293,17 +309,17 @@ A field a parse writes and nothing types takes the type the schemas the
 pipeline produces give it, where they name it, agree, and give a type a parse
 can read from text (`str`, `i64`, `f64`, `bool` or `datetime`). Otherwise a CSV
 header is `str`, and a grok capture takes its pattern's type: `INT` and
-`POSINT` give `i64`, `NUMBER` gives `f64`, and `HTTPDATE`, `SYSLOGTIMESTAMP`
-and `TIMESTAMP_ISO8601` give a `datetime`, read as the pattern writes it. A
-pattern's `datetime` keeps its format where the schemas also say `datetime`. A
-custom pattern that is only `%{NAME}` gives `NAME`'s type. Any other capture is
-`str`, and so is one that two of a step's patterns type differently. A `json`,
-`kv`, `cef` or `xml` parse finds its keys only on the record, so it converts each key the
-schemas type as it lays it into the unclaimed fields: a value that does not
-convert becomes null and raises an exception on its record. A key no schema types
-keeps what it arrived as. Every such key stays a variant to the steps after the
-parse, so a step that reads one by name declares it. A `json`, `kv`, `cef` or
-`xml` parse lays keys no guard reaches, so it runs outside every `if` and loop.
+`POSINT` give `i64`, `NUMBER` and `BASE10NUM` give `f64`, and `HTTPDATE`,
+`SYSLOGTIMESTAMP` and `TIMESTAMP_ISO8601` give a `datetime`, read as the
+pattern writes it. A pattern's `datetime` keeps its format where the schemas
+also say `datetime`. Any other capture is `str`, and so is one that two of a
+step's patterns type differently. A `json`, `kv`, `cef` or `xml` parse finds
+its keys only on the record, so it converts each key the schemas type as it
+lays it into the unclaimed fields: a value that does not convert becomes null
+and raises an exception on its record. A key no schema types keeps what it
+arrived as. Every such key stays a variant to the steps after the parse, so a
+step that reads one by name declares it. A `json`, `kv`, `cef` or `xml` parse
+lays keys no guard reaches, so it runs outside every `if` and loop.
 
 `grok`'s built-in patterns include whole lines, a syslog line or a web access
 log line, and each of those names its own fields as the Elastic Common Schema
@@ -318,12 +334,11 @@ character becomes U+FFFD, and a number an f64 cannot hold becomes no value.
 
 `csv` and `kv` read their variants the same way, and text no variant reads is
 an `Unparsable`. In `csv`, spaces may follow a closing quote, and a quote the
-record never closes runs to its end; that record is an `Unparsable`, since
-its last field may be cut. In `kv`, a key with no
-`kvSep` is a bare key whose value is `"true"`. Variants that contradict each
-other are options: `csv`'s `quote`, an `escape` in place of a doubled quote,
-`squeeze` for runs of the delimiter, and `trim`, and `kv`'s `escapes`, under
-which a backslash escapes any character in any value.
+record never closes runs to its end; that record is an `Unparsable`, since its
+last field may be cut. Variants that contradict each other are options: `csv`'s
+`quote`, an `escape` in place of a doubled quote, `squeeze` for runs of the
+delimiter, and `trim`, and `kv`'s `escapes`, under which a backslash escapes
+any character in any value.
 
 `cef` reads ArcSight's Common Event Format. It skips text before `CEF:`, such
 as a syslog header, and names the seven header fields as the specification
@@ -414,37 +429,46 @@ arrows (`xs.map(x => x * 2)`), and type annotations on a field, a local, a
 parameter and a return. Every list, of arguments,
 parameters, array items, object entries or object type fields, may end in a
 comma, and a plain name alone in an object literal is a key and its value:
-`{level}` is `{level: level}`. It is shared by evaluation steps,
-filters and code blocks, and everything compiles to the same instructions.
-Sugar desugars in the parser and adds no execution mode. A function is a
-value: an arrow, `(a, b) => a + b` or `x => { let y = x * 2; y }`, is bound
-with `let`, passed to a function and called, and so is a declared function's
-name. It reads the names where it was written. A name that holds a function
-holds nothing else. An object body takes parentheses, `x => ({x})`, as in
-TypeScript. `map` and `filter` are functions of the prelude, written in the
-language as a `for...of` loop that pushes. A loop over an array vectorizes
-where its trips do not depend on one another: each name its body writes
-outside its own locals is written once, as an associative accumulator, a
-`push` or an overwrite, at the top level or under `if`s, and read nowhere else
-in the body, and nothing in the body leaves the loop. Any other loop body is a
-row barrier. Every call is
-inlined; recursion is accepted only as a tail call of a declared function,
-which becomes a loop. A call standing alone is a statement, and its value is
-dropped. A call in an operand of `?:`, `&&`, `||` or `??` runs only on the records
-that reach it. A loop that cannot be bounded at compile time stops when its
-time budget runs out. Every such loop in a `Code` block shares one budget, and
-so do all the records that run together: a batch, or one slice of a large one.
-Precedence is TypeScript's, three times excepted:
-bitwise binds tighter than comparison, so `flags & 3 == 3` is `(flags & 3) ==
-3`; exponentiation binds tighter than unary minus, so `-a ** b` is `-(a **
-b)`; and `??` binds below `&&` and `||`, so `a ?? b || c` is `a ?? (b || c)`
-where TypeScript refuses the mix. An array literal nests: `[[1]]` is
-`array<array<i64>>`. Its items meet as a ternary's branches do, so `[1, "a"]`
-is an `array<variant>`, and so are `[1] + ["a"]` and `push([1], "a")`. `a[i]`
-reads element `i` and `a[i] = x` writes it; a negative `i` counts from the end,
-as it does for `at`, `insert` and `remove`. Past the array's end the read is
-null, the write does nothing, and the record carries an `IndexOutOfRange`
-exception.
+`{level}` is `{level: level}`.
+
+The language is shared by evaluation steps, filters and code blocks, and
+everything compiles to the same instructions. Sugar desugars in the parser and
+adds no execution mode.
+
+A function is a value: an arrow, `(a, b) => a + b` or `x => { let y = x * 2; y
+}`, is bound with `let`, passed to a function and called, and so is a declared
+function's name. It reads the names where it was written. A name that holds a
+function holds nothing else. An object body takes parentheses, `x => ({x})`, as
+in TypeScript. `map` and `filter` are functions of the prelude, written in the
+language as a `for...of` loop that pushes.
+
+A loop over an array vectorizes where its trips do not depend on one another:
+each name its body writes outside its own locals is written once, as an
+associative accumulator, a `push` or an overwrite, at the top level or under
+`if`s, and read nowhere else in the body, and nothing in the body leaves the
+loop. Any other loop body is a row barrier.
+
+Every call is inlined; recursion is accepted only as a tail call of a declared
+function, which becomes a loop. A call standing alone is a statement, and its
+value is dropped. A call in an operand of `?:`, `&&`, `||` or `??` runs only on
+the records that reach it.
+
+A loop that cannot be bounded at compile time stops when its time budget runs
+out. Every such loop in a `Code` block shares one budget, and so do all the
+records that run together: a batch, or one slice of a large one.
+
+Precedence is TypeScript's, three times excepted: bitwise binds tighter than
+comparison, so `flags & 3 == 3` is `(flags & 3) == 3`; exponentiation binds
+tighter than unary minus, so `-a ** b` is `-(a ** b)`; and `??` binds below
+`&&` and `||`, so `a ?? b || c` is `a ?? (b || c)` where TypeScript refuses the
+mix.
+
+An array literal nests: `[[1]]` is `array<array<i64>>`. Its items meet as a
+ternary's branches do, so `[1, "a"]` is an `array<variant>`, and so are `[1] +
+["a"]` and `push([1], "a")`. `a[i]` reads element `i` and `a[i] = x` writes it;
+a negative `i` counts from the end, as it does for `at`, `insert` and `remove`.
+Past the array's end the read is null, the write does nothing, and the record
+carries an `IndexOutOfRange` exception.
 
 ```ts
 status: i64;                       // declares a field
@@ -634,15 +658,14 @@ Each trip writes the record's unclaimed fields whole, so a loop writing n keys
 costs time in n²; `fromEntries(pairs)` builds the same object in time linear
 in n.
 
-A parser that lays down the keys it does not declare, `json`, `kv` or `xml`,
-gives open objects, the record among them, so after one `$.typo` is a
-variant, null on every record. A closed object type keeps its fields and drops
-each other key, wherever it meets an object: one
-the parser declares, one in a declared array, and a variant converted to it,
-`q: {name: str} = q`. A variant converted to an open object type keeps the
-keys the type does not name. `csv` and `grok` give
-closed objects. An object literal is closed unless it spreads an open
-object, and a copy is open as its source is.
+Parsers that output undeclared keys (`json`, `kv`, `cef`, or `xml`) produce
+open objects, including the record itself, so `$.typo` is a variant that
+evaluates to null on every record. A closed object type keeps its fields and
+drops each other key, wherever it meets an object: one the parser declares, one
+in a declared array, and a variant converted to it, `q: {name: str} = q`. A
+variant converted to an open object type keeps the keys the type does not name.
+`csv` and `grok` give closed objects. An object literal is closed unless it
+spreads an open object, and a copy is open as its source is.
 
 An object type names each field by its path. The fields under one key make
 one object type there, open where the type is: `{a.b: i64, a.c: str, ...}` is
@@ -651,15 +674,15 @@ quoted name is one key: `{"a.b": i64}` names the key `a.b`. Object types
 under one key merge field by field, open where either is open:
 `{a: {c: i64}, a.b: str, ...}` is `{a: {c: i64, b: str, ...}, ...}`.
 
-An object a write builds without a declaration, `x = {a: 1}` or `x.a = 1`,
-is open, and the compiler knows it holds no other key: a read of one it
-lacks is a compile error, as on a closed object, and a write of one,
-`x[k] = v`, is allowed. Once a parse or a key only the record knows lays keys
-there, a read of one is a variant. A declared object type stays as it is
-declared, closed or open. Two objects meet open where
-either is, so an object a guard or a loop opens on some records is open.
-`o: {...} = o` opens an object and converts nothing: each value stays as it
-arrived, and a wrong one is found where a read of it is given a type. A
+An object a write builds without a declaration, `x = {a: 1}` or `x.a = 1`, is
+open, and the compiler knows it holds no other key: a read of one it lacks is a
+compile error, as on a closed object, and a write of one, `x[k] = v`, is
+allowed. Once a parse or a key only the record knows lays keys there, a read of
+one is a variant. A declared object type stays closed or open as it is
+declared, and a write of a new field by name adds that field to it. Two objects
+meet open where either is, so an object a guard or a loop opens on some records
+is open. `o: {...} = o` opens an object and converts nothing: each value stays
+as it arrived, and a wrong one is found where a read of it is given a type. A
 function's parameter of a closed object type given an open value is a compile
 error; a conversion to a closed type closes it.
 
@@ -681,14 +704,14 @@ a method: `o.keys()`.
 
 ## Rename
 
-A Rename, `move(o, p)` in code, moves a bound name with every path under it, and a Rename of a name
-nothing binds is a compile error: after `o` becomes `p`, `p.k` is what `o.k`
-was, and nothing is left under `o`. It is `p = o` without the copy, so it
-replaces what was under `p`. A copy `q = o` is a Rename that keeps `o`.
-Unguarded, a Rename rebinds at compile time and emits nothing. Under a guard it
-is `let t = o; o = null; p = t` on the records the guard takes, one move, so `o`
-may become `o.k`. A copy names the same slots, and under a guard or in a loop
-costs one slot per leaf.
+A Rename, `move(o, p)` in code, moves a bound name with every path under it,
+and a Rename of a name nothing binds is a compile error: after `o` becomes `p`,
+`p.k` is what `o.k` was, and nothing is left under `o`. It is `p = o` without
+the copy, so it replaces what was under `p`. A copy `q = o` is a Rename that
+keeps `o`. Unguarded, a Rename rebinds at compile time and emits nothing. Under
+a guard it is `let t = o; o = null; p = t` on the records the guard takes, one
+move. A copy names the same slots, and under a guard or in a loop costs one
+slot per leaf.
 
 ## Locals
 
