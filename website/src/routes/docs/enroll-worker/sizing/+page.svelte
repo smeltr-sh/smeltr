@@ -210,20 +210,23 @@
     destination's tables then adds to what a worker needs. It can keep one core busy. If no core is
     free, it takes CPU time from the worker's other work. If a table has a sort order, compaction
     also uses the worker's free cores, and gives them up when other work needs them. It also takes a
-    share of the worker's <a href="#share-memory">memory</a>. You can:
+    share of the worker's <a href="#share-memory">memory</a>.
   </p>
   <ul>
-    <li>Leave the worker as it is, if its CPU has room for one more busy core.</li>
     <li>
-      Add cores, if it does not have that room, or if compaction of a table with a sort order takes
-      too long.
+      If the worker's CPU does not have room for one more busy core, or if compaction of a table
+      with a sort order takes too long, add cores.
     </li>
     <li>
-      Set <code>worker.runtime.thread_limit</code> below the worker's cores, to leave some for other programs
-      on its host. Transform then has fewer threads, and compaction of a table with a sort order takes
-      longer.
+      If the worker warns that table maintenance needs more memory, add memory. Until then,
+      compaction rewrites the table's rows more often.
     </li>
-    <li>Turn off <code>maintainTable</code>, if another tool maintains the table.</li>
+    <li>
+      If other programs on the worker's host need some of its cores, set
+      <code>worker.runtime.thread_limit</code> below the number of cores the worker has. Transform then
+      has fewer threads, and compaction of a table with a sort order takes longer.
+    </li>
+    <li>If another tool maintains the table, turn off <code>maintainTable</code>.</li>
   </ul>
 
   <h2 id="disk">Disk</h2>
