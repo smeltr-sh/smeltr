@@ -45,14 +45,13 @@ into a resolved topology and then into live objects, and no runtime concern
 reaches back into the file format. A save edits the files it read and writes
 them back; nothing reconstructs a file from the compiler's structures.
 
-A bundle's problems follow from its files alone, and a group's from its own and
-`shared/`'s, so the leader judges each bundle once for what it holds: a save
-judges only the bundles it changes, against what the commit before it already
-held.
+A save judges only the bundles it changes, against what the commit before it
+already held.
 
-One check reads across worker groups. It refuses Kafka sources in two worker
-groups that read one topic in one consumer group, on the same brokers, from
-different starts.
+One check reads across worker groups. Kafka sources in two worker groups that
+read one topic in one consumer group, on the same brokers, from different
+starts are an error. Both groups still run them. Each time one of the groups
+deploys, the partitions they share move to that group's start.
 
 ## Calls, lookup tables and grok patterns
 
@@ -102,8 +101,8 @@ format by its own reader:
 Each reader gives the same table, checked as a bundle's schema is. A type is
 read as smeltr spells it, or by the name a database, a spreadsheet or a
 standard gives it, from one map every reader shares; a CSV's type the map does
-not know is read as the type it is told. ECS, OCSF and the CSV fill a field's
-example.
+not know is read as the type it is told. JSON Schema, ECS, OCSF and the CSV
+fill a field's example.
 
 The leader carries one release of ECS and the releases of OCSF its
 destinations read, compiled and cut to what smeltr reads, so each is read
@@ -116,7 +115,7 @@ a record without it.
 
 A schema is also imported: a pipeline of the bundle run over an uploaded file's
 records writes one row per field, `field`, `type`, `requirement`,
-`description` and `elasticsearch`, and the rows are the schema. A file no
+`description`, `example` and `elasticsearch`, and the rows are the schema. A file no
 reader takes comes in that way.
 
 ### What a standard's requirements become
@@ -248,9 +247,10 @@ pipeline and what it reads, so it loads and runs on its own. That is:
 - the tests that lock any of them, with the samples those tests run over
 
 With routes included, the export adds each route that runs the pipeline, its
-source, the destinations it delivers to and those their refusals go to. The
-exporter can leave out any of these, the pipeline itself included; a sample
-goes with the tests that read it.
+source, the destinations it delivers to and those their refusals go to, and
+each end-to-end test whose routes are all in the export. The exporter can
+leave out any of these, the pipeline itself included; a sample goes with the
+tests that read it.
 
 The group's own settings stay behind: its exception answers, what only they
 deliver to, and its name. The importing group runs under its own. A lookup file
