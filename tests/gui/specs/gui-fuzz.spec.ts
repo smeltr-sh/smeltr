@@ -158,6 +158,7 @@ const CHOICES = 'select, .pick-or-new [role="combobox"]';
 async function controls(page: Page, selector: string): Promise<number[]> {
   return page.locator(selector).evaluateAll(
     (els, layer) => {
+      const docs = document.querySelector('.docs-panel')?.getBoundingClientRect().left ?? Infinity;
       return els.flatMap((el, i) => {
         const e = el as HTMLElement & { disabled?: boolean; readOnly?: boolean };
         if (layer && !layer.contains(e)) return [];
@@ -167,6 +168,9 @@ async function controls(page: Page, selector: string): Promise<number[]> {
         if (e.getAttribute('aria-disabled') === 'true') return [];
         const r = e.getBoundingClientRect();
         if (r.width < 2 || r.height < 2 || getComputedStyle(e).visibility !== 'visible') return [];
+        // Under the docs, as `onScreen` allows. A table in a box that scrolls comes out from under them.
+        const wide = e.closest('table') && !e.closest('.table-wrap, .docs-panel');
+        if (wide && r.left + r.width / 2 >= docs) return [];
         // A link out of the GUI leaves what is being fuzzed. A docs link opens the docs panel.
         const href = e.getAttribute('href');
         if (href && !/^(#|\/api\/auth\/|https:\/\/smeltr\.sh\/docs)/.test(href)) return [];

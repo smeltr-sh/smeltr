@@ -125,7 +125,7 @@ export async function onScreen(page: Page, mayLock: boolean): Promise<string[]> 
           );
         if (!hit || reaches(hit)) continue;
         // The end of a row too wide for the room beside the docs, which a person narrows or closes to reach it.
-        if (e.closest('table') && hit.closest('.docs-panel')) continue;
+        if (e.closest('table') && !e.closest('.docs-panel') && hit.closest('.docs-panel')) continue;
         // Under a menu the person opened, which floats over the page until they close it.
         if (menuOpen) {
           let floating = false;
