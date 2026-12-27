@@ -12,9 +12,11 @@ use crate::leader::store::{
 /// answer "already gone" rather than moving the date.
 const WITHDRAW_CODE: &str = "UPDATE enrollment_codes SET withdrawn_at = ?2 WHERE id = ?1 AND withdrawn_at IS NULL";
 
-/// What makes an enrollment code one that can still bring a worker in. Spliced into the two queries that ask it, so the
-/// listing a warning is derived from and the withdrawal a cutover performs cannot come to mean different things.
-/// Named rather than positional, because their other bindings differ.
+/// What makes an enrollment code usable: it is not withdrawn, not expired and not used up. Whether the leader still
+/// serves under the root it names is `leader::enrollment_codes::Presenting`'s to say.
+///
+/// Spliced into the two queries that ask it, so the list an operator reads and the list a warning is derived from
+/// cannot come to mean different things. Named rather than positional, because their other bindings differ.
 const USABLE_CODE: &str = "withdrawn_at IS NULL AND (expires_at IS NULL OR expires_at > :now) \
                            AND (max_uses IS NULL OR uses < max_uses)";
 
@@ -183,7 +185,7 @@ impl Store {
         Ok(withdrawn)
     }
 
-    /// Every enrollment code that can still bring a worker in, newest first.
+    /// Every usable enrollment code (`USABLE_CODE`), newest first.
     pub(crate) fn list_usable_enrollment_codes(&self, now_ms: i64) -> Result<Vec<UsableEnrollmentCode>, StoreError> {
         let conn = self.conn();
         let mut usable = conn.prepare(&format!(
@@ -243,51 +245,6 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(())
-    }
-
-    /// Withdraws every enrollment code that can still bring a worker in and names a root outside `may_have_named`, each
-    /// with the row saying so, in one transaction. Answers with the ids withdrawn.
-    ///
-    /// An enrollment code that already brought its workers in is left alone: it enrolls nobody else whatever it names,
-    /// and withdrawing it would rewrite the provenance an operator reads it for.
-    ///
-    /// `event` is asked for a row per id, because which enrollment codes these are is not known until the transaction
-    /// has read them -- and an enrollment code withdrawn with nobody recorded as having withdrawn it is the hole
-    /// [`Store::withdraw_enrollment_code_recorded`] exists to avoid.
-    pub(crate) fn withdraw_enrollment_codes_not_naming(
-        &self,
-        may_have_named: &[&str],
-        now_ms: i64,
-        event: &dyn Fn(&str) -> SecurityEvent,
-    ) -> Result<Vec<String>, StoreError> {
-        let mut conn = self.conn();
-        let mut tx = Audited(conn.transaction()?, Vec::new());
-        // Read inside the transaction the withdrawal happens in, so an enrollment code spent between the two is not
-        // withdrawn out from under the worker it just let in.
-        let ids: Vec<String> = {
-            let mut usable = tx.prepare(&format!(
-                "SELECT id, fingerprint FROM enrollment_codes WHERE {USABLE_CODE} {NEWEST_FIRST}"
-            ))?;
-            // Filtered here rather than in the predicate: the roots an enrollment code may have been minted against are
-            // a list this leader builds, and one of them is the empty fingerprint the worker inside this process is
-            // minted an enrollment code against -- which a `<>` comparison selects and a cutover would then withdraw
-            // out from under it, stopping this leader with it.
-            usable
-                .query_map(rusqlite::named_params! { ":now": now_ms }, |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })?
-                .filter_map(|row| match row {
-                    Ok((id, fingerprint)) => (!may_have_named.contains(&fingerprint.as_str())).then_some(Ok(id)),
-                    Err(e) => Some(Err(e)),
-                })
-                .collect::<Result<_, _>>()?
-        };
-        for id in &ids {
-            tx.execute(WITHDRAW_CODE, (id, now_ms))?;
-            tx.note(&event(id));
-        }
-        tx.commit()?;
-        Ok(ids)
     }
 
     /// Two questions about the authority, and both are asked here so neither can be answered against a state that has
@@ -954,88 +911,6 @@ mod tests {
         );
         assert!(s.get_worker_credential_by_hash("t1").unwrap().is_some());
         assert!(s.get_worker_credential_by_hash("t2").unwrap().is_none());
-    }
-
-    /// A cutover withdraws exactly the enrollment codes that could still have brought a worker in under the root it
-    /// retired.
-    ///
-    /// `list_usable_enrollment_codes` is what a warning about these same enrollment codes is derived from, and the two
-    /// share one predicate. This reads the withdrawal back through that listing, so a change to either is a change to
-    /// both.
-    #[test]
-    fn a_cutover_withdraws_every_usable_enrollment_code_off_the_authority_and_no_other() {
-        let s = store();
-        let promoted = "incoming";
-        let named = |id: &str, fingerprint: &str, max_uses: i64, expires_at: i64| NewEnrollmentCode {
-            fingerprint: fingerprint.to_string(),
-            ..a_code(id, id, max_uses, expires_at)
-        };
-        s.create_enrollment_code(&named("outgoing-live", "outgoing", 1, NOW + AN_HOUR))
-            .unwrap();
-        s.create_enrollment_code(&named("outgoing-spent", "outgoing", 1, NOW + AN_HOUR))
-            .unwrap();
-        s.create_enrollment_code(&named("outgoing-expired", "outgoing", 1, NOW))
-            .unwrap();
-        s.create_enrollment_code(&named("outgoing-withdrawn", "outgoing", 1, NOW + AN_HOUR))
-            .unwrap();
-        s.create_enrollment_code(&named("incoming-live", promoted, 1, NOW + AN_HOUR))
-            .unwrap();
-        assert!(
-            matches!(
-                s.spend_enrollment_code("outgoing-spent", "w1", "t1", NOW, "outgoing", &["outgoing"])
-                    .unwrap(),
-                Spend::Spent { .. }
-            ),
-            "the enrollment code this test needs spent was refused, so it is still usable and proves nothing"
-        );
-        s.withdraw_enrollment_code("outgoing-withdrawn", NOW).unwrap();
-
-        // What this leader mints the worker inside its own process. A cutover taking it would refuse that
-        // worker's enrollment, and that refusal stops this leader rather than just the thread.
-        s.create_enrollment_code(&NewEnrollmentCode {
-            fingerprint: String::new(),
-            ..a_code("rootless", "rootless", 1, NOW + AN_HOUR)
-        })
-        .unwrap();
-
-        let (withdrawn, events) = recording(|| {
-            s.withdraw_enrollment_codes_not_naming(&[promoted, ""], NOW, &|id| SecurityEvent {
-                recorded: Default::default(),
-                id: format!("e-{id}"),
-                at: NOW,
-                actor: "system".to_string(),
-                by_agent: false,
-                action: "enrollment-code-withdrawn".to_string(),
-                target: id.to_string(),
-                target_id: None,
-                outcome: "ok".to_string(),
-            })
-            .unwrap()
-        });
-        assert_eq!(
-            withdrawn,
-            ["outgoing-live"],
-            "an enrollment code this leader would still accept was withdrawn"
-        );
-
-        // The same answer read the other way: nothing still able to bring a worker in names anything but the root
-        // now signed under.
-        let mut left: Vec<String> = s
-            .list_usable_enrollment_codes(NOW)
-            .unwrap()
-            .into_iter()
-            .map(|code| code.id)
-            .collect();
-        left.sort();
-        assert_eq!(left, ["incoming-live", "rootless"]);
-        assert_eq!(
-            events
-                .iter()
-                .filter(|(_, subject, _)| subject == "code for worker group default")
-                .count(),
-            1,
-            "an enrollment code was withdrawn with nobody recorded as having withdrawn it"
-        );
     }
 
     #[test]

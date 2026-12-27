@@ -60,8 +60,8 @@ impl Vacant {
 impl Slot {
     pub(super) fn handle_mut(&mut self) -> Option<&mut RuntimeHandle> {
         match self {
-            Slot::Vacant(_) => None,
-            Slot::Running { handle, .. } | Slot::Blocked { handle, .. } => Some(handle),
+            Slot::Vacant(_) | Slot::Blocked { .. } => None,
+            Slot::Running { handle, .. } => Some(handle),
         }
     }
 
