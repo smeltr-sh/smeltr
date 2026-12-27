@@ -35,9 +35,7 @@ keeps, whatever its filter.
 
 A capture of a stream source starts where it asks, at the latest unless it
 names another start; one that names another start reads the source itself on
-every worker, a worker whose deployment already reads the source included. For
-a source, the leader runs the transform over them in process and stops where it
-would send to a destination.
+every worker, a worker whose deployment already reads the source included.
 
 A capture of an SFTP source that names no host key yet reads the key its server
 offers, on one worker, and hangs up before signing in, so it is lent no
@@ -48,8 +46,7 @@ records: each read of a sender's connection, after TLS, and each datagram,
 before the receiver frames any of it, with who sent it, how, and why it closed
 a connection unread. It takes no filter, since there is no record yet to read.
 A worker running the receiver taps it; one that is not listens on its address
-itself, answers nothing, and is refused a port a receiver there holds. One such
-request, from invitation to end, is a **capture**.
+itself, answers nothing, and is refused a port a receiver there holds.
 
 A worker fills its buffer only while the leader still wants the capture from
 it. A credential lent for a capture stays only while the capture is wanted from
@@ -68,23 +65,25 @@ When saved, what it holds becomes a **sample**: a bundle file on the branch it
 was saved to, which reaches `main` when that branch deploys
 ([config-plane.md](config-plane.md)).
 
-The leader reads worker reports within a bank of their own, and answers busy to
-a report that finds no room; the worker sends it again. While a capture fills,
-a worker reports the records it caught since its last report. Its reports are
-numbered, and the leader takes each number once, in whatever order it arrives:
-a report sent again adds nothing, and a report that never arrives, arrives
-after the worker's last, or comes from a worker that restarted and numbered
-again, leaves only its own records out of the sample.
+The leader answers busy to a report it has no room for; the worker sends it
+again. While a capture fills, a worker reports the records it caught since its
+last report. Its reports are numbered, and the leader takes each number once,
+in whatever order it arrives: a report sent again adds nothing, and a report
+that never arrives, arrives after the worker's last, or comes from a worker
+that restarted and numbered again, leaves only its own records out of the
+sample.
 
 ## Whose a capture is
 
 A capture belongs to whoever opened it, and a person holds one at a time:
 opening another drops the last, running or not. Its owner may preview over it
-unsaved. A finished capture is held while it is read, and dropped once nobody
-has read it for a while; no capture is held past a fixed time from its
+unsaved. To preview over a source's capture, the leader runs the transform over
+the captured records in its own process, and stops where it would send to a
+destination. A finished capture is held while it is read, and dropped once
+nobody has read it for a while; no capture is held past a fixed time from its
 opening. What every capture holds together has a ceiling, which counts a
-running capture at the most it may grow to. A new capture drops the oldest until it
-fits.
+running capture at the most it may grow to. A new capture drops the oldest
+until it fits.
 
 ## Seams
 
