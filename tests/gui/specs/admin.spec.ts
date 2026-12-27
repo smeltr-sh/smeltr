@@ -445,7 +445,7 @@ test('a receiver names a certificate from the list, and replacing the certificat
   await admin.getByRole('button', { name: /^TLS\b/ }).click();
   const certificate = admin.getByRole('combobox', { name: /^server certificate/ });
   await expect(
-    admin.getByText('With none, traffic is received unencrypted.', { exact: false }),
+    admin.getByText('Without a certificate, traffic is unencrypted.', { exact: false }),
   ).toBeVisible();
   await certificate.selectOption('receiver-tls');
   await expect(admin.getByText(/localhost, 127\.0\.0\.1 · expires/)).toBeVisible();

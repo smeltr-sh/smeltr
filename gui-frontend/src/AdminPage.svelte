@@ -441,8 +441,8 @@
     });
   }
 
-  /** Whether it can still bring anybody in, which is the whole of what there is
-   * to withdraw. The leader sends the dates and counts; this reads them. */
+  /** Whether it is not withdrawn, not expired and not used up. Only such a code is
+   * left to withdraw. The leader sends the dates and counts; this reads them. */
   function usable(code: EnrollmentCodeDto): boolean {
     return (
       code.withdrawnAtMillis === null &&
@@ -960,8 +960,8 @@
                   <tr>
                     <td colspan="6" class="whole warnrow">
                       This enrollment code names the certificate authority this leader is rotating
-                      away from. It still brings a worker in, until the cutover withdraws it. Spend
-                      it before then, or mint another once the rotation is over.
+                      away from. It still brings a worker in until the cutover. Spend it before
+                      then, or mint another once the rotation is over.
                     </td>
                   </tr>
                 {:else if usable(code) && code.namesAuthority === 'replaced'}

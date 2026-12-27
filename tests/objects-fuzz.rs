@@ -1128,7 +1128,9 @@ fn check_written(
             None => under(key, &c.prefix, between).ok_or_else(|| format!("{key} is under no prefix written"))?,
         };
         let id = &key[id_at..key.len() - ext.len()];
-        if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        // A Parquet object's id is a UUID, and that of any other format is 32 hex characters.
+        let hex: String = id.split('-').collect();
+        if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(format!("{key}: {id:?} is not an object id"));
         }
         let lines = lines_of(c, body).map_err(|e| format!("{key}: {e}"))?;

@@ -1436,8 +1436,18 @@ impl Supervisor {
                 self.retired(&inbox);
                 Slot::Vacant(vacant)
             }
-            Err(handle) => Slot::Blocked { handle, inbox },
+            Err(handle) => self.blocked(handle, inbox),
         }
+    }
+
+    /// Holds a runtime whose end could not be confirmed. This worker reports that it runs nothing, so the leader gives
+    /// its sources to the group's other workers. If the runtime does read on, its records are delivered twice.
+    fn blocked(&self, handle: child::RuntimeHandle, inbox: Arc<child::RuntimeInbox>) -> Slot {
+        self.retired(&inbox);
+        self.note_failure(Some(
+            "a runtime could not be confirmed dead, so nothing will start in its place",
+        ));
+        Slot::Blocked { handle, inbox }
     }
 
     /// Takes everything the runtime that has just stopped still had to say, including what it committed during its
@@ -1498,16 +1508,14 @@ impl Supervisor {
         };
         match (slot::exited(handle), content) {
             (Exited::Running(handle), Some(content)) => Slot::Running { handle, inbox, content },
-            (Exited::Running(handle), None) => Slot::Blocked { handle, inbox },
-            (Exited::Unconfirmed(handle), content) => {
-                if content.is_some() {
-                    tracing::error!(
-                        name: "exit_unconfirmed", target: "processes",
-                        subject = %handle.commit,
-                        "the runtime ended but something it started may still be reading, so this worker deploys nothing until it is gone"
-                    );
-                }
-                Slot::Blocked { handle, inbox }
+            (Exited::Running(handle) | Exited::Unconfirmed(handle), None) => self.blocked(handle, inbox),
+            (Exited::Unconfirmed(handle), Some(_)) => {
+                tracing::error!(
+                    name: "exit_unconfirmed", target: "processes",
+                    subject = %handle.commit,
+                    "the runtime ended but something it started may still be reading, so this worker deploys nothing until it is gone"
+                );
+                self.blocked(handle, inbox)
             }
             (Exited::Confirmed { vacant, commit, exit }, _) => {
                 tracing::warn!(
@@ -1636,14 +1644,8 @@ impl Supervisor {
         // before the new one is asked to exist.
         match self.stop(slot) {
             // A process asked to end while the old runtime stopped starts nothing it would only stop again.
-            Slot::Vacant(vacant) if self.exiting() => Slot::Vacant(vacant),
-            Slot::Vacant(vacant) => self.start(vacant, s, target, arriving, validated),
-            held => {
-                self.note_failure(Some(
-                    "a runtime could not be confirmed dead, so nothing will start in its place",
-                ));
-                held
-            }
+            Slot::Vacant(vacant) if !self.exiting() => self.start(vacant, s, target, arriving, validated),
+            slot => slot,
         }
     }
 
@@ -1722,10 +1724,7 @@ impl Supervisor {
                 tracing::debug!(name: "retry_scheduled", target: "deploy", subject = %target.commit, failures = s.failures, retry_in_secs = backoff(s.failures).as_secs(), "the deploy is tried again after a backoff");
                 Slot::Vacant(vacant)
             }
-            Begun::Unconfirmed(handle) => {
-                self.forget_runtime();
-                Slot::Blocked { handle, inbox }
-            }
+            Begun::Unconfirmed(handle) => self.blocked(handle, inbox),
         }
     }
 
@@ -4035,6 +4034,72 @@ mod tests {
         assert!(
             held.state.single_worker.is_empty(),
             "a runtime that has gone still offered its sources"
+        );
+    }
+
+    /// A runtime whose end cannot be confirmed is reported as running nothing, so the leader gives its sources to the
+    /// group's other workers. The progress it reported last still reaches the leader.
+    #[test]
+    #[cfg(unix)]
+    fn a_worker_blocked_by_its_runtime_offers_none_of_its_sources() {
+        let supervisor = supervisor_for(temp_dir("blocked"));
+        let dir = repo("blocked-repo");
+        write(&dir, "groups/g/system.json", "{}");
+        let commit = commit(&dir, "a group");
+        let mut s = Schedule::default();
+        supervisor.represent(&mut s, &commit);
+        let inbox = Arc::new(child::RuntimeInbox::default());
+        let report = |progress| child::RuntimeReport {
+            state: child::RuntimeState {
+                single_worker: vec![source_key("a")],
+                ..Default::default()
+            },
+            gathered: child::Gathered {
+                progress: vec![progress],
+                ..Default::default()
+            },
+        };
+        *inbox.report.lock() = Some(report(progress_of("a", 1, "a1")));
+        supervisor.absorb(&inbox);
+        *inbox.report.lock() = Some(report(progress_of("a", 2, "a2")));
+
+        let mut slot = Slot::Running {
+            handle: child::tests::leaves_a_descendant(&inbox),
+            inbox: inbox.clone(),
+            content: content_id(&dir, &commit, "g").expect("the group reads"),
+        };
+        for _ in 0..500 {
+            slot = supervisor.retire_exited(slot, &mut s);
+            if !matches!(slot, Slot::Running { .. }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(matches!(slot, Slot::Blocked { .. }), "the runtime's end was confirmed");
+        let held = supervisor.runtime.lock().clone().unwrap();
+        assert!(held.state.single_worker.is_empty(), "its sources were still offered");
+        assert_eq!(
+            held.gathered
+                .progress
+                .last()
+                .and_then(|p| p.progress.cursor.clone())
+                .as_deref(),
+            Some("a2"),
+            "its last progress was lost"
+        );
+        assert_eq!(*supervisor.commit.lock(), None, "it was still reported as running");
+        assert!(supervisor.supervising.lock().failure.is_some(), "nothing said why");
+
+        *inbox.report.lock() = Some(report(progress_of("a", 3, "a3")));
+        supervisor.absorb(&inbox);
+        let mut slot = supervisor.retire_exited(slot, &mut s);
+        assert!(matches!(slot, Slot::Blocked { .. }), "the runtime's end was confirmed");
+        assert!(slot.handle_mut().is_none(), "a blocked runtime was still handed frames");
+        let held = supervisor.runtime.lock().clone().unwrap();
+        assert!(
+            held.state.single_worker.is_empty(),
+            "a later report offered its sources again"
         );
     }
 
