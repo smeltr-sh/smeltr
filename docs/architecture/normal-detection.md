@@ -180,10 +180,9 @@ watched only once an editor checks it.
 
 The source's Senders tab on the Map lists its fields, what the pick read of
 each, and each watched sender's last day against its range and how many
-warnings it raised in the last 30 days; a sender that is below can be lowered
-or marked from its row. Each sender opens on its own chart and its warnings of
-the past year, as the History tab shows a source. A field first counted since
-the day's pick is listed the same day, as learning.
+warnings it raised in the last 30 days. Each sender opens on its own chart and
+its warnings of the past year, as the History tab shows a source. A field first
+counted since the day's pick is listed the same day, as learning.
 
 ## Seams
 
