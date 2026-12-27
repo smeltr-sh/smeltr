@@ -4014,7 +4014,7 @@ impl Compiler<'_> {
                         u.entered.push(u.found.iter().map(|f| !holds_null(&f.3)).collect());
                     }
                     match first_writes {
-                        true => self.construct(here, |c| c.construct_stmt(stmt, here)),
+                        true => self.construct(&names, here, |c| c.construct_stmt(stmt, here)),
                         false => self.construct_stmt(stmt, here),
                     }
                     if let Some(u) = &mut self.untyped {
@@ -4081,7 +4081,7 @@ impl Compiler<'_> {
     /// the record's key where the record may hold one, else null on every row. A construct inside another compiles
     /// once, for the pass that is on: the outermost's typing pass sees every write in it. What it first writes is
     /// declared ahead of the outermost, or, under a local the outermost opens, ahead of the construct that writes it.
-    fn construct(&mut self, here: Here, f: impl Fn(&mut Self)) {
+    fn construct(&mut self, written: &[String], here: Here, f: impl Fn(&mut Self)) {
         let outermost = matches!(self.pass, Pass::Outside);
         if outermost {
             let saved = self.snapshot();
@@ -4097,7 +4097,7 @@ impl Compiler<'_> {
             };
             self.syms.unwritten = Some(Vec::new());
         }
-        self.declare_ahead(outermost, here);
+        self.declare_ahead(outermost, written, here);
         f(self);
         if outermost {
             self.syms.unwritten = None;
@@ -4106,18 +4106,23 @@ impl Compiler<'_> {
     }
 
     /// Declare, ahead of the construct about to be compiled, the names the typing pass found that nothing binds yet.
-    /// A path under a local waits until the local is open, and any other name is declared ahead of the outermost.
-    fn declare_ahead(&mut self, outermost: bool, here: Here) {
+    /// A path under a local waits for the construct that writes it, which `written`, the names assigned in this
+    /// construct, shows. Any other name is declared ahead of the outermost.
+    fn declare_ahead(&mut self, outermost: bool, written: &[String], here: Here) {
         let Here { id, .. } = here;
         let Pass::Compiling { found, .. } = &self.pass else {
             return;
         };
         let ahead: Vec<_> = (found.iter())
             .filter(|(n, _)| self.syms.node(n).is_none())
-            .filter(|(n, _)| self.syms.is_local(n) || outermost && !tree::is_internal(n))
+            .filter(|(n, _)| match self.syms.is_local(n) {
+                true => written.iter().any(|w| tree::overlaps(w, n)),
+                false => outermost && !tree::is_internal(n),
+            })
             .cloned()
             .collect();
-        // The names declared null ahead of the construct, which a read reaches until a write there takes it off.
+        // The fields declared null ahead of the construct, which a read reaches until a write there removes it from
+        // this list.
         let mut null_ahead = Vec::new();
         for (name, first) in ahead {
             // A value with no type binds nothing (Language): the write itself says so. Where the record may
@@ -4155,7 +4160,7 @@ impl Compiler<'_> {
                 },
             );
             self.assign(&name, &decl, false, true, here);
-            if !keyed {
+            if !keyed && !self.syms.is_local(&name) {
                 null_ahead.push(name.clone());
             }
             if let Pass::Compiling { declared, .. } = &mut self.pass {
@@ -4657,7 +4662,7 @@ impl Compiler<'_> {
                     };
                     self.note_constant(&cond_ir, cond, *id);
                     let arms = [then, else_];
-                    self.construct(Here { guard, id: *id }, |c| {
+                    self.construct(&[], Here { guard, id: *id }, |c| {
                         c.branches(
                             guard,
                             cond_ir.clone(),
@@ -4708,7 +4713,7 @@ impl Compiler<'_> {
                             guard,
                         );
                     } else {
-                        self.construct(Here { guard, id: f.id }, |c| {
+                        self.construct(&[], Here { guard, id: f.id }, |c| {
                             c.function(
                                 &f.kind,
                                 Here {
@@ -5553,6 +5558,21 @@ mod tests {
             closed_warnings(r#"if (_raw == "a") { x = 0; let i = 0; while (i < 2) { x = x + 1; i = i + 1 } }"#),
             Vec::<String>::new()
         );
+    }
+
+    /// A read of a whole local is no early read of a key that a later `if` adds to it, inside a function or outside one.
+    #[test]
+    fn a_read_of_a_local_before_an_if_adds_a_key_is_no_warning() {
+        let adds = r#"let o = {}; if (_raw == "b") { o.a = 1; } y = o; if (_raw == "c") { o.c = 2; } w = o.c;"#;
+        for body in [
+            format!(r#"if (_raw == "a") {{ {adds} }}"#),
+            format!(
+                r#"function f(s: str) {{ {} return 1; }} if (_raw == "a") {{ z = f(_raw); }}"#,
+                adds.replace("y = o;", "let y = o;")
+            ),
+        ] {
+            assert_eq!(closed_warnings(&body), Vec::<String>::new(), "{body}");
+        }
     }
 
     /// The slot `plan`'s unroll writes, the array it consumes, and the slots it releases.

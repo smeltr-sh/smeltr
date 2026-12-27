@@ -400,7 +400,6 @@ fn read_cell(col: &Column, row: usize) -> Read<'_> {
         DataType::Struct(fields, _) => {
             let own = (col.unclaimed_fields().and_then(|u| u.variant().ok()))
                 .and_then(|v| v.validity.is_valid(row).then(|| v.get(row)));
-            let claimed: Keys<&str, ()> = fields.iter().map(|(name, _)| (name.as_str(), ())).collect();
             let mut members: Vec<(Cow<'_, str>, RowValue<'_>)> = (fields.iter())
                 .filter_map(|(name, _)| {
                     let value = RowValue::Cell {
@@ -411,6 +410,7 @@ fn read_cell(col: &Column, row: usize) -> Read<'_> {
                 })
                 .collect();
             if let Some(Value::Object(entries)) = own.map(variant::read) {
+                let claimed: Keys<&str, ()> = fields.iter().map(|(name, _)| (name.as_str(), ())).collect();
                 for (key, value) in entries {
                     if claimed.find(key).is_none() && !RowValue::Variant(value).is_null() {
                         members.push((Cow::Borrowed(key), RowValue::Variant(value)));
