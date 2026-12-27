@@ -11003,7 +11003,7 @@
             "type": "integer"
           },
           "message": {
-            "$ref": "#/components/schemas/AnswerNoted"
+            "type": "string"
           },
           "since": {
             "format": "int64",
@@ -11027,7 +11027,7 @@
             ]
           },
           "message": {
-            "$ref": "#/components/schemas/AnswerNoted"
+            "type": "string"
           },
           "since": {
             "format": "int64",
