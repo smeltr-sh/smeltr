@@ -775,7 +775,7 @@
           },
           {
             "text": "The Map now draws a worker group even when one of its pipelines has an error. A source that feeds that pipeline is drawn without its routes. Before, the Map showed only the error, even for a shared pipeline that the group does not use.",
-            "prs": [0]
+            "prs": [2113]
           }
         ]
       }
