@@ -112,8 +112,8 @@ impl Store {
     }
 
     /// Every enrollment code still usable, and every one that brought in a worker the leader still has, newest first.
-    /// The second is provenance: which workers to revoke when an enrollment code leaks. It ends with the last of them,
-    /// which keeps the list no longer than the workers and the usable enrollment codes together.
+    /// The second is provenance: which workers to revoke when an enrollment code leaks. Such a code leaves with the last
+    /// of those workers, so the list is never longer than the workers and the usable enrollment codes together.
     pub(crate) fn list_enrollment_codes(&self, now_ms: i64) -> Result<Vec<EnrollmentCodeRecord>, StoreError> {
         let conn = self.conn();
         // A forgotten worker's use is deleted with it, and a removed one's row stays, marked (`remove_worker`).

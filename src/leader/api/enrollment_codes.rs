@@ -23,7 +23,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                     "List enrollment codes, their limits and the workers that used them",
                     "The answer never includes the code itself, which is shown only when it is issued. A \
                      code that can no longer be used stays in the list until every worker that used it \
-                     is gone.",
+                     is removed or forgotten.",
                     list,
                 )
                 .post(
