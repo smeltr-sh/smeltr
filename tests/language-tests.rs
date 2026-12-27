@@ -419,6 +419,17 @@ cases! {
     a_guarded_first_write_keeps_the_records_key: "f: bool; Object.assign($, json(_raw)) if (f) { a.b = 5; }",
         [r#"{"f": true, "a": {"b": "1"}}"#, r#"{"f": false, "a": {"b": "1"}}"#, r#"{"f": false, "a": {"b": "x"}}"#],
         Rows(&[(r#"{"f": true, "a": {"b": 5}}"#, None), (r#"{"f": false, "a": {"b": 1}}"#, None), (r#"{"f": false}"#, Some(r#""x", which could not convert to i64 in a.b"#))]);
+    a_copy_of_a_local_before_a_guarded_write_of_a_new_key_lacks_it:
+        "g: bool; Object.assign($, json(_raw)); let o = {b: 1}; if (g) { y = o; o.c = 2; w = o.c; }",
+        [r#"{"g": true}"#, r#"{"g": false}"#],
+        Rows(&[(r#"{"g": true, "y": {"b": 1}, "w": 2}"#, None), (r#"{"g": false}"#, None)]);
+    a_copy_of_a_local_in_the_other_branch_lacks_the_key:
+        "g: bool; Object.assign($, json(_raw)); let o = {b: 1}; if (g) { y = [{...o}]; } else { o.c = 2; w = o.c; }",
+        [r#"{"g": true}"#, r#"{"g": false}"#],
+        Rows(&[(r#"{"g": true, "y": [{"b": 1}]}"#, None), (r#"{"g": false, "w": 2}"#, None)]);
+    a_read_of_a_locals_key_before_its_first_write_is_refused:
+        "g: bool; Object.assign($, json(_raw)); let o = {b: 1}; if (g) { x = o.c; o.c = 2; }",
+        [r#"{"g": true}"#], Error(&["`o.c` is not a field"]);
     a_keyed_write_to_a_new_name_makes_an_object: "Object.assign($, json(_raw)) let k: str = $.k; o[k] = 1;",
         [r#"{"k": "x"}"#], Rows(&[(r#"{"k": "x", "o": {"x": 1}}"#, None)]);
     a_variant_holds_a_datetime_exactly:

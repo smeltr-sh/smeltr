@@ -3999,13 +3999,11 @@ impl Compiler<'_> {
                     assigned(std::slice::from_ref(stmt), &mut names);
                     // A write of the record, `$`, is one, and so is `Object.assign` into a name: each writes names only
                     // its value knows.
-                    let spreads = Stmt::find_map(std::slice::from_ref(stmt), &|_| true, &mut |s| match s {
-                        Stmt::Assign { value, .. } => {
-                            matches!(&value.kind, ExprKind::Call { name, .. } if name == "Object.assign").then_some(())
-                        }
-                        _ => None,
+                    let spreads = Stmt::any(std::slice::from_ref(stmt), &|_| true, &mut |s| {
+                        matches!(s, Stmt::Assign { value, .. }
+                            if matches!(&value.kind, ExprKind::Call { name, .. } if name == "Object.assign"))
                     });
-                    let first_writes = spreads.is_some()
+                    let first_writes = spreads
                         || names
                             .iter()
                             .any(|n| self.syms.node(n).is_none() && !self.syms.is_engine(n));
@@ -4013,9 +4011,11 @@ impl Compiler<'_> {
                     if let Some(u) = &mut self.untyped {
                         u.entered.push(u.found.iter().map(|f| !holds_null(&f.3)).collect());
                     }
-                    match first_writes {
-                        true => self.construct(&names, here, |c| c.construct_stmt(stmt, here)),
-                        false => self.construct_stmt(stmt, here),
+                    if first_writes {
+                        let loops = matches!(stmt, Stmt::For { .. } | Stmt::While { .. });
+                        self.construct(&names, loops, here, |c| c.construct_stmt(stmt, here));
+                    } else {
+                        self.construct_stmt(stmt, here);
                     }
                     if let Some(u) = &mut self.untyped {
                         u.entered.pop();
@@ -4081,7 +4081,7 @@ impl Compiler<'_> {
     /// the record's key where the record may hold one, else null on every row. A construct inside another compiles
     /// once, for the pass that is on: the outermost's typing pass sees every write in it. What it first writes is
     /// declared ahead of the outermost, or, under a local the outermost opens, ahead of the construct that writes it.
-    fn construct(&mut self, written: &[String], here: Here, f: impl Fn(&mut Self)) {
+    fn construct(&mut self, written: &[String], loops: bool, here: Here, f: impl Fn(&mut Self)) {
         let outermost = matches!(self.pass, Pass::Outside);
         if outermost {
             let saved = self.snapshot();
@@ -4097,7 +4097,7 @@ impl Compiler<'_> {
             };
             self.syms.unwritten = Some(Vec::new());
         }
-        self.declare_ahead(outermost, written, here);
+        self.declare_ahead(outermost, written, loops, here);
         f(self);
         if outermost {
             self.syms.unwritten = None;
@@ -4107,9 +4107,9 @@ impl Compiler<'_> {
 
     /// Declare, ahead of the construct about to be compiled, the names the typing pass found that nothing binds yet.
     /// A path under a local waits for the construct that writes it, which `written`, the names assigned in this
-    /// construct, shows. Any other name is declared ahead of the outermost.
-    fn declare_ahead(&mut self, outermost: bool, written: &[String], here: Here) {
-        let Here { id, .. } = here;
+    /// construct, shows. Any other name is declared ahead of the outermost. `loops` says whether the construct
+    /// is a loop.
+    fn declare_ahead(&mut self, outermost: bool, written: &[String], loops: bool, here: Here) {
         let Pass::Compiling { found, .. } = &self.pass else {
             return;
         };
@@ -4126,16 +4126,17 @@ impl Compiler<'_> {
         let mut null_ahead = Vec::new();
         for (name, first) in ahead {
             // A value with no type binds nothing (Language): the write itself says so. Where the record may
-            // hold a key of the name, the rows no write runs on keep it, so the name binds, as a variant.
+            // hold a key of the name, the rows no write runs on keep it, so the name binds, as a variant. Outside a
+            // loop, a key a local does not hold yet waits for its write, so a copy of the local before that lacks the key.
             let keyed = self.record_key(&name, Span::default()).is_some();
-            if holds_null(&first.ty) && !keyed {
+            if !keyed && (holds_null(&first.ty) || !loops && self.syms.is_local(&name)) {
                 continue;
             }
             // A refused name is declared all the same, so the construct compiles against the type it was going to
             // have and reports nothing more.
             if first.declared > 1 {
                 self.err(
-                    Some(id),
+                    Some(here.id),
                     format!("`{name}` is declared twice in one `if` or loop; a type is stated once"),
                 );
             }
@@ -4662,7 +4663,7 @@ impl Compiler<'_> {
                     };
                     self.note_constant(&cond_ir, cond, *id);
                     let arms = [then, else_];
-                    self.construct(&[], Here { guard, id: *id }, |c| {
+                    self.construct(&[], false, Here { guard, id: *id }, |c| {
                         c.branches(
                             guard,
                             cond_ir.clone(),
@@ -4713,7 +4714,7 @@ impl Compiler<'_> {
                             guard,
                         );
                     } else {
-                        self.construct(&[], Here { guard, id: f.id }, |c| {
+                        self.construct(&[], false, Here { guard, id: f.id }, |c| {
                             c.function(
                                 &f.kind,
                                 Here {
@@ -5560,7 +5561,8 @@ mod tests {
         );
     }
 
-    /// A read of a whole local is no early read of a key that a later `if` adds to it, inside a function or outside one.
+    /// A read of a whole local is no early read of a key that a later `if` adds to it, inside a function or outside
+    /// one.
     #[test]
     fn a_read_of_a_local_before_an_if_adds_a_key_is_no_warning() {
         let adds = r#"let o = {}; if (_raw == "b") { o.a = 1; } y = o; if (_raw == "c") { o.c = 2; } w = o.c;"#;
