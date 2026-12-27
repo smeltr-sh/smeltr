@@ -91,3 +91,31 @@ it('stops a Run that waits for its first row, keeping the columns the worker fou
   );
   expect(source.fields.map((f) => f.name)).toEqual(['user']);
 });
+
+it.each([
+  { indexes: [], says: 'Each poll reads its tables whole' },
+  { indexes: ['orders_pkey'], says: 'Each poll reads through the index orders_pkey' },
+])('says what a poll reads through when the plan uses $indexes', async ({ indexes, says }) => {
+  const verdict = { type: 'indexed' as const, indexes, rows: 600 };
+  const capture = { ...described, done: true, sql: { ...described.sql!, verdict } };
+  api.captureStatus.mockResolvedValue({ ok: true, capture });
+  const source = $state({
+    id: 'orders',
+    type: 'postgres',
+    host: 'db',
+    database: 'shop',
+    user: 'reader',
+    query: 'SELECT user FROM orders',
+    mode: { type: 'incrementing', position: ['user'] },
+    fields: [{ name: 'user', type: 'str' }],
+  });
+  const props = { source } as unknown as ComponentProps<typeof SqlSourceFields>;
+  shown = mount(SqlSourceFields, { target: document.body, props });
+  flushSync();
+
+  button('Run again')!.click();
+  await vi.advanceTimersByTimeAsync(2_000);
+  flushSync();
+  const banner = document.querySelector('p.banner')!.textContent.replace(/\s+/g, ' ');
+  expect(banner).toContain(says);
+});

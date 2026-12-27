@@ -1364,7 +1364,7 @@ pub enum SqlVerdict {
     /// sent neither still reads.
     Indexed {
         /// Each index the plan reads through, by name, in plan order, once.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[serde(default)]
         indexes: Vec<String>,
         /// The database's estimate of the rows the poll returns.
         #[serde(default)]
@@ -2184,6 +2184,11 @@ mod tests {
         let text = serde_json::to_string(&new).unwrap();
         assert_eq!(text, r#"{"type":"indexed","indexes":["orders_pkey"],"rows":20}"#);
         assert_eq!(serde_json::from_str::<super::SqlVerdict>(&text).unwrap(), new);
+        // The page reads the list whether or not the plan uses an index.
+        assert_eq!(
+            serde_json::to_string(&old).unwrap(),
+            r#"{"type":"indexed","indexes":[],"rows":0}"#
+        );
     }
 
     /// A Kafka client that 30 sources share names every one of them, so each source's logs find its lines.
