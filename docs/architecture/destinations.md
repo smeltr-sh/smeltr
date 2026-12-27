@@ -9,7 +9,8 @@ Every worker that writes the table takes part. One of them writes each
 checkpoint of a Delta table. Where the destination maintains the table, each
 maintainer compacts the files it wrote, in the table's sort order. One
 maintainer, the caretaker, also compacts the files at least a day old and
-removes orphan files.
+removes orphan files. An Elasticsearch destination can create the data streams
+it writes to.
 
 ```mermaid
 flowchart LR
@@ -82,8 +83,7 @@ worker has the table open:
     commit after it, up to a commit whose file changes it cannot count, so a
     reader can check the table's totals against the log.
 - After it writes a checkpoint, a worker whose destination maintains the table
-  cleans the log. It also removes the sidecars that no checkpoint references,
-  unless the table sets `delta.enableExpiredLogCleanup` to `false`.
+  cleans the log. It also removes the sidecars that no checkpoint references.
 - Every hour, it expires an Iceberg table's snapshots.
 - Every hour, it rewrites its own small files of a partition once they add up to
   the table's target file size. With them it merges its sorted file clusters
@@ -107,6 +107,8 @@ that was not written waits for the next multiple of `delta.checkpointInterval`.
 Several workers can each expire snapshots in the same hour, and each commits
 only when it finds some to expire.
 
+### How long an Iceberg table keeps its snapshots
+
 An Iceberg table or branch can set how old its snapshots may get. When neither
 does, a default age applies, and a default snapshot count shortens it on a
 branch with many commits. Every commit reads the table's metadata, which lists
@@ -115,11 +117,15 @@ large for the catalog or for smeltr, and commits then fail. An age or a minimum
 count that the table or branch sets is always followed, so its metadata can
 still grow that large.
 
+### Which small files are merged together
+
 A partition's small files are merged in the order they were written. When rows
 arrive in time order, each new file has rows from a short stretch of time, and a
 query for a time range can skip the other files. The order decides only which
 files are merged together. A wrong write time can make a query slower, but never
 changes a row.
+
+### A table's comments
 
 With `evolve schema` on, smeltr gives an Iceberg or Delta table and its columns
 their comments, in one commit when a destination opens the table. A table
@@ -133,6 +139,8 @@ records. Smeltr never changes a comment that is already there. A comment that
 someone clears is given again the next time a destination opens the table. If a
 table refuses one comment, it gets none of them, and records are still written.
 
+### A table's sort order
+
 An Iceberg or Delta table can have a sort order. A destination's `sortOrder` is
 the default for every table it writes. A pipeline can name another, or set an
 empty list for none. Smeltr sets the order on a table it creates. With `evolve
@@ -145,14 +153,17 @@ clustering columns. Any other Delta table keeps the order in the table property
 `smeltr.sortOrder`. Smeltr never turns an existing table into a clustered one. A
 clustered table, whoever created it, is sorted by its clustering columns, and
 not by the property or by what a pipeline or the destination names. Each file
-Smeltr sorts names the order in a tag. The table and the tag name each column by
-its physical path, which stays the same when the column is renamed.
+sorted by Smeltr records the order in a tag, while files on the curve do not.
+The table and the tag name each column by its physical path, which stays the
+same when the column is renamed.
 
 In a clustered table, each file that compaction merges from sorted files names
 Smeltr as its clustering provider. Any other file that Smeltr writes names no
 provider, so another engine can still cluster it. Compaction leaves alone every
 file that names another provider, whatever its size and however many of its rows
 are deleted.
+
+### Two or more sort columns
 
 A table with one sort column is sorted by it. A table with two or more keeps its
 rows on a Hilbert curve instead, so that a query that filters on any one of the
@@ -205,8 +216,7 @@ flowchart LR
   writers can be merged. Ranges made for another sort order are ignored.
 - A file on the curve is not in the table's declared order, so it is not marked
   as sorted. Its name gives the id of its ranges instead.
-- Until a table has ranges, its files are sorted by each column in turn. The
-  first compaction that reads at least 1,000 rows sets them.
+- Until a table has ranges, its files are sorted by each column in turn.
 
 Two rules keep the ranges fitting the data:
 
@@ -229,10 +239,10 @@ Two rules keep the ranges fitting the data:
    partition that stops growing before they add up to that size, those clusters
    stay apart.
 
-A worker keeps its spread of the day in memory. If it stops, its new files of
-that day are not counted. When several workers add to a Delta table's spreads at
-the same moment, each addition is kept. In an Iceberg table, a commit can
-replace what another worker added a moment before, so that worker's day is lost.
+A worker keeps its spread of the day in memory. When several workers add to a
+Delta table's spreads at the same moment, each addition is kept. In an Iceberg
+table, a commit can replace what another worker added a moment before, so that
+worker's day is lost.
 
 Small files on earlier ranges that are too few to make one file are sorted again
 with the partition's other small files.
@@ -249,6 +259,8 @@ too.
 
 Each added column makes a filter on any of the others read more files, so the
 destination's form warns from the third column on.
+
+### Sorted file clusters
 
 Smeltr sorts each file as it writes it. When Smeltr cannot sort by the order, it
 writes the files unsorted. Compacting files on the same order and ranges merges
@@ -280,6 +292,8 @@ clusters that are not full, and once data stops arriving they stay. One run
 takes clusters only until they add up to the sorted file cluster size, so a
 partition with many small clusters is rewritten over several runs.
 
+### What a merge takes in memory and cores
+
 A cluster's files are in order from one to the next, so a merge reads them as
 one file, a part at a time. It needs memory for a part of each cluster, and for
 one footer of each: that of the file it is reading. It reads each footer twice,
@@ -306,6 +320,8 @@ before its cluster is full. When a merge leaves clusters out for lack of memory
 and has room for fewer than 10, the run logs a warning that says how much memory
 10 would take.
 
+### What a file's name says
+
 A file's name says which cluster it is in, on both formats:
 `<writer id>-<file id>-<place>.parquet`. The files of a cluster share one file
 id, and their places count up from 0. The name counts only in a file marked as
@@ -315,6 +331,8 @@ the curve is named `<writer id>-<file id>-<place>-<ranges id>.parquet`, and can
 be merged with files whose names give the same ranges. If a name is wrong, every
 row is kept, but the rows can come out of order. Then the new files are not
 marked as sorted, or are copied to names without a ranges id.
+
+### Files that are not in the sort order
 
 Small files not in the table's sort order (such as files written before the
 order was set, or left unsorted by another writer) are sorted during compaction.
@@ -327,6 +345,8 @@ core and enough memory are free, it sorts and uploads that file on another
 thread while it reads on. Otherwise it finishes the file before it reads on. It
 takes free cores as a merge does, but gives one up only when the file on it is
 done.
+
+### Commits
 
 One commit can replace small files in many partitions. The run commits each time
 its new files add up to the target file size. This keeps commit counts low for

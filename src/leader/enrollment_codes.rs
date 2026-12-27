@@ -9,6 +9,7 @@
 
 use crate::core::time::now_millis;
 use crate::enrollment_code::Authority;
+use crate::leader::envelope::Refusal;
 use crate::leader::store::Actor;
 use crate::leader::{AppState, run_store, tls};
 use crate::sync::Mutex;
@@ -188,18 +189,18 @@ impl Presenting {
 /// A leader with no authority of its own is one serving plain HTTP, or one behind a proxy holding a publicly
 /// issued certificate. Both are verified by the platform's own roots, and a fingerprint would pin a worker to a
 /// certificate the leader never presents.
-pub(crate) fn authority_of(state: &AppState) -> Result<(Authority, Option<i64>), String> {
+pub(crate) fn authority_of(state: &AppState) -> Result<(Authority, Option<i64>), Refusal> {
     let dir = tls::dir_of(&state.data_dir);
-    if !serving_its_own(&dir)? {
+    if !serving_its_own(&dir).map_err(Refusal::internal)? {
         return Ok((Authority::System, None));
     }
     // An enrollment code pins its worker to this root for good, so none is minted while workers cannot verify what this
     // leader presents.
-    let materials = tls::current_if_agreed(&dir).map_err(|e| e.message().to_string())?;
+    let materials = tls::current_if_agreed(&dir)?;
     // The root that signs what this leader serves, of however many the file holds. An enrollment code names one
     // fingerprint and a worker keeps the certificate matching it; during a rollover, naming the wrong one of two would
     // pin a worker to a root that vouches for nothing this leader presents.
-    let root = tls::signing_root(&materials.ca_pem, &materials.served)?;
+    let root = tls::signing_root(&materials.ca_pem, &materials.served).map_err(Refusal::internal)?;
     Ok((Authority::Pinned(root.fingerprint), Some(root.not_after_millis)))
 }
 
