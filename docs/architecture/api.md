@@ -119,6 +119,10 @@ exceptions: the rows and columns of a sample, and the page a message to an AI
 agent was sent from. Workers and stored conversations use these types too, so
 the types must accept a field from another build.
 
+An operator request whose query has a parameter that its route does not take is
+refused with 400. A public route ignores such a parameter, because an identity
+provider or a health check may add one of its own.
+
 Some routes answer something other than JSON:
 
 - Under `/api/worker/`: the authority's PEM, a lookup file, the ledger stream

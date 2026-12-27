@@ -28424,7 +28424,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_accounts",
-            "description": "The request has both a key and a session. Send only one."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_accounts",
@@ -28607,7 +28607,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_accounts",
-            "description": "The request has both a key and a session. Send only one.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_accounts",
@@ -28693,7 +28693,7 @@
           },
           "400": {
             "$ref": "#/components/responses/DELETE_api_accounts__id_",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/DELETE_api_accounts__id_",
@@ -28869,7 +28869,7 @@
           },
           "400": {
             "$ref": "#/components/responses/PATCH_api_accounts__id_",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/PATCH_api_accounts__id_",
@@ -29010,7 +29010,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_accounts__id__keys",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_accounts__id__keys",
@@ -29108,7 +29108,7 @@
           },
           "400": {
             "$ref": "#/components/responses/DELETE_api_accounts__id__keys__key_",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/DELETE_api_accounts__id__keys__key_",
@@ -29194,7 +29194,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_accounts__id__reset-password",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_accounts__id__reset-password",
@@ -29278,7 +29278,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_accounts__id__revoke-sessions",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_accounts__id__revoke-sessions",
@@ -29350,7 +29350,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_agent_conversations",
-            "description": "The request has both a key and a session. Send only one."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_agent_conversations",
@@ -29464,7 +29464,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_agent_conversations",
-            "description": "The request has both a key and a session. Send only one.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_agent_conversations",
@@ -29550,7 +29550,7 @@
           },
           "400": {
             "$ref": "#/components/responses/DELETE_api_agent_conversations__id_",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/DELETE_api_agent_conversations__id_",
@@ -29698,7 +29698,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_agent_conversations__id_",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_agent_conversations__id_",
@@ -29794,7 +29794,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__context",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__context",
@@ -29932,7 +29932,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__messages",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__messages",
@@ -30022,7 +30022,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__stop",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_agent_conversations__id__stop",
@@ -30102,7 +30102,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_agent_models",
-            "description": "The request has both a key and a session. Send only one."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_agent_models",
@@ -30206,7 +30206,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_agent_web-page",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_agent_web-page",
@@ -30313,7 +30313,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_areas__area_",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_areas__area_",
@@ -30437,7 +30437,7 @@
           },
           "400": {
             "$ref": "#/components/responses/PUT_api_areas__area__destinations",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/PUT_api_areas__area__destinations",
@@ -30569,7 +30569,7 @@
           },
           "400": {
             "$ref": "#/components/responses/DELETE_api_areas__area__files__path_",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/DELETE_api_areas__area__files__path_",
@@ -30680,7 +30680,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_areas__area__files__path_",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_areas__area__files__path_",
@@ -30816,7 +30816,7 @@
           },
           "400": {
             "$ref": "#/components/responses/PUT_api_areas__area__files__path_",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/PUT_api_areas__area__files__path_",
@@ -30953,7 +30953,7 @@
           },
           "400": {
             "$ref": "#/components/responses/PUT_api_areas__area__grok-patterns",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/PUT_api_areas__area__grok-patterns",
@@ -31108,7 +31108,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_areas__area__imports",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe leader cannot read the upload. Send the file as `multipart/form-data`, in `file`."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe leader cannot read the upload. Send the file as `multipart/form-data`, in `file`."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_areas__area__imports",
@@ -31241,7 +31241,7 @@
           },
           "400": {
             "$ref": "#/components/responses/PUT_api_areas__area__lookups",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/PUT_api_areas__area__lookups",
@@ -31394,7 +31394,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_areas__area__lookups_columns",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_areas__area__lookups_columns",
@@ -31509,7 +31509,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_areas__area__lookups_file",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_areas__area__lookups_file",
@@ -31664,7 +31664,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_areas__area__lookups_mmdb",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_areas__area__lookups_mmdb",
@@ -31797,7 +31797,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_areas__area__lookups_upload",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe leader cannot read the upload. Send the file as `multipart/form-data`, in `file`."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe leader cannot read the upload. Send the file as `multipart/form-data`, in `file`."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_areas__area__lookups_upload",
@@ -31969,7 +31969,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_areas__area__moves",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_areas__area__moves",
@@ -32080,7 +32080,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_areas__area__pipeline-callers",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_areas__area__pipeline-callers",
@@ -32175,7 +32175,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_areas__area__pipelines",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_areas__area__pipelines",
@@ -32290,7 +32290,7 @@
           },
           "400": {
             "$ref": "#/components/responses/DELETE_api_areas__area__pipelines__id_",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/DELETE_api_areas__area__pipelines__id_",
@@ -32415,7 +32415,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_areas__area__pipelines__id_",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_areas__area__pipelines__id_",
@@ -32575,7 +32575,7 @@
           },
           "400": {
             "$ref": "#/components/responses/PUT_api_areas__area__pipelines__id_",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/PUT_api_areas__area__pipelines__id_",
@@ -32697,7 +32697,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_areas__area__pipelines__id__export",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_areas__area__pipelines__id__export",
@@ -32892,7 +32892,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_areas__area__pipelines__id__export_contents",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_areas__area__pipelines__id__export_contents",
@@ -33024,7 +33024,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_capture-filter",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_capture-filter",
@@ -33204,7 +33204,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_completions",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_completions",
@@ -33355,7 +33355,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_imports",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe leader cannot read the upload. Send the file as `multipart/form-data`, in `file`."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe leader cannot read the upload. Send the file as `multipart/form-data`, in `file`."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_imports",
@@ -33527,7 +33527,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_moves",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_moves",
@@ -33844,7 +33844,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_pipeline",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_pipeline",
@@ -34048,7 +34048,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_routes",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_routes",
@@ -34205,7 +34205,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_schema-import",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_areas__area__preview_schema-import",
@@ -34309,7 +34309,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_areas__area__samples",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_areas__area__samples",
@@ -34445,7 +34445,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_areas__area__samples",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_areas__area__samples",
@@ -34577,7 +34577,7 @@
           },
           "400": {
             "$ref": "#/components/responses/DELETE_api_areas__area__samples__id_",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/DELETE_api_areas__area__samples__id_",
@@ -34701,7 +34701,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_areas__area__samples__id_",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_areas__area__samples__id_",
@@ -34860,7 +34860,7 @@
           },
           "400": {
             "$ref": "#/components/responses/PUT_api_areas__area__samples__id_",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/PUT_api_areas__area__samples__id_",
@@ -34997,7 +34997,7 @@
           },
           "400": {
             "$ref": "#/components/responses/PUT_api_areas__area__schemas",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/PUT_api_areas__area__schemas",
@@ -35163,7 +35163,7 @@
           },
           "400": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources-and-routes",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources-and-routes",
@@ -35322,7 +35322,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_areas__area__sources__id__chart",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_areas__area__sources__id__chart",
@@ -35423,7 +35423,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_areas__area__sources__id__mark",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_areas__area__sources__id__mark",
@@ -35556,7 +35556,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_areas__area__sources__id__past",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_areas__area__sources__id__past",
@@ -35666,7 +35666,7 @@
           },
           "400": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources__id__preset",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources__id__preset",
@@ -35760,7 +35760,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_areas__area__sources__id__reset-history",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_areas__area__sources__id__reset-history",
@@ -35857,7 +35857,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_areas__area__sources__id__senders",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_areas__area__sources__id__senders",
@@ -36011,7 +36011,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_areas__area__sources__id__senders_chart",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_areas__area__sources__id__senders_chart",
@@ -36124,7 +36124,7 @@
           },
           "400": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources__id__senders_fields",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/PUT_api_areas__area__sources__id__senders_fields",
@@ -36250,7 +36250,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_areas__area__sources__id__senders_mark",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_areas__area__sources__id__senders_mark",
@@ -36399,7 +36399,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_areas__area__sources__id__senders_past",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_areas__area__sources__id__senders_past",
@@ -36568,7 +36568,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_areas__area__stats",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_areas__area__stats",
@@ -36693,7 +36693,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_areas__area__test-runs",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_areas__area__test-runs",
@@ -36793,7 +36793,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_areas__area__tests",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_areas__area__tests",
@@ -36908,7 +36908,7 @@
           },
           "400": {
             "$ref": "#/components/responses/DELETE_api_areas__area__tests__id_",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/DELETE_api_areas__area__tests__id_",
@@ -37022,7 +37022,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_areas__area__tests__id_",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_areas__area__tests__id_",
@@ -37191,7 +37191,7 @@
           },
           "400": {
             "$ref": "#/components/responses/PUT_api_areas__area__tests__id_",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/PUT_api_areas__area__tests__id_",
@@ -37354,7 +37354,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_areas__area__undo",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_areas__area__undo",
@@ -37477,7 +37477,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_areas__area__unreadable",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_areas__area__unreadable",
@@ -37636,7 +37636,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_areas__area___section___id__connections",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_areas__area___section___id__connections",
@@ -38313,7 +38313,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_branches",
-            "description": "The request has both a key and a session. Send only one."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_branches",
@@ -38418,7 +38418,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_branches",
-            "description": "The request has both a key and a session. Send only one.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_branches",
@@ -38532,7 +38532,7 @@
           },
           "400": {
             "$ref": "#/components/responses/DELETE_api_branches__name_",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/DELETE_api_branches__name_",
@@ -38661,7 +38661,7 @@
           },
           "400": {
             "$ref": "#/components/responses/PATCH_api_branches__name_",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/PATCH_api_branches__name_",
@@ -38802,7 +38802,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_branches__name__bring-current",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_branches__name__bring-current",
@@ -38937,7 +38937,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_branches__name__close",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_branches__name__close",
@@ -39090,7 +39090,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_branches__name__comments",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_branches__name__comments",
@@ -39225,7 +39225,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_branches__name__deploy",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_branches__name__deploy",
@@ -39341,7 +39341,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_branches__name__diff",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_branches__name__diff",
@@ -39469,7 +39469,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_branches__name__open",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_branches__name__open",
@@ -39584,7 +39584,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_branches__name__overwrite",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_branches__name__overwrite",
@@ -39725,7 +39725,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_branches__name__reviews",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_branches__name__reviews",
@@ -39822,7 +39822,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_branches__name__schema-findings",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_branches__name__schema-findings",
@@ -39936,7 +39936,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_branches__name__test-runs",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_branches__name__test-runs",
@@ -40029,7 +40029,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_branches__name__tests",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_branches__name__tests",
@@ -40161,7 +40161,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_branches__name__threads__id_",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_branches__name__threads__id_",
@@ -40258,7 +40258,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_branches__name__timeline",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_branches__name__timeline",
@@ -40438,7 +40438,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_captures",
-            "description": "The request has both a key and a session. Send only one.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_captures",
@@ -40521,7 +40521,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_captures_mine",
-            "description": "The request has both a key and a session. Send only one."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_captures_mine",
@@ -40625,7 +40625,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_captures_paste",
-            "description": "The request has both a key and a session. Send only one.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_captures_paste",
@@ -40707,7 +40707,7 @@
           },
           "400": {
             "$ref": "#/components/responses/DELETE_api_captures__session_",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/DELETE_api_captures__session_",
@@ -40789,7 +40789,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_captures__session_",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_captures__session_",
@@ -40912,7 +40912,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_captures__session__records",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_captures__session__records",
@@ -40995,7 +40995,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_captures__session__stop",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_captures__session__stop",
@@ -41067,7 +41067,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_certificates",
-            "description": "The request has both a key and a session. Send only one."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_certificates",
@@ -41202,7 +41202,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_certificates",
-            "description": "The request has both a key and a session. Send only one.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_certificates",
@@ -41311,7 +41311,7 @@
           },
           "400": {
             "$ref": "#/components/responses/PUT_api_certificates__name_",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/PUT_api_certificates__name_",
@@ -41586,7 +41586,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_enrollment-codes",
-            "description": "The request has both a key and a session. Send only one."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_enrollment-codes",
@@ -41691,7 +41691,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_enrollment-codes",
-            "description": "The request has both a key and a session. Send only one.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_enrollment-codes",
@@ -41777,7 +41777,7 @@
           },
           "400": {
             "$ref": "#/components/responses/DELETE_api_enrollment-codes__id_",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/DELETE_api_enrollment-codes__id_",
@@ -41849,7 +41849,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_flow",
-            "description": "The request has both a key and a session. Send only one."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_flow",
@@ -42211,7 +42211,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_logs",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_logs",
@@ -42322,7 +42322,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_main_deploy",
-            "description": "The request has both a key and a session. Send only one.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_main_deploy",
@@ -42442,7 +42442,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_main_diff",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_main_diff",
@@ -42560,7 +42560,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_main_history",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_main_history",
@@ -42691,7 +42691,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_map",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_map",
@@ -42797,7 +42797,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_map_measurements",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_map_measurements",
@@ -42869,7 +42869,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_me_agent-instructions",
-            "description": "The request has both a key and a session. Send only one."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_me_agent-instructions",
@@ -42946,7 +42946,7 @@
           },
           "400": {
             "$ref": "#/components/responses/PUT_api_me_agent-instructions",
-            "description": "The request has both a key and a session. Send only one.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/PUT_api_me_agent-instructions",
@@ -43040,7 +43040,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_me_agent-permissions",
-            "description": "The request has both a key and a session. Send only one."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_me_agent-permissions",
@@ -43145,7 +43145,7 @@
           },
           "400": {
             "$ref": "#/components/responses/PUT_api_me_agent-permissions",
-            "description": "The request has both a key and a session. Send only one.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/PUT_api_me_agent-permissions",
@@ -43203,7 +43203,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_metrics",
-            "description": "The request has both a key and a session. Send only one."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_metrics",
@@ -43289,7 +43289,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_preview_certificate",
-            "description": "The request has both a key and a session. Send only one.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_preview_certificate",
@@ -43392,7 +43392,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_preview_format",
-            "description": "The request has both a key and a session. Send only one.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_preview_format",
@@ -43484,7 +43484,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_preview_line-breaker",
-            "description": "The request has both a key and a session. Send only one.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_preview_line-breaker",
@@ -43622,7 +43622,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_preview_onboard",
-            "description": "The request has both a key and a session. Send only one.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_preview_onboard",
@@ -43720,7 +43720,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_preview_schema-export",
-            "description": "The request has both a key and a session. Send only one.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_preview_schema-export",
@@ -43887,7 +43887,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_preview_schema-read",
-            "description": "The request has both a key and a session. Send only one.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_preview_schema-read",
@@ -43974,7 +43974,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_preview_schema-standards",
-            "description": "The request has both a key and a session. Send only one."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_preview_schema-standards",
@@ -44089,7 +44089,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_preview_sql",
-            "description": "The request has both a key and a session. Send only one.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_preview_sql",
@@ -44169,7 +44169,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_roles",
-            "description": "The request has both a key and a session. Send only one."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_roles",
@@ -44238,7 +44238,7 @@
           },
           "400": {
             "$ref": "#/components/responses/DELETE_api_roles__name_",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/DELETE_api_roles__name_",
@@ -44363,7 +44363,7 @@
           },
           "400": {
             "$ref": "#/components/responses/PUT_api_roles__name_",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/PUT_api_roles__name_",
@@ -44443,7 +44443,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_secrets",
-            "description": "The request has both a key and a session. Send only one."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_secrets",
@@ -44535,7 +44535,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_secrets",
-            "description": "The request has both a key and a session. Send only one.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_secrets",
@@ -44621,7 +44621,7 @@
           },
           "400": {
             "$ref": "#/components/responses/DELETE_api_secrets__name_",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/DELETE_api_secrets__name_",
@@ -44754,7 +44754,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_secrets__name__references",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_secrets__name__references",
@@ -44872,7 +44872,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_secrets__name__verify",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_secrets__name__verify",
@@ -44985,7 +44985,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_secrets__name__versions",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_secrets__name__versions",
@@ -45083,7 +45083,7 @@
           },
           "400": {
             "$ref": "#/components/responses/DELETE_api_secrets__name__versions__version_",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/DELETE_api_secrets__name__versions__version_",
@@ -45247,7 +45247,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_series",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_series",
@@ -45314,7 +45314,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_series_metrics",
-            "description": "The request has both a key and a session. Send only one."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_series_metrics",
@@ -45378,7 +45378,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_settings_agent",
-            "description": "The request has both a key and a session. Send only one."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_settings_agent",
@@ -45508,7 +45508,7 @@
           },
           "400": {
             "$ref": "#/components/responses/PUT_api_settings_agent",
-            "description": "The request has both a key and a session. Send only one.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/PUT_api_settings_agent",
@@ -45589,7 +45589,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_settings_alerts",
-            "description": "The request has both a key and a session. Send only one."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_settings_alerts",
@@ -45675,7 +45675,7 @@
           },
           "400": {
             "$ref": "#/components/responses/PUT_api_settings_alerts_channels",
-            "description": "The request has both a key and a session. Send only one.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/PUT_api_settings_alerts_channels",
@@ -45806,7 +45806,7 @@
           },
           "400": {
             "$ref": "#/components/responses/PUT_api_settings_alerts_mail",
-            "description": "The request has both a key and a session. Send only one.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/PUT_api_settings_alerts_mail",
@@ -45956,7 +45956,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_settings_alerts_test",
-            "description": "The request has both a key and a session. Send only one.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_settings_alerts_test",
@@ -46051,7 +46051,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_settings_encryption-key",
-            "description": "The request has both a key and a session. Send only one."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_settings_encryption-key",
@@ -46133,7 +46133,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_settings_encryption-key_regenerate",
-            "description": "The request has both a key and a session. Send only one."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_settings_encryption-key_regenerate",
@@ -46202,7 +46202,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_settings_git-remote",
-            "description": "The request has both a key and a session. Send only one."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_settings_git-remote",
@@ -46303,7 +46303,7 @@
           },
           "400": {
             "$ref": "#/components/responses/PUT_api_settings_git-remote",
-            "description": "The request has both a key and a session. Send only one.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/PUT_api_settings_git-remote",
@@ -46384,7 +46384,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_settings_git-remote_sync",
-            "description": "The request has both a key and a session. Send only one."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_settings_git-remote_sync",
@@ -46474,7 +46474,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_settings_log-levels",
-            "description": "The request has both a key and a session. Send only one."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_settings_log-levels",
@@ -46583,7 +46583,7 @@
           },
           "400": {
             "$ref": "#/components/responses/PUT_api_settings_log-levels",
-            "description": "The request has both a key and a session. Send only one.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/PUT_api_settings_log-levels",
@@ -46660,7 +46660,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_settings_oidc",
-            "description": "The request has both a key and a session. Send only one."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_settings_oidc",
@@ -46761,7 +46761,7 @@
           },
           "400": {
             "$ref": "#/components/responses/PUT_api_settings_oidc",
-            "description": "The request has both a key and a session. Send only one.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/PUT_api_settings_oidc",
@@ -46862,7 +46862,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_settings_sessions",
-            "description": "The request has both a key and a session. Send only one."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_settings_sessions",
@@ -46970,7 +46970,7 @@
           },
           "400": {
             "$ref": "#/components/responses/PUT_api_settings_sessions",
-            "description": "The request has both a key and a session. Send only one.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/PUT_api_settings_sessions",
@@ -47116,7 +47116,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_settings_tls",
-            "description": "The request has both a key and a session. Send only one."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_settings_tls",
@@ -47266,7 +47266,7 @@
           },
           "400": {
             "$ref": "#/components/responses/PUT_api_settings_tls",
-            "description": "The request has both a key and a session. Send only one.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/PUT_api_settings_tls",
@@ -47461,7 +47461,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_settings_tls_acme",
-            "description": "The request has both a key and a session. Send only one."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_settings_tls_acme",
@@ -47707,7 +47707,7 @@
           },
           "400": {
             "$ref": "#/components/responses/PUT_api_settings_tls_acme",
-            "description": "The request has both a key and a session. Send only one.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/PUT_api_settings_tls_acme",
@@ -47894,7 +47894,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_settings_tls_acme_order",
-            "description": "The request has both a key and a session. Send only one."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_settings_tls_acme_order",
@@ -48055,7 +48055,7 @@
           },
           "400": {
             "$ref": "#/components/responses/DELETE_api_settings_tls_rotation",
-            "description": "The request has both a key and a session. Send only one.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/DELETE_api_settings_tls_rotation",
@@ -48234,7 +48234,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_settings_tls_rotation",
-            "description": "The request has both a key and a session. Send only one.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_settings_tls_rotation",
@@ -48403,7 +48403,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_settings_tls_rotation_cutover",
-            "description": "The request has both a key and a session. Send only one.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_settings_tls_rotation_cutover",
@@ -48577,7 +48577,7 @@
           },
           "400": {
             "$ref": "#/components/responses/PUT_api_settings_tls_rotation_deadline",
-            "description": "The request has both a key and a session. Send only one.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/PUT_api_settings_tls_rotation_deadline",
@@ -48658,7 +48658,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_settings_updates",
-            "description": "The request has both a key and a session. Send only one."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_settings_updates",
@@ -48739,7 +48739,7 @@
           },
           "400": {
             "$ref": "#/components/responses/PUT_api_settings_updates",
-            "description": "The request has both a key and a session. Send only one.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/PUT_api_settings_updates",
@@ -48816,7 +48816,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_settings_updates_check",
-            "description": "The request has both a key and a session. Send only one."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_settings_updates_check",
@@ -48885,7 +48885,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_settings_workers",
-            "description": "The request has both a key and a session. Send only one."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_settings_workers",
@@ -48972,7 +48972,7 @@
           },
           "400": {
             "$ref": "#/components/responses/PUT_api_settings_workers",
-            "description": "The request has both a key and a session. Send only one.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/PUT_api_settings_workers",
@@ -49070,7 +49070,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_streams",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_streams",
@@ -49181,7 +49181,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_system",
-            "description": "The request has both a key and a session. Send only one."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_system",
@@ -49258,7 +49258,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_warnings",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_warnings",
@@ -49361,7 +49361,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_worker-groups",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_worker-groups",
@@ -49491,7 +49491,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_worker-groups",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_worker-groups",
@@ -49611,7 +49611,7 @@
           },
           "400": {
             "$ref": "#/components/responses/DELETE_api_worker-groups__id_",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/DELETE_api_worker-groups__id_",
@@ -49744,7 +49744,7 @@
           },
           "400": {
             "$ref": "#/components/responses/PUT_api_worker-groups__id_",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/PUT_api_worker-groups__id_",
@@ -49856,7 +49856,7 @@
           },
           "400": {
             "$ref": "#/components/responses/PUT_api_worker-groups__id__hue",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query.\n\nThe body is not valid JSON."
           },
           "401": {
             "$ref": "#/components/responses/PUT_api_worker-groups__id__hue",
@@ -49946,7 +49946,7 @@
           },
           "400": {
             "$ref": "#/components/responses/GET_api_workers",
-            "description": "The request has both a key and a session. Send only one."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes."
           },
           "401": {
             "$ref": "#/components/responses/GET_api_workers",
@@ -50015,7 +50015,7 @@
           },
           "400": {
             "$ref": "#/components/responses/DELETE_api_workers__worker_id_",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/DELETE_api_workers__worker_id_",
@@ -50093,7 +50093,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_workers__worker_id__restart",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_workers__worker_id__restart",
@@ -50171,7 +50171,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_workers__worker_id__revoke",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_workers__worker_id__revoke",
@@ -50245,7 +50245,7 @@
           },
           "400": {
             "$ref": "#/components/responses/POST_api_workers__worker_id__shutdown",
-            "description": "The request has both a key and a session. Send only one.\n\nThe leader cannot read a value in the path or the query."
+            "description": "The request has both a key and a session. Send only one.\n\nThe query has a parameter that the request does not take. `errors` names it and says which ones the request takes.\n\nThe leader cannot read a value in the path or the query."
           },
           "401": {
             "$ref": "#/components/responses/POST_api_workers__worker_id__shutdown",
