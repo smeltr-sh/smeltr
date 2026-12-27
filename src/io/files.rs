@@ -766,7 +766,7 @@ pub struct FileDestination {
     thread: Option<JoinHandle<()>>,
     /// Counts the failures reported to the caller; each job carries the count at its hand-over.
     generation: AtomicU64,
-    /// What the writer's open files buffer, as it last measured.
+    /// The memory the writer's open files hold, as it last measured.
     open_bytes: Arc<AtomicUsize>,
     /// Set by `finish`: the writer commits what it holds from then on, without waiting for its interval.
     finishing: Arc<AtomicBool>,
@@ -1116,7 +1116,7 @@ struct Shared {
     started: AtomicUsize,
     /// The first failure of an encoder's write, which the writer fails the destination with.
     fault: Mutex<Option<String>>,
-    /// What every encoder's open files buffer, as each last measured.
+    /// The memory every encoder's open files hold, as each last measured.
     open_bytes: Arc<AtomicUsize>,
     /// The destination's egress queue's account: its share of memory bounds what it holds (`Shared::bound`).
     account: Arc<MemoryAccount>,
@@ -1741,7 +1741,8 @@ impl Encoder {
     /// (`Shared::files_room`). The share also keeps room for the one take that needs the most, since an encoder takes one
     /// file at a time. While the files and that take fill the share, the file that holds most gives back: its take is
     /// uploaded, and its parts land, or with nothing to upload, it is closed. The file `writing` is never closed here, so
-    /// each encoder always keeps the file it is writing.
+    /// each encoder always keeps the file it is writing. That file always gets a quarter of the share. Without that, what it
+    /// uploaded could fill the share, and the file would be written one row at a time.
     fn make_room(&mut self, writing: &Partition) -> Result<usize, String> {
         let share = self.shared.files_room() / self.shared.started.load(Ordering::Relaxed).max(1);
         let held = |open: &EncoderFile| open.file.holds();

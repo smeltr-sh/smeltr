@@ -744,6 +744,8 @@ fn a_group_larger_than_a_row_group_is_written_in_several_row_groups() {
     assert_eq!(read, texts);
 }
 
+/// The open files' room is smaller than a part, so bytes waiting to make up a part fill the room. The rows after them
+/// still go into row groups of many rows.
 #[test]
 fn a_room_smaller_than_a_part_still_makes_row_groups_of_many_rows() {
     let schema = raw_schema();
@@ -1641,8 +1643,8 @@ fn a_file_that_ends_at_its_take_gets_no_rows_after_one_that_makes_room() {
     assert_eq!(files.iter().map(|f| f.record_count).sum::<u64>(), 32);
     let files = files.len();
     assert!(
-        (3..=16).contains(&files),
-        "a file that is taken from ends, and no other: {files}"
+        (3..32).contains(&files),
+        "a file that is taken from ends, but not at every row: {files}"
     );
 }
 

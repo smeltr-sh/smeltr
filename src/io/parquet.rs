@@ -1409,7 +1409,8 @@ pub(crate) struct FileWriter {
     away: Option<Away>,
     /// What the file had when it was last `open`.
     encoded: EncodedBytes,
-    /// Rows not yet written: all of them until the file is open, and a sorted file's until its row group ends.
+    /// Rows not yet encoded: a sorted file's until its row group ends, and any other file's until they use as much memory
+    /// as its columns would.
     held: Vec<RecordBatch>,
     held_bytes: usize,
     rows: u64,
@@ -1647,7 +1648,8 @@ fn columns_of(file: &ArrowSchema, props: &WriterProperties) -> SchemaDescriptor 
         .expect("a writable schema")
 }
 
-/// The memory that a file of `schema` uses for its column codecs and bloom filters while a row group is in progress,
+/// The memory that a file of `schema` uses for its columns' codecs, dictionaries and bloom filters from a row group's
+/// first encoded row,
 /// and for its sketches while the file is open.
 pub(crate) fn codec_bytes(schema: &Schema, props: &WriterProperties) -> usize {
     let file = file_schema(schema);
@@ -1662,8 +1664,8 @@ fn variant_columns(file: &ArrowSchema) -> impl Iterator<Item = usize> {
     (0..file.fields().len()).filter(move |&c| *file.field(c).data_type() == group)
 }
 
-/// The memory that the codecs and bloom filters of `file`'s columns, written with `props`, use while a row group is in
-/// progress. The writer allocates each filter whole when the row group starts.
+/// The memory that `file`'s columns, written with `props`, use from a row group's first encoded row: their codecs,
+/// dictionaries and bloom filters. The writer allocates each filter whole when the row group starts.
 fn columns_bytes(file: &SchemaDescriptor, props: &WriterProperties) -> usize {
     let filters = (file.columns().iter())
         .filter_map(|column| props.bloom_filter_properties(column.path()))
@@ -1820,8 +1822,7 @@ const DICTIONARY_BYTES: usize = 72 << 10;
 const DICTIONARY_GROWTH: usize = 5;
 
 /// The memory to plan for a column's dictionary for each byte of rows encoded into it, until it is fully grown. Numbers
-/// of 8 bytes, every one different, used 3.4 bytes for each byte of rows when
-/// measured.
+/// of 8 bytes, every one different, used 3.4 bytes for each byte of rows when measured.
 const DICTIONARY_GROWTH_FROM_ROWS: usize = 4;
 
 /// The memory to plan for the dictionaries of `columns` columns written with `props`, fully grown.
