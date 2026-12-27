@@ -28,8 +28,12 @@ flowchart LR
 `/api/auth/oidc/*` and the ACME challenge,
 `/.well-known/acme-challenge/{token}`, are how a caller gets a credential or
 what it needs to trust one. `/api/docs*` is the user docs. `/api/health` reports
-the leader's version and whether it can read its store. None answers with
-anything a stranger may not see.
+the leader's version and whether it can read its store. None of these answers
+with anything a stranger may not see.
+
+The gate also lets through the routes that read, renew and end a session and
+the one that changes a password. Each reads the session itself, so a person
+who must choose a new password can still do that and sign out.
 
 **Worker.** Every other route under `/api/worker/`, judged by the worker's
 Bearer token from enrollment. These messages cross builds, so they follow the
@@ -47,23 +51,36 @@ Bearer token, and no request carries both a key and a session cookie.
 
 A person holds one of three levels in each area (viewer, editor, deployer), or
 is an administrator ([security.md](security.md), Identity and access). Each
-operator route needs one of: a level in the area its path names, a level in
-at least one area, a level in every area a change touches, any account, or an
-administrator. The gate decides the need from the method and path alone,
-against one table. The same table names the public routes, which the gate lets
-through without a credential, and a route the table does not name is for
-administrators. For a route whose area is in its body or its change, the gate
-asks for the level in at least one area, and the handler checks the rest once it
-knows the area.
+operator route needs one of:
 
-A signed-in person's request may carry a body of up to 1 GiB: a bundle edited
-as JSON, a file to import or preview, a lookup table. The gate refuses a
-request before its body is read, so only a person the leader knows can make it
-hold that much. Sign-in, enrollment and the worker routes, which carry small
-messages, keep a small limit. The cost is memory: a route reads its whole
-body before it answers, and parsing JSON holds several times that, so any
-account, a viewer's included, can make the leader hold gigabytes for as long
-as its requests run.
+- a level in the area its path names
+- a level in at least one area
+- a level in every area a change touches
+- any account
+- an administrator
+
+The gate decides the need from the method and path alone, against one table.
+The same table names the public routes, which the gate lets through without a
+credential, and a route the table does not name is for administrators. For a
+route whose area is in its body or its change, the gate asks for the level in
+at least one area, and the handler checks the rest once it knows the area.
+
+## How large a body may be
+
+Each route has a limit on the body it takes:
+
+- An operator's request may carry a large body, such as a bundle edited as
+  JSON.
+- A route that takes a file, such as a lookup file or an export to import,
+  sets a larger limit of its own.
+- A worker's heartbeat and its capture report each have a limit of their own.
+- Sign-in, enrollment and the routes for certificates keep a small limit.
+
+The gate refuses a caller it does not know before it reads the body, so only a
+known caller can make the leader hold a large body. The cost is memory: a route that
+takes JSON reads its whole body before it answers, and parsing JSON holds
+several times that, so any account, a viewer's included, can make the leader
+hold gigabytes for as long as its requests run.
 
 A request on any route is refused once its body pauses for a set time. The
 limit is on each pause, not on the whole body, so a large upload over a slow
@@ -106,9 +123,8 @@ and a lookup file, the ledger stream and the git repository (worker). A failure
 there is a status with no envelope.
 
 An answer may add fields. Every answer under `/api/` is `Cache-Control:
-no-store`, and every refusal under it is logged by the layer that shapes them,
-whether or not the route said anything where it failed: a 4xx at debug, a 5xx at
-error, with the method, the path, the status and what was said.
+no-store`. A refusal under `/api/` is logged by the layer that shapes it,
+whether or not the route said anything where it failed.
 
 ## Names
 
