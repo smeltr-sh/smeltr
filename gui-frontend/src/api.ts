@@ -3826,7 +3826,7 @@ export function mintEnrollmentCode(
   return apiJson('/api/enrollment-codes', json('POST', request));
 }
 
-/** An enrollment code still outstanding: not spent out, not expired, not withdrawn. */
+/** An enrollment code that can still be used, or that brought in a worker the leader still has. */
 export interface EnrollmentCodeDto {
   id: string;
   groupId: string;
