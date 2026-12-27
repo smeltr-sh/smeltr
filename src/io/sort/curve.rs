@@ -89,6 +89,21 @@ impl Point<'_> {
             Point::Text(text) => Point::Text(text.into_owned().into()),
         }
     }
+
+    /// A number to compare before the whole point, because that is faster. For a number it is the number itself, moved to
+    /// `u64` in the same order. For a text it is the first eight bytes. Of two points of one column, the lesser never has
+    /// the larger prefix, and two points may share one.
+    fn prefix(&self) -> u64 {
+        match self {
+            Point::Number(number) => number.cast_unsigned() ^ (1 << 63),
+            Point::Text(text) => {
+                let mut first = [0; 8];
+                let kept = text.len().min(first.len());
+                first[..kept].copy_from_slice(&text.as_bytes()[..kept]);
+                u64::from_be_bytes(first)
+            }
+        }
+    }
 }
 
 /// Each of `values` as a point; None for a null.
@@ -207,12 +222,15 @@ impl Ranges {
     pub(super) fn places(&self, columns: &[ArrayRef]) -> Result<ArrayRef, String> {
         let ranges = (self.starts.iter().zip(columns))
             .map(|(starts, values)| {
-                let mut last = 0;
-                let range = |point: Option<Point>| {
-                    last = point.map_or(0, |point| range_near(starts, &point, last));
-                    last
+                let prefixes: Vec<u64> = starts.iter().map(Point::prefix).collect();
+                let range = |point: Point| {
+                    let prefix = point.prefix();
+                    let from = prefixes.partition_point(|start| *start < prefix);
+                    let same = prefixes[from..].iter().take_while(|start| **start == prefix).count();
+                    from + range_of(&starts[from..from + same], &point)
                 };
-                Ok(points(values)?.into_iter().map(range).collect())
+                let points = points(values)?.into_iter();
+                Ok(points.map(|point| point.map_or(0, range)).collect())
             })
             .collect::<Result<Vec<Vec<usize>>, String>>()?;
         let rows = columns.first().map_or(0, |column| column.len());
@@ -235,17 +253,6 @@ impl Ranges {
 /// The range that `point` is in, the first being 0, of those that start at `starts`.
 fn range_of(starts: &[Point], point: &Point) -> usize {
     starts.partition_point(|start| start <= point)
-}
-
-/// The [`range_of`] `point`. Looks in the range `near` first, because the rows of a file on the curve are mostly in the
-/// range of the row before.
-fn range_near(starts: &[Point], point: &Point, near: usize) -> usize {
-    let is_past_start = near == 0 || starts[near - 1] <= *point;
-    let is_before_end = starts.get(near).is_none_or(|next| point < next);
-    match is_past_start && is_before_end {
-        true => near,
-        false => range_of(starts, point),
-    }
 }
 
 /// Where the ranges of a column start, all but the first, when they divide `points`, which are in order, as evenly as
@@ -712,6 +719,51 @@ pub(crate) mod tests {
             assert_ne!(pair[0].0, pair[1].0, "two cells are at one place");
             let steps: usize = (pair[0].1.iter().zip(&pair[1].1)).map(|(a, b)| a.abs_diff(*b)).sum();
             assert_eq!(steps, 1, "{pair:?}");
+        }
+    }
+
+    #[test]
+    fn a_row_is_placed_by_its_whole_values_when_their_first_bytes_are_the_same() {
+        let texts = [
+            "",
+            "10.0.0.1",
+            "10.0.0.1\0",
+            "10.0.0.10",
+            "10.0.0.11",
+            "10.0.0.2",
+            "9",
+            "9\0",
+            "é",
+            "ééééé",
+        ];
+        let numbers = [i64::MIN, -5, -1, 0, 1, 2, 3, 1 << 40, (1 << 40) + 1, i64::MAX];
+        let columns: Vec<ArrayRef> = vec![Arc::new(StringArray::from_iter_values(texts)), longs(numbers)];
+        let starts: Vec<Vec<Point>> = (columns.iter())
+            .map(|column| {
+                points(column)
+                    .unwrap()
+                    .into_iter()
+                    .flatten()
+                    .skip(1)
+                    .step_by(2)
+                    .map(Point::into_owned)
+                    .collect()
+            })
+            .collect();
+        let ranges = Ranges {
+            id: String::new(),
+            order: String::new(),
+            starts,
+        };
+        let places = ranges.places(&columns).unwrap();
+        let points: Vec<_> = columns.iter().map(|column| points(column).unwrap()).collect();
+        for row in 0..texts.len() {
+            let mut cell: Vec<usize> = (points.iter().zip(&ranges.starts))
+                .map(|(points, starts)| range_of(starts, points[row].as_ref().unwrap()))
+                .collect();
+            let mut place = Vec::new();
+            super::place::<BITS>(&mut cell, &mut place);
+            assert_eq!(places.as_fixed_size_binary().value(row), place, "row {row}");
         }
     }
 
