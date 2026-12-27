@@ -3179,6 +3179,31 @@ fn a_request_refused_unread_ends_without_a_reset() {
     }
 }
 
+/// No sample or test can have an ID with no letter or digit, and main is not a change to deploy: the request's mistake,
+/// not the leader's.
+#[test]
+fn what_a_request_can_never_name_answers_422() {
+    let leader = start("never-named");
+    let admin = operator(&leader);
+    for path in ["/api/areas/shared/samples/--", "/api/areas/shared/tests/--"] {
+        let (status, answer) = leader.get_as(&admin.session, path);
+        assert_eq!(status, 422, "{path}: {answer}");
+    }
+    let preview = serde_json::json!({ "config": "{\"version\": 1}", "sample": "--" });
+    for (path, body) in [
+        ("/api/areas/shared/preview/routes", preview),
+        ("/api/branches/main/deploy", serde_json::json!({})),
+    ] {
+        let (status, answer) = leader.post_as(&admin, path, body);
+        assert_eq!(status, 422, "{path}: {answer}");
+        let why = answer["errors"][0]["message"].as_str().unwrap();
+        assert!(
+            why.contains("letter or digit") || why.contains("not what it deploys"),
+            "{path}: {why}"
+        );
+    }
+}
+
 /// A commit, a branch or a lookup file that does not exist is the request's mistake, not the leader's: 404, not 500.
 #[test]
 fn what_does_not_exist_answers_404() {
@@ -3351,8 +3376,8 @@ fn a_source_or_group_that_is_not_deployed_is_refused() {
     let sender_mark = serde_json::json!({ "field": "host", "value": "web01", "sinceMillis": 0, "was": "outage" });
     for (area, no_stats) in [
         ("default", "declares no source"),
-        ("nosuch", "there is no worker group"),
-        ("shared", "there is no worker group"),
+        ("nosuch", "Worker group \"nosuch\" not found"),
+        ("shared", "Worker group \"shared\" not found"),
     ] {
         let not_deployed = format!("source nosuch is not deployed in worker group {area}; deploy it first");
         let source = format!("/api/areas/{area}/sources/nosuch");
@@ -3377,22 +3402,23 @@ fn a_source_or_group_that_is_not_deployed_is_refused() {
     }
 }
 
-/// The counts of a worker group whose configuration has an error answer with the error, and not with zeros.
+/// An error in one source leaves every source of its worker group still reporting its counts.
 #[test]
-fn stats_of_a_group_with_an_error_answer_with_the_error() {
+fn an_error_in_one_source_leaves_the_groups_stats_answering() {
     let leader = start("stats-error");
     let op = operator(&leader);
+    let source = |id: &str, brokers: &str| serde_json::json!({ "id": id, "type": "kafka", "brokers": brokers, "topics": ["t"], "groupId": "g" });
     let (status, saved) = leader.put_as(
         &op,
         "/api/areas/default/sources-and-routes?branch=work",
-        serde_json::json!({ "sources": [{ "id": "k", "type": "kafka", "brokers": "", "topics": ["t"], "groupId": "g" }] }),
+        serde_json::json!({ "sources": [source("bad", ""), source("good", "127.0.0.1:9092")], "routes": [] }),
     );
     assert_eq!(status, 200, "{saved}");
-    let stats = "/api/areas/default/stats?kind=source&id=k&branch=work";
-    let (status, answer) = leader.get_as(&op.session, stats);
-    assert_eq!(status, 500, "{answer}");
-    let message = answer["errors"][0]["message"].as_str().unwrap();
-    assert!(message.contains(r#"source "k" has no `brokers`"#), "{message}");
+    for id in ["bad", "good"] {
+        let stats = format!("/api/areas/default/stats?kind=source&id={id}&branch=work");
+        let (status, answer) = leader.get_as(&op.session, &stats);
+        assert_eq!(status, 200, "{id}: {answer}");
+    }
 }
 
 /// A key whose last use cannot be written still works, and the failure is logged under `accounts`, with the other sign-in lines.

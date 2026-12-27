@@ -292,6 +292,16 @@ impl SymbolTable {
         self.local_index(name).is_some()
     }
 
+    /// Whether `name` is an open local, and not a path under one.
+    pub(crate) fn is_local_itself(&self, name: &str) -> bool {
+        self.open.iter().any(|s| s.name == name)
+    }
+
+    /// Whether `name` is one of the engine's own fields, or a path under one.
+    pub(crate) fn is_engine(&self, name: &str) -> bool {
+        tree::is_internal(name) && !self.is_local(name)
+    }
+
     /// Whether the head of `name` (`x` of `x.y`) is what the user wrote for an open local.
     pub(crate) fn names_a_local(&self, name: &str) -> bool {
         (self.open.iter()).any(|s| crate::expr::inline::user_names(&s.name) == tree::head(name))

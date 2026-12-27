@@ -1651,6 +1651,20 @@ test('a backlog says that it is growing only while the leader warns of it', asyn
   await expect(panel.getByText('growing', { exact: true })).toBeVisible();
 });
 
+test("the map lists a worker group's errors above its drawing", async ({ admin, leader, api }) => {
+  await api.put(`/api/areas/default/sources-and-routes${ON}`, {
+    sources: [
+      { id: 'own-metrics', type: 'metrics', bucketSeconds: 1 },
+      { id: 'orders', type: 'kafka', brokers: '', topics: ['t'], groupId: 'g' },
+    ],
+    routes: [],
+  });
+  await goto(admin, leader, '#/map');
+  const band = admin.getByRole('region', { name: 'default' });
+  await expect(band.getByRole('listitem')).toHaveText('source "orders" has no brokers');
+  await expect(band.locator('a.node')).toHaveText([/orders/, /own-metrics/]);
+});
+
 // A1, records from a chosen point rather than only what arrives now.
 test('A1: a capture of a Kafka source starts where it is asked to', async ({
   admin,
