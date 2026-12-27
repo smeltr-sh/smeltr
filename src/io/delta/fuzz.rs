@@ -2207,7 +2207,10 @@ impl Run {
             Ok(_) => return Err("a new key added its column with evolve schema off".into()),
             Err(why) if no_max && why.contains("lacks `delta.columnMapping.maxColumnId`") => {}
             // Another writer's change refuses any row first.
-            Err(why) if why.starts_with("another ") => {}
+            Err(why)
+                if why.starts_with("another ")
+                    || (self.dropped.as_ref())
+                        .is_some_and(|f| why.contains(&format!("partitioned by {}, which is no column", f.name))) => {}
             Err(why) => return Err(format!("a new key was refused: {why}")),
         }
         self.harvest()
