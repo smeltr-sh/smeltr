@@ -556,13 +556,17 @@ struct LookupSpec<'s> {
 
 /// Where the compiler is with the outermost construct, an `if` or a loop, being compiled (`construct`): in its typing
 /// pass, noting each name the construct first writes, in the order met, with the type its writes blend to; or
-/// compiling it, with the names it declared ahead of itself, so a declaration of one inside is the declaration the
-/// typing pass found, not a redeclaration of a name bound outside.
+/// compiling it, with what that pass `found` and the names `declared` so far ahead of it or of a construct inside it. A
+/// declaration of one of those names inside the construct is the one the typing pass found, not a redeclaration of a
+/// name bound outside.
 #[derive(Clone)]
 enum Pass {
     Outside,
     Typing(Vec<(String, FirstWrite)>),
-    Compiling(Vec<String>),
+    Compiling {
+        declared: Vec<String>,
+        found: Vec<(String, FirstWrite)>,
+    },
 }
 
 /// What a construct's typing pass learned of a name it first writes: the type every write to it blends to, or the
@@ -1441,7 +1445,7 @@ impl Compiler<'_> {
     fn open_path(&mut self, name: &str, id: FunctionId) {
         for at in tree::ancestors(name) {
             let (parent, seg) = tree::parent(at);
-            if self.syms.node(at).is_some() || self.syms.is_local(at) {
+            if self.syms.node(at).is_some() || self.syms.is_local_itself(at) {
                 continue;
             }
             // A key taken out of the unclaimed fields holds nothing to keep, and `__destination` never takes one.
@@ -1455,11 +1459,11 @@ impl Compiler<'_> {
             let member = member(u, &tree::spell(&seg), span);
             // A split hoisted ahead of a loop is bound before it too, so a split of it goes where it went.
             let depth = self.ahead(u);
-            // Ahead of a loop, a row may run no trip, so the key's value stays whole beneath the fields a trip
-            // writes.
-            let ir = match depth {
-                Some(_) => member,
-                None => Ir::new(DataType::Variant, span, IrKind::Unclaimed(Box::new(member))),
+            // Inside an `if` or a loop, a row may skip the write, so the key's value stays whole beneath the fields
+            // it writes.
+            let ir = match self.pass {
+                Pass::Compiling { .. } => member,
+                _ => Ir::new(DataType::Variant, span, IrKind::Unclaimed(Box::new(member))),
             };
             let slot = self.syms.bind_unclaimed(at, Origin::Function(id));
             match depth {
@@ -1820,7 +1824,7 @@ impl Compiler<'_> {
     /// other name is a record key, which its parser declares. So a declaration in code is a compile error until a
     /// spread in code fills what it declares.
     fn declare(&mut self, name: &str, to: &DataType, id: FunctionId) {
-        let message = if self.syms.is_local(name) {
+        let message = if self.syms.is_local_itself(name) {
             local_declared(name)
         } else if name == tree::ROOT {
             "`$` is the record, which its parsers type".to_string()
@@ -1893,7 +1897,7 @@ impl Compiler<'_> {
             self.err(Some(id), e.message);
             return;
         }
-        if (guard.is_some() || self.in_loop()) && !self.syms.is_local(target) {
+        if guard.is_some() || self.in_loop() {
             // A first write by key makes an open object with nothing in it: what a typing pass notes for the name.
             if node.is_none()
                 && let Pass::Typing(typing) = &mut self.pass
@@ -2104,11 +2108,11 @@ impl Compiler<'_> {
         });
         // In a construct's typing pass, a first write of a name inside it, and every write to that name after, bind
         // the name afresh and note the type the writes blend to, or the one a declaration states (Language).
-        // A local, a path under one and the engine's own names are not the construct's to type.
+        // The engine's own names are not the construct's to type.
         if let Pass::Typing(typing) = &self.pass
             && !declares
             && (guard.is_some() || self.in_loop())
-            && !tree::is_internal(target)
+            && !self.syms.is_engine(target)
         {
             let tracked = typing.iter().position(|(n, _)| n == target);
             if tracked.is_some() || self.syms.node(target).is_none() {
@@ -2468,7 +2472,7 @@ impl Compiler<'_> {
         let mark = self.scope_marks.last().copied().unwrap_or(0);
         self.syms.node(name).is_some()
             && self.syms.local_index(name).is_none_or(|i| i < mark)
-            && !matches!(&self.pass, Pass::Compiling(names) if names.iter().any(|n| n == name))
+            && !matches!(&self.pass, Pass::Compiling { declared, .. } if declared.iter().any(|n| n == name))
     }
 
     /// `writes` to `target`, a bound name that `held` types, each coerced to the type it keeps (Language).
@@ -3385,7 +3389,7 @@ impl Compiler<'_> {
             return self.assign(name, &null, false, false, here);
         }
         // A local is no key of the record.
-        if self.syms.is_local(name) {
+        if self.syms.is_local_itself(name) {
             self.syms.unbind(name);
             return;
         }
@@ -4011,23 +4015,23 @@ impl Compiler<'_> {
                     assigned(std::slice::from_ref(stmt), &mut names);
                     // A write of the record, `$`, is one, and so is `Object.assign` into a name: each writes names only
                     // its value knows.
-                    let spreads = Stmt::find_map(std::slice::from_ref(stmt), &|_| true, &mut |s| match s {
-                        Stmt::Assign { value, .. } => {
-                            matches!(&value.kind, ExprKind::Call { name, .. } if name == "Object.assign").then_some(())
-                        }
-                        _ => None,
+                    let spreads = Stmt::any(std::slice::from_ref(stmt), &|_| true, &mut |s| {
+                        matches!(s, Stmt::Assign { value, .. }
+                            if matches!(&value.kind, ExprKind::Call { name, .. } if name == "Object.assign"))
                     });
-                    let first_writes = spreads.is_some()
+                    let first_writes = spreads
                         || names
                             .iter()
-                            .any(|n| self.syms.node(n).is_none() && !tree::is_internal(n));
+                            .any(|n| self.syms.node(n).is_none() && !self.syms.is_engine(n));
                     // Each `if`, loop and `try` notes which names `settle` typed before it; they keep that type inside it.
                     if let Some(u) = &mut self.untyped {
                         u.entered.push(u.found.iter().map(|f| !holds_null(&f.3)).collect());
                     }
-                    match first_writes {
-                        true => self.construct(here, |c| c.construct_stmt(stmt, here)),
-                        false => self.construct_stmt(stmt, here),
+                    if first_writes {
+                        let loops = matches!(stmt, Stmt::For { .. } | Stmt::While { .. });
+                        self.construct(&names, loops, here, |c| c.construct_stmt(stmt, here));
+                    } else {
+                        self.construct_stmt(stmt, here);
                     }
                     if let Some(u) = &mut self.untyped {
                         u.entered.pop();
@@ -4090,36 +4094,66 @@ impl Compiler<'_> {
     /// Compile a construct, an `if` or a loop, whose body `f` compiles. A typing pass finds each name the construct
     /// first writes and the type every write to it in the construct blends to, or the one a declaration there
     /// states, and the construct is compiled again with each such name declared before it (Language): from
-    /// the record's key where the record may hold one, else null on every row. A construct inside one compiles once,
-    /// for the pass that is on: the outermost's typing pass sees every write in it, and declares what it first writes
-    /// ahead of the outermost.
-    fn construct(&mut self, here: Here, f: impl Fn(&mut Self)) {
-        let Here { id, .. } = here;
-        if !matches!(self.pass, Pass::Outside) {
-            return f(self);
+    /// the record's key where the record may hold one, else null on every row. A construct inside another compiles
+    /// once, for the pass that is on: the outermost's typing pass sees every write in it. What it first writes is
+    /// declared ahead of the outermost, or, under a local the outermost opens, ahead of the construct that writes it.
+    fn construct(&mut self, written: &[String], loops: bool, here: Here, f: impl Fn(&mut Self)) {
+        let outermost = matches!(self.pass, Pass::Outside);
+        if outermost {
+            let saved = self.snapshot();
+            self.pass = Pass::Typing(Vec::new());
+            f(self);
+            let Pass::Typing(found) = std::mem::replace(&mut self.pass, Pass::Outside) else {
+                unreachable!("the typing pass just ran")
+            };
+            self.restore(saved);
+            self.pass = Pass::Compiling {
+                declared: Vec::new(),
+                found,
+            };
+            self.syms.unwritten = Some(Vec::new());
         }
-        let saved = self.snapshot();
-        self.pass = Pass::Typing(Vec::new());
+        self.declare_ahead(outermost, written, loops, here);
         f(self);
-        let Pass::Typing(found) = std::mem::replace(&mut self.pass, Pass::Outside) else {
-            unreachable!("the typing pass just ran")
+        if outermost {
+            self.syms.unwritten = None;
+            self.pass = Pass::Outside;
+        }
+    }
+
+    /// Declare, ahead of the construct about to be compiled, the names the typing pass found that nothing binds yet.
+    /// A path under a local waits for the construct that writes it, which `written`, the names assigned in this
+    /// construct, shows. Any other name is declared ahead of the outermost. `loops` says whether the construct is a
+    /// loop.
+    fn declare_ahead(&mut self, outermost: bool, written: &[String], loops: bool, here: Here) {
+        let Pass::Compiling { found, .. } = &self.pass else {
+            return;
         };
-        self.restore(saved);
-        let mut names = Vec::new();
-        // The names declared null ahead of the construct, which a read reaches until a write there takes it off.
+        let ahead: Vec<_> = (found.iter())
+            .filter(|(n, _)| self.syms.node(n).is_none())
+            .filter(|(n, _)| match self.syms.is_local(n) {
+                true => written.iter().any(|w| tree::overlaps(w, n)),
+                false => outermost && !tree::is_internal(n),
+            })
+            .cloned()
+            .collect();
+        // The fields declared null ahead of the construct, which a read reaches until a write there removes it from
+        // this list.
         let mut null_ahead = Vec::new();
-        for (name, first) in found {
+        for (name, first) in ahead {
             // A value with no type binds nothing (Language): the write itself says so. Where the record may
-            // hold a key of the name, the rows no write runs on keep it, so the name binds, as a variant.
+            // hold a key of the name, the rows no write runs on keep it, so the name binds, as a variant. Outside a
+            // loop, a new key of a local is not declared ahead, so a copy of the local made before the write does not have
+            // the key.
             let keyed = self.record_key(&name, Span::default()).is_some();
-            if holds_null(&first.ty) && !keyed {
+            if !keyed && (holds_null(&first.ty) || !loops && self.syms.is_local(&name)) {
                 continue;
             }
             // A refused name is declared all the same, so the construct compiles against the type it was going to
             // have and reports nothing more.
             if first.declared > 1 {
                 self.err(
-                    Some(id),
+                    Some(here.id),
                     format!("`{name}` is declared twice in one `if` or loop; a type is stated once"),
                 );
             }
@@ -4144,16 +4178,14 @@ impl Compiler<'_> {
                 },
             );
             self.assign(&name, &decl, false, true, here);
-            if !keyed {
+            if !keyed && !self.syms.is_local(&name) {
                 null_ahead.push(name.clone());
             }
-            names.push(name);
+            if let Pass::Compiling { declared, .. } = &mut self.pass {
+                declared.push(name);
+            }
         }
-        self.pass = Pass::Compiling(names);
-        self.syms.unwritten = Some(null_ahead);
-        f(self);
-        self.syms.unwritten = None;
-        self.pass = Pass::Outside;
+        self.syms.unwritten.get_or_insert_default().extend(null_ahead);
     }
 
     /// A `while`'s loop, on the rows its condition held on before it.
@@ -4647,7 +4679,7 @@ impl Compiler<'_> {
                         continue;
                     };
                     let arms = [then, else_];
-                    self.construct(Here { guard, id: *id }, |c| {
+                    self.construct(&[], false, Here { guard, id: *id }, |c| {
                         c.branches(
                             guard,
                             cond_ir.clone(),
@@ -4698,7 +4730,7 @@ impl Compiler<'_> {
                             guard,
                         );
                     } else {
-                        self.construct(Here { guard, id: f.id }, |c| {
+                        self.construct(&[], false, Here { guard, id: f.id }, |c| {
                             c.function(
                                 &f.kind,
                                 Here {
@@ -5665,6 +5697,22 @@ mod tests {
             closed_warnings(r#"if (_raw == "a") { x = 0; let i = 0; while (i < 2) { x = x + 1; i = i + 1 } }"#),
             Vec::<String>::new()
         );
+    }
+
+    /// A read of a whole local is no early read of a key that a later `if` adds to it, inside a function or outside
+    /// one.
+    #[test]
+    fn a_read_of_a_local_before_an_if_adds_a_key_is_no_warning() {
+        let adds = r#"let o = {}; if (_raw == "b") { o.a = 1; } y = o; if (_raw == "c") { o.c = 2; } w = o.c;"#;
+        for body in [
+            format!(r#"if (_raw == "a") {{ {adds} }}"#),
+            format!(
+                r#"function f(s: str) {{ {} return 1; }} if (_raw == "a") {{ z = f(_raw); }}"#,
+                adds.replace("y = o;", "let y = o;")
+            ),
+        ] {
+            assert_eq!(closed_warnings(&body), Vec::<String>::new(), "{body}");
+        }
     }
 
     /// The slot `plan`'s unroll writes, the array it consumes, and the slots it releases.

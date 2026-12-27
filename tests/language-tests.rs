@@ -83,8 +83,9 @@ impl<'de> serde::de::Visitor<'de> for OnceEach {
 
 // -- running ----------------------------------------------------------------
 
-/// Panics unless `code` over `input` gives `expect`.
-fn case(code: &str, input: &[&str], expect: Expect) {
+/// What `code` gives for each of `input`'s rows it does not drop: the record, and the text of its exceptions. Else its
+/// compile errors.
+fn run(code: &str, input: &[&str]) -> Result<Vec<(Value, String)>, String> {
     let mut p = pipeline(vec![harness::code(0, code.trim())]);
     let codes = LookupSource::Inline {
         headers: vec!["code".into(), "message".into()],
@@ -99,50 +100,111 @@ fn case(code: &str, input: &[&str], expect: Expect) {
         }],
     };
     p.lookup_tables.insert("codes".into(), Ok(codes));
-    let plan = compile(&p, &SourceMeta::KAFKA);
-    let rows = match (plan, expect) {
-        (Err(e), Error(want)) => {
-            let got = e.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("; ");
-            assert!(want.iter().all(|w| got.contains(w)), "`{code}` gave error: {got}");
-            return;
-        }
-        (Err(e), Rows(_)) => panic!(
-            "`{code}` gave error: {}",
-            e.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("; ")
-        ),
-        (Ok(_), Error(want)) => panic!("`{code}` compiled; expected an error holding {want:?}"),
-        (Ok(plan), Rows(rows)) => (plan, rows),
-    };
-    let (plan, want) = rows;
+    let plan =
+        compile(&p, &SourceMeta::KAFKA).map_err(|e| e.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("; "))?;
     let mut pool = BufferPool::new();
     let mut errors = ErrorSink::new();
     let mut batch = raw_batch(&plan, input, &mut pool);
     let mut ctx = Ctx::new(&mut pool, &mut errors);
-    let mut got = run_to_json_marked(&plan, &Default::default(), &mut batch, &mut ctx, false, None);
-    // A dropped row has no output.
-    got.retain(|r| r.json.is_some());
-    assert_eq!(got.len(), want.len(), "`{code}`: row count");
-    for (r, (want_row, want_note)) in got.iter().zip(want) {
-        let raw = r.json.as_deref().unwrap();
-        let mut row: Value = serde_json::from_slice(raw).unwrap();
-        serde_json::from_slice::<OnceEach>(raw).unwrap_or_else(|e| panic!("`{code}`: {e}"));
-        for tag in ["_raw", "smeltr"] {
-            row.as_object_mut().unwrap().remove(tag);
+    let got = run_to_json_marked(&plan, &Default::default(), &mut batch, &mut ctx, false, None);
+    let rows = (got.iter())
+        // A dropped row has no output.
+        .filter_map(|r| Some((r.json.as_deref()?, &r.exceptions)))
+        .map(|(raw, exceptions)| {
+            let mut row: Value = serde_json::from_slice(raw).unwrap();
+            serde_json::from_slice::<OnceEach>(raw).unwrap_or_else(|e| panic!("`{code}`: {e}"));
+            for tag in ["_raw", "smeltr"] {
+                row.as_object_mut().unwrap().remove(tag);
+            }
+            let notes: Vec<&str> = exceptions.iter().map(|(_, m, _)| m.as_str()).collect();
+            (row, notes.join("; "))
+        })
+        .collect();
+    batch.reclaim(&mut pool);
+    Ok(rows)
+}
+
+/// Panics unless `code` over `input` gives `expect`.
+fn case(code: &str, input: &[&str], expect: Expect) {
+    let (got, want) = match (run(code, input), expect) {
+        (Err(got), Error(want)) => {
+            assert!(want.iter().all(|w| got.contains(w)), "`{code}` gave error: {got}");
+            return;
         }
-        let notes = r
-            .exceptions
-            .iter()
-            .map(|(_, m, _)| m.as_str())
-            .collect::<Vec<_>>()
-            .join("; ");
+        (Err(got), Rows(_)) => panic!("`{code}` gave error: {got}"),
+        (Ok(_), Error(want)) => panic!("`{code}` compiled; expected an error holding {want:?}"),
+        (Ok(got), Rows(want)) => (got, want),
+    };
+    assert_eq!(got.len(), want.len(), "`{code}`: row count");
+    for ((row, notes), (want_row, want_note)) in got.iter().zip(want) {
         let note_ok = match want_note {
             Some(w) => notes.contains(w),
             None => notes.is_empty(),
         };
         let want_row: Value = serde_json::from_str(want_row).unwrap();
-        assert!(row == want_row && note_ok, "`{code}` gave {row} ! {notes:?}");
+        assert!(*row == want_row && note_ok, "`{code}` gave {row} ! {notes:?}");
     }
-    batch.reclaim(&mut pool);
+}
+
+/// A local object takes every write as a field of the same value does, outside an `if`, inside one and in a loop.
+#[test]
+fn a_local_object_takes_a_write_as_a_field_does() {
+    let rows = [
+        r#"{"k": 1, "j": {"a": 2}, "f": true, "xs": [1, 2], "s": "{\"k\": 9, \"n\": 3}"}"#,
+        r#"{"k": 1, "j": {"a": 2}, "f": false, "xs": [2, 1], "s": "{\"j\": {\"b\": 1}}"}"#,
+        r#"{"k": "t", "j": 7, "f": false, "xs": []}"#,
+    ];
+    for writes in [
+        "o.j.z = 1;",
+        "o.j.z.y = 1;",
+        "o.q.z = 1;",
+        r#"let p = "z"; o.j[p] = 5;"#,
+        "delete(o.k);",
+        "delete(o.k); o.k = 3;",
+        "delete(o.k); if (f) { o.k = 3; }",
+        "delete(o.j.a);",
+        "delete(o.j); o.j.z = 1;",
+        "move(o.k, o.m);",
+        "move(o.j, o.m); o.j.z = 2;",
+        "Object.assign(o, json(s));",
+        "Object.assign(o.j, {z: 1});",
+        "o.k: i64 = o.k;",
+        "let q = o; o.j.z = 1; o.q = q;",
+        "if (f) { delete(o.k); }",
+        "if (f) { delete(o.j.a); }",
+        "if (f) { o.k = 1; delete(o.k); }",
+        "if (f) { o.k = 5; o.y = o.k; }",
+        "if (f) { o.y = o.k; o.k = 5; }",
+        "if (f) { o.n = 5; } else { o.k = 6; }",
+        "if (f) { o.k = null; }",
+        "if (f) { o.k: i64 = o.k; }",
+        "if (f) { o.j.z = 5; o.y = o.j; }",
+        "if (f) { o.j = {z: 1}; }",
+        r#"let p = "k"; if (f) { o[p] = 5; }"#,
+        r#"let p = "z"; if (f) { o.j[p] = 5; }"#,
+        "if (f) { move(o.k, o.m); }",
+        "if (f) { Object.assign(o, json(s)); }",
+        "if (f) { if (o.k == null) { o.y = 1; } else { o.k = 5; } }",
+        "switch (f) { case true: o.k = 5; break; default: o.m = 1; }",
+        "for (let x of xs) { o.j.z = x; }",
+        "for (let x of xs) { if (x == 1) { o.k = 5; } }",
+        "for (let x of xs) { if (x == 1) { delete(o.k); } }",
+        "for (let x of xs) { for (let y of xs) { if (y == x) { o.m = (o.m ?? 0) + y; } } }",
+        "let i = 0; while (i < 2) { i = i + 1; if (i == 1) { o.k = 5; } }",
+        "try { o.k = parseInt(s); } catch { o.e = 1; }",
+        "try { delete(o.k); o.n = parseInt(s); } catch (e) { o.why = e.kind; }",
+        "o.k: i64;",
+    ] {
+        let given = |binds: &str| {
+            let before =
+                "Object.assign($, json(_raw)); let f: bool = $.f; let xs: array<i64> = $.xs; let s: str = $.s;";
+            run(
+                &format!("{before} {binds} = json(_raw); {writes} r: variant = o; $ = {{r: r}};"),
+                &rows,
+            )
+        };
+        assert_eq!(given("let o"), given("o"), "`{writes}`");
+    }
 }
 
 /// One named test per case: `name: code, [input rows], expect;`, a marked case under its `#[ignore]`.
@@ -357,6 +419,17 @@ cases! {
     a_guarded_first_write_keeps_the_records_key: "f: bool; Object.assign($, json(_raw)) if (f) { a.b = 5; }",
         [r#"{"f": true, "a": {"b": "1"}}"#, r#"{"f": false, "a": {"b": "1"}}"#, r#"{"f": false, "a": {"b": "x"}}"#],
         Rows(&[(r#"{"f": true, "a": {"b": 5}}"#, None), (r#"{"f": false, "a": {"b": 1}}"#, None), (r#"{"f": false}"#, Some(r#""x", which could not convert to i64 in a.b"#))]);
+    a_copy_of_a_local_before_a_guarded_write_of_a_new_key_lacks_it:
+        "g: bool; Object.assign($, json(_raw)); let o = {b: 1}; if (g) { y = o; o.c = 2; w = o.c; }",
+        [r#"{"g": true}"#, r#"{"g": false}"#],
+        Rows(&[(r#"{"g": true, "y": {"b": 1}, "w": 2}"#, None), (r#"{"g": false}"#, None)]);
+    a_copy_of_a_local_in_the_other_branch_lacks_the_key:
+        "g: bool; Object.assign($, json(_raw)); let o = {b: 1}; if (g) { y = [{...o}]; } else { o.c = 2; w = o.c; }",
+        [r#"{"g": true}"#, r#"{"g": false}"#],
+        Rows(&[(r#"{"g": true, "y": [{"b": 1}]}"#, None), (r#"{"g": false, "w": 2}"#, None)]);
+    a_read_of_a_locals_key_before_its_first_write_is_refused:
+        "g: bool; Object.assign($, json(_raw)); let o = {b: 1}; if (g) { x = o.c; o.c = 2; }",
+        [r#"{"g": true}"#], Error(&["`o.c` is not a field"]);
     a_keyed_write_to_a_new_name_makes_an_object: "Object.assign($, json(_raw)) let k: str = $.k; o[k] = 1;",
         [r#"{"k": "x"}"#], Rows(&[(r#"{"k": "x", "o": {"x": 1}}"#, None)]);
     a_variant_holds_a_datetime_exactly:
@@ -607,6 +680,36 @@ cases! {
         ["a=1 b=2"], Rows(&[(r#"{"a": 1, "b": "2"}"#, None)]);
     switch_is_an_if_chain: r#"Object.assign($, json(_raw)) c: str = $.c; switch (c) { case "a": x = 1; break; case "b": x = 2; break; default: x = 0; }"#,
         [r#"{"c": "a"}"#, r#"{"c": "z"}"#], Rows(&[(r#"{"c": "a", "x": 1}"#, None), (r#"{"c": "z", "x": 0}"#, None)]);
+
+    // -- a write under an object keeps the rest of it, a local's and a field's
+    a_write_under_a_locals_key_keeps_the_rest_of_it: "let o = json(_raw); o.j.z = 1; r: variant = o;",
+        [r#"{"k": 1, "j": {"a": 2}}"#], Rows(&[(r#"{"r": {"k": 1, "j": {"a": 2, "z": 1}}}"#, None)]);
+    a_delete_takes_a_key_out_of_a_local: "let o = json(_raw); delete(o.k); r: variant = o;",
+        [r#"{"k": 1, "j": 2}"#], Rows(&[(r#"{"r": {"j": 2}}"#, None)]);
+    a_guarded_delete_takes_a_key_out_of_a_local: "let o = json(_raw); let f: bool = o.f; if (f) { delete(o.k); } r: variant = o;",
+        [r#"{"k": 1, "f": true}"#, r#"{"k": 1, "f": false}"#],
+        Rows(&[(r#"{"r": {"f": true}}"#, None), (r#"{"r": {"k": 1, "f": false}}"#, None)]);
+    a_loop_keeps_what_a_trip_before_wrote_to_a_local: "let o = {}; for (let x of [1, 2]) { if (x == 1) { o.k = 5; } } r = o.k;",
+        ["{}"], Rows(&[(r#"{"r": 5}"#, None)]);
+    a_local_opened_in_an_if_is_written_as_one_outside_it:
+        "let f: bool = true; if (f) { let o = json(_raw); let g: bool = o.g; if (g) { delete(o.k); o.j.z = 1; } for (let x of [1, 2]) { if (x == 1) { o.n = 5; } } r = o; }",
+        [r#"{"k": 1, "j": {"a": 2}, "g": true}"#, r#"{"k": 1, "j": 7, "g": false}"#],
+        Rows(&[
+            (r#"{"r": {"j": {"a": 2, "z": 1}, "g": true, "n": 5}}"#, None),
+            (r#"{"r": {"k": 1, "j": 7, "g": false, "n": 5}}"#, None),
+        ]);
+    a_cleared_key_stays_gone_in_a_variant: "o = json(_raw); o.k = null; r: variant = o; q: array<variant> = [o]; p = o as {a: i64, ...};",
+        [r#"{"k": 1, "a": 2}"#],
+        Rows(&[(r#"{"o": {"a": 2}, "r": {"a": 2}, "q": [{"a": 2}], "p": {"a": 2}}"#, None)]);
+    a_guarded_write_under_a_key_keeps_a_value_on_the_rows_it_skips:
+        "o = json(_raw); let f: bool = o.f; if (f) { o.j.z = 5; } r: variant = o; n = keys(o);",
+        [r#"{"j": 7, "f": false}"#, r#"{"j": 7, "f": true}"#],
+        Rows(&[
+            (r#"{"o": {"j": 7, "f": false}, "r": {"j": 7, "f": false}, "n": ["j", "f"]}"#, None),
+            (r#"{"o": {"j": {"z": 5}, "f": true}, "r": {"j": {"z": 5}, "f": true}, "n": ["j", "f"]}"#, None),
+        ]);
+    a_write_under_a_key_replaces_a_value: "Object.assign($, json(_raw)); j.z = null;",
+        [r#"{"j": 7, "k": 1}"#, r#"{"j": {"a": 2}}"#], Rows(&[(r#"{"k": 1}"#, None), (r#"{"j": {"a": 2}}"#, None)]);
 
     // -- the statements and parse functions, where the cases above leave a form out
     a_guarded_delete_of_a_bound_name_is_refused: r#"Object.assign($, json(_raw)) f: bool = $.f; x: i64 = 1; if (f) delete(x);"#,
