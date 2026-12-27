@@ -110,7 +110,7 @@ document's systems.
 | Worker↔leader authentication, TLS, enrollment codes, authority rotation for every certificate source (Security) | built |
 | A certificate ordered from a certificate authority over ACME and renewed (Security) | built: TLS-ALPN-01, HTTP-01, and DNS-01 through Cloudflare |
 | One list of certificates beside the secrets, the leader serving straight from it (Security) | built (`leader::newest_certificate`, `/api/certificates`, `tls::serve`), and a connector names a certificate from it by name; workers present its newest version and restart on a new one. The leader issues entries under its own authority and renews them unattended (`leader::renew_issued`), each ACME order is a version of the `acme` entry (`acme::list`), a start that cannot serve the chosen version serves the leader's own (`tls::unserved`), and the leader's own certificate is the issued entry `leader` (`tls::own_entry`) |
-| Config distribution (Control plane) | built, in-process: the leader serves, packs and pushes its repository with no `git` installed. A corrupt worker clone is never re-cloned |
+| Config distribution (Control plane) | built, in-process: the leader serves, packs and pushes its repository with no `git` installed |
 | One repository, one `main`, a subtree per group and `shared/` (Control plane) | built |
 | Upgrades (Upgrades) | built. Not built: config file converters (there is one `system.json` version), the *Upgrade config files* action, and a supported floor |
 | Damaged stores (Upgrades) | built. Not built: a copy taken while the leader runs, and rebuilding `config.git` from the host or a worker's clone |
