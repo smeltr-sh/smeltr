@@ -1446,8 +1446,7 @@ struct EncodedBytes {
     /// The row groups before it.
     file: usize,
     codecs: usize,
-    /// All the memory that the columns of the row group in progress use. Before its first row, this is what they would
-    /// use if each had a dictionary of numbers.
+    /// All the memory that the columns of the row group in progress use. Before its first row, the least they will use.
     memory: usize,
 }
 
@@ -1480,8 +1479,6 @@ pub(crate) struct Open {
     /// The memory its columns' codecs and bloom filters use while a row group is in progress. Each row group has its
     /// own.
     codec_bytes: usize,
-    /// The memory that one column's codec holds.
-    column_codec_bytes: usize,
 }
 
 /// A finished file's footer metadata, from which a format derives its statistics, and its columns' sketches.
@@ -1722,7 +1719,6 @@ impl Opening {
             sink,
             shapes,
             codec_bytes,
-            column_codec_bytes: columns_codec_bytes(1, &self.props),
         }
     }
 }
@@ -1793,6 +1789,7 @@ impl Open {
     }
 
     fn encoded(&self) -> EncodedBytes {
+        let codec = columns_codec_bytes(1, self.writer.properties());
         EncodedBytes {
             row_group: self.columns.iter().map(|writers| encoded_bytes(writers)).sum(),
             // The writer counts every byte it has encoded, taken or still buffered on its way to the sink.
@@ -1802,7 +1799,7 @@ impl Open {
                 true => self.codec_bytes + self.writer.schema_descr().num_columns() * DICTIONARY_BYTES,
                 // A column counts its own bloom filter.
                 false => (self.columns.iter().flatten())
-                    .map(|column| column.memory_size() + self.column_codec_bytes)
+                    .map(|column| column.memory_size() + codec)
                     .sum(),
             },
         }

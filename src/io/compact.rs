@@ -420,9 +420,8 @@ pub(crate) struct Replacement<F, A> {
 /// Rewrites `groups` ([`Run::rewrites`]), and commits the groups rewritten each time their new files add up to `target`
 /// bytes, so a table of many partitions takes few commits. `rewrite` takes as many of a group's first clusters as it
 /// can, and rewrites them. `commit` commits replacements and gives how many of them it committed. Both are given
-/// `table`. Gives how many replacements were committed. Warns once of the largest memory shortfall of any merge, and
-/// once if a lack of memory ended a row group early. When a group fails, tries every other group, then gives the first
-/// failure as Err.
+/// `table`. Gives how many replacements were committed. Warns once of the most memory that a merge ran short of. When a
+/// group fails, tries every other group, then gives the first failure as Err.
 pub(crate) fn run<T, F, A>(
     table: &mut T,
     groups: Vec<Group<F>>,
@@ -434,7 +433,7 @@ pub(crate) fn run<T, F, A>(
     let mut batch = Vec::new();
     let mut bytes = 0;
     let mut done = Vec::new();
-    let (mut short, mut ended_early) = (None, false);
+    let mut short = None;
     for mut group in groups {
         while !group.clusters.is_empty() {
             match rewrite(table, &group) {
@@ -443,7 +442,6 @@ pub(crate) fn run<T, F, A>(
                     let replaced = std::mem::replace(&mut group.clusters, left);
                     bytes += written.bytes;
                     short = short.max(written.short);
-                    ended_early |= written.ended_early;
                     batch.push(Replacement {
                         replaced: replaced.into_iter().flatten().collect(),
                         files: written.files,
@@ -474,12 +472,6 @@ pub(crate) fn run<T, F, A>(
         tracing::warn!(
             name: "maintenance_memory_short", target: "destinations",
             "Give this worker more memory for table maintenance. Merging {ROOMY_MERGE} of this table's sorted file clusters at once can take {needs}, and table maintenance on this worker has {has}. Until then, compaction rewrites the table's rows more often."
-        );
-    }
-    if ended_early {
-        tracing::warn!(
-            name: "maintenance_row_groups_cut", target: "destinations",
-            "Give this worker more memory for table maintenance. Compaction of this table ran short of memory while it wrote a file, so it ended a row group early. Queries can take longer to read a file with many small row groups."
         );
     }
     done.into_iter().sum()
@@ -833,8 +825,6 @@ pub(crate) struct Rewritten<A> {
     pub(crate) inputs: usize,
     /// The memory it ran short of, if it is a merge that did ([`Merge::short`]).
     pub(crate) short: Option<ShortMemory>,
-    /// Whether memory ran out and ended a row group early.
-    pub(crate) ended_early: bool,
 }
 
 /// Too little memory for a merge to read `ROOMY_MERGE` clusters like its own at once.
@@ -905,14 +895,10 @@ struct MergedCluster<'a, K> {
 
 impl<'a, K: Fn(&RecordBatch) -> Result<Option<BooleanArray>, String>> MergedCluster<'a, K> {
     /// The next live rows, or None after the cluster's last.
-    fn next(&mut self, rewrite: &Rewrite<'a>, files: &RefCell<Files>) -> Result<Option<RecordBatch>, String> {
+    fn next(&mut self, rewrite: &Rewrite<'a>) -> Result<Option<RecordBatch>, String> {
         while let Some((input, kept)) = self.files.front() {
             let reading = rewrite.reading(input, kept, MERGED_ROWS);
-            let mut hold = |bytes: usize| {
-                files
-                    .borrow_mut()
-                    .hold(|_| self.held.resize(bytes.max(self.held.bytes())))
-            };
+            let mut hold = |bytes: usize| self.held.resize(bytes.max(self.held.bytes()));
             let file = match self.live.take().or_else(|| self.upcoming.take()) {
                 Some(file) => self.live.insert(file),
                 None => self.live.insert(reading.open(rewrite.objects, &mut hold)?),
@@ -1000,7 +986,7 @@ impl Rewrite<'_> {
         };
         let Merge {
             mut clusters,
-            file_held,
+            mut file_held,
             beside,
             short,
         } = match merger {
@@ -1018,16 +1004,17 @@ impl Rewrite<'_> {
         let file_bytes = merged / most_files;
         let spread = Spread::sum(self.order, clusters.iter_mut().map(|cluster| cluster.spread.take()))
             .filter(|_| merger.is_some());
-        let files = RefCell::new(Files::new(file_held));
+        let files = RefCell::new(Files::default());
         let most_in_progress = most_of_row_group(&self.objects.memory);
+        let mut open = None;
         let mut threads = SpareThreads::default();
         let cluster = merger.as_ref().map(|_| objects::object_id());
         let mut write = |batch: RecordBatch| -> Result<(), String> {
             if batch.num_rows() == 0 {
                 return Ok(());
             }
-            let files = &mut *files.borrow_mut();
-            let mut file = match files.open.take() {
+            let mut files = files.borrow_mut();
+            let mut file = match open.take() {
                 Some(file) => file,
                 None => {
                     let in_cluster =
@@ -1045,7 +1032,8 @@ impl Rewrite<'_> {
                 false => 0,
             };
             let row_group_full = file.write(batch, threads, most_in_progress)?;
-            let mut file = files.hold_open(file)?;
+            let held = file_held.bytes().max(file.holds());
+            files.resize(&mut file_held, held)?;
             // The rows may take more bytes than in the inputs, so the last file of the split has a limit too.
             let most = match (files.done.len() as u64) + 1 < most_files {
                 true => file_bytes,
@@ -1059,35 +1047,29 @@ impl Rewrite<'_> {
                     .is_full(|writer| writer.bytes_written() as u64 >= most),
             };
             if !full {
-                files.open = Some(file);
+                open = Some(file);
                 return Ok(());
             }
             files.take_finished(false)?;
             let next = (file.encoder.writer.is_sorted() && files.finishing.len() < threads)
-                .then(|| self.objects.memory.try_take(files.held.bytes()));
+                .then(|| self.objects.memory.try_take(file_held.bytes()));
             match next {
                 Some(Ok(Some(next))) => {
-                    let held = std::mem::replace(&mut files.held, next);
+                    let held = std::mem::replace(&mut file_held, next);
                     let finish = move || {
                         let _held = held;
                         file.finish()
                     };
                     files.finishing.push(sync::spawn_joined("smeltr-file-finisher", finish));
                 }
-                _ => {
-                    files.done.push(file.finish()?);
-                    files.held.resize(files.planned)?;
-                }
+                _ => files.done.push(file.finish()?),
             }
             Ok(())
         };
         let (inputs, sorted) = match &merger {
             Some(sorter) => {
                 let inputs = clusters.len();
-                (
-                    inputs,
-                    sorter.merge(inputs, |at| clusters[at].next(self, &files), &mut write)?,
-                )
+                (inputs, sorter.merge(inputs, |at| clusters[at].next(self), &mut write)?)
             }
             None => {
                 let mut taken = Vec::new();
@@ -1104,7 +1086,7 @@ impl Rewrite<'_> {
                 let read = taken.len();
                 for (input, kept) in taken.into_iter().flatten() {
                     let mut held = self.objects.memory.grant();
-                    let hold = |bytes| files.borrow_mut().hold(|_| held.resize(bytes));
+                    let hold = |bytes| files.borrow_mut().resize(&mut held, bytes);
                     self.reading(&input, &kept, table::ROWS_PER_BATCH)
                         .rows(self.objects, hold, &mut write)?;
                 }
@@ -1112,7 +1094,7 @@ impl Rewrite<'_> {
             }
         };
         let mut files = files.into_inner();
-        if let Some(file) = files.open.take() {
+        if let Some(file) = open {
             files.done.push(file.finish()?);
         }
         files.take_finished(true)?;
@@ -1138,7 +1120,6 @@ impl Rewrite<'_> {
             bytes,
             inputs,
             short,
-            ended_early: files.ended_early,
         })
     }
 
@@ -1275,33 +1256,15 @@ impl Rewrite<'_> {
     }
 }
 
-/// The files a rewrite writes.
+/// The files a rewrite has filled.
+#[derive(Default)]
 struct Files {
-    /// The file being written, except while a batch is added to it.
-    open: Option<OpenFile<ParquetEncoder>>,
-    /// The memory held for the file being written, and how much of it was planned.
-    held: MemoryGrant,
-    planned: usize,
     done: Vec<DataFile>,
     /// Those that other threads finish. Each thread holds its file's memory until it ends.
     finishing: Vec<JoinHandle<Result<DataFile, String>>>,
-    /// Whether memory ran out and ended a row group early.
-    ended_early: bool,
 }
 
 impl Files {
-    /// No files yet. The first file written takes `held`.
-    fn new(held: MemoryGrant) -> Files {
-        Files {
-            open: None,
-            planned: held.bytes(),
-            held,
-            done: Vec::new(),
-            finishing: Vec::new(),
-            ended_early: false,
-        }
-    }
-
     /// Moves the files that other threads have finished to `done`. With `all`, it waits for every one of them.
     fn take_finished(&mut self, all: bool) -> Result<(), String> {
         for file in self.finishing.extract_if(.., |file| all || file.is_finished()) {
@@ -1310,33 +1273,12 @@ impl Files {
         Ok(())
     }
 
-    /// Takes memory with `take`. When it is not free, waits for the files being finished, which hold some, and then
-    /// ends the row group of the file being written. A file that sorts its rows has only one row group.
-    fn hold(&mut self, mut take: impl FnMut(&mut Files) -> Result<(), String>) -> Result<(), String> {
-        if take(self).is_ok() {
-            return Ok(());
-        }
-        self.take_finished(true)?;
-        let refused = take(self);
-        match &mut self.open {
-            Some(file) if refused.is_err() && !file.encoder.writer.is_sorted() => {
-                files::upload_taken(file)?;
-                self.held.resize(file.holds().max(self.planned))?;
-                self.ended_early = true;
-                take(self)
-            }
-            _ => refused,
-        }
-    }
-
-    /// Holds the memory of `file`, the one being written, and returns `file`.
-    fn hold_open(&mut self, file: OpenFile<ParquetEncoder>) -> Result<OpenFile<ParquetEncoder>, String> {
-        self.open = Some(file);
-        self.hold(|files| {
-            let holds = files.open.as_ref().map_or(0, OpenFile::holds);
-            files.held.resize(holds.max(files.held.bytes()))
-        })?;
-        Ok(self.open.take().expect("the file it was given"))
+    /// Resizes `held` to `bytes`. When the memory is not free, it waits for the files being finished, which hold some.
+    fn resize(&mut self, held: &mut MemoryGrant, bytes: usize) -> Result<(), String> {
+        held.resize(bytes).or_else(|_| {
+            self.take_finished(true)?;
+            held.resize(bytes)
+        })
     }
 }
 
@@ -1741,7 +1683,6 @@ mod tests {
                     bytes: 40,
                     inputs: group.clusters.len().min(most),
                     short: None,
-                    ended_early: false,
                 }),
             },
             |commits, batch| {
@@ -1771,7 +1712,6 @@ mod tests {
                 bytes: 40,
                 inputs: group.clusters.len().min(2),
                 short: None,
-                ended_early: false,
             })
         };
         let commit = |taken: &mut Vec<Vec<&str>>, batch: Vec<Replacement<&'static str, ()>>| {
@@ -2867,7 +2807,6 @@ mod tests {
             let mut merge = rewrite.open(clusters().into_iter(), &writer()).unwrap();
             let planned = objects.memory.held();
             assert_eq!(merge.beside, bytes >= beside_from, "{bytes}");
-            let written = RefCell::new(Files::new(objects.memory.grant()));
             let (mut rows, mut early) = (Vec::new(), Vec::new());
             for cluster in &mut merge.clusters {
                 assert_eq!(
@@ -2876,7 +2815,7 @@ mod tests {
                     "its first row group is on its way"
                 );
                 early.push(0);
-                while let Some(batch) = cluster.next(&rewrite, &written).unwrap() {
+                while let Some(batch) = cluster.next(&rewrite).unwrap() {
                     if cluster.is_ahead() {
                         *early.last_mut().unwrap() += 1;
                         assert!(objects.memory.held() >= planned + cluster.most_bytes);
@@ -3520,31 +3459,6 @@ mod tests {
     }
 
     #[test]
-    fn a_run_warns_once_when_memory_ended_row_groups_early() {
-        let warnings = |ended_early: &[bool]| {
-            let group = |&early| Group::new(vec![vec![early], vec![early]], Onto::Table);
-            let rewrite = |_: &mut _, group: &Group<bool>| {
-                Ok(Rewritten {
-                    files: vec![()],
-                    bytes: 40,
-                    inputs: group.clusters.len(),
-                    short: None,
-                    ended_early: group.clusters[0][0],
-                })
-            };
-            let groups = ended_early.iter().map(group).collect();
-            let ran = || {
-                run(&mut (), groups, 100, |_| false, rewrite, |_, batch| Ok(batch.len())).unwrap();
-            };
-            (crate::logs::said(ran).iter())
-                .filter(|(.., name, _)| name == "maintenance_row_groups_cut")
-                .count()
-        };
-        assert_eq!(warnings(&[false, false]), 0);
-        assert_eq!(warnings(&[true, false, true]), 1);
-    }
-
-    #[test]
     fn a_run_warns_once_of_the_most_memory_a_merge_ran_short_of() {
         let warned = |needs: &[Option<usize>]| -> Vec<String> {
             let ran = || {
@@ -3560,7 +3474,6 @@ mod tests {
                         bytes: 40,
                         inputs: group.clusters.len(),
                         short: needs.map(|needs| ShortMemory { needs, has: 5 << 20 }),
-                        ended_early: false,
                     })
                 };
                 let table = &mut (&mut needs as &mut dyn Iterator<Item = Option<usize>>);
@@ -3801,88 +3714,6 @@ mod tests {
         let (taken, held) = merged(&inputs, &objects, 5, BANK - (two + 2 * four) / 3);
         assert_eq!(taken, 3);
         assert!(two < held && held < four, "the merge took its whole need first");
-    }
-
-    /// Rewrites files of `rows` rows in `mib` MiB of memory, merged in order when `in_order`, with a target file size of
-    /// `target` bytes. Every value is new to its column's dictionary, so the dictionaries fill the memory. Gives how many
-    /// row groups each new file has, and whether memory ended one early.
-    fn rewritten_with(mib: usize, rows: &[usize], in_order: bool, target: u64) -> (Vec<usize>, bool) {
-        let objects = Objects {
-            memory: crate::memory_bank::MemoryBank::new(mib << 20).open(0),
-            ..objects()
-        };
-        let fields: Vec<Field> = (0..25).map(|c| longs(&format!("c{c}"))).collect();
-        let schema = Arc::new(ArrowSchema::new(fields));
-        let mut rng = crate::fuzz::Rng::seeded(1);
-        let mut column = |c: usize, rows: usize| {
-            let mut values: Vec<i64> = (0..rows).map(|_| rng.next_u64() as i64).collect();
-            if c == 0 {
-                values.sort();
-            }
-            Arc::new(Int64Array::from(values)) as ArrayRef
-        };
-        let inputs: Vec<Input> = (rows.iter().enumerate())
-            .map(|(at, &rows)| {
-                let columns = (0..25).map(|c| column(c, rows)).collect();
-                let file = RecordBatch::try_new(schema.clone(), columns).unwrap();
-                put(&objects, &format!("t/{at}.parquet"), &file)
-            })
-            .collect();
-        let order = match in_order {
-            true => crate::io::sort::tests::ascending(1, &["c0"]),
-            false => SortOrder::default(),
-        };
-        let rewrite = Rewrite {
-            objects: &objects,
-            beside: &inputs[0].path,
-            schema: &schema,
-            by: &By::Name {
-                initial: HashMap::new(),
-            },
-            order: &order,
-            in_order,
-            run: &Run::new(target, u64::MAX, Day::default()),
-            parts_in_flight: 4,
-            subject: "lake",
-        };
-        let options = crate::io::settings::Compression::Snappy.into();
-        let writer = || FileWriter::of_table(schema.clone(), &options, &[], None, table::ROW_GROUPS);
-        // A merge takes each file as a cluster. A plain rewrite takes all the files as one cluster, whatever the
-        // target.
-        let clusters = inputs.chunks(if in_order { 1 } else { inputs.len() }).map(|files| {
-            let kept = |input| (copy(input), (|_| Ok(None)) as Kept);
-            Ok(files.iter().map(kept).collect())
-        });
-        let rewritten = rewrite.write(clusters, writer, Ok).unwrap();
-        assert_eq!(objects.memory.held(), 0);
-        let written: u64 = rewritten.files.iter().map(|file| file.record_count).sum();
-        assert_eq!(written, rows.iter().sum::<usize>() as u64);
-        let row_groups = |file: &DataFile| {
-            let bytes = bytes_of(&objects, &file.path);
-            let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
-            reader.metadata().num_row_groups()
-        };
-        (rewritten.files.iter().map(row_groups).collect(), rewritten.ended_early)
-    }
-
-    #[test]
-    fn a_merge_whose_dictionaries_fill_its_memory_ends_the_row_group_and_goes_on() {
-        let (row_groups, ended_early) = rewritten_with(88, &[60_000, 60_000], true, TARGET);
-        assert!(row_groups[0] > 1 && ended_early);
-    }
-
-    #[test]
-    fn an_input_that_needs_the_new_files_memory_ends_its_row_group() {
-        let (row_groups, ended_early) = rewritten_with(64, &[30_000, 30_000, 30_000, 60_000], false, TARGET);
-        assert!(row_groups[0] > 1 && ended_early);
-        // Enough for the last input and the file.
-        assert!(!rewritten_with(256, &[10_000, 20_000], false, TARGET).1);
-    }
-
-    #[test]
-    fn a_finished_file_gives_its_memory_back_to_the_next_input() {
-        let (row_groups, _) = rewritten_with(48, &[60_000, 100_000], false, 3 << 20);
-        assert!(row_groups.len() > 1, "{row_groups:?}");
     }
 
     #[test]
