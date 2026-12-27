@@ -170,9 +170,11 @@ Each source commits by its own rule:
   waits for its elders.
 - An object source and a receiver that answers after delivery settle each
   object or request on its own, once every batch holding its records is done.
-- Smeltr's own logs and metrics, and a receiver that answers on receipt,
-  commit nothing. With no commit, a record the worker holds is the only copy,
-  so at-least-once ends at the source's edge.
+- A metrics source keeps a batch's counts until the batch commits, in case it
+  has to send them again.
+- Smeltr's own logs, and a receiver that answers on receipt, commit nothing.
+  With no commit, a record the worker holds is the only copy, so at-least-once
+  ends at the source's edge.
 
 ## Transform
 
@@ -337,7 +339,8 @@ What happens to records given up depends on who else has them:
 | Kafka | it reads again from its last commit, and keeps its membership |
 | object, API or SQL source | it closes, and reads again from its last progress; a single-worker source waits for the leader to assign it again |
 | receiver whose sender waits for an answer | the sender hears busy, or its connection closes, and it sends them again |
-| receiver that answers on receipt, and smeltr's own logs and metrics | they are lost, counted, and logged as an error |
+| smeltr's own metrics | their counts go in a later bucket, because the source kept them |
+| receiver that answers on receipt, and smeltr's own logs | they are lost, counted, and logged as an error |
 
 A record is lost only when the worker held the only copy, which a restart
 would lose too. There are two costs:
@@ -354,7 +357,7 @@ table maintenance uses it. So maintenance never waits on a slow destination,
 and a delivery never waits on maintenance.
 
 The cost is that nothing else can use this memory while the worker maintains
-no table. A worker that is assigned no table never uses it.
+no table.
 
 A worker that writes to a Delta table also keeps a reserve for table
 maintenance, because a table's checkpoint is due even when no destination
@@ -386,7 +389,7 @@ An admin sets the weights in a worker's startup settings.
 - The memory still adds up to what the worker may use, so a part that gets
   more leaves less for the others.
 - Workers of one worker group can be given different weights, so the size of
-  a table's merges can change when another worker is assigned the table.
+  a table's merges can differ from one worker to another.
 
 ### What pacing does not cover
 

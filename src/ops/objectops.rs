@@ -235,20 +235,9 @@ pub(crate) fn get(ctx: &mut Ctx, objects: &Column, key: &Column) -> Column {
 
 /// The keys and values of `object`'s row `row`, in `keys`' order.
 fn each_entry(object: &Column, row: usize) -> Entries<'_> {
-    let Read::Object(members) = (RowValue::Cell { col: object, row }).read() else {
-        return Vec::new();
-    };
-    (members.into_iter())
-        .filter_map(|(key, member)| Some((key, member_tag(member)?)))
-        .collect()
-}
-
-/// A value read from a column, as a tag. `None` for a null.
-fn member_tag(member: RowValue<'_>) -> Option<Tag<'_>> {
-    match member {
-        RowValue::Cell { col, row } => tag::row_tag(col, row),
-        RowValue::Variant(v) => tag::decode(v),
-        RowValue::Object { .. } | RowValue::Scalar(_) => unreachable!("a column's members are cells and variants"),
+    match tag::row_tag(object, row) {
+        Some(Tag::Object(entries)) => entries,
+        _ => Vec::new(),
     }
 }
 
@@ -280,7 +269,7 @@ fn push_nested<'a>(path: &mut String, value: RowValue<'a>, entries: &mut Entries
             }
         }
         Read::Null => {}
-        _ => entries.extend(member_tag(value).map(|tag| (Cow::Owned(path.clone()), tag))),
+        _ => entries.extend(tag::member_tag(value).map(|tag| (Cow::Owned(path.clone()), tag))),
     }
 }
 

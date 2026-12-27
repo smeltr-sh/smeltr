@@ -109,7 +109,7 @@ export function stackHash(group: string, kind: MapNodeKind, id: string): string 
 // The map's own filter, unrelated to the scope an editor is working in (`MapPage.svelte`):
 // narrows which groups are drawn, defaulting to all of them.
 
-/** Every group the fleet holds an opinion about -- drew a node, or failed to compile -- sorted
+/** Every group the fleet holds an opinion about -- drew a node, or failed to load -- sorted
  * for a stable filter list and a stable band order. */
 export function presentGroups(nodes: MapNode[], groupErrors: MapGroupError[]): string[] {
   const ids = new Set<string>();

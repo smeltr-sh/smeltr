@@ -17,19 +17,18 @@ function unitsOf(text: string, bytes: number): number {
   return new TextDecoder().decode(new TextEncoder().encode(text).slice(0, bytes)).length;
 }
 
-/** `text` cut into runs, the part `span` covers marked. An empty span, as where the text ends too soon, marks the
- * character at it, or the last one where it is past the text. The runs join back into `text`. */
-export function spanRuns(text: string, span: ByteSpan): { text: string; mark: boolean }[] {
-  return unitRuns(text, unitsOf(text, span.start), unitsOf(text, span.end));
+/** Where a mark starts and ends in a text, in UTF-16 units. */
+export type Mark = [start: number, end: number];
+
+/** The part of `text` that `span` covers. An empty span, as where the text ends too soon, marks the character
+ * there, or the last character if the span is past the end. */
+export function spanMark(text: string, span: ByteSpan): Mark {
+  return atLeastOne(text, unitsOf(text, span.start), unitsOf(text, span.end));
 }
 
-/** `spanRuns` for `laid`, `text` laid out in lines: the layout changes only white space, so a place in `text` is
+/** `spanMark` for `laid`, `text` laid out in lines: the layout changes only white space, so a place in `text` is
  * the one in `laid` with as many non-white-space characters before it. */
-export function laidSpanRuns(
-  text: string,
-  laid: string,
-  span: ByteSpan,
-): { text: string; mark: boolean }[] {
+export function laidSpanMark(text: string, laid: string, span: ByteSpan): Mark {
   const ink = (s: string, to: number) => s.slice(0, to).replace(/\s/g, '').length;
   const at = (n: number, skip: boolean) => {
     let i = 0;
@@ -38,22 +37,14 @@ export function laidSpanRuns(
     return i;
   };
   const start = at(ink(text, unitsOf(text, span.start)), true);
-  return unitRuns(laid, start, Math.max(start, at(ink(text, unitsOf(text, span.end)), false)));
+  return atLeastOne(laid, start, Math.max(start, at(ink(text, unitsOf(text, span.end)), false)));
 }
 
-function unitRuns(text: string, start: number, end: number): { text: string; mark: boolean }[] {
-  const last = text.replace(/\s+$/, '').length;
-  if (last === 0) return [];
-  if (end <= start) {
-    start = Math.min(start, last - 1);
-    if (start > 0 && /[\uDC00-\uDFFF]/.test(text[start])) start--;
-    end = start + String.fromCodePoint(text.codePointAt(start)!).length;
-  }
-  return [
-    { text: text.slice(0, start), mark: false },
-    { text: text.slice(start, end), mark: true },
-    { text: text.slice(end), mark: false },
-  ].filter((r) => r.text.length > 0);
+function atLeastOne(text: string, start: number, end: number): Mark {
+  if (end > start) return [start, end];
+  start = Math.max(0, Math.min(start, text.trimEnd().length - 1));
+  if (start > 0 && /[\uDC00-\uDFFF]/.test(text[start])) start--;
+  return [start, start + String.fromCodePoint(text.codePointAt(start) ?? 0).length];
 }
 
 /** Whether `token` stands at `i` in `text` as a whole name, not inside a
@@ -81,28 +72,33 @@ export function fieldError(text: string, errors: string[], forced: string | null
   return forced ?? errors.find((e) => quotedTokens(e).some((t) => holdsName(text, t))) ?? null;
 }
 
-/** `text` cut into runs, each marked where one of `tokens` stands as a whole
- * name: every occurrence, the longest token first where two start at one
- * place. The runs join back into `text`. A token with no name in it, as the
- * `.` a parse error quotes, marks nothing: every `.` in the text is not where
- * the error is. */
-export function markRuns(text: string, tokens: string[]): { text: string; mark: boolean }[] {
+/** Where one of `tokens` stands in `text` as a whole name: every occurrence, the longest token first where two start
+ * at one place. A token with no name in it, as the `.` a parse error quotes, marks nothing: every `.` in the text is
+ * not where the error is. */
+export function nameMarks(text: string, tokens: string[]): Mark[] {
   const longestFirst = [...new Set(tokens)]
     .filter((t) => WORD.test(t))
     .sort((a, b) => b.length - a.length);
-  const runs: { text: string; mark: boolean }[] = [];
-  let plain = '';
+  const marks: Mark[] = [];
   for (let i = 0; i < text.length;) {
     const hit = longestFirst.find((t) => standsAt(text, t, i));
-    if (hit === undefined) {
-      plain += text[i++];
-      continue;
-    }
-    if (plain) runs.push({ text: plain, mark: false });
-    plain = '';
-    runs.push({ text: hit, mark: true });
-    i += hit.length;
+    if (hit !== undefined) marks.push([i, i + hit.length]);
+    i += hit?.length ?? 1;
   }
-  if (plain) runs.push({ text: plain, mark: false });
-  return runs;
+  return marks;
+}
+
+/** `text` cut into runs, the parts `marks` cover marked. The runs join back into `text`. Blank text has none. */
+export function markRuns(text: string, marks: Mark[]): { text: string; mark: boolean }[] {
+  if (text.trim() === '') return [];
+  const runs: { text: string; mark: boolean }[] = [];
+  let done = 0;
+  for (const [start, end] of marks.toSorted((a, b) => a[0] - b[0])) {
+    if (end <= done) continue;
+    runs.push({ text: text.slice(done, start), mark: false });
+    runs.push({ text: text.slice(Math.max(done, start), end), mark: true });
+    done = end;
+  }
+  runs.push({ text: text.slice(done), mark: false });
+  return runs.filter((r) => r.text.length > 0);
 }

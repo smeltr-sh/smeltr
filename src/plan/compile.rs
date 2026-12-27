@@ -15,7 +15,7 @@ use crate::core::column::DataType;
 use crate::core::error::ExceptionKind;
 use crate::core::id::{ById, FunctionId, Id, PatternId, SlotId, Slots};
 use crate::expr::ast::{Catch, Expr, ExprKind, Region, Site, Span, Stmt, Value};
-use crate::expr::inline::typed_null;
+use crate::expr::inline::{PRELUDE_FUNCTIONS, typed_null};
 use crate::expr::ir::{Ir, IrKind, Layer, flatten};
 use crate::expr::parse::parse_block_shaped;
 use crate::format::grok_pattern::Holds;
@@ -30,8 +30,8 @@ use crate::plan::lower;
 use crate::plan::parse_call::{ParseCall, matcher_keys};
 use crate::plan::resolve::{
     Origin, ResourceBuilder, Scope, SlotOrigin, SymbolTable, Unnamed, bind_element, binop_result, blend, coerce_ir,
-    coercible, describe_expr, fits_with, holds_null, is_condition, lay_key, member_ir, object_key, path_under,
-    refuse_variant, resolve, source_ir, split_struct, unclaimed_ir, undeclared_use, variant_use, widen_to,
+    coercible, describe_expr, fits_with, holds_null, is_builtin, is_condition, lay_key, member_ir, object_key,
+    path_under, refuse_variant, resolve, source_ir, split_struct, unclaimed_ir, undeclared_use, variant_use, widen_to,
 };
 use crate::plan::tree::{self, Node, Object, Place};
 
@@ -543,13 +543,17 @@ struct LookupSpec<'s> {
 
 /// Where the compiler is with the outermost construct, an `if` or a loop, being compiled (`construct`): in its typing
 /// pass, noting each name the construct first writes, in the order met, with the type its writes blend to; or
-/// compiling it, with the names it declared ahead of itself, so a declaration of one inside is the declaration the
-/// typing pass found, not a redeclaration of a name bound outside.
+/// compiling it, with what that pass `found` and the names `declared` so far ahead of it or of a construct inside it. A
+/// declaration of one of those names inside the construct is the one the typing pass found, not a redeclaration of a
+/// name bound outside.
 #[derive(Clone)]
 enum Pass {
     Outside,
     Typing(Vec<(String, FirstWrite)>),
-    Compiling(Vec<String>),
+    Compiling {
+        declared: Vec<String>,
+        found: Vec<(String, FirstWrite)>,
+    },
 }
 
 /// What a construct's typing pass learned of a name it first writes: the type every write to it blends to, or the
@@ -766,10 +770,9 @@ pub(crate) fn compile_steps(
         &plan.aliases,
     );
     plan.warnings.extend(unread);
-    // A case that runs on into the next has the next one's statements copied into its branch, so a warning about
-    // them comes twice.
+    // A function's code is compiled at each call, which repeats a warning about it.
     let mut seen = HashSet::new();
-    plan.warnings.retain(|w| seen.insert((w.function, w.message.clone())));
+    plan.warnings.retain(|w| seen.insert(w.clone()));
     liveness(&mut plan);
     Ok(plan)
 }
@@ -834,6 +837,41 @@ fn condition_text(e: &Expr) -> String {
         }
         _ => describe_expr(e),
     }
+}
+
+/// Adds to `idle` each statement of `stmts` that only gives a value, at any depth and in an arrow's body too.
+fn idle_statements(stmts: &[Stmt], idle: &mut Vec<Span>) {
+    Stmt::find_map::<()>(stmts, &|_| true, &mut |stmt| {
+        for e in stmt.exprs() {
+            e.find_map::<()>(&mut |e| {
+                if let ExprKind::Arrow(f) = &e.kind {
+                    idle_statements(&f.body, idle);
+                }
+                None
+            });
+        }
+        if let Stmt::Expr(e) = stmt
+            && only_gives_a_value(e)
+        {
+            idle.push(e.span);
+        }
+        None
+    });
+}
+
+/// Whether `e` runs no code that could do more than give a value. A function the author wrote could, called or passed
+/// by name, and so could an arrow whose body does more than return a value.
+fn only_gives_a_value(e: &Expr) -> bool {
+    let does_more = |e: &Expr| match &e.kind {
+        ExprKind::Call { name, args } => {
+            let method = name.rsplit_once('.').map_or(name.as_str(), |(_, method)| method);
+            let is_arrow = |a: &Expr| matches!(a.kind, ExprKind::Arrow(_));
+            !is_builtin(method) || PRELUDE_FUNCTIONS.contains(&method) && !args.iter().any(is_arrow)
+        }
+        ExprKind::Arrow(f) => !matches!(&f.body[..], [Stmt::Return(value)] if only_gives_a_value(value)),
+        _ => false,
+    };
+    e.find_map(&mut |e| does_more(e).then_some(())).is_none()
 }
 
 /// Whether `a` and `b` read the same value on every row: the same fields and literals, put together the same way.
@@ -1343,19 +1381,34 @@ impl Compiler<'_> {
         self.syms.warnings.push(CompileError::new(Some(id), msg));
     }
 
-    /// Names every error recorded since `before` -- usually one, from the assignment currently being compiled -- as
-    /// belonging to the assignment at `index`. `self.expr` and friends push straight onto `self.errors` several
-    /// calls down, with no assignment in view by the time they do; catching it here, where the eval loop still
-    /// has its own position in the list, is simpler than threading it through every path that can raise one.
-    fn attribute_to_assignment(&mut self, before: usize, index: usize) {
-        for e in &mut self.errors[before..] {
+    /// [`warn`](Self::warn), about the part of the step's text at `span`.
+    fn warn_at(&mut self, id: FunctionId, span: Span, msg: impl Into<String>) {
+        self.syms.warnings.push(CompileError::new(Some(id), msg).at(Some(span)));
+    }
+
+    /// How many errors and warnings are recorded so far.
+    fn recorded(&self) -> (usize, usize) {
+        (self.errors.len(), self.syms.warnings.len())
+    }
+
+    /// Names every error and warning recorded since `before` -- usually one, from the assignment currently being
+    /// compiled -- as belonging to the assignment at `index`. `self.expr` and friends record them several calls down,
+    /// with no assignment in view by the time they do; catching it here, where the eval loop still has its own position
+    /// in the list, is simpler than threading it through every path that can raise one.
+    fn attribute_to_assignment(&mut self, before: (usize, usize), index: usize) {
+        for e in self.since(before) {
             e.assignment_index = Some(index as u32);
         }
     }
 
-    /// Gives `field` as the setting of every error recorded since `before` that names none yet.
-    fn in_field(&mut self, before: usize, field: &'static str) {
-        for e in &mut self.errors[before..] {
+    /// The errors and warnings recorded since `before`.
+    fn since(&mut self, before: (usize, usize)) -> impl Iterator<Item = &mut CompileError> {
+        (self.errors[before.0..].iter_mut()).chain(&mut self.syms.warnings[before.1..])
+    }
+
+    /// Gives `field` as the setting of every error and warning recorded since `before` that names none yet.
+    fn in_field(&mut self, before: (usize, usize), field: &'static str) {
+        for e in self.since(before) {
             e.field.get_or_insert(field);
         }
     }
@@ -1375,12 +1428,11 @@ impl Compiler<'_> {
     /// the new object takes the key of its name from them, where it holds an object, as its own unclaimed fields: a
     /// write under a key keeps the rest of it (Language). Elsewhere it is open, holding no key yet. That split
     /// is no write of the author's, so it runs on every row, ahead of every loop the unclaimed fields were bound before.
-    /// A leaf on the way gives way: a write under one that holds a value is refused before this. A guarded write finds
-    /// its name bound (Language), so no guard reaches here.
+    /// A leaf on the way gives way: a write under one that holds a value is refused before this.
     fn open_path(&mut self, name: &str, id: FunctionId) {
         for at in tree::ancestors(name) {
             let (parent, seg) = tree::parent(at);
-            if self.syms.node(at).is_some() || self.syms.is_local(at) {
+            if self.syms.node(at).is_some() || self.syms.is_local_itself(at) {
                 continue;
             }
             // A key taken out of the unclaimed fields holds nothing to keep.
@@ -1393,11 +1445,11 @@ impl Compiler<'_> {
             let member = member(u, &tree::spell(&seg), span);
             // A split hoisted ahead of a loop is bound before it too, so a split of it goes where it went.
             let depth = self.ahead(u);
-            // Ahead of a loop, a row may run no trip, so the key's value stays whole beneath the fields a trip
-            // writes.
-            let ir = match depth {
-                Some(_) => member,
-                None => Ir::new(DataType::Variant, span, IrKind::Unclaimed(Box::new(member))),
+            // Inside an `if` or a loop, a row may skip the write, so the key's value stays whole beneath the fields
+            // it writes.
+            let ir = match self.pass {
+                Pass::Compiling { .. } => member,
+                _ => Ir::new(DataType::Variant, span, IrKind::Unclaimed(Box::new(member))),
             };
             let slot = self.syms.bind_unclaimed(at, Origin::Function(id));
             match depth {
@@ -1758,7 +1810,7 @@ impl Compiler<'_> {
     /// other name is a record key, which its parser declares. So a declaration in code is a compile error until a
     /// spread in code fills what it declares.
     fn declare(&mut self, name: &str, to: &DataType, id: FunctionId) {
-        let message = if self.syms.is_local(name) {
+        let message = if self.syms.is_local_itself(name) {
             local_declared(name)
         } else if name == tree::ROOT {
             "`$` is the record, which its parsers type".to_string()
@@ -1831,7 +1883,7 @@ impl Compiler<'_> {
             self.err(Some(id), e.message);
             return;
         }
-        if (guard.is_some() || self.in_loop()) && !self.syms.is_local(target) {
+        if guard.is_some() || self.in_loop() {
             // The record may hold the key, which the write would hide on the rows it skips (Language).
             if name.is_empty() {
                 return self.err(
@@ -1996,7 +2048,7 @@ impl Compiler<'_> {
     /// Warns of a condition, written `text`, that holds on every row or on none.
     fn note_constant(&mut self, ir: &Ir, text: &str, id: FunctionId) {
         if let Some(holds) = always(ir) {
-            self.warn(id, format!("`{}` is always {holds}", text.trim()));
+            self.warn_at(id, ir.span, format!("`{}` is always {holds}", text.trim()));
         }
     }
 
@@ -2051,11 +2103,11 @@ impl Compiler<'_> {
         });
         // In a construct's typing pass, a first write of a name inside it, and every write to that name after, bind
         // the name afresh and note the type the writes blend to, or the one a declaration states (Language).
-        // A local, a path under one and the engine's own names are not the construct's to type.
+        // The engine's own names are not the construct's to type.
         if let Pass::Typing(typing) = &self.pass
             && !declares
             && (guard.is_some() || self.in_loop())
-            && !tree::is_internal(target)
+            && !self.syms.is_engine(target)
         {
             let tracked = typing.iter().position(|(n, _)| n == target);
             if tracked.is_some() || self.syms.node(target).is_none() {
@@ -2458,7 +2510,7 @@ impl Compiler<'_> {
         let mark = self.scope_marks.last().copied().unwrap_or(0);
         self.syms.node(name).is_some()
             && self.syms.local_index(name).is_none_or(|i| i < mark)
-            && !matches!(&self.pass, Pass::Compiling(names) if names.iter().any(|n| n == name))
+            && !matches!(&self.pass, Pass::Compiling { declared, .. } if declared.iter().any(|n| n == name))
     }
 
     /// `writes` to `target`, a bound name that `held` types, each coerced to the type it keeps (Language).
@@ -3371,7 +3423,7 @@ impl Compiler<'_> {
             return self.assign(name, &null, false, false, here);
         }
         // A local is no key of the record.
-        if self.syms.is_local(name) {
+        if self.syms.is_local_itself(name) {
             self.syms.unbind(name);
             return;
         }
@@ -3930,10 +3982,10 @@ impl Compiler<'_> {
         self.scope_marks.push(self.syms.local_count());
         let mut scopes: Vec<Scope> = Vec::new();
         for stmt in stmts {
-            if let Stmt::Let { name, .. } = stmt {
+            if let Stmt::Let { name, name_span, .. } = stmt {
                 let field = crate::expr::inline::user_names(name);
                 if self.syms.node(&field).is_some() {
-                    self.warn(id, format!("the local `{field}` hides the field `{field}`"));
+                    self.warn_at(id, *name_span, format!("the local `{field}` hides the field `{field}`"));
                 }
                 scopes.push(self.syms.open_scope(name));
             }
@@ -3996,23 +4048,23 @@ impl Compiler<'_> {
                     assigned(std::slice::from_ref(stmt), &mut names);
                     // A write of the record, `$`, is one, and so is `Object.assign` into a name: each writes names only
                     // its value knows.
-                    let spreads = Stmt::find_map(std::slice::from_ref(stmt), &|_| true, &mut |s| match s {
-                        Stmt::Assign { value, .. } => {
-                            matches!(&value.kind, ExprKind::Call { name, .. } if name == "Object.assign").then_some(())
-                        }
-                        _ => None,
+                    let spreads = Stmt::any(std::slice::from_ref(stmt), &|_| true, &mut |s| {
+                        matches!(s, Stmt::Assign { value, .. }
+                            if matches!(&value.kind, ExprKind::Call { name, .. } if name == "Object.assign"))
                     });
-                    let first_writes = spreads.is_some()
+                    let first_writes = spreads
                         || names
                             .iter()
-                            .any(|n| self.syms.node(n).is_none() && !tree::is_internal(n));
+                            .any(|n| self.syms.node(n).is_none() && !self.syms.is_engine(n));
                     // Each `if`, loop and `try` notes which names `settle` typed before it; they keep that type inside it.
                     if let Some(u) = &mut self.untyped {
                         u.entered.push(u.found.iter().map(|f| !holds_null(&f.3)).collect());
                     }
-                    match first_writes {
-                        true => self.construct(here, |c| c.construct_stmt(stmt, here)),
-                        false => self.construct_stmt(stmt, here),
+                    if first_writes {
+                        let loops = matches!(stmt, Stmt::For { .. } | Stmt::While { .. });
+                        self.construct(&names, loops, here, |c| c.construct_stmt(stmt, here));
+                    } else {
+                        self.construct_stmt(stmt, here);
                     }
                     if let Some(u) = &mut self.untyped {
                         u.entered.pop();
@@ -4075,36 +4127,66 @@ impl Compiler<'_> {
     /// Compile a construct, an `if` or a loop, whose body `f` compiles. A typing pass finds each name the construct
     /// first writes and the type every write to it in the construct blends to, or the one a declaration there
     /// states, and the construct is compiled again with each such name declared before it (Language): from
-    /// the record's key where the record may hold one, else null on every row. A construct inside one compiles once,
-    /// for the pass that is on: the outermost's typing pass sees every write in it, and declares what it first writes
-    /// ahead of the outermost.
-    fn construct(&mut self, here: Here, f: impl Fn(&mut Self)) {
-        let Here { id, .. } = here;
-        if !matches!(self.pass, Pass::Outside) {
-            return f(self);
+    /// the record's key where the record may hold one, else null on every row. A construct inside another compiles
+    /// once, for the pass that is on: the outermost's typing pass sees every write in it. What it first writes is
+    /// declared ahead of the outermost, or, under a local the outermost opens, ahead of the construct that writes it.
+    fn construct(&mut self, written: &[String], loops: bool, here: Here, f: impl Fn(&mut Self)) {
+        let outermost = matches!(self.pass, Pass::Outside);
+        if outermost {
+            let saved = self.snapshot();
+            self.pass = Pass::Typing(Vec::new());
+            f(self);
+            let Pass::Typing(found) = std::mem::replace(&mut self.pass, Pass::Outside) else {
+                unreachable!("the typing pass just ran")
+            };
+            self.restore(saved);
+            self.pass = Pass::Compiling {
+                declared: Vec::new(),
+                found,
+            };
+            self.syms.unwritten = Some(Vec::new());
         }
-        let saved = self.snapshot();
-        self.pass = Pass::Typing(Vec::new());
+        self.declare_ahead(outermost, written, loops, here);
         f(self);
-        let Pass::Typing(found) = std::mem::replace(&mut self.pass, Pass::Outside) else {
-            unreachable!("the typing pass just ran")
+        if outermost {
+            self.syms.unwritten = None;
+            self.pass = Pass::Outside;
+        }
+    }
+
+    /// Declare, ahead of the construct about to be compiled, the names the typing pass found that nothing binds yet.
+    /// A path under a local waits for the construct that writes it, which `written`, the names assigned in this
+    /// construct, shows. Any other name is declared ahead of the outermost. `loops` says whether the construct is a
+    /// loop.
+    fn declare_ahead(&mut self, outermost: bool, written: &[String], loops: bool, here: Here) {
+        let Pass::Compiling { found, .. } = &self.pass else {
+            return;
         };
-        self.restore(saved);
-        let mut names = Vec::new();
-        // The names declared null ahead of the construct, which a read reaches until a write there takes it off.
+        let ahead: Vec<_> = (found.iter())
+            .filter(|(n, _)| self.syms.node(n).is_none())
+            .filter(|(n, _)| match self.syms.is_local(n) {
+                true => written.iter().any(|w| tree::overlaps(w, n)),
+                false => outermost && !tree::is_internal(n),
+            })
+            .cloned()
+            .collect();
+        // The fields declared null ahead of the construct, which a read reaches until a write there removes it from
+        // this list.
         let mut null_ahead = Vec::new();
-        for (name, first) in found {
+        for (name, first) in ahead {
             // A value with no type binds nothing (Language): the write itself says so. Where the record may
-            // hold a key of the name, the rows no write runs on keep it, so the name binds, as a variant.
+            // hold a key of the name, the rows no write runs on keep it, so the name binds, as a variant. Outside a
+            // loop, a new key of a local is not declared ahead, so a copy of the local made before the write does not have
+            // the key.
             let keyed = self.record_key(&name, Span::default()).is_some();
-            if holds_null(&first.ty) && !keyed {
+            if !keyed && (holds_null(&first.ty) || !loops && self.syms.is_local(&name)) {
                 continue;
             }
             // A refused name is declared all the same, so the construct compiles against the type it was going to
             // have and reports nothing more.
             if first.declared > 1 {
                 self.err(
-                    Some(id),
+                    Some(here.id),
                     format!("`{name}` is declared twice in one `if` or loop; a type is stated once"),
                 );
             }
@@ -4129,16 +4211,14 @@ impl Compiler<'_> {
                 },
             );
             self.assign(&name, &decl, false, true, here);
-            if !keyed {
+            if !keyed && !self.syms.is_local(&name) {
                 null_ahead.push(name.clone());
             }
-            names.push(name);
+            if let Pass::Compiling { declared, .. } = &mut self.pass {
+                declared.push(name);
+            }
         }
-        self.pass = Pass::Compiling(names);
-        self.syms.unwritten = Some(null_ahead);
-        f(self);
-        self.syms.unwritten = None;
-        self.pass = Pass::Outside;
+        self.syms.unwritten.get_or_insert_default().extend(null_ahead);
     }
 
     /// A `while`'s loop, on the rows its condition held on before it.
@@ -4624,16 +4704,18 @@ impl Compiler<'_> {
             });
             match step {
                 Step::If { id, cond, then, else_ } => {
-                    let before = self.errors.len();
+                    let before = self.recorded();
                     let cond_ir = (self.expr(cond, *id)).and_then(|ir| self.condition(ir, "an `if` condition", *id));
+                    if let Some(ir) = &cond_ir {
+                        self.note_constant(ir, cond, *id);
+                    }
                     self.in_field(before, "condition");
                     self.note_unwritten_reads(*id);
                     let Some(cond_ir) = cond_ir else {
                         continue;
                     };
-                    self.note_constant(&cond_ir, cond, *id);
                     let arms = [then, else_];
-                    self.construct(Here { guard, id: *id }, |c| {
+                    self.construct(&[], false, Here { guard, id: *id }, |c| {
                         c.branches(
                             guard,
                             cond_ir.clone(),
@@ -4648,14 +4730,13 @@ impl Compiler<'_> {
                         continue;
                     }
                     let mut every_row = f.filter.is_none();
-                    let before = self.errors.len();
+                    let before = self.recorded();
                     let filter = (f.filter.as_ref()).map(|src| {
                         (
                             src,
                             self.expr(src, f.id).and_then(|ir| self.condition(ir, "a filter", f.id)),
                         )
                     });
-                    self.in_field(before, "filter");
                     let effective = match filter {
                         None => guard,
                         Some((src, filter)) => match filter {
@@ -4671,9 +4752,10 @@ impl Compiler<'_> {
                             None => guard,
                         },
                     };
+                    self.in_field(before, "filter");
                     // A filter is an `if` around the step, so a name the step first writes is declared ahead of it
                     // from the record's key, and the rows the filter skips keep the key.
-                    let before = self.errors.len();
+                    let before = self.recorded();
                     if every_row {
                         self.function(
                             &f.kind,
@@ -4684,7 +4766,7 @@ impl Compiler<'_> {
                             guard,
                         );
                     } else {
-                        self.construct(Here { guard, id: f.id }, |c| {
+                        self.construct(&[], false, Here { guard, id: f.id }, |c| {
                             c.function(
                                 &f.kind,
                                 Here {
@@ -4717,7 +4799,7 @@ impl Compiler<'_> {
             // Each assignment is a one-line code block, and compiles as one.
             FunctionKind::Eval { assignments } => {
                 for (index, (target, src)) in assignments.iter().enumerate() {
-                    let before = self.errors.len();
+                    let before = self.recorded();
                     match parse(src, Some(id)) {
                         Ok(value) => {
                             // The target is a setting of its own, with no place in `expr`, so it is given an empty
@@ -4730,7 +4812,7 @@ impl Compiler<'_> {
                                 typed: false,
                             };
                             self.code(&[assign], here);
-                            for e in self.errors[before..].iter_mut().filter(|e| e.span == Some(at_target)) {
+                            for e in self.since(before).filter(|e| e.span == Some(at_target)) {
                                 (e.field, e.span) = (Some("target"), None);
                             }
                         }
@@ -4747,6 +4829,12 @@ impl Compiler<'_> {
                     Ok((stmts, shape)) => {
                         for ender in shape.unreachable {
                             self.warn(id, format!("nothing after `{ender}` in this block runs"));
+                        }
+                        let mut idle = Vec::new();
+                        idle_statements(&stmts, &mut idle);
+                        for span in idle {
+                            let text = span.slice(body);
+                            self.warn_at(id, span, format!("the result of `{text}` is not used"));
                         }
                         self.code(&stmts, here)
                     }
@@ -5412,6 +5500,57 @@ mod tests {
         assert_eq!(warnings("if (_raw == \"a\") { drop() } x = 1"), Vec::<String>::new());
     }
 
+    /// A statement that only gives a value is a warning, wherever it stands; one that could do more is not.
+    #[test]
+    fn a_result_nothing_uses_is_a_warning() {
+        let given = "a = [1]; x = 1; function set(v) { y = v; return v; }";
+        for statement in [
+            "a.push(2)",
+            "push(a, 2)",
+            "_raw.trim().toLowerCase()",
+            "x == 2",
+            "x + 1 > 2 && x < 3",
+            "(x == 2)",
+            "!(x == 2)",
+            "x == 2 ? 1 : 3",
+            "-x",
+            "a[0]",
+            "x as str",
+            "keys({k: x})",
+            "(x + 1) * 2",
+            "(_raw + _raw).trim()",
+            "a.map(v => v * 2)",
+            "a.filter(v => { return v > 1; })",
+        ] {
+            let want = format!("the result of `{statement}` is not used");
+            for body in [
+                format!("{given} {statement};"),
+                format!("{given} if (_raw == \"a\") {{ {statement} }}"),
+                format!("{given} for (let i of [1, 2]) {{ {statement}; }}"),
+                format!("{given} function f() {{ {statement}; z = 1; }} f();"),
+                format!("{given} let f = v => {{ {statement}; z = v; }}; f(1);"),
+                format!("{given} z = a.map(v => {{ {statement}; return v; }});"),
+            ] {
+                assert_eq!(warnings(&body), [want.as_str()], "{body}");
+            }
+        }
+        for statement in [
+            "set(2)",
+            "a.push(set(2))",
+            "a.map(set)",
+            "a.map(v => set(v))",
+            "a.map(v => { y = v; return v; })",
+            "a = a.push(2)",
+            "drop()",
+        ] {
+            assert_eq!(
+                warnings(&format!("{given} {statement};")),
+                Vec::<String>::new(),
+                "{statement}"
+            );
+        }
+    }
+
     /// A condition that holds on every row, or on none, is a warning; one a row decides is not.
     #[test]
     fn a_condition_always_the_same_is_a_warning() {
@@ -5473,6 +5612,68 @@ mod tests {
         assert!(offered > 0, "no slot was offered");
     }
 
+    /// A warning about one part of a step's text says which part, and which setting holds it.
+    #[test]
+    fn a_warning_says_where_it_is() {
+        let places = |p: &PipelineConfig, texts: &[&str]| -> Vec<(Option<&'static str>, Option<u32>, String)> {
+            let plan = compile(p, &SourceMeta::KAFKA).unwrap();
+            let placed = plan.warnings.iter().zip(texts);
+            let placed = placed.map(|(w, text)| (w.field, w.assignment_index, w.span.unwrap().slice(text).to_string()));
+            assert_eq!(plan.warnings.len(), texts.len(), "{:?}", plan.warnings);
+            placed.collect()
+        };
+        let at = |field, text: &str| (Some(field), None, text.to_string());
+
+        let body = "f = [1]; f = f.push(2); f.push(2); if (true) { f.push(2); } let f = 3; y = f;";
+        let mut p = code_pipeline(body);
+        let plan = compile(&p, &SourceMeta::KAFKA).unwrap();
+        let mut spans: Vec<_> = (plan.warnings.iter())
+            .map(|w| (w.span.unwrap().start, w.span.unwrap().slice(body), w.field))
+            .collect();
+        spans.sort();
+        let starts = [24, 39, 47, 64];
+        let texts = ["f.push(2)", "true", "f.push(2)", "f"];
+        let want: Vec<_> = (starts.into_iter().zip(texts))
+            .map(|(start, text)| (start, text, Some("body")))
+            .collect();
+        assert_eq!(spans, want);
+
+        let one = |kind, filter: Option<&str>| {
+            let mut f = FunctionConfig::new(FunctionId::new(0), kind);
+            f.filter = filter.map(Into::into);
+            vec![Step::Function(f)]
+        };
+        let drop = |cond: &str| FunctionKind::Drop { cond: cond.into() };
+        p.body = one(drop("_raw == \"a\""), Some(" (_raw != _raw)"));
+        assert_eq!(places(&p, &[" (_raw != _raw)"]), [at("filter", "(_raw != _raw)")]);
+        p.body = one(drop(" false"), None);
+        assert_eq!(places(&p, &[" false"]), [at("condition", "false")]);
+
+        // Two assignments with the same mistake at the same place are two warnings, each on its own row.
+        let src = "[1].map(v => { if (true) { return v; } return 2; })";
+        let assignments = vec![("a".into(), src.into()), ("b".into(), src.into())];
+        p.body = one(FunctionKind::Eval { assignments }, None);
+        let row = |i| (Some("expr"), Some(i), "true".to_string());
+        assert_eq!(places(&p, &[src, src]), [row(0), row(1)]);
+
+        p.body = vec![Step::If {
+            id: FunctionId::new(0),
+            cond: " true".into(),
+            then: Vec::new(),
+            else_: Vec::new(),
+        }];
+        assert_eq!(places(&p, &[" true"]), [at("condition", "true")]);
+    }
+
+    /// A function's code is compiled at each call, and a mistake in it is one warning.
+    #[test]
+    fn a_function_called_twice_warns_once() {
+        assert_eq!(
+            warnings("function f(v) { if (true) { return v; } return 2; } x = f(1); y = f(2);"),
+            ["`true` is always true"]
+        );
+    }
+
     /// A local named as a field hides it from the code after it.
     #[test]
     fn a_local_hiding_a_field_is_a_warning() {
@@ -5529,6 +5730,22 @@ mod tests {
             closed_warnings(r#"if (_raw == "a") { x = 0; let i = 0; while (i < 2) { x = x + 1; i = i + 1 } }"#),
             Vec::<String>::new()
         );
+    }
+
+    /// A read of a whole local is no early read of a key that a later `if` adds to it, inside a function or outside
+    /// one.
+    #[test]
+    fn a_read_of_a_local_before_an_if_adds_a_key_is_no_warning() {
+        let adds = r#"let o = {}; if (_raw == "b") { o.a = 1; } y = o; if (_raw == "c") { o.c = 2; } w = o.c;"#;
+        for body in [
+            format!(r#"if (_raw == "a") {{ {adds} }}"#),
+            format!(
+                r#"function f(s: str) {{ {} return 1; }} if (_raw == "a") {{ z = f(_raw); }}"#,
+                adds.replace("y = o;", "let y = o;")
+            ),
+        ] {
+            assert_eq!(closed_warnings(&body), Vec::<String>::new(), "{body}");
+        }
     }
 
     /// The slot `plan`'s unroll writes, the array it consumes, and the slots it releases.
@@ -5710,6 +5927,7 @@ mod tests {
         };
         for (body, fault) in [
             ("x = 1;\ny = \"a\" - 2;", "\"a\" - 2"),
+            ("y = (\"a\" - 2);", "(\"a\" - 2)"),
             ("y = 1 + nope(2);", "nope(2)"),
             ("y = [1, 2][\"k\"];", "[1, 2][\"k\"]"),
             ("for (let v of [1]) { y = v - \"x\"; }", "v - \"x\""),

@@ -118,12 +118,13 @@ export const PIPELINE_GLYPH: Glyph = {
   d: 'M18 8 H46 A10 10 0 0 1 56 18 V46 A10 10 0 0 1 46 56 H18 A10 10 0 0 1 8 46 V18 A10 10 0 0 1 18 8 Z',
 };
 
-/** A system this build does not know: a plain dot, so the node still draws. */
+/** A system this build does not know, or one whose settings do not load: a plain dot, so the node still draws. */
 export const UNKNOWN_SYSTEM_GLYPH: Glyph = { d: 'M32 14 A18 18 0 1 0 32 50 A18 18 0 1 0 32 14 Z' };
 
 export function mapGlyph(node: Pick<MapNode, 'kind' | 'system'>): Glyph {
-  if (node.kind === 'pipeline' || !node.system) return PIPELINE_GLYPH;
+  if (node.kind === 'pipeline') return PIPELINE_GLYPH;
   // `MapSystem` mirrors the leader's enum by hand, so a leader can name a system this build
   // has no glyph for. That is one unmarked node, never a map that fails to draw.
-  return (SYSTEM_GLYPHS as Partial<Record<string, Glyph>>)[node.system] ?? UNKNOWN_SYSTEM_GLYPH;
+  const glyphs: Partial<Record<string, Glyph>> = SYSTEM_GLYPHS;
+  return glyphs[node.system ?? ''] ?? UNKNOWN_SYSTEM_GLYPH;
 }

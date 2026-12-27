@@ -65,13 +65,11 @@ pub(crate) struct Supervisor {
     /// When the leader last answered. `None` until it has answered once, which is what gates everything else:
     /// a worker runs nothing until it has checked in, and its clone buys speed rather than independence.
     last_contact: Mutex<Option<Instant>>,
-    /// The heartbeat failing, and since when: said once per change and on the interval, not on every beat.
-    heartbeat_failing: Mutex<(crate::logs::Relog, Option<Instant>)>,
+    heartbeat_failing: Mutex<crate::logs::Relog>,
     /// The levels the leader last sent.
     log_levels: Relayed<heartbeat::LogLevels>,
     /// What an editor changed of each source's sender fields, as the leader last sent it.
     sender_fields: Relayed<Vec<heartbeat::SenderFields>>,
-    tables: Relayed<Vec<heartbeat::TableKey>>,
     /// The commit the leader's last answer said it deploys. `None` when the last beat went unanswered or the leader
     /// did not say, and then discovery fetches to find out.
     deployed_cue: Mutex<Option<String>>,
@@ -96,8 +94,7 @@ pub(crate) struct Supervisor {
     resources: Mutex<crate::resources::Sampler>,
     /// What the leader lists, and the invitations waiting for the deployer. With a runtime running, the runtime
     /// decides -- it is what knows which sources it reads, and a second consumer opened here against one would be
-    /// two on one source -- except for a session this process still holds, which stays here. While the runtime stops, a
-    /// new capture that reads its source itself is served here.
+    /// two on one source -- except for a session this process still holds, which stays here.
     invitations: Mutex<Invitations>,
     /// Capture reports waiting for the leader.
     outbox: Mutex<super::outbox::Outbox>,
@@ -463,7 +460,6 @@ impl Supervisor {
             heartbeat_failing: Default::default(),
             log_levels: Default::default(),
             sender_fields: Default::default(),
-            tables: Default::default(),
             deployed_cue: Mutex::new(None),
             target: Mutex::new(None),
             arrived: Condvar::new(),
@@ -730,7 +726,6 @@ impl Supervisor {
                     self.follow_assignments(resp.assignments);
                     self.follow_log_levels(resp.log_levels);
                     self.follow_sender_fields(resp.sender_fields);
-                    self.follow_tables(resp.tables);
                     if let Some(ms) = resp.heartbeat_interval_ms {
                         self.heartbeat_interval_ms.store(ms, Ordering::Relaxed);
                     }
@@ -796,27 +791,18 @@ impl Supervisor {
         }
     }
 
-    /// A heartbeat the leader did not answer: said once per change and on the interval, not on every beat, and the
-    /// recovery says how long it was.
+    /// A heartbeat the leader did not answer.
     fn heartbeat_failed(&self, error: String) {
-        let mut failing = self.heartbeat_failing.lock();
-        failing.1.get_or_insert_with(Instant::now);
-        if let Some(error) = failing.0.fail_due(error) {
-            tracing::warn!(
-                name: "failed", target: "heartbeats",
-                error,
-                "the heartbeat failed, so the leader has not heard from this worker"
-            );
-        }
+        crate::retry_failed!(
+            self.heartbeat_failing.lock().fail_due(error),
+            name: "failed", target: "heartbeats",
+            "the heartbeat failed, so the leader has not heard from this worker"
+        );
     }
 
     /// A heartbeat the leader answered.
     fn heartbeat_answered(&self, resp: &heartbeat::HeartbeatResponse) {
-        let mut failing = self.heartbeat_failing.lock();
-        if failing.0.clear() {
-            let down_for_secs = failing.1.take().map_or(0, |since| since.elapsed().as_secs());
-            tracing::info!(name: "recovered", target: "heartbeats", down_for_secs, "the leader answers heartbeats again");
-        }
+        crate::recovered!(self.heartbeat_failing.lock().clear(), name: "recovered", target: "heartbeats", "the leader answers heartbeats again");
         tracing::trace!(
             name: "answer_received", target: "heartbeats",
             assignments = resp.assignments.len(),
@@ -896,7 +882,8 @@ impl Supervisor {
     fn window_answered(&self) {
         if let Some(window) = self.owed.lock().window.take() {
             // Against the process's registry, so a worker with nothing deployed commits what it still reported.
-            heartbeat::commit_for_heartbeat(&self.registry, &window.own);
+            self.registry
+                .commit_delta(crate::metrics::SUBSCRIBER_HEARTBEAT, &window.own);
             crate::logs::delivered(window.own_logs);
         }
     }
@@ -910,7 +897,8 @@ impl Supervisor {
         let Some(window) = self.owed.lock().window.take() else {
             return;
         };
-        heartbeat::commit_for_heartbeat(&self.registry, &window.own);
+        self.registry
+            .commit_delta(crate::metrics::SUBSCRIBER_HEARTBEAT, &window.own);
         crate::logs::delivered(window.own_logs);
         if let Some(held) = self.runtime.lock().as_mut() {
             let since = std::mem::replace(&mut held.gathered.progress, window.progress);
@@ -998,22 +986,16 @@ impl Supervisor {
         outbox.keep_listed(&listed);
 
         let inv = &mut *held;
-        let listed_before = std::mem::replace(&mut inv.listed, listed);
-        inv.changed |= listed_before != inv.listed;
-        let stopping = self.supervising.lock().phase.as_deref() == Some("stopping");
+        if inv.listed != listed {
+            inv.listed = listed;
+            inv.changed = true;
+        }
         inv.answered.retain(|s| inv.listed.contains(s));
         let queued = std::mem::take(&mut inv.queued);
         inv.queued = queued.into_iter().filter(|i| inv.wants(&i.session)).collect();
         let mut unreadable = Vec::new();
         for invitation in invited {
             match invitation {
-                // Served here while the deployer waits for the runtime to stop. A capture that an earlier answer from the
-                // leader listed is left alone, because that runtime may be filling it.
-                crate::heartbeat::Invited::Readable(invitation)
-                    if stopping && invitation.reads_source_itself() && !listed_before.contains(&invitation.session) =>
-                {
-                    self.serve_here(*invitation);
-                }
                 crate::heartbeat::Invited::Readable(invitation) => {
                     if inv.wants(&invitation.session) && !inv.queued.iter().any(|q| q.session == invitation.session) {
                         inv.queued.push(*invitation);
@@ -1309,8 +1291,7 @@ impl Supervisor {
 
     pub(crate) fn discover_forever(&self) -> ! {
         self.check_caches();
-        // Said once per cause, not once per try: a fetch that keeps failing the same way is one fact.
-        let mut failing: Option<String> = None;
+        let mut failing = crate::logs::Relog::new();
         loop {
             // What the leader deploys is this worker's to follow only once it has checked in. After that this schedule is its own:
             // a heartbeat that fails cancels no discovery.
@@ -1329,12 +1310,11 @@ impl Supervisor {
                             ms = crate::logs::millis(began.elapsed()),
                             "the worker fetched the deployed commit from the leader"
                         );
-                        if failing.take().is_some() {
-                            tracing::info!(
-                                name: "fetch_recovered", target: "deploy",
-                                "fetched what the leader deploys again"
-                            );
-                        }
+                        crate::recovered!(
+                            failing.clear(),
+                            name: "fetch_recovered", target: "deploy",
+                            "fetched what the leader deploys again"
+                        );
                         // Distinct from having looked: a worker whose fetches all fail keeps trying and learns
                         // nothing, and only one of these two moves while that is true.
                         let mut supervising = self.supervising.lock();
@@ -1350,15 +1330,11 @@ impl Supervisor {
                         }
                     }
                     Err(e) => {
-                        let cause = without_timings(&e);
-                        if failing.as_ref() != Some(&cause) {
-                            tracing::warn!(
-                                name: "fetch_failed", target: "deploy",
-                                error = %e,
-                                "could not fetch what the leader deploys, so this worker keeps running what it has"
-                            );
-                            failing = Some(cause);
-                        }
+                        crate::retry_failed!(
+                            failing.fail_due(e),
+                            name: "fetch_failed", target: "deploy",
+                            "could not fetch what the leader deploys, so this worker keeps running what it has"
+                        );
                     }
                 }
             }
@@ -1492,8 +1468,7 @@ impl Supervisor {
             || self.route_assignments(slot.handle_mut())
             || self.route_backlog(slot.handle_mut())
             || self.route_log_levels(slot.handle_mut())
-            || self.route_sender_fields(slot.handle_mut())
-            || self.route_tables(slot.handle_mut());
+            || self.route_sender_fields(slot.handle_mut());
 
         // A control pipe that has stopped taking frames: every capture forwarded to it from here on fails
         // the same way. `send_within`'s caller owes the tree a kill, and this is where that is paid -- the
@@ -1696,7 +1671,7 @@ impl Supervisor {
         s.incarnation += 1;
         let inbox = Arc::new(child::RuntimeInbox::default());
         let commit = &target.commit;
-        match self.begin(vacant, target, &validated, s.incarnation, &inbox) {
+        match self.begin(vacant, target, &validated, &inbox) {
             Begun::Started(handle) => {
                 tracing::info!(name: "deployed", target: "deploy", subject = %commit, incarnation = s.incarnation, "the runtime is running the commit");
                 // What this process itself may have opened a capture against, it no longer may. Its sources
@@ -1715,7 +1690,6 @@ impl Supervisor {
                 self.assignments.lock().restarted();
                 self.log_levels.restarted();
                 self.sender_fields.restarted();
-                self.tables.restarted();
                 self.represent(s, commit);
                 // What the runtime that started names and nothing else: a version it does not quote is of no
                 // further use here, and a worker that kept everything it had ever been sent would hold a
@@ -1757,14 +1731,7 @@ impl Supervisor {
 
     /// Start a runtime for `target` and wait for it to say the startup steps completed. A process that exists is
     /// not a deployment that runs, so what is waited for is readiness and never liveness.
-    fn begin(
-        &self,
-        vacant: Vacant,
-        target: &Target,
-        validated: &Validated,
-        incarnation: u64,
-        inbox: &Arc<child::RuntimeInbox>,
-    ) -> Begun {
+    fn begin(&self, vacant: Vacant, target: &Target, validated: &Validated, inbox: &Arc<child::RuntimeInbox>) -> Begun {
         tracing::info!(name: "runtime_starting", target: "processes", subject = %target.commit, "starting a runtime for a commit");
         self.phase("starting");
         // Held until the runtime's credentials are chosen, so one that arrives while it starts restarts it.
@@ -1783,7 +1750,6 @@ impl Supervisor {
             // Only what this commit quotes. A runtime is not handed credentials its own bundle does not name,
             // and never the pile of every version this worker has been sent since it started.
             secrets: self.secrets.lock().deliveries_for(&named),
-            incarnation,
         };
         drop(named);
         let mut sockets = self.receiver_sockets.lock();
@@ -2061,12 +2027,6 @@ impl Supervisor {
         }
     }
 
-    /// Serves a capture in this process. The caller holds the invitations lock.
-    fn serve_here(&self, invitation: crate::heartbeat::CaptureInvitation) {
-        let secrets = self.secrets.lock().clone();
-        serve_capture(&self.captures, invitation, &self.registry, &secrets);
-    }
-
     /// Hand each waiting invitation to the runtime, or serve it here when none is running. A worker with nothing
     /// deployed still answers a capture -- that is what lets an operator read a source before anything runs
     /// against it. A running runtime is first told every session the leader lists, when that has changed. A
@@ -2142,7 +2102,10 @@ impl Supervisor {
                         wedged = true;
                     }
                 }
-                None => self.serve_here(invitation),
+                None => {
+                    let secrets = self.secrets.lock().clone();
+                    serve_capture(&self.captures, invitation, &self.registry, &secrets);
+                }
             }
         }
         if !requeue.is_empty() {
@@ -2227,20 +2190,6 @@ impl Supervisor {
         if self.sender_fields.follow(&fields) {
             self.arrived.notify_all();
         }
-    }
-
-    /// Have the runtime maintain the tables the leader has given this worker.
-    fn follow_tables(&self, tables: Vec<heartbeat::TableKey>) {
-        if self.tables.follow(&tables) {
-            self.arrived.notify_all();
-        }
-    }
-
-    /// Hand the running runtime the tables the leader last gave this worker, when it does not have them. Returns
-    /// whether the control pipe has stopped taking frames.
-    fn route_tables(&self, running: Option<&mut child::RuntimeHandle>) -> bool {
-        self.tables
-            .route(running, child::RuntimeHandle::tables, "the tables to maintain")
     }
 
     /// Hand the running runtime the levels the leader last sent, when it does not have them. Returns whether the
@@ -2537,9 +2486,8 @@ pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime
     .map_err(|e| e.to_string())
 }
 
-/// The captures the supervisor serves itself, while no runtime runs or while the runtime stops. They are charged to the
-/// memory a runtime would otherwise be sized to. A stopping runtime still uses its own, so the two together can use
-/// more than that.
+/// The captures the supervisor serves itself, while no runtime runs. They are charged to the memory a runtime would
+/// otherwise be sized to, which is idle while none runs.
 fn own_captures(memory: usize) -> Arc<capture::session::Captures> {
     let captures = capture::session::Captures::default();
     captures.charge_to(
@@ -2593,31 +2541,6 @@ pub(crate) fn serve_capture(
             captures.fail(&admitted, format!("starting a capture thread failed: {e}"));
         }
     }
-}
-
-/// A fetch failure with the counts curl puts in it blanked -- how long it waited and how much it got, which differ
-/// on every try of the same failure. Every other number, such as a status code, still tells two failures apart.
-fn without_timings(error: &str) -> String {
-    let words: Vec<&str> = error.split(' ').collect();
-    let counts = |next: Option<&&str>| {
-        next.is_some_and(|unit| {
-            ["ms", "milliseconds", "seconds", "bytes", "out"]
-                .iter()
-                .any(|u| unit.starts_with(u))
-        })
-    };
-    words
-        .iter()
-        .enumerate()
-        .map(|(i, word)| {
-            if !word.is_empty() && word.chars().all(|c| c.is_ascii_digit()) && counts(words.get(i + 1)) {
-                "#"
-            } else {
-                word
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 /// The roots in `pem`, by fingerprint: which authorities this worker would accept.
@@ -3222,31 +3145,6 @@ mod tests {
         let held = supervisor.invitations.lock();
         let sessions: Vec<&str> = held.queued.iter().map(|i| i.session.as_str()).collect();
         assert_eq!(sessions, vec!["s1", "s2"], "a repeated invitation was queued again");
-    }
-
-    /// While a runtime stops, the deployer takes nothing from the queue. A new capture that reads its source itself is
-    /// still served at once. One that taps the deployment waits for the next runtime. So does one listed before the
-    /// stop, which the stopping runtime may be filling.
-    #[test]
-    fn a_capture_that_reads_its_source_itself_is_served_while_the_runtime_stops() {
-        let supervisor = supervisor_for(temp_dir("invitation-stopping"));
-        let reads_itself = |session: &str| {
-            crate::heartbeat::Invited::Readable(Box::new(crate::heartbeat::CaptureInvitation {
-                start: Some(crate::config_file::StartPositionDto::Earliest {}),
-                ..capture_invitation(session)
-            }))
-        };
-        supervisor.follow_captures(vec![reads_itself("before")]);
-
-        supervisor.phase("stopping");
-        for _ in 0..2 {
-            supervisor.follow_captures(vec![reads_itself("before"), invited("taps"), reads_itself("new")]);
-        }
-
-        assert!(supervisor.captures.holds("new"), "a new capture waited for the stop");
-        for waiting in ["before", "taps"] {
-            assert!(!supervisor.captures.holds(waiting), "{waiting} was served here");
-        }
     }
 
     /// The leader lists every capture it still wants on every answer, and wants nothing more of a session it leaves
@@ -4331,43 +4229,6 @@ mod tests {
         assert_eq!(*SENT.lock(), [1, 2]);
     }
 
-    #[test]
-    fn the_runtime_is_told_the_tables_assigned_to_it_once_each_time_they_change_and_again_when_it_restarts() {
-        let dir = temp_dir("runtime-tables");
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("frames");
-        let inbox = Arc::new(child::RuntimeInbox::default());
-        let mut handle = recording_runtime(&file, &inbox);
-        let supervisor = supervisor_for(temp_dir("runtime-tables-supervisor"));
-        let frames = |count: usize| {
-            recorded_until(&file, |lines| {
-                lines.iter().filter(|l| l.contains(r#""kind":"tables""#)).count() >= count
-            })
-            .into_iter()
-            .filter(|l| l.contains(r#""kind":"tables""#))
-            .collect::<Vec<_>>()
-        };
-        let lake = vec![heartbeat::TableKey {
-            destination: "lake".to_string(),
-            place: "s3://b/t/".to_string(),
-        }];
-
-        assert!(!supervisor.route_tables(Some(&mut handle)));
-        assert_eq!(frames(1), [r#"{"kind":"tables","tables":[]}"#]);
-        supervisor.follow_tables(lake.clone());
-        assert!(!supervisor.route_tables(Some(&mut handle)));
-        assert!(!supervisor.route_tables(Some(&mut handle)));
-        supervisor.follow_tables(lake);
-        assert!(!supervisor.route_tables(Some(&mut handle)));
-        assert_eq!(
-            frames(2)[1],
-            r#"{"kind":"tables","tables":[{"destination":"lake","place":"s3://b/t/"}]}"#
-        );
-        supervisor.tables.restarted();
-        assert!(!supervisor.route_tables(Some(&mut handle)));
-        assert_eq!(frames(3).len(), 3, "a runtime that restarted is told again");
-    }
-
     /// The runtime hears when the progress waiting here passes its bound and when it has eased, once each, and a
     /// runtime that starts hears it again.
     #[test]
@@ -4631,7 +4492,6 @@ mod tests {
             heartbeat_interval: Duration::from_secs(1),
             worker_id: "w1".to_string(),
             secrets: vec![],
-            incarnation: 1,
         };
         let mut runtime = child::Runtime::default();
         runtime.secrets.set_stored([("t".to_string(), 1, "T".to_string())]);
@@ -4679,9 +4539,12 @@ mod tests {
         assert_eq!(parts(registry.snapshot()), expected);
 
         // Recorded once, at deploy, and still on the heartbeat's read after the last one was sent.
-        let sent = crate::heartbeat::peek_for_heartbeat(&registry);
-        crate::heartbeat::commit_for_heartbeat(&registry, &sent);
-        assert_eq!(parts(crate::heartbeat::peek_for_heartbeat(&registry)), expected);
+        let sent = registry.peek_delta(crate::metrics::SUBSCRIBER_HEARTBEAT);
+        registry.commit_delta(crate::metrics::SUBSCRIBER_HEARTBEAT, &sent);
+        assert_eq!(
+            parts(registry.peek_delta(crate::metrics::SUBSCRIBER_HEARTBEAT)),
+            expected
+        );
         stop_deployment(deployment);
     }
 
@@ -4747,7 +4610,6 @@ mod tests {
             heartbeat_interval: Duration::from_secs(1),
             worker_id: "w1".to_string(),
             secrets: vec![],
-            incarnation: 1,
         };
         let Ok(deployment) = start_deployment(&spec(&good), &runtime) else {
             panic!("an empty bundle runs")
@@ -4830,7 +4692,6 @@ mod tests {
             heartbeat_interval: Duration::from_secs(1),
             worker_id: "w1".to_string(),
             secrets: vec![],
-            incarnation: 1,
         };
         let runtime = child::Runtime::default();
         let deployment = start_deployment(&spec, &runtime).unwrap_or_else(|e| panic!("{e}"));
@@ -4872,23 +4733,6 @@ mod tests {
             "{broken}"
         );
         assert!(receiver.contains("certificate \"rx\""), "{receiver}");
-    }
-
-    /// The same failure on its next try reads the same, and a different status code does not.
-    #[test]
-    fn a_fetch_failure_is_the_same_failure_whatever_it_waited() {
-        assert_eq!(
-            super::without_timings("Failed to connect to leader port 8443 after 2 ms: Couldn't connect"),
-            super::without_timings("Failed to connect to leader port 8443 after 3017 ms: Couldn't connect"),
-        );
-        assert_eq!(
-            super::without_timings("Operation timed out after 30001 milliseconds with 0 out of 0 bytes received"),
-            super::without_timings("Operation timed out after 30000 milliseconds with 12 out of 40 bytes received"),
-        );
-        assert_ne!(
-            super::without_timings("the requested URL returned error: 409"),
-            super::without_timings("the requested URL returned error: 403"),
-        );
     }
 
     /// The supervisor's own captures are charged to the memory a runtime would otherwise be sized to, less the baseline
