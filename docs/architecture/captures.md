@@ -65,25 +65,24 @@ When saved, what it holds becomes a **sample**: a bundle file on the branch it
 was saved to, which reaches `main` when that branch deploys
 ([config-plane.md](config-plane.md)).
 
-The leader answers busy to a report it has no room for; the worker sends it
-again. While a capture fills, a worker reports the records it caught since its
-last report. Its reports are numbered, and the leader takes each number once,
-in whatever order it arrives: a report sent again adds nothing, and a report
-that never arrives, arrives after the worker's last, or comes from a worker
-that restarted and numbered again, leaves only its own records out of the
-sample.
+If the leader lacks room for a report, it responds with a busy signal and the
+worker resends it. While a capture fills, a worker reports the records it
+caught since its last report. Its reports are numbered, and the leader takes
+each number once, in whatever order it arrives: a report sent again adds
+nothing, and a report that never arrives, arrives after the worker's last, or
+comes from a worker that restarted and numbered again, leaves only its own
+records out of the sample.
 
 ## Whose a capture is
 
 A capture belongs to whoever opened it, and a person holds one at a time:
 opening another drops the last, running or not. Its owner may preview over it
-unsaved. To preview over a source's capture, the leader runs the transform over
-the captured records in its own process, and stops where it would send to a
-destination. A finished capture is held while it is read, and dropped once
-nobody has read it for a while; no capture is held past a fixed time from its
-opening. What every capture holds together has a ceiling, which counts a
-running capture at the most it may grow to. A new capture drops the oldest
-until it fits.
+unsaved. To preview a source capture, the leader runs the transform on the
+captured records in its own process and stops before sending to a destination.
+A finished capture is held while it is read, and dropped once nobody has read
+it for a while; no capture is held past a fixed time from its opening. What
+every capture holds together has a ceiling, which counts a running capture at
+the most it may grow to. A new capture drops the oldest until it fits.
 
 ## Seams
 
