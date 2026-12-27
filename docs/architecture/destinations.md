@@ -7,7 +7,8 @@ A destination sends the delivery units it is handed
 after each Delta table it writes, and each Iceberg table it maintains. One
 worker of its group is assigned to the table. It writes a Delta table's
 checkpoints, and where the destination maintains the table, it also keeps the
-files few and the rows in the table's sort order.
+files few and the rows in the table's sort order. An Elasticsearch destination
+can create the data streams it writes to.
 
 ```mermaid
 flowchart LR
@@ -48,6 +49,8 @@ the assigned worker maintains it. Maintenance has its own thread and its own
   them out. In Iceberg, only deletes that name one data file count, because the
   count comes from the table's metadata.
 
+### How long an Iceberg table keeps its snapshots
+
 An Iceberg table or branch can set how old its snapshots may get. When neither
 does, a default age applies, and a default snapshot count shortens it on a
 branch with many commits. Every commit reads the table's metadata, which lists
@@ -56,11 +59,15 @@ large for the catalog or for smeltr, and commits then fail. An age or a minimum
 count that the table or branch sets is always followed, so its metadata can
 still grow that large.
 
+### Which small files are merged together
+
 A partition's small files are merged in the order they were written. When rows
 arrive in time order, each new file has rows from a short stretch of time, and a
 query for a time range can skip the other files. The order decides only which
 files are merged together. A wrong write time can make a query slower, but never
 changes a row.
+
+### A table's sort order
 
 An Iceberg or Delta table can have a sort order. A destination's `sortOrder` is
 the default for every table it writes. A pipeline can name another, or set an
@@ -82,6 +89,8 @@ Smeltr as its clustering provider. Any other file that Smeltr writes names no
 provider, so another engine can still cluster it. Compaction leaves alone every
 file that names another provider, whatever its size and however many of its rows
 are deleted.
+
+### Two or more sort columns
 
 A table with one sort column is sorted by it. A table with two or more keeps its
 rows on a Hilbert curve instead, so that a query that filters on any one of the
@@ -163,6 +172,8 @@ too.
 Each added column makes a filter on any of the others read more files, so the
 destination's form warns from the third column on.
 
+### Sorted file clusters
+
 Smeltr sorts each file as it writes it. When Smeltr cannot sort by the order, it
 writes the files unsorted. Compacting files on the same order and ranges merges
 them without sorting them again. A merge can write several files, each near the
@@ -193,6 +204,8 @@ clusters that are not full, and once data stops arriving they stay. One run
 takes clusters only until they add up to the sorted file cluster size, so a
 partition with many small clusters is rewritten over several runs.
 
+### What a merge takes in memory and cores
+
 A cluster's files are in order from one to the next, so a merge reads them as
 one file, a part at a time. It needs memory for a part of each cluster, and for
 one footer of each: that of the file it is reading. It reads each footer twice,
@@ -219,6 +232,8 @@ before its cluster is full. When a merge leaves clusters out for lack of memory
 and has room for fewer than 10, the run logs a warning that says how much memory
 10 would take.
 
+### What a file's name says
+
 A file's name says which cluster it is in: `<cluster id>-<place>.parquet`, on
 both formats. The name counts only in a file marked as in the table's order. Any
 other file is a cluster of its own, so files written by another tool or an
@@ -227,6 +242,8 @@ earlier release are merged into clusters too. A file on the curve is named
 names give the same ranges. If a name is wrong, every row is kept, but the rows
 can come out of order. Then the new files are not marked as sorted, or are
 copied to names without a ranges id.
+
+### Files that are not in the sort order
 
 Small files not in the table's sort order (such as files written before the
 order was set, or left unsorted by another writer) are sorted during compaction.
@@ -239,6 +256,8 @@ core and enough memory are free, it sorts and uploads that file on another
 thread while it reads on. Otherwise it finishes the file before it reads on. It
 takes free cores as a merge does, but gives one up only when the file on it is
 done.
+
+### Commits
 
 One commit can replace small files in many partitions. The run commits each time
 its new files add up to the target file size. This keeps commit counts low for
