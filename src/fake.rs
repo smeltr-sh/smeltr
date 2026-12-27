@@ -325,7 +325,8 @@ struct AsyncState {
     fail_next_poll: Option<String>,
     fail_next_deliver: Option<String>,
     connection_error: Option<String>,
-    held_back_until: Option<std::time::Instant>,
+    /// How many times `held_back_until` was asked.
+    asked_held_back_until: usize,
     /// The thread each batch was sent on, in order.
     threads: Vec<Option<String>>,
     /// Whether each batch is answered as it is sent ([`AsyncDestination::complete_on_send`]).
@@ -438,9 +439,9 @@ impl AsyncDestination {
         self.0.lock().connection_error = error.map(str::to_string);
     }
 
-    /// What `held_back_until` answers from now on, as a client whose service enforces a quota does.
-    pub fn hold_back_until(&self, until: std::time::Instant) {
-        self.0.lock().held_back_until = Some(until);
+    /// How many times egress has asked `held_back_until`, as it asks a client whose service enforces a quota.
+    pub fn asked_held_back_until(&self) -> usize {
+        self.0.lock().asked_held_back_until
     }
 
     /// Acknowledge every batch handed over and not yet acknowledged.
@@ -498,7 +499,8 @@ impl Destination for AsyncDestination {
     }
 
     fn held_back_until(&self) -> Option<std::time::Instant> {
-        self.0.lock().held_back_until
+        self.0.lock().asked_held_back_until += 1;
+        None
     }
 }
 

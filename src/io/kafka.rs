@@ -1152,6 +1152,10 @@ impl Completion {
 /// destination filling up, which is why this is close to the heartbeat rather than far above it.
 const STATS_INTERVAL: Duration = Duration::from_secs(2);
 
+/// The least time that a quota delay counts for. A batch sent just after a short delay still waits behind the
+/// batches that were delayed.
+const LEAST_DELAY: Duration = Duration::from_secs(2);
+
 /// Publish what librdkafka reports about this producer.
 ///
 /// Summed across brokers and partitions rather than labeled by either. A `broker` label would multiply every series
@@ -1257,13 +1261,7 @@ struct Reach {
     error: Option<String>,
     /// Whether the latest statistics showed a broker up. `false` until the first arrive.
     up: bool,
-    /// When the last quota delay that each broker reported ends, by the broker's name in the statistics. A report comes
-    /// up to `STATS_INTERVAL` after the delay began and does not say when that was, so the delay is counted from the
-    /// report. It is counted as lasting at least until the next report, since a shorter one can begin and end again
-    /// before that.
-    delayed_until: HashMap<String, Option<Instant>>,
-    /// The earliest of those ends among the brokers that lead a partition of the destination's topics. Until then,
-    /// each of those brokers delays its requests. `None` if one of them has reported no delay.
+    /// When the last quota delay that a broker reported ends. Each counts for at least `LEAST_DELAY`.
     held_back_until: Option<Instant>,
 }
 
@@ -1271,23 +1269,6 @@ impl Reach {
     /// What `KafkaDestination::connection_error` reads.
     fn unreachable(&self) -> Option<String> {
         if self.up { None } else { self.error.clone() }
-    }
-
-    /// Takes in the quota delays in a snapshot. A broker that leads no partition is sent no records, so it is left out.
-    fn note_quota_delays(&mut self, stats: &Statistics) {
-        let now = Instant::now();
-        self.held_back_until = (stats.brokers.iter())
-            .filter(|(_, broker)| !broker.toppars.is_empty())
-            .map(|(name, broker)| {
-                let until = self.delayed_until.entry(name.clone()).or_default();
-                let delay = broker.throttle.as_ref().map_or(0, |ms| ms.max.unsigned_abs());
-                if delay > 0 {
-                    *until = (*until).max(Some(now + Duration::from_millis(delay).max(STATS_INTERVAL)));
-                }
-                *until
-            })
-            .min()
-            .flatten();
     }
 }
 
@@ -1352,7 +1333,6 @@ impl ClientContext for DeliveryTracker {
         if reach.up {
             reach.error = None;
         }
-        reach.note_quota_delays(&stats);
     }
 
     /// Seen within seconds, where a record sent to an unreachable broker fails only once `message.timeout.ms` runs
@@ -1366,6 +1346,15 @@ impl ClientContext for DeliveryTracker {
 
 impl ProducerContext for DeliveryTracker {
     type DeliveryOpaque = usize;
+
+    /// A broker reports a delay as it begins, so this is called before the delivery report of any record that
+    /// waited for it.
+    fn throttle(&self, delay: Duration) {
+        if !delay.is_zero() {
+            let mut reach = self.reach.lock();
+            reach.held_back_until = reach.held_back_until.max(Some(Instant::now() + delay.max(LEAST_DELAY)));
+        }
+    }
 
     fn delivery(&self, result: &DeliveryResult<'_>, sent: Self::DeliveryOpaque) {
         let (seq, row) = unpack(sent);
@@ -3472,53 +3461,30 @@ mod tests {
         );
     }
 
-    /// A destination is held back only while every broker that leads a partition of its topics delays it, and at least
-    /// until the next report. A report of no delay leaves that be.
+    /// A destination is held back until the last quota delay to end does, and for a least time by a short one. The end
+    /// of a delay, which librdkafka reports as none, leaves that be.
     #[test]
-    fn a_destination_is_held_back_while_every_leader_reports_a_quota_delay() {
+    fn a_destination_is_held_back_until_the_last_quota_delay_ends() {
         let mock = mock_cluster_with_topic("quota-topic");
         let dest = full_queue_destination(&mock, "quota-topic", TEST_QUEUE_BYTES, &Arc::new(Metrics::new()));
-        // Each broker's delay in milliseconds, and whether it leads a partition.
-        let report = |brokers: &[(i64, bool)]| {
-            let brokers = (brokers.iter().enumerate()).map(|(i, &(max, leads))| {
-                let throttle = Some(rdkafka::statistics::Window {
-                    max,
-                    ..Default::default()
-                });
-                let partition = rdkafka::statistics::TopicPartition::default();
-                let broker = rdkafka::statistics::Broker {
-                    throttle,
-                    toppars: leads.then(|| ("quota-topic-0".into(), partition)).into_iter().collect(),
-                    ..Default::default()
-                };
-                (format!("b{i}"), broker)
-            });
+        let throttle = |ms| {
             let before = Instant::now();
-            dest.producer.context().stats(Statistics {
-                brokers: brokers.collect(),
-                ..Default::default()
-            });
+            dest.producer.context().throttle(Duration::from_millis(ms));
             (before, dest.held_back_until())
         };
-        assert_eq!(
-            report(&[(30_000, true), (0, true)]).1,
-            None,
-            "one leader delays nothing"
-        );
-        let (at, until) = report(&[(0, true), (30, true), (0, false)]);
+        assert_eq!(throttle(0).1, None);
+        let (at, until) = throttle(30);
         assert!(
-            until >= Some(at + STATS_INTERVAL),
-            "a short delay lasts until the next report"
+            until >= Some(at + LEAST_DELAY),
+            "a short delay counts for the least time"
         );
+        let (at, longest) = throttle(60_000);
         assert!(
-            until < Some(at + Duration::from_secs(20)),
-            "and the first to end is what counts"
+            longest >= Some(at + Duration::from_secs(60)),
+            "a longer one for as long as it is"
         );
-        assert_eq!(
-            report(&[(0, true), (0, true)]).1,
-            until,
-            "a report of no delay ends none"
-        );
+        assert_eq!(throttle(30).1, longest, "a shorter one after it does not cut it short");
+        assert_eq!(throttle(0).1, longest, "nor does the end of one broker's delay");
     }
 
     /// The producer's half: a destination whose only broker goes down says so within seconds, not once a record's

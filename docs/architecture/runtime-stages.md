@@ -238,21 +238,19 @@ specifies it, with a batch for a packet and for the send quantum.
   acknowledgement poll itself. Splunk already has the rows, so they do not
   come back to egress. The model still hears the throttle.
 - A service can also delay requests without refusing any, as a Kafka broker
-  does to a producer over its quota. The destination tells egress until when its
-  service delays every request. For a batch sent before then, the model takes
-  the least round trip it has seen since the destination started, unless the
-  batch's own is shorter.
+  does to a producer over its quota. The destination tells egress when the last
+  delay its service reported ends. The model takes the round trip of a batch
+  sent before then only if it is shorter than the least it knows.
   - A quota delay does not shorten when the queue drains, so a window sized by
-    it would grow to the destination's limit.
-  - A Kafka destination says this only while every broker that leads a partition
-    of its topics delays it. While one does not, the round trips to that broker
-    show what the path alone takes, and the model reads every batch as the draft
-    does.
-  - If the path gets longer while every request is delayed, the model keeps the
-    shorter round trip until the delays end.
-  - The draft takes a batch's own round trip whenever its timing is unambiguous,
-    so this departs from it. In every other way the model reads a batch sent
-    before then like any other.
+    it would grow to the destination's limit. The delay only lengthens a round
+    trip, so a shorter one is still the path's.
+  - One broker's delay counts for the whole destination, because a batch whose
+    records have keys goes to many brokers and waits for the slowest.
+  - If the path gets longer while the service delays requests, the model keeps
+    the shorter round trip until the delays end or pause.
+  - The draft takes a round trip from every batch whose timing is unambiguous,
+    so this departs from it. In every other way the model reads such a batch
+    like any other.
 
 ### The hand-over
 

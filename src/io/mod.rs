@@ -1083,10 +1083,9 @@ pub trait Destination: Send + Sync {
         None
     }
 
-    /// Until when the service delays every request for its quota, as far as it has reported: the round trip of a batch
-    /// sent before then includes that delay as well as the path. `None` if it has reported no delay, if part of the
-    /// service has reported none, or for a kind whose service refuses a request over its quota instead of delaying it.
-    /// Asked by the egress thread after each `poll_completions`.
+    /// When the last quota delay the service reported ends: a batch sent before then may have waited on the
+    /// service's quota as well as the path. `None` if none was reported, or for a kind whose service refuses a request
+    /// over its quota instead of delaying it. Asked by the egress thread after each `poll_completions`.
     fn held_back_until(&self) -> Option<std::time::Instant> {
         None
     }

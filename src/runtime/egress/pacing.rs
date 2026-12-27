@@ -36,11 +36,11 @@
 //! - The destination's share of the worker's memory pool, or the buffer it states, bounds what it may hold as a
 //!   receiver's window does: the sender holds to the lesser of it and cwnd, and a link the share holds back reads as
 //!   the bottleneck, not as a source with nothing to send (the draft's receiver flow control limits).
-//! - The RS.rtt of a batch sent while the service delayed every request for its quota is C.min_rtt, the least round
-//!   trip over the flow's life, unless the batch's own is shorter. It is absent until there is a C.min_rtt. The draft
-//!   takes the batch's own on every acknowledgment whose timing is unambiguous, and leaves min_rtt to ProbeRTT, which
-//!   drains the queue. A quota delay does not drain with the queue, so its sample would stay in min_rtt, and the
-//!   window would grow by it. If the path gets longer meanwhile, min_rtt stays too short until the delays end.
+//! - A batch sent before a reported quota delay ends gives a round trip sample only if that is shorter than min_rtt;
+//!   otherwise the draft's RS.rtt is absent for it. The draft samples the round trip on every acknowledgment whose
+//!   timing is unambiguous, and leaves min_rtt to ProbeRTT, which drains the queue. A quota delay does not drain with
+//!   the queue, so its sample would stay in min_rtt, and the window would grow by it. The delay only lengthens a round
+//!   trip, so a shorter one is still the path's.
 //! - The initial window is ten batches, within the share.
 //! - A ProbeBW cycle that runs [`MAX_BW_CYCLE_TIMER`] without ending ends the max_bw filter's slot all the same. The
 //!   draft counts the filter's window in cycles and a cycle mostly in round trips, and leaves a fall in capacity to
@@ -235,7 +235,7 @@ struct Pacing {
     app_limited: u64,
     /// C.min_rtt: the least round trip over the flow's life.
     lifetime_min_rtt: Option<Duration>,
-    /// Until when the destination's service delays every request for its quota, as far as it has reported.
+    /// When the last quota delay the destination's service reported ends: a batch sent by then never raises min_rtt.
     held_back_until: Option<Instant>,
     /// Whether cwnd was full at some point in this round trip, and in the last.
     cwnd_limited_now: bool,
@@ -484,8 +484,8 @@ impl Pacing {
         let ack_elapsed = now.saturating_duration_since(p.delivered_time);
         self.first_send_time = p.send_time;
         let held_back = self.held_back_until.is_some_and(|until| p.send_time <= until);
-        let own = Some(now.saturating_duration_since(p.send_time));
-        let rtt = if held_back { own.min(self.lifetime_min_rtt) } else { own };
+        let rtt = Some(now.saturating_duration_since(p.send_time))
+            .filter(|rtt| !held_back || self.min_rtt.is_some_and(|min| *rtt < min));
         self.lifetime_min_rtt = self.lifetime_min_rtt.into_iter().chain(rtt).min();
         if self.app_limited != 0 && self.delivered > self.app_limited {
             self.app_limited = 0;
@@ -1648,8 +1648,8 @@ mod tests {
         assert!(carried > 0.09, "the link stays full: {carried:.3} GiB/s");
     }
 
-    /// The most batches the window reaches in 20 minutes, sending to a service that takes `batches` in each `length`
-    /// and delays the rest.
+    /// The most batches the window reaches in 20 minutes, sending to a service that takes `batches` in each `length` and
+    /// delays the rest.
     fn widest_under_quota(batches: u64, length: Duration, reports_delays: bool) -> f64 {
         let quota = batches * BATCH as u64;
         let path = Path {
@@ -1689,48 +1689,35 @@ mod tests {
         assert!(widest <= 4.0 * INITIAL_CWND, "{widest} batches");
     }
 
-    /// Sends a batch at `sent` and acknowledges it `rtt` later; the least round trip the model then keeps.
-    fn min_rtt_after(p: &mut Pacing, sent: Instant, rtt: Duration) -> Option<Duration> {
+    /// A batch sent while the service held back requests is acknowledged, and its round trip never raises min_rtt, even
+    /// once that has expired. A shorter one lowers it, since a delay only lengthens a round trip.
+    #[test]
+    fn a_batch_held_back_is_acknowledged_and_only_lowers_the_round_trip() {
+        let (mut p, c, start) = one_batch_out();
+        let first = Duration::from_millis(10);
+        p.completed(c, false, start + first);
+        let sent = start + MIN_RTT_FILTER_LEN;
+        let held = p.dispatched(BATCH, sent);
+        p.held_back_until = Some(sent + Duration::from_secs(10));
         let c = Completion {
             bytes: BATCH,
-            sent: p.dispatched(BATCH, sent),
+            sent: held,
         };
-        p.completed(c, false, sent + rtt);
-        p.min_rtt
-    }
+        p.completed(c, false, sent + Duration::from_secs(5));
+        assert_eq!(p.delivered, 2 * BATCH as u64, "delivered");
+        assert_eq!(p.min_rtt, Some(first), "the longer round trip is not taken");
+        assert!(p.min_rtt_expired, "min_rtt expires on time all the same");
+        assert_eq!(p.state, State::ProbeRtt, "and is probed for");
 
-    /// A batch sent while the service held back requests is acknowledged, and gives the least round trip the flow has
-    /// seen in place of its own, unless its own is shorter, since a delay only lengthens a round trip. So one that was
-    /// taken for the path before its delay was reported does not last.
-    #[test]
-    fn a_batch_held_back_gives_the_least_round_trip_seen() {
-        let (mut p, c, start) = one_batch_out();
-        let [shorter, least, delayed] = [5, 10, 5000].map(Duration::from_millis);
-        p.completed(c, false, start + least);
-        let sent = start + MIN_RTT_FILTER_LEN;
-        assert_eq!(
-            min_rtt_after(&mut p, sent, delayed),
-            Some(delayed),
-            "its delay is not yet reported"
-        );
-
-        p.held_back_until = Some(sent + Duration::from_secs(60));
-        assert_eq!(p.state, State::ProbeRtt);
-        let sent = sent + delayed;
-        assert_eq!(min_rtt_after(&mut p, sent, delayed), Some(least), "now it is");
-        assert_eq!(p.delivered, 3 * BATCH as u64, "delivered");
-        let sent = sent + delayed + MIN_RTT_FILTER_LEN;
-        assert_eq!(min_rtt_after(&mut p, sent, delayed), Some(least), "min_rtt has expired");
-        assert_eq!(min_rtt_after(&mut p, sent + delayed, shorter), Some(shorter));
-    }
-
-    /// Before the flow has seen any round trip but a delayed one, it has none.
-    #[test]
-    fn a_batch_held_back_from_the_start_gives_no_round_trip() {
-        let (mut p, c, start) = one_batch_out();
-        p.held_back_until = Some(start);
-        p.completed(c, false, start + Duration::from_secs(5));
-        assert_eq!((p.min_rtt, p.lifetime_min_rtt), (None, None));
+        let shorter = Duration::from_millis(5);
+        let sent = sent + Duration::from_secs(6);
+        let held = p.dispatched(BATCH, sent);
+        let c = Completion {
+            bytes: BATCH,
+            sent: held,
+        };
+        p.completed(c, false, sent + shorter);
+        assert_eq!(p.min_rtt, Some(shorter), "the shorter one is the path's");
     }
 
     /// A flow with one batch handed over at `now`, and what its answer tells the model.
