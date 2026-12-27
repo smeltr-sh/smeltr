@@ -11,6 +11,7 @@ use crate::core::ctx::Ctx;
 use crate::core::variant;
 use crate::format::row_value::{Read, RowValue};
 use crate::format::tag::{self, Tag};
+use crate::plan::tree;
 
 /// A function over an object's keys, as `IrKind::ObjectOp` carries it.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -20,6 +21,9 @@ pub enum ObjectOp {
     Keys,
     /// `entries(o)`: each key `keys` gives, with its value, as `{key, value}`.
     Entries,
+    /// `entries(o, true)`: each value in `o` at any depth that is neither an object nor an array, as `{key, value}`: its
+    /// key is its path from `o`, as code reads it, and its value a variant.
+    NestedEntries,
     /// `fromEntries(pairs)`: an open object with no fields, of the pairs' keys and values, a later pair of a key
     /// replacing an earlier one's. A pair with a null key is left out.
     FromEntries,
@@ -55,7 +59,7 @@ impl ObjectOp {
             ObjectOp::Omit => Some("omit"),
             ObjectOp::Declared => Some("declared"),
             ObjectOp::Undeclared => Some("undeclared"),
-            ObjectOp::Get => None,
+            ObjectOp::NestedEntries | ObjectOp::Get => None,
         }
     }
 
@@ -101,28 +105,33 @@ impl ObjectOp {
 /// `keys(o)` over `object`, a struct column: an `array<str>` per row, its unclaimed fields' keys among them where
 /// the column holds any.
 pub(crate) fn keys(ctx: &mut Ctx, object: &Column) -> Column {
-    entry_list(ctx, object, |_, keys, _| keys)
+    entry_list(ctx, object, each_entry, |_, keys, _| keys)
 }
 
 /// `entries(o)` over `object`, a struct column: an `array<{key: str, value: T}>` per row, `value_ty` being `T`. The
 /// compiler met every value's type as `T` (`DataType::unify`), so each fits it.
-pub(crate) fn entries(ctx: &mut Ctx, object: &Column, value_ty: &DataType) -> Column {
-    entry_list(ctx, object, |ctx, keys, values| {
+pub(crate) fn entries(ctx: &mut Ctx, object: &Column, value_ty: &DataType, recursive: bool) -> Column {
+    let each = if recursive { each_nested_entry } else { each_entry };
+    entry_list(ctx, object, each, |ctx, keys, values| {
         let total = keys.len();
         let value_col = column_of(ctx, &values, value_ty);
         Column::struct_from_parts(vec![("key".to_string(), keys), ("value".to_string(), value_col)], total)
     })
 }
 
-/// A list per row of `object`'s entries, in `keys`' order. `child` makes the list's child from the keys, a string
+/// The keys and values of an object's row.
+type Entries<'a> = Vec<(Cow<'a, str>, Tag<'a>)>;
+
+/// A list per row of `object`'s entries, as `each` gives them. `child` makes the list's child from the keys, a string
 /// column, and the values beside them.
 fn entry_list<'a>(
     ctx: &mut Ctx,
     object: &'a Column,
+    each: fn(&'a Column, usize) -> Entries<'a>,
     child: impl FnOnce(&mut Ctx, Column, Vec<Option<Tag<'a>>>) -> Column,
 ) -> Column {
     let rows = object.len();
-    let per_row: Vec<Vec<(Cow<'_, str>, Tag<'_>)>> = (0..rows).map(|row| each_entry(object, row)).collect();
+    let per_row: Vec<Entries<'_>> = (0..rows).map(|row| each(object, row)).collect();
     let validity = valid_where(ctx, rows, |row| object.is_valid(row) || !per_row[row].is_empty());
     let total: usize = per_row.iter().map(Vec::len).sum();
     let mut keys = StrBuilder::new(ctx.pool, VarType::Str, total);
@@ -223,18 +232,51 @@ pub(crate) fn get(ctx: &mut Ctx, objects: &Column, key: &Column) -> Column {
 }
 
 /// The keys and values of `object`'s row `row`, in `keys`' order.
-fn each_entry(object: &Column, row: usize) -> Vec<(Cow<'_, str>, Tag<'_>)> {
+fn each_entry(object: &Column, row: usize) -> Entries<'_> {
     let Read::Object(members) = (RowValue::Cell { col: object, row }).read() else {
         return Vec::new();
     };
-    let value = |member| match member {
+    (members.into_iter())
+        .filter_map(|(key, member)| Some((key, member_tag(member)?)))
+        .collect()
+}
+
+/// A value read from a column, as a tag. `None` for a null.
+fn member_tag(member: RowValue<'_>) -> Option<Tag<'_>> {
+    match member {
         RowValue::Cell { col, row } => tag::row_tag(col, row),
         RowValue::Variant(v) => tag::decode(v),
         RowValue::Object { .. } | RowValue::Scalar(_) => unreachable!("a column's members are cells and variants"),
-    };
-    (members.into_iter())
-        .filter_map(|(key, member)| Some((key, value(member)?)))
-        .collect()
+    }
+}
+
+/// The path and value of each of `object`'s values on row `row`, at any depth, that is neither an object nor an array.
+fn each_nested_entry(object: &Column, row: usize) -> Entries<'_> {
+    let mut entries = Vec::new();
+    push_nested(&mut String::new(), RowValue::Cell { col: object, row }, &mut entries);
+    entries
+}
+
+/// Append `value`, which is at `path`, to `entries`. Where it is an object or an array, append each value in it instead.
+fn push_nested<'a>(path: &mut String, value: RowValue<'a>, entries: &mut Entries<'a>) {
+    let end = path.len();
+    match value.read() {
+        Read::Object(members) => {
+            for (key, member) in members {
+                tree::push_key(path, &key);
+                push_nested(path, member, entries);
+                path.truncate(end);
+            }
+        }
+        Read::Array(items) => {
+            for (i, item) in items.into_iter().enumerate() {
+                path.push_str(&format!("[{i}]"));
+                push_nested(path, item, entries);
+                path.truncate(end);
+            }
+        }
+        _ => entries.extend(member_tag(value).map(|tag| (Cow::Owned(path.clone()), tag))),
+    }
 }
 
 /// A column of `ty` holding `values`, each of which fits it.

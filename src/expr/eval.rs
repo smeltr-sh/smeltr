@@ -348,7 +348,7 @@ fn eval_object_op(op: ObjectOp, args: &[Ir], ty: &DataType, batch: &Batch, ctx: 
     let cols: Vec<&Column> = vals.iter().map(|v| v.as_col()).collect();
     let out = match op {
         ObjectOp::Keys => o::keys(ctx, cols[0]),
-        ObjectOp::Entries => {
+        ObjectOp::Entries | ObjectOp::NestedEntries => {
             let value_ty = match ty {
                 DataType::Array(pair) => match pair.as_ref() {
                     DataType::Struct(fields, _) => fields.iter().find(|(n, _)| n == "value").map(|(_, t)| t.clone()),
@@ -356,7 +356,12 @@ fn eval_object_op(op: ObjectOp, args: &[Ir], ty: &DataType, batch: &Batch, ctx: 
                 },
                 _ => None,
             };
-            o::entries(ctx, cols[0], &value_ty.unwrap_or(DataType::Null))
+            o::entries(
+                ctx,
+                cols[0],
+                &value_ty.unwrap_or(DataType::Null),
+                op == ObjectOp::NestedEntries,
+            )
         }
         ObjectOp::FromEntries => o::from_entries(ctx, cols[0]),
         ObjectOp::Omit | ObjectOp::Declared | ObjectOp::Undeclared => {
