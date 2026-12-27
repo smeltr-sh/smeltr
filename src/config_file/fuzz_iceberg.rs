@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 use serde_json::{Value, json};
 
 use super::dto::{ObjectBytes, StallAfter};
-use super::fuzz_delta::{FINGERPRINTS, draw, https, sets_tls};
+use super::fuzz_delta::{draw, https};
 use super::fuzz_loader::{
     self, Fuzzed, Pool, ROLES_ANYWHERE, SORT_ORDERS, TABLE_CHANGES, Verdict, garbage_value, parse, random_text,
     random_value, sets, table_bundle,
@@ -291,14 +291,10 @@ pub(super) fn known_table(
     if certificate.is_some_and(|c| c.trim().is_empty()) {
         refused.insert("certificate");
     }
-    let fingerprints = rng.chance(4).then(|| take(rng, FINGERPRINTS));
-    if let Some((_, true)) = &fingerprints {
-        refused.insert("trustedFingerprints");
-    }
 
-    // A clean case sets TLS only for a catalog reached over it.
+    // A clean case names a certificate only for a catalog it is presented to.
     let catalogs: Vec<_> = (ADDRESSES.iter().filter(fine))
-        .filter(|a| !clean || certificate.is_none() && fingerprints.is_none() || a.https)
+        .filter(|a| !clean || certificate.is_none() || a.https)
         .collect();
     let catalog = *rng.pick(&catalogs);
     if catalog.blank() || !catalog.web {
@@ -437,7 +433,6 @@ pub(super) fn known_table(
         ("scope", scope.map(|(v, _)| v)),
         ("signingName", signing_name.map(|(v, _)| v)),
         ("certificate", certificate.map(Value::from)),
-        ("trustedFingerprints", fingerprints.map(|(v, _)| v)),
         ("region", region.map(|(v, _)| v)),
         ("endpoint", endpoint.map(|a| parse(a.json))),
         ("authEndpoint", auth_endpoint.map(|a| parse(a.json))),
@@ -465,8 +460,8 @@ fn known(rng: &mut Rng) -> Case {
     // whole configs are accepted often enough to check what the loader builds from them.
     let clean = rng.chance(2);
     known_table(rng, clean, fields, &mut refused);
-    // TLS settings are used only over TLS.
-    if sets_tls(fields) && https(fields, "catalog") == Some(false) {
+    // A certificate is presented only over TLS.
+    if fields.contains_key("certificate") && https(fields, "catalog") == Some(false) {
         refused.insert("catalog");
     }
 
@@ -599,7 +594,6 @@ pub(super) fn garbage_table(
         ("scope", SCOPES),
         ("signingName", SIGNING_NAMES),
         ("certificate", declared),
-        ("trustedFingerprints", FINGERPRINTS),
         ("region", REGIONS),
         ("endpoint", address),
         ("authEndpoint", address),
@@ -777,10 +771,6 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
     if dest.tls.as_ref().is_some_and(|t| t.certificate.is_some()) != named {
         return Err(format!("named a certificate {named}, built {:?}", dest.tls));
     }
-    let fingerprints = sets(&case.dest, "trustedFingerprints");
-    if dest.tls.is_some() != (named || fingerprints) {
-        return Err(format!("set fingerprints {fingerprints}, built {:?}", dest.tls));
-    }
     // What egress and the worker's memory budget read from the kind.
     let _ = (dest.kind.payload(), dest.kind.id_field());
     let compiled = system
@@ -793,7 +783,7 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
 }
 
 /// Every option of an Iceberg destination, by its name in the file.
-const OPTIONS: [&str; 35] = [
+const OPTIONS: [&str; 34] = [
     "catalog",
     "warehouse",
     "namespace",
@@ -808,7 +798,6 @@ const OPTIONS: [&str; 35] = [
     "scope",
     "signingName",
     "certificate",
-    "trustedFingerprints",
     "region",
     "endpoint",
     "authEndpoint",

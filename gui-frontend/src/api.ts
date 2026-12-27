@@ -87,15 +87,15 @@ export type TlsDto = {
   /** The certificate it presents, from the list on Admin -> Certificates, by name. A worker presents the newest
    * version. A receiver serves TLS only with one. */
   certificate?: string;
-  /** PEM, one or more. The far end's certificate must chain to one of these or be one of them, unless a trusted
-   * fingerprint names it. */
+  /** PEM. What the far end's certificate must chain to; several may follow one another. A receiver also admits a
+   * sender whose own certificate is one of these. */
   trustedAuthorities?: string;
-  /** The far end's own certificate, whoever issued it, as RFC 5425 writes a fingerprint, `sha-256:AB:CD:…`. */
-  trustedFingerprints?: string[];
-  /** Absent is true: a client trusts the public roots beside `trustedAuthorities` and `trustedFingerprints`. */
+  /** Absent is true: a client trusts the public roots and `trustedAuthorities` both. False trusts `trustedAuthorities` alone. */
   trustPublic?: boolean;
-  /** A receiver's: it admits only senders whose certificate is issued to one of these hosts. Mirrors
-   * `config_file::dto::ServedTlsDto`. */
+  /** A receiver's: senders it admits by their own certificate, whoever issued it, as RFC 5425 writes a fingerprint,
+   * `sha-256:AB:CD:…`. Mirrors `config_file::dto::ServedTlsDto`. */
+  senderFingerprints?: string[];
+  /** A receiver's: it admits only senders whose certificate is issued to one of these hosts. */
   senderNames?: string[];
 };
 
@@ -1023,7 +1023,7 @@ export type AfterCommit = 'keep' | 'delete' | 'move';
  * settings name. */
 export interface ReceiverSettings extends Pick<
   TlsDto,
-  'certificate' | 'trustedAuthorities' | 'trustedFingerprints' | 'senderNames'
+  'certificate' | 'trustedAuthorities' | 'senderFingerprints' | 'senderNames'
 > {
   port: number;
   /** Absent is `LIMITS.receiverRequestBytes.default`. */
@@ -6510,7 +6510,7 @@ export function branchSchemaFindings(
 }
 
 /** `fingerprint`, a [`DescribedCertificate`]'s, as RFC 5425 (4.2.1) writes one: `sha-256:AB:CD:…`. The form a
- * connector's trusted fingerprints take, and a syslog sender pins. */
+ * receiver's sender fingerprints take, and a syslog sender pins. */
 export function shownFingerprint(fingerprint: string): string {
   return `sha-256:${(fingerprint.toUpperCase().match(/../g) ?? []).join(':')}`;
 }

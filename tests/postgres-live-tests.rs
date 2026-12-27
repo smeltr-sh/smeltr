@@ -74,7 +74,7 @@ fn driver_with(host: &str, port: u16, user: &str, encrypted: Encrypted, authorit
         authorities: Some(authorities),
         trust_public: false,
         side: Side::Client,
-        peers: Default::default(),
+        senders: Default::default(),
     });
     PostgresDriver::new(connection, tls.as_ref(), &secrets).expect("a driver")
 }

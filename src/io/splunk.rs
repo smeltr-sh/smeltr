@@ -105,7 +105,7 @@ impl Hec {
 /// A transport to the collector at `config.url`, carrying `token`. Under indexer acknowledgement it also carries a
 /// channel of its own: Splunk tracks acknowledgements per channel, so each sender's must be its own. The raw endpoint
 /// asks every request for one. Otherwise it carries none, since acknowledgements nobody polls would pile up on it.
-pub fn transport(config: &SplunkHecDestinationConfig, token: &str, agent: &super::http::AgentConfig) -> Collector {
+pub fn transport(config: &SplunkHecDestinationConfig, token: &str, agent: &ureq::config::Config) -> Collector {
     // Splunk's examples write the header as `Splunk <token>`, so a token pasted with `Splunk ` in front is used without
     // it.
     let token = token.strip_prefix("Splunk ").unwrap_or(token);

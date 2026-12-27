@@ -162,7 +162,7 @@
 
   /** The fields each of a receiver's folds holds, by the names the leader's save errors use. */
   const RECEIVER_FOLDS = {
-    tls: ['certificate', 'trustedAuthorities', 'trustedFingerprints', 'senderNames', 'trustPublic'],
+    tls: ['certificate', 'trustedAuthorities', 'senderFingerprints', 'senderNames', 'trustPublic'],
     limits: ['maxRequestBytes'],
     /** These settings are in Limits; their errors are counted there only over TCP. Over UDP they are not shown, so
      * their errors stay in the error bar. */
@@ -1040,7 +1040,7 @@
           if (v === 'udp') {
             source.certificate = undefined;
             source.trustedAuthorities = undefined;
-            delete source.trustedFingerprints;
+            delete source.senderFingerprints;
             delete source.senderNames;
             source.maxConnections = undefined;
             source.maxConnectionsPerSender = undefined;
@@ -1086,7 +1086,7 @@
           'syslogReceiver'
             ? 'Syslog carries'
             : 'What it receives carries'} no token, so the receiver needs these networks, trusted authorities,
-          trusted fingerprints, or a combination. With networks and trusted authorities or trusted fingerprints,
+          sender fingerprints, or a combination. With networks and trusted authorities or sender fingerprints,
           a sender must connect from a listed network and present a certificate.
         {/if}
       {/snippet}
@@ -1118,7 +1118,7 @@
           name.
         {/if}
         With no token, the receiver needs trusted authorities a sender's certificate must chain to, or
-        trusted fingerprints.
+        sender fingerprints.
       {/snippet}
     </ReceiverTokens>
   {/if}

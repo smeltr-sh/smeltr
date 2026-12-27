@@ -542,7 +542,9 @@ fn bundle(draw: &Draw, pki: &Pki) -> Value {
         "pipelines": [{"id": "p", "name": "p", "steps": []}],
         "routes": [{"id": "r", "source": "s", "pipeline": "p", "deliver": [{"to": ["kafka"]}]}],
     });
-    destination::put_trust(&mut b["destinations"][0], pki);
+    if let Some(authorities) = b["destinations"][0].get_mut("trustedAuthorities") {
+        *authorities = json!(pki.authority.pem);
+    }
     b
 }
 

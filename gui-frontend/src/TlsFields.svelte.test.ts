@@ -15,9 +15,9 @@ afterEach(() => {
 });
 
 /** The labels of the fields drawn for `value`, as its form first shows them. */
-function labels(value: TlsDto, farEnd: 'source' | 'sender', kafka = false): string[] {
+function labels(value: TlsDto, farEnd: 'source' | 'sender'): string[] {
   const target = document.body.appendChild(document.createElement('div'));
-  shown = mount(TlsFields, { target, props: { value, farEnd, kafka } });
+  shown = mount(TlsFields, { target, props: { value, farEnd } });
   flushSync();
   return [...target.querySelectorAll('label')].map((l) => l.textContent!.trim());
 }
@@ -34,15 +34,4 @@ it("shows a receiver's certificate and authorities on the form itself", () => {
   const drawn = labels({}, 'sender').join();
   expect(drawn).toMatch(/server certificate/);
   expect(drawn).toMatch(/trusted authorities/);
-});
-
-it('offers fingerprints for a server and a sender, and not to a Kafka connector', () => {
-  const set: TlsDto = { certificate: 'c' };
-  for (const farEnd of ['source', 'sender'] as const) {
-    expect(labels(set, farEnd).join()).toMatch(/trusted fingerprints/);
-    unmount(shown!);
-  }
-  const kafka = labels(set, 'source', true).join();
-  expect(kafka).toMatch(/trusted authorities/);
-  expect(kafka).not.toMatch(/fingerprints/);
 });

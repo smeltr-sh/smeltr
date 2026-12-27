@@ -83,7 +83,6 @@ const OPTIONS: &[&str] = &[
     "auth.userPassword",
     "auth.lineBreak",
     "tls.trustedAuthorities",
-    "tls.trustedFingerprints",
     "tls.certificate",
     "action.create",
     "action.index",
@@ -198,7 +197,6 @@ fn draw(rng: &mut Rng, cov: &mut Reached, target: Target, index: &str) -> Draw {
     d.insert("url".into(), json!(url));
     if let Some(tls) = tls {
         set_tls(&mut d, tls);
-        destination::draw_fingerprint(rng, cov, &mut d);
     }
     let mut zone = match target {
         Target::Live(_) => None,
@@ -571,7 +569,9 @@ fn bundle(draw: &Draw, pki: &Pki) -> Value {
         "pipelines": [{"id": "p", "name": "p", "steps": steps}],
         "routes": [{"id": "r", "source": "s", "pipeline": "p", "deliver": [{"to": ["es"]}]}],
     });
-    destination::put_trust(&mut b["destinations"][0], pki);
+    if let Some(authorities) = b["destinations"][0].get_mut("trustedAuthorities") {
+        *authorities = json!(pki.authority.pem);
+    }
     b
 }
 

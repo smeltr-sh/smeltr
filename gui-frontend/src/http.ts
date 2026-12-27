@@ -174,7 +174,7 @@ export function tlsSet(tls: TlsDto): boolean {
     tls.certificate !== undefined ||
     tls.trustedAuthorities !== undefined ||
     tls.trustPublic !== undefined ||
-    tls.trustedFingerprints !== undefined ||
+    tls.senderFingerprints !== undefined ||
     tls.senderNames !== undefined
   );
 }

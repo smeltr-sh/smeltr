@@ -197,8 +197,8 @@ impl<'a> Settings<'a> {
                 })
             },
         );
-        // An authority, what is no certificate, or none; a fingerprint, what is none, or none; a certificate the
-        // worker holds, or one it does not; and whether public roots are trusted, which beside none of these is refused.
+        // An authority, what is no certificate, or none; a certificate the worker holds, or one it does not; and
+        // whether public roots are trusted, which beside neither is refused.
         self.draw(
             "trustedAuthorities",
             3,
@@ -209,18 +209,6 @@ impl<'a> Settings<'a> {
                 )
             },
             |_| json!(authority),
-        );
-        let fingerprint = format!("sha-256{}", ":AB".repeat(32));
-        self.draw(
-            "trustedFingerprints",
-            3,
-            |rng| {
-                any(
-                    rng,
-                    vec![json!(["AB:CD"]), json!([""]), json!(fingerprint), json!([3]), json!([])],
-                )
-            },
-            |_| json!([fingerprint]),
         );
         self.draw(
             "certificate",

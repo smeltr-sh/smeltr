@@ -37,7 +37,7 @@ use crate::live;
 use crate::store_access::{
     self, ACCESS_OPTIONS, AZURE_SAS, Broken, Compare, GCS_KEY, Reached, SFTP_HOST_KEY, SFTP_PASSWORD, Store, Target,
     UNSET_VARIABLE, access_breaks, authority_pem, break_access, compare_azure, compare_credentials, compare_gcs,
-    compare_s3, compare_sftp, connector_secrets, draw_access, draw_trust, held, refusals, text, uint,
+    compare_s3, compare_sftp, connector_secrets, draw_access, held, refusals, text, uint,
 };
 
 const SEEDS: u64 = 1100;
@@ -65,7 +65,7 @@ struct Draw {
     store: Store,
     /// The destination's object in the bundle.
     destination: Map<String, Value>,
-    /// Whether the destination trusts an authority of its own, or a certificate by its fingerprint.
+    /// Whether the destination trusts an authority of its own.
     tls: bool,
     /// The setting broken, if one was. `Some(None)` is a break the save refuses on no one field of it.
     broken: Option<Option<&'static str>>,
@@ -110,8 +110,7 @@ const OPTIONS: &[&str] = &[
     "stallAfterSecs",
     "fileIntervalSecs",
     "storageClass",
-    "tls.trustedAuthorities",
-    "tls.trustedFingerprints",
+    "tls",
     "s3.kmsKeyId",
     "row.prefix",
     "row.prefixRefused",
@@ -180,8 +179,9 @@ fn draw(rng: &mut Rng, cov: &mut Reached, target: Target, only: Option<Store>) -
             .and_then(Value::as_str)
             .is_none_or(|e| e.starts_with("https://"));
         if !target.live() && https && rng.chance(4) {
+            cov.reach("tls");
             tls = true;
-            draw_trust(rng, cov, &mut d);
+            d.insert("trustedAuthorities".into(), json!(authority_pem()));
         }
     }
     draw_objects(rng, cov, store, &mut d);
@@ -1356,10 +1356,8 @@ fn live_options(store: Store) -> Vec<&'static str> {
         .filter(|o| {
             !o.starts_with("broken.")
                 && !o.starts_with("store.")
-                && !["mangled", "secret.workerLocal", "objects.several"].contains(o)
-                && !["tls.", "s3.", "gcs.", "azure.", "sftp."]
-                    .iter()
-                    .any(|p| o.starts_with(p))
+                && !["mangled", "tls", "secret.workerLocal", "objects.several"].contains(o)
+                && !["s3.", "gcs.", "azure.", "sftp."].iter().any(|p| o.starts_with(p))
         })
         .collect();
     match store {

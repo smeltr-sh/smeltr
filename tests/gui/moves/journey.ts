@@ -1967,7 +1967,7 @@ const admitSenders: Move = {
       .last()
       .selectOption('leader');
     await page
-      .getByRole('textbox', { name: /^trusted fingerprints\b/ })
+      .getByRole('textbox', { name: /^sender fingerprints\b/ })
       .last()
       .fill(fingerprint);
     await page.keyboard.press('Enter');
@@ -1975,7 +1975,7 @@ const admitSenders: Move = {
     await editingIsSaved(j);
     const saved = await savedOn(j, 'sources', id);
     expect(saved.certificate, `${id} serves the leader's certificate`).toBe('leader');
-    expect(saved.trustedFingerprints, `${id} admits ${fingerprint}`).toContain(fingerprint);
+    expect(saved.senderFingerprints, `${id} admits ${fingerprint}`).toContain(fingerprint);
     return `${id} admits a sender by its fingerprint`;
   },
 };

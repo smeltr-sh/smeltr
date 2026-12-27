@@ -208,7 +208,7 @@ EOF`;
     Anyone a receiver admits can put records into the worker group's pipelines. What it receives
     carries no token, so a receiver needs <code>allowFrom</code>, or a
     <code>certificate</code> with <code>trustedAuthorities</code> or
-    <code>trustedFingerprints</code>, or both of those. The leader refuses a receiver with neither.
+    <code>senderFingerprints</code>, or both of those. The leader refuses a receiver with neither.
   </p>
   <ul>
     <li>
@@ -219,12 +219,12 @@ EOF`;
     <li>
       <strong>Client certificates:</strong> with a
       <a href="/docs/certificates#connectors">certificate</a>, the receiver serves TLS with it. With
-      <code>trustedAuthorities</code> or <code>trustedFingerprints</code>, every sender must present
+      <code>trustedAuthorities</code> or <code>senderFingerprints</code>, every sender must present
       a certificate that one of the authorities issued, or one that you pasted into
       <code>trustedAuthorities</code> or named by fingerprint.
     </li>
     <li>
-      <strong>Fingerprints:</strong> <code>trustedFingerprints</code> admits a sender by its own
+      <strong>Fingerprints:</strong> <code>senderFingerprints</code> admits a sender by its own
       certificate, whoever issued it, such as a self-signed one. Each is the certificate's
       fingerprint as RFC 5425 writes one, <code>sha-256:AB:CD:…</code>, which
       <a href="/docs/certificates">Admin &rarr; Certificates</a> copies for a certificate it holds. A

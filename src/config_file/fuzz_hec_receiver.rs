@@ -246,7 +246,7 @@ fn known(rng: &mut Rng) -> Case {
     // Naming senders makes the receiver serve TLS, so a draw names them only where it draws TLS settings.
     let mut pinned = false;
     if matches!(serving, Some(Ok(_))) {
-        for (key, pool) in [("trustedFingerprints", FINGERPRINTS), ("senderNames", SENDER_NAMES)] {
+        for (key, pool) in [("senderFingerprints", FINGERPRINTS), ("senderNames", SENDER_NAMES)] {
             if !rng.chance(3) {
                 continue;
             }
@@ -255,7 +255,7 @@ fn known(rng: &mut Rng) -> Case {
                 refused.insert(key);
             }
             fields.insert(key.into(), Value::Array(listed.into_iter().map(|(v, _)| v).collect()));
-            pinned |= key == "trustedFingerprints";
+            pinned |= key == "senderFingerprints";
         }
         // Hosts narrow whom trusted authorities and fingerprints admit, so with neither the loader refuses them, and
         // a clean case leaves them out.
@@ -379,7 +379,7 @@ fn garbage(rng: &mut Rng) -> Case {
             fields.insert(key.into(), value);
         }
     }
-    for (key, pool) in [("trustedFingerprints", FINGERPRINTS), ("senderNames", SENDER_NAMES)] {
+    for (key, pool) in [("senderFingerprints", FINGERPRINTS), ("senderNames", SENDER_NAMES)] {
         if rng.chance(3) {
             let value = match rng.chance(density) {
                 true => random_value(rng, PIECES),
@@ -539,13 +539,13 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
             .map(|v| v.as_str().unwrap().to_string())
             .collect()
     };
-    let peers = source.tls.as_ref().map(|t| t.peers.clone()).unwrap_or_default();
-    let fingerprints: Vec<_> = (listed("trustedFingerprints").iter())
-        .map(|f| crate::io::peers::Fingerprint::parse(f).unwrap())
+    let senders = source.tls.as_ref().map(|t| t.senders.clone()).unwrap_or_default();
+    let fingerprints: Vec<_> = (listed("senderFingerprints").iter())
+        .map(|f| crate::io::senders::Fingerprint::parse(f).unwrap())
         .collect();
     let names: Vec<_> = listed("senderNames").iter().map(|n| n.trim().to_string()).collect();
-    if peers.fingerprints != fingerprints || peers.sender_names != names {
-        return Err(format!("built {peers:?}, not {fingerprints:?} and {names:?}"));
+    if senders.fingerprints != fingerprints || senders.names != names {
+        return Err(format!("built senders {senders:?}, not {fingerprints:?} and {names:?}"));
     }
     let max = field("maxRequestBytes")
         .and_then(Value::as_u64)
@@ -601,7 +601,7 @@ const OPTIONS: [&str; 10] = [
     "port",
     "certificate",
     "trustedAuthorities",
-    "trustedFingerprints",
+    "senderFingerprints",
     "senderNames",
     "maxRequestBytes",
     "tokens",
@@ -632,16 +632,11 @@ fn options(case: &Case) -> Vec<&'static str> {
 /// How a sender reaches the accepted or refused receiver: plain, or over TLS, and how it is admitted.
 fn admits(case: &Case) -> &'static str {
     let set = |key: &str| case.source.get(key).is_some();
-    let tls = [
-        "certificate",
-        "trustedAuthorities",
-        "trustedFingerprints",
-        "senderNames",
-    ]
-    .into_iter()
-    .any(set);
+    let tls = ["certificate", "trustedAuthorities", "senderFingerprints", "senderNames"]
+        .into_iter()
+        .any(set);
     let tokens = (case.source.get("tokens").and_then(Value::as_object)).is_some_and(|t| !t.is_empty());
-    let vouches = set("trustedAuthorities") || set("trustedFingerprints");
+    let vouches = set("trustedAuthorities") || set("senderFingerprints");
     match (tls, tokens, vouches) {
         (false, true, _) => "a token in the clear",
         (true, true, _) => "a token over TLS",

@@ -57,6 +57,7 @@ use super::s2s_receiver;
 use super::socket_receiver;
 use super::{BatchId, ChunkRows, IoError, Meta, Source, SourceRecord};
 use crate::io::secrets::HeldSecrets;
+use crate::io::senders::{Fingerprint, Hash};
 use crate::io::settings::{ConnectionLimits, Listen, Receiver, ReceiverConfig, Tls, Transport};
 use crate::memory_bank::{GrowingGrant, MemoryAccount, MemoryBank, MemoryGrant, TooLarge};
 use crate::plan::fields::Signal;
@@ -1782,7 +1783,7 @@ async fn health(State(server): State<Arc<Server>>) -> Response {
 }
 
 /// What a receiver serves: its certificate and key, and, when it names authorities, a sender's certificate required
-/// to chain to one of them. It offers no application protocol: the caller adds what it speaks.
+/// to chain to one of them or be one of them. It offers no application protocol: the caller adds what it speaks.
 fn server_tls(tls: &crate::io::settings::Tls, secrets: &HeldSecrets) -> Result<rustls::ServerConfig, IoError> {
     let named = |what: &str| format!("{}: {what}", tls.of);
     // Save-time validation refuses a receiver that names no certificate.
@@ -1792,7 +1793,11 @@ fn server_tls(tls: &crate::io::settings::Tls, secrets: &HeldSecrets) -> Result<r
         None => None,
         Some(pem) => Some(super::trust::certificates(&tls.of, pem, "what it trusts")?),
     };
-    serving_tls(chain, key, authorities, &super::trust::peers(tls)?).map_err(|refused| {
+    // A sender's own certificate, pasted among the authorities, admits that sender, as its fingerprint would.
+    let mut senders = tls.senders.clone();
+    let pasted = authorities.iter().flatten();
+    (senders.fingerprints).extend(pasted.map(|der| Fingerprint::of(Hash::Sha256, der)));
+    serving_tls(chain, key, authorities, &senders).map_err(|refused| {
         IoError::transient(match refused {
             (Some(what), e) => named(&format!("{what}: {e}")),
             (None, e) => format!("receiver: {e}"),
@@ -1800,24 +1805,24 @@ fn server_tls(tls: &crate::io::settings::Tls, secrets: &HeldSecrets) -> Result<r
     })
 }
 
-/// TLS that presents `chain` signed by `key` and, given `authorities` or `peers`, requires a client certificate
-/// they admit (`io::peers`). A refusal names the setting that was wrong, `what it trusts` or `its certificate and
+/// TLS that presents `chain` signed by `key` and, given `authorities` or `senders`, requires a client certificate
+/// they admit (`io::senders`). A refusal names the setting that was wrong, `what it trusts` or `its certificate and
 /// key`, beside why, and names none when the TLS library itself refused.
 pub(crate) fn serving_tls(
     chain: Vec<rustls::pki_types::CertificateDer<'static>>,
     key: rustls::pki_types::PrivateKeyDer<'static>,
     authorities: Option<Vec<rustls::pki_types::CertificateDer<'static>>>,
-    peers: &crate::io::settings::Peers,
+    senders: &crate::io::settings::Senders,
 ) -> Result<rustls::ServerConfig, (Option<&'static str>, String)> {
     let provider = crate::crypto::in_use();
     let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(|e| (None, e.to_string()))?;
     // Names alone admit no one, as nothing vouches for a sender; the verifier refuses every sender then.
-    let builder = match authorities.is_none() && *peers == Default::default() {
+    let builder = match authorities.is_none() && *senders == Default::default() {
         true => builder.with_no_client_auth(),
         false => builder.with_client_cert_verifier(
-            super::peers::of_senders(&authorities.unwrap_or_default(), peers, provider)
+            super::senders::verifier(&authorities.unwrap_or_default(), senders, provider)
                 .map_err(|e| (Some("what it trusts"), e))?,
         ),
     };

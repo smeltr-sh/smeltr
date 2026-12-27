@@ -226,7 +226,7 @@ pub(crate) mod tests {
             authorities: None,
             trust_public: true,
             side,
-            peers: Default::default(),
+            senders: Default::default(),
         }
     }
 

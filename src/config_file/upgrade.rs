@@ -34,9 +34,6 @@ fn sources(version: u32, sources: &mut [Value]) {
     if version < 5 {
         sources.iter_mut().for_each(|s| sized_by_the_worker(s, "fetchBytes"));
     }
-    if version < 7 {
-        sources.iter_mut().for_each(senders_are_trusted_by_fingerprint);
-    }
 }
 
 /// Brings destinations written at `version` to the current version.
@@ -330,16 +327,6 @@ fn sized_by_the_worker(item: &mut Value, field: &str) {
     }
 }
 
-/// Version 7: a receiver names its senders' fingerprints as other connectors name their peers', so
-/// `senderFingerprints` is `trustedFingerprints`.
-fn senders_are_trusted_by_fingerprint(source: &mut Value) {
-    if let Some(source) = source.as_object_mut()
-        && let Some(fingerprints) = source.remove("senderFingerprints")
-    {
-        source.insert("trustedFingerprints".into(), fingerprints);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,20 +464,6 @@ mod tests {
                 "destinations": [
                     {"id": "es", "type": "elasticsearch", "url": "http://es:9200", "defaultIndex": "i"},
                     {"id": "lake", "type": "s3", "bucket": "b", "format": "parquet"}]})
-        );
-    }
-
-    #[test]
-    fn a_version_6_receiver_trusts_its_senders_by_fingerprint() {
-        let mut v6 = json!({"version": 6, "sources": [
-            {"id": "a", "type": "hecReceiver", "port": 8088, "senderFingerprints": ["sha-256:AB"], "senderNames": ["h"]},
-            {"id": "b", "type": "hecReceiver", "port": 8089}]});
-        file(&mut v6);
-        assert_eq!(
-            v6,
-            json!({"version": CURRENT_VERSION, "sources": [
-                {"id": "a", "type": "hecReceiver", "port": 8088, "trustedFingerprints": ["sha-256:AB"], "senderNames": ["h"]},
-                {"id": "b", "type": "hecReceiver", "port": 8089}]})
         );
     }
 

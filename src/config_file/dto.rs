@@ -72,8 +72,8 @@ pub struct AddressDto {
 }
 
 /// The TLS a source or destination connects out under, as its own fields: the certificate it presents, an entry of the
-/// leader's certificate list by name, and the authorities and fingerprints it verifies the far end by. A worker
-/// presents the entry's newest version.
+/// leader's certificate list by name, and the authorities it verifies the far end by. A worker presents the entry's
+/// newest version.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct TlsDto {
@@ -82,9 +82,6 @@ pub struct TlsDto {
     /// PEM. A trust store holds more than one root, so several may follow one another.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) trusted_authorities: Option<String>,
-    /// The far end's own certificate, as RFC 5425 (4.2.1) writes a fingerprint: `sha-256:AB:CD:…`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) trusted_fingerprints: Vec<String>,
     /// Absent is true: a client also trusts the public roots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) trust_public: Option<bool>,
@@ -93,17 +90,14 @@ pub struct TlsDto {
 impl TlsDto {
     /// Whether the connector says anything about its TLS.
     pub(crate) fn is_set(&self) -> bool {
-        self.certificate.is_some()
-            || self.trusted_authorities.is_some()
-            || !self.trusted_fingerprints.is_empty()
-            || self.trust_public.is_some()
+        self.certificate.is_some() || self.trusted_authorities.is_some() || self.trust_public.is_some()
     }
 }
 
 /// The TLS a receiver serves: the certificate it serves to every sender, and whom it admits by theirs. It serves TLS
-/// when it names a certificate. Naming authorities or fingerprints, it admits only a sender whose certificate is named
-/// by one of the fingerprints or chains to one of the authorities, and, when it names sender names, is issued to one
-/// of them (`io::peers`). A receiver trusts no public root, so it has no say over them.
+/// when it names a certificate. Naming authorities or sender fingerprints, it admits only a sender whose certificate
+/// is named by one of the fingerprints or chains to one of the authorities, and, when it names sender names, is
+/// issued to one of them (`io::senders`). A receiver trusts no public root, so it has no say over them.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct ServedTlsDto {
@@ -114,7 +108,7 @@ pub(crate) struct ServedTlsDto {
     pub(crate) trusted_authorities: Option<String>,
     /// As RFC 5425 (4.2.1) writes a fingerprint: `sha-256:AB:CD:…`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) trusted_fingerprints: Vec<String>,
+    pub(crate) sender_fingerprints: Vec<String>,
     /// Host names a sender's certificate must be issued to one of, `*.` standing for any one label.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) sender_names: Vec<String>,
@@ -125,7 +119,7 @@ impl ServedTlsDto {
     pub(crate) fn is_set(&self) -> bool {
         self.certificate.is_some()
             || self.trusted_authorities.is_some()
-            || !self.trusted_fingerprints.is_empty()
+            || !self.sender_fingerprints.is_empty()
             || !self.sender_names.is_empty()
     }
 
@@ -134,7 +128,6 @@ impl ServedTlsDto {
         TlsDto {
             certificate: self.certificate.clone(),
             trusted_authorities: self.trusted_authorities.clone(),
-            trusted_fingerprints: self.trusted_fingerprints.clone(),
             trust_public: None,
         }
     }

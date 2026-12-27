@@ -309,7 +309,7 @@ pub(super) fn catalog(
             }))
         }
     };
-    let agent = crate::io::http::agent_config(tls, secrets)?.agent();
+    let agent = crate::io::http::agent(crate::io::http::agent_config(tls, secrets)?);
     Ok(Catalog::new(
         table.catalog.clone(),
         table.warehouse.clone(),

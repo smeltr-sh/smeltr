@@ -392,7 +392,7 @@ fn deliver<T: Transport>(
 }
 
 /// Every setting of a Prometheus destination, as a bundle names it.
-const SETTINGS: [&str; 12] = [
+const SETTINGS: [&str; 11] = [
     "url",
     "zoneUrls",
     "version",
@@ -400,7 +400,6 @@ const SETTINGS: [&str; 12] = [
     "credentials",
     "certificate",
     "trustedAuthorities",
-    "trustedFingerprints",
     "trustPublic",
     "inFlight",
     "maxRequestBytes",

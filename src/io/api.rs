@@ -182,9 +182,9 @@ struct UreqFetch {
 }
 
 impl UreqFetch {
-    fn new(config: &super::http::AgentConfig, headers: Vec<(String, String)>) -> Self {
+    fn new(config: &ureq::config::Config, headers: Vec<(String, String)>) -> Self {
         UreqFetch {
-            agent: config.agent(),
+            agent: crate::io::http::agent(config.clone()),
             headers,
             post: false,
             body: None,

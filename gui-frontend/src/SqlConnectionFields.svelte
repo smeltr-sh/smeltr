@@ -15,15 +15,12 @@
     value,
     defaultPort,
     farEnd,
-    fingerprints = true,
     userHelp,
   }: {
     value: SqlConnection;
     /** The port the database listens on when none is named. */
     defaultPort: number;
     farEnd: 'source' | 'destination';
-    /** Whether the connector can check a server's fingerprint. */
-    fingerprints?: boolean;
     /** What the user may do there. */
     userHelp: Snippet;
   } = $props();
@@ -66,7 +63,6 @@
       if (v === 'disable') {
         value.certificate = undefined;
         value.trustedAuthorities = undefined;
-        value.trustedFingerprints = undefined;
         value.trustPublic = undefined;
       }
     }}
@@ -77,7 +73,7 @@
 </Field>
 {#if (value.tls ?? 'require') === 'require'}
   <Nested>
-    <TlsFields {value} {farEnd} {fingerprints} />
+    <TlsFields {value} {farEnd} />
   </Nested>
 {/if}
 

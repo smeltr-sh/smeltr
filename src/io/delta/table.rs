@@ -289,7 +289,7 @@ pub(super) fn signed_in(
     };
     let secret = crate::io::held(secrets, &table.client_secret, whose, "client secret")?;
     // The connector's TLS is for storage: one trusting a private CA would refuse the workspace's certificate.
-    let agent = crate::io::http::agent_config(None, secrets)?.agent();
+    let agent = crate::io::http::agent(crate::io::http::agent_config(None, secrets)?);
     // A sign-in and a call each take at most half a stall, so asking for credentials takes at most one.
     Ok(Some(UnityCatalog::new(
         &table.workspace,

@@ -223,7 +223,7 @@ log { source(s_src); destination(d_smeltr); };`;
     <dt><strong>The sender cannot connect</strong></dt>
     <dd>
       Check that the port is open on every worker and that the sender's address reaches them. A
-      receiver with <code>trustedAuthorities</code> or <code>trustedFingerprints</code> refuses a
+      receiver with <code>trustedAuthorities</code> or <code>senderFingerprints</code> refuses a
       sender in the handshake if its certificate has expired, or if no authority there issued it and
       you neither pasted it nor named its fingerprint. With <code>senderNames</code>, it also
       refuses a sender whose certificate is issued to none of those names. A receiver with a Source
@@ -287,8 +287,8 @@ log { source(s_src); destination(d_smeltr); };`;
   <p>
     Anyone a receiver admits can put records into the worker group's pipelines. Syslog carries no
     token, so a receiver needs <code>allowFrom</code>, or a <code>certificate</code> with
-    <code>trustedAuthorities</code> or <code>trustedFingerprints</code>, or both of those. The
-    leader refuses a receiver with neither.
+    <code>trustedAuthorities</code> or <code>senderFingerprints</code>, or both of those. The leader
+    refuses a receiver with neither.
   </p>
   <ul>
     <li>
@@ -300,14 +300,14 @@ log { source(s_src); destination(d_smeltr); };`;
       <strong>Client certificates:</strong> with a
       <a href="/docs/certificates#connectors">certificate</a>, the receiver serves TLS (RFC 5425)
       with it. With
-      <code>trustedAuthorities</code> or <code>trustedFingerprints</code>, every sender must present
+      <code>trustedAuthorities</code> or <code>senderFingerprints</code>, every sender must present
       a certificate that one of the authorities issued, or one that you pasted into
       <code>trustedAuthorities</code>
       or named by fingerprint. With
       <code>allowFrom</code> empty, every sender TLS admits is admitted.
     </li>
     <li>
-      <strong>Fingerprints:</strong> <code>trustedFingerprints</code> admits a sender by its own
+      <strong>Fingerprints:</strong> <code>senderFingerprints</code> admits a sender by its own
       certificate, whoever issued it, such as a self-signed one. Each is the certificate's
       fingerprint as RFC 5425 writes one, <code>sha-256:AB:CD:…</code>, which
       <a href="/docs/certificates">Admin &rarr; Certificates</a> copies for a certificate it holds. A

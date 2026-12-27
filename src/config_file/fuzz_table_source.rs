@@ -9,7 +9,7 @@ use std::ops::Range;
 
 use serde_json::{Map, Value, json};
 
-use super::fuzz_delta::{draw, https, sets_tls};
+use super::fuzz_delta::{draw, https};
 use super::fuzz_loader::{self, Fuzzed, Pool, Verdict, garbage_value, parse, random_text};
 use super::{fuzz_delta, fuzz_iceberg};
 
@@ -67,9 +67,9 @@ struct Format {
     kind: &'static str,
     /// Its options that say where the table is, by their names in the file.
     options: &'static [&'static str],
-    /// Whether any address the table is reached at negotiates TLS, and where TLS settings are refused when none does.
+    /// Whether any address the table is reached at negotiates TLS, and where a certificate is refused when none does.
     over_tls: fn(&Map<String, Value>) -> bool,
-    tls_at: &'static str,
+    certificate_at: &'static str,
     known: fn(&mut Rng, bool, &mut Map<String, Value>, &mut BTreeSet<&'static str>),
     garbage: Garbage,
     pieces: &'static [&'static str],
@@ -100,7 +100,7 @@ const DELTA: Format = Format {
     ],
     // With no endpoint of its own it is reached at the cloud's, over TLS.
     over_tls: |fields| https(fields, "endpoint").unwrap_or(true) || https(fields, "authEndpoint") == Some(true),
-    tls_at: "endpoint",
+    certificate_at: "endpoint",
     known: fuzz_delta::known_table,
     garbage: fuzz_delta::garbage_table,
     pieces: fuzz_delta::PIECES,
@@ -151,7 +151,7 @@ const ICEBERG: Format = Format {
         ["catalog", "tokenUrl"].iter().any(named)
             || storage.iter().any(|field| fields.contains_key(*field)) && (DELTA.over_tls)(fields)
     },
-    tls_at: "catalog",
+    certificate_at: "catalog",
     known: fuzz_iceberg::known_table,
     garbage: fuzz_iceberg::garbage_table,
     pieces: fuzz_iceberg::PIECES,
@@ -232,9 +232,9 @@ fn known(format: &Format, rng: &mut Rng) -> Case {
     let mut refused = BTreeSet::new();
     let clean = rng.chance(2);
     (format.known)(rng, clean, fields, &mut refused);
-    // TLS settings are used only over TLS.
-    if sets_tls(fields) && !(format.over_tls)(fields) {
-        refused.insert(format.tls_at);
+    // A certificate is presented only over TLS.
+    if fields.contains_key("certificate") && !(format.over_tls)(fields) {
+        refused.insert(format.certificate_at);
     }
     let drawn = OWN.into_iter().filter(|_| rng.chance(2)).collect::<Vec<_>>();
     for (key, pool) in [("fields", FIELDS)].into_iter().chain(drawn) {
@@ -296,14 +296,7 @@ fn run(
 
 /// Every option of a source of `format`, by its name in the file.
 fn options(format: &Format) -> Vec<&'static str> {
-    let own = [
-        "certificate",
-        "trustedFingerprints",
-        "fields",
-        "start",
-        "rewrittenFiles",
-        "pollIntervalSecs",
-    ];
+    let own = ["certificate", "fields", "start", "rewrittenFiles", "pollIntervalSecs"];
     format.options.iter().copied().chain(own).collect()
 }
 

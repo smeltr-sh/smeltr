@@ -106,16 +106,6 @@ const ROLES: Pool = &[
     (r#"" ""#, true),
 ];
 
-/// A server certificate's fingerprint, the only trust the table fuzzers set.
-pub(super) const FINGERPRINTS: Pool = &[
-    (
-        r#"["sha-256:ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB"]"#,
-        false,
-    ),
-    (r#"["AB:CD"]"#, true),
-    (r#"[""]"#, true),
-];
-
 const EXTERNAL_IDS: Pool = &[(r#""ext-1""#, false), (r#""""#, true)];
 
 /// An address a credential is sent to: the endpoint, and the authEndpoint. A blank one is refused.
@@ -223,11 +213,6 @@ pub(super) fn draw(rng: &mut Rng, clean: bool, pool: Pool) -> (Value, bool) {
     (parse(json), *bad)
 }
 
-/// Whether `fields` sets TLS, which a worker uses only where an address negotiates it.
-pub(super) fn sets_tls(fields: &serde_json::Map<String, Value>) -> bool {
-    fields.contains_key("certificate") || fields.contains_key("trustedFingerprints")
-}
-
 /// Whether the address `field` holds negotiates TLS. `None` when it is not set.
 pub(super) fn https(fields: &serde_json::Map<String, Value>, field: &str) -> Option<bool> {
     let url = fields.get(field)?.as_str().unwrap();
@@ -310,10 +295,6 @@ pub(super) fn known_table(
     if certificate.is_some_and(|c| c.trim().is_empty()) {
         refused.insert("certificate");
     }
-    let fingerprints = rng.chance(4).then(|| draw(rng, clean, FINGERPRINTS));
-    if let Some((_, true)) = &fingerprints {
-        refused.insert("trustedFingerprints");
-    }
 
     // Drawn from every address, clean or not: a clean case with a blank one is still refused at it.
     let address = |rng: &mut Rng, n: usize| rng.chance(n).then(|| draw(rng, false, ADDRESSES));
@@ -376,7 +357,6 @@ pub(super) fn known_table(
         ("roleArn", role.map(|(v, _)| v)),
         ("externalId", external_id.map(|(v, _)| v)),
         ("certificate", certificate.map(Value::from)),
-        ("trustedFingerprints", fingerprints.map(|(v, _)| v)),
     ];
     for (key, value) in storage {
         if let Some(v) = value {
@@ -395,8 +375,8 @@ fn known(rng: &mut Rng) -> Case {
     let mut refused = BTreeSet::new();
     let clean = rng.chance(2);
     known_table(rng, clean, fields, &mut refused);
-    // TLS settings are refused at an endpoint that does not negotiate TLS.
-    if sets_tls(fields) && !https(fields, "endpoint").unwrap_or(true) {
+    // A certificate is presented only over TLS, and to the endpoint.
+    if fields.contains_key("certificate") && !https(fields, "endpoint").unwrap_or(true) {
         refused.insert("endpoint");
     }
 
@@ -519,7 +499,7 @@ pub(super) fn garbage_table(
     ]
     .into_iter()
     .chain(ROLES_ANYWHERE)
-    .chain([("certificate", declared), ("trustedFingerprints", FINGERPRINTS)])
+    .chain([("certificate", declared)])
     .chain(more.iter().copied());
     for (key, pool) in rows {
         if rng.chance(2) {
@@ -634,10 +614,6 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
     if dest.tls.as_ref().is_some_and(|t| t.certificate.is_some()) != named {
         return Err(format!("named a certificate {named}, built {:?}", dest.tls));
     }
-    let fingerprints = sets(&case.dest, "trustedFingerprints");
-    if dest.tls.is_some() != (named || fingerprints) {
-        return Err(format!("set fingerprints {fingerprints}, built {:?}", dest.tls));
-    }
     // What egress and the worker's memory budget read from the kind.
     let _ = (dest.kind.payload(), dest.kind.id_field());
     let compiled = system
@@ -650,7 +626,7 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
 }
 
 /// Every option of a Delta destination, by its name in the file.
-const OPTIONS: [&str; 29] = [
+const OPTIONS: [&str; 28] = [
     "location",
     "unityCatalog",
     "unityCatalog.workspace",
@@ -670,7 +646,6 @@ const OPTIONS: [&str; 29] = [
     "trustAnchorArn",
     "profileArn",
     "certificate",
-    "trustedFingerprints",
     "compression",
     "inFlight",
     "maxObjectBytes",

@@ -5619,9 +5619,7 @@ fn otlp_receivers_of_different_signals_share_a_port() {
         otlp("b", r#","signal":"traces""#, r#","certificate":"elsewhere""#),
     ]));
     assert!(
-        e.contains(
-            r#"source "b" shares port 4318 with source "a", which serves it; give both the same certificate and trusted authorities"#
-        ),
+        e.contains(r#"source "b" shares port 4318 with source "a", which serves it; give both the same TLS settings"#),
         "{e}"
     );
     let e = refusal(&sources(&[
@@ -6865,17 +6863,17 @@ fn syslog_tls_config(extra: &str) -> String {
 /// save, as are names with no authority to vouch for them.
 #[test]
 fn a_receiver_admits_senders_by_fingerprint_and_by_name() {
-    use smeltr::io::peers::Fingerprint;
+    use smeltr::io::senders::Fingerprint;
     use smeltr::io::settings::SourceKind;
 
     let sha256 = format!("sha-256{}", ":AB".repeat(32));
-    let json = syslog_tls_config(&format!(r#","trustedFingerprints":[" {} "]"#, sha256.to_lowercase()));
+    let json = syslog_tls_config(&format!(r#","senderFingerprints":[" {} "]"#, sha256.to_lowercase()));
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
     let system = load_str(&json).expect("must load");
     assert!(matches!(system.topology.sources[0].kind, SourceKind::Receiver(_)));
-    let peers = &system.topology.sources[0].tls.as_ref().expect("serves TLS").peers;
-    assert_eq!(peers.fingerprints, [Fingerprint::parse(&sha256).unwrap()]);
-    assert_eq!(peers.fingerprints[0].to_string(), sha256);
+    let senders = &system.topology.sources[0].tls.as_ref().expect("serves TLS").senders;
+    assert_eq!(senders.fingerprints, [Fingerprint::parse(&sha256).unwrap()]);
+    assert_eq!(senders.fingerprints[0].to_string(), sha256);
 
     let authorities = serde_json::to_string(&crate::certs::Authority::new("senders").pem).unwrap();
     let json = syslog_tls_config(&format!(
@@ -6889,17 +6887,17 @@ fn a_receiver_admits_senders_by_fingerprint_and_by_name() {
             .tls
             .as_ref()
             .expect("serves TLS")
-            .peers
-            .sender_names,
+            .senders
+            .names,
         ["*.example.com"]
     );
 
-    let e = refusal(&syslog_tls_config(r#","trustedFingerprints":["sha-256:AB:CD"]"#));
+    let e = refusal(&syslog_tls_config(r#","senderFingerprints":["sha-256:AB:CD"]"#));
     assert!(
         e.contains("is not a fingerprint: a sha-256 hash is 32 bytes, and it holds 2"),
         "{e}"
     );
-    let e = refusal(&syslog_tls_config(r#","trustedFingerprints":["md5:AB"]"#));
+    let e = refusal(&syslog_tls_config(r#","senderFingerprints":["md5:AB"]"#));
     assert!(e.contains(r#""md5" is not sha-1 or sha-256"#), "{e}");
     let e = refusal(&syslog_tls_config(&format!(
         r#","trustedAuthorities":{authorities},"senderNames":["a.*.com"]"#
@@ -6917,52 +6915,6 @@ fn a_receiver_admits_senders_by_fingerprint_and_by_name() {
     );
     let e = refusal(&syslog_tls_config(""));
     assert!(e.contains("admits anyone"), "{e}");
-}
-
-/// A connector going out names its peer by fingerprint, alone or beside other trust. Kafka and MySQL, whose client
-/// libraries verify a server themselves, refuse one at save.
-#[test]
-fn a_connector_going_out_trusts_a_server_by_fingerprint() {
-    let sha256 = format!("sha-256{}", ":AB".repeat(32));
-    let destination = |tls: &str| {
-        format!(r#"{{"version":7,"destinations":[{{"id":"d","type":"http","url":"https://h.test/"{tls}}}]}}"#)
-    };
-    for trust_public in ["", r#","trustPublic":false"#, r#","trustPublic":true"#] {
-        let json = destination(&format!(r#","trustedFingerprints":["{sha256}"]{trust_public}"#));
-        assert!(refusal(&json).is_empty(), "{}", refusal(&json));
-        let system = load_str(&json).expect("must load");
-        let tls = system.topology.destinations[0].tls.as_ref().expect("speaks TLS");
-        assert_eq!(tls.peers.fingerprints[0].to_string(), sha256);
-    }
-    let e = refusal(&destination(r#","trustPublic":false"#));
-    assert!(e.contains("names no trusted authority or fingerprint"), "{e}");
-    let e = refusal(&destination(r#","trustedFingerprints":["AB:CD"]"#));
-    assert!(e.contains("is not a fingerprint"), "{e}");
-    for source in [
-        r#""type":"mysql","host":"h","database":"d","user":"u","query":"select 1","mode":{"type":"incrementing","position":["id"]},"fields":[{"name":"id","type":"i64"}]"#,
-        r#""type":"kafka","brokers":"b:9093","topics":["t"],"groupId":"g","properties":{"security.protocol":"SSL"}"#,
-    ] {
-        let e = refusal(&format!(
-            r#"{{"version":7,"sources":[{{"id":"s",{source},"trustedFingerprints":["{sha256}"]}}]}}"#
-        ));
-        assert!(e.contains("which Kafka and MySQL connections cannot check"), "{e}");
-    }
-}
-
-/// A script that still sends a receiver's fingerprints under the name version 6 gave them is told so, rather than
-/// having them dropped.
-#[test]
-fn a_current_file_naming_sender_fingerprints_is_refused() {
-    let receiver = |version: u32| {
-        format!(
-            r#"{{"version":{version},"sources":[{{"id":"r","type":"otlpReceiver","port":4318,"certificate":"c",
-                "senderFingerprints":["sha-256{}"]}}]}}"#,
-            ":AB".repeat(32)
-        )
-    };
-    let refused = load_str(&receiver(7)).unwrap_err().to_string();
-    assert!(refused.contains("senderFingerprints"), "{refused}");
-    load_str(&receiver(6)).expect("version 6 names them so");
 }
 
 /// A receiver holds the default maximum of connections unless told otherwise, and an admin may tighten that, cap one

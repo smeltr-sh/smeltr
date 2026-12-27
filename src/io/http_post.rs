@@ -128,7 +128,7 @@ pub(crate) fn destination_of<P: Protocol>(
 pub fn transport(
     config: &HttpDestinationConfig,
     credentials: &[(String, String)],
-    agent: &super::http::AgentConfig,
+    agent: &ureq::config::Config,
 ) -> HttpTransport {
     transport_as(config, content_type(config), credentials, agent)
 }
@@ -138,7 +138,7 @@ pub fn transport_as(
     config: &HttpDestinationConfig,
     content_type: &'static str,
     credentials: &[(String, String)],
-    agent: &super::http::AgentConfig,
+    agent: &ureq::config::Config,
 ) -> HttpTransport {
     let headers: Vec<(String, String)> = config.headers.iter().chain(credentials).cloned().collect();
     // A redirect would land nothing: see `HttpTransport::without_redirects`. It would also carry the credential

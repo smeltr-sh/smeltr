@@ -393,9 +393,8 @@ what the receiver may hold. A gzip body counts as it inflates, and is held to
 the receiver's request limit.
 
 **The health path needs no token**, and says only whether the receiver takes
-requests. A receiver that names trusted authorities admits no connection without
-a certificate that chains to them or is named by fingerprint, including the
-health path.
+requests. A receiver that names trusted authorities or fingerprints admits no
+connection without a certificate they trust, including on the health path.
 
 **The syslog protocol and a socket receiver's protocols carry no token.** These
 receivers admit a sender by the networks it connects from and by its

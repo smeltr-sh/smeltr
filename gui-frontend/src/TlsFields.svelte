@@ -1,9 +1,9 @@
 <!--
   The TLS a connector speaks of its own: the certificate it presents, from the
-  list on Admin -> Certificates, and the authorities and fingerprints it
-  verifies the far end against. A source or destination presents it as a client
-  and trusts the public roots beside them unless told not to; a receiver serves
-  it and admits a sender by them alone.
+  list on Admin -> Certificates, and the authorities it verifies the far end
+  against. A source or destination presents it as a client and trusts the
+  public roots beside its authorities unless told not to; a receiver serves it
+  and admits a sender by its authorities or by the fingerprints it lists.
 
   The fields are the connector's own (`TlsDto`), so `value` is the connector.
 -->
@@ -31,14 +31,10 @@
     farEnd,
     /** Set for a Kafka connector, whose TLS cannot sign with an ML-DSA key. */
     kafka = false,
-    /** Whether the connector can check a fingerprint. A Kafka or MySQL client library checks a server by its
-     * authorities alone. */
-    fingerprints = !kafka,
   }: {
     value: TlsDto;
     farEnd: 'source' | 'destination' | 'sender';
     kafka?: boolean;
-    fingerprints?: boolean;
   } = $props();
 
   const serves = $derived(farEnd === 'sender');
@@ -107,9 +103,10 @@
         a sender's own certificate to admit that sender. With any, every sender must present a
         certificate. PEM, one or more certificates.
       {:else}
-        Use this when no public authority issued the {farEnd}'s certificate, or when trust public
-        roots is off. Paste the certificate of the authority that did issue it{#if fingerprints}, or
-          the {farEnd}'s own certificate{/if}. PEM, one or more certificates.
+        Trusted authorities the {farEnd}'s certificate may chain to, beside the public roots unless
+        trust public roots is off. Needed only when the
+        {farEnd}'s certificate comes from your organization's authority rather than a public one.
+        PEM, one or more certificates.
       {/if}
     {/snippet}
     <textarea
@@ -131,31 +128,22 @@
       </p>
     {/each}
   {/if}
-  {#if fingerprints}
-    <Field optional field="trustedFingerprints" label="trusted fingerprints">
-      {#snippet help()}
-        {#if serves}
-          Add the fingerprint of a sender's own certificate to admit that sender, whoever issued the
-          certificate. With any, every sender must present a certificate.
-        {:else}
-          Add the fingerprint of the {farEnd}'s own certificate to trust that certificate, whoever
-          issued it.
-        {/if}
-        Write it as <code>sha-256:AB:CD:…</code> or <code>sha-1:…</code>. An expired certificate is
-        refused.
-        {#if !serves}So is one that names another host.{/if}
-      {/snippet}
-      <TokenListInput
-        bind:values={
-          () => value.trustedFingerprints ?? [], (v) => (value.trustedFingerprints = listed(v))
-        }
-        placeholder="sha-256:AB:CD:…"
-      />
-    </Field>
-  {/if}
 {/snippet}
 {#if serves}
   {@render certificates()}
+  <Field optional field="senderFingerprints" label="sender fingerprints">
+    {#snippet help()}
+      Add the fingerprint of a sender's own certificate to admit that sender, whoever issued the
+      certificate. With any, every sender must present a certificate. Write it as
+      <code>sha-256:AB:CD:…</code> or <code>sha-1:…</code>. An expired certificate is refused.
+    {/snippet}
+    <TokenListInput
+      bind:values={
+        () => value.senderFingerprints ?? [], (v) => (value.senderFingerprints = listed(v))
+      }
+      placeholder="sha-256:AB:CD:…"
+    />
+  </Field>
   <Field optional field="senderNames" label="sender names">
     {#snippet help()}
       Admit only senders whose certificate is issued to one of these hosts.
@@ -171,8 +159,8 @@
     {@render certificates()}
     <Field field="trustPublic" label="trust public roots">
       {#snippet help()}
-        Turn this off to accept only what you trust above. On, this worker also trusts the public
-        roots: Mozilla's and its host's own.
+        Whether this worker also trusts the public roots: Mozilla's and its host's own. Off, only
+        certificates from the trusted authorities above are accepted.
       {/snippet}
       <Toggle
         bind:checked={

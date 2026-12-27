@@ -1456,15 +1456,10 @@ impl HttpConnector for Connector {
 
 /// What the client presents and trusts (`io::trust`). Speaking no TLS of its own, no certificate.
 pub(crate) fn client_config(tls: Option<&Tls>, secrets: &HeldSecrets) -> Result<rustls::ClientConfig, IoError> {
-    let provider = crate::crypto::in_use();
-    let peers = tls.map(super::trust::peers).transpose()?.unwrap_or_default();
-    let verifier = super::peers::of_servers(super::trust::store(tls)?, peers, provider.clone())
-        .map_err(|e| IoError::transient(format!("what it trusts: {e}")))?;
-    let builder = rustls::ClientConfig::builder_with_provider(provider)
+    let builder = rustls::ClientConfig::builder_with_provider(crate::crypto::in_use())
         .with_safe_default_protocol_versions()
-        .map_err(|e| IoError::transient(format!("TLS: {e}")))?
-        .dangerous()
-        .with_custom_certificate_verifier(verifier);
+        .map_err(|e| IoError::transient(format!("object store: {e}")))?
+        .with_root_certificates(super::trust::store(tls)?);
     let Some(tls) = tls else {
         return Ok(builder.with_no_client_auth());
     };

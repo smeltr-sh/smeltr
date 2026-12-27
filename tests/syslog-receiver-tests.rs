@@ -8,10 +8,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use smeltr::io::framing::Framing;
-use smeltr::io::peers::{Fingerprint, Hash};
 use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::senders::{Fingerprint, Hash};
 use smeltr::io::settings::{
-    Peers, Receiver, ReceiverConfig, SocketReceiverConfig, SourceConfig, SourceKind, Tls, Transport,
+    Receiver, ReceiverConfig, Senders, SocketReceiverConfig, SourceConfig, SourceKind, Tls, Transport,
 };
 use smeltr::io::{Source, SourceRecord};
 
@@ -268,16 +268,17 @@ fn tls_receiver(
     trusted: Option<&Authority>,
     max: usize,
 ) -> Box<dyn Source> {
-    admitting(at, authority, key, trusted, Peers::default(), allow_from, max)
+    let pem = trusted.map(|trusted| trusted.pem.clone());
+    admitting(at, authority, key, pem, Senders::default(), allow_from, max)
 }
 
-/// [`tls_receiver`], admitting `senders` by their certificates besides those `trusted` vouches for.
+/// [`tls_receiver`], admitting `senders` by their certificates besides those the PEM `trusted` vouches for.
 fn admitting(
     at: SocketAddr,
     authority: &Authority,
     key: rcgen::KeyPair,
-    trusted: Option<&Authority>,
-    senders: Peers,
+    trusted: Option<String>,
+    senders: Senders,
     allow_from: &[&str],
     max: usize,
 ) -> Box<dyn Source> {
@@ -293,10 +294,10 @@ fn admitting(
     let tls = Tls {
         of: "source \"receiver\"".into(),
         certificate: Some("receiver".into()),
-        authorities: trusted.map(|trusted| trusted.pem.clone()),
+        authorities: trusted,
         trust_public: false,
         side: smeltr::io::trust::Side::Server,
-        peers: senders,
+        senders,
     };
     receiver(at, allow_from, Some(tls), max, &secrets)
 }
@@ -572,15 +573,42 @@ fn a_receiver_admits_a_sender_by_its_certificates_fingerprint() {
     let issued = Authority::new("syslog senders").issue("sender", vec!["sender".to_string()]);
     let stranger = self_signed("stranger");
     let at = free_loopback();
-    let senders = Peers {
+    let senders = Senders {
         fingerprints: vec![fingerprint(Hash::Sha256, &own), fingerprint(Hash::Sha1, &issued)],
-        sender_names: Vec::new(),
+        names: Vec::new(),
     };
     let key = rcgen::KeyPair::generate().unwrap();
     let mut source = admitting(at, &authority, key, None, senders, &["127.0.0.1"], 1 << 16);
 
     for certificate in [None, Some(&stranger)] {
         assert!(refused(at, &authority, certificate), "{}", certificate.is_some());
+    }
+    nothing_arrives(&mut source);
+    assert!(read(at, &authority, &own, &mut source));
+    assert!(read(at, &authority, &issued, &mut source));
+}
+
+/// A receiver admits a sender whose own certificate is pasted among its trusted authorities, whoever issued it, and,
+/// when it names hosts, only under one of them.
+#[test]
+fn a_receiver_admits_a_sender_by_its_pasted_certificate() {
+    let authority = Authority::new("syslog tests");
+    let own = self_signed("sender");
+    let strangers = Authority::new("syslog senders");
+    let issued = strangers.issue("sender", vec!["sender".to_string()]);
+    let misnamed = self_signed("stranger");
+    let at = free_loopback();
+    let pasted = [&own, &issued, &misnamed].map(|c| c.certificate.as_str()).join("\n");
+    let senders = Senders {
+        fingerprints: Vec::new(),
+        names: vec!["sender".into()],
+    };
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut source = admitting(at, &authority, key, Some(pasted), senders, &["127.0.0.1"], 1 << 16);
+
+    let unpasted = strangers.issue("sender", vec!["sender".to_string()]);
+    for certificate in [&misnamed, &unpasted] {
+        assert!(refused(at, &authority, Some(certificate)));
     }
     nothing_arrives(&mut source);
     assert!(read(at, &authority, &own, &mut source));
@@ -595,12 +623,20 @@ fn a_receiver_naming_hosts_admits_only_senders_issued_to_one() {
     let authority = Authority::new("syslog tests");
     let vouching = Authority::new("syslog senders");
     let at = free_loopback();
-    let senders = Peers {
+    let senders = Senders {
         fingerprints: Vec::new(),
-        sender_names: vec!["*.example.com".into(), "Exact.Example.org".into()],
+        names: vec!["*.example.com".into(), "Exact.Example.org".into()],
     };
     let key = rcgen::KeyPair::generate().unwrap();
-    let mut source = admitting(at, &authority, key, Some(&vouching), senders, &["127.0.0.1"], 1 << 16);
+    let mut source = admitting(
+        at,
+        &authority,
+        key,
+        Some(vouching.pem.clone()),
+        senders,
+        &["127.0.0.1"],
+        1 << 16,
+    );
 
     let unnamed = [
         vouching.issue("a.example.com", vec!["example.com".into(), "a.b.example.com".into()]),
