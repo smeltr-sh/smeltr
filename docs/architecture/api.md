@@ -74,13 +74,14 @@ Each route has a limit on the body it takes:
 - A route that takes a file, such as a lookup file or an export to import,
   sets a larger limit of its own.
 - A worker's heartbeat and its capture report each have a limit of their own.
-- Sign-in, enrollment and the routes for certificates keep a small limit.
+- Sign-in, enrollment, a worker's git fetch and the routes for certificates
+  keep a small limit.
 
 The gate refuses a caller it does not know before it reads the body, so only a
-known caller can make the leader hold a large body. The cost is memory: a route that
-takes JSON reads its whole body before it answers, and parsing JSON holds
-several times that, so any account, a viewer's included, can make the leader
-hold gigabytes for as long as its requests run.
+known caller can make the leader hold a large body. The cost is memory: a
+route that takes JSON reads its whole body before it answers, and parsing JSON
+holds several times that, so any account, a viewer's included, can make the
+leader hold gigabytes for as long as its requests run.
 
 A request on any route is refused once its body pauses for a set time. The
 limit is on each pause, not on the whole body, so a large upload over a slow
@@ -118,9 +119,12 @@ exceptions: the rows and columns of a sample, and the page a message to an AI
 agent was sent from. Workers and stored conversations use these types too, so
 the types must accept a field from another build.
 
-The routes that answer bytes are the exceptions: the authority's PEM (public),
-and a lookup file, the ledger stream and the git repository (worker). A failure
-there is a status with no envelope.
+Some routes answer something other than JSON:
+
+- Under `/api/worker/`: the authority's PEM, a lookup file, the ledger stream
+  and the git repository. A failure there is a status with no envelope.
+- Of an operator's routes: a pipeline's export, which is a zip, and the
+  warnings as Prometheus metrics. A failure there has the envelope.
 
 An answer may add fields. Every answer under `/api/` is `Cache-Control:
 no-store`. A refusal under `/api/` is logged by the layer that shapes it,

@@ -505,10 +505,11 @@ the same cap.
   the list of releases was not read -- is logged where it is recorded. A line
   that is a catalog issue's own carries the issue's name, as an issue's lines
   do, so the catalog says it once.
-- Every refused API call is logged by the layer that shapes every answer
+- A refused API call is logged by the layer that shapes every answer
   (`docs/architecture/api.md`, The answer): a 4xx at debug, since it is the
   caller's and read only when looked for, and a 5xx at error, since it is the
-  leader's.
+  leader's. A 5xx that repeats is logged once a minute, with how many times it
+  repeated.
 
 ## Seams
 
