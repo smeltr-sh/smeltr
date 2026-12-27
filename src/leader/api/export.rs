@@ -20,7 +20,7 @@ use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::{AppState, blocking, streamed};
 use crate::startup_config::leader_data_dir;
 
-use crate::leader::api::config::{ConfigQuery, Reading, merged_file};
+use crate::leader::api::config::{BAD_NAME_OR_COMMIT, ConfigQuery, NO_PIPELINE, NOT_IN_HISTORY, Reading, merged_file};
 
 pub(crate) fn routes() -> Routes<AppState> {
     Routes::new()
@@ -35,7 +35,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  objects out, set `leftOut` to a JSON list such as \
                  `[{\"part\":\"test\",\"id\":\"parse-test\"}]`, URL-encoded. Before you import \
                  the zip, preview it with `POST /api/areas/{area}/preview/imports`.",
-                refusing(&[404, 422], export_pipeline),
+                refusing!(export_pipeline, 404 => NO_PIPELINE, 404 => NOT_IN_HISTORY, 422 => BAD_NAME_OR_COMMIT),
             ),
         )
         .route(
@@ -47,7 +47,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  `bytes` is the size of a lookup table's file. `credentials` names each \
                  secret and certificate that the exported sources and destinations use. \
                  Their values are never exported.",
-                refusing(&[404, 422], export_contents),
+                refusing!(export_contents, 404 => NO_PIPELINE, 404 => NOT_IN_HISTORY, 422 => BAD_NAME_OR_COMMIT),
             ),
         )
 }

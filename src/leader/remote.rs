@@ -2,9 +2,9 @@
 //!
 //! With a remote set, the host owns `main`. The leader fetches the host's `main`, on a timer and on Sync now, fetches
 //! from the host's LFS server any lookup file it names that the store lacks, and follows it (`git::follow`). The fleet
-//! moves with it unless that would break a group that runs now; then the fleet stays where it was, so the fix can be
-//! approved on top of the host's `main`, and the leader says why ([`Failure`]) until a sync succeeds. Workers never
-//! talk to the host: they fetch from the leader as before.
+//! moves with `main`, even where a group has an error, unless a rollback holds the fleet. So the fix can be approved on
+//! top of the host's `main`. A sync that fails leaves `main` where it was, and the leader says why ([`Failure`]) until
+//! one succeeds. Workers never talk to the host: they fetch from the leader as before.
 //!
 //! Every other branch goes the other way: a save is a local commit at once, and the leader pushes it to the host's
 //! branch of the same name, its lookup files to the host's LFS server first, by a lease on what it last pushed

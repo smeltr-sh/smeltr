@@ -32,10 +32,11 @@ pub(crate) fn routes() -> Routes<Auth> {
                      expires, send null. `label` can be up to 128 characters long. An account can \
                      have several keys, so you can give a script a new key before you revoke the \
                      old one.\n\n\
-                     If the account's `authSource` is not `key`, the request is refused with 404. \
-                     If the account is disabled, it is refused with 409.\n\n\
                      The status of the answer is 201.",
-                    refusing(&[404, 409], create_key),
+                    refusing! { create_key,
+                        404 => "There is no key account with this ID. Look it up in `GET /api/accounts`.",
+                        409 => "The account is disabled. Enable it with `PATCH /api/accounts/{id}` first.",
+                    },
                 )
                 .succeeds(201),
         )
@@ -45,7 +46,10 @@ pub(crate) fn routes() -> Routes<Auth> {
                 "Revoke a key",
                 "You cannot undo this. The leader refuses the key from the next request on. In \
                      the path, use the key's `id` from `GET /api/accounts`, not the key itself.",
-                refusing(&[404], revoke_key),
+                refusing! { revoke_key,
+                    404 => "The account has no such key, or the key is already revoked. Look it up in `GET \
+                        /api/accounts`.",
+                },
             ),
         )
 }

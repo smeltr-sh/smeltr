@@ -11,7 +11,7 @@
 //! A route's types are read from its handler's signature, so a route's described types cannot differ from its handler's.
 //! Each module of `api` registers its handlers' routes in its `routes`, and `api::listed_routes` gathers them.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Multipart, Path, Query, Request, State};
@@ -28,6 +28,7 @@ use serde_json::{Map, Value, json};
 
 use crate::leader::access::Level;
 use crate::leader::agent;
+use crate::leader::api::gate::is_safe;
 use crate::leader::api::policy::{self, Need};
 use crate::leader::envelope::{ApiError, Envelope, Refusal};
 
@@ -159,8 +160,8 @@ impl Shaped for Redirect {
 
 /// A handler whose arguments, `Args`, and answer all say what they add to its route's shapes.
 pub(crate) trait Described<Args> {
-    /// See [`refusing`].
-    fn refuses(&self) -> &'static [u16] {
+    /// See [`refusing!`].
+    fn refuses(&self) -> &'static [Cause] {
         &[]
     }
 
@@ -191,15 +192,32 @@ described!(A B C D);
 described!(A B C D E);
 described!(A B C D E F);
 
-/// `handler`, for a route that refuses with `statuses`. Leave out what [`Operation::refusals`] adds.
-pub(crate) fn refusing<H>(statuses: &'static [u16], handler: H) -> Refusing<H> {
-    Refusing { statuses, handler }
-}
+/// A status that an operation refuses with, its cause and what to do about it.
+pub(crate) type Cause = (u16, &'static str);
 
+pub(crate) const NOT_FOUND: &str = "Something that the request names does not exist. Check its name or ID.";
+pub(crate) const CONFLICT: &str =
+    "The request does not fit the current state of what it changes. Read that state before you retry.";
+pub(crate) const UPSTREAM: &str =
+    "A service that the leader called did not answer as it should. `errors` says what happened.";
+
+/// A handler, and each status that it refuses with. Each status comes with why and what to do. One status can have
+/// several causes. Leave out what [`Operation::refusals`] adds.
+macro_rules! refusing {
+    ($handler:expr, $($status:literal => $why:expr),+ $(,)?) => {
+        $crate::leader::api::route_list::Refusing {
+            causes: &[$(($status, $why)),+],
+            handler: $handler,
+        }
+    };
+}
+pub(crate) use refusing;
+
+/// Made by [`refusing!`].
 #[derive(Clone)]
 pub(crate) struct Refusing<H> {
-    statuses: &'static [u16],
-    handler: H,
+    pub causes: &'static [Cause],
+    pub handler: H,
 }
 
 impl<T, S, H: Handler<T, S>> Handler<T, S> for Refusing<H> {
@@ -211,8 +229,8 @@ impl<T, S, H: Handler<T, S>> Handler<T, S> for Refusing<H> {
 }
 
 impl<Args, H: Described<Args>> Described<Args> for Refusing<H> {
-    fn refuses(&self) -> &'static [u16] {
-        self.statuses
+    fn refuses(&self) -> &'static [Cause] {
+        self.causes
     }
 
     fn shapes(types: &mut Types) -> Shapes {
@@ -244,26 +262,69 @@ struct Operation {
     shapes: fn(&mut Types) -> Shapes,
     /// The status of its answer when nothing is refused.
     success: u16,
-    /// The statuses that [`refusing`] names.
-    refuses: &'static [u16],
+    /// The causes that [`refusing!`] names.
+    refuses: &'static [Cause],
 }
 
 impl Operation {
-    /// Every status it refuses with on `path`: those that [`refusing`] names, and those that follow from who may call
-    /// it and from its path, query and body. 500 and 503 are left out, because any operation can answer them.
-    fn refusals(&self, path: &str, shapes: &Shapes) -> BTreeSet<u16> {
-        let mut refusals = BTreeSet::from_iter(self.refuses.iter().copied());
-        if need(&self.method, path) != Need::Public || shapes.own_session {
-            refusals.extend([400, 401, 403]);
+    /// Every status it refuses with on `path`, each with its causes: those that [`refusing!`] names, and those that
+    /// follow from who may call it and from its path, query and body. 500 and 503 are left out, because any operation
+    /// can answer them.
+    fn refusals(&self, path: &str, shapes: &Shapes) -> BTreeMap<u16, Vec<&'static str>> {
+        let mut causes = self.refuses.to_vec();
+        let gated = need(&self.method, path) != Need::Public;
+        if gated {
+            causes.extend([
+                (400, "The request has both a key and a session. Send only one."),
+                (
+                    401,
+                    "The request has no key or session that the leader knows, or the session has ended. Send a valid \
+                     key, or sign in again.",
+                ),
+                (
+                    403,
+                    "The account needs a role with more access, or must change its password first. With a key, the key was \
+                     revoked or has expired, or its account is disabled. `errors` says why.",
+                ),
+            ]);
+        }
+        if shapes.own_session || gated && !is_safe(&self.method) {
+            causes.push((
+                403,
+                "With a session, send the leader's address as `Origin`, and `csrf` from the sign-in as `x-smeltr-csrf`.",
+            ));
         }
         if shapes.query.is_some() || path.contains('{') {
-            refusals.insert(400);
+            causes.push((400, "The leader cannot read a value in the path or the query."));
         }
         if shapes.upload.is_some() {
-            refusals.extend([400, 413]);
+            causes.push((
+                400,
+                "The leader cannot read the upload. Send the file as `multipart/form-data`, in `file`.",
+            ));
         }
         if shapes.body.is_some() {
-            refusals.extend([400, 413, 415, 422]);
+            causes.extend([
+                (400, "The body is not valid JSON."),
+                (
+                    415,
+                    "The request does not say that its body is JSON. Send `Content-Type: application/json`.",
+                ),
+                (
+                    422,
+                    "A field is missing or unknown, or the leader does not accept a value. Read `errors`.",
+                ),
+            ]);
+        }
+        if shapes.upload.is_some() || shapes.body.is_some() {
+            causes.push((
+                413,
+                "The body is larger than the leader accepts. Send less in one request.",
+            ));
+        }
+        let mut refusals: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for (status, cause) in causes {
+            refusals.entry(status).or_default().push(cause);
         }
         refusals
     }
@@ -272,7 +333,7 @@ impl Operation {
     fn answers(&self, path: &str, status: u16) -> bool {
         let shapes = (self.shapes)(&mut Types::new());
         let success = if shapes.redirect { 303 } else { self.success };
-        [success, 500, 503].contains(&status) || self.refusals(path, &shapes).contains(&status)
+        [success, 500, 503].contains(&status) || self.refusals(path, &shapes).contains_key(&status)
     }
 }
 
@@ -621,10 +682,11 @@ pub(crate) fn openapi(list: &[Listed]) -> Value {
             "responses": done,
         });
         let refusal = format!("{}{}", operation.method, named_path.replace(['/', '{', '}'], "_"));
-        let statuses = operation.refusals(path, &shapes);
-        for status in (statuses.iter().map(u16::to_string)).chain(["default".to_string()]) {
-            described["responses"][status] = json!({ "$ref": format!("#/components/responses/{refusal}") });
+        for (status, causes) in operation.refusals(path, &shapes) {
+            described["responses"][status.to_string()] =
+                json!({ "$ref": format!("#/components/responses/{refusal}"), "description": causes.join("\n\n") });
         }
+        described["responses"]["default"] = json!({ "$ref": format!("#/components/responses/{refusal}") });
         refusals.insert(
             refusal,
             json!({ "description": "Refused. `errors` says why.", "content": answers(false) }),
@@ -727,6 +789,8 @@ fn access(method: &Method, path: &str, own_session: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use axum::http::StatusCode;
 
     use super::*;
@@ -839,7 +903,7 @@ mod tests {
         let listed = listed_routes();
         let refusals = |Listed { path, operation }: &Listed| {
             let shapes = (operation.shapes)(&mut Types::new());
-            operation.refusals(path, &shapes)
+            operation.refusals(path, &shapes).into_keys().collect::<BTreeSet<_>>()
         };
         // A number that no operation refuses with, such as a port, is not taken for a status.
         let statuses: BTreeSet<u16> = listed.iter().flat_map(refusals).collect();
@@ -871,6 +935,12 @@ mod tests {
         );
         assert_eq!(statuses("/api/accounts", "get"), "200 400 401 403 default");
         assert_eq!(statuses("/api/auth/oidc/start", "get"), "303 default");
+        // Signing out succeeds without a session, so only the headers of one can be refused.
+        assert_eq!(statuses("/api/auth/session", "delete"), "200 403 default");
+        // Every status that it lists says why, each cause in a paragraph of its own.
+        let secret = &document["paths"]["/api/secrets"]["post"]["responses"];
+        let causes = |status: &str| secret[status]["description"].as_str().unwrap().split("\n\n").count();
+        assert_eq!([causes("400"), causes("409"), causes("413")], [2, 2, 1], "{secret}");
         // A save that conflicts says where, in a field of its own.
         let save = &document["paths"]["/api/areas/{area}/pipelines/{id}"]["put"]["responses"]["409"]["$ref"];
         let refusal = document
@@ -884,7 +954,7 @@ mod tests {
 
     async fn answered(status: StatusCode, method: Method) -> StatusCode {
         let handler = move || async move { status };
-        let methods = Methods::<()>::new().get("Answer", "", refusing(&[404], handler));
+        let methods = Methods::<()>::new().get("Answer", "", refusing!(handler, 404 => NOT_FOUND));
         let mut router = Routes::new().route("/api/health", methods).router;
         let request = Request::builder().method(method).uri("/api/health");
         let request = request.body(axum::body::Body::empty()).unwrap();

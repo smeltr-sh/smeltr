@@ -35,6 +35,21 @@ use crate::leader::{AppState, blocking, git};
 use crate::startup_config::leader_data_dir;
 use crate::topology::TopologyConfig;
 
+pub(crate) const NO_GROUP: &str =
+    "The branch has no such worker group. List its worker groups with `GET /api/worker-groups`.";
+pub(crate) const NO_PIPELINE: &str =
+    "There is no pipeline with this ID in the area. Look it up in `GET /api/areas/{area}/pipelines`.";
+pub(crate) const BRANCH_MOVED: &str = "The branch moved after you read it. Read the `commit` in `GET \
+                                       /api/areas/{area}` again, with the same `branch`. Check your change against \
+                                       what is on the branch now. Then send that `commit` as `x-smeltr-base-commit`.";
+pub(crate) const NOT_IN_HISTORY: &str =
+    "The commit in `at` is not on the branch or on main. Leave out `at` to read the newest commit.";
+pub(crate) const BAD_NAME: &str = "The area or `branch` is not a valid name. Look up a branch in `GET /api/branches`.";
+pub(crate) const BAD_NAME_OR_COMMIT: &str =
+    "The area or `branch` is not a valid name, or `at` is not a full commit ID of 40 characters.";
+pub(crate) const BAD_WRITE: &str = "The area or `branch` is not a valid name, or `branch` is missing or is main. Name \
+                                    a work branch.";
+
 pub(crate) fn routes() -> Routes<AppState> {
     Routes::new()
         .route(
@@ -48,7 +63,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  the answer is 500. `errors` then names the file, and `config` has what is in \
                  the other files. The leader refuses to save a list whose file cannot be read. \
                  Repair or delete the file first.",
-                refusing(&[404, 422], get_config),
+                refusing!(get_config, 404 => NOT_IN_HISTORY, 422 => BAD_NAME_OR_COMMIT),
             ),
         )
         .route(
@@ -62,7 +77,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  /api/areas/{area}`. Set `exceptions` to null to go back to the built-in \
                  answers. `shared` takes no `exceptions`. The save goes through even if it \
                  breaks something, and `errors` then says what is broken.",
-                refusing(&[404, 409], put_sources_and_routes),
+                refusing!(put_sources_and_routes, 404 => NO_GROUP, 409 => BRANCH_MOVED),
             ),
         )
         .route(
@@ -74,7 +89,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  removed. Start from `config.destinations` in `GET /api/areas/{area}`. The save \
                  goes through even if it breaks something, and `errors` then says what is \
                  broken.",
-                refusing(&[404, 409], put_destinations),
+                refusing!(put_destinations, 404 => NO_GROUP, 409 => BRANCH_MOVED),
             ),
         )
         .route(
@@ -85,7 +100,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  pattern that the area should have; any omitted patterns will be removed. Start \
                  from `config.grokPatterns` in `GET /api/areas/{area}`. The save goes through \
                  even if it breaks something, and `errors` then says what is broken.",
-                refusing(&[404, 409], put_grok_patterns),
+                refusing!(put_grok_patterns, 404 => NO_GROUP, 409 => BRANCH_MOVED),
             ),
         )
         .route(
@@ -96,7 +111,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  schema that the area should have, including all its fields; any omitted \
                  schemas will be removed. Start from `config.schemas` in `GET \
                  /api/areas/{area}`.",
-                refusing(&[404, 409], put_schemas),
+                refusing!(put_schemas, 404 => NO_GROUP, 409 => BRANCH_MOVED),
             ),
         )
         .route(
@@ -108,7 +123,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  `shared`. To list those, use `shared` as the area. If a file cannot be read, \
                  the answer is 500. `errors` then names the file, and the pipelines from the \
                  other files are still listed.",
-                refusing(&[404, 422], list_pipelines),
+                refusing!(list_pipelines, 422 => BAD_NAME),
             ),
         )
         .route(
@@ -118,14 +133,18 @@ pub(crate) fn routes() -> Routes<AppState> {
                     "Read a pipeline by its ID, and the commit it was read at",
                     "Leave out `branch` to read main. Set `at` to read a specific commit. A 404 with a \
                      commit means that the commit does not have the pipeline.",
-                    refusing(&[404, 422], get_pipeline),
+                    refusing! { get_pipeline,
+                        404 => NO_PIPELINE,
+                        404 => NOT_IN_HISTORY,
+                        422 => BAD_NAME_OR_COMMIT,
+                    },
                 )
                 .put(
                     "Create or replace a pipeline on a branch",
                     "Send the whole pipeline, with its steps in the form GET returns them. A field you leave \
                      out is removed, so send `folder`, `steps` and `produces` when you rename a pipeline. \
                      The ID in the path wins over the ID in the body.",
-                    refusing(&[404, 409], put_pipeline),
+                    refusing!(put_pipeline, 404 => NO_GROUP, 409 => BRANCH_MOVED),
                 )
                 .delete(
                     "Delete a pipeline on a branch",
@@ -133,7 +152,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                      routes and pipelines use it, read `GET \
                      /api/areas/{area}/pipelines/{id}/connections` first. The pipeline is deleted \
                      even if something still uses it, and `errors` then says what is broken.",
-                    refusing(&[404, 409, 422], delete_pipeline),
+                    refusing!(delete_pipeline, 404 => NO_GROUP, 409 => BRANCH_MOVED, 422 => BAD_WRITE),
                 ),
         )
         .route(
@@ -998,8 +1017,9 @@ struct SharedJudged {
     judged: Judged,
 }
 
-/// The bundles judged last, by what they hold. A bundle's problems follow from its files and this build alone, so a
-/// judgment kept is never stale: a save judges only what it changed, and a page reads what the last save judged.
+/// The bundles judged last, by what they hold. A bundle's problems follow from its files, this build and the lookup
+/// files the store holds, so a kept judgment is used only while those lookup files are as they were
+/// (`Judged::stored`): a save judges only what it changed, and a page reads what the last save judged.
 struct Judgments<K, V> {
     kept: HashMap<K, Arc<V>>,
     /// Oldest first, so the oldest is the first to go.

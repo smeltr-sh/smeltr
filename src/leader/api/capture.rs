@@ -10,7 +10,9 @@ use axum::extract::{Extension, Path as AxPath, Query, State};
 use crate::config_file::{self, NoUnknownKeys};
 use crate::leader::access::{Access, Level};
 use crate::leader::accounts;
+use crate::leader::api::config::{BRANCH_MOVED, NO_GROUP};
 use crate::leader::api::route_list::{Methods, Routes, refusing};
+use crate::leader::api::samples::{ID_CLASHES, SAMPLE_IS_BROKEN};
 use crate::leader::capture::{CaptureRequest, CaptureStatus, Captures, Opened};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::store::Actor;
@@ -18,6 +20,11 @@ use crate::leader::{AppState, blocking};
 
 use crate::leader::api;
 use crate::leader::api::policy::Need;
+
+pub(crate) const STILL_RUNNING: &str =
+    "The capture is still running. Stop it with `POST /api/captures/{session}/stop`.";
+const NOT_HELD: &str = "The leader has no capture with this session ID that you can view. It may have been saved, \
+                        discarded or dropped. Capture or paste the records again.";
 
 pub(crate) fn routes() -> Routes<AppState> {
     Routes::new()
@@ -27,11 +34,18 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "Save a finished capture as a sample on a branch",
                 "Name a work branch in `branch`. Main cannot be edited directly. `capture` is \
                  the capture's session ID. Saving ends the capture session. Read the records \
-                 from the sample afterwards. A capture that is still running, or has no \
-                 records, is refused with 409. `name` is also the sample's ID unless you send \
+                 from the sample afterwards. `name` is also the sample's ID unless you send \
                  `id`. A sample that already has the ID is replaced. `source` names the source \
                  that the records stand for. It is used only when the capture names none.",
-                refusing(&[404, 409], save_capture),
+                refusing! { save_capture,
+                    404 => NOT_HELD,
+                    404 => NO_GROUP,
+                    409 => STILL_RUNNING,
+                    409 => "The capture has no records. Capture or paste some first.",
+                    409 => BRANCH_MOVED,
+                    409 => ID_CLASHES,
+                    409 => SAMPLE_IS_BROKEN,
+                },
             ),
         )
         .route(
@@ -77,7 +91,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  source, set `source` to its ID. To preview the records, send the answer's \
                  `capture.session` as `capture` in the preview. This replaces your account's \
                  capture, even if it is still running.",
-                refusing(&[404], hold_paste),
+                hold_paste,
             ),
         )
         .route(
@@ -94,13 +108,16 @@ pub(crate) fn routes() -> Routes<AppState> {
                      a finished capture that nobody has read for 20 minutes, and every capture 12 \
                      hours after it started. It can drop the oldest captures earlier to make room \
                      for a new one. A dropped capture answers 404.",
-                    refusing(&[404], capture_status),
+                    refusing!(capture_status, 404 => NOT_HELD),
                 )
                 .delete(
                     "Discard a capture and its records",
                     "You cannot undo this. To keep the records, save them with \
                      `POST /api/areas/{area}/samples` first.",
-                    refusing(&[404], discard_capture),
+                    refusing! { discard_capture,
+                        404 => "The leader has no capture with this session ID that you can view. It may have been \
+                            saved, discarded or dropped.",
+                    },
                 ),
         )
         .route(
@@ -115,7 +132,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  `from` is 0, replace the rows you have. Otherwise add the new rows to them. \
                  Match the columns by `name`, because the columns, and which of them have a \
                  `value`, can differ between answers.",
-                refusing(&[404], capture_records),
+                refusing!(capture_records, 404 => NOT_HELD),
             ),
         )
         .route(
@@ -124,7 +141,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "Stop a capture and keep its records",
                 "You can then read the records, save them as a sample or use them in a preview. \
                  A capture that has already ended does not change.",
-                refusing(&[404], stop_capture),
+                refusing!(stop_capture, 404 => NOT_HELD),
             ),
         )
 }

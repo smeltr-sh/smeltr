@@ -743,7 +743,7 @@ fn resolve_object_op(
         unreachable!("`accepts` takes only an object here");
     };
     match op {
-        ObjectOp::Keys | ObjectOp::Entries | ObjectOp::Declared | ObjectOp::Undeclared if !keys.is_empty() => {
+        ObjectOp::Keys | ObjectOp::Declared | ObjectOp::Undeclared if !keys.is_empty() => {
             fail(format!("`{word}` takes one object"))
         }
         ObjectOp::Declared => Ok(Ir::new(
@@ -771,7 +771,19 @@ fn resolve_object_op(
             IrKind::ObjectOp { op, args: vec![ir] },
         )),
         ObjectOp::Entries => {
-            let mut value = if open { DataType::Variant } else { DataType::Null };
+            let op = match keys.iter().map(|k| &k.kind).collect::<Vec<_>>()[..] {
+                [] | [ExprKind::Literal(Value::Bool(false))] => op,
+                [ExprKind::Literal(Value::Bool(true))] => ObjectOp::NestedEntries,
+                _ => return fail(
+                    "`entries` takes one object, then optionally `true` or `false`. A variable is not allowed there."
+                        .to_string(),
+                ),
+            };
+            let mut value = if open || op == ObjectOp::NestedEntries {
+                DataType::Variant
+            } else {
+                DataType::Null
+            };
             for (n, t) in &fields {
                 value = value.unify(t).ok_or_else(|| {
                     CompileError::new(
@@ -803,7 +815,7 @@ fn resolve_object_op(
             }
             Ok(omit_ir(ir, &key_irs, span))
         }
-        ObjectOp::FromEntries | ObjectOp::Get => unreachable!("not called by a name here"),
+        ObjectOp::NestedEntries | ObjectOp::FromEntries | ObjectOp::Get => unreachable!("not called by a name here"),
     }
 }
 

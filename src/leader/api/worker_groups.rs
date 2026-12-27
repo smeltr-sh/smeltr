@@ -18,6 +18,7 @@ use axum::extract::{Extension, Query};
 
 use crate::config_file::{self, FileConfig, FileSet};
 use crate::leader::access::{Access, Level};
+use crate::leader::api::branch::NOT_A_BRANCH_NAME;
 use crate::leader::api::route_list::{Methods, Routes, refusing};
 use crate::leader::store::Actor;
 use crate::leader::{AppState, blocking, git, tree};
@@ -25,7 +26,11 @@ use crate::startup_config::leader_data_dir;
 
 use crate::leader::envelope::{Empty, Envelope, Refusal};
 
-use crate::leader::api::config::{BaseCommit, BranchQuery, Save, UNNAMED_BRANCH, Writing};
+use crate::leader::api::config::{BaseCommit, BranchQuery, NO_GROUP, Save, UNNAMED_BRANCH, Writing};
+
+const BRANCH_MOVED: &str = "The branch moved after you read it. Read the `commit` in `GET /api/worker-groups` again, \
+                            with the same `branch`. Check your change against what is on the branch now. Then send \
+                            that `commit` as `x-smeltr-base-commit`.";
 
 pub(crate) fn routes() -> Routes<AppState> {
     Routes::new()
@@ -39,7 +44,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                      includes only the groups you can view. To save on a branch, list \
                      that branch first, and send its `commit` as the base commit. \
                      `sharedHue` is the map color of the shared area.",
-                    refusing(&[404, 422], list_worker_groups),
+                    refusing!(list_worker_groups, 422 => NOT_A_BRANCH_NAME),
                 )
                 .post(
                     "Create a worker group on a branch",
@@ -47,9 +52,11 @@ pub(crate) fn routes() -> Routes<AppState> {
                      Deploy the branch to start using the group. Create the group \
                      before you save anything in its area. `hue` is the group's map \
                      color, from 0 to 359 degrees. Leave it out to get one of 12 \
-                     default colors, one that no other group has, while any are left. \
-                     An ID that is already taken is refused with 409.",
-                    refusing(&[409], create_worker_group),
+                     default colors, one that no other group has, while any are left.",
+                    refusing! { create_worker_group,
+                        409 => "The branch already has a worker group with this ID. Use another ID.",
+                        409 => BRANCH_MOVED,
+                    },
                 ),
         )
         .route(
@@ -59,7 +66,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                     "Change a worker group's display name on a branch",
                     "Name a work branch in `branch`. Main cannot be edited directly. \
                      The group's ID stays the same.",
-                    refusing(&[404, 409], update_worker_group),
+                    refusing!(update_worker_group, 404 => NO_GROUP, 409 => BRANCH_MOVED),
                 )
                 .delete(
                     "Delete a worker group and its configuration on a branch",
@@ -67,7 +74,13 @@ pub(crate) fn routes() -> Routes<AppState> {
                      Before you deploy the branch, move the group's workers to another \
                      group or shut them down. Workers still in the group stop their \
                      pipelines and wait.",
-                    refusing(&[404, 409, 422], delete_worker_group),
+                    refusing! { delete_worker_group,
+                        404 => NO_GROUP,
+                        409 => BRANCH_MOVED,
+                        422 => "The area `shared` is not a worker group, so it cannot be deleted.",
+                        422 => "The ID or `branch` is not a valid name, or `branch` is missing or is main. Name a work \
+                            branch.",
+                    },
                 ),
         )
         .route(
@@ -77,7 +90,9 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "The change applies at once, without a branch or a deploy. `hue` is \
                  from 0 to 359 degrees. Use `shared` as the ID to change the color of \
                  the shared area.",
-                refusing(&[404], set_group_hue),
+                refusing! { set_group_hue,
+                    404 => "No branch has a worker group with this ID. Look it up in `GET /api/worker-groups`.",
+                },
             ),
         )
 }

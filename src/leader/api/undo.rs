@@ -6,7 +6,7 @@ use axum::Json;
 use axum::extract::Extension;
 
 use crate::config_file;
-use crate::leader::api::config::{Addressed, Reading, Save, Touches, Writing};
+use crate::leader::api::config::{Addressed, BRANCH_MOVED, Reading, Save, Touches, Writing};
 use crate::leader::api::files::{does_not_load, refuse_removing_manifest};
 use crate::leader::api::route_list::{Methods, Routes, refusing};
 use crate::leader::envelope::{Envelope, Refusal};
@@ -23,9 +23,13 @@ pub(crate) fn routes() -> Routes<AppState> {
                  object goes back to how it was when the branch left main, in a new \
                  commit. An object that the branch added is removed. For a sample, a \
                  test, a lookup file or a file that cannot be read, send only `path`, \
-                 its path in the area, such as `samples/example.json`. If nothing \
-                 changed, the answer is 409.",
-            refusing(&[404, 409], undo),
+                 its path in the area, such as `samples/example.json`.",
+            refusing! { undo,
+                404 => "There is no such object on the branch, or on main when the branch left it. Check `section` \
+                    and `id`.",
+                409 => "The branch did not change this, so there is nothing to undo.",
+                409 => BRANCH_MOVED,
+            },
         ),
     )
 }
