@@ -709,7 +709,7 @@ impl KafkaSource {
         crate::retry_failed!(
             self.place_failing.fail_due(e.to_string()),
             name: "placement_failed", target: "sources",
-            "a source could not place the partitions it was assigned, so it does not read them; trying again",
+            "a source could not place every partition it was assigned, and does not read the rest until it can; trying again",
             group = %self.client.routes.group(), topic = %self.topic
         );
     }
@@ -2843,6 +2843,72 @@ mod tests {
             assert_eq!(offsets_of(&read, topic, 0), expected, "{group}");
             assert_eq!(logged, [("placement_failed".to_string(), Some(1))], "{group}");
         }
+    }
+
+    /// A partition with no leader holds up no other partition of its source, commits nothing while it waits, and is read
+    /// once it has one.
+    #[test]
+    fn a_partition_without_a_leader_holds_up_no_other_partition_of_its_source() {
+        let topic = "one-leaderless";
+        for start in [StartPosition::Earliest, StartPosition::Timestamp(RANGE_STOP - 4_000)] {
+            let mock = rdkafka::mocking::MockCluster::new(1).unwrap();
+            mock.create_topic(topic, 2, 1).unwrap();
+            produce_range(&mock, topic, 0);
+            produce_range(&mock, topic, 1);
+            mock.partition_leader(topic, 1, None).unwrap();
+            let config = KafkaSourceConfig {
+                start,
+                ..range_config(&mock, &[topic], "one-leaderless")
+            };
+            let mut source = KafkaSource::new(&config, None, &Default::default()).unwrap();
+            let mut read = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while source.consumer().assignment().unwrap().count() < 1 {
+                assert!(
+                    Instant::now() < deadline,
+                    "the partition with a leader was never placed"
+                );
+                read.extend(crate::fake::poll(&mut source, 10, 1 << 20, Duration::from_millis(100)).unwrap());
+            }
+            let committed = committed_of(&mock, "one-leaderless", topic, 2);
+            assert!(matches!(committed[0].0, Offset::Offset(_)), "{committed:?}");
+            assert_eq!(committed[1].0, Offset::Invalid);
+
+            mock.partition_leader(topic, 1, Some(1)).unwrap();
+            let restored = Instant::now();
+            while source.consumer().assignment().unwrap().count() < 2 {
+                assert!(
+                    restored.elapsed() < Duration::from_secs(60),
+                    "the other was never placed"
+                );
+                read.extend(crate::fake::poll(&mut source, 10, 1 << 20, Duration::from_millis(100)).unwrap());
+            }
+            // The mock answers a lookup by time with the partition's end, whatever the time.
+            if start == StartPosition::Earliest {
+                drain_until_exhausted(&mut [&mut source], &mut read);
+                assert_eq!(offsets_of(&read, topic, 0), vec![0, 1, 2, 3]);
+                assert_eq!(offsets_of(&read, topic, 1), vec![0, 1, 2, 3]);
+            }
+        }
+    }
+
+    /// A source whose only partition has no leader reads it once it has one.
+    #[test]
+    fn a_source_whose_only_partition_has_no_leader_reads_it_once_it_has_one() {
+        let topic = "only-leaderless";
+        let mock = mock_cluster_with_topic(topic);
+        produce_range(&mock, topic, 0);
+        mock.partition_leader(topic, 0, None).unwrap();
+        let mut source = KafkaSource::new(&range_config(&mock, &[topic], topic), None, &Default::default()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while source.place_failing.why().is_none() {
+            assert!(Instant::now() < deadline, "the lookup never failed");
+            source.serve().unwrap();
+        }
+        mock.partition_leader(topic, 0, Some(1)).unwrap();
+        let mut read = Vec::new();
+        drain_until_exhausted(&mut [&mut source], &mut read);
+        assert_eq!(offsets_of(&read, topic, 0), vec![0, 1, 2, 3]);
     }
 
     /// A source whose partition's start cannot be found holds up no other source on its client.
