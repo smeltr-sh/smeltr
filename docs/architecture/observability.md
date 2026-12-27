@@ -211,19 +211,10 @@ What a call site writes:
   library its client uses, and its issues' `began` and `cleared` lines.
 - A line names what it is about, so a line deep in a commit names its source
   and batch.
-
-A failure and what repeats:
-
 - A failure that begins has a line that ends it: the `cleared` or `recovered`
   line carries how long it held, so a reader of the log alone can see the
   outage whole.
-- A failure that lasts is logged at warn when it begins, when its message
-  changes, and again while it lasts, often enough that its warning stands as
-  long as it does.
 - What a loop refuses it reports once with a count.
-- A step that recurs without being a failure, such as a request sent as two
-  halves, is logged at debug when it starts and at intervals while it goes on,
-  and at trace otherwise.
 
 What the leader's API logs:
 
