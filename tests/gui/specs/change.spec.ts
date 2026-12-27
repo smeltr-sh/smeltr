@@ -917,6 +917,27 @@ test('the dock’s count of tests opens the Tests tab', async ({ admin, api, lea
   await expect(admin.getByRole('tab', { name: /^Tests/ })).toHaveAttribute('aria-selected', 'true');
 });
 
+test('a change whose tests could not be run says so beside Approve & deploy', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  await arrangeChange(api, 'untested', 'A new table', [table('colors')]);
+  await admin.route('**/api/branches/untested/test-runs', (route) =>
+    route.fulfill({
+      status: 500,
+      json: { ok: false, errors: [{ message: 'the leader could not read the branch' }] },
+    }),
+  );
+
+  await goto(admin, leader, '#/changes/review/untested');
+  await expect(admin.getByRole('button', { name: 'Approve & deploy' })).toBeVisible();
+  await admin.getByRole('button', { name: 'Tests could not be run' }).click();
+  const tab = admin.getByRole('tab', { name: 'Tests', exact: true });
+  await expect(tab).toHaveAttribute('aria-selected', 'true');
+  await expect(admin.getByText('the leader could not read the branch')).toBeVisible();
+});
+
 test('a review and History name the first three objects a change touches, and a button shows the rest', async ({
   admin,
   api,
