@@ -569,11 +569,12 @@ its unclaimed fields over the unclaimed fields there, a key at a time. A null
 lays nothing. A key nothing names is converted to the type of the field it
 meets. A variant lays down the keys its value has on each record. A spread
 takes an object or a variant, by name or as a literal; a spread of a scalar is
-a compile error. A spread of a literal writes its entries in place, as if they
-stood there. A variant that is no object on a record lays down nothing there.
+a compile error. A spread of a literal is the same as writing its entries there,
+so a null in it clears its field and an object in it replaces. A variant that is
+no object on a record lays down nothing there.
 `Object.assign(p, a)` merges `a` into `p` by that rule, whatever gives `a`: a
 name, a parse or a literal. Into a name it is `p = {...p, ...o} as T`, where `o`
-names what `a` gives and `T` is the type `p` holds, so a closed `p` keeps only
+names what `a` gives and `T` is the type `p` has, so a closed `p` keeps only
 its fields. Into the record it is `$ = {...$, ...o}`. Each source merges in turn.
 Inside an `if`, a loop or a `try` it merges on the records it runs on, and the
 others keep what they had.

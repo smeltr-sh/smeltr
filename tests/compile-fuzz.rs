@@ -1330,8 +1330,9 @@ impl Gen {
             .collect();
         let n = 1 + self.rng.below(3);
         let mut out = Vec::new();
-        // Each new field, with the type it has once the write is done: its value's, which a key the record holds under
-        // its name takes too. Until then a read of one, its own value's included, is of that key: a variant.
+        // Each new field, with the type it has once the write is done, which is its value's. A key that the record
+        // already has under that name is converted to it. Until then a read of one, its own value's included, is of
+        // that key: a variant.
         let mut new = Vec::new();
         for _ in 0..n {
             let (id, ty) = match of.is_empty() || (top && self.rng.chance(3)) {
