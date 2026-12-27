@@ -16,7 +16,7 @@ pub static CATALOG: LazyLock<Vec<Route>> = LazyLock::new(|| {
 
 /// Routes that are not the agent's to call: its person's conversations, except reading the one it works in; what a
 /// person sets for their own agent, which no agent changes; the instructions its system prompt already has; signing
-/// in and out; and the health check.
+/// in and out; the OpenAPI file, which says what its system prompt does; and the health check.
 const LEFT_OUT: &[(&str, &str)] = &[
     ("POST", "/api/agent/conversations"),
     ("GET", "/api/agent/conversations"),
@@ -35,6 +35,7 @@ const LEFT_OUT: &[(&str, &str)] = &[
     ("POST", "/api/auth/session/activity"),
     ("POST", "/api/auth/login"),
     ("PUT", "/api/auth/password"),
+    ("GET", "/api/openapi.json"),
     ("GET", "/api/health"),
 ];
 

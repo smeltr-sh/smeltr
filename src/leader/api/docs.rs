@@ -1,7 +1,11 @@
-//! The user docs this build shipped with (`leader::docs`), for the GUI's docs panel and the AI agent to read. Anyone
-//! may read them, signed in or not.
+//! The user docs this build shipped with (`leader::docs`), for the GUI's docs panel and the AI agent to read, and the
+//! OpenAPI file of its API, for a tool to read. Anyone may read them, signed in or not.
 
-use axum::extract::Query;
+use std::sync::LazyLock;
+
+use axum::extract::{Query, State};
+use axum::http::header;
+use axum::response::{IntoResponse, Response};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -9,7 +13,7 @@ use crate::leader::docs;
 use crate::leader::envelope::{Envelope, Refusal};
 
 use crate::leader::api::gate::Auth;
-use crate::leader::api::route_list::{Methods, Routes, refusing};
+use crate::leader::api::route_list::{Methods, Routes, Shaped, Shapes, Types, refusing};
 
 pub(crate) fn routes() -> Routes<Auth> {
     Routes::new()
@@ -41,6 +45,45 @@ pub(crate) fn routes() -> Routes<Auth> {
                 },
             ),
         )
+        .route(
+            "/api/openapi.json",
+            Methods::new().get(
+                "Download the API as an OpenAPI file",
+                "Use this file with a tool that reads OpenAPI 3.1, such as a client generator. It describes the API of \
+                     the release that the leader runs. `servers` has the leader's address: the first one in \
+                     `SMELTR_PUBLIC_ORIGIN`. If you have not set `SMELTR_PUBLIC_ORIGIN`, check that your tool can \
+                     reach the address in `servers`.",
+                openapi,
+            ),
+        )
+}
+
+const CONTENT_TYPE: &str = "application/json";
+
+/// An OpenAPI document, as JSON.
+struct OpenApi(String);
+
+impl IntoResponse for OpenApi {
+    fn into_response(self) -> Response {
+        ([(header::CONTENT_TYPE, CONTENT_TYPE)], self.0).into_response()
+    }
+}
+
+impl Shaped for OpenApi {
+    fn shape(_types: &mut Types, shapes: &mut Shapes) {
+        shapes.content_type = Some(CONTENT_TYPE);
+    }
+}
+
+/// `GET /api/openapi.json`: the route list as an OpenAPI document, with this leader's version and address.
+async fn openapi(State(auth): State<Auth>) -> OpenApi {
+    // Kept, because it is the same for every caller and too slow to make again for each call to a route that anyone may
+    // call.
+    static DOCUMENT: LazyLock<serde_json::Value> = LazyLock::new(crate::leader::api::openapi);
+    let mut document = DOCUMENT.clone();
+    document["info"]["version"] = crate::version::RELEASE.unwrap_or(crate::version::VERSION).into();
+    document["servers"] = serde_json::json!([{ "url": auth.origin.value }]);
+    OpenApi(document.to_string())
 }
 
 #[derive(Deserialize, JsonSchema)]

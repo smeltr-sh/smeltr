@@ -156,7 +156,8 @@ fn listed_with_auth() -> Routes<gate::Auth> {
     modules.into_iter().fold(Routes::new(), Routes::merge)
 }
 
-/// The listed routes that [`policy::Need::Public`] names: signing in and out, the docs and the health check. Each that
+/// The listed routes that [`policy::Need::Public`] names: signing in and out, the docs, the
+/// OpenAPI file and the health check. Each that
 /// needs a session checks for it itself.
 fn listed_public() -> Routes<gate::Auth> {
     let modules = [

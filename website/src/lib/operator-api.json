@@ -564,6 +564,12 @@
     }
   },
   {
+    "group": "docs",
+    "method": "GET",
+    "path": "/api/openapi.json",
+    "format": "openapi"
+  },
+  {
     "group": "configuration",
     "method": "GET",
     "path": "/api/areas/{area}"

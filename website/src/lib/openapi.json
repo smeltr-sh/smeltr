@@ -2786,6 +2786,31 @@
         },
         "description": "Refused. `errors` says why."
       },
+      "GET_api_openapi.json": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "properties": {
+                "errors": {
+                  "items": {
+                    "$ref": "#/components/schemas/AnswerApiError"
+                  },
+                  "type": "array"
+                },
+                "ok": {
+                  "const": false
+                }
+              },
+              "required": [
+                "ok",
+                "errors"
+              ],
+              "type": "object"
+            }
+          }
+        },
+        "description": "Refused. `errors` says why."
+      },
       "GET_api_preview_schema-standards": {
         "content": {
           "application/json": {
@@ -5865,7 +5890,7 @@
           "application/json": {
             "schema": {
               "properties": {
-                "document": true,
+                "document": {},
                 "errors": {
                   "items": {
                     "$ref": "#/components/schemas/AnswerApiError"
@@ -9014,7 +9039,7 @@
           "type": {
             "type": "string"
           },
-          "value": true
+          "value": {}
         },
         "required": [
           "name",
@@ -9571,7 +9596,7 @@
                   "id": {
                     "type": "string"
                   },
-                  "input": true,
+                  "input": {},
                   "kind": {
                     "const": "call",
                     "type": "string"
@@ -10324,7 +10349,7 @@
       },
       "AnswerDictionary": {
         "properties": {
-          "elasticsearch": true,
+          "elasticsearch": {},
           "fields": {
             "items": {
               "maxItems": 2,
@@ -12731,7 +12756,7 @@
               "null"
             ]
           },
-          "fields": true,
+          "fields": {},
           "group": {
             "type": [
               "string",
@@ -15031,7 +15056,7 @@
             ]
           },
           "values": {
-            "additionalProperties": true,
+            "additionalProperties": {},
             "type": [
               "object",
               "null"
@@ -17081,7 +17106,7 @@
             "type": "array"
           },
           "values": {
-            "items": true,
+            "items": {},
             "type": "array"
           },
           "worker": {
@@ -17263,7 +17288,7 @@
             "type": "string"
           },
           "elasticsearch": {
-            "additionalProperties": true,
+            "additionalProperties": {},
             "type": [
               "object",
               "null"
@@ -21243,7 +21268,7 @@
           "type": {
             "type": "string"
           },
-          "value": true
+          "value": {}
         },
         "required": [
           "name",
@@ -26352,7 +26377,7 @@
             "type": "array"
           },
           "values": {
-            "items": true,
+            "items": {},
             "type": "array"
           },
           "worker": {
@@ -26399,7 +26424,7 @@
             "type": "string"
           },
           "elasticsearch": {
-            "additionalProperties": true,
+            "additionalProperties": {},
             "type": [
               "object",
               "null"
@@ -40564,7 +40589,7 @@
                   },
                   "records": {
                     "items": {
-                      "additionalProperties": true,
+                      "additionalProperties": {},
                       "type": "object"
                     },
                     "type": "array"
@@ -43231,6 +43256,28 @@
         "x-smeltr-query": null
       }
     },
+    "/api/openapi.json": {
+      "get": {
+        "description": "Use this file with a tool that reads OpenAPI 3.1, such as a client generator. It describes the API of the release that the leader runs. `servers` has the leader's address: the first one in `SMELTR_PUBLIC_ORIGIN`. If you have not set `SMELTR_PUBLIC_ORIGIN`, check that your tool can reach the address in `servers`.",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {}
+            },
+            "description": "Done. `errors` holds any warnings."
+          },
+          "default": {
+            "$ref": "#/components/responses/GET_api_openapi.json"
+          }
+        },
+        "security": [],
+        "summary": "Download the API as an OpenAPI file",
+        "x-smeltr-access": "Public",
+        "x-smeltr-body": null,
+        "x-smeltr-query": null
+      }
+    },
     "/api/preview/certificate": {
       "post": {
         "description": "Send the PEM text in `pem`, without a private key. The answer lists the certificates in the same order as the PEM. `names` has the DNS names and IP addresses that the certificate is for. `fingerprint` is the certificate's SHA-256 fingerprint. `notAfterMillis` is when the certificate expires, in milliseconds since 1970. If the PEM has a private key or anything else that is not a certificate, the answer is 422.",
@@ -43537,7 +43584,7 @@
                 "properties": {
                   "filed": {
                     "default": null,
-                    "items": true,
+                    "items": {},
                     "type": [
                       "array",
                       "null"
@@ -43545,7 +43592,7 @@
                   },
                   "records": {
                     "items": {
-                      "additionalProperties": true,
+                      "additionalProperties": {},
                       "type": "object"
                     },
                     "type": "array"
@@ -43696,7 +43743,7 @@
               "application/json": {
                 "schema": {
                   "properties": {
-                    "document": true,
+                    "document": {},
                     "errors": {
                       "items": {
                         "$ref": "#/components/schemas/AnswerApiError"
