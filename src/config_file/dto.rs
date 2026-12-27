@@ -96,8 +96,8 @@ impl TlsDto {
 
 /// The TLS a receiver serves: the certificate it serves to every sender, and whom it admits by theirs. It serves TLS
 /// when it names a certificate. Naming authorities or sender fingerprints, it admits only a sender whose certificate
-/// is one of the fingerprints', or chains to one of the authorities and, when it names sender names, is issued to one
-/// of them (`io::senders`). A receiver trusts no public root, so it has no say over them.
+/// is named by one of the fingerprints or chains to one of the authorities, and, when it names sender names, is
+/// issued to one of them (`io::senders`). A receiver trusts no public root, so it has no say over them.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct ServedTlsDto {
@@ -109,7 +109,7 @@ pub(crate) struct ServedTlsDto {
     /// As RFC 5425 (4.2.1) writes a fingerprint: `sha-256:AB:CD:…`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) sender_fingerprints: Vec<String>,
-    /// Host names a certificate chaining to the authorities must be issued to, `*.` standing for any one label.
+    /// Host names a sender's certificate must be issued to one of, `*.` standing for any one label.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) sender_names: Vec<String>,
 }

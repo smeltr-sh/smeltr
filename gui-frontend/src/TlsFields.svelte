@@ -79,7 +79,7 @@
     field="certificate"
     optional
     warning={serves && value.certificate === undefined
-      ? 'With none, traffic is received unencrypted. Strongly recommended to choose a certificate.'
+      ? 'Without a certificate, traffic is unencrypted. We strongly recommend choosing a certificate.'
       : null}
   >
     {#snippet help()}
@@ -99,8 +99,9 @@
   <Field optional field="trustedAuthorities" label="trusted authorities">
     {#snippet help()}
       {#if serves}
-        Trusted authorities a sender's certificate must chain to. With any, every sender must
-        present a certificate. PEM, one or more certificates.
+        Paste the certificate of an authority to admit the senders whose certificates it issued, or
+        a sender's own certificate to admit that sender. If any are set, every sender must present a
+        certificate. PEM, one or more certificates.
       {:else}
         Trusted authorities the {farEnd}'s certificate may chain to, beside the public roots unless
         trust public roots is off. Needed only when the
@@ -132,10 +133,9 @@
   {@render certificates()}
   <Field optional field="senderFingerprints" label="sender fingerprints">
     {#snippet help()}
-      Senders admitted by their own certificate's fingerprint, whoever issued it, as
-      <code>sha-256:AB:CD:…</code> or <code>sha-1:…</code>. With any, every sender must present a
-      certificate. The certificate's dates are not checked, so a sender stays admitted after its
-      certificate expires until its fingerprint is removed.
+      Add the fingerprint of a sender's own certificate to admit that sender, whoever issued the
+      certificate. If any are set, every sender must present a certificate. Write it as
+      <code>sha-256:AB:CD:…</code> or <code>sha-1:…</code>. An expired certificate is refused.
     {/snippet}
     <TokenListInput
       bind:values={
@@ -146,8 +146,8 @@
   </Field>
   <Field optional field="senderNames" label="sender names">
     {#snippet help()}
-      Of the senders whose certificate chains to the trusted authorities, only those issued to one
-      of these hosts. <code>*.example.com</code> stands for any one host in example.com.
+      Admit only senders whose certificate is issued to one of these hosts.
+      <code>*.example.com</code> stands for any one host in example.com.
     {/snippet}
     <TokenListInput
       bind:values={() => value.senderNames ?? [], (v) => (value.senderNames = listed(v))}

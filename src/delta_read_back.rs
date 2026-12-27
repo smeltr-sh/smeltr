@@ -9,10 +9,12 @@ use delta_kernel::arrow::json::WriterBuilder;
 use delta_kernel::arrow::json::writer::LineDelimited;
 use delta_kernel::engine::arrow_data::EngineDataArrowExt;
 use delta_kernel::engine::sync::SyncEngine;
+use delta_kernel::expressions::ColumnName;
 use delta_kernel::object_store::memory::InMemory;
 use delta_kernel::object_store::path::Path;
 use delta_kernel::object_store::{ObjectStoreExt, PutPayload};
 use delta_kernel::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use delta_kernel::scan::StatsOptions;
 use delta_kernel::scan::state::ScanFile;
 use delta_kernel::{Engine, Snapshot};
 use futures_util::FutureExt;
@@ -26,6 +28,9 @@ pub(crate) struct ReadBack {
     pub(crate) schema: Value,
     /// Each live file's path, and the row count its statistics give.
     pub(crate) files: BTreeMap<String, Option<i64>>,
+    /// Whether it read a checkpoint's typed statistics, where the checkpoint has them. It reads none for a table that
+    /// indexes no column (https://github.com/delta-io/delta-kernel-rs/issues/4630).
+    pub(crate) typed_statistics: bool,
     /// Each row as its columns' JSON.
     pub(crate) rows: Vec<Map<String, Value>>,
 }
@@ -48,10 +53,14 @@ pub(crate) fn read(objects: &BTreeMap<String, Bytes>, root: &str, version: i64) 
         .at_version(version)
         .build(engine.as_ref())
         .map_err(|e| format!("snapshot: {e}"))?;
-    let scan = (snapshot.clone().scan_builder().build()).map_err(|e| format!("scan: {e}"))?;
+    // Asked for JSON statistics alone, it reads none from a checkpoint that has only typed ones.
+    let scan =
+        (snapshot.clone().scan_builder().with_stats(StatsOptions::all()).build()).map_err(|e| format!("scan: {e}"))?;
     let mut files: Vec<ScanFile> = Vec::new();
+    let mut typed_statistics = false;
     for part in scan.scan_metadata(engine.as_ref()).map_err(|e| format!("files: {e}"))? {
         let part = part.map_err(|e| format!("files: {e}"))?;
+        typed_statistics |= (part.scan_files.data()).has_field(&ColumnName::new(["stats_parsed"]));
         files = part
             .visit_scan_files(files, |files, file| files.push(file))
             .map_err(|e| format!("files: {e}"))?;
@@ -71,6 +80,7 @@ pub(crate) fn read(objects: &BTreeMap<String, Bytes>, root: &str, version: i64) 
             // A file's row count is never near the i64 limit, so the cast is exact.
             .map(|f: ScanFile| (f.path, f.stats.map(|s| s.num_records as i64)))
             .collect(),
+        typed_statistics,
         rows,
     })
 }

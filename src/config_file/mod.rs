@@ -84,9 +84,7 @@ pub(crate) use load::{
     RESERVED_KAFKA_PROPS, TLS_KAFKA_PROPS, from_file_config_at, line_breaker_refusal, plain_off_this_host, source_kind,
     web_url,
 };
-pub(crate) use merge::{
-    SectionMerge, Side, is_object_file, is_section_file, merge_section, text_merge_keeps_each_side,
-};
+pub(crate) use merge::{SectionMerge, Side, is_object_file, is_section_file, merge_section};
 pub use moving::{MoveRow, Moving};
 pub(crate) use sample::{MAX_SAMPLE_BYTES, put_path};
 pub use sample::{

@@ -443,6 +443,18 @@ impl Run<'_> {
         }
     }
 
+    /// Waits for the running statement to end, taking none of its pieces. One with more to hand over is stopped.
+    fn keep_statement_waiting(&mut self) {
+        if self.case.piece.wait < PIECE.wait
+            && let Some(running) = &mut self.source.running
+        {
+            let ended = running.ran.recv().expect("a statement ends");
+            let (tell, ran) = mpsc::channel();
+            assert!(tell.send(ended).is_ok(), "its receiver is here");
+            running.ran = ran;
+        }
+    }
+
     fn poll(&mut self, faults: bool) -> usize {
         if faults && self.rng.chance(5) {
             let fault = *self.rng.pick(&FAULTS);
@@ -466,6 +478,9 @@ impl Run<'_> {
         }
         let max_rows = 1 + self.rng.below(self.case.batch as usize * 2 + 2);
         let max_bytes = *self.rng.pick(&[1, 64, usize::MAX]);
+        if faults && self.rng.chance(2) {
+            self.keep_statement_waiting();
+        }
         let known = self.source.from_known;
         let batch = crate::io::next_batch_id();
         let records = self.source.poll_batch(batch, max_rows, max_bytes, timeout).unwrap();

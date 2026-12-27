@@ -181,6 +181,10 @@
           {
             "text": "Sources that read files, such as Amazon S3 and Azure Blob sources: in the first week after the upgrade, check for directories that stop sending files. Smeltr learns these sources' directories again under their new names. Until it has, no issue says that one directory is below normal. Issues about a whole source, and about senders named by other fields, are still raised.",
             "prs": [2089]
+          },
+          {
+            "text": "Receivers that admit senders by fingerprint: the receiver now refuses a sender whose certificate has expired. With `senderNames` set, it also refuses a sender whose certificate is issued to none of those names. Before you upgrade, check those senders' certificates. Renew the expired ones, and replace their fingerprints.",
+            "prs": [2103]
           }
         ]
       },
@@ -487,6 +491,10 @@
           {
             "text": "Iceberg and Delta tables can now show what each column means. If the pipeline that writes a table produces a schema, Smeltr adds the schema's field descriptions to the table as column comments. It does this when it opens the table, if evolve schema is on, which is the default. So tables that you already have get comments after the upgrade too. Smeltr never changes a comment that a column already has.",
             "prs": [2057]
+          },
+          {
+            "text": "A receiver can now admit a sender by the sender's own certificate, such as a self-signed one. Paste the certificate into trusted authorities.",
+            "prs": [2103]
           }
         ]
       },
@@ -603,6 +611,10 @@
           {
             "text": "The list of enrollment codes no longer grows forever. A code that can no longer be used leaves the list once every worker it brought in is removed or forgotten.",
             "prs": [2099]
+          },
+          {
+            "text": "After you rotate the leader's certificate authority, withdraw the enrollment codes that name the old one, in Admin → Workers → Enrollment codes. They enroll no worker, but a rotation no longer withdraws them.",
+            "prs": [2117]
           },
           {
             "text": "The History page now reaches every commit on main that you can view. Each click of Show more adds the next 50. Before, the page stopped at 200.",

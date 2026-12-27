@@ -154,81 +154,6 @@ pub(crate) fn merge_section(
     SectionMerge::Objects { conflicts, merged }
 }
 
-/// Whether `merged`, git's text merge of one section file, keeps what each side did to every object: an object one
-/// side changed is that side's version, and an object both changed holds, in each top-level field, what the side that
-/// changed the field made of it. A line merge can do otherwise and call it clean -- an edit lined up with a copy of
-/// the lines it changed lands in another object -- so a text merge that does not keep this is not taken.
-pub(crate) fn text_merge_keeps_each_side(base: &[u8], main: &[u8], work: &[u8], merged: &[u8]) -> bool {
-    let (Some(base), Some(main), Some(work), Some(merged)) = (
-        objects(Some(base)),
-        objects(Some(main)),
-        objects(Some(work)),
-        objects(Some(merged)),
-    ) else {
-        return false;
-    };
-    let ids: BTreeSet<&str> = [&base, &main, &work]
-        .into_iter()
-        .flat_map(|side| side.iter().map(|o| o.id.as_str()))
-        .collect();
-    let find = |side: &'_ [Object<'_>], id: &str| side.iter().position(|o| o.id == id);
-    let mut taken: HashMap<&str, (Side, usize)> = HashMap::new();
-    for &id in &ids {
-        let (b, m, w) = (find(&base, id), find(&main, id), find(&work, id));
-        let (bv, mv, wv) = (value_at(&base, b), value_at(&main, m), value_at(&work, w));
-        let at = find(&merged, id);
-        let expected = if mv == wv || wv == bv {
-            mv.cloned()
-        } else if mv == bv {
-            wv.cloned()
-        } else {
-            // Both changed it: neither may have removed it, and no field may be one both changed.
-            let (Some(mv), Some(wv)) = (mv, wv) else {
-                return false;
-            };
-            let Some(fields) = fields_merged(bv, mv, wv) else {
-                return false;
-            };
-            Some(fields)
-        };
-        if value_at(&merged, at) != expected.as_ref() {
-            return false;
-        }
-        // Which objects are kept, for the order they must be in.
-        if let (Some(_), Some(i)) = (at, m.or(w)) {
-            taken.insert(id, (if m.is_some() { Side::Main } else { Side::Work }, i));
-        }
-    }
-    if merged.iter().any(|o| !ids.contains(o.id.as_str())) {
-        return false;
-    }
-    merged_order(&ids_of(&base), &ids_of(&main), &ids_of(&work), &taken).as_deref() == Some(&ids_of(&merged)[..])
-}
-
-/// An object both sides changed, merged field by field: each top-level field takes the side that changed it. `None`
-/// when a field was changed by both, differently.
-fn fields_merged(base: Option<&Value>, main: &Value, work: &Value) -> Option<Value> {
-    let (main, work) = (main.as_object()?, work.as_object()?);
-    let empty = serde_json::Map::new();
-    let base = base.and_then(Value::as_object).unwrap_or(&empty);
-    let keys: BTreeSet<&String> = base.keys().chain(main.keys()).chain(work.keys()).collect();
-    let mut merged = serde_json::Map::new();
-    for key in keys {
-        let (b, m, w) = (base.get(key), main.get(key), work.get(key));
-        let kept = if m == w || w == b {
-            m
-        } else if m == b {
-            w
-        } else {
-            return None;
-        };
-        if let Some(v) = kept {
-            merged.insert(key.clone(), v.clone());
-        }
-    }
-    Some(Value::Object(merged))
-}
-
 struct Object<'a> {
     id: String,
     raw: &'a RawValue,
@@ -311,38 +236,6 @@ mod tests {
             Some(work.as_bytes()),
             choice,
         )
-    }
-
-    fn keeps(base: &str, main: &str, work: &str, merged: &str) -> bool {
-        text_merge_keeps_each_side(base.as_bytes(), main.as_bytes(), work.as_bytes(), merged.as_bytes())
-    }
-
-    #[test]
-    fn a_text_merge_of_different_fields_of_one_object_keeps_each_side() {
-        let base = r#"[{"id":"a","x":0,"y":0}]"#;
-        assert!(keeps(
-            base,
-            r#"[{"id":"a","x":1,"y":0}]"#,
-            r#"[{"id":"a","x":0,"y":2}]"#,
-            r#"[{"id":"a","x":1,"y":2}]"#
-        ));
-    }
-
-    #[test]
-    fn a_text_merge_that_moves_an_edit_into_another_object_does_not() {
-        let base = r#"[{"id":"a","v":0}]"#;
-        let main = r#"[{"id":"a","v":1}]"#;
-        let work = r#"[{"id":"a","v":0},{"id":"b","v":0}]"#;
-        assert!(keeps(base, main, work, r#"[{"id":"a","v":1},{"id":"b","v":0}]"#));
-        assert!(!keeps(base, main, work, r#"[{"id":"a","v":0},{"id":"b","v":1}]"#));
-    }
-
-    #[test]
-    fn a_field_both_changed_or_an_object_dropped_is_not_kept() {
-        let base = r#"[{"id":"a","v":0},{"id":"b"}]"#;
-        let (main, work) = (r#"[{"id":"a","v":1},{"id":"b"}]"#, r#"[{"id":"a","v":2},{"id":"b"}]"#);
-        assert!(!keeps(base, main, work, r#"[{"id":"a","v":2},{"id":"b"}]"#));
-        assert!(!keeps(base, base, base, r#"[{"id":"a","v":0}]"#));
     }
 
     fn merged(base: &str, main: &str, work: &str) -> String {

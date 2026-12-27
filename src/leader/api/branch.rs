@@ -582,7 +582,6 @@ async fn list_branches(
 // -- GET /api/branches/{name}/diff -----------------------------------------
 
 #[derive(serde::Deserialize, Default, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct PathQuery {
     /// One file to narrow to. Absent means the whole change.
     path: Option<String>,
@@ -590,7 +589,6 @@ pub struct PathQuery {
 
 /// Two commits and, optionally, one file of what lies between them.
 #[derive(serde::Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct RangeQuery {
     from: String,
     to: String,
@@ -1237,7 +1235,6 @@ fn brought_current(
 // -- GET /api/main/history, POST /api/main/deploy -------------------------
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct HistoryQuery {
     /// How many commits to answer with, of those the caller sees. Fifty unless asked otherwise.
     limit: Option<usize>,

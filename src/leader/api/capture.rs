@@ -576,7 +576,6 @@ fn status_of(captures: &Captures, access: &Access, session: &str) -> Result<Enve
 
 /// The rows a reader of a capture already has: its first `after`, in the order it was last answered.
 #[derive(serde::Deserialize, Default, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct Had {
     #[serde(default)]
     after: usize,

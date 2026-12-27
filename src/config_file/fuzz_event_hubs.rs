@@ -443,8 +443,9 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
     if asked.map(str::to_string) != text(case, "managedIdentityClientId").filter(|_| secret.is_none()) {
         return Err(format!("built the managed identity {asked:?}"));
     }
-    // An Entra token is for the namespace, and a principal's comes from its tenant.
-    if mechanism == "OAUTHBEARER" {
+    // An Entra token is for the namespace, and a principal's comes from its tenant. These checks skip a namespace that
+    // makes no URL, such as `acme:kafka`: Smeltr saves it, but no worker can connect to it.
+    if mechanism == "OAUTHBEARER" && super::load::web_url(&format!("https://{}", k.brokers)).is_some() {
         let host = match k.brokers.rsplit_once(':') {
             Some((h, port)) if !port.ends_with(']') => h,
             _ => k.brokers.as_str(),

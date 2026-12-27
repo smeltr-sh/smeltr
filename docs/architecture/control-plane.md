@@ -326,8 +326,8 @@ so that signal's exporters retry.
 A target that will not load, will not start or will not stop is a
 bounded attempt followed by a retry, and the newest observation always wins --
 ordering is by when this worker looked, never by commit ancestry, so a
-rollback is eligible the moment it is seen. Nothing takes a runtime's place
-until that runtime is confirmed dead.
+rollback is eligible the moment it is seen. A worker starts no runtime until its
+last one is confirmed dead.
 
 It holds while the supervisor, the operating system and the network do. Three
 things are outside it, and each is reported rather than recovered from: a host
@@ -336,13 +336,23 @@ will not confirm dead -- which leaves the worker blocked from deploying, still
 heartbeating, and saying so. In all-in-one the supervisor is a thread of the
 leader, so a runtime hang is recoverable there and a supervisor hang is not.
 
+A blocked worker reports that it runs nothing, so the leader
+[moves its assignments](#when-an-assignment-moves) to other workers of the group
+once the grace period passes. If the runtime continues reading, its records are
+delivered twice. In a group with no other worker, those sources wait until the
+runtime is confirmed dead.
+
+On Linux, a blocked worker refuses new senders to its TCP receivers, as every
+worker does after a failed start. A connection the runtime has already accepted
+stays open until the runtime is gone.
+
 A supervisor that is gone confirmed nothing, so the one thing that must not
 happen anyway is enforced without it: a runtime holds an advisory lock on its
 worker's directory for as long as it lives, and a runtime that cannot take that
 lock refuses to start. The operating system releases it when the holder exits,
 crash included. So an orphan draining alone keeps it, a replacement supervisor's
-first runtime is refused while that lasts, and two readers of one source is the
-state the system has no way to reach rather than one it tries to avoid.
+first runtime is refused while that lasts, and running two runtimes for a single
+worker is prevented entirely rather than merely avoided.
 
 ## Warnings
 

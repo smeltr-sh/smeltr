@@ -76,7 +76,8 @@ struct Shape {
 }
 
 /// The table as last read, or why the record cannot be written to it: `None` until read, and again once a send finds
-/// the table changed. The destination and each of its senders share it.
+/// the table changed or refuses a batch because the record does not fit. The destination and each of its senders share
+/// it.
 type Known = Arc<RwLock<Option<Result<Arc<Shape>, String>>>>;
 
 /// The PostgreSQL table destination. Its senders each hold a connection of their own.
@@ -292,10 +293,10 @@ fn suggested_name(t: &DataType) -> &'static str {
 impl Destination for PostgresTable {
     /// Refuses the rows the table cannot hold, and hands the rest to a sender as one delivery unit.
     fn send(&self, batch: BatchId, rows: &[OwnedRecord]) -> Result<Vec<Rejection>, Unsent> {
-        let shape = match self.shape.read().clone() {
-            None => return Err(Unsent::Waits),
-            Some(shape) => shape,
-        };
+        // The kept refusal is forgotten once it has refused a batch, so a table the admin fixes is written to without a
+        // restart.
+        let unfit = self.shape.write().take_if(|shape| shape.is_err());
+        let shape = unfit.or_else(|| self.shape.read().clone()).ok_or(Unsent::Waits)?;
         let mut refused = Vec::new();
         let mut sent = Vec::new();
         for (i, row) in rows.iter().enumerate() {
@@ -322,9 +323,10 @@ impl Destination for PostgresTable {
         Ok(refused)
     }
 
-    /// Reads the table, the first time and after a send found it changed.
+    /// Reads the table: the first time, after a send found it changed, and before each batch while the record does not
+    /// fit it.
     fn prepare(&self, _records: &[OwnedRecord]) -> Result<(), IoError> {
-        // A table that did not fit is read again, so a table the admin fixes is written to without a restart.
+        // Several batches may wait for one read.
         if matches!(*self.shape.read(), Some(Ok(_))) {
             return Ok(());
         }
