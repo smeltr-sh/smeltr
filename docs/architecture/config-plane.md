@@ -202,12 +202,12 @@ the deploy is removed.
 
 A change behind `main` is brought current by merging `main` into its branch, so
 it is reviewed and deployed against what is running. Git merges the tree of
-files. Within a file it merges lines, so it can put one side's edit into
-another object, step or field. A section file both sides changed is therefore
-merged by object id, so two changes to different objects of one section both
-stand. An object both sides changed differently is the author's choice, and so
-is a pipeline or schema file both sides changed. An object kept from either
-side keeps the bytes it was saved with.
+files. Because it merges lines within a file, it can inadvertently combine
+edits from different objects, steps, or fields. A section file both sides
+changed is therefore merged by object id, so two changes to different objects
+of one section both stand. If an object or a pipeline/schema file is modified
+differently on both sides, the author must choose which version to keep. An
+object kept from either side keeps the bytes it was saved with.
 
 ```mermaid
 flowchart LR
