@@ -388,7 +388,8 @@ impl Spread {
     /// these rows too.
     fn is_like(&self, other: &Spread) -> bool {
         (self.points().iter().zip(&other.points())).all(|(own, other)| {
-            (own.iter()).all(|point| range_of(own, point).abs_diff(range_of(other, point)) <= MOST_IN_RANGE)
+            (own.iter().chain(other))
+                .all(|point| range_of(own, point).abs_diff(range_of(other, point)) <= MOST_IN_RANGE)
         })
     }
 
@@ -1271,9 +1272,11 @@ pub(crate) mod tests {
             assert_eq!(moved(elsewhere).is_like(&moved(0)), like, "{elsewhere}");
             assert_eq!(moved(0).is_like(&moved(elsewhere)), like, "{elsewhere}");
         }
-        let common = |rows| spread_of(&order, &batch(vec![longs(0..rows), longs(vec![7; rows as usize])]));
-        assert!(common(5000).is_like(&common(5000)), "one value has every row");
-        assert!(!common(5000).is_like(&moved(0)) && !moved(0).is_like(&common(5000)));
+        let all = |value| spread_of(&order, &batch(vec![longs(0..5000), longs(vec![value; 5000])]));
+        assert!(all(7).is_like(&all(7)), "one value has every row");
+        for (own, other) in [(all(7), all(8)), (all(7), moved(0)), (all(4999), moved(0))] {
+            assert!(!own.is_like(&other) && !other.is_like(&own));
+        }
     }
 
     #[test]
