@@ -3041,6 +3041,66 @@ fn entries_whose_values_do_not_meet_is_a_compile_error() {
     );
 }
 
+/// `entries(o, true)` lists each value in `o` at any depth that is neither an object nor an array, by its path, whether
+/// the type names its field or not. A null and an empty object or array are left out, and an array's item keeps its
+/// position.
+#[test]
+fn recursive_entries_list_every_nested_value_by_its_path() {
+    let doc = r#"{"o": {"n": 1, "s": {"ip": "10.0.0.1", "none": null, "empty": {}}, "a.b": true,
+        "peers": [{"addr": "x", "k.v": 2.5}, null, {"addr": "y"}, {}, {"addr": null}, {"x": {}}], "grid": [[1, 2], []]}}"#;
+    let listed = json!([
+        {"key": "n", "value": 1},
+        {"key": "s.ip", "value": "10.0.0.1"},
+        {"key": r#"["a.b"]"#, "value": true},
+        {"key": "peers[0].addr", "value": "x"},
+        {"key": r#"peers[0]["k.v"]"#, "value": 2.5},
+        {"key": "peers[2].addr", "value": "y"},
+        {"key": "grid[0][0]", "value": 1},
+        {"key": "grid[0][1]", "value": 2},
+    ]);
+    let closed = r#"{n: i64, s: {ip: str, none: str, empty: {...}}, "a.b": bool,
+        peers: array<{addr: str, "k.v": f64}>, grid: array<array<i64>>}"#;
+    for ty in ["{...}", "{n: i64, s: {ip: str, ...}, ...}", closed] {
+        let plan = ok(vec![
+            code(0, &json(&format!("o: {ty};"))),
+            code(1, "e = o.entries(true);"),
+        ]);
+        let mut found = run(&plan, &[doc])[0]["e"].as_array().unwrap().clone();
+        let mut want = listed.as_array().unwrap().clone();
+        // A type's fields come in its own order.
+        for list in [&mut found, &mut want] {
+            list.sort_by_key(|e| e["key"].to_string());
+        }
+        assert_eq!(found, want, "{ty}");
+    }
+}
+
+/// `recursive` must be a literal, because it decides the type of the values. Without it, `entries` does what it does with
+/// `false`.
+#[test]
+fn recursive_is_true_or_false_as_written() {
+    let plan = ok(vec![code(
+        0,
+        r#"o = {a: {b: 1}}; e = o.entries(false); f = o.entries(); n = {}.entries(true);"#,
+    )]);
+    let row = &run(&plan, &["{}"])[0];
+    assert_eq!(row["e"], json!([{"key": "a", "value": {"b": 1}}]));
+    assert_eq!(row["e"], row["f"]);
+    assert_eq!(row["n"], json!([]));
+    for args in ["flag", "1", "true, true"] {
+        let e = err(vec![code(
+            0,
+            &format!("let flag = true; o = {{a: 1}}; e = o.entries({args});"),
+        )]);
+        assert!(
+            e.contains(
+                "`entries` takes one object, then optionally `true` or `false`. A variable is not allowed there."
+            ),
+            "{args}: {e}"
+        );
+    }
+}
+
 /// `fromEntries(pairs)` is an open object holding each pair, a later key winning, each read by key as a variant.
 #[test]
 fn from_entries_is_an_open_object_of_its_pairs() {
