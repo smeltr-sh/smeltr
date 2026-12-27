@@ -47,8 +47,14 @@ Three consumers read it, for three audiences:
   counter's total and every gauge's current value.
 
 Consumers do not share a read position. Each reads through a **cursor** of
-its own, sees what accumulated since it last committed, and commits only
-once its delivery has landed, so a failed delivery leaves the counts owed.
+its own, and sees what accumulated past it:
+
+- The heartbeat's cursor moves once the leader has answered the heartbeat.
+- A metrics source's cursor moves when a batch takes the counts. If the batch
+  is given up, the cursor moves back by those counts.
+
+Either way, a failed delivery leaves the counts owed.
+
 A scrape reads totals, beside every cursor rather than through one, and
 Prometheus takes the differences itself.
 
@@ -57,7 +63,7 @@ subject from a silent process: only a process that stopped reporting
 leaves a gap, and a subject reports before its first record.
 
 A metrics source remembers the counts each batch carried until the batch
-commits. When a destination [gives a batch up](runtime-stages.md#queues-are-the-memory-budget),
+commits. When a destination [gives a batch up](runtime-stages.md#giving-memory-back),
 a later bucket carries its counts. The cost is that a destination that already
 took the batch, whole or in part, gets those counts twice. A gauge's old value
 is not sent again: each bucket carries the current one.
