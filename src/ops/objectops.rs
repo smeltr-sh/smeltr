@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 
+use crate::core::buffer;
 use crate::core::column::{Column, DataType, Scalar, StrBuilder, VarType};
 use crate::core::ctx::Ctx;
 use crate::core::variant;
@@ -21,8 +22,9 @@ pub enum ObjectOp {
     Keys,
     /// `entries(o)`: each key `keys` gives, with its value, as `{key, value}`.
     Entries,
-    /// `entries(o, true)`: each value in `o` at any depth that is neither an object nor an array, as `{key, value}`: its
-    /// key is its path from `o`, as code reads it, and its value a variant.
+    /// `entries(o, true)`: each value in `o` at any depth that is neither an object nor an array, as `{key, value}`.
+    /// The key is the value's path from `o`, spelled as a name, which is not always how code writes it
+    /// (`content-type`). The value is a variant.
     NestedEntries,
     /// `fromEntries(pairs)`: an open object with no fields, of the pairs' keys and values, a later pair of a key
     /// replacing an earlier one's. A pair with a null key is left out.
@@ -257,8 +259,10 @@ fn each_nested_entry(object: &Column, row: usize) -> Entries<'_> {
     entries
 }
 
-/// Append `value`, which is at `path`, to `entries`. Where it is an object or an array, append each value in it instead.
+/// Append `value`, which is at `path`, to `entries`. Where it is an object or an array, append each value in it
+/// instead.
 fn push_nested<'a>(path: &mut String, value: RowValue<'a>, entries: &mut Entries<'a>) {
+    buffer::check();
     let end = path.len();
     match value.read() {
         Read::Object(members) => {
@@ -275,6 +279,7 @@ fn push_nested<'a>(path: &mut String, value: RowValue<'a>, entries: &mut Entries
                 path.truncate(end);
             }
         }
+        Read::Null => {}
         _ => entries.extend(member_tag(value).map(|tag| (Cow::Owned(path.clone()), tag))),
     }
 }
@@ -303,8 +308,26 @@ fn valid_where(ctx: &mut Ctx, rows: usize, valid: impl Fn(usize) -> bool) -> cra
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::buffer::BufferPool;
+    use crate::core::buffer::{BufferPool, MemoryBudget, Scratch};
     use crate::core::error::ErrorSink;
+
+    /// Listing nested values checks the memory budget as it reads, so an object whose paths take far more than the
+    /// budget is refused before they are all made.
+    #[test]
+    fn nested_entries_are_held_to_the_budget_as_they_are_read() {
+        let mut pool = BufferPool::new();
+        // A 4 KB key over 16,384 numbers: 64 MB of paths from a small object.
+        let numbers = Tag::Array(vec![Some(Tag::I64(1)); 16 << 10]);
+        let object = Some(Tag::Object(vec![(Cow::Owned("k".repeat(4 << 10)), numbers)]));
+        let object = tag::encode_column(&[object], &mut pool);
+        let budget = MemoryBudget::new(4 << 20);
+        let refused = buffer::catch_over_budget(|| {
+            let _scratch = Scratch::begin(&budget);
+            each_nested_entry(&object, 0).len()
+        });
+        assert!(refused.is_err(), "{refused:?}");
+        object.reclaim(&mut pool);
+    }
 
     /// A key named in the step reads the same members as the same key given as a value on every row, and a null
     /// object or a missing key is null.

@@ -3047,7 +3047,7 @@ fn entries_whose_values_do_not_meet_is_a_compile_error() {
 #[test]
 fn recursive_entries_list_every_nested_value_by_its_path() {
     let doc = r#"{"o": {"n": 1, "s": {"ip": "10.0.0.1", "none": null, "empty": {}}, "a.b": true,
-        "peers": [{"addr": "x", "k.v": 2.5}, null, {"addr": "y"}], "grid": [[1, 2], []]}}"#;
+        "peers": [{"addr": "x", "k.v": 2.5}, null, {"addr": "y"}, {}, {"addr": null}, {"x": {}}], "grid": [[1, 2], []]}}"#;
     let listed = json!([
         {"key": "n", "value": 1},
         {"key": "s.ip", "value": "10.0.0.1"},
