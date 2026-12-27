@@ -6029,9 +6029,7 @@ mod tests {
             (maintainer, fit)
         });
         for (mut maintainer, mut fit) in workers {
-            maintainer
-                .set_ranges(&mut fit, &order, Maintenance::Daily, 1 << 30)
-                .unwrap();
+            maintainer.set_ranges(&mut fit, &order, Maintenance::Daily).unwrap();
         }
         committer.advance().unwrap();
         let property = committer.snapshot.metadata.property("smeltr.sortRanges").unwrap();

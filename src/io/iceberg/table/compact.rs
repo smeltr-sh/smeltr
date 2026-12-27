@@ -19,7 +19,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::{Field, Schema as ArrowSchema};
 
 use super::{Fit, IcebergMaintainer, WriteSettings, snapshot_id};
-use crate::core::time::at_millis;
+use crate::core::time::{DateTime, at_millis};
 use crate::io::compact::{self, By, FileOrder, Group, Rewrite, Rewritten, Run};
 use crate::io::files::{CommitError, Retry};
 use crate::io::iceberg::catalog::{CommitFailure, Update};
@@ -93,17 +93,17 @@ impl IcebergMaintainer {
         // The listed files are given back only once every group is rewritten or skipped.
         drop(held);
         self.day = run.day.into_inner();
-        let set = self.set_ranges(fit, maintenance, cluster_bytes);
+        let set = self.set_ranges(fit, maintenance);
         rewritten.and_then(|rewritten| set.map(|()| rewritten))
     }
 
     /// Adds the files that maintenance has read to the table's ranges (`Day::property`). The table is read again right
     /// before, because another worker may have added its new files to the spreads. What one adds between that read and
     /// the commit is lost, because a commit cannot require a property to be unchanged.
-    fn set_ranges(&mut self, fit: &mut Fit, maintenance: Maintenance, cluster_bytes: u64) -> Result<(), String> {
+    fn set_ranges(&mut self, fit: &mut Fit, maintenance: Maintenance) -> Result<(), String> {
         let ranges = |day: &Day, fit: &Fit| {
             let stored = fit.metadata.properties.get(curve::PROPERTY).map(String::as_str);
-            day.property(stored, &fit.order, maintenance == Maintenance::Daily, cluster_bytes)
+            day.property(stored, &fit.order, maintenance == Maintenance::Daily, DateTime::now())
         };
         if ranges(&self.day, fit).is_none() {
             return Ok(());
@@ -1310,7 +1310,7 @@ pub(super) mod tests {
             (maintainer, fit)
         });
         for (mut maintainer, mut fit) in workers {
-            maintainer.set_ranges(&mut fit, Maintenance::Daily, 1 << 30).unwrap();
+            maintainer.set_ranges(&mut fit, Maintenance::Daily).unwrap();
         }
         let fake = fake.lock();
         assert_eq!(

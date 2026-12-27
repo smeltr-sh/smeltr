@@ -170,13 +170,12 @@ flowchart LR
   28 KB for short text. A merge adds up the sketches of the files it reads
   instead of looking at every row again, so its sketches still count rows that
   have been deleted. Each file it writes has a share of the sum.
-- The table property `smeltr.sortRanges` has the table's ranges and up to five
-  spreads of its newest data. New files are added to the newest spread until its
-  data reaches a quarter of the sorted file cluster size. Then another spread
-  starts. When a sixth starts, the oldest is dropped. So the spreads describe
-  about as much data as fills one cluster. When every worker writes at least
-  that quarter in a day, each spread is one worker's new files of one day. The
-  spreads then describe only the last five of those, however much data that is.
+- The table property `smeltr.sortRanges` has the table's ranges and one spread
+  for each of the last five days on which files were added to it. All the files
+  that workers add on one day go into one spread, so workers that write
+  different values do not change the ranges in turn. The cost is that a table
+  that gets little data a day has ranges made from little data. When its values
+  keep changing, it gets new ranges often.
 - The property is up to about 40 KB for each number column and 140 KB for each
   column of short text. Every version checksum file of a Delta table, and every
   metadata file of an Iceberg table, repeats it.

@@ -27,7 +27,7 @@ use super::{
     Added, DeltaMaintainer, Fit, Next, add_action, add_lines, change, clustering_columns, fits, high_water_mark,
     leaves_out_partitions, options, shredding, size_bytes,
 };
-use crate::core::time::{at_millis, now_millis};
+use crate::core::time::{DateTime, at_millis, now_millis};
 use crate::io::IoError;
 use crate::io::compact::{self, By, Group, Inherited, Rewrite, Rewritten, Run};
 use crate::io::delta::checkpoint;
@@ -125,7 +125,7 @@ impl DeltaMaintainer {
         // The live files are given back only once every group is rewritten or skipped.
         drop(held);
         self.day = run.day.into_inner();
-        let set = self.set_ranges(fit, &order, maintenance, cluster_bytes);
+        let set = self.set_ranges(fit, &order, maintenance);
         rewritten.and_then(|rewritten| set.map(|()| rewritten))
     }
 
@@ -135,7 +135,6 @@ impl DeltaMaintainer {
         fit: &mut Fit,
         order: &SortOrder,
         maintenance: Maintenance,
-        cluster_bytes: u64,
     ) -> Result<(), String> {
         let mut added = None;
         let set = change(&self.log, &mut fit.snapshot, "the sort ranges", |table| {
@@ -147,7 +146,7 @@ impl DeltaMaintainer {
                 return Ok(Next::Done(()));
             }
             let daily = maintenance == Maintenance::Daily;
-            added = self.day.property(stored, order, daily, cluster_bytes);
+            added = self.day.property(stored, order, daily, DateTime::now());
             Ok(added.clone().map_or(Next::Done(()), |ranges| {
                 let mut metadata = table.metadata.clone();
                 (metadata.configuration).insert(curve::PROPERTY.into(), ranges);

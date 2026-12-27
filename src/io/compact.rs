@@ -748,7 +748,7 @@ impl<K: Fn(&RecordBatch) -> Result<Option<BooleanArray>, String>> Reading<'_, K>
         let batches = Batches::open(objects, path, size, wanted, self.rows_per_batch, hold)?;
         let uncounted = self.counted.is_some_and(|(day, order)| {
             let footer = Footer::read(batches.footer(), order);
-            day.borrow_mut().count(order, footer, size)
+            day.borrow_mut().count(order, footer)
         });
         Ok(Live {
             batches,
