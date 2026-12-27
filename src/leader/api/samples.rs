@@ -14,7 +14,7 @@ use crate::config_file;
 use crate::leader::api::config::{
     Addressed, BranchQuery, ConfigQuery, Reading, Save, Writing, open_for_read, read_status,
 };
-use crate::leader::api::route_list::{Methods, Routes, refusing};
+use crate::leader::api::route_list::{CONFLICT, INVALID, Methods, NOT_FOUND, Routes, refusing};
 use crate::leader::envelope::{ApiError, Envelope, Refusal};
 use crate::leader::store::Actor;
 use crate::leader::{AppState, blocking, git};
@@ -31,7 +31,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  last saved, in seconds since the Unix epoch. `captured` is when its records \
                  were captured or pasted. If a file cannot be read, the answer is 500. `errors` \
                  then names the file, and the samples from the other files are still listed.",
-                refusing(&[404, 422], list_samples),
+                refusing!(list_samples, 404 => NOT_FOUND, 422 => INVALID),
             ),
         )
         .route(
@@ -44,7 +44,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                      `columns`. A column with a `value` has that value in every row, and \
                      the rows leave it out. A 404 with a commit means that the commit does \
                      not have the sample.",
-                    refusing(&[404, 422], get_sample),
+                    refusing!(get_sample, 404 => NOT_FOUND, 422 => INVALID),
                 )
                 .put(
                     "Create or replace a sample on a branch",
@@ -53,13 +53,13 @@ pub(crate) fn routes() -> Routes<AppState> {
                      them. A sample has from 1 to 1000 records. The ID in the path wins \
                      over the ID in the body. A test of the sample fails when the number \
                      of records changes.",
-                    refusing(&[404, 409], put_sample),
+                    refusing!(put_sample, 404 => NOT_FOUND, 409 => CONFLICT),
                 )
                 .delete(
                     "Delete a sample on a branch",
                     "Name a work branch in `branch`. Main cannot be edited directly. The sample's \
                      tests cannot run without it. Delete them as well, as they will otherwise remain.",
-                    refusing(&[404, 409, 422], delete_sample),
+                    refusing!(delete_sample, 404 => NOT_FOUND, 409 => CONFLICT, 422 => INVALID),
                 ),
         )
 }

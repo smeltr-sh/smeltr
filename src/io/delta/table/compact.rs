@@ -34,7 +34,7 @@ use crate::io::delta::checkpoint;
 use crate::io::delta::log::{Action, Live, Log, Metadata, Protocol, Snapshot, commit_name, each_from, line};
 use crate::io::delta::schema::{StructField, file_field, mapping_mode, reads_changes};
 use crate::io::delta::sort;
-use crate::io::files::{CommitError, DataFile, Partition, Retry};
+use crate::io::files::{CommitError, Retry};
 use crate::io::parquet::FileWriter;
 use crate::io::sort::SortOrder;
 use crate::io::sort::curve::{self, Day};
@@ -245,23 +245,10 @@ impl DeltaMaintainer {
         let options = options(metadata, self.config.compression, None).build();
         let shredding = shredding(&fit.snapshot, &self.log, &options);
         let writer = || FileWriter::of_table(schema.clone(), &options, &[], shredding, ROW_GROUPS);
-        rewrite.write(inputs, writer, |written| {
-            let file = DataFile {
-                path: written.key,
-                partition: Partition {
-                    table: None,
-                    part: 0,
-                    path: Vec::new(),
-                    values: (values.iter())
-                        .map(|(k, v)| (k.clone(), v.clone().unwrap_or_default()))
-                        .collect(),
-                },
-                size_bytes: written.size,
-                record_count: written.rows,
-                metadata: Some(Arc::new(written.metadata)),
-                sketches: Vec::new(),
-                sort_order: written.order.clone(),
-            };
+        rewrite.write(inputs, writer, |mut file| {
+            file.partition.values = (values.iter())
+                .map(|(k, v)| (k.clone(), v.clone().unwrap_or_default()))
+                .collect();
             let mut added = add_action(&self.root, &fit.snapshot, &fit.schema, &file, now_millis(), false)?;
             if file.sort_order.is_some() && clustered {
                 added.action["clusteringProvider"] = json!(sort::CLUSTERING_PROVIDER);
