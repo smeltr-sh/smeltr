@@ -626,6 +626,7 @@
         reviews={reviewState}
         tests={tally}
         {testsLoading}
+        {testsError}
         schemaFindings={schemasLoading ? undefined : schemaFound}
         onopen={openTab}
         behind={loaded.branch.behind}
