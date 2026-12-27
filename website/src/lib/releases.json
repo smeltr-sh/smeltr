@@ -595,6 +595,10 @@
           {
             "text": "The list of enrollment codes no longer grows forever. A code that can no longer be used leaves the list once every worker it brought in is removed or forgotten.",
             "prs": [2099]
+          },
+          {
+            "text": "The History page now reaches every commit on main that you can view. Each click of Show more adds the next 50. Before, the page stopped at 200.",
+            "prs": [2110]
           }
         ]
       }
