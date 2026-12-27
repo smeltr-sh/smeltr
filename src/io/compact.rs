@@ -1074,7 +1074,10 @@ impl Rewrite<'_> {
                     };
                     files.finishing.push(sync::spawn_joined("smeltr-file-finisher", finish));
                 }
-                _ => files.done.push(file.finish()?),
+                _ => {
+                    files.done.push(file.finish()?);
+                    files.held.resize(files.planned)?;
+                }
             }
             Ok(())
         };
@@ -3800,10 +3803,10 @@ mod tests {
         assert!(two < held && held < four, "the merge took its whole need first");
     }
 
-    /// Rewrites files of `rows` rows with `mib` MiB, merged in order when `in_order`, into one file. Every value is new to
-    /// its column's dictionary, so the dictionaries fill the memory. Gives how many row groups the file has, and whether
-    /// memory ended one early.
-    fn rewritten_with(mib: usize, rows: &[usize], in_order: bool) -> (usize, bool) {
+    /// Rewrites files of `rows` rows in `mib` MiB of memory, merged in order when `in_order`, with a target file size of
+    /// `target` bytes. Every value is new to its column's dictionary, so the dictionaries fill the memory. Gives how many
+    /// row groups each new file has, and whether memory ended one early.
+    fn rewritten_with(mib: usize, rows: &[usize], in_order: bool, target: u64) -> (Vec<usize>, bool) {
         let objects = Objects {
             memory: crate::memory_bank::MemoryBank::new(mib << 20).open(0),
             ..objects()
@@ -3838,34 +3841,48 @@ mod tests {
             },
             order: &order,
             in_order,
-            run: &Run::new(TARGET, u64::MAX, Day::default()),
+            run: &Run::new(target, u64::MAX, Day::default()),
             parts_in_flight: 4,
             subject: "lake",
         };
         let options = crate::io::settings::Compression::Snappy.into();
         let writer = || FileWriter::of_table(schema.clone(), &options, &[], None, table::ROW_GROUPS);
-        let rewritten = rewrite.write(all(&inputs), writer, Ok).unwrap();
+        // A merge takes each file as a cluster. A plain rewrite takes all the files as one cluster, whatever the
+        // target.
+        let clusters = inputs.chunks(if in_order { 1 } else { inputs.len() }).map(|files| {
+            let kept = |input| (copy(input), (|_| Ok(None)) as Kept);
+            Ok(files.iter().map(kept).collect())
+        });
+        let rewritten = rewrite.write(clusters, writer, Ok).unwrap();
         assert_eq!(objects.memory.held(), 0);
-        let ended_early = rewritten.ended_early;
-        let written = one(rewritten);
-        assert_eq!(written.record_count, rows.iter().sum::<usize>() as u64);
-        let bytes = bytes_of(&objects, &written.path);
-        let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
-        (reader.metadata().num_row_groups(), ended_early)
+        let written: u64 = rewritten.files.iter().map(|file| file.record_count).sum();
+        assert_eq!(written, rows.iter().sum::<usize>() as u64);
+        let row_groups = |file: &DataFile| {
+            let bytes = bytes_of(&objects, &file.path);
+            let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
+            reader.metadata().num_row_groups()
+        };
+        (rewritten.files.iter().map(row_groups).collect(), rewritten.ended_early)
     }
 
     #[test]
     fn a_merge_whose_dictionaries_fill_its_memory_ends_the_row_group_and_goes_on() {
-        let (row_groups, ended_early) = rewritten_with(88, &[60_000, 60_000], true);
-        assert!(row_groups > 1 && ended_early);
+        let (row_groups, ended_early) = rewritten_with(88, &[60_000, 60_000], true, TARGET);
+        assert!(row_groups[0] > 1 && ended_early);
     }
 
     #[test]
     fn an_input_that_needs_the_new_files_memory_ends_its_row_group() {
-        let (row_groups, ended_early) = rewritten_with(64, &[30_000, 30_000, 30_000, 60_000], false);
-        assert!(row_groups > 1 && ended_early);
+        let (row_groups, ended_early) = rewritten_with(64, &[30_000, 30_000, 30_000, 60_000], false, TARGET);
+        assert!(row_groups[0] > 1 && ended_early);
         // Enough for the last input and the file.
-        assert!(!rewritten_with(256, &[10_000, 20_000], false).1);
+        assert!(!rewritten_with(256, &[10_000, 20_000], false, TARGET).1);
+    }
+
+    #[test]
+    fn a_finished_file_gives_its_memory_back_to_the_next_input() {
+        let (row_groups, _) = rewritten_with(48, &[60_000, 100_000], false, 3 << 20);
+        assert!(row_groups.len() > 1, "{row_groups:?}");
     }
 
     #[test]
