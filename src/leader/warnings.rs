@@ -986,13 +986,12 @@ fn one_line(error: &str) -> String {
 ///
 /// An enrollment code carries its root's fingerprint inside the value an operator pastes, so it cannot be re-pointed to
 /// the incoming one: the only remedy is to spend it before the cutover, or mint another after. Said while the rotation
-/// is open because that is the whole window in which either is possible -- the cutover withdraws these enrollment
-/// codes, and afterward there is nothing left to warn about.
+/// is open because that is the whole window in which either is possible -- after the cutover these enrollment codes
+/// bring nobody in, and the Enrollment codes page says so.
 ///
 /// Only the enrollment codes a cutover is about to strand, which is what [`enrollment_codes::Standing::UntilCutover`]
 /// means and the only state with a remedy. One naming a root already left behind brings nobody in now, and telling an
-/// operator it has until the cutover to spend it would be a window that does not exist; the Enrollment codes page says
-/// that one is replaced, off the same answer.
+/// operator it has until the cutover to spend it would be a window that does not exist.
 pub(crate) fn enrollment_code_names_outgoing_authority(
     codes: &[crate::leader::store::UsableEnrollmentCode],
     presenting: &crate::leader::enrollment_codes::Presenting,
@@ -1011,9 +1010,9 @@ pub(crate) fn enrollment_code_names_outgoing_authority(
                 // The rotation's own start, which the Leader certificate tab already shows against the rotation itself.
                 // Repeating it on every enrollment code it dooms would be one date said many times and acted on once.
                 None,
-                "this enrollment code names the certificate authority this leader is rotating away from, so it is \
-                 withdrawn when the rotation finishes and brings nobody in after that. Spend it before then, or mint \
-                 another once the rotation is over -- minting is refused while one is open."
+                "this enrollment code names the certificate authority this leader is rotating away from, so it \
+                 brings nobody in after the cutover. Spend it before then. You cannot mint another until the rotation \
+                 is over."
                     .to_string(),
             )
         })
@@ -7361,7 +7360,7 @@ mod tests {
         assert_eq!(said[0].subject_id, "ec_outgoing");
         assert_eq!(said[0].subject_kind, SubjectKind::EnrollmentCode);
         assert!(
-            said[0].message.contains("withdrawn when the rotation finishes"),
+            said[0].message.contains("brings nobody in after the cutover"),
             "the operator is not told what becomes of it: {}",
             said[0].message
         );

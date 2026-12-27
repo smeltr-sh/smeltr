@@ -351,13 +351,6 @@ async fn setup_leader(
         move || smeltr::leader::series::keep_own_logs(state.clone())
     });
 
-    // A cutover changes the files and then withdraws the enrollment codes that named the root it retired. A process
-    // that stopped between the two came back to a finished cutover with no rotation left to notice it, so the same
-    // withdrawal runs here -- where it is the whole answer rather than the second half of one.
-    if tls.is_some() {
-        smeltr::leader::enrollment_codes::withdraw_off_authority(&state, &smeltr::leader::store::Actor::system()).await;
-    }
-
     if smeltr::startup_config::worker_enabled() {
         // Its own address unless the operator named another leader -- and the authority has to follow the address,
         // since this leader's own authority says nothing about somebody else's. An address written out that names
