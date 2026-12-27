@@ -1,7 +1,7 @@
 # Review: the control plane
 
-The decision record for the control plane: what was chosen, what each
-choice costs, and the order the rest lands in.
+The decision record for the control plane: what was chosen and what each
+choice costs.
 The design document's [Control plane](architecture/control-plane.md),
 [Config plane](architecture/config-plane.md) and [Security](architecture/security.md)
 state the design; this says why it is that shape and what it gave up. What of it is built is
@@ -247,37 +247,3 @@ leader had moved past is the one case where "the leader's view is what
 workers last said" is false. A per-group "may start from cache" policy
 for an edge site behind a flaky link is the knob, deliberately not added
 until a deployment asks.
-
-## Removed from the control-plane design
-
-- **Auto-balancing, and the reassign endpoint.** Both existed because a
-  hot partition pinned the thread that held it. With transform a pool
-  sized by cores, a hot partition's batches spread across every core
-  whatever reader polled it; the imbalance that remains is between
-  hosts, which is the group protocol's. The endpoint breaks the worker
-  it targets.
-- **The DB-backed version table and its propose→approve→deploy state
-  machine.** Git is the store.
-- **The OPA-style policy engine.** A role's level per area is the only
-  new state.
-- **The separate audit log.** Commits, merges and the deploy log.
-- **The Postgres store.** Until a shared git host exists, a second
-  leader replica has nothing to share.
-
-## What this settles in the runtime
-
-The reader/transform split finishes as **one reader per source and a
-transform pool sized by cores**, not the thread pair PR #31 built.
-Deleting auto-balancing depends on it, and the leader's preview is a
-second consumer of the seam. `thread_limit` means the pool's size and
-nothing else; the reader budget's arithmetic goes with it. The memory
-question was settled separately: flow memory stays implicitly bounded,
-the budget stays a per-record safety net.
-
-## Order
-
-Branches, review and deploy landed, and the GUI is a commit path. Capture
-and preview landed with them. What remains:
-
-1. Roles, then OIDC. Everything else works on a laptop
-   without them.
