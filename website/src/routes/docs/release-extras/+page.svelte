@@ -81,8 +81,8 @@
   <ul>
     <li>
       Rules that ask for FIPS-validated cryptography look for it only in OpenSSL's FIPS provider.
-      The image has no OpenSSL: all of Smeltr's cryptography goes through AWS-LC's FIPS module,
-      built into Smeltr. The SBOM lists it as <code>aws-lc-fips-sys</code>. In NIST's
+      The image has no OpenSSL. Smeltr's TLS uses AWS-LC's FIPS module, built into Smeltr. The SBOM
+      lists it as <code>aws-lc-fips-sys</code>. In NIST's
       <a href="https://csrc.nist.gov/projects/cryptographic-module-validation-program"
         >Cryptographic Module Validation Program</a
       >, look up the validation of the version the SBOM lists. The SBOM also lists
