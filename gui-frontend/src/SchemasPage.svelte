@@ -200,92 +200,94 @@
           {/if}
         </div>
 
-        <table class="readings">
-          <thead>
-            <tr>
-              <th class="name">Name</th>
-              <th class="kind">Fields</th>
-              <th>Description</th>
-              <th class="used">Used by</th>
-            </tr>
-          </thead>
-          <tbody>
-            {#each schemas as s, n (n)}
-              <ValidationItem id={s.id} open={() => (q = '')}>
-                <tr hidden={!shown(s.id)}>
-                  <td class="name">
-                    <Field
-                      required
-                      bare
-                      field="id"
-                      label="id"
-                      error={idProblem(
-                        s.id,
-                        taken.filter((_, i) => i !== n),
-                      )}
-                    >
-                      <input type="text" class="mono" bind:value={s.id} disabled={readOnly} />
-                    </Field>
-                  </td>
-                  <td class="kind">
-                    <button
-                      type="button"
-                      class="opener"
-                      aria-label="{s.id || 'unnamed'} fields"
-                      aria-expanded={opened.has(s.id)}
-                      onclick={() => (opened = toggle(opened, s.id))}
-                      >{opened.has(s.id) ? '▾' : '▸'} {count(s.fields.length, 'field')}</button
-                    >
-                  </td>
-                  <td class="about">
-                    {about(s)}
-                    {@render found(s.id)}
-                  </td>
-                  <td class="used">
-                    {@render usedBy(users.get(s.id))}
-                    {#if !readOnly}
-                      <RowMenu label="More actions for {s.id || 'unnamed'}">
-                        {#if areas.length > 1 && s.id}
+        <div class="table-wrap">
+          <table class="readings">
+            <thead>
+              <tr>
+                <th class="name">Name</th>
+                <th class="kind">Fields</th>
+                <th>Description</th>
+                <th class="used">Used by</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each schemas as s, n (n)}
+                <ValidationItem id={s.id} open={() => (q = '')}>
+                  <tr hidden={!shown(s.id)}>
+                    <td class="name">
+                      <Field
+                        required
+                        bare
+                        field="id"
+                        label="id"
+                        error={idProblem(
+                          s.id,
+                          taken.filter((_, i) => i !== n),
+                        )}
+                      >
+                        <input type="text" class="mono" bind:value={s.id} disabled={readOnly} />
+                      </Field>
+                    </td>
+                    <td class="kind">
+                      <button
+                        type="button"
+                        class="opener"
+                        aria-label="{s.id || 'unnamed'} fields"
+                        aria-expanded={opened.has(s.id)}
+                        onclick={() => (opened = toggle(opened, s.id))}
+                        >{opened.has(s.id) ? '▾' : '▸'} {count(s.fields.length, 'field')}</button
+                      >
+                    </td>
+                    <td class="about whole">
+                      {about(s)}
+                      {@render found(s.id)}
+                    </td>
+                    <td class="used" data-label="Used by">
+                      {@render usedBy(users.get(s.id))}
+                      {#if !readOnly}
+                        <RowMenu label="More actions for {s.id || 'unnamed'}">
+                          {#if areas.length > 1 && s.id}
+                            <button
+                              type="button"
+                              class="pick"
+                              onclick={() => (moving = { part: 'schema', id: s.id })}
+                              >Move to&hellip;</button
+                            >
+                          {/if}
                           <button
                             type="button"
-                            class="pick"
-                            onclick={() => (moving = { part: 'schema', id: s.id })}
-                            >Move to&hellip;</button
+                            class="pick remove"
+                            onclick={() => schemas.splice(n, 1)}>Remove</button
                           >
-                        {/if}
-                        <button
-                          type="button"
-                          class="pick remove"
-                          onclick={() => schemas.splice(n, 1)}>Remove</button
-                        >
-                      </RowMenu>
-                    {/if}
-                  </td>
-                </tr>
-                {#if opened.has(s.id) && shown(s.id)}
-                  {@render detail(s.id, s)}
-                {/if}
-              </ValidationItem>
-            {/each}
-            {#if schemas.length === 0 && matches === null}
-              <tr><td colspan="4" class="dim">No schemas declared here yet.</td></tr>
-            {/if}
-
-            {#if sharedSchemas.length > 0}
-              <tr class="bandrow"
-                ><td class="whole" colspan="4"
-                  >from shared/ &mdash; every worker group may name these</td
-                ></tr
-              >
-              {#each sharedSchemas as s (s.id)}
-                {#if shown(s.id)}
-                  {@render row(s.id, `${count(s.fields.length, 'field')} · shared`, about(s), true)}
-                  {#if opened.has(s.id)}{@render detail(s.id, s, true)}{/if}
-                {/if}
+                        </RowMenu>
+                      {/if}
+                    </td>
+                  </tr>
+                  {#if opened.has(s.id) && shown(s.id)}
+                    {@render detail(s.id, s)}
+                  {/if}
+                </ValidationItem>
               {/each}
-            {/if}
-          </tbody>
-        </table>
+              {#if schemas.length === 0 && matches === null}
+                <tr><td colspan="4" class="dim">No schemas declared here yet.</td></tr>
+              {/if}
+
+              {#if sharedSchemas.length > 0}
+                <tr class="bandrow"
+                  ><td class="whole" colspan="4"
+                    >from shared/ &mdash; every worker group may name these</td
+                  ></tr
+                >
+                {#each sharedSchemas as s (s.id)}
+                  {#if shown(s.id)}
+                    {@render sharedRow(s)}
+                    {#if opened.has(s.id)}{@render detail(s.id, s, true)}{/if}
+                  {/if}
+                {/each}
+              {/if}
+            </tbody>
+          </table>
+        </div>
         {#if matches !== null && matches.size === 0}
           <p class="dim">No schema or field matches “{q.trim()}”.</p>
         {/if}
@@ -316,24 +318,25 @@
   {/if}
 {/if}
 
-{#snippet row(id: string, kind: string, description: string, fromShared = false)}
-  <tr class="fixed" class:fromshared={fromShared}>
+{#snippet sharedRow(s: SchemaDto)}
+  <tr class="fixed fromshared">
     <td class="name">
-      {#if fromShared}<span class="shared-dot" title="from shared/"></span>{/if}<button
+      <span class="shared-dot" title="from shared/"></span><button
         type="button"
         class="opener mono"
-        aria-expanded={opened.has(id)}
-        onclick={() => (opened = toggle(opened, id))}>{opened.has(id) ? '▾' : '▸'} {id}</button
+        aria-expanded={opened.has(s.id)}
+        onclick={() => (opened = toggle(opened, s.id))}
+        >{opened.has(s.id) ? '▾' : '▸'} {s.id}</button
       >
     </td>
-    <td class="kind">{kind}</td>
-    <td class="about">
-      {description}
-      {@render found(id)}
+    <td class="kind">{count(s.fields.length, 'field')} · shared</td>
+    <td class="about whole">
+      {about(s)}
+      {@render found(s.id)}
     </td>
-    <td class="used">
-      {@render usedBy(users.get(id))}
-      {#if fromShared}<EditInShared hash="#/build/schemas" />{/if}
+    <td class="used" data-label="Used by">
+      {@render usedBy(users.get(s.id))}
+      <EditInShared hash="#/build/schemas" />
     </td>
   </tr>
 {/snippet}
@@ -359,7 +362,7 @@
 
 {#snippet detail(id: string, of: SchemaDto, fromShared = false)}
   <tr class="detail" class:fromshared={fromShared}>
-    <td colspan="4">
+    <td class="whole" colspan="4">
       <div class="actions">
         <span class="dim"
           >{#if fromShared}<EditInShared
@@ -387,17 +390,23 @@
 {/snippet}
 
 <style>
-  .name {
-    width: 16rem;
+  /* Only in a wide table: a narrow one folds each row onto several lines (app.css, .table-wrap). */
+  @container (width > 32rem) {
+    .name {
+      width: 16rem;
+    }
+
+    .kind {
+      width: 11rem;
+    }
+
+    .used {
+      width: 14rem;
+    }
   }
 
-  .kind {
-    width: 11rem;
-    font-size: var(--text-note);
-  }
-
+  .kind,
   .used {
-    width: 14rem;
     font-size: var(--text-note);
   }
 

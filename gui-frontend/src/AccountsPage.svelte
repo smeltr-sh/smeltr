@@ -710,7 +710,7 @@
                   <td>
                     <div class="name">{account.displayName}{account.id === me ? ' · you' : ''}</div>
                     <!-- An OIDC account is known by its provider's login, which the
-                   provider may not share. -->
+                         provider may not share. -->
                     {#if account.authSource === 'oidc'}
                       {#if account.providerLogin}<div class="dim mono">
                           {account.providerLogin}
@@ -796,6 +796,7 @@
     background: var(--panel);
   }
 
+  tr.expanded,
   tr.expanded td {
     border-bottom-color: transparent;
   }

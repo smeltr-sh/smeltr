@@ -120,7 +120,7 @@ body {
     display: block;
   }
 
-  :where(table.readings > * > tr) {
+  :where(table.readings > * > tr:not([hidden])) {
     display: flex;
     flex-wrap: wrap;
     align-items: baseline;

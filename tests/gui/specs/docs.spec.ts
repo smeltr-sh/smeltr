@@ -341,22 +341,44 @@ test("a parser's help opens the entry under its format", async ({ admin, api, le
 
 test('a table beside the widest docs can be scrolled or folded to its last column', async ({
   admin,
+  api,
   leader,
 }) => {
+  const ids = ['windows_domain_controllers_security', 'zeek_dns'];
+  await api.put(
+    '/api/areas/shared/schemas?branch=work',
+    ids.map((id) => ({ id, fields: [{ field: 'user', type: 'str' }] })),
+  );
+  for (const id of ids)
+    await api.put(`/api/areas/shared/pipelines/${id}?branch=work`, {
+      id,
+      name: id,
+      steps: [],
+      produces: [id],
+    });
   await admin.setViewportSize({ width: 1100, height: 900 });
   await goto(admin, leader, '#/status/logs');
   await admin.getByRole('button', { name: 'Docs', exact: true }).click();
   await drag(admin, admin.getByRole('separator', { name: 'Resize the docs panel' }), 0, 300);
-  for (const [hash, name] of [
+  for (const [hash, text] of [
     ['#/status/logs', 'leader'],
     ['#/admin/accounts', 'Manage'],
     ['#/admin/accounts/roles', 'Manage'],
+    ['#/build/schemas', 'pipeline windows_domain_controllers_security'],
   ]) {
     await goto(admin, leader, hash);
-    const last = admin.locator('table.readings td:last-child').getByRole('button', { name });
+    const last = admin
+      .locator('table.readings td:last-child')
+      .locator('a, button', { hasText: text });
     const box = (await last.first().boundingBox())!;
     const docs = (await admin.getByRole('complementary', { name: 'Docs' }).boundingBox())!;
     expect(box.x + box.width, hash).toBeLessThanOrEqual(docs.x);
     await last.first().click();
   }
+
+  // A folded table leaves out the rows that a search does.
+  await goto(admin, leader, '#/build/schemas');
+  await admin.getByRole('searchbox', { name: 'Search schemas' }).fill('zeek');
+  await expect(admin.getByRole('button', { name: 'zeek_dns fields' })).toBeVisible();
+  await expect(admin.getByRole('button', { name: /^windows.* fields$/ })).toBeHidden();
 });
