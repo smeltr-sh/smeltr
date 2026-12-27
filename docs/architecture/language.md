@@ -566,9 +566,12 @@ object.
 A spread `...p` lays `p` over what is before it: each leaf over the leaf of
 its name where it holds a value, each object over the object of its name, and
 its unclaimed fields over the unclaimed fields there, a key at a time. A null
-lays nothing. A key nothing names is converted to the type of the field it
-meets. A variant lays down the keys its value has on each record. An object laid
-over a value that is no object replaces it. Over a variant it does so on the
+lays nothing. A key nothing names that is laid over a field is converted to the
+field's type. A value laid over a key nothing names gives a variant, since a
+record where the value is null keeps the key's value. A constant is never null,
+so a literal that `Object.assign` merges gives the field the constant's type. A
+variant lays down the keys its value has on each record. An object laid over a
+value that is no object replaces it. Over a variant it does so on the
 records where the variant is no object, and merges into it on the rest. A value
 of a scalar or array type laid over an object is a compile error. A spread
 takes an object or a variant, by name or as a literal; a spread of a scalar is

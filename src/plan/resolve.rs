@@ -1518,20 +1518,22 @@ pub(crate) fn source_ir(
         Source::Expr(e) => resolve(e, syms, res)?,
         Source::Slot(s) => field_ir(*s, span, syms),
         Source::Unclaimed(s, removed) => unclaimed_ir(*s, removed, span),
-        // `top ?? beneath`, as an author would write it. A key nothing names takes the type of the field it meets, as a
-        // key a parse finds does.
+        // `top ?? beneath`, as an author would write it. A key nothing names that is laid over a field takes the field's
+        // type, as a key a parse finds does.
         Source::Over(top, beneath) => {
-            let (mut laid, mut held) = (source_ir(top, syms, res)?, source_ir(beneath, syms, res)?);
-            match (&**top, &**beneath) {
-                (Source::Member(..), _) if held.ty != DataType::Null => laid = coerce_ir(laid, &held.ty, span)?,
-                (_, Source::Member(..)) if laid.ty != DataType::Null => held = coerce_ir(held, &laid.ty, span)?,
-                _ => {}
+            let (mut laid, held) = (source_ir(top, syms, res)?, source_ir(beneath, syms, res)?);
+            if matches!(**top, Source::Member(..)) && held.ty != DataType::Null {
+                laid = coerce_ir(laid, &held.ty, span)?;
             }
             blend(None, laid, held)?
         }
         Source::Member(value, member) => {
-            // A value of another type is converted to a variant, where it has no member and lays no key.
-            let base = coerce_ir(source_ir(value, syms, res)?, &DataType::Variant, span)?;
+            let base = source_ir(value, syms, res)?;
+            // A value whose type is no object has no member.
+            if !matches!(base.ty, DataType::Variant | DataType::Struct(..)) {
+                return Ok(Ir::new(DataType::Null, span, IrKind::Literal(Value::Null)));
+            }
+            let base = coerce_ir(base, &DataType::Variant, span)?;
             let index = Ir::new(DataType::Str, base.span, IrKind::Literal(Value::Str(member.clone())));
             Ir::new(
                 DataType::Variant,

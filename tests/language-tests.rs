@@ -950,26 +950,44 @@ fn every_object_merges_alike_wherever_the_merge_stands() {
     }
 }
 
-/// A value a literal lays keeps its type where a parse ran before it, since a key nothing names takes the type of the
-/// field it meets.
+/// A merge leaves a field it skips as it is, so a field no code gave a type stays a variant and keeps the record's value.
+/// A constant is there on every record, and gives the field its type.
 #[test]
-fn a_literals_value_keeps_its_type_over_a_key_nothing_names() {
-    for (value, read) in [("length(s)", "n + 1"), ("-1", "n + 3"), ("[2]", "n[0]")] {
+fn a_merge_that_may_skip_an_undeclared_field_leaves_it_a_variant() {
+    let merges = [
+        "Object.assign($, {n: s as i64});",
+        "if (s != null) { Object.assign($, {n: s as i64}); }",
+        "o: {n: i64} = {n: s as i64}; Object.assign($, o);",
+    ];
+    let rows = [r#"{"s": "5", "n": "old"}"#, r#"{"n": "7"}"#, r#"{"n": "old"}"#, "{}"];
+    for merge in merges {
+        let code = format!("s: str; Object.assign($, json(_raw)); {merge}");
+        let kept = [r#"{"n": 5}"#, r#"{"n": "7"}"#, r#"{"n": "old"}"#, "{}"];
         case(
-            &format!("s: str; Object.assign($, json(_raw)); Object.assign($, {{n: {value}}}); $ = {{m: {read}}};"),
-            &[r#"{"s": "a", "n": "old"}"#],
+            &format!("{code} $ = {{n: n}};"),
+            &rows,
+            Rows(&kept.map(|row| (row, None))),
+        );
+        case(&format!("{code} $ = {{m: n + 1}};"), &[], Error(&["`n` is a variant"]));
+        let old = r#""old", which could not convert to i64 in n"#;
+        case(
+            &format!("{code} n: i64 = n; $ = {{m: n + 1}};"),
+            &rows,
+            Rows(&[
+                (r#"{"m": 6}"#, None),
+                (r#"{"m": 8}"#, None),
+                ("{}", Some(old)),
+                ("{}", None),
+            ]),
+        );
+    }
+    for (value, read) in [("1", "n + 1"), ("-1", "n + 3"), ("[2]", "n[0]")] {
+        case(
+            &format!("Object.assign($, json(_raw)); Object.assign($, {{n: {value}}}); $ = {{m: {read}}};"),
+            &[r#"{"n": "old"}"#],
             Rows(&[(r#"{"m": 2}"#, None)]),
         );
     }
-    case(
-        "s: str; Object.assign($, json(_raw)); Object.assign($, {n: s as i64}); $ = {n: n};",
-        &[r#"{"s": "5", "n": "old"}"#, r#"{"n": "7"}"#, r#"{"n": "old"}"#],
-        Rows(&[
-            (r#"{"n": 5}"#, None),
-            (r#"{"n": 7}"#, None),
-            ("{}", Some(r#""old", which could not convert to i64 in n"#)),
-        ]),
-    );
 }
 
 /// `__destination` holds what the code wrote there and nothing else: a key of that name in a record's data does not say
@@ -1079,10 +1097,10 @@ fn an_object_replaces_what_is_no_object() {
             "Object.assign($, {x: {b: 1}});",
             "o = {x: {b: 1}}; Object.assign($, o);",
         ] {
-            let whole = r#"{"x": {"b": 1}, "b": 2}"#;
-            let both = r#"{"x": {"b": 1, "c": 9}, "b": 2}"#;
+            let whole = r#"{"x": {"b": 1}}"#;
+            let both = r#"{"x": {"b": 1, "c": 9}}"#;
             case(
-                &format!("Object.assign($, json(_raw)); {made} {merge} $ = {{x: x, b: x.b + 1}};"),
+                &format!("Object.assign($, json(_raw)); {made} {merge} $ = {{x: x}};"),
                 &[&row(r#"{"c": 9, "b": 4}"#), &row("5"), &row("null")],
                 Rows(&[(if kept { both } else { whole }, None), (whole, None), (whole, None)]),
             );

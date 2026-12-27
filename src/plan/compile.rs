@@ -442,10 +442,12 @@ impl Plan {
 /// (`inline::lexical`), so the record leaves it out. Code cannot spell it.
 const OBJECT_TEMP: &str = "__loc0_#object";
 
-/// Whether `ir` is a value the code writes out: a literal that is not null, or a list of them.
+/// Whether `ir` is a value the code writes out: a literal other than null, a negative number such as `-1`, or a list of
+/// these.
 fn is_constant(ir: &Ir) -> bool {
     match &ir.kind {
         IrKind::Literal(v) => *v != Value::Null,
+        IrKind::Unary { operand, .. } => is_constant(operand),
         IrKind::Array(items) => items.iter().all(is_constant),
         _ => false,
     }
