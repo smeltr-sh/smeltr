@@ -8,6 +8,7 @@ use std::borrow::Cow;
 
 use crate::core::bits;
 use crate::core::column::{Column, DataType, Scalar};
+use crate::core::keys::Keys;
 use crate::core::variant::{self, Encoded, Value};
 use crate::format::record::{Field, Leaf, Object, RecordView};
 
@@ -352,12 +353,14 @@ fn read_object<'r>(
             }
         }
     }
-    if !members.is_empty() {
-        return Read::Object(members);
-    }
-    // An object with no members reads as none, as in the record's JSON; where it holds unclaimed fields instead, those
-    // are its value.
+    read_members(members, own)
+}
+
+/// What an object of `members`, its unclaimed fields `own` among them, reads as. One with no members reads as none, as
+/// in the record's JSON; where `own` is no object, `own` is the value.
+fn read_members<'r>(members: Vec<(Cow<'r, str>, RowValue<'r>)>, own: Option<Encoded<'r>>) -> Read<'r> {
     match own {
+        _ if !members.is_empty() => Read::Object(members),
         Some(v) if !variant::is_object(v) => read_variant(v),
         _ => Read::Null,
     }
@@ -395,7 +398,9 @@ fn read_cell(col: &Column, row: usize) -> Read<'_> {
             )
         }
         DataType::Struct(fields, _) => {
-            let unclaimed = col.unclaimed_fields();
+            let own = (col.unclaimed_fields().and_then(|u| u.variant().ok()))
+                .and_then(|v| v.validity.is_valid(row).then(|| v.get(row)));
+            let claimed: Keys<&str, ()> = fields.iter().map(|(name, _)| (name.as_str(), ())).collect();
             let mut members: Vec<(Cow<'_, str>, RowValue<'_>)> = (fields.iter())
                 .filter_map(|(name, _)| {
                     let value = RowValue::Cell {
@@ -405,21 +410,14 @@ fn read_cell(col: &Column, row: usize) -> Read<'_> {
                     (!value.is_null()).then(|| (Cow::Owned(name.clone()), value))
                 })
                 .collect();
-            if let Some(Value::Object(entries)) = unclaimed
-                .and_then(|u| u.variant().ok())
-                .and_then(|v| v.validity.is_valid(row).then(|| variant::read(v.get(row))))
-            {
+            if let Some(Value::Object(entries)) = own.map(variant::read) {
                 for (key, value) in entries {
-                    if !fields.iter().any(|(name, _)| name == key) && !RowValue::Variant(value).is_null() {
+                    if claimed.find(key).is_none() && !RowValue::Variant(value).is_null() {
                         members.push((Cow::Borrowed(key), RowValue::Variant(value)));
                     }
                 }
             }
-            if members.is_empty() {
-                Read::Null
-            } else {
-                Read::Object(members)
-            }
+            read_members(members, own)
         }
         DataType::Variant => {
             let v = col.variant().expect("a variant column");
@@ -443,11 +441,7 @@ fn read_variant(v: Encoded<'_>) -> Read<'_> {
             let members: Vec<_> = (entries.filter(|(_, v)| !RowValue::Variant(*v).is_null()))
                 .map(|(k, v)| (Cow::Borrowed(k), RowValue::Variant(v)))
                 .collect();
-            if members.is_empty() {
-                Read::Null
-            } else {
-                Read::Object(members)
-            }
+            read_members(members, None)
         }
     }
 }
