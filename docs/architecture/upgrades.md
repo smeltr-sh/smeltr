@@ -6,7 +6,6 @@ A released smeltr starts on whatever an earlier supported release left, and
 carries it forward with no manual step. A worker takes a deployment from any
 leader of its own major release, so besides the leader's own stores the
 configuration and the messages between leader and workers cross builds too.
-
 Every store is checked when its process starts. A damaged one is recovered
 where it can be, and otherwise stops the process.
 
