@@ -727,7 +727,8 @@ pub fn set_worker(id: &str) {
     let _ = WORKER.set(id.to_string());
 }
 
-fn worker() -> Option<&'static str> {
+/// This process's worker id. None until [`set_worker`].
+pub(crate) fn worker() -> Option<&'static str> {
     WORKER.get().map(String::as_str)
 }
 

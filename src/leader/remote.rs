@@ -20,6 +20,7 @@ use std::time::Duration;
 use crate::lookup::store::{self, Pointer};
 
 use super::envelope::Refusal;
+use super::git::GitError;
 use super::pkt_line::{Packet, line as pkt_line};
 use super::secrets::Secret;
 use super::store::{Actor, Store, StoreError, StoredSettings};
@@ -168,7 +169,7 @@ pub fn sync(repo: &Path, roots: &Path, remote: &Remote) -> Result<Option<String>
                 None,
                 "the remote's main appeared while it was being given ours".to_string(),
             )),
-            Err(e) => Err((None, e)),
+            Err(e) => Err((None, e.message)),
         };
     };
     let refused = |e: String| (Some(head.clone()), e);
@@ -334,27 +335,31 @@ fn lookup_pointers(repo: &Path, commit: &str) -> Result<std::collections::HashMa
 
 /// Upload to the host's LFS server every lookup file `commit` names that it lacks, from the leader's store, so a clone
 /// of the host with git-lfs gets every file.
-fn upload_lookup_files(repo: &Path, commit: &str, branch: &str, remote: &Remote) -> Result<(), String> {
-    let pointers: Vec<Pointer> = lookup_pointers(repo, commit)?.into_keys().collect();
+fn upload_lookup_files(repo: &Path, commit: &str, branch: &str, remote: &Remote) -> Result<(), GitError> {
+    let pointers = lookup_pointers(repo, commit).map_err(GitError::failed)?;
+    let pointers: Vec<Pointer> = pointers.into_keys().collect();
     if pointers.is_empty() {
         return Ok(());
     }
-    let endpoint = lfs_endpoint(repo, commit, remote)?;
+    let endpoint = lfs_endpoint(repo, commit, remote).map_err(GitError::failed)?;
+    let reference = format!("refs/heads/{branch}");
     let pointers: Vec<&Pointer> = pointers.iter().collect();
     for batch in pointers.chunks(BATCH_SIZE) {
-        for (oid, actions) in lfs_batch(remote, &endpoint, "upload", &format!("refs/heads/{branch}"), batch)? {
+        for (oid, actions) in lfs_batch(remote, &endpoint, "upload", &reference, batch).map_err(GitError::remote)? {
             // No upload asked for is the server holding the file already.
             let Some(upload) = actions.upload else {
                 continue;
             };
-            let failed = |e: &dyn std::fmt::Display| format!("uploading lookup file sha256 {oid} did not work: {e}");
+            let failed = |e: &dyn std::fmt::Display| {
+                GitError::remote(format!("uploading lookup file sha256 {oid} did not work: {e}"))
+            };
             let size = batch
                 .iter()
                 .find(|p| p.oid == oid)
                 .ok_or_else(|| failed(&"the remote's LFS server asked for a file it was not offered"))?
                 .size;
             let file = std::fs::File::open(store::path_of(repo, &oid))
-                .map_err(|e| failed(&format!("the leader's store does not hold it: {e}")))?;
+                .map_err(|e| GitError::failed(failed(&format!("the leader's store does not hold it: {e}")).message))?;
             check_url(&upload.href, is_plain(&remote.url)).map_err(|e| failed(&e))?;
             let mut request = agent(remote, &upload.href, DOWNLOAD_BUDGET, true)
                 .put(&upload.href)
@@ -650,9 +655,9 @@ struct Advertised {
 }
 
 /// Where `branch` is on the host, or `None` when the host has no such branch.
-pub(crate) fn host_branch(remote: &Remote, branch: &str) -> Result<Option<String>, String> {
-    git::check_branch_name(branch).map_err(|e| e.message)?;
-    let host = advertised(remote, "git-upload-pack")?;
+pub(crate) fn host_branch(remote: &Remote, branch: &str) -> Result<Option<String>, GitError> {
+    git::check_branch_name(branch)?;
+    let host = advertised(remote, "git-upload-pack").map_err(GitError::remote)?;
     Ok(host.refs.get(&format!("refs/heads/{branch}")).cloned())
 }
 
@@ -665,14 +670,16 @@ fn push(
     branch: &str,
     new: Option<&str>,
     lease: Option<&str>,
-) -> Result<git::Pushed, String> {
-    git::check_branch_name(branch).map_err(|e| e.message)?;
+) -> Result<git::Pushed, GitError> {
+    git::check_branch_name(branch)?;
     for commit in new.iter().chain(lease.iter()) {
-        git::check_commit_id(commit).map_err(|e| e.message)?;
+        git::check_commit_id(commit)?;
     }
-    let failed = |why: &dyn std::fmt::Display| format!("pushing {branch} to {} did not work: {why}", remote.url);
+    let failed = |why: &dyn std::fmt::Display| {
+        GitError::remote(format!("pushing {branch} to {} did not work: {why}", remote.url))
+    };
     let reference = format!("refs/heads/{branch}");
-    let host = advertised(remote, "git-receive-pack")?;
+    let host = advertised(remote, "git-receive-pack").map_err(GitError::remote)?;
     let at = host.refs.get(&reference).map(String::as_str);
     if at != lease {
         return Ok(git::Pushed::Refused);
@@ -710,7 +717,7 @@ fn push(
     body.extend_from_slice(b"0000");
     if let Some(new) = new {
         let haves: Vec<&str> = host.refs.values().map(String::as_str).collect();
-        body.extend(git::pack_reaching(repo, &[new], &haves).map_err(|e| e.message)?);
+        body.extend(git::pack_reaching(repo, &[new], &haves)?);
     }
 
     let url = format!("{}/git-receive-pack", remote.url.trim_end_matches('/'));
@@ -1111,12 +1118,12 @@ pub fn push_all(
             Ok(git::Pushed::Refused) => {
                 let failure = match host_branch(remote, branch) {
                     Ok(host_tip) => failed(refused_push(branch), Default::default(), true, host_tip),
-                    Err(e) => not_pushed(e),
+                    Err(e) => not_pushed(e.message),
                 };
                 still.insert(branch.clone(), failure);
             }
-            Err(message) => {
-                still.insert(branch.clone(), not_pushed(message));
+            Err(e) => {
+                still.insert(branch.clone(), not_pushed(e.message));
             }
         }
     }
@@ -1143,13 +1150,13 @@ pub(crate) fn push_branch(
     branch: &str,
     tip: Option<&str>,
     lease: Option<&str>,
-) -> Result<git::Pushed, String> {
+) -> Result<git::Pushed, GitError> {
     if let Some(tip) = tip {
         upload_lookup_files(repo, tip, branch, remote)?;
     }
     let pushed = push(repo, remote, branch, tip, lease)?;
     if pushed == git::Pushed::Done {
-        git::record_host_branch(repo, branch, tip).map_err(|e| e.message)?;
+        git::record_host_branch(repo, branch, tip)?;
     }
     Ok(pushed)
 }
@@ -1190,9 +1197,7 @@ pub fn approve_at(
         git::MAIN_BRANCH,
         Some(&squash.commit),
         Some(&squash.head),
-    )
-    .map_err(Refusal::internal)?
-    {
+    )? {
         git::Pushed::Done => {}
         git::Pushed::Refused => {
             return Err(Refusal::conflict(
@@ -1233,9 +1238,11 @@ mod tests {
     use super::*;
     use crate::format::bytes_text::BytesForm;
     use crate::leader::api::remote::{Overwrite, PutRemoteSettings, get_settings, overwrite, post_sync, put_settings};
+    use crate::leader::envelope::ErrorKind;
     use crate::sync::Mutex;
     use axum::Json;
     use axum::extract::State;
+    use axum::http::StatusCode;
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -2406,6 +2413,7 @@ mod tests {
         }
         let refused = approve(data_dir(&repo), &remote, "al/more", &Actor::system()).unwrap_err();
         assert!(refused.message().contains("main is protected"), "{refused:?}");
+        assert_eq!(refused.status, StatusCode::BAD_GATEWAY, "{refused:?}");
         assert_eq!(git::main_head(&host.repo), head);
         assert_eq!(git::main_head(&repo), head);
         assert_eq!(git::deployed(&repo), head);
@@ -2604,7 +2612,9 @@ mod tests {
         let main = git::main_head(&repo).unwrap();
         let mut remote = host.remote();
         remote.token = Some(Secret::from("wrong".to_string()));
-        let why = push(&repo, &remote, "al/x", Some(&main), None).unwrap_err();
+        let refused = push(&repo, &remote, "al/x", Some(&main), None).unwrap_err();
+        assert_eq!(refused.kind, ErrorKind::Remote);
+        let why = refused.message;
         assert!(
             why.ends_with("401 Unauthorized. Check that the token can push to this repository, and check the URL"),
             "{why}"
@@ -2761,6 +2771,9 @@ mod tests {
             Some(theirs.as_str())
         );
         assert_eq!(git::branch_tip(&host.repo, "al/fix"), Some(theirs.clone()));
+
+        let not_an_id = overwrite_with(&ours, "nothex").await.unwrap_err();
+        assert_eq!(not_an_id.status, StatusCode::UNPROCESSABLE_ENTITY, "{not_an_id}");
 
         assert!(overwrite_with(&ours, &theirs).await.unwrap().succeeded());
         assert_eq!(git::branch_tip(&host.repo, "al/fix"), Some(ours));

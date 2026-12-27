@@ -367,7 +367,6 @@ fn heartbeat_one_thread_with_policy(
     client
         .send(&HeartbeatRequest {
             single_worker: Vec::new(),
-            tables: Vec::new(),
             progress: Vec::new(),
             streams: None,
             streams_window: None,
@@ -481,7 +480,6 @@ fn a_worker_trusting_the_authority_reaches_the_leader_it_signed_for() {
     client
         .send(&HeartbeatRequest {
             single_worker: Vec::new(),
-            tables: Vec::new(),
             progress: Vec::new(),
             streams: None,
             streams_window: None,
@@ -597,7 +595,6 @@ fn heartbeat_client_without_the_authority_rejects_the_leader() {
     let client = HeartbeatClient::new(&base, "some-token", None, true).unwrap();
     let result = client.send(&HeartbeatRequest {
         single_worker: Vec::new(),
-        tables: Vec::new(),
         progress: Vec::new(),
         streams: None,
         streams_window: None,

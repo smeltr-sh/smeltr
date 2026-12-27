@@ -315,14 +315,19 @@ fn unified_between(
 /// somebody else's commit on the branch they share, which is neither a branch against `main` nor a deploy.
 pub fn changed_between(repo_path: &Path, from: &str, to: &str) -> Result<Vec<FileChange>, GitError> {
     let repo = open(repo_path)?;
-    let (old, new) = (resolve(&repo, from)?, resolve(&repo, to)?);
+    let (old, new) = (commit_at(&repo, from)?, commit_at(&repo, to)?);
     files_between(&repo, old, new)
 }
 
-pub fn diff_between(repo_path: &Path, from: &str, to: &str, path: Option<&str>) -> Result<String, GitError> {
+/// [`changed_between`] with the line diff of every file, or of `path` alone. Both are of the same two commits, so a
+/// caller who checks `files` has checked all that `diff` shows, even when `from` or `to` is a branch that moves
+/// meanwhile.
+pub fn diff_between(repo_path: &Path, from: &str, to: &str, path: Option<&str>) -> Result<Diff, GitError> {
     let repo = open(repo_path)?;
-    let (old, new) = (resolve(&repo, from)?, resolve(&repo, to)?);
-    unified_between(&repo, old, new, path)
+    let (old, new) = (commit_at(&repo, from)?, commit_at(&repo, to)?);
+    let files = files_between(&repo, old, new)?;
+    let diff = unified_between(&repo, old, new, path)?;
+    Ok(Diff { files, diff })
 }
 
 /// [`file_patch`] of one change between two trees.
@@ -940,14 +945,24 @@ mod tests {
         let moved = branch_tip(&repo, "work").expect("it moved");
         assert_ne!(read_at, moved);
 
-        let files = changed_between(&repo, &read_at, &moved).unwrap();
+        let Diff { files, diff } = diff_between(&repo, &read_at, &moved, None).unwrap();
+        assert_eq!(files, changed_between(&repo, &read_at, &moved).unwrap());
         assert_eq!(files.len(), 1, "{files:?}");
         assert_eq!(files[0].path, "sources.json");
         assert_eq!(files[0].status, "M");
 
-        let diff = diff_between(&repo, &read_at, &moved, None).unwrap();
         assert!(diff.contains("-[{\"id\":\"one\"}]"), "{diff}");
         assert!(diff.contains("+[{\"id\":\"two\"}]"), "{diff}");
+
+        let tree = open(&repo)
+            .unwrap()
+            .rev_parse_single(format!("{moved}^{{tree}}").as_str())
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            changed_between(&repo, &read_at, &tree).unwrap_err().kind,
+            ErrorKind::NotFound
+        );
 
         // The branch against `main` is a different question, and answers both commits at once.
         let whole = diff_unified(&repo, "work", None).unwrap();

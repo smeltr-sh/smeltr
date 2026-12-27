@@ -883,6 +883,8 @@ mod renewal_tests {
             tls::current_if_agreed(&dir).is_err(),
             "workers were handed the stand-in's root"
         );
+        let refused = crate::leader::enrollment_codes::authority_of(&state.leader).unwrap_err();
+        assert_eq!(refused.status, axum::http::StatusCode::CONFLICT, "{refused}");
     }
 
     /// A start with the encryption key lost serves a temporary certificate. Once the key is regenerated, the leader

@@ -120,9 +120,9 @@ fn a_worker_around_a_metrics_source_ships_real_counters_as_ordinary_json_rows() 
 
     let heartbeat = metrics.peek_delta(smeltr::metrics::SUBSCRIBER_HEARTBEAT);
     assert!(
-        heartbeat
-            .iter()
-            .any(|s| s.key.name == "smeltr_rows_polled_total" && s.key.labels.contains(&("source", "0".to_string()))),
+        heartbeat.iter().any(|s| s.key.name == "smeltr_rows_polled_total"
+            && s.key.labels.contains(&("source", "0".to_string()))
+            && matches!(s.value, smeltr::metrics::MetricValue::Counter(42))),
         "the heartbeat still holds the increment: {heartbeat:?}"
     );
 }

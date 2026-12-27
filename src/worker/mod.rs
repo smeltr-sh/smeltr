@@ -589,7 +589,6 @@ pub(crate) mod tests {
             heartbeat_interval: Duration::from_secs(1),
             worker_id: "w1".to_string(),
             secrets: vec![],
-            incarnation: 1,
         }
     }
 
@@ -659,7 +658,6 @@ pub(crate) mod tests {
                 heartbeat_interval: Duration::from_secs(1),
                 worker_id: "w1".to_string(),
                 secrets: vec![],
-                incarnation: 1,
             },
             inbox,
         )
@@ -729,7 +727,6 @@ pub(crate) mod tests {
                 heartbeat_interval: Duration::from_secs(1),
                 worker_id: "w1".to_string(),
                 secrets: vec![],
-                incarnation: 1,
             },
             inbox,
         )

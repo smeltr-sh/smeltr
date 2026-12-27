@@ -26,8 +26,18 @@ use std::io;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus};
 use std::time::{Duration, Instant};
 
+use crate::sync::Mutex;
+
 /// How often a wait asks whether the child has ended. The runtime's own drain polls at this rate.
 const POLL: Duration = Duration::from_millis(10);
+
+/// The process id of every [`Contained`] there is, in the order they started.
+static CONTAINED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// The process ids of the children this process runs, oldest first. Every child it starts is a [`Contained`].
+pub(crate) fn contained() -> Vec<u32> {
+    CONTAINED.lock().clone()
+}
 
 /// A child process and everything it spawns, ended as one.
 pub struct Contained {
@@ -49,6 +59,7 @@ impl Contained {
             // 0 means a new group led by the child, so the group id is the child's own pid.
             cmd.process_group(0);
             let child = cmd.spawn()?;
+            CONTAINED.lock().push(child.id());
             Ok(Contained { child, reaped: None })
         }
         #[cfg(windows)]
@@ -65,6 +76,7 @@ impl Contained {
                 let _ = child.wait();
                 return Err(failed);
             }
+            CONTAINED.lock().push(child.id());
             Ok(Contained {
                 child,
                 reaped: None,
@@ -74,7 +86,7 @@ impl Contained {
     }
 
     /// This child's process id, which on unix is also its process group's.
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn id(&self) -> u32 {
         self.child.id()
     }
@@ -215,6 +227,7 @@ impl Drop for Contained {
     ///
     /// A child already confirmed reaped is left alone: its id is released and may name somebody else's group.
     fn drop(&mut self) {
+        CONTAINED.lock().retain(|&pid| pid != self.child.id());
         if self.reaped.is_some() {
             return;
         }

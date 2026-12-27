@@ -803,7 +803,8 @@ struct PointsRead {
 }
 
 impl RegistryStore {
-    /// A damaged file is set aside and a fresh one started: what it held comes back with the next heartbeats.
+    /// A damaged file is set aside and a fresh one started. The next heartbeats bring back what workers report now,
+    /// but not the registry's past.
     pub fn open(path: &Path) -> Result<RegistryStore, StoreError> {
         let (mut conn, aside) = super::sqlite_store::open_or_set_aside(path)?;
         if let Some(super::sqlite_store::SetAside { kept, damage }) = aside {
@@ -984,7 +985,7 @@ impl RegistryStore {
     // -- series -----------------------------------------------------------------
 
     /// Add a counter's delta into the fine bucket covering `bucket_ms`. Deltas already: the heartbeat's cursor
-    /// (`heartbeat::peek_for_heartbeat`) subtracts what a subscriber last committed, so two samples landing in one
+    /// (`Metrics::peek_delta`) subtracts what a subscriber last committed, so two samples landing in one
     /// bucket are summed here, not replaced.
     pub fn record_delta(&self, metric: &str, subject_key: &str, bucket_ms: i64, delta: f64) -> Result<(), StoreError> {
         self.record_point(metric, subject_key, bucket_ms, true, delta)

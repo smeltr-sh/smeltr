@@ -157,9 +157,6 @@ enum ToRuntime {
     SenderFields {
         fields: Vec<crate::heartbeat::SenderFields>,
     },
-    /// Every table the leader has given this worker to maintain, as it last sent them. Sent when they change, and to
-    /// a runtime as it starts.
-    Tables { tables: Vec<crate::heartbeat::TableKey> },
     /// Drain and exit. The supervisor kills the process tree if this is not answered in time.
     Stop,
 }
@@ -196,9 +193,6 @@ pub(crate) struct StartSpec {
     pub(crate) worker_id: String,
     /// Only what this commit names. A runtime is not given credentials its own bundle does not quote.
     pub(crate) secrets: Vec<crate::heartbeat::SecretDelivery>,
-    /// Which incarnation this is. Echoed on every frame the child sends, so a message from one the supervisor has
-    /// replaced is recognized and dropped rather than attributed to its successor.
-    pub(crate) incarnation: u64,
 }
 
 /// What a runtime says about itself.
@@ -207,21 +201,15 @@ pub(crate) struct StartSpec {
 enum FromRuntime {
     /// Loaded, compiled, threads running. Not a heartbeat: it is said once, and says the startup
     /// steps completed rather than that the process is alive.
-    Ready { incarnation: u64 },
+    Ready,
     /// It could not start. The supervisor tries the latest target again on a backoff.
-    Failed { incarnation: u64, reason: String },
+    Failed { reason: String },
     /// What is running, as of now.
-    Report {
-        incarnation: u64,
-        report: Box<RuntimeReport>,
-    },
+    Report { report: Box<RuntimeReport> },
     /// A capture session that has ended, for the supervisor to hand to the leader.
-    Captured {
-        incarnation: u64,
-        report: Box<CaptureReport>,
-    },
+    Captured { report: Box<CaptureReport> },
     /// The drain finished and the process is about to exit.
-    Stopped { incarnation: u64 },
+    Stopped,
 }
 
 /// One reader's published facts: what its thread keeps current behind a lock, and what crosses to the supervisor as
@@ -258,8 +246,6 @@ pub(crate) struct RuntimeState {
     /// failed.
     pub(crate) granted: Vec<crate::heartbeat::SourceKey>,
     pub(crate) assignments_applied: u64,
-    /// Every table this deployment writes and may maintain, assigned here or not.
-    pub(crate) tables: Vec<crate::heartbeat::TableKey>,
 }
 
 /// What a deployment gathered since its last report, owed to the leader. A later report's adds to an earlier one's,
@@ -380,16 +366,11 @@ fn send<T: Frame>(out: &mut impl Write, frame: &T) -> std::io::Result<()> {
 /// Sends each capture's next report ([`Captures::reports`](super::capture::session::Captures::reports)). A final
 /// report the pipe takes lets its session go, and one it refuses is offered again on the next tick. A progress report
 /// the pipe refuses is lost with its rows. At shutdown there is no next tick, so a report the pipe refused is lost.
-fn send_captures(
-    out: &mut impl Write,
-    incarnation: u64,
-    captures: &super::capture::session::Captures,
-    worker_id: &str,
-) {
+fn send_captures(out: &mut impl Write, captures: &super::capture::session::Captures, worker_id: &str) {
     for report in captures.reports(worker_id) {
         let (session, last) = (report.session.clone(), report.finished.is_some());
         let report = Box::new(report);
-        match (send(out, &FromRuntime::Captured { incarnation, report }).is_ok(), last) {
+        match (send(out, &FromRuntime::Captured { report }).is_ok(), last) {
             (true, true) => captures.sent(&session),
             (false, true) => captures.unsent(&session),
             _ => {}
@@ -447,8 +428,7 @@ impl Frame for ToRuntime {
             | ToRuntime::Assignments { .. }
             | ToRuntime::Backlogged { .. }
             | ToRuntime::LogLevels { .. }
-            | ToRuntime::SenderFields { .. }
-            | ToRuntime::Tables { .. } => MAX_FRAME,
+            | ToRuntime::SenderFields { .. } => MAX_FRAME,
         }
     }
 }
@@ -514,7 +494,6 @@ pub fn run_runtime_child() -> ! {
         eprintln!("smeltr: the supervisor sent no start message this build can read, so the runtime ends");
         std::process::exit(1);
     };
-    let incarnation = spec.incarnation;
     crate::logs::set_worker(&spec.worker_id);
 
     // Before anything is opened. A supervisor confirms a runtime dead before starting its replacement, but a
@@ -529,7 +508,6 @@ pub fn run_runtime_child() -> ! {
             let _ = send(
                 &mut std::io::stdout().lock(),
                 &FromRuntime::Failed {
-                    incarnation,
                     reason: format!(
                         "a runtime this worker started earlier is still running: it holds {}. It is ending, and \
                          this target is tried again until it has.",
@@ -543,7 +521,6 @@ pub fn run_runtime_child() -> ! {
             let _ = send(
                 &mut std::io::stdout().lock(),
                 &FromRuntime::Failed {
-                    incarnation,
                     reason: format!("{}: {e}", lock_path.display()),
                 },
             );
@@ -610,17 +587,17 @@ pub fn run_runtime_child() -> ! {
     let deployment = match super::supervisor::start_deployment(&spec, &runtime) {
         Ok(d) => d,
         Err(reason) => {
-            let _ = send(&mut out.lock(), &FromRuntime::Failed { incarnation, reason });
+            let _ = send(&mut out.lock(), &FromRuntime::Failed { reason });
             std::process::exit(1);
         }
     };
     crate::io::table::start_maintaining(deployment.maintenance.clone())
-        .expect("start the thread that maintains the tables assigned to this worker");
+        .expect("start the thread that maintains the tables this worker writes");
     // Before Ready: the supervisor hands this runtime captures once it reads Ready, and a capture of a source this
     // deployment reads must find it deployed and be tapped, not opened cold beside it.
     let facts = deployment.facts();
     captures.set_deployed(&facts.subjects);
-    let _ = send(&mut out.lock(), &FromRuntime::Ready { incarnation });
+    let _ = send(&mut out.lock(), &FromRuntime::Ready);
 
     // After `start_deployment`, so a `smeltr logs` source has a ring to read this into: one exists only once a
     // deployed logs source is running, and a supervisor's own offer, recorded separately, cannot stand in for
@@ -644,7 +621,7 @@ pub fn run_runtime_child() -> ! {
             logs: pending.logs,
         };
         let streams = pending.report.gathered.streams.clone();
-        match send_report(&mut locked, incarnation, pending.report, assigned) {
+        match send_report(&mut locked, pending.report, assigned) {
             Ok(()) => owed.committed(registry),
             // A window nothing can carry is dropped rather than kept: the same collection would build the same
             // frame on every interval, and holding it would stop this runtime ever reporting again. Metrics are
@@ -673,7 +650,7 @@ pub fn run_runtime_child() -> ! {
             }
         }
         // Each capture's rows since its last report, on the same pipe and the same interval as everything else here.
-        send_captures(&mut locked, incarnation, captures, &spec.worker_id);
+        send_captures(&mut locked, captures, &spec.worker_id);
         drop(locked);
         std::thread::sleep(REPORT_INTERVAL);
     }
@@ -689,13 +666,13 @@ pub fn run_runtime_child() -> ! {
     // session in the replacement and never the records this one already held.
     captures.end_all("the runtime serving this capture stopped");
     let mut locked = out.lock();
-    send_captures(&mut locked, incarnation, captures, &spec.worker_id);
+    send_captures(&mut locked, captures, &spec.worker_id);
     // One last report, so what the drain committed is not lost with the process that committed it, and as many
     // more as the progress it yielded needs.
     // A report that does not go hands its progress back, so a last report too large for its logs leaves the
     // progress to the reports that carry nothing else.
     let pending = collect_report(&facts, registry, assigned, spec.memory);
-    let _ = send_report(&mut locked, incarnation, pending.report, assigned);
+    let _ = send_report(&mut locked, pending.report, assigned);
     loop {
         let progress = assigned.take_progress(PROGRESS_BYTES_PER_REPORT);
         if progress.is_empty() {
@@ -710,11 +687,11 @@ pub fn run_runtime_child() -> ! {
         };
         // A report that does not go keeps its progress, though a pipe that refused a frame of this size will take
         // nothing more: the supervisor is gone.
-        if send_report(&mut locked, incarnation, report, assigned).is_err() {
+        if send_report(&mut locked, report, assigned).is_err() {
             break;
         }
     }
-    let _ = send(&mut locked, &FromRuntime::Stopped { incarnation });
+    let _ = send(&mut locked, &FromRuntime::Stopped);
     drop(locked);
     crate::logs::stop();
     std::process::exit(0);
@@ -750,7 +727,6 @@ fn obey(frame: ToRuntime, runtime: &Runtime) -> bool {
         ToRuntime::Backlogged { full } => assigned.set_upstream_backlogged(full),
         ToRuntime::LogLevels { levels } => levels.apply(),
         ToRuntime::SenderFields { fields } => sender_fields.set(fields),
-        ToRuntime::Tables { tables } => crate::io::table::assign(tables),
         ToRuntime::Start(_) => {}
     }
     true
@@ -839,7 +815,6 @@ fn assigned_state(assigned: &super::assigned::Assigned) -> RuntimeState {
         // shows, never ahead of it, so no grant is judged failed before it was tried.
         assignments_applied: assigned.applied(),
         granted: assigned.granted(),
-        tables: crate::io::table::listed(),
         ..Default::default()
     }
 }
@@ -847,7 +822,6 @@ fn assigned_state(assigned: &super::assigned::Assigned) -> RuntimeState {
 /// Write `report` to the supervisor. A report that does not go hands its progress back to `held`, for the next.
 fn send_report(
     out: &mut impl Write,
-    incarnation: u64,
     report: RuntimeReport,
     assigned: &super::assigned::Assigned,
 ) -> Result<(), Refused> {
@@ -855,7 +829,6 @@ fn send_report(
     let sent = write_frame(
         out,
         &FromRuntime::Report {
-            incarnation,
             report: Box::new(report),
         },
     );
@@ -867,7 +840,7 @@ fn send_report(
 
 // -- the supervisor's side ---------------------------------------------------
 
-/// A runtime the supervisor owns: one process, one incarnation, killable as a tree.
+/// A runtime the supervisor owns: one process. Killing it also kills that process's children.
 pub struct RuntimeHandle {
     /// Boxed: on Windows a `Contained` alone would make every `Result` that hands a runtime back too large to move.
     process: Box<crate::process::Contained>,
@@ -1007,7 +980,7 @@ impl RuntimeHandle {
             .ok_or_else(|| std::io::Error::other("no stdout"))?;
         let stderr = process.take_stderr();
 
-        let (incarnation, commit) = (spec.incarnation, spec.commit.clone());
+        let commit = spec.commit.clone();
         // The first frame, over the same bounded path as every other: nothing has a deadline of its own yet here,
         // the startup budget begins once this returns, and the supervisor has already stopped what was running.
         let control = Control::over(stdin)?;
@@ -1016,9 +989,7 @@ impl RuntimeHandle {
         // Drained on a thread of its own, so a full pipe can never be what stops this child being controlled.
         let reader = {
             let inbox = inbox.clone();
-            crate::sync::spawn("smeltr-runtime-reader", move || {
-                read_from_runtime(stdout, &inbox, incarnation)
-            })?
+            crate::sync::spawn("smeltr-runtime-reader", move || read_from_runtime(stdout, &inbox))?
         };
         if let Some(stderr) = stderr {
             crate::sync::spawn("smeltr-runtime-stderr", move || {
@@ -1066,12 +1037,6 @@ impl RuntimeHandle {
     pub(crate) fn sender_fields(&mut self, fields: Vec<crate::heartbeat::SenderFields>) -> std::io::Result<()> {
         self.control
             .send_within(ToRuntime::SenderFields { fields }, CONTROL_FRAME_BUDGET)
-    }
-
-    /// Tell this runtime the tables the leader has given this worker to maintain.
-    pub(crate) fn tables(&mut self, tables: Vec<crate::heartbeat::TableKey>) -> std::io::Result<()> {
-        self.control
-            .send_within(ToRuntime::Tables { tables }, CONTROL_FRAME_BUDGET)
     }
 
     /// Hand this runtime what the supervisor recorded and said, to mirror.
@@ -1209,40 +1174,29 @@ impl RuntimeHandle {
     }
 }
 
-fn read_from_runtime(stdout: std::process::ChildStdout, inbox: &Arc<RuntimeInbox>, incarnation: u64) {
-    read_from_runtime_frames(stdout, inbox, incarnation);
+fn read_from_runtime(stdout: std::process::ChildStdout, inbox: &Arc<RuntimeInbox>) {
+    read_from_runtime_frames(stdout, inbox);
     // The pipe closed, which is the process gone however it went.
     inbox.exited.store(true, Ordering::Relaxed);
 }
 
 /// The frames themselves, separated from the pipe they usually arrive on so a test can hand them over directly.
-fn read_from_runtime_frames(from: impl std::io::Read, inbox: &Arc<RuntimeInbox>, incarnation: u64) {
+fn read_from_runtime_frames(from: impl std::io::Read, inbox: &Arc<RuntimeInbox>) {
     for frame in frames::<FromRuntime>(from) {
-        // A frame from an incarnation this supervisor has replaced says nothing about the one running now.
-        let from = match &frame {
-            FromRuntime::Ready { incarnation } => *incarnation,
-            FromRuntime::Failed { incarnation, .. } => *incarnation,
-            FromRuntime::Report { incarnation, .. } => *incarnation,
-            FromRuntime::Captured { incarnation, .. } => *incarnation,
-            FromRuntime::Stopped { incarnation } => *incarnation,
-        };
-        if from != incarnation {
-            continue;
-        }
         match frame {
-            FromRuntime::Ready { .. } => inbox.ready.store(true, Ordering::Relaxed),
-            FromRuntime::Failed { reason, .. } => *inbox.failed.lock() = Some(reason),
-            FromRuntime::Report { report, .. } => {
+            FromRuntime::Ready => inbox.ready.store(true, Ordering::Relaxed),
+            FromRuntime::Failed { reason } => *inbox.failed.lock() = Some(reason),
+            FromRuntime::Report { report } => {
                 let mut held = inbox.report.lock();
                 match held.take() {
                     Some(previous) => *held = Some(previous.followed_by(*report)),
                     None => *held = Some(*report),
                 }
             }
-            FromRuntime::Captured { report, .. } => inbox.captured.lock().push(*report),
+            FromRuntime::Captured { report } => inbox.captured.lock().push(*report),
             // Said here, where it can still reach the leader: the runtime sends nothing after this.
-            FromRuntime::Stopped { .. } => {
-                tracing::info!(name: "stopped", target: "processes", incarnation, "the runtime stopped");
+            FromRuntime::Stopped => {
+                tracing::info!(name: "stopped", target: "processes", "the runtime stopped");
                 inbox.exited.store(true, Ordering::Relaxed)
             }
         }
@@ -1257,18 +1211,18 @@ mod tests {
     #[test]
     fn a_frame_round_trips_through_the_wire() {
         let mut buffer = Vec::new();
-        send(&mut buffer, &FromRuntime::Ready { incarnation: 7 }).expect("a frame is written");
+        send(&mut buffer, &FromRuntime::Ready).expect("a frame is written");
         let read: Vec<FromRuntime> = frames(buffer.as_slice()).collect();
-        assert!(matches!(read.as_slice(), [FromRuntime::Ready { incarnation: 7 }]));
+        assert!(matches!(read.as_slice(), [FromRuntime::Ready]));
     }
 
     /// A line that is not a frame this build knows is skipped rather than ending the stream: a child and a
     /// supervisor of different versions still talk about what they share.
     #[test]
     fn an_unreadable_line_does_not_end_the_stream() {
-        let wire = b"{\"kind\":\"nonsense\"}\nnot json at all\n{\"kind\":\"stopped\",\"incarnation\":3}\n";
+        let wire = b"{\"kind\":\"nonsense\"}\nnot json at all\n{\"kind\":\"stopped\"}\n";
         let read: Vec<FromRuntime> = frames(wire.as_slice()).collect();
-        assert!(matches!(read.as_slice(), [FromRuntime::Stopped { incarnation: 3 }]));
+        assert!(matches!(read.as_slice(), [FromRuntime::Stopped]));
     }
 
     fn spec() -> StartSpec {
@@ -1283,7 +1237,6 @@ mod tests {
             heartbeat_interval: Duration::from_secs(1),
             worker_id: "w1".to_string(),
             secrets: vec![],
-            incarnation: 1,
         }
     }
 
@@ -1319,7 +1272,7 @@ mod tests {
         cmd.arg("-c").arg("read -r _; exec 0<&-; while true; do sleep 1; done");
         let mut handle = RuntimeHandle::start_as(cmd, spec(), &inbox).expect("a runtime stands up");
         crate::wait::wait_for("the runtime to close its pipe", Duration::from_secs(30), || {
-            handle.tables(Vec::new()).is_err().then_some(())
+            handle.sender_fields(Vec::new()).is_err().then_some(())
         })
         .expect("the runtime closes its pipe");
 
@@ -1406,7 +1359,6 @@ mod tests {
         const WRITTEN: usize = 300;
         let inbox = Arc::new(RuntimeInbox::default());
         let frame = serde_json::to_string(&FromRuntime::Captured {
-            incarnation: 1,
             report: Box::new(crate::heartbeat::CaptureReport {
                 session: "s1".to_string(),
                 worker_id: "w1".to_string(),
@@ -1465,27 +1417,15 @@ mod tests {
         );
     }
 
-    /// A runtime the supervisor has replaced says nothing about the one running now, so what it says is dropped
-    /// rather than credited to its successor.
     #[test]
-    fn a_frame_from_a_replaced_incarnation_is_ignored() {
-        let inbox = Arc::new(RuntimeInbox::default());
-        let wire = concat!(
-            "{\"kind\":\"ready\",\"incarnation\":1}\n",
-            "{\"kind\":\"stopped\",\"incarnation\":1}\n",
-        );
-        // This supervisor is on its second runtime; both frames above belong to the first.
-        read_from_runtime_frames(wire.as_bytes(), &inbox, 2);
-        assert!(
-            !inbox.ready.load(Ordering::Relaxed),
-            "a replaced runtime reported ready"
-        );
+    fn a_runtime_that_says_it_is_ready_and_then_stopped_is_both() {
+        let inbox = RuntimeInbox::default().into();
+        read_from_runtime_frames("{\"kind\":\"ready\"}\n".as_bytes(), &inbox);
+        assert!(inbox.ready.load(Ordering::Relaxed));
+        assert!(!inbox.exited.load(Ordering::Relaxed));
 
-        read_from_runtime_frames(wire.as_bytes(), &inbox, 1);
-        assert!(
-            inbox.ready.load(Ordering::Relaxed),
-            "the running runtime's own frame was dropped"
-        );
+        read_from_runtime_frames("{\"kind\":\"stopped\"}\n".as_bytes(), &inbox);
+        assert!(inbox.exited.load(Ordering::Relaxed));
     }
 
     fn counter(metric: &str, value: u64) -> MetricSampleDto {
@@ -1577,13 +1517,7 @@ mod tests {
     #[test]
     fn a_frame_past_the_limit_is_refused_rather_than_written() {
         let huge = "x".repeat(MAX_FRAME);
-        let refused = send(
-            &mut Vec::new(),
-            &FromRuntime::Failed {
-                incarnation: 1,
-                reason: huge,
-            },
-        );
+        let refused = send(&mut Vec::new(), &FromRuntime::Failed { reason: huge });
         assert!(refused.is_err(), "a frame past the limit was written anyway");
     }
 
@@ -1633,7 +1567,6 @@ mod tests {
         send(
             &mut written,
             &FromRuntime::Captured {
-                incarnation: 1,
                 report: Box::new(report),
             },
         )
@@ -1837,7 +1770,7 @@ mod tests {
             },
             &runtime
         ));
-        let mirrored = registry.take_mirrored_delta(&mut Default::default());
+        let mirrored = registry.snapshot_mirrored();
         assert_eq!(mirrored.len(), 1, "{mirrored:?}");
         assert_eq!(mirrored[0].key.name, "smeltr_logs_dropped_total");
         assert!(

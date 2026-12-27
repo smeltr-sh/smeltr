@@ -986,7 +986,11 @@
       asSample,
       test,
     });
-    return { ...res, errors: res.errors.map(held.restore) };
+    return {
+      ...res,
+      errors: res.errors.map(held.restore),
+      warnings: res.warnings?.map(held.restore),
+    };
   }
 
   /** Previews of the record before a step, by the steps ahead of it and the sample: a step's own edits, which leave
