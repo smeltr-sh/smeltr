@@ -21,8 +21,7 @@
 
   // Only a deployer somewhere may deploy a commit; the leader judges which areas it changes.
   const deploys = holdsSomewhere('deployer');
-  const START_LIMIT = 50;
-  const MORE_LIMIT = 200;
+  const PAGE = 50;
 
   let commits = $state<CommitDto[]>([]);
   let deployed = $state<string | null>(null);
@@ -34,7 +33,8 @@
     const at = commits.findIndex((c) => c.commit === deployed);
     return at === -1 ? commits.length : at;
   });
-  let limit = $state(START_LIMIT);
+  /** Where the commits older than those listed begin, while there are any. */
+  let nextBefore = $state<string>();
   let loading = $state(true);
   let loadFailed = $state(false);
 
@@ -44,16 +44,19 @@
   /** The commits whose every changed file somebody asked to see, not the first three. */
   const allFiles = new SvelteSet<string>();
 
-  let canShowMore = $derived(commits.length >= limit && limit < MORE_LIMIT);
-
-  async function load() {
+  async function load(before?: string) {
     loading = true;
     loadFailed = false;
     try {
-      const res = await history(limit);
-      commits = res.commits;
-      deployed = res.deployed ?? null;
-      held = res.held ?? null;
+      const res = await history(PAGE, before);
+      commits.push(...res.commits);
+      nextBefore = res.nextBefore;
+      // Every page lists `main` as it was when the first was read. A commit deployed since is not in that list, so
+      // the deployed commit is taken from the first page only.
+      if (!before) {
+        deployed = res.deployed ?? null;
+        held = res.held ?? null;
+      }
     } catch (e) {
       loadFailed = true;
       reported(e);
@@ -62,11 +65,6 @@
     }
   }
   load();
-
-  function showMore() {
-    limit = MORE_LIMIT;
-    load();
-  }
 
   async function rollback(commit: string, release = false) {
     const ok = await ask(
@@ -126,9 +124,9 @@
     </div>
   {/if}
 
-  {#if loading}
+  {#if loading && !commits.length}
     <p class="dim">Loading&hellip;</p>
-  {:else if loadFailed}
+  {:else if loadFailed && !commits.length}
     <!-- The error bar says why. -->
   {:else}
     <div class="card">
@@ -201,10 +199,12 @@
           {/each}
         </tbody>
       </table>
-      {#if canShowMore}
+      {#if nextBefore}
         <div class="row">
-          <Button class="compact" onclick={showMore} disabled={rollingBack !== null ? BUSY : ''}
-            >Show more</Button
+          <Button
+            class="compact"
+            onclick={() => load(nextBefore)}
+            disabled={loading || rollingBack !== null ? BUSY : ''}>Show more</Button
           >
         </div>
       {/if}
