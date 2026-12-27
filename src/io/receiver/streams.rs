@@ -740,7 +740,7 @@ mod tests {
             authorities: None,
             trust_public: true,
             side: crate::io::trust::Side::Server,
-            senders: Default::default(),
+            peers: Default::default(),
         };
         let tls = server_tls(&serving, &secrets).unwrap();
         assert!(tls.alpn_protocols.is_empty(), "a stream offers no application protocol");

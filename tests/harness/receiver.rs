@@ -111,25 +111,25 @@ impl Pki {
     /// What a receiver under `tls` names its senders by. Pinned, the trusted sender by SHA-1 and the receiver's own
     /// certificate, which no sender presents, by SHA-256; named, a host in a domain no sender is issued to and the
     /// trusted sender's host; misnamed, only hosts no sender is issued to.
-    pub fn senders(&self, tls: Tls) -> smeltr::io::settings::Senders {
-        use smeltr::io::senders::{Fingerprint, Hash};
+    pub fn peers(&self, tls: Tls) -> smeltr::io::settings::Peers {
+        use smeltr::io::peers::{Fingerprint, Hash};
 
         let der = |issued: &Issued| certs::certificates(&issued.certificate).remove(0);
         match tls {
-            Tls::Pinned => smeltr::io::settings::Senders {
+            Tls::Pinned => smeltr::io::settings::Peers {
                 fingerprints: vec![
                     Fingerprint::of(Hash::Sha1, &der(&self.sender)),
                     Fingerprint::of(Hash::Sha256, &der(&self.server)),
                 ],
-                names: Vec::new(),
+                sender_names: Vec::new(),
             },
-            Tls::Named => smeltr::io::settings::Senders {
+            Tls::Named => smeltr::io::settings::Peers {
                 fingerprints: Vec::new(),
-                names: vec!["*.example.com".into(), "sender".into()],
+                sender_names: vec!["*.example.com".into(), "sender".into()],
             },
-            Tls::Misnamed => smeltr::io::settings::Senders {
+            Tls::Misnamed => smeltr::io::settings::Peers {
                 fingerprints: Vec::new(),
-                names: vec!["*.example.com".into(), "other".into()],
+                sender_names: vec!["*.example.com".into(), "other".into()],
             },
             Tls::None | Tls::Served | Tls::Vouched => Default::default(),
         }
@@ -363,7 +363,7 @@ pub fn configured(
         authorities: matches!(tls, Tls::Vouched | Tls::Named | Tls::Misnamed).then(|| pki.authority.pem.clone()),
         trust_public: false,
         side: smeltr::io::trust::Side::Server,
-        senders: pki.senders(tls),
+        peers: pki.peers(tls),
     });
     let config = ReceiverConfig {
         receiver,

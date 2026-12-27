@@ -335,7 +335,7 @@ const MOST_KEEP_DAYS: u32 = 3650;
 
 /// Whether `site` is a host name alone: no scheme, path or `*`.
 fn names_site(site: &str) -> bool {
-    !site.starts_with('*') && crate::io::senders::is_host(site)
+    !site.starts_with('*') && crate::io::peers::is_host(site)
 }
 
 /// The settings as stored, with `refused` beside them when a write was: the form shows what to correct.

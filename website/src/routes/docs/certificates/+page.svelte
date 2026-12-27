@@ -106,14 +106,22 @@
     <li>
       <strong>Trusted authorities</strong> are the certificates of the authorities you trust, as PEM,
       pasted into the connector. A source or destination trusts them beside the public roots, Mozilla's
-      and the worker host's own. A receiver with trusted authorities admits only senders whose certificate
-      chains to one of them, and trusts no public root.
+      and the worker host's own. A receiver trusts no public root. With trusted authorities or fingerprints,
+      it admits only the senders they trust.
     </li>
     <li>
-      To accept only certificates from your trusted authorities, turn off <strong
-        >trust public roots</strong
-      >
-      under Advanced TLS.
+      <strong>Trusted fingerprints</strong> each name the certificate of a server or a sender, whoever
+      issued it. Use one for a server or a sender whose certificate is self-signed. You can also paste
+      that certificate into trusted authorities. Kafka and MySQL connectors take trusted authorities only.
+    </li>
+    <li>
+      A certificate that has expired is refused, however you trust it. If you trusted a server's or
+      a sender's own certificate, replace the fingerprint or the pasted certificate when it is
+      renewed.
+    </li>
+    <li>
+      To accept only what you trust in the connector, turn off <strong>trust public roots</strong> under
+      Advanced TLS.
     </li>
     <li>
       With no TLS setting filled, a source or destination presents no certificate and trusts the

@@ -98,6 +98,7 @@
       source.tls,
       source.certificate,
       source.trustedAuthorities,
+      source.trustedFingerprints,
       source.trustPublic,
     ]);
 
@@ -188,7 +189,12 @@
   }
 </script>
 
-<SqlConnectionFields value={source} {defaultPort} farEnd="source">
+<SqlConnectionFields
+  value={source}
+  {defaultPort}
+  farEnd="source"
+  fingerprints={source.type !== 'mysql'}
+>
   {#snippet userHelp()}
     A user that can only read. smeltr runs only a <code>SELECT</code> or a <code>WITH</code>, in a
     read-only transaction, but the database is what enforces it.

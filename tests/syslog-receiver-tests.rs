@@ -8,10 +8,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use smeltr::io::framing::Framing;
+use smeltr::io::peers::{Fingerprint, Hash};
 use smeltr::io::secrets::HeldSecrets;
-use smeltr::io::senders::{Fingerprint, Hash};
 use smeltr::io::settings::{
-    Receiver, ReceiverConfig, Senders, SocketReceiverConfig, SourceConfig, SourceKind, Tls, Transport,
+    Peers, Receiver, ReceiverConfig, SocketReceiverConfig, SourceConfig, SourceKind, Tls, Transport,
 };
 use smeltr::io::{Source, SourceRecord};
 
@@ -268,7 +268,7 @@ fn tls_receiver(
     trusted: Option<&Authority>,
     max: usize,
 ) -> Box<dyn Source> {
-    admitting(at, authority, key, trusted, Senders::default(), allow_from, max)
+    admitting(at, authority, key, trusted, Peers::default(), allow_from, max)
 }
 
 /// [`tls_receiver`], admitting `senders` by their certificates besides those `trusted` vouches for.
@@ -277,7 +277,7 @@ fn admitting(
     authority: &Authority,
     key: rcgen::KeyPair,
     trusted: Option<&Authority>,
-    senders: Senders,
+    senders: Peers,
     allow_from: &[&str],
     max: usize,
 ) -> Box<dyn Source> {
@@ -296,7 +296,7 @@ fn admitting(
         authorities: trusted.map(|trusted| trusted.pem.clone()),
         trust_public: false,
         side: smeltr::io::trust::Side::Server,
-        senders,
+        peers: senders,
     };
     receiver(at, allow_from, Some(tls), max, &secrets)
 }
@@ -572,9 +572,9 @@ fn a_receiver_admits_a_sender_by_its_certificates_fingerprint() {
     let issued = Authority::new("syslog senders").issue("sender", vec!["sender".to_string()]);
     let stranger = self_signed("stranger");
     let at = free_loopback();
-    let senders = Senders {
+    let senders = Peers {
         fingerprints: vec![fingerprint(Hash::Sha256, &own), fingerprint(Hash::Sha1, &issued)],
-        names: Vec::new(),
+        sender_names: Vec::new(),
     };
     let key = rcgen::KeyPair::generate().unwrap();
     let mut source = admitting(at, &authority, key, None, senders, &["127.0.0.1"], 1 << 16);
@@ -595,9 +595,9 @@ fn a_receiver_naming_hosts_admits_only_senders_issued_to_one() {
     let authority = Authority::new("syslog tests");
     let vouching = Authority::new("syslog senders");
     let at = free_loopback();
-    let senders = Senders {
+    let senders = Peers {
         fingerprints: Vec::new(),
-        names: vec!["*.example.com".into(), "Exact.Example.org".into()],
+        sender_names: vec!["*.example.com".into(), "Exact.Example.org".into()],
     };
     let key = rcgen::KeyPair::generate().unwrap();
     let mut source = admitting(at, &authority, key, Some(&vouching), senders, &["127.0.0.1"], 1 << 16);

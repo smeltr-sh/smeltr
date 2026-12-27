@@ -11,8 +11,15 @@
 
 use crate::sync::Mutex;
 use std::collections::HashMap;
+use std::io::{Read as _, Write as _};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use rustls::pki_types::ServerName;
+use ureq::unversioned::transport::{
+    Buffers, ConnectProxyConnector, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout, TcpConnector,
+    Transport as Connection, TransportAdapter,
+};
 
 use super::pipelined::{self, Pool};
 use super::{BatchCompletion, BatchId, Destination, IoError, OwnedRecord, RecordOf, Rejection, RejectionKind, Unsent};
@@ -856,14 +863,9 @@ impl HttpTransport {
     /// `url` is the service's base address; a request's path is appended to it. `headers` go on every request, an
     /// `Authorization` among them when the service asks for one. `config` is [`agent_config`]'s answer for this
     /// destination. Every transport it owns shares it and takes an agent, and so a connection, of its own.
-    pub fn new(
-        url: &str,
-        content_type: &'static str,
-        headers: Vec<(String, String)>,
-        config: &ureq::config::Config,
-    ) -> Self {
+    pub fn new(url: &str, content_type: &'static str, headers: Vec<(String, String)>, config: &AgentConfig) -> Self {
         HttpTransport {
-            agent: agent(config.clone()),
+            agent: config.agent(),
             url: url.trim_end_matches('/').to_string(),
             content_type,
             headers,
@@ -1100,21 +1102,116 @@ pub(crate) fn basic_authorization(user: &str, password: &str) -> String {
     )
 }
 
-/// How a client's transports connect: the certificate they present, and the roots they verify the service against
+/// How a connector's transports connect: `config`, and the TLS they speak in place of `config`'s own.
+#[derive(Clone)]
+pub struct AgentConfig {
+    pub(crate) config: ureq::config::Config,
+    tls: Arc<rustls::ClientConfig>,
+}
+
+impl AgentConfig {
+    /// An agent that connects so, whose resolver names the host when it fails to resolve it. ureq's own TLS verifies
+    /// a server by its roots alone, so [`SpeaksTls`] stands in for it.
+    pub(crate) fn agent(&self) -> ureq::Agent {
+        let connector = ConnectProxyConnector::default()
+            .chain(TcpConnector::default())
+            .chain(SpeaksTls(self.tls.clone()));
+        ureq::Agent::with_parts(self.config.clone(), connector, Naming)
+    }
+}
+
+#[cfg(test)]
+impl AgentConfig {
+    /// A client speaking no TLS of its own, straight to its service whatever proxy the environment names.
+    pub(crate) fn direct() -> AgentConfig {
+        AgentConfig {
+            config: ureq::Agent::config_builder().proxy(None).build(),
+            ..agent_config(None, &Default::default()).unwrap()
+        }
+    }
+}
+
+/// How a client's transports connect: the certificate they present, and what they verify the service against
 /// (`io::trust`). Speaking no TLS of its own, no certificate.
 ///
 /// A credential this worker cannot obtain is an error here, never a connection that silently falls back to
 /// presenting nothing.
-pub fn agent_config(tls: Option<&Tls>, secrets: &HeldSecrets) -> Result<ureq::config::Config, IoError> {
-    Ok(ureq::Agent::config_builder()
-        .tls_config(tls_config(tls, secrets)?)
-        .build())
+pub fn agent_config(tls: Option<&Tls>, secrets: &HeldSecrets) -> Result<AgentConfig, IoError> {
+    Ok(AgentConfig {
+        config: Default::default(),
+        tls: Arc::new(super::objects::client_config(tls, secrets)?),
+    })
 }
 
-/// An agent on `config`, whose resolver names the host when it fails to resolve it. Every agent smeltr talks to a
-/// service through is built here.
+/// An agent on `config`, whose resolver names the host when it fails to resolve it. The leader's own clients and a
+/// worker's to its leader are built here, on ureq's TLS.
 pub(crate) fn agent(config: ureq::config::Config) -> ureq::Agent {
     ureq::Agent::with_parts(config, ureq::unversioned::transport::DefaultConnector::new(), Naming)
+}
+
+/// Speaks TLS as its configuration says over a connection to an `https` address, a proxy's among them.
+#[derive(Debug)]
+struct SpeaksTls(Arc<rustls::ClientConfig>);
+
+impl<In: Connection> Connector<In> for SpeaksTls {
+    type Out = Either<In, TlsTransport>;
+
+    fn connect(&self, details: &ConnectionDetails, chained: Option<In>) -> Result<Option<Self::Out>, ureq::Error> {
+        let Some(transport) = chained else { return Ok(None) };
+        if !details.needs_tls() || transport.is_tls() {
+            return Ok(Some(Either::A(transport)));
+        }
+        let host = details.uri.host().unwrap_or_default();
+        let name = ServerName::try_from(host.trim_matches(['[', ']']).to_string())
+            .map_err(|_| ureq::Error::Tls("the address names no host a certificate could"))?;
+        let mut conn = rustls::ClientConnection::new(self.0.clone(), name)?;
+        let mut sock = TransportAdapter::new(transport.boxed(), details.current_time.clone());
+        sock.set_timeout(details.timeout);
+        conn.complete_io(&mut sock)?;
+        let config = details.config;
+        Ok(Some(Either::B(TlsTransport {
+            buffers: LazyBuffers::new(config.input_buffer_size(), config.output_buffer_size()),
+            stream: rustls::StreamOwned::new(conn, sock),
+        })))
+    }
+}
+
+/// A connection [`SpeaksTls`] made.
+struct TlsTransport {
+    buffers: LazyBuffers,
+    stream: rustls::StreamOwned<rustls::ClientConnection, TransportAdapter>,
+}
+
+impl std::fmt::Debug for TlsTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TlsTransport")
+    }
+}
+
+impl Connection for TlsTransport {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        &mut self.buffers
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        self.stream.sock.set_timeout(timeout);
+        Ok(self.stream.write_all(&self.buffers.output()[..amount])?)
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        self.stream.sock.set_timeout(timeout);
+        let read = self.stream.read(self.buffers.input_append_buf())?;
+        self.buffers.input_appended(read);
+        Ok(read > 0)
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.stream.sock.get_mut().is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        true
+    }
 }
 
 /// The platform's resolver, its failure naming the host. The platform's own error does not name the host, and can be
@@ -1127,7 +1224,7 @@ impl ureq::unversioned::resolver::Resolver for Naming {
         &self,
         uri: &ureq::http::Uri,
         config: &ureq::config::Config,
-        timeout: ureq::unversioned::transport::NextTimeout,
+        timeout: NextTimeout,
     ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
         let host = uri.host().unwrap_or_default();
         let key = format!(
@@ -1165,23 +1262,6 @@ const RESOLVED_FOR: Duration = Duration::from_secs(30);
 static RESOLVED: std::sync::LazyLock<
     Mutex<HashMap<String, (Instant, ureq::unversioned::resolver::ResolvedSocketAddrs)>>,
 > = std::sync::LazyLock::new(Default::default);
-
-/// `agent_config`'s TLS alone, for a caller that sets the rest of the agent itself.
-fn tls_config(tls: Option<&Tls>, secrets: &HeldSecrets) -> Result<ureq::tls::TlsConfig, IoError> {
-    let config = ureq::tls::TlsConfig::builder().root_certs(super::trust::ureq_roots(tls)?);
-    let Some(presented) = tls.map(|t| super::trust::presented(t, secrets)).transpose()?.flatten() else {
-        return Ok(config.build());
-    };
-    let chain: Vec<_> = (presented.chain.iter())
-        .map(|der| ureq::tls::Certificate::from_der(der.as_ref()).to_owned())
-        .collect();
-    let key = ureq::tls::PrivateKey::from_pem(presented.key_pem.as_bytes())
-        .map_err(|e| IoError::transient(format!("a private key ureq cannot read: {e}")))?
-        .to_owned();
-    Ok(config
-        .client_cert(Some(ureq::tls::ClientCert::new_with_certs(&chain, key)))
-        .build())
-}
 
 #[cfg(test)]
 mod tests {
@@ -1318,7 +1398,7 @@ mod tests {
     /// What gzipping at `gzip` makes of a posted body, as the service gets it.
     fn sent(gzip: Option<IgzipLevel>) -> Received {
         let (url, got) = serve_one();
-        let config = ureq::Agent::config_builder().proxy(None).build();
+        let config = AgentConfig::direct();
         let mut t = HttpTransport::new(&url, "application/json", Vec::new(), &config).compressing(gzip);
         assert_eq!(t.post("/x", b"[1,2,3]", Duration::from_secs(5)).unwrap().status, 204);
         got.recv_timeout(Duration::from_secs(5)).unwrap()
@@ -1419,7 +1499,7 @@ mod tests {
             replace,
             refusals: refusals.clone(),
         })));
-        let config = ureq::Agent::config_builder().proxy(None).build();
+        let config = AgentConfig::direct();
         (
             HttpTransport::new(url, "application/json", Vec::new(), &config).signed_in(sign_in),
             refusals,
@@ -1456,13 +1536,8 @@ mod tests {
     fn a_token_another_sender_already_replaced_is_not_refused_again() {
         let (url, seen) = serve(&["token-2"]);
         let (mut a, refusals) = transport(&url, true);
-        let mut b = HttpTransport::new(
-            &url,
-            "application/json",
-            Vec::new(),
-            &ureq::Agent::config_builder().proxy(None).build(),
-        )
-        .signed_in(a.sign_in.clone().unwrap());
+        let mut b = HttpTransport::new(&url, "application/json", Vec::new(), &AgentConfig::direct())
+            .signed_in(a.sign_in.clone().unwrap());
         // `b` carries token-1 to a service that refuses it, after `a` has already had it replaced.
         assert_eq!(a.post("/x", b"[]", Duration::from_secs(5)).unwrap().status, 204);
         let stale = vec![("Authorization".to_string(), "Bearer token-1".to_string())];

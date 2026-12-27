@@ -173,6 +173,18 @@
           {
             "text": "Sources that read files, such as Amazon S3 and Azure Blob sources: in the first week after the upgrade, check for directories that stop sending files. Smeltr learns these sources' directories again under their new names. Until it has, no issue says that one directory is below normal. Issues about a whole source, and about senders named by other fields, are still raised.",
             "prs": [2089]
+          },
+          {
+            "text": "Receivers that admit senders by fingerprint: the receiver now refuses a sender whose certificate has expired. With `senderNames` set, it also refuses a sender whose certificate is issued to none of those names. Before you upgrade, check those senders' certificates. Renew the expired ones, and replace their fingerprints.",
+            "prs": [0]
+          },
+          {
+            "text": "Worker groups with workers on 1.5.0 or earlier: upgrade every worker before you save sources, destinations or routes on the upgraded leader. An older worker does not take a configuration that the upgraded leader saved. It keeps running the one it has.",
+            "prs": [0]
+          },
+          {
+            "text": "Scripts that send `senderFingerprints` to the leader's API: send `trustedFingerprints` instead. The upgrade renames the setting in the configurations you already have.",
+            "prs": [0]
           }
         ]
       },
@@ -475,6 +487,10 @@
           {
             "text": "If a receiver must not lose records in a long outage, enable `answerAfterDelivery`. When a destination on a worker needs memory, Smeltr can now free the memory of records waiting for another destination that has stopped taking records or keeps refusing them. The destination that needs it keeps delivering. Before, it could wait until the outage ended. Smeltr reads the freed records again, or their sender sends them again, so some can arrive twice. Records that nothing can send again are lost, such as those from a syslog receiver or a receiver with `answerAfterDelivery` off. Smeltr logs an error and counts them in `smeltr_source_dropped_total`.",
             "prs": [1898]
+          },
+          {
+            "text": "A source or destination that connects over TLS can now trust a server by its own certificate, such as a self-signed one. Add the certificate's fingerprint to trusted fingerprints, or paste the certificate into trusted authorities. A receiver can trust a sender's own certificate the same ways. Kafka and MySQL connections still verify a server by trusted authorities alone.",
+            "prs": [0]
           }
         ]
       },

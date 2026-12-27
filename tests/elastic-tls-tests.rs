@@ -122,7 +122,7 @@ fn tls(presents: bool, authorities: Option<&str>) -> Tls {
         authorities: authorities.map(str::to_string),
         trust_public: true,
         side: smeltr::io::trust::Side::Client,
-        senders: Default::default(),
+        peers: Default::default(),
     }
 }
 
@@ -212,6 +212,34 @@ fn trusting_another_authority_is_refused() {
         why.contains("UnknownIssuer"),
         "a server should not verify against an authority it does not chain to, and failed instead with: {why:?}"
     );
+}
+
+/// A server is reached by its own certificate, pasted or named by fingerprint, whoever issued it, and with no other
+/// root trusted. One naming another host is refused either way.
+#[test]
+fn a_server_is_reached_by_its_own_certificate_or_its_fingerprint() {
+    use smeltr::io::peers::{Fingerprint, Hash};
+
+    let authority = certs::Authority::new("Acme Root CA");
+    let client = authority.issue("smeltr-orders-west", vec!["smeltr".to_string()]);
+    let reached = |host: &str, pasted: bool, hash: Hash| {
+        let served = authority.issue("es.internal", vec![host.to_string()]);
+        let mut tls = tls(true, pasted.then_some(served.certificate.as_str()));
+        tls.trust_public = false;
+        if !pasted {
+            let der = &certs::certificates(&served.certificate)[0];
+            tls.peers.fingerprints.push(Fingerprint::of(hash, der));
+        }
+        let server = serve(certs::server_config(&served, &authority));
+        let answered = post(&server.url, Some(&tls), &holding(&client.certificate, &client.key));
+        assert_eq!(server.finish(), answered.is_ok(), "{answered:?}");
+        answered.map(|_| ())
+    };
+    for (pasted, hash) in [(true, Hash::Sha256), (false, Hash::Sha256), (false, Hash::Sha1)] {
+        assert_eq!(reached("localhost", pasted, hash), Ok(()), "pasted: {pasted}, {hash:?}");
+        let why = reached("elsewhere.test", pasted, hash).expect_err("it names another host");
+        assert!(why.contains("not valid for name"), "{why}");
+    }
 }
 
 /// The other half. A far end that asks for a certificate gets nothing from TLS settings that present none, and the

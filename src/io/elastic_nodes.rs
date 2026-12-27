@@ -91,7 +91,7 @@ impl Nodes {
         url: &str,
         sniff: &Sniff,
         auth: Option<String>,
-        config: &ureq::config::Config,
+        config: &super::http::AgentConfig,
         subject: String,
     ) -> Arc<Nodes> {
         Arc::new(Nodes {

@@ -91,3 +91,29 @@ it('stops a Run that waits for its first row, keeping the columns the worker fou
   );
   expect(source.fields.map((f) => f.name)).toEqual(['user']);
 });
+
+it('asks for another Run once the source trusts another server certificate', async () => {
+  const source = $state({
+    id: 'orders',
+    type: 'postgres',
+    host: 'db',
+    database: 'shop',
+    user: 'reader',
+    query: 'SELECT user FROM orders',
+    mode: { type: 'incrementing', position: ['user'] },
+    fields: [{ name: 'user', type: 'str' }],
+    trustedFingerprints: undefined as string[] | undefined,
+  });
+  api.captureStatus.mockResolvedValue({ ok: true, capture: { ...described, done: true } });
+  const props = { source } as unknown as ComponentProps<typeof SqlSourceFields>;
+  shown = mount(SqlSourceFields, { target: document.body, props });
+  flushSync();
+  button('Run again')!.click();
+  await vi.advanceTimersByTimeAsync(5_000);
+  flushSync();
+  expect(document.body.textContent).toContain("ran: the plan below is this poll's");
+
+  source.trustedFingerprints = [`sha-256${':AB'.repeat(32)}`];
+  flushSync();
+  expect(document.body.textContent).toContain("checks this poll's plan; not run yet");
+});

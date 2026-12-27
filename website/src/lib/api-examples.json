@@ -275,7 +275,7 @@
           "type": "kafka"
         }
       ],
-      "version": 6
+      "version": 7
     },
     "errors": [],
     "ok": true
@@ -973,7 +973,7 @@
     ]
   },
   "GET /api/main/diff": {
-    "diff": "diff --git a/groups/east/system.json b/groups/east/system.json\n@@ -0,0 +1,4 @@\n+{\n+  \"version\": 6,\n+  \"name\": \"East\"\n+}\n\\ No newline at end of file\ndiff --git a/groups/east/pipelines/parse.json b/groups/east/pipelines/parse.json\n@@ -0,0 +1,5 @@\n+{\n+  \"id\": \"parse\",\n+  \"name\": \"Parse\",\n+  \"steps\": []\n+}\n\\ No newline at end of file\n",
+    "diff": "diff --git a/groups/east/system.json b/groups/east/system.json\n@@ -0,0 +1,4 @@\n+{\n+  \"version\": 7,\n+  \"name\": \"East\"\n+}\n\\ No newline at end of file\ndiff --git a/groups/east/pipelines/parse.json b/groups/east/pipelines/parse.json\n@@ -0,0 +1,5 @@\n+{\n+  \"id\": \"parse\",\n+  \"name\": \"Parse\",\n+  \"steps\": []\n+}\n\\ No newline at end of file\n",
     "errors": [],
     "files": [
       {

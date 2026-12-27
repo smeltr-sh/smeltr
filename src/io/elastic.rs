@@ -422,9 +422,9 @@ pub(crate) struct Client {
 }
 
 impl Client {
-    pub(crate) fn new(auth: Option<String>, config: &ureq::config::Config) -> Client {
+    pub(crate) fn new(auth: Option<String>, config: &http::AgentConfig) -> Client {
         Client {
-            agent: http::agent(config.clone()),
+            agent: config.agent(),
             auth,
         }
     }
@@ -461,7 +461,7 @@ impl Client {
 
 /// A transport to the cluster at `url`, e.g. `https://es.internal:9200`. `auth` is a complete `Authorization` header
 /// value (`authorization`), or `None` for a cluster with security disabled.
-pub fn transport(url: &str, auth: Option<String>, config: &ureq::config::Config) -> HttpTransport {
+pub fn transport(url: &str, auth: Option<String>, config: &http::AgentConfig) -> HttpTransport {
     let headers = auth.map(|a| ("Authorization".to_string(), a)).into_iter().collect();
     // The Bulk API rejects `application/json`.
     HttpTransport::new(url, "application/x-ndjson", headers, config)

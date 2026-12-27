@@ -375,9 +375,10 @@ it names:
   credential like any other.
 - **A certificate.** The receiver is served under a certificate, and the
   sender's certificate chains to one of the receiver's trusted authorities, or
-  is one the receiver names by fingerprint, whoever issued it (RFC 5425, 5.1).
-  When the receiver names hosts, it admits only those of them issued to one of
-  the named hosts (RFC 5425, 5.2).
+  is one the receiver names, whoever issued it: by fingerprint (RFC 5425, 5.1),
+  or pasted among the trusted authorities. A certificate outside its dates is
+  refused however it is trusted. When the receiver names hosts, it admits only
+  senders whose certificate is issued to one of them (RFC 5425, 5.2).
 
 A receiver that names no token, authority, fingerprint or network is refused at
 load. A sender it refuses by its certificate is refused in the handshake.

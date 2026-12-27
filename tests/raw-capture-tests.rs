@@ -136,7 +136,7 @@ fn served_by(authority: &Authority) -> (Tls, HeldSecrets) {
         authorities: None,
         trust_public: false,
         side: smeltr::io::trust::Side::Server,
-        senders: Default::default(),
+        peers: Default::default(),
     };
     (tls, secrets)
 }

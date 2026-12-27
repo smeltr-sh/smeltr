@@ -1792,7 +1792,7 @@ fn server_tls(tls: &crate::io::settings::Tls, secrets: &HeldSecrets) -> Result<r
         None => None,
         Some(pem) => Some(super::trust::certificates(&tls.of, pem, "what it trusts")?),
     };
-    serving_tls(chain, key, authorities, &tls.senders).map_err(|refused| {
+    serving_tls(chain, key, authorities, &super::trust::peers(tls)?).map_err(|refused| {
         IoError::transient(match refused {
             (Some(what), e) => named(&format!("{what}: {e}")),
             (None, e) => format!("receiver: {e}"),
@@ -1800,33 +1800,25 @@ fn server_tls(tls: &crate::io::settings::Tls, secrets: &HeldSecrets) -> Result<r
     })
 }
 
-/// TLS that presents `chain` signed by `key` and, given `authorities` or `senders`, requires a client certificate
-/// they admit (`io::senders`). A refusal names the setting that was wrong, `what it trusts` or `its certificate and
+/// TLS that presents `chain` signed by `key` and, given `authorities` or `peers`, requires a client certificate
+/// they admit (`io::peers`). A refusal names the setting that was wrong, `what it trusts` or `its certificate and
 /// key`, beside why, and names none when the TLS library itself refused.
 pub(crate) fn serving_tls(
     chain: Vec<rustls::pki_types::CertificateDer<'static>>,
     key: rustls::pki_types::PrivateKeyDer<'static>,
     authorities: Option<Vec<rustls::pki_types::CertificateDer<'static>>>,
-    senders: &crate::io::settings::Senders,
+    peers: &crate::io::settings::Peers,
 ) -> Result<rustls::ServerConfig, (Option<&'static str>, String)> {
     let provider = crate::crypto::in_use();
     let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(|e| (None, e.to_string()))?;
-    let roots = authorities
-        .map(|authorities| {
-            let mut roots = rustls::RootCertStore::empty();
-            for root in authorities {
-                roots.add(root).map_err(|e| (Some("what it trusts"), e.to_string()))?;
-            }
-            Ok(roots)
-        })
-        .transpose()?;
-    // Names alone admit no one, as no authority can vouch for them; the verifier refuses every sender then.
-    let builder = match roots.is_none() && senders.fingerprints.is_empty() && senders.names.is_empty() {
+    // Names alone admit no one, as nothing vouches for a sender; the verifier refuses every sender then.
+    let builder = match authorities.is_none() && *peers == Default::default() {
         true => builder.with_no_client_auth(),
         false => builder.with_client_cert_verifier(
-            super::senders::verifier(roots, senders, provider).map_err(|e| (Some("what it trusts"), e))?,
+            super::peers::of_senders(&authorities.unwrap_or_default(), peers, provider)
+                .map_err(|e| (Some("what it trusts"), e))?,
         ),
     };
     builder

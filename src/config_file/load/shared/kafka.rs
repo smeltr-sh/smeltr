@@ -319,6 +319,7 @@ pub(in super::super) fn check_kafka_tls(tls: &TlsDto, props: &KafkaPropsDto, wha
     if !tls.is_set() {
         return;
     }
+    check_no_fingerprints(tls, what, errors);
 
     for (map, key) in kafka_keys(props) {
         if TLS_KAFKA_PROPS.contains(&key.to_ascii_lowercase().as_str()) {

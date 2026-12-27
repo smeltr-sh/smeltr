@@ -112,11 +112,22 @@
             "what": "Trusted authorities the source's certificate may chain to, as PEM, for a certificate from your organization's authority rather than a public one."
           },
           {
+            "name": "trustedFingerprints",
+            "type": "list of strings",
+            "absent": "none",
+            "examples": [
+              [
+                "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
+              ]
+            ],
+            "what": "Leave this out. The leader refuses it here, because Kafka connections verify a server by `trustedAuthorities` alone."
+          },
+          {
             "name": "trustPublic",
             "type": "bool",
             "absent": "trusted",
             "examples": [false],
-            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities`. `false` accepts only certificates from `trustedAuthorities`."
+            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities` and `trustedFingerprints`. `false` accepts only what those two trust."
           },
           {
             "name": "encoding",
@@ -242,6 +253,7 @@
               "fields",
               "certificate",
               "trustedAuthorities",
+              "trustedFingerprints",
               "trustPublic"
             ]
           },
@@ -677,14 +689,25 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities the source's certificate may chain to, as PEM, for a certificate from your organization's authority rather than a public one."
+            "what": "The authority that issued the source's certificate, or that certificate itself, as PEM. Use it when no public authority issued the certificate, or when `trustPublic` is `false`."
+          },
+          {
+            "name": "trustedFingerprints",
+            "type": "list of strings",
+            "absent": "none",
+            "examples": [
+              [
+                "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
+              ]
+            ],
+            "what": "Fingerprints of the source's own certificate, whoever issued it, as `sha-256:AB:CD:…` or `sha-1:…`. An expired certificate is refused. So is one that names another host."
           },
           {
             "name": "trustPublic",
             "type": "bool",
             "absent": "trusted",
             "examples": [false],
-            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities`. `false` accepts only certificates from `trustedAuthorities`."
+            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities` and `trustedFingerprints`. `false` accepts only what those two trust."
           },
           {
             "name": "region",
@@ -842,6 +865,7 @@
               "fixedBytes",
               "certificate",
               "trustedAuthorities",
+              "trustedFingerprints",
               "trustPublic"
             ]
           },
@@ -982,14 +1006,25 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities the source's certificate may chain to, as PEM, for a certificate from your organization's authority rather than a public one."
+            "what": "The authority that issued the source's certificate, or that certificate itself, as PEM. Use it when no public authority issued the certificate, or when `trustPublic` is `false`."
+          },
+          {
+            "name": "trustedFingerprints",
+            "type": "list of strings",
+            "absent": "none",
+            "examples": [
+              [
+                "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
+              ]
+            ],
+            "what": "Fingerprints of the source's own certificate, whoever issued it, as `sha-256:AB:CD:…` or `sha-1:…`. An expired certificate is refused. So is one that names another host."
           },
           {
             "name": "trustPublic",
             "type": "bool",
             "absent": "trusted",
             "examples": [false],
-            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities`. `false` accepts only certificates from `trustedAuthorities`."
+            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities` and `trustedFingerprints`. `false` accepts only what those two trust."
           },
           {
             "name": "afterCommit",
@@ -1214,6 +1249,7 @@
               "fixedBytes",
               "certificate",
               "trustedAuthorities",
+              "trustedFingerprints",
               "trustPublic",
               "afterCommit",
               "movePrefix"
@@ -1345,14 +1381,25 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities the source's certificate may chain to, as PEM, for a certificate from your organization's authority rather than a public one."
+            "what": "The authority that issued the source's certificate, or that certificate itself, as PEM. Use it when no public authority issued the certificate, or when `trustPublic` is `false`."
+          },
+          {
+            "name": "trustedFingerprints",
+            "type": "list of strings",
+            "absent": "none",
+            "examples": [
+              [
+                "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
+              ]
+            ],
+            "what": "Fingerprints of the source's own certificate, whoever issued it, as `sha-256:AB:CD:…` or `sha-1:…`. An expired certificate is refused. So is one that names another host."
           },
           {
             "name": "trustPublic",
             "type": "bool",
             "absent": "trusted",
             "examples": [false],
-            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities`. `false` accepts only certificates from `trustedAuthorities`."
+            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities` and `trustedFingerprints`. `false` accepts only what those two trust."
           },
           {
             "name": "afterCommit",
@@ -1509,6 +1556,7 @@
               "fixedBytes",
               "certificate",
               "trustedAuthorities",
+              "trustedFingerprints",
               "trustPublic",
               "afterCommit",
               "movePrefix"
@@ -1684,14 +1732,25 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities the source's certificate may chain to, as PEM, for a certificate from your organization's authority rather than a public one."
+            "what": "The authority that issued the source's certificate, or that certificate itself, as PEM. Use it when no public authority issued the certificate, or when `trustPublic` is `false`."
+          },
+          {
+            "name": "trustedFingerprints",
+            "type": "list of strings",
+            "absent": "none",
+            "examples": [
+              [
+                "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
+              ]
+            ],
+            "what": "Fingerprints of the source's own certificate, whoever issued it, as `sha-256:AB:CD:…` or `sha-1:…`. An expired certificate is refused. So is one that names another host."
           },
           {
             "name": "trustPublic",
             "type": "bool",
             "absent": "trusted",
             "examples": [false],
-            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities`. `false` accepts only certificates from `trustedAuthorities`."
+            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities` and `trustedFingerprints`. `false` accepts only what those two trust."
           },
           {
             "name": "afterCommit",
@@ -1864,6 +1923,7 @@
               "fixedBytes",
               "certificate",
               "trustedAuthorities",
+              "trustedFingerprints",
               "trustPublic",
               "afterCommit",
               "movePrefix"
@@ -2343,14 +2403,25 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities the source's certificate may chain to, as PEM, for a certificate from your organization's authority rather than a public one."
+            "what": "The authority that issued the source's certificate, or that certificate itself, as PEM. Use it when no public authority issued the certificate, or when `trustPublic` is `false`."
+          },
+          {
+            "name": "trustedFingerprints",
+            "type": "list of strings",
+            "absent": "none",
+            "examples": [
+              [
+                "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
+              ]
+            ],
+            "what": "Fingerprints of the source's own certificate, whoever issued it, as `sha-256:AB:CD:…` or `sha-1:…`. An expired certificate is refused. So is one that names another host."
           },
           {
             "name": "trustPublic",
             "type": "bool",
             "absent": "trusted",
             "examples": [false],
-            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities`. `false` accepts only certificates from `trustedAuthorities`."
+            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities` and `trustedFingerprints`. `false` accepts only what those two trust."
           },
           {
             "name": "endpoint",
@@ -2463,6 +2534,7 @@
               "fixedBytes",
               "certificate",
               "trustedAuthorities",
+              "trustedFingerprints",
               "trustPublic"
             ]
           },
@@ -2578,14 +2650,25 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities the source's certificate may chain to, as PEM, for a certificate from your organization's authority rather than a public one."
+            "what": "The authority that issued the source's certificate, or that certificate itself, as PEM. Use it when no public authority issued the certificate, or when `trustPublic` is `false`."
+          },
+          {
+            "name": "trustedFingerprints",
+            "type": "list of strings",
+            "absent": "none",
+            "examples": [
+              [
+                "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
+              ]
+            ],
+            "what": "Fingerprints of the source's own certificate, whoever issued it, as `sha-256:AB:CD:…` or `sha-1:…`. An expired certificate is refused. So is one that names another host."
           },
           {
             "name": "trustPublic",
             "type": "bool",
             "absent": "trusted",
             "examples": [false],
-            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities`. `false` accepts only certificates from `trustedAuthorities`."
+            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities` and `trustedFingerprints`. `false` accepts only what those two trust."
           },
           {
             "name": "pubsubEndpoint",
@@ -2682,6 +2765,7 @@
               "fixedBytes",
               "certificate",
               "trustedAuthorities",
+              "trustedFingerprints",
               "trustPublic"
             ]
           },
@@ -2843,14 +2927,25 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities the source's certificate may chain to, as PEM, for a certificate from your organization's authority rather than a public one. Only on an `https://` URL."
+            "what": "The authority that issued the source's certificate, or that certificate itself, as PEM. Use it when no public authority issued the certificate, or when `trustPublic` is `false`. Only on an `https://` URL."
+          },
+          {
+            "name": "trustedFingerprints",
+            "type": "list of strings",
+            "absent": "none",
+            "examples": [
+              [
+                "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
+              ]
+            ],
+            "what": "Fingerprints of the source's own certificate, whoever issued it, as `sha-256:AB:CD:…` or `sha-1:…`. An expired certificate is refused. So is one that names another host."
           },
           {
             "name": "trustPublic",
             "type": "bool",
             "absent": "trusted",
             "examples": [false],
-            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities`. `false` accepts only certificates from `trustedAuthorities`."
+            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities` and `trustedFingerprints`. `false` accepts only what those two trust."
           },
           {
             "name": "framing",
@@ -3010,6 +3105,7 @@
               "headers",
               "certificate",
               "trustedAuthorities",
+              "trustedFingerprints",
               "trustPublic",
               "keyId",
               "scope",
@@ -3087,14 +3183,25 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities the source's certificate may chain to, as PEM, for a certificate from your organization's authority rather than a public one."
+            "what": "The authority that issued the source's certificate, or that certificate itself, as PEM. Use it when no public authority issued the certificate, or when `trustPublic` is `false`."
+          },
+          {
+            "name": "trustedFingerprints",
+            "type": "list of strings",
+            "absent": "none",
+            "examples": [
+              [
+                "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
+              ]
+            ],
+            "what": "Fingerprints of the source's own certificate, whoever issued it, as `sha-256:AB:CD:…` or `sha-1:…`. An expired certificate is refused. So is one that names another host."
           },
           {
             "name": "trustPublic",
             "type": "bool",
             "absent": "trusted",
             "examples": [false],
-            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities`. `false` accepts only certificates from `trustedAuthorities`."
+            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities` and `trustedFingerprints`. `false` accepts only what those two trust."
           },
           {
             "name": "start",
@@ -3132,6 +3239,7 @@
               "keyId",
               "certificate",
               "trustedAuthorities",
+              "trustedFingerprints",
               "trustPublic",
               "start",
               "pollIntervalSecs"
@@ -3216,14 +3324,25 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities the source's certificate may chain to, as PEM, for a certificate from your organization's authority rather than a public one. Only with `tls` `require`."
+            "what": "The authority that issued the source's certificate, or that certificate itself, as PEM. Use it when no public authority issued the certificate, or when `trustPublic` is `false`. Only with `tls` `require`."
+          },
+          {
+            "name": "trustedFingerprints",
+            "type": "list of strings",
+            "absent": "none",
+            "examples": [
+              [
+                "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
+              ]
+            ],
+            "what": "Fingerprints of the source's own certificate, whoever issued it, as `sha-256:AB:CD:…` or `sha-1:…`. An expired certificate is refused. So is one that names another host."
           },
           {
             "name": "trustPublic",
             "type": "bool",
             "absent": "trusted",
             "examples": [false],
-            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities`. `false` accepts only certificates from `trustedAuthorities`."
+            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities` and `trustedFingerprints`. `false` accepts only what those two trust."
           },
           {
             "name": "query",
@@ -3344,6 +3463,7 @@
               "tls",
               "certificate",
               "trustedAuthorities",
+              "trustedFingerprints",
               "trustPublic",
               "pollIntervalSecs",
               "batch"
@@ -3431,11 +3551,22 @@
             "what": "Trusted authorities the source's certificate may chain to, as PEM, for a certificate from your organization's authority rather than a public one. Only with `tls` `require`."
           },
           {
+            "name": "trustedFingerprints",
+            "type": "list of strings",
+            "absent": "none",
+            "examples": [
+              [
+                "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
+              ]
+            ],
+            "what": "Leave this out. The leader refuses it here, because MySQL connections verify a server by `trustedAuthorities` alone."
+          },
+          {
             "name": "trustPublic",
             "type": "bool",
             "absent": "trusted",
             "examples": [false],
-            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities`. `false` accepts only certificates from `trustedAuthorities`."
+            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities` and `trustedFingerprints`. `false` accepts only what those two trust."
           },
           {
             "name": "query",
@@ -3556,6 +3687,7 @@
               "tls",
               "certificate",
               "trustedAuthorities",
+              "trustedFingerprints",
               "trustPublic",
               "pollIntervalSecs",
               "batch"
@@ -3663,14 +3795,25 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities the source's certificate may chain to, as PEM, for a certificate from your organization's authority rather than a public one."
+            "what": "The authority that issued the source's certificate, or that certificate itself, as PEM. Use it when no public authority issued the certificate, or when `trustPublic` is `false`."
+          },
+          {
+            "name": "trustedFingerprints",
+            "type": "list of strings",
+            "absent": "none",
+            "examples": [
+              [
+                "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
+              ]
+            ],
+            "what": "Fingerprints of the source's own certificate, whoever issued it, as `sha-256:AB:CD:…` or `sha-1:…`. An expired certificate is refused. So is one that names another host."
           },
           {
             "name": "trustPublic",
             "type": "bool",
             "absent": "trusted",
             "examples": [false],
-            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities`. `false` accepts only certificates from `trustedAuthorities`."
+            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities` and `trustedFingerprints`. `false` accepts only what those two trust."
           },
           {
             "name": "start",
@@ -3813,6 +3956,7 @@
               "profileArn",
               "certificate",
               "trustedAuthorities",
+              "trustedFingerprints",
               "trustPublic",
               "start",
               "fields"
@@ -3987,14 +4131,25 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities the catalog and the store's certificate may chain to, as PEM, for a certificate from your organization's authority rather than a public one."
+            "what": "The authorities that issued the catalog's and the store's certificates, or those certificates themselves, as PEM. Use it when no public authority issued them, or when `trustPublic` is `false`."
+          },
+          {
+            "name": "trustedFingerprints",
+            "type": "list of strings",
+            "absent": "none",
+            "examples": [
+              [
+                "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
+              ]
+            ],
+            "what": "Fingerprints of the source's own certificate, whoever issued it, as `sha-256:AB:CD:…` or `sha-1:…`. An expired certificate is refused. So is one that names another host."
           },
           {
             "name": "trustPublic",
             "type": "bool",
             "absent": "trusted",
             "examples": [false],
-            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities`. `false` accepts only certificates from `trustedAuthorities`."
+            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities` and `trustedFingerprints`. `false` accepts only what those two trust."
           },
           {
             "name": "start",
@@ -4140,6 +4295,7 @@
               "signingName",
               "certificate",
               "trustedAuthorities",
+              "trustedFingerprints",
               "trustPublic",
               "start",
               "fields"
@@ -4212,10 +4368,10 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities a sender's certificate must chain to, as PEM. With any, every sender must present a certificate."
+            "what": "The authorities that issued the senders' certificates, or a sender's own certificate, as PEM. With any, every sender must present a certificate."
           },
           {
-            "name": "senderFingerprints",
+            "name": "trustedFingerprints",
             "type": "list of strings",
             "absent": "none",
             "examples": [
@@ -4223,14 +4379,14 @@
                 "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
               ]
             ],
-            "what": "Senders it admits by their own certificate, whoever issued it: each the certificate's fingerprint as RFC 5425 writes one, `sha-256:` or `sha-1:` then its hash in hex bytes joined by colons. With any, every sender must present a certificate. The certificate's dates are not checked, so a sender stays admitted after its certificate expires until its fingerprint is removed."
+            "what": "Fingerprints of the senders' own certificates, whoever issued them, as `sha-256:AB:CD:…` or `sha-1:…`. With any, every sender must present a certificate. An expired certificate is refused."
           },
           {
             "name": "senderNames",
             "type": "list of strings",
             "absent": "none",
             "examples": [["*.example.com", "syslog-1.example.org"]],
-            "what": "Of the senders whose certificate chains to `trustedAuthorities`, only those issued to one of these hosts: by the certificate's DNS names, or its common name where it has none. `*.example.com` stands for any one host in example.com. Needs `trustedAuthorities`."
+            "what": "Admits only senders whose certificate is issued to one of these hosts, by its DNS names, or its common name where it has none. `*.example.com` stands for any one host in example.com. Needs `trustedAuthorities` or `trustedFingerprints`."
           },
           {
             "name": "framing",
@@ -4368,7 +4524,7 @@
           },
           {
             "section": "TLS",
-            "settings": ["certificate", "trustedAuthorities", "senderFingerprints", "senderNames"]
+            "settings": ["certificate", "trustedAuthorities", "trustedFingerprints", "senderNames"]
           },
           {
             "section": "Limits",
@@ -4433,10 +4589,10 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities a sender's certificate must chain to, as PEM. With any, every sender must present a certificate."
+            "what": "The authorities that issued the senders' certificates, or a sender's own certificate, as PEM. With any, every sender must present a certificate."
           },
           {
-            "name": "senderFingerprints",
+            "name": "trustedFingerprints",
             "type": "list of strings",
             "absent": "none",
             "examples": [
@@ -4444,14 +4600,14 @@
                 "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
               ]
             ],
-            "what": "Senders it admits by their own certificate, whoever issued it: each the certificate's fingerprint as RFC 5425 writes one, `sha-256:` or `sha-1:` then its hash in hex bytes joined by colons. With any, every sender must present a certificate. The certificate's dates are not checked, so a sender stays admitted after its certificate expires until its fingerprint is removed."
+            "what": "Fingerprints of the senders' own certificates, whoever issued them, as `sha-256:AB:CD:…` or `sha-1:…`. With any, every sender must present a certificate. An expired certificate is refused."
           },
           {
             "name": "senderNames",
             "type": "list of strings",
             "absent": "none",
             "examples": [["*.example.com", "syslog-1.example.org"]],
-            "what": "Of the senders whose certificate chains to `trustedAuthorities`, only those issued to one of these hosts: by the certificate's DNS names, or its common name where it has none. `*.example.com` stands for any one host in example.com. Needs `trustedAuthorities`."
+            "what": "Admits only senders whose certificate is issued to one of these hosts, by its DNS names, or its common name where it has none. `*.example.com` stands for any one host in example.com. Needs `trustedAuthorities` or `trustedFingerprints`."
           },
           {
             "name": "sourcetypes",
@@ -4520,7 +4676,7 @@
           },
           {
             "section": "TLS",
-            "settings": ["certificate", "trustedAuthorities", "senderFingerprints", "senderNames"]
+            "settings": ["certificate", "trustedAuthorities", "trustedFingerprints", "senderNames"]
           },
           {
             "section": "Limits",
@@ -4578,10 +4734,10 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities a forwarder's certificate must chain to, as PEM. With any, every forwarder must present a certificate."
+            "what": "The authorities that issued the forwarders' certificates, or a forwarder's own certificate, as PEM. With any, every forwarder must present a certificate."
           },
           {
-            "name": "senderFingerprints",
+            "name": "trustedFingerprints",
             "type": "list of strings",
             "absent": "none",
             "examples": [
@@ -4589,14 +4745,14 @@
                 "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
               ]
             ],
-            "what": "Senders it admits by their own certificate, whoever issued it: each the certificate's fingerprint as RFC 5425 writes one, `sha-256:` or `sha-1:` then its hash in hex bytes joined by colons. With any, every sender must present a certificate. The certificate's dates are not checked, so a sender stays admitted after its certificate expires until its fingerprint is removed."
+            "what": "Fingerprints of the senders' own certificates, whoever issued them, as `sha-256:AB:CD:…` or `sha-1:…`. With any, every sender must present a certificate. An expired certificate is refused."
           },
           {
             "name": "senderNames",
             "type": "list of strings",
             "absent": "none",
             "examples": [["*.example.com", "syslog-1.example.org"]],
-            "what": "Of the senders whose certificate chains to `trustedAuthorities`, only those issued to one of these hosts: by the certificate's DNS names, or its common name where it has none. `*.example.com` stands for any one host in example.com. Needs `trustedAuthorities`."
+            "what": "Admits only senders whose certificate is issued to one of these hosts, by its DNS names, or its common name where it has none. `*.example.com` stands for any one host in example.com. Needs `trustedAuthorities` or `trustedFingerprints`."
           },
           {
             "name": "sourcetypes",
@@ -4666,7 +4822,7 @@
           },
           {
             "section": "TLS",
-            "settings": ["certificate", "trustedAuthorities", "senderFingerprints", "senderNames"]
+            "settings": ["certificate", "trustedAuthorities", "trustedFingerprints", "senderNames"]
           },
           {
             "section": "Limits",
@@ -4743,10 +4899,10 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities a sender's certificate must chain to, as PEM. With any, every sender must present a certificate."
+            "what": "The authorities that issued the senders' certificates, or a sender's own certificate, as PEM. With any, every sender must present a certificate."
           },
           {
-            "name": "senderFingerprints",
+            "name": "trustedFingerprints",
             "type": "list of strings",
             "absent": "none",
             "examples": [
@@ -4754,14 +4910,14 @@
                 "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
               ]
             ],
-            "what": "Senders it admits by their own certificate, whoever issued it: each the certificate's fingerprint as RFC 5425 writes one, `sha-256:` or `sha-1:` then its hash in hex bytes joined by colons. With any, every sender must present a certificate. The certificate's dates are not checked, so a sender stays admitted after its certificate expires until its fingerprint is removed."
+            "what": "Fingerprints of the senders' own certificates, whoever issued them, as `sha-256:AB:CD:…` or `sha-1:…`. With any, every sender must present a certificate. An expired certificate is refused."
           },
           {
             "name": "senderNames",
             "type": "list of strings",
             "absent": "none",
             "examples": [["*.example.com", "syslog-1.example.org"]],
-            "what": "Of the senders whose certificate chains to `trustedAuthorities`, only those issued to one of these hosts: by the certificate's DNS names, or its common name where it has none. `*.example.com` stands for any one host in example.com. Needs `trustedAuthorities`."
+            "what": "Admits only senders whose certificate is issued to one of these hosts, by its DNS names, or its common name where it has none. `*.example.com` stands for any one host in example.com. Needs `trustedAuthorities` or `trustedFingerprints`."
           },
           {
             "name": "maxRequestBytes",
@@ -4814,7 +4970,7 @@
           },
           {
             "section": "TLS",
-            "settings": ["certificate", "trustedAuthorities", "senderFingerprints", "senderNames"]
+            "settings": ["certificate", "trustedAuthorities", "trustedFingerprints", "senderNames"]
           },
           {
             "section": "Limits",
@@ -4929,7 +5085,7 @@
             "type": "list of strings",
             "absent": "every address TLS admits",
             "examples": [["10.0.0.0/8"], ["10.20.0.0/16", "192.168.1.20", "fd00::/8"]],
-            "what": "The networks a sender may connect from: CIDR blocks such as `10.0.0.0/8`, or single addresses. A connection from anywhere else is closed before any of it is read, and a datagram from anywhere else is dropped. Without it, a TCP receiver needs `trustedAuthorities`, and admits every sender whose certificate chains to one of them. A UDP receiver needs it. A datagram's source address is whatever its sender writes, so over UDP it admits whoever can reach the port and claim an address in these networks."
+            "what": "The networks a sender may connect from: CIDR blocks such as `10.0.0.0/8`, or single addresses. A connection from anywhere else is closed before any of it is read, and a datagram from anywhere else is dropped. Without it, a TCP receiver needs `trustedAuthorities` or `trustedFingerprints`, and admits every sender whose certificate they trust. A UDP receiver needs it. A datagram's source address is whatever its sender writes, so over UDP it admits whoever can reach the port and claim an address in these networks."
           },
           {
             "name": "certificate",
@@ -4945,10 +5101,10 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities a sender's certificate must chain to, as PEM. With any, every sender must present a certificate. A UDP receiver takes none."
+            "what": "The authorities that issued the senders' certificates, or a sender's own certificate, as PEM. With any, every sender must present a certificate. A UDP receiver takes none."
           },
           {
-            "name": "senderFingerprints",
+            "name": "trustedFingerprints",
             "type": "list of strings",
             "absent": "none",
             "examples": [
@@ -4956,14 +5112,14 @@
                 "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
               ]
             ],
-            "what": "Senders it admits by their own certificate, whoever issued it: each the certificate's fingerprint as RFC 5425 writes one, `sha-256:` or `sha-1:` then its hash in hex bytes joined by colons. With any, every sender must present a certificate. The certificate's dates are not checked, so a sender stays admitted after its certificate expires until its fingerprint is removed. A UDP receiver takes none."
+            "what": "Fingerprints of the senders' own certificates, whoever issued them, as `sha-256:AB:CD:…` or `sha-1:…`. With any, every sender must present a certificate. An expired certificate is refused. A UDP receiver takes none."
           },
           {
             "name": "senderNames",
             "type": "list of strings",
             "absent": "none",
             "examples": [["*.example.com", "collector-1.example.org"]],
-            "what": "Of the senders whose certificate chains to `trustedAuthorities`, only those issued to one of these hosts: by the certificate's DNS names, or its common name where it has none. `*.example.com` stands for any one host in example.com. Needs `trustedAuthorities`. A UDP receiver takes none."
+            "what": "Admits only senders whose certificate is issued to one of these hosts, by its DNS names, or its common name where it has none. `*.example.com` stands for any one host in example.com. Needs `trustedAuthorities` or `trustedFingerprints`. A UDP receiver takes none."
           },
           {
             "name": "maxRequestBytes",
@@ -5030,7 +5186,7 @@
           },
           {
             "section": "TLS",
-            "settings": ["certificate", "trustedAuthorities", "senderFingerprints", "senderNames"]
+            "settings": ["certificate", "trustedAuthorities", "trustedFingerprints", "senderNames"]
           },
           {
             "section": "Limits",
@@ -5090,10 +5246,10 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities a sender's certificate must chain to, as PEM. With any, every sender must present a certificate."
+            "what": "The authorities that issued the senders' certificates, or a sender's own certificate, as PEM. With any, every sender must present a certificate."
           },
           {
-            "name": "senderFingerprints",
+            "name": "trustedFingerprints",
             "type": "list of strings",
             "absent": "none",
             "examples": [
@@ -5101,14 +5257,14 @@
                 "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
               ]
             ],
-            "what": "Senders it admits by their own certificate, whoever issued it: each the certificate's fingerprint as RFC 5425 writes one, `sha-256:` or `sha-1:` then its hash in hex bytes joined by colons. With any, every sender must present a certificate. The certificate's dates are not checked, so a sender stays admitted after its certificate expires until its fingerprint is removed."
+            "what": "Fingerprints of the senders' own certificates, whoever issued them, as `sha-256:AB:CD:…` or `sha-1:…`. With any, every sender must present a certificate. An expired certificate is refused."
           },
           {
             "name": "senderNames",
             "type": "list of strings",
             "absent": "none",
             "examples": [["*.example.com", "syslog-1.example.org"]],
-            "what": "Of the senders whose certificate chains to `trustedAuthorities`, only those issued to one of these hosts: by the certificate's DNS names, or its common name where it has none. `*.example.com` stands for any one host in example.com. Needs `trustedAuthorities`."
+            "what": "Admits only senders whose certificate is issued to one of these hosts, by its DNS names, or its common name where it has none. `*.example.com` stands for any one host in example.com. Needs `trustedAuthorities` or `trustedFingerprints`."
           },
           {
             "name": "maxRequestBytes",
@@ -5153,7 +5309,7 @@
           },
           {
             "section": "TLS",
-            "settings": ["certificate", "trustedAuthorities", "senderFingerprints", "senderNames"]
+            "settings": ["certificate", "trustedAuthorities", "trustedFingerprints", "senderNames"]
           },
           {
             "section": "Limits",
@@ -5213,10 +5369,10 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities a sender's certificate must chain to, as PEM. With any, every sender must present a certificate."
+            "what": "The authorities that issued the senders' certificates, or a sender's own certificate, as PEM. With any, every sender must present a certificate."
           },
           {
-            "name": "senderFingerprints",
+            "name": "trustedFingerprints",
             "type": "list of strings",
             "absent": "none",
             "examples": [
@@ -5224,14 +5380,14 @@
                 "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
               ]
             ],
-            "what": "Senders it admits by their own certificate, whoever issued it: each the certificate's fingerprint as RFC 5425 writes one, `sha-256:` or `sha-1:` then its hash in hex bytes joined by colons. With any, every sender must present a certificate. The certificate's dates are not checked, so a sender stays admitted after its certificate expires until its fingerprint is removed."
+            "what": "Fingerprints of the senders' own certificates, whoever issued them, as `sha-256:AB:CD:…` or `sha-1:…`. With any, every sender must present a certificate. An expired certificate is refused."
           },
           {
             "name": "senderNames",
             "type": "list of strings",
             "absent": "none",
             "examples": [["*.example.com", "syslog-1.example.org"]],
-            "what": "Of the senders whose certificate chains to `trustedAuthorities`, only those issued to one of these hosts: by the certificate's DNS names, or its common name where it has none. `*.example.com` stands for any one host in example.com. Needs `trustedAuthorities`."
+            "what": "Admits only senders whose certificate is issued to one of these hosts, by its DNS names, or its common name where it has none. `*.example.com` stands for any one host in example.com. Needs `trustedAuthorities` or `trustedFingerprints`."
           },
           {
             "name": "maxRequestBytes",
@@ -5284,7 +5440,7 @@
           },
           {
             "section": "TLS",
-            "settings": ["certificate", "trustedAuthorities", "senderFingerprints", "senderNames"]
+            "settings": ["certificate", "trustedAuthorities", "trustedFingerprints", "senderNames"]
           },
           {
             "section": "Limits",
@@ -5626,11 +5782,22 @@
             "what": "Trusted authorities the destination's certificate may chain to, as PEM, for a certificate from your organization's authority rather than a public one."
           },
           {
+            "name": "trustedFingerprints",
+            "type": "list of strings",
+            "absent": "none",
+            "examples": [
+              [
+                "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
+              ]
+            ],
+            "what": "Leave this out. The leader refuses it here, because Kafka connections verify a server by `trustedAuthorities` alone."
+          },
+          {
             "name": "trustPublic",
             "type": "bool",
             "absent": "trusted",
             "examples": [false],
-            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities`. `false` accepts only certificates from `trustedAuthorities`."
+            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities` and `trustedFingerprints`. `false` accepts only what those two trust."
           },
           {
             "name": "compression",
@@ -5747,6 +5914,7 @@
               "field",
               "certificate",
               "trustedAuthorities",
+              "trustedFingerprints",
               "trustPublic"
             ]
           },
@@ -6020,14 +6188,25 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities the destination's certificate may chain to, as PEM, for a certificate from your organization's authority rather than a public one."
+            "what": "The authority that issued the destination's certificate, or that certificate itself, as PEM. Use it when no public authority issued the certificate, or when `trustPublic` is `false`."
+          },
+          {
+            "name": "trustedFingerprints",
+            "type": "list of strings",
+            "absent": "none",
+            "examples": [
+              [
+                "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
+              ]
+            ],
+            "what": "Fingerprints of the destination's own certificate, whoever issued it, as `sha-256:AB:CD:…` or `sha-1:…`. An expired certificate is refused. So is one that names another host."
           },
           {
             "name": "trustPublic",
             "type": "bool",
             "absent": "trusted",
             "examples": [false],
-            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities`. `false` accepts only certificates from `trustedAuthorities`."
+            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities` and `trustedFingerprints`. `false` accepts only what those two trust."
           },
           {
             "name": "auth",
@@ -6175,6 +6354,7 @@
               "defaultIndex",
               "certificate",
               "trustedAuthorities",
+              "trustedFingerprints",
               "trustPublic",
               "auth",
               "username",
@@ -6348,14 +6528,25 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities the destination's certificate may chain to, as PEM, for a certificate from your organization's authority rather than a public one."
+            "what": "The authority that issued the destination's certificate, or that certificate itself, as PEM. Use it when no public authority issued the certificate, or when `trustPublic` is `false`."
+          },
+          {
+            "name": "trustedFingerprints",
+            "type": "list of strings",
+            "absent": "none",
+            "examples": [
+              [
+                "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
+              ]
+            ],
+            "what": "Fingerprints of the destination's own certificate, whoever issued it, as `sha-256:AB:CD:…` or `sha-1:…`. An expired certificate is refused. So is one that names another host."
           },
           {
             "name": "trustPublic",
             "type": "bool",
             "absent": "trusted",
             "examples": [false],
-            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities`. `false` accepts only certificates from `trustedAuthorities`."
+            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities` and `trustedFingerprints`. `false` accepts only what those two trust."
           },
           {
             "name": "compression",
@@ -6419,6 +6610,7 @@
               "acknowledgement",
               "certificate",
               "trustedAuthorities",
+              "trustedFingerprints",
               "trustPublic"
             ]
           },
@@ -6574,14 +6766,25 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities the destination's certificate may chain to, as PEM, for a certificate from your organization's authority rather than a public one. Only on an `https://` URL."
+            "what": "The authority that issued the destination's certificate, or that certificate itself, as PEM. Use it when no public authority issued the certificate, or when `trustPublic` is `false`. Only on an `https://` URL."
+          },
+          {
+            "name": "trustedFingerprints",
+            "type": "list of strings",
+            "absent": "none",
+            "examples": [
+              [
+                "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
+              ]
+            ],
+            "what": "Fingerprints of the destination's own certificate, whoever issued it, as `sha-256:AB:CD:…` or `sha-1:…`. An expired certificate is refused. So is one that names another host."
           },
           {
             "name": "trustPublic",
             "type": "bool",
             "absent": "trusted",
             "examples": [false],
-            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities`. `false` accepts only certificates from `trustedAuthorities`."
+            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities` and `trustedFingerprints`. `false` accepts only what those two trust."
           },
           {
             "name": "compression",
@@ -6639,6 +6842,7 @@
             "settings": [
               "certificate",
               "trustedAuthorities",
+              "trustedFingerprints",
               "trustPublic",
               "compression",
               "compressionLevel",
@@ -6734,14 +6938,25 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities the destination's certificate may chain to, as PEM, for a certificate from your organization's authority rather than a public one. Only on an `https://` URL."
+            "what": "The authority that issued the destination's certificate, or that certificate itself, as PEM. Use it when no public authority issued the certificate, or when `trustPublic` is `false`. Only on an `https://` URL."
+          },
+          {
+            "name": "trustedFingerprints",
+            "type": "list of strings",
+            "absent": "none",
+            "examples": [
+              [
+                "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
+              ]
+            ],
+            "what": "Fingerprints of the destination's own certificate, whoever issued it, as `sha-256:AB:CD:…` or `sha-1:…`. An expired certificate is refused. So is one that names another host."
           },
           {
             "name": "trustPublic",
             "type": "bool",
             "absent": "trusted",
             "examples": [false],
-            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities`. `false` accepts only certificates from `trustedAuthorities`."
+            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities` and `trustedFingerprints`. `false` accepts only what those two trust."
           },
           {
             "name": "inFlight",
@@ -6784,6 +6999,7 @@
               "authEndpoint",
               "certificate",
               "trustedAuthorities",
+              "trustedFingerprints",
               "trustPublic",
               "inFlight",
               "maxRequestBytes",
@@ -6875,14 +7091,25 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities the destination's certificate may chain to, as PEM, for a certificate from your organization's authority rather than a public one. Only on an `https://` URL."
+            "what": "The authority that issued the destination's certificate, or that certificate itself, as PEM. Use it when no public authority issued the certificate, or when `trustPublic` is `false`. Only on an `https://` URL."
+          },
+          {
+            "name": "trustedFingerprints",
+            "type": "list of strings",
+            "absent": "none",
+            "examples": [
+              [
+                "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
+              ]
+            ],
+            "what": "Fingerprints of the destination's own certificate, whoever issued it, as `sha-256:AB:CD:…` or `sha-1:…`. An expired certificate is refused. So is one that names another host."
           },
           {
             "name": "trustPublic",
             "type": "bool",
             "absent": "trusted",
             "examples": [false],
-            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities`. `false` accepts only certificates from `trustedAuthorities`."
+            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities` and `trustedFingerprints`. `false` accepts only what those two trust."
           },
           {
             "name": "inFlight",
@@ -6916,6 +7143,7 @@
             "settings": [
               "certificate",
               "trustedAuthorities",
+              "trustedFingerprints",
               "trustPublic",
               "inFlight",
               "maxRequestBytes",
@@ -7013,14 +7241,25 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities the destination's certificate may chain to, as PEM, for a certificate from your organization's authority rather than a public one. Only on an `https://` URL."
+            "what": "The authority that issued the destination's certificate, or that certificate itself, as PEM. Use it when no public authority issued the certificate, or when `trustPublic` is `false`. Only on an `https://` URL."
+          },
+          {
+            "name": "trustedFingerprints",
+            "type": "list of strings",
+            "absent": "none",
+            "examples": [
+              [
+                "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
+              ]
+            ],
+            "what": "Fingerprints of the destination's own certificate, whoever issued it, as `sha-256:AB:CD:…` or `sha-1:…`. An expired certificate is refused. So is one that names another host."
           },
           {
             "name": "trustPublic",
             "type": "bool",
             "absent": "trusted",
             "examples": [false],
-            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities`. `false` accepts only certificates from `trustedAuthorities`."
+            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities` and `trustedFingerprints`. `false` accepts only what those two trust."
           },
           {
             "name": "compression",
@@ -7078,6 +7317,7 @@
             "settings": [
               "certificate",
               "trustedAuthorities",
+              "trustedFingerprints",
               "trustPublic",
               "compression",
               "compressionLevel",
@@ -7225,14 +7465,25 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities the destination's certificate may chain to, as PEM, for a certificate from your organization's authority rather than a public one."
+            "what": "The authority that issued the destination's certificate, or that certificate itself, as PEM. Use it when no public authority issued the certificate, or when `trustPublic` is `false`."
+          },
+          {
+            "name": "trustedFingerprints",
+            "type": "list of strings",
+            "absent": "none",
+            "examples": [
+              [
+                "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
+              ]
+            ],
+            "what": "Fingerprints of the destination's own certificate, whoever issued it, as `sha-256:AB:CD:…` or `sha-1:…`. An expired certificate is refused. So is one that names another host."
           },
           {
             "name": "trustPublic",
             "type": "bool",
             "absent": "trusted",
             "examples": [false],
-            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities`. `false` accepts only certificates from `trustedAuthorities`."
+            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities` and `trustedFingerprints`. `false` accepts only what those two trust."
           }
         ],
         "reads": ["__destination.prefix"],
@@ -7254,6 +7505,7 @@
               "otherKeysColumn",
               "certificate",
               "trustedAuthorities",
+              "trustedFingerprints",
               "trustPublic"
             ]
           },
@@ -7331,14 +7583,25 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities the destination's certificate may chain to, as PEM, for a certificate from your organization's authority rather than a public one."
+            "what": "The authority that issued the destination's certificate, or that certificate itself, as PEM. Use it when no public authority issued the certificate, or when `trustPublic` is `false`."
+          },
+          {
+            "name": "trustedFingerprints",
+            "type": "list of strings",
+            "absent": "none",
+            "examples": [
+              [
+                "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
+              ]
+            ],
+            "what": "Fingerprints of the destination's own certificate, whoever issued it, as `sha-256:AB:CD:…` or `sha-1:…`. An expired certificate is refused. So is one that names another host."
           },
           {
             "name": "trustPublic",
             "type": "bool",
             "absent": "trusted",
             "examples": [false],
-            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities`. `false` accepts only certificates from `trustedAuthorities`."
+            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities` and `trustedFingerprints`. `false` accepts only what those two trust."
           }
         ],
         "reads": ["__destination.prefix"],
@@ -7356,6 +7619,7 @@
               "otherKeysColumn",
               "certificate",
               "trustedAuthorities",
+              "trustedFingerprints",
               "trustPublic"
             ]
           },
@@ -7492,14 +7756,25 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities the destination's certificate may chain to, as PEM, for a certificate from your organization's authority rather than a public one."
+            "what": "The authority that issued the destination's certificate, or that certificate itself, as PEM. Use it when no public authority issued the certificate, or when `trustPublic` is `false`."
+          },
+          {
+            "name": "trustedFingerprints",
+            "type": "list of strings",
+            "absent": "none",
+            "examples": [
+              [
+                "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
+              ]
+            ],
+            "what": "Fingerprints of the destination's own certificate, whoever issued it, as `sha-256:AB:CD:…` or `sha-1:…`. An expired certificate is refused. So is one that names another host."
           },
           {
             "name": "trustPublic",
             "type": "bool",
             "absent": "trusted",
             "examples": [false],
-            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities`. `false` accepts only certificates from `trustedAuthorities`."
+            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities` and `trustedFingerprints`. `false` accepts only what those two trust."
           }
         ],
         "reads": ["__destination.prefix"],
@@ -7523,6 +7798,7 @@
               "otherKeysColumn",
               "certificate",
               "trustedAuthorities",
+              "trustedFingerprints",
               "trustPublic"
             ]
           },
@@ -7929,14 +8205,25 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities the catalog and the store's certificate may chain to, as PEM, for a certificate from your organization's authority rather than a public one."
+            "what": "The authorities that issued the catalog's and the store's certificates, or those certificates themselves, as PEM. Use it when no public authority issued them, or when `trustPublic` is `false`."
+          },
+          {
+            "name": "trustedFingerprints",
+            "type": "list of strings",
+            "absent": "none",
+            "examples": [
+              [
+                "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
+              ]
+            ],
+            "what": "Fingerprints of the source's own certificate, whoever issued it, as `sha-256:AB:CD:…` or `sha-1:…`. An expired certificate is refused. So is one that names another host."
           },
           {
             "name": "trustPublic",
             "type": "bool",
             "absent": "trusted",
             "examples": [false],
-            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities`. `false` accepts only certificates from `trustedAuthorities`."
+            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities` and `trustedFingerprints`. `false` accepts only what those two trust."
           },
           {
             "name": "compression",
@@ -8019,6 +8306,7 @@
               "signingName",
               "certificate",
               "trustedAuthorities",
+              "trustedFingerprints",
               "trustPublic"
             ]
           },
@@ -8266,14 +8554,25 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities the store's certificate may chain to, as PEM, for a certificate from your organization's authority rather than a public one."
+            "what": "The authority that issued the store's certificate, or that certificate itself, as PEM. Use it when no public authority issued the certificate, or when `trustPublic` is `false`."
+          },
+          {
+            "name": "trustedFingerprints",
+            "type": "list of strings",
+            "absent": "none",
+            "examples": [
+              [
+                "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
+              ]
+            ],
+            "what": "Fingerprints of the source's own certificate, whoever issued it, as `sha-256:AB:CD:…` or `sha-1:…`. An expired certificate is refused. So is one that names another host."
           },
           {
             "name": "trustPublic",
             "type": "bool",
             "absent": "trusted",
             "examples": [false],
-            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities`. `false` accepts only certificates from `trustedAuthorities`."
+            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities` and `trustedFingerprints`. `false` accepts only what those two trust."
           },
           {
             "name": "compression",
@@ -8353,6 +8652,7 @@
               "profileArn",
               "certificate",
               "trustedAuthorities",
+              "trustedFingerprints",
               "trustPublic"
             ]
           },
@@ -8459,14 +8759,25 @@
             "examples": [
               "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
             ],
-            "what": "Trusted authorities the database's certificate may chain to, as PEM, for a certificate from your organization's authority rather than a public one. Only with `tls` `require`."
+            "what": "The authority that issued the database's certificate, or that certificate itself, as PEM. Use it when no public authority issued the certificate, or when `trustPublic` is `false`. Only with `tls` `require`."
+          },
+          {
+            "name": "trustedFingerprints",
+            "type": "list of strings",
+            "absent": "none",
+            "examples": [
+              [
+                "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
+              ]
+            ],
+            "what": "Fingerprints of the source's own certificate, whoever issued it, as `sha-256:AB:CD:…` or `sha-1:…`. An expired certificate is refused. So is one that names another host."
           },
           {
             "name": "trustPublic",
             "type": "bool",
             "absent": "trusted",
             "examples": [false],
-            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities`. `false` accepts only certificates from `trustedAuthorities`."
+            "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities` and `trustedFingerprints`. `false` accepts only what those two trust."
           },
           {
             "name": "table",
@@ -8525,6 +8836,7 @@
               "tls",
               "certificate",
               "trustedAuthorities",
+              "trustedFingerprints",
               "trustPublic",
               "table"
             ]

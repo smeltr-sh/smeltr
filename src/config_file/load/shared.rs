@@ -13,6 +13,7 @@ pub(super) use crate::io::framing::Framing;
 pub(super) use crate::io::framing::{ByteOrder, Counts, LengthPrefix};
 pub(super) use crate::io::line_breaker::{LineBreaker, PER_LINE};
 pub(super) use crate::io::logs::LogsSourceConfig;
+use crate::io::peers::Fingerprint;
 pub(super) use crate::io::settings::{
     AccessKey, Acknowledgement, Address, AfterCommit, AssumedBy, AssumedRole, AwsSignIn, BulkAction, CatalogSignIn,
     Cloud, ConnectionLimits, DeltaDestinationConfig, DeltaTable, DestinationKind, Endpoint, EntraSignIn,
@@ -174,7 +175,13 @@ pub(super) fn to_tls(dto: &TlsDto, of: &str, side: Side) -> Option<Tls> {
         authorities: dto.trusted_authorities.clone(),
         trust_public: side != Side::Server && dto.trust_public != Some(false),
         side,
-        senders: Default::default(),
+        // What does not read was refused at save.
+        peers: crate::io::settings::Peers {
+            fingerprints: (dto.trusted_fingerprints.iter())
+                .filter_map(|f| Fingerprint::parse(f).ok())
+                .collect(),
+            sender_names: Vec::new(),
+        },
     })
 }
 
@@ -358,16 +365,17 @@ pub(super) fn check_tls(tls: &TlsDto, what: &str, errors: &mut ItemErrors<'_>) {
             "{what} names a `certificate` by a blank name. Choose one from the list"
         ));
     }
-    if tls.certificate.is_none() && tls.trusted_authorities.is_none() && tls.trust_public == Some(true) {
+    let trusts = tls.trusted_authorities.is_some() || !tls.trusted_fingerprints.is_empty();
+    if tls.certificate.is_none() && !trusts && tls.trust_public == Some(true) {
         errors.at("trustPublic").push(format!(
-            "{what} names neither a certificate nor trusted authorities, so trust public roots changes nothing. Choose a \
-             certificate or paste trusted authorities, or leave trust public roots at its default"
+            "{what} names no certificate, trusted authorities or trusted fingerprints, so trust public roots changes \
+             nothing. Give one of them, or leave trust public roots at its default"
         ));
     }
-    if tls.trust_public == Some(false) && tls.trusted_authorities.is_none() {
+    if tls.trust_public == Some(false) && !trusts {
         errors.at("trustPublic").push(format!(
-            "{what} trusts no public root and names no trusted authority, so nothing it connects to could be verified. \
-             Paste its trusted authorities, or trust public roots"
+            "{what} trusts no public root and names no trusted authority or fingerprint, so nothing it connects to \
+             could be verified. Give its trusted authorities or trusted fingerprints, or trust public roots"
         ));
     }
     if let Some(authorities) = &tls.trusted_authorities
@@ -376,6 +384,24 @@ pub(super) fn check_tls(tls: &TlsDto, what: &str, errors: &mut ItemErrors<'_>) {
         errors.at("trustedAuthorities").push(format!(
             "{what} trusts what is not a certificate authority: {why}. Leave it out to verify a far end against \
              the public roots"
+        ));
+    }
+    for fingerprint in &tls.trusted_fingerprints {
+        if let Err(why) = Fingerprint::parse(fingerprint) {
+            errors.at("trustedFingerprints").push(format!(
+                "{what} trusts {fingerprint:?}, which is not a fingerprint: {why}. Write one as sha-256:AB:CD:…"
+            ));
+        }
+    }
+}
+
+/// Refuses trusted fingerprints on a connector whose client library checks a server's certificate itself, by its
+/// roots alone.
+pub(super) fn check_no_fingerprints(tls: &TlsDto, what: &str, errors: &mut ItemErrors<'_>) {
+    if !tls.trusted_fingerprints.is_empty() {
+        errors.at("trustedFingerprints").push(format!(
+            "{what} names trusted fingerprints, which Kafka and MySQL connections cannot check. Paste its trusted \
+             authorities instead"
         ));
     }
 }

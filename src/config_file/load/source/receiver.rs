@@ -106,9 +106,9 @@ impl<Kind: ReceiverKindDto> SourceSpec for ReceiverSourceDto<Kind, Kind::Framing
     }
 
     fn loaded_tls(&self, of: &str) -> Option<Tls> {
-        to_tls(&self.tls.tls(), of, Side::Server).map(|served| Tls {
-            senders: to_senders(&self.tls),
-            ..served
+        to_tls(&self.tls.tls(), of, Side::Server).map(|mut served| {
+            served.peers.sender_names = self.tls.sender_names.iter().map(|n| n.trim().to_string()).collect();
+            served
         })
     }
 
@@ -149,20 +149,8 @@ fn receiver_config<'a>(
     })
 }
 
-/// Whom a receiver admits by a sender's certificate besides its authorities. What does not read was refused at save.
-fn to_senders(tls: &ServedTlsDto) -> crate::io::settings::Senders {
-    crate::io::settings::Senders {
-        fingerprints: tls
-            .sender_fingerprints
-            .iter()
-            .filter_map(|f| crate::io::senders::Fingerprint::parse(f).ok())
-            .collect(),
-        names: tls.sender_names.iter().map(|n| n.trim().to_string()).collect(),
-    }
-}
-
 /// What a receiver must be before it can listen: a port, an address that is one, a certificate to serve, and someone
-/// it admits. With no token, authorities or sender fingerprints to admit a sender by, anyone who can reach the port
+/// it admits. With no token, authorities or fingerprints to admit a sender by, anyone who can reach the port
 /// could send.
 fn check_receiver(
     what: &str,
@@ -274,7 +262,7 @@ fn check_socket_receiver(
 }
 
 /// What every receiver's listener must be: a port, and a certificate to serve where it serves TLS. Whether its
-/// authorities or sender fingerprints vouch for a sender, which then needs nothing else to be admitted.
+/// authorities or fingerprints vouch for a sender, which then needs nothing else to be admitted.
 fn check_listener(what: &str, listener: &ReceiverSettingsDto, tls: &ServedTlsDto, errors: &mut ItemErrors<'_>) -> bool {
     let ReceiverSettingsDto {
         port,
@@ -299,16 +287,8 @@ fn check_listener(what: &str, listener: &ReceiverSettingsDto, tls: &ServedTlsDto
             MaxRequestBytes::MIN
         ));
     }
-    for fingerprint in &tls.sender_fingerprints {
-        if let Err(why) = crate::io::senders::Fingerprint::parse(fingerprint) {
-            errors.at("senderFingerprints").push(format!(
-                "{what} admits a sender by {fingerprint:?}, which is not a fingerprint: {why}. Write one as \
-                 sha-256:AB:CD:…"
-            ));
-        }
-    }
     for name in &tls.sender_names {
-        if !crate::io::senders::is_host(name.trim()) {
+        if !crate::io::peers::is_host(name.trim()) {
             errors.at("senderNames").push(format!(
                 "{what} admits senders named {name:?}, which is not a host name; give one as host.example.com, or \
                  *.example.com for any host in it"
@@ -316,11 +296,12 @@ fn check_listener(what: &str, listener: &ReceiverSettingsDto, tls: &ServedTlsDto
         }
     }
     let authorities = tls.trusted_authorities.as_deref().is_some_and(|a| !blank(a));
-    if !tls.sender_names.is_empty() && !authorities {
+    let vouches = authorities || !tls.trusted_fingerprints.is_empty();
+    if !tls.sender_names.is_empty() && !vouches {
         errors.at("senderNames").push(format!(
-            "{what} names its senders' hosts and trusts no authority, so no certificate can match those names; paste \
-             the trusted authorities their certificates chain to"
+            "{what} names its senders' hosts and trusts no authority or fingerprint, so it would admit none of them; \
+             give the authorities that issued their certificates, or their certificates' fingerprints"
         ));
     }
-    authorities || !tls.sender_fingerprints.is_empty()
+    vouches
 }

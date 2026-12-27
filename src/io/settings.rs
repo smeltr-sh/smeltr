@@ -223,17 +223,18 @@ pub struct Tls {
     /// Which side presents `certificate`, which is what its leaf has to permit: a receiver to its senders, every
     /// other connector connecting out.
     pub side: crate::io::trust::Side,
-    /// A receiver's: whom it admits by a sender's certificate besides `authorities`. A client's is empty.
-    pub senders: Senders,
+    /// The peers it admits whoever issued their certificates, and the sender names every sender must match.
+    pub peers: Peers,
 }
 
-/// Whom a receiver admits by a sender's certificate (`io::senders`, RFC 5425 5): any whose certificate is one of
-/// `fingerprints`, and, of those chaining to its authorities, only one issued to a host of `names` when it names any.
+/// The peers a connector names (`io::peers`): any whose certificate is one of `fingerprints` needs no root to
+/// vouch for it.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Senders {
-    pub fingerprints: Vec<crate::io::senders::Fingerprint>,
-    /// Host names, each maybe `*.` and a domain, which stands for any one label before it.
-    pub names: Vec<String>,
+pub struct Peers {
+    pub fingerprints: Vec<crate::io::peers::Fingerprint>,
+    /// A receiver's: the hosts a sender's certificate must be issued to one of, when any are named. Each is a host
+    /// name, maybe `*.` and a domain, which stands for any one label before it.
+    pub sender_names: Vec<String>,
 }
 
 /// A Confluent Schema Registry: where it is, and who signs in to it. Reached under its connector's TLS.

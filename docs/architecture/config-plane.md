@@ -317,12 +317,16 @@ session timeout before the group hands it on.
 
 A connector's TLS is its own settings: the certificate it presents, which is
 an entry of the leader's list named by name (`security.md`, A connector's
-certificate), and the trusted authorities it verifies the far end against,
-PEM in the bundle. A worker presents the entry's newest version. A form's
-save refuses a name the list does not hold. A client
-trusts the authorities on top of the public roots, Mozilla's and its host's,
-unless told to trust the authorities alone; a receiver serves the certificate
-and admits by the authorities alone. One shape for every
+certificate), and what it verifies the far end against, in the bundle: trusted
+authorities, as PEM, and trusted fingerprints, each naming the far
+end's own certificate. A worker presents the entry's newest version. A form's
+save refuses a name the list does not hold. A client trusts these on top of
+the public roots, Mozilla's and its host's, unless told to trust these alone; a
+receiver serves the certificate and admits by these alone. Either way a
+certificate must be within its dates and issued to the server's host, or to a
+sender name where the receiver lists any. A Kafka or MySQL connector takes no
+fingerprints, because its client library verifies a server by authorities
+alone. One shape for every
 connector, because a connector must not have to know that one kind of client
 reaches TLS through properties and another through a client the code builds.
 TLS a connector also answers by hand, or under a protocol that negotiates no

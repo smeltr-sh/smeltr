@@ -241,7 +241,7 @@ impl RemoteWrite {
 pub fn transport(
     config: &PrometheusDestinationConfig,
     credentials: &[(String, String)],
-    agent: &ureq::config::Config,
+    agent: &super::http::AgentConfig,
 ) -> HttpTransport {
     let (content_type, version) = match config.version {
         RemoteWriteVersion::V1 => ("application/x-protobuf", "0.1.0"),
@@ -2432,7 +2432,7 @@ mod tests {
                 + RemoteWrite::COPIES * protocol().size(&item, None),
             "its item, and what it adds to each copy of the body"
         );
-        let config = ureq::Agent::config_builder().proxy(None).build();
+        let config = super::super::http::AgentConfig::direct();
         let make = || HttpTransport::new("http://unused.invalid", "application/x-protobuf", Vec::new(), &config);
         let d = crate::io::http::HttpDestinationBuilder::new(protocol()).with_senders(vec![make()], 1);
         let cost = crate::io::Destination::sending_cost(&d).expect("a destination that sends requests");

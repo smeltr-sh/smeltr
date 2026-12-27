@@ -9,7 +9,8 @@
 //!   A[the connector's authorities] --> R
 //! ```
 //!
-//! A receiver never takes these: whom it admits is its own authorities alone (`io::receiver`). What a connector
+//! A receiver never takes these: whom it admits is its own authorities and fingerprints alone (`io::receiver`), and a
+//! peer trusted by its own certificate is checked in `io::peers`. What a connector
 //! presents, a client's certificate or a receiver's, is read here too ([`presented`]), so every connector says the
 //! same thing about a certificate or a key it cannot use.
 
@@ -20,8 +21,9 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use x509_parser::certificate::X509Certificate;
 
 use super::IoError;
+use crate::io::peers::{Fingerprint, Hash};
 use crate::io::secrets::HeldSecrets;
-use crate::io::settings::Tls;
+use crate::io::settings::{Peers, Tls};
 
 /// Mozilla's roots and the host's, read once per process. A host store that will not read, wholly or in part, is
 /// logged and left out, so the public roots still verify what Mozilla's alone would.
@@ -61,13 +63,14 @@ pub(crate) fn trusting(authorities: Vec<CertificateDer<'static>>, trust_public: 
     public.iter().cloned().chain(authorities).collect()
 }
 
-/// `roots` as a ureq client takes them.
-pub(crate) fn ureq_roots(tls: Option<&Tls>) -> Result<ureq::tls::RootCerts, IoError> {
-    let roots = roots(tls)?
-        .iter()
-        .map(|der| ureq::tls::Certificate::from_der(der.as_ref()).to_owned())
-        .collect();
-    Ok(ureq::tls::RootCerts::Specific(Arc::new(roots)))
+/// The peers `tls` names: by fingerprint, and by each certificate it trusts, which may be a peer's own.
+pub(crate) fn peers(tls: &Tls) -> Result<Peers, IoError> {
+    let mut peers = tls.peers.clone();
+    if let Some(pem) = &tls.authorities {
+        let trusted = certificates(&tls.of, pem, "what it trusts")?;
+        (peers.fingerprints).extend(trusted.iter().map(|der| Fingerprint::of(Hash::Sha256, der)));
+    }
+    Ok(peers)
 }
 
 /// A ureq client's TLS speaking none of its own: the public roots, and no certificate.
@@ -334,7 +337,7 @@ mod tests {
             authorities: authorities.map(str::to_string),
             trust_public,
             side: Side::Client,
-            senders: Default::default(),
+            peers: Default::default(),
         }
     }
 

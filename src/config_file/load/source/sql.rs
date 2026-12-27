@@ -17,6 +17,9 @@ impl SourceSpec for SqlSourceDto {
         } = sql;
         let what = format!("source {:?}", s.id);
         check_sql_connection(connection, tls, &what, "the database the query runs in", errors);
+        if kind == SqlKind::MySql {
+            check_no_fingerprints(tls, &what, errors);
+        }
         let read = SqlRead {
             query,
             mode,
