@@ -111,13 +111,6 @@ merge cleanly by construction.
 **Reuses:** one file per pipeline, which was split for exactly this; the
 leader's git repository.
 
-A branch is deleted by whoever created it or by anyone holding `deployer`
-on the objects it touches, warning when it carries someone else's
-commits. There is no upload endpoint and no bundle archive: configuration
-reaches a leader through the GUI, which commits to a branch, or through
-an external git store, which is the same mechanism with somebody else's
-host holding `main`.
-
 **Worse:** every save is a commit, so a branch accumulates history a
 user never chose to write. That is the cost of never losing work, and
 squash-on-merge keeps `main` readable.
@@ -134,8 +127,7 @@ If `main` has moved, the branch is brought current and its tests re-run
 before it can be deployed: merging is deploying, and a stale green
 result would put untested config in front of live data. A conflict
 belongs to the author, who wrote the content, rather than the reviewer,
-who may hold only `deployer` over it — refuse and reopen is honest until
-there is somewhere to resolve one.
+who may hold only `deployer` over it.
 
 Approval merges to `main` as one commit and deletes the branch. There is
 no separate deploy step: approval moves `main` and the deployed pointer
@@ -151,9 +143,6 @@ audit table.
 
 **Reuses:** git's own history and merge.
 
-**Worse:** a merge UI is real work if refuse-and-reopen turns out not to
-be enough.
-
 ## Validation: capture on workers, preview on the leader
 
 **Architecture:** control plane (live sampling), runtime stages
@@ -163,10 +152,9 @@ Workers own sources and destinations. A capture is a worker tapping its own
 ingest and reporting what it caught to the leader, outbound only. The
 invitation rides in the heartbeat response, as the design doc's Control plane
 describes. The leader compiles the branch and runs the *transform* over those
-records in process, with capture destinations, and the GUI shows output
-records, which route matched and where each record would have gone, and
-per-function metrics from the leader's own registry. A reviewer runs the same
-preview on a change.
+records in process, and the GUI shows output records, which route matched and
+where each record would have gone, and per-function metrics from the leader's
+own registry. A reviewer runs the same preview on a change.
 
 Two ways to get records. A tap on live ingest works for any source a
 worker is running. A read that does not advance the source is something a
