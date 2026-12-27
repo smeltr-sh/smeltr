@@ -308,11 +308,14 @@ other batch runs untouched, so the cost follows the configuration and the
 clock rather than the traffic. A record no route took is keyed on every batch,
 because a stream nothing selects is what those records are: a HEC or S2S
 sender's sourcetype, an Elasticsearch sender's index, an object's bucket and
-directory prefix up to its first dated segment, and otherwise the record's
-topic, which a receiver fills with the sender's address. A batch that
-`Unmatched` blocks is keyed too, before it is held: the stream that blocked
-it is the one to set up. It is held until a new config, so its records are
-keyed once.
+directories, and otherwise the record's topic, which a receiver fills with the
+sender's address. A date, an account or a sequence number in a directory's name
+would make one stream many, so each directory with a digit in it is written `*`,
+and `*` directories at the end are left out:
+`AWSLogs/123456789012/CloudTrail/2026/10/` is `AWSLogs/*/CloudTrail/`. A batch
+that `Unmatched` blocks is keyed too, before it is held: the stream that blocked
+it is the one to set up. It is held until a new config, so its records are keyed
+once.
 
 Senders are counted on every batch, since a sender that goes quiet is what they
 are for: each value of each string field a route delivers at the end of the
@@ -322,7 +325,7 @@ routes take is one record of its sender. A field is reported as counted in a win
 even when no record held it, because a sender is judged only where its field was
 counted. A field that passes its cap of values on a worker is counted no more
 there, and every report after says so; a value too long to name is not counted.
-Which fields an editor stopped watching or added (Control plane) reaches each
+Which fields an editor stopped watching or added (Normal detection) reaches each
 worker whole on every heartbeat answer.
 
 What one report carries is bounded by the code: a cap on field names per Parser
