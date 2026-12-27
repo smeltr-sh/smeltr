@@ -29,7 +29,7 @@ history, and a worker runs exactly one at a time.
                 └────── commit ◄──── acknowledgments ──┘
 ```
 
-Fourteen systems make this up. Six live inside a worker, five describe how work
+Fifteen systems make this up. Six live inside a worker, six describe how work
 reaches it, three cross both tiers. [Definitions](definitions.md) gives the
 one name each thing in the data path goes by.
 
@@ -47,6 +47,7 @@ one name each thing in the data path goes by.
 | [Config plane](architecture/config-plane.md) | the bundle, its validation, the schemas its records are held to, and how a change becomes a commit on `main` |
 | [Security](architecture/security.md) | trust between worker and leader, people and their access, credentials, and the cryptography under them |
 | [API](architecture/api.md) | the routes the leader answers, who may call each, and the shape of an answer |
+| [AI agent](architecture/ai-agent.md) | what a person's agent may do for them: its permissions, its instructions and what it reaches |
 | [Upgrades](architecture/upgrades.md) | what one build reads of what another wrote, and what a damaged store costs |
 | **Cross-cutting** | |
 | [Observability](architecture/observability.md) | the metrics registry and the cursors that read it, logs, and what each source's streams look like |
@@ -88,6 +89,8 @@ flowchart LR
   observability -- what each source and sender read --> normal[Normal detection]
   normal -- below-normal warnings --> control
   upgrades[Upgrades] -- which leader's deployments a worker takes --> control
+  security -- the gate, on every agent request --> agent[AI agent]
+  control -- the leader keeps its conversations --> agent
 ```
 
 ---

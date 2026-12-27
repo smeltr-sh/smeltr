@@ -236,8 +236,7 @@ pub fn listed() -> Vec<TableKey> {
 }
 
 /// Starts the thread that maintains the tables assigned to this worker, in turn, for as long as the process lives. Its
-/// runs take their memory from `memory`, which nothing else takes from, so a run never waits on what a destination
-/// holds.
+/// runs take their memory from `memory`, whose reserve no destination can hold.
 pub(crate) fn start_maintaining(memory: Arc<MemoryAccount>) -> std::io::Result<()> {
     crate::sync::spawn("smeltr-table-maintenance", move || {
         loop {
