@@ -669,13 +669,15 @@ async fn look(state: &AppState) -> Result<(), StoreError> {
         let (raised, cleared) = (changes.raised.len(), changes.cleared.len());
         match tell(state, channel, mail.as_ref(), changes).await {
             Ok(()) => {
+                // Ended before the line is logged: a line's fields are not evaluated when its level is off.
+                let failed_secs = state.alerts.took(&channel.id).map(|lasted| lasted.as_secs());
                 // Info: an alert sent is something an admin wants to see without asking for detail.
                 tracing::info!(
                     name: "sent", target: "alerts",
                     channel = %channel.name,
                     raised,
                     cleared,
-                    failed_secs = state.alerts.took(&channel.id).map(|lasted| lasted.as_secs()),
+                    failed_secs,
                     "an alert channel took what was sent"
                 );
             }
@@ -1191,6 +1193,30 @@ mod tests {
         assert!(alerts.took("c1").is_some(), "it had been failing");
         assert_eq!(alerts.took("c1"), None);
         assert!(alerts.failing().is_empty());
+    }
+
+    /// A send that lands ends the channel's failure whatever level is logged: nothing listens to the log here.
+    #[tokio::test]
+    async fn a_send_that_lands_ends_the_failure_when_its_line_is_not_logged() {
+        let app = axum::Router::new().route("/hook", axum::routing::post(|| async {}));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut c = channel(None);
+        c.kind = Kind::Webhook {
+            url: format!("http://{}/hook", listener.local_addr().unwrap()),
+            format: Format::GenericJson,
+            secret_header: None,
+        };
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = crate::leader::secrets_delivery_tests::state("alert-lands-unlogged");
+        // A warning already sent that is now over, so the look has its clearing to send.
+        let told = changes(&c, 5, &[warning(Condition::SourceUnreachable, "orders", None)], &[]).raised;
+        state.store.record_alerts_told(&told, &[]).unwrap();
+        state.store.put_settings(&[vec![c.clone()].entry()], None).unwrap();
+        state.alerts.failed(&c, "the webhook answered 500".to_string(), 5);
+
+        look(&state).await.unwrap();
+        assert!(state.store.alerts_told().unwrap().is_empty(), "the clearing was sent");
+        assert!(state.alerts.failing().is_empty());
     }
 
     #[test]

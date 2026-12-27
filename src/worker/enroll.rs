@@ -373,10 +373,11 @@ pub(crate) fn enroll_waiting(config: &WorkerConfig, worker_id: &str, leader_ca_p
         crate::logs::stop();
         std::process::exit(1);
     }
+    let failed_secs = failing.clear().map(|lasted| lasted.as_secs());
     tracing::info!(
         name: "enrolled", target: "enrollment",
         path = %config.state_dir.display(),
-        failed_secs = failing.clear().map(|lasted| lasted.as_secs()),
+        failed_secs,
         "enrolled, and the credential is saved"
     );
     t
