@@ -604,6 +604,10 @@
             "prs": [1918]
           },
           {
+            "text": "In your code and conditions, `isNull`, `== null`, `!= null` and `??` now always treat an object as null if it has no fields or all its fields are null. `keys` and `entries` now always leave out a field that holds such an object. Before, some of these objects counted as values, such as `{}` in an array or in a field declared as a `variant`.",
+            "prs": [2052]
+          },
+          {
             "text": "In a Code step, a number, text or an object that you add to an `array<variant>` with `push` or `insert` now keeps its value. Before, a number or an object became null, and text made the whole batch fail.",
             "prs": [2020]
           }
@@ -1813,7 +1817,7 @@
       },
       {
         "title": "A smaller image with no known CVEs",
-        "text": "The image is built on Wolfi and holds only glibc beside smeltr: no shell, git, curl or OpenSSL. All of smeltr's cryptography, Kafka's included, goes through AWS-LC's FIPS module.",
+        "text": "The image is built on Wolfi and holds only glibc beside smeltr: no shell, git, curl or OpenSSL. Smeltr's TLS uses AWS-LC's FIPS module.",
         "href": "/docs/release-extras"
       }
     ],
@@ -1970,7 +1974,7 @@
             "text": "The image holds no shell, git, curl or OpenSSL, and Trivy finds no known CVEs in it."
           },
           {
-            "text": "Kafka's TLS and SASL go through AWS-LC's FIPS module, as the rest of smeltr's cryptography does."
+            "text": "Kafka's TLS now uses AWS-LC's FIPS module."
           },
           {
             "text": "Revoking sessions, abandoning a certificate switch or rotation, and disconnecting the Git remote each ask first."

@@ -207,6 +207,15 @@ pub(crate) fn is_object(v: Encoded) -> bool {
     v.0.first() == Some(&OBJECT)
 }
 
+/// Whether `v` holds a value: a null holds none, nor does an object whose every field, at any depth, holds none.
+pub(crate) fn holds_a_value(v: Encoded) -> bool {
+    match read(v) {
+        Value::Null => false,
+        Value::Object(mut entries) => entries.any(|(_, field)| holds_a_value(field)),
+        _ => true,
+    }
+}
+
 /// The value at `key` inside the object `v`. `None` where `v` is no object or has no such key.
 pub(crate) fn member<'a>(v: Encoded<'a>, key: &str) -> Option<Encoded<'a>> {
     at(v, Key::Member(key.as_bytes()))
