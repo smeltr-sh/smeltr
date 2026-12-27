@@ -33,9 +33,9 @@ anything a stranger may not see.
 
 **Worker.** Every other route under `/api/worker/`, judged by the worker's
 Bearer token from enrollment. These messages cross builds, so they follow the
-control plane's rule for messages between builds
-([control-plane.md](control-plane.md), Upgrades): they only grow, a field added
-is optional, and a field a reader does not know is ignored. They carry no
+rule for messages between builds
+([upgrades.md](upgrades.md)): they only grow, added fields
+are optional, and any field a reader doesn't recognize is ignored. They carry no
 envelope: a failure is a status, with at most a line of text.
 
 **Operator.** Everything else under `/api/`, outside `/api/worker/`. A person
