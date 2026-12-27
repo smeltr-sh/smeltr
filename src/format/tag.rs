@@ -565,9 +565,9 @@ fn suggested(c: TagCounts, elements: Option<&Suggestion>) -> DataType {
     }
 }
 
-/// Each of `writes` laid over `fields` in turn: its key goes from where it was, and a value lands at the end, where
-/// nothing takes the key away. The same as one write at a time, in time linear in their number.
-pub(crate) fn write_each<'d>(fields: &mut Vec<(Cow<'d, str>, Tag<'d>)>, writes: Vec<(Cow<'d, str>, Option<Tag<'d>>)>) {
+/// The fields `writes` make, one write at a time: a key goes from where it was, and a value lands at the end, where
+/// nothing takes the key away.
+pub(crate) fn write_each<'d>(writes: Vec<(Cow<'d, str>, Option<Tag<'d>>)>) -> Vec<(Cow<'d, str>, Tag<'d>)> {
     let mut last = Keys::default();
     for (key, value) in writes {
         if let Some(i) = last.find(&key) {
@@ -575,8 +575,7 @@ pub(crate) fn write_each<'d>(fields: &mut Vec<(Cow<'d, str>, Tag<'d>)>, writes: 
         }
         last.push(key, value);
     }
-    fields.retain(|(k, _)| last.find(k).is_none());
-    fields.extend(last.into_iter().filter_map(|(k, v)| Some((k, v?))));
+    last.into_iter().filter_map(|(k, v)| Some((k, v?))).collect()
 }
 
 /// `over` laid over `fields`: an object over the object of its name, a key at a time, and any other value in place of
@@ -588,9 +587,7 @@ pub(crate) fn lay<'d>(fields: &mut Vec<(Cow<'d, str>, Tag<'d>)>, over: Vec<(Cow<
         match (beneath, value) {
             (Some((_, Tag::Object(beneath))), Tag::Object(over)) => lay(beneath, over),
             (Some((_, beneath)), value) => *beneath = value,
-            (None, value) => {
-                laid.push(key, value);
-            }
+            (None, value) => _ = laid.push(key, value),
         }
     }
     fields.extend(laid);

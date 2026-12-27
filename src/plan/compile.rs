@@ -2242,14 +2242,14 @@ impl Compiler<'_> {
             Dest {
                 target,
                 ty,
-                merge: target.is_empty(),
+                merge: false,
             },
             here,
         );
     }
 
-    /// `e` as a spread of a variant, where it names one: its keys on each row lay into an object's
-    /// fields as a parse lays them, its datetimes read as `time` says.
+    /// `e` as a spread of a variant, where it names one: its keys on each row lay into an object's fields as a parse
+    /// lays them, its datetimes read as `time` says.
     fn spread_of<'e>(&mut self, e: &'e Expr, time: Option<&'e TimeSource>) -> Option<ParseCall<'e>> {
         if !matches!(e.kind, ExprKind::Field(_)) {
             return None;
@@ -2806,11 +2806,9 @@ impl Compiler<'_> {
     /// Bind `place` to what `r` fills it with. An unguarded copy outside a loop shares the slot.
     fn bind_resolved(&mut self, place: &Place, r: Resolved, here: Here) {
         let Here { guard, id } = here;
-        // A spread lays a name's own value back: nothing to write.
-        if matches!(r, Resolved::Slot(s) if self.syms.slot_of(place) == Some(s)) {
-            return;
-        }
         let ir = match r {
+            // A spread lays a name's own value back: nothing to write.
+            Resolved::Slot(s) if self.syms.slot_of(place) == Some(s) => return,
             Resolved::Slot(s) if guard.is_none() && !self.in_loop() => {
                 self.syms.put_place(place, s);
                 let made = self.syms.origins.len();

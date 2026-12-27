@@ -162,9 +162,7 @@ pub(crate) fn from_entries(ctx: &mut Ctx, pairs: &Column) -> Column {
                             _ => None,
                         })
                         .collect();
-                    let mut fields = Vec::new();
-                    tag::write_each(&mut fields, writes);
-                    Some(Tag::Object(fields))
+                    Some(Tag::Object(tag::write_each(writes)))
                 })
                 .collect()
         }
