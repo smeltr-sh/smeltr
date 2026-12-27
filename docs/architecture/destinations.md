@@ -151,10 +151,9 @@ Two rules keep the ranges fitting the data:
    partition that stops growing before they add up to that size, those clusters
    stay apart.
 
-The day's spread is in the memory of the worker that maintains the table. If the
-worker stops, that day's new files are not counted. Saving the property changes
-the table's metadata, so another engine's write to a Delta table at that moment
-can fail and need a retry.
+The day's spread is in the memory of the worker that maintains the table. Saving
+the property changes the table's metadata, so another engine's write to a Delta
+table at that moment can fail and need a retry.
 
 Small files on earlier ranges that are too few to make one file are sorted again
 with the partition's other small files.
