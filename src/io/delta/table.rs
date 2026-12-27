@@ -982,11 +982,7 @@ impl DeltaMaintainer {
 
 impl Maintain for DeltaMaintainer {
     fn maintain(&mut self, maintenance: Maintenance, memory: &Arc<MemoryAccount>) {
-        // When no destination on this worker maintains its table, maintenance has no memory of its own. The work
-        // done every minute then takes its memory from the destination.
-        if self.config.changes.maintain_table {
-            self.log.charge_to(memory);
-        }
+        self.log.charge_to(memory);
         let subject = self.log.subject().to_string();
         let kept = self.kept.take().filter(|_| maintenance == Maintenance::EveryMinute);
         let read = match kept {
@@ -3649,8 +3645,8 @@ mod tests {
     fn the_assigned_worker_writes_a_due_checkpoint_within_a_minute_and_no_commit_does() {
         let (table, mut committer, checkpoints) = checkpointed_every_other();
         // The table is assigned for its checkpoints and compacted commits even when no destination on the worker
-        // maintains its table, and maintenance then has no memory.
-        let memory = crate::memory_bank::MemoryBank::new(0).open(0);
+        // maintains its table.
+        let memory = crate::memory_bank::ample();
         let mut maintainer = maintainer(&committer);
         maintainer.config.changes.maintain_table = false;
         let commit = |committer: &mut DeltaCommitter| {
@@ -3679,6 +3675,28 @@ mod tests {
         commit(&mut committer);
         maintainer.maintain(Maintenance::EveryMinute, &memory);
         assert_eq!(checkpoints(&table), [3, 4, 6], "another writer wrote the one due");
+    }
+
+    #[test]
+    fn a_checkpoint_is_written_while_the_destination_holds_all_it_may() {
+        use crate::worker::memory::CHECKPOINT_RESERVE;
+        for maintain_table in [true, false] {
+            let (table, mut committer, checkpoints) = checkpointed_every_other();
+            let bank = crate::memory_bank::MemoryBank::new(CHECKPOINT_RESERVE + 1000);
+            let (queue, maintenance) = (bank.open(0), bank.open(CHECKPOINT_RESERVE));
+            committer.log.charge_to(&queue);
+            // Its codecs hold the most of any.
+            committer.config.compression = Compression::Zstd(Default::default());
+            committer.config.changes.maintain_table = maintain_table;
+            let mut maintainer = maintainer(&committer);
+            committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
+            let _queued = queue.try_take(1000).unwrap().unwrap();
+
+            maintainer.maintain(Maintenance::EveryMinute, &maintenance);
+
+            assert_eq!(checkpoints(&table), [2], "maintain table: {maintain_table}");
+            assert_eq!(maintenance.held(), 0);
+        }
     }
 
     #[test]

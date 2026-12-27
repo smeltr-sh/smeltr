@@ -2655,9 +2655,8 @@ impl Compiler<'_> {
         }
     }
 
-    /// Notes the text `value` describes a column with where `name`, which it is written to, is in
-    /// `__destination.columnDescriptions`, and refuses any value but text written out in the code. `None` is a value only
-    /// a row knows.
+    /// Notes `value` as a column's description where `name`, the field written, is in `__destination.columnDescriptions`,
+    /// and refuses any value but text written out in the code. `None` is a value only a row knows.
     fn note_column_description(&mut self, name: &str, value: Option<&Resolved>, id: FunctionId) {
         let Some(column) = name.strip_prefix(COLUMN_DESCRIPTIONS) else {
             return;
@@ -5252,6 +5251,10 @@ mod tests {
             ),
             (
                 r#"__destination.columnDescriptions = { a: "one", source: { ip: "two" } };"#,
+                "a=one,source.ip=two",
+            ),
+            (
+                r#"__destination.columnDescriptions = { a: "one", "source.ip": "two" };"#,
                 "a=one,source.ip=two",
             ),
             (

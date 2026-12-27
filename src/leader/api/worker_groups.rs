@@ -18,7 +18,7 @@ use axum::extract::{Extension, Query};
 
 use crate::config_file::{self, FileConfig, FileSet};
 use crate::leader::access::{Access, Level};
-use crate::leader::api::route_list::{Methods, Routes};
+use crate::leader::api::route_list::{CONFLICT, INVALID, Methods, NOT_FOUND, Routes, refusing};
 use crate::leader::store::Actor;
 use crate::leader::{AppState, blocking, git, tree};
 use crate::startup_config::leader_data_dir;
@@ -39,7 +39,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                      includes only the groups you can view. To save on a branch, list \
                      that branch first, and send its `commit` as the base commit. \
                      `sharedHue` is the map color of the shared area.",
-                    list_worker_groups,
+                    refusing!(list_worker_groups, 404 => NOT_FOUND, 422 => INVALID),
                 )
                 .post(
                     "Create a worker group on a branch",
@@ -49,7 +49,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                      color, from 0 to 359 degrees. Leave it out to get one of 12 \
                      default colors, one that no other group has, while any are left. \
                      An ID that is already taken is refused with 409.",
-                    create_worker_group,
+                    refusing!(create_worker_group, 409 => CONFLICT),
                 ),
         )
         .route(
@@ -59,7 +59,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                     "Change a worker group's display name on a branch",
                     "Name a work branch in `branch`. Main cannot be edited directly. \
                      The group's ID stays the same.",
-                    update_worker_group,
+                    refusing!(update_worker_group, 404 => NOT_FOUND, 409 => CONFLICT),
                 )
                 .delete(
                     "Delete a worker group and its configuration on a branch",
@@ -67,7 +67,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                      Before you deploy the branch, move the group's workers to another \
                      group or shut them down. Workers still in the group stop their \
                      pipelines and wait.",
-                    delete_worker_group,
+                    refusing!(delete_worker_group, 404 => NOT_FOUND, 409 => CONFLICT, 422 => INVALID),
                 ),
         )
         .route(
@@ -77,7 +77,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "The change applies at once, without a branch or a deploy. `hue` is \
                  from 0 to 359 degrees. Use `shared` as the ID to change the color of \
                  the shared area.",
-                set_group_hue,
+                refusing!(set_group_hue, 404 => NOT_FOUND),
             ),
         )
 }

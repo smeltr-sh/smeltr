@@ -236,8 +236,8 @@
       it in the next time it opens the table, such as after a worker restarts.
     </li>
     <li>
-      To leave a column without a comment, remove its field's description from the pipeline and from
-      every schema it produces. Then clear the comment.
+      To leave a column without a comment, remove its field's description from every pipeline that
+      writes the table, and from every schema those pipelines produce. Then clear the comment.
     </li>
     <li>
       To leave a table without a comment, remove <code>__destination.tableDescription</code> from every

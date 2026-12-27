@@ -23,7 +23,7 @@ flowchart LR
 Every Delta table, and every table a destination maintains, is assigned to one
 worker of its group ([control plane](control-plane.md#assignments)), and only
 the assigned worker maintains it. Maintenance has its own thread and its own
-[memory bank](runtime-stages.md#queues-are-the-memory-budget):
+[memory account](runtime-stages.md#queues-are-the-memory-budget):
 
 - Every minute, it writes a Delta table's checkpoint if one is due.
   `delta.checkpointInterval` sets the number of commits between checkpoints. It
@@ -67,10 +67,10 @@ their comments, in one commit when a destination opens the table. A table
 without a comment takes the first `__destination.tableDescription` that is not
 blank among the records it is opened for. Each column without a
 comment—including nested columns—takes the description of its field. A pipeline
-describes its own fields in `__destination.columnDescriptions`, which comes
-before its schemas. If multiple schemas provide a description for a field, the
-first one produced by the pipeline is used. A comment is cut to one line of at
-most 255 bytes, the most AWS Glue takes. Smeltr never changes a comment that is
+describes its own fields in `__destination.columnDescriptions`, and that
+description wins over the schemas'. If two of its schemas describe a field, the
+one the pipeline lists first is used. A comment is cut to one line of at most
+255 bytes, the most AWS Glue takes. Smeltr never changes a comment that is
 already there. A comment that someone clears is given again the next time a
 destination opens the table. If a table refuses the comments, records are still
 written.
@@ -265,4 +265,4 @@ not support. The other writers' commits go ahead as before.
 
 The [control plane](control-plane.md) assigns each table to the worker that
 maintains it. The [runtime stages](runtime-stages.md) give table maintenance a
-memory bank of its own.
+memory account of its own.

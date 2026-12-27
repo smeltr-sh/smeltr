@@ -445,7 +445,7 @@
     "name": "smeltr_table_maintenance_memory_bytes",
     "kind": "gauge",
     "labels": [],
-    "what": "Bytes table maintenance holds now. The most it may hold is the `table maintenance` part of smeltr_memory_part_bytes."
+    "what": "Bytes table maintenance holds now. The `table maintenance` part of smeltr_memory_part_bytes is what the worker sets aside for it. When no destination has maintain table on, a large Delta checkpoint can hold more than that, from the shared memory for destinations."
   },
   {
     "group": "Memory",

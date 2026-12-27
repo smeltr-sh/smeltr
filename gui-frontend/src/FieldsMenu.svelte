@@ -130,7 +130,7 @@
     return [path.slice(0, at), path.slice(at, at + q.length), path.slice(at + q.length)];
   }
 
-  /** What is not set has no column to describe. */
+  /** A field that is not set has no column to describe. */
   let describes = $derived(describing && !uncounted ? describing : undefined);
 
   let exportOpen = $state(false);
