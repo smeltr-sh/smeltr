@@ -36,8 +36,8 @@ keeps, whatever its filter.
 A capture of a stream source starts where it asks, at the latest unless it
 names another start; one that names another start reads the source itself on
 every worker, a worker whose deployment already reads the source included. For
-a source, the leader runs the transform over them in process, with preview
-destinations in place of real ones.
+a source, the leader runs the transform over them in process and stops where it
+would send to a destination.
 
 A capture of an SFTP source that names no host key yet reads the key its server
 offers, on one worker, and hangs up before signing in, so it is lent no
