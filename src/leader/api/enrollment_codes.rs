@@ -2,7 +2,7 @@
 
 use crate::core::time::now_millis;
 use crate::enrollment_code::{Authority, EnrollmentCode};
-use crate::leader::api::route_list::{Methods, Routes};
+use crate::leader::api::route_list::{Methods, Routes, refusing};
 use crate::leader::enrollment_codes::{
     DEFAULT_LIFETIME_HOURS, DEFAULT_USES, ENROLLMENT_RETRIED, NamesAuthority, Presenting, Standing, authority_of,
 };
@@ -31,7 +31,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                      `lifetimeHours` is 24 when you leave them out. An ephemeral code takes neither. \
                      `groupId` must be a deployed worker group. It is only a label. The worker still names \
                      its own group.",
-                    mint,
+                    refusing(&[409], mint),
                 ),
         )
         .route(
@@ -39,7 +39,7 @@ pub(crate) fn routes() -> Routes<AppState> {
             Methods::new().delete(
                 "Withdraw an enrollment code",
                 "Workers that already enrolled keep their own credentials.",
-                withdraw,
+                refusing(&[404], withdraw),
             ),
         )
 }

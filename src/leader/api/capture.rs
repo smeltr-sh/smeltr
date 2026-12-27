@@ -10,7 +10,7 @@ use axum::extract::{Extension, Path as AxPath, Query, State};
 use crate::config_file::{self, NoUnknownKeys};
 use crate::leader::access::{Access, Level};
 use crate::leader::accounts;
-use crate::leader::api::route_list::{Methods, Routes};
+use crate::leader::api::route_list::{Methods, Routes, refusing};
 use crate::leader::capture::{CaptureRequest, CaptureStatus, Captures, Opened};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::store::Actor;
@@ -31,7 +31,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  records, is refused with 409. `name` is also the sample's ID unless you send \
                  `id`. A sample that already has the ID is replaced. `source` names the source \
                  that the records stand for. It is used only when the capture names none.",
-                save_capture,
+                refusing(&[404, 409], save_capture),
             ),
         )
         .route(
@@ -77,7 +77,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  source, set `source` to its ID. To preview the records, send the answer's \
                  `capture.session` as `capture` in the preview. This replaces your account's \
                  capture, even if it is still running.",
-                hold_paste,
+                refusing(&[404], hold_paste),
             ),
         )
         .route(
@@ -94,13 +94,13 @@ pub(crate) fn routes() -> Routes<AppState> {
                      a finished capture that nobody has read for 20 minutes, and every capture 12 \
                      hours after it started. It can drop the oldest captures earlier to make room \
                      for a new one. A dropped capture answers 404.",
-                    capture_status,
+                    refusing(&[404], capture_status),
                 )
                 .delete(
                     "Discard a capture and its records",
                     "You cannot undo this. To keep the records, save them with \
                      `POST /api/areas/{area}/samples` first.",
-                    discard_capture,
+                    refusing(&[404], discard_capture),
                 ),
         )
         .route(
@@ -115,7 +115,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  `from` is 0, replace the rows you have. Otherwise add the new rows to them. \
                  Match the columns by `name`, because the columns, and which of them have a \
                  `value`, can differ between answers.",
-                capture_records,
+                refusing(&[404], capture_records),
             ),
         )
         .route(
@@ -124,7 +124,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "Stop a capture and keep its records",
                 "You can then read the records, save them as a sample or use them in a preview. \
                  A capture that has already ended does not change.",
-                stop_capture,
+                refusing(&[404], stop_capture),
             ),
         )
 }

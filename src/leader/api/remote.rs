@@ -1,7 +1,7 @@
 //! The git host the leader follows: its settings, a sync now, and overwriting a branch the host moved.
 
 use crate::core::time::now_millis;
-use crate::leader::api::route_list::{Methods, Routes};
+use crate::leader::api::route_list::{Methods, Routes, refusing};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::remote::{
     MAX_POLL, MIN_POLL, PushFailure, Remote, SyncState, TOKEN_KEY, check_url, configured, forget, host_branch,
@@ -24,7 +24,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  branch's `head` as `tip` and its `push.hostTip` as `hostTip`. Omit `hostTip` \
                  if `push.hostTip` is omitted. If either branch has moved since, the request is \
                  refused with 409. Read `GET /api/branches` again before you retry.",
-                overwrite,
+                refusing(&[409], overwrite),
             ),
         )
         .route(
@@ -48,7 +48,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                      Set `approvePushes` to true to deploy changes on the leader. Each deploy then \
                      pushes the change to the remote's main. If it is false, merge each change on \
                      the remote, and the leader follows it.",
-                    put_settings,
+                    refusing(&[409], put_settings),
                 ),
         )
         .route(
@@ -57,7 +57,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "Fetch from the Git remote now",
                 "The answer comes when the sync has ended. If the sync failed, `sync.failure` \
                  says why. If no remote is set, the request is refused with 409.",
-                post_sync,
+                refusing(&[409], post_sync),
             ),
         )
 }
