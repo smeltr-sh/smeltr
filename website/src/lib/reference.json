@@ -3677,7 +3677,7 @@
       "name": "__destination.tableDescription",
       "type": "str",
       "setBy": "pipeline",
-      "what": "The comment for the Iceberg or Delta table that the record goes to, such as `\"One row for each login\"`. Smeltr adds it when it opens the table, if the table has no comment and `evolveSchema` is on. Null or blank text adds no comment. Smeltr puts the text on one line and cuts it to 255 bytes."
+      "what": "The comment for the Iceberg or Delta table that the record goes to, such as `\"One row for each login\"`. Smeltr adds it when it opens the table, if the table has no comment and `evolveSchema` is on. Null or blank text adds no comment. Smeltr puts the text on one line."
     },
     {
       "name": "__destination.index",
