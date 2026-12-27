@@ -79,7 +79,7 @@
     field="certificate"
     optional
     warning={serves && value.certificate === undefined
-      ? 'With none, traffic is received unencrypted. Strongly recommended to choose a certificate.'
+      ? 'Without a certificate, traffic is unencrypted. We strongly recommend choosing a certificate.'
       : null}
   >
     {#snippet help()}
@@ -100,7 +100,7 @@
     {#snippet help()}
       {#if serves}
         Paste the certificate of an authority to admit the senders whose certificates it issued, or
-        a sender's own certificate to admit that sender. With any, every sender must present a
+        a sender's own certificate to admit that sender. If any are set, every sender must present a
         certificate. PEM, one or more certificates.
       {:else}
         Trusted authorities the {farEnd}'s certificate may chain to, beside the public roots unless
@@ -134,7 +134,7 @@
   <Field optional field="senderFingerprints" label="sender fingerprints">
     {#snippet help()}
       Add the fingerprint of a sender's own certificate to admit that sender, whoever issued the
-      certificate. With any, every sender must present a certificate. Write it as
+      certificate. If any are set, every sender must present a certificate. Write it as
       <code>sha-256:AB:CD:…</code> or <code>sha-1:…</code>. An expired certificate is refused.
     {/snippet}
     <TokenListInput
