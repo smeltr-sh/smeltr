@@ -578,10 +578,10 @@ or an object a leaf, is a compile error.
 
 An object literal is an object, its entries applied in order, bound to a name
 or held as a value alike, and `o.key = 5` rebinds one of its leaves. A key the
-literal names twice is a compile error. A write under an object keeps the rest of it: `a.b.c = v` keeps
-the rest of `a.b`. Where `a.b` is still a key of `a`'s unclaimed fields, the
-write makes `a.b` an object whose unclaimed fields are that key's other keys;
-on a record where the key holds no object, the write replaces it. Under a guard
+literal names twice is a compile error. A write under an object keeps the rest
+of it: `a.b.c = v` keeps the rest of `a.b`. Where `a.b` is still a key of `a`'s
+unclaimed fields, the write makes `a.b` an object whose unclaimed fields are
+that key's other keys; on a record where the key holds no object, the write replaces it. Under a guard
 it does so only on the records the guard takes: a record the guard leaves keeps the
 key's value, object or not. A write under a variant or a scalar is a compile
 error: convert the variant to an object first, `q: {...} = q`. A name that holds `null` gives way to the
@@ -593,8 +593,9 @@ with that object's keys. `{...p, ...a}` makes a new object by the same rule.
 
 - A key nothing declared takes the type of the value written to it. A record
   where that value is null keeps the key's own value, converted to that type.
-- A value that does not fit its field's type is a compile error. So is a scalar or
-  an array written over an object, or an object written over a scalar or an array.
+- A value that does not fit its field's type is a compile error. So is a scalar
+  or an array written over an object, or an object written over a scalar or an
+  array.
   `n: i64 = …` gives `n` a new type.
 - A variant, such as what `json` returns, writes the keys its value has on each
   record, each converted to its field's type. A key that does not convert raises
@@ -607,8 +608,8 @@ even when `v` is null.
 
 `a` may also be a parse, and several sources merge in turn. A closed `p` keeps
 only its fields. `Object.assign($, {__destination: {…}})` merges into
-`__destination`. Inside an `if`, a loop or a `try`, `Object.assign` merges on the
-records it runs on, and the others keep what they had.
+`__destination`. Inside an `if`, a loop or a `try`, `Object.assign` merges on
+the records it runs on, and the others keep what they had.
 
 `y = o` gives `y` the fields and
 unclaimed fields of `o`. A whole read of an object is the value its fields and
@@ -616,8 +617,7 @@ unclaimed fields make, and the encoder nests them the same way.
 
 A `struct` is a value whose shape the compiler knows: a whole read of an
 object, an object literal, an element of an array whose element type is
-declared. A field a spread lays over another meets it as a ternary's branches
-do. A path read under it has the leaf's type. A `variant` is a value whose
+declared. A path read under it has the leaf's type. A `variant` is a value whose
 shape only the record knows: a blend or a member of a variant. It holds a value
 of any type, a `datetime`, a `duration` and `bytes` among them, and a value of
 any other type widens to a variant wherever a variant goes: in a name, a

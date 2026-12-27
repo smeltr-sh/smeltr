@@ -369,6 +369,7 @@ fn eval_object_op(op: ObjectOp, args: &[Ir], ty: &DataType, batch: &Batch, ctx: 
             unreachable!("`omit`, `declared` and `undeclared` lower to objects")
         }
         ObjectOp::Get => o::get(ctx, cols[0], cols[1]),
+        ObjectOp::Lay => o::lay(ctx, cols[0], cols[1]),
     };
     for v in vals {
         v.release(ctx);

@@ -39,6 +39,9 @@ pub enum ObjectOp {
     /// The value at the key argument 1 gives in unclaimed fields, argument 0: a variant, null where the row's object
     /// has no such key.
     Get,
+    /// Argument 1 laid over argument 0, two variants: where both are objects, their keys merged, else the last of them
+    /// that is not null.
+    Lay,
 }
 
 impl ObjectOp {
@@ -61,7 +64,7 @@ impl ObjectOp {
             ObjectOp::Omit => Some("omit"),
             ObjectOp::Declared => Some("declared"),
             ObjectOp::Undeclared => Some("undeclared"),
-            ObjectOp::NestedEntries | ObjectOp::Get => None,
+            ObjectOp::NestedEntries | ObjectOp::Get | ObjectOp::Lay => None,
         }
     }
 
@@ -182,6 +185,20 @@ pub(crate) fn from_entries(ctx: &mut Ctx, pairs: &Column) -> Column {
     };
     let unclaimed = tag::encode_column(&objects, ctx.pool);
     Column::struct_with_unclaimed_fields(Vec::new(), Some(unclaimed), rows)
+}
+
+/// `ObjectOp::Lay`: `over` laid over `beneath` on every row, a variant column.
+pub(crate) fn lay(ctx: &mut Ctx, beneath: &Column, over: &Column) -> Column {
+    let laid: Vec<Option<Tag<'_>>> = (0..beneath.len())
+        .map(|row| match (tag::row_tag(beneath, row), tag::row_tag(over, row)) {
+            (Some(Tag::Object(mut fields)), Some(Tag::Object(over))) => {
+                tag::lay(&mut fields, over);
+                Some(Tag::Object(fields))
+            }
+            (beneath, over) => over.or(beneath),
+        })
+        .collect();
+    tag::encode_column(&laid, ctx.pool)
 }
 
 /// The value at `key` in `objects`, unclaimed fields, on every row: a variant column.

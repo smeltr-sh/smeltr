@@ -84,8 +84,6 @@ pub struct SymbolTable {
     /// Slots null on every row: each was bound to null, or to a copy of another such slot, where nothing or only null
     /// was before.
     pub(crate) nulls: HashSet<SlotId>,
-    /// Slots a parse or a lookup wrote over what its name held before: its output, else the prior.
-    pub(crate) blends: HashSet<SlotId>,
     /// Names whose read is a slot's value where it holds one, else what the tree reads there (`over_plan_output`).
     laid: Vec<(String, SlotId)>,
     /// The tree without the laid names: what a laid name's own read falls back to. A read above one sees it in `root`.
@@ -173,7 +171,6 @@ impl SymbolTable {
             open: Vec::new(),
             opened: 0,
             nulls: HashSet::new(),
-            blends: HashSet::new(),
             unwritten: None,
             read_unwritten: Vec::new(),
         }
@@ -191,7 +188,6 @@ impl SymbolTable {
             open: Vec::new(),
             opened: 0,
             nulls: HashSet::new(),
-            blends: HashSet::new(),
             unwritten: None,
             read_unwritten: Vec::new(),
             laid: Vec::new(),
@@ -217,6 +213,24 @@ impl SymbolTable {
             });
         }
         t
+    }
+
+    /// Whether `slot` is the record's field `name`, and the runtime fills that field before the pipeline runs, as it does
+    /// `_raw`.
+    pub(crate) fn runtime_fills(&self, name: &str, slot: SlotId) -> bool {
+        let mut filled = (self.origins.iter()).take_while(|o| o.origin == Origin::Ingest);
+        self.lookup(name) == Some(slot) && filled.any(|o| o.name == name)
+    }
+
+    /// Whether a merge leaves `place` out: it is new, under an object that is closed. The record is open.
+    pub(crate) fn is_closed_to(&self, place: &Place) -> bool {
+        let closed = |name: &str| !name.is_empty() && self.object(name).is_some_and(|o| o.unclaimed.is_none());
+        match place {
+            Place::Unclaimed(name) if self.node(name).is_some() => closed(name),
+            place => std::iter::once(place.name())
+                .chain(tree::ancestors(place.name()))
+                .any(|name| self.node(name).is_none() && closed(tree::parent(name).0)),
+        }
     }
 
     /// The record: every name bound right now.
@@ -454,13 +468,6 @@ impl SymbolTable {
         );
         self.set_unclaimed(name, Some(slot));
         slot
-    }
-
-    /// Make `name` an empty object where nothing is bound there: it claims its key though it holds nothing.
-    pub(crate) fn make_object(&mut self, name: &str) {
-        if !name.is_empty() && self.root.get(name).is_none() {
-            self.root.put(name, Node::Object(Object::default()));
-        }
     }
 
     /// Set the slot of the object `name`'s unclaimed fields, making the object where it is not one yet. `None` takes
@@ -821,7 +828,9 @@ fn resolve_object_op(
             }
             Ok(omit_ir(ir, &key_irs, span))
         }
-        ObjectOp::NestedEntries | ObjectOp::FromEntries | ObjectOp::Get => unreachable!("not called by a name here"),
+        ObjectOp::NestedEntries | ObjectOp::FromEntries | ObjectOp::Get | ObjectOp::Lay => {
+            unreachable!("not called by a name here")
+        }
     }
 }
 
@@ -1524,18 +1533,24 @@ pub(crate) fn source_ir(
         Source::Expr(e) => resolve(e, syms, res)?,
         Source::Slot(s) => field_ir(*s, span, syms),
         Source::Unclaimed(s, removed) => unclaimed_ir(*s, removed, span),
-        // `top ?? beneath`, as an author would write it. A key nothing names that is laid over a field takes the field's
-        // type, as a key a parse finds does.
+        // A key nothing names that is laid over a field takes the field's type, as a key a parse finds does.
         Source::Over(top, beneath) => {
             let (mut laid, mut held) = (source_ir(top, syms, res)?, source_ir(beneath, syms, res)?);
             match (&**top, &**beneath) {
-                // An array literal is null on no row.
-                _ if held.ty == DataType::Null || matches!(laid.kind, IrKind::Array(_)) => return Ok(laid),
                 (Source::Member(..), _) => laid = coerce_ir(laid, &held.ty, span)?,
-                (_, Source::Member(..)) if laid.ty != DataType::Null => held = coerce_ir(held, &laid.ty, span)?,
+                (_, Source::Member(..)) if laid.ty != DataType::Null && !may_be_object(&laid) => {
+                    held = coerce_ir(held, &laid.ty, span)?;
+                }
                 _ => {}
             }
-            blend(None, laid, held)?
+            lay_ir(laid, held)?
+        }
+        // Taking keys out of the unclaimed fields changes no other key, so the column is read as it is.
+        Source::Member(value, member) if let Source::Unclaimed(slot, removed) = &**value => {
+            match removed.contains(member) {
+                true => Ir::new(DataType::Null, span, IrKind::Literal(Value::Null)),
+                false => unclaimed_member(field_ir(*slot, span, syms), str_ir(member, span), span),
+            }
         }
         Source::Member(value, member) => {
             let Some(base) = keys_ir(value, syms, res)? else {
@@ -1569,12 +1584,29 @@ pub(crate) fn source_ir(
     })
 }
 
-/// `source` as a variant, whose keys can be laid over others. `None` where its type is no object, since such a value has
-/// no keys.
+/// Whether a row of `ir` may hold an object.
+fn may_be_object(ir: &Ir) -> bool {
+    matches!(ir.ty, DataType::Variant | DataType::Struct(..))
+}
+
+/// `top` merged over `beneath`: their keys on the rows where both are objects, else `top ?? beneath`.
+pub(crate) fn lay_ir(top: Ir, beneath: Ir) -> Result<Ir, CompileError> {
+    let span = top.span;
+    if may_be_object(&top) && may_be_object(&beneath) {
+        let args = [beneath, top].map(|ir| coerce_ir(ir, &DataType::Variant, span));
+        let args = args.into_iter().collect::<Result<_, _>>()?;
+        let op = ObjectOp::Lay;
+        return Ok(Ir::new(DataType::Variant, span, IrKind::ObjectOp { op, args }));
+    }
+    blend(None, top, beneath)
+}
+
+/// `source` as a variant, whose keys can be laid over others. `None` where its type is no object, since such a value
+/// has no keys.
 fn keys_ir(source: &Source, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> Result<Option<Ir>, CompileError> {
     let ir = source_ir(source, syms, res)?;
     let empty = matches!(source, Source::Unclaimed(u, _) if syms.is_null(*u));
-    let object = !empty && matches!(ir.ty, DataType::Variant | DataType::Struct(..));
+    let object = !empty && may_be_object(&ir);
     object
         .then(|| coerce_ir(ir, &DataType::Variant, Span::default()))
         .transpose()
@@ -2218,6 +2250,11 @@ pub(crate) fn is_condition(t: &DataType) -> bool {
     matches!(t, DataType::Null | DataType::Bool)
 }
 
+/// Whether `ir` is a value the code writes out, which is null on no row.
+fn is_written_out(ir: &Ir) -> bool {
+    matches!(&ir.kind, IrKind::Array(_)) || matches!(&ir.kind, IrKind::Literal(value) if *value != Value::Null)
+}
+
 /// `cond ? then : else_`, or `then ?? else_` with no condition: the one blend, at `then`'s span. Its parts meet as
 /// `DataType::unify` says, `f64` for `i64` with `f64`; a pair that does not meet is a variant, which moves each row's
 /// value as it is (Language).
@@ -2233,6 +2270,8 @@ pub(crate) fn blend(cond: Option<Ir>, then: Ir, else_: Ir) -> Result<Ir, Compile
             then,
             else_,
         },
+        // What is beneath a value that is null on no row is never read.
+        None if then.ty == ty && is_written_out(&then) => return Ok(*then),
         None => IrKind::Binary {
             op: BinOp::Coalesce,
             lhs: then,

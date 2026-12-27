@@ -534,17 +534,6 @@ impl Object {
         }
     }
 
-    /// Every object under this one, with its name, parents before children. This one is not among them.
-    pub(crate) fn objects(&self) -> Vec<(String, &Object)> {
-        let mut out = Vec::new();
-        self.walk("", &mut |name, node| {
-            if let Node::Object(o) = node {
-                out.push((name.to_string(), o));
-            }
-        });
-        out
-    }
-
     /// Visit every node under this object, depth first, with its name.
     fn walk<'s>(&'s self, prefix: &str, f: &mut impl FnMut(&str, &'s Node)) {
         for (key, node) in &self.fields {

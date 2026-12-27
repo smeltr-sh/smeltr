@@ -394,9 +394,6 @@ pub enum ParserKind {
         split_dots: bool,
     },
     Grok(GrokConfig),
-    /// A variant's own keys, on each row: `Object.assign(o, v)` and `o: T = v` spread a variant into an object's
-    /// fields. No step makes one.
-    Variant,
 }
 
 impl ParserKind {
@@ -407,11 +404,7 @@ impl ParserKind {
     /// writes claims the record's key of that name (the parse's `dropped`).
     pub(crate) fn is_dynamic(&self) -> bool {
         match self {
-            ParserKind::Json { .. }
-            | ParserKind::KeyValue(_)
-            | ParserKind::Cef { .. }
-            | ParserKind::Xml { .. }
-            | ParserKind::Variant => true,
+            ParserKind::Json { .. } | ParserKind::KeyValue(_) | ParserKind::Cef { .. } | ParserKind::Xml { .. } => true,
             ParserKind::Csv(_) | ParserKind::Grok(_) => false,
         }
     }
@@ -425,7 +418,6 @@ impl ParserKind {
             | ParserKind::Csv(CsvConfig { split_dots, .. })
             | ParserKind::KeyValue(KvConfig { split_dots, .. })
             | ParserKind::Grok(GrokConfig { split_dots, .. }) => *split_dots,
-            ParserKind::Variant => false,
         }
     }
 }

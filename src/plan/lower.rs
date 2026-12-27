@@ -184,7 +184,6 @@ pub(crate) fn parser(
             }
             call("grok", args)
         }
-        ParserKind::Variant => unreachable!("no step spreads a variant"),
     };
     let parse = with_value(parse, "splitDots", boolean(kind.split_dots()));
     let typed = fields
