@@ -16,12 +16,6 @@
 //! anything compiles, so the compiled topology has no calls to draw. A pipeline nothing routes to directly is, for
 //! the same reason, not a node: it is a callee, spliced into whichever pipeline calls it, and its blast radius is
 //! `leader::connections`, served separately for its editor.
-//!
-//! **Color is a departure from the design.** The design paints an edge by how far its throughput is from normal,
-//! but learning normal volume was deliberately deferred -- it moves by hour and by day and wants retained history
-//! to learn from, which does not exist yet. So a node instead carries whether the warning catalog
-//! (`leader::warnings`) names it: the same held-source, refusing-destination conditions the design's "thin red
-//! link" wants spotted, without inventing a baseline this leader cannot back up.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
