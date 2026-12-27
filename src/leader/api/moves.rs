@@ -4,7 +4,7 @@
 //! would do.
 
 use crate::leader::AppState;
-use crate::leader::api::route_list::{CONFLICT, Methods, NOT_FOUND, Routes, refusing};
+use crate::leader::api::route_list::{Methods, Routes, refusing};
 use std::collections::BTreeSet;
 
 use axum::Json;
@@ -16,8 +16,11 @@ use crate::leader::envelope::{ApiError, Envelope, Refusal};
 use crate::leader::store::Actor;
 
 use crate::leader::api;
-use crate::leader::api::config::{Addressed, Writing};
+use crate::leader::api::config::{Addressed, BRANCH_MOVED, NO_GROUP, Writing};
 use crate::leader::api::import::scope_objects;
+
+const NO_OBJECT: &str = "The area has no such object. Check `part` and `id` in `GET /api/areas/{area}`. For a sample \
+                         or a test, look in `GET /api/areas/{area}/samples` or `GET /api/areas/{area}/tests`.";
 
 pub(crate) fn routes() -> Routes<AppState> {
     Routes::new()
@@ -32,7 +35,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  area: `new` is not there, `same` is identical, and `taken` is a different \
                  object with the same ID, which the move replaces. `exceptions` says why the \
                  move cannot be made as sent.",
-                refusing!(preview_move, 404 => NOT_FOUND, 409 => CONFLICT),
+                refusing!(preview_move, 404 => NO_GROUP, 404 => NO_OBJECT, 409 => BRANCH_MOVED),
             ),
         )
         .route(
@@ -45,8 +48,14 @@ pub(crate) fn routes() -> Routes<AppState> {
                  objects that the move needs go with it. Tests do not, unless you move their \
                  sample. `also` lists more objects to move, each with a `part` and an `id`. To \
                  choose exactly what goes with the object, such as its tests, list each one in \
-                 `ticked`. A choice that leaves something broken is refused with 409.",
-                refusing!(move_objects, 404 => NOT_FOUND, 409 => CONFLICT),
+                 `ticked`.",
+                refusing! { move_objects,
+                    404 => NO_GROUP,
+                    404 => NO_OBJECT,
+                    409 => "The move cannot be made as sent, and `exceptions` says why. Change `ticked`, and preview \
+                        the move again.",
+                    409 => BRANCH_MOVED,
+                },
             ),
         )
 }
