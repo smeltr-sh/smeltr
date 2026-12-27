@@ -21,7 +21,6 @@
 use crate::core::time::now_millis;
 use crate::sync::Mutex;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use ::parquet::basic::Compression as Codec;
@@ -920,13 +919,13 @@ impl DeltaMaintainer {
         Fit::of(Snapshot::load(&self.log, &uuid())?.ok_or("the table is gone")?)
     }
 
-    /// Writes what the log's readers then read fewer files for: a checkpoint once one is due, the version checksum files
-    /// and the compacted commits. It logs what it leaves undone, and returns whether it left nothing.
-    fn shorten_log(&self, fit: &mut Fit) -> bool {
+    /// Writes a checkpoint when a version in `landed` makes one due, then the version checksum files and the compacted
+    /// commits. It logs what it leaves undone, and returns whether it left nothing.
+    fn shorten_log(&self, fit: &mut Fit, landed: &[i64]) -> bool {
         let subject = self.log.subject();
         let newest_checkpoint = |fit: &Fit| fit.snapshot.checkpoint.as_ref().map(|checkpoint| checkpoint.version);
         let before = newest_checkpoint(fit);
-        let checkpointed = !checkpoint::due(&fit.snapshot) || self.checkpoint(fit);
+        let checkpointed = !checkpoint::due(&fit.snapshot, landed) || self.checkpoint(fit);
         // From the checkpoint before a new one, so that no version between them is left out.
         let summed = match before.or(newest_checkpoint(fit)) {
             Some(checkpoint) => self.write_checksums(checkpoint, fit.snapshot.version),
@@ -972,8 +971,8 @@ impl DeltaMaintainer {
 impl Maintain for DeltaMaintainer {
     fn maintain(&mut self, maintenance: Maintenance, memory: &Arc<MemoryAccount>) {
         let compacts = self.config.changes.maintain_table && maintenance != Maintenance::EveryMinute;
-        let shortens = self.log.to_shorten.swap(false, Ordering::Relaxed);
-        if !compacts && !shortens {
+        let landed = std::mem::take(&mut *self.log.to_shorten.lock());
+        if !compacts && landed.is_empty() {
             return;
         }
         self.log.charge_to(memory);
@@ -982,8 +981,8 @@ impl Maintain for DeltaMaintainer {
             tracing::warn!(name: "table_not_maintained", target: "destinations", destination = self.log.subject(), error = %why, "failed to read table for maintenance; will retry on the next run");
         }
         let mut read = read.ok();
-        if shortens && !read.as_mut().is_some_and(|fit| self.shorten_log(fit)) {
-            self.log.to_shorten.store(true, Ordering::Relaxed);
+        if !landed.is_empty() && !read.as_mut().is_some_and(|fit| self.shorten_log(fit, &landed)) {
+            self.log.to_shorten.lock().extend(landed);
         }
         if compacts && let Some(fit) = &mut read {
             self.compact_and_sweep(fit, maintenance);
@@ -3604,10 +3603,15 @@ mod tests {
     /// A table with a checkpoint due every other commit, open to write records of one text `a`, and the versions of its
     /// checkpoints.
     fn checkpointed_every_other() -> (Table, DeltaCommitter, impl Fn(&Table) -> Vec<i64>) {
+        checkpointed_every(2)
+    }
+
+    fn checkpointed_every(commits: i64) -> (Table, DeltaCommitter, impl Fn(&Table) -> Vec<i64>) {
         let table = Table::new();
         let record = st(&[("a", DataType::Str)]);
         let mut meta = table.open(&record, &[]).unwrap().snapshot.metadata.clone();
-        meta.configuration.insert("delta.checkpointInterval".into(), "2".into());
+        meta.configuration
+            .insert("delta.checkpointInterval".into(), commits.to_string());
         table.put(1, &[json!({"metaData": meta})]);
         let committer = table.open(&record, &[]).unwrap();
         let checkpoints = |table: &Table| {
@@ -3719,6 +3723,32 @@ mod tests {
         commit_through(111);
         kept.maintain(Maintenance::EveryMinute, &memory);
         assert_eq!(compacted(), [first, second, after_checkpoint]);
+    }
+
+    #[test]
+    fn a_due_checkpoint_is_left_to_the_worker_that_landed_it() {
+        let (table, mut committer, checkpoints) = checkpointed_every(100);
+        let memory = crate::memory_bank::ample();
+        let commit_through = |committer: &mut DeltaCommitter, version: i64| {
+            while committer.snapshot.version < version {
+                committer.commit(&[file(committer, &[], &[], None)]).unwrap();
+            }
+        };
+        commit_through(&mut committer, 100);
+        // The first worker is still writing the checkpoint when the other lands a tenth commit.
+        let mut other = table.open(&st(&[("a", DataType::Str)]), &[]).unwrap();
+        commit_through(&mut other, 110);
+        maintainer(&other).maintain(Maintenance::EveryMinute, &memory);
+        assert_eq!(checkpoints(&table), [0; 0]);
+
+        maintainer(&committer).maintain(Maintenance::EveryMinute, &memory);
+        assert_eq!(checkpoints(&table), [110]);
+
+        // The first worker stops before it writes the next one.
+        commit_through(&mut committer, 200);
+        commit_through(&mut other, 300);
+        maintainer(&other).maintain(Maintenance::EveryMinute, &memory);
+        assert_eq!(checkpoints(&table), [110, 300]);
     }
 
     /// The checksum files in `table`'s log, by the version of each: how many files each counts, and their size.

@@ -1,8 +1,8 @@
 //! Checkpoints: the table's state at one version, in a Parquet file, with the file actions of a V2 checkpoint in
 //! sidecars.
 //!
-//! Once the table has reached a version that is a multiple of `delta.checkpointInterval` since its newest checkpoint,
-//! a worker that `Log::commit` picks checkpoints the newest version, from the newest checkpoint in the log before it:
+//! The worker whose commit takes a multiple of `delta.checkpointInterval` then checkpoints the newest version, from the
+//! newest checkpoint in the log before it:
 //!
 //! ```mermaid
 //! flowchart LR
@@ -92,12 +92,13 @@ pub(crate) fn interval(metadata: &Metadata) -> i64 {
         .unwrap_or(100)
 }
 
-/// Whether `snapshot` is due for a checkpoint: the table has reached a version that is a multiple of its interval since
-/// its newest checkpoint. Every writer's commit counts.
-pub(crate) fn due(snapshot: &Snapshot) -> bool {
+/// Whether a worker that landed the versions `landed` has to checkpoint `snapshot`: one of them is a multiple of the
+/// table's interval, and is past its newest checkpoint. Only one worker can land each version, so only one writes the
+/// checkpoint that it makes due.
+pub(crate) fn due(snapshot: &Snapshot, landed: &[i64]) -> bool {
     let interval = interval(&snapshot.metadata);
     let since = snapshot.checkpoint.as_ref().map_or(0, |c| c.version);
-    snapshot.version / interval > since / interval
+    landed.iter().any(|version| version % interval == 0 && *version > since)
 }
 
 /// Writes the checkpoint of `snapshot`'s version, and returns it. It is a V2 checkpoint with sidecars where the table
@@ -1374,10 +1375,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_checkpoint_is_due_once_a_multiple_of_the_interval_passes_since_the_newest_and_never_at_version_0() {
+    fn a_checkpoint_is_due_from_the_worker_that_landed_a_multiple_of_the_interval_since_the_newest() {
         let (_, log) = table();
         create(&log, &[], &[]);
-        let due_at = |config: &[(&str, &str)], checkpointed: Option<i64>, version: i64| {
+        let due_from = |landed: &[i64], config: &[(&str, &str)], checkpointed: Option<i64>| {
             let mut snapshot = load(&log);
             snapshot.metadata = metadata(config);
             snapshot.checkpoint = checkpointed.map(|version| Checkpoint {
@@ -1385,24 +1386,23 @@ pub(crate) mod tests {
                 files: Vec::new(),
                 sidecars: Vec::new(),
             });
-            snapshot.version = version;
-            due(&snapshot)
+            snapshot.version = 1000;
+            due(&snapshot, landed)
         };
-        assert!(!due_at(&[], None, 0));
-        assert!(!due_at(&[], None, 99));
-        assert!(due_at(&[], None, 100));
-        assert!(!due_at(&[], Some(100), 199));
-        assert!(due_at(&[], Some(100), 200));
+        assert!(!due_from(&[], &[], None), "another worker landed it");
+        assert!(!due_from(&[90, 110], &[], None));
+        assert!(due_from(&[100], &[], None));
+        assert!(due_from(&[90, 100, 110], &[], None));
+        assert!(!due_from(&[100], &[], Some(100)), "it is written");
+        assert!(!due_from(&[100], &[], Some(104)), "a later one is written");
+        assert!(due_from(&[100, 200], &[], Some(104)));
         let three = [("delta.checkpointInterval", "3")];
-        assert!(!due_at(&three, None, 2));
-        assert!(due_at(&three, None, 3));
-        assert!(!due_at(&three, Some(3), 5));
-        // Version 3 went to a commit that wrote no file, such as a reservation of identity values.
-        assert!(due_at(&three, None, 4));
-        assert!(due_at(&[("delta.checkpointInterval", "1")], None, 1));
+        assert!(!due_from(&[10], &three, None));
+        assert!(due_from(&[3], &three, None));
+        assert!(due_from(&[1], &[("delta.checkpointInterval", "1")], None));
         let nonsense = [("delta.checkpointInterval", "0")];
-        assert!(due_at(&nonsense, None, 100));
-        assert!(!due_at(&nonsense, None, 3));
+        assert!(due_from(&[100], &nonsense, None));
+        assert!(!due_from(&[3], &nonsense, None));
     }
 
     #[test]

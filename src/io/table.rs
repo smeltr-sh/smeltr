@@ -23,7 +23,6 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime};
 use tokio_util::bytes::{Buf, Bytes};
 
@@ -38,6 +37,7 @@ use crate::memory_bank::MemoryAccount;
 use crate::ops::civil::{MICROS_PER_DAY, civil_from_days, valid_date_days};
 use crate::plan::config::OtherKeys;
 use crate::plan::tree::spell_quoted;
+use crate::sync::Mutex;
 
 /// Rows read or converted at a time.
 pub(crate) const ROWS_PER_BATCH: usize = 8192;
@@ -186,7 +186,7 @@ struct MaintainedTable {
     done: BTreeMap<Maintenance, Instant>,
     /// The newest open committer's copy, while one is open; None too while the maintenance thread runs it.
     maintainer: Option<Box<dyn Maintain>>,
-    to_shorten: Arc<AtomicBool>,
+    to_shorten: Arc<Mutex<Vec<i64>>>,
 }
 
 impl MaintainedTable {
@@ -204,11 +204,11 @@ impl MaintainedTable {
 
 /// Every table this process may maintain. It outlives a committer, which closes when its table goes idle. If a thread
 /// panics holding the lock, what it holds is still used.
-static TABLES: crate::sync::Mutex<BTreeMap<TableKey, MaintainedTable>> = crate::sync::Mutex::new(BTreeMap::new());
+static TABLES: Mutex<BTreeMap<TableKey, MaintainedTable>> = Mutex::new(BTreeMap::new());
 
-/// Whether this process has to shorten the log of the Delta table `key`. It is the same flag for as long as the process
-/// lives.
-pub(crate) fn to_shorten(key: TableKey) -> Arc<AtomicBool> {
+/// The versions whose commits make this process shorten the log of the Delta table `key`. It is the same list for as
+/// long as the process lives.
+pub(crate) fn to_shorten(key: TableKey) -> Arc<Mutex<Vec<i64>>> {
     TABLES.lock().entry(key).or_default().to_shorten.clone()
 }
 
@@ -1618,13 +1618,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_flag_to_shorten_a_log_outlives_the_committer_that_set_it() {
-        use std::sync::atomic::Ordering::Relaxed;
+    fn the_versions_that_shorten_a_log_outlive_the_committer_that_landed_them() {
         let first = Listed::new(table("s3://b/shortened"), noted().0);
-        to_shorten(table("s3://b/shortened")).store(true, Relaxed);
+        to_shorten(table("s3://b/shortened")).lock().push(10);
         drop(first);
-        assert!(to_shorten(table("s3://b/shortened")).load(Relaxed));
-        assert!(!to_shorten(table("s3://b/another")).load(Relaxed));
+        assert_eq!(*to_shorten(table("s3://b/shortened")).lock(), [10]);
+        assert!(to_shorten(table("s3://b/another")).lock().is_empty());
     }
 
     /// A partition on the name of the other keys' column is read from the chunk's `OTHER_KEYS` at that open struct, and

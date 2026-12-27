@@ -7,7 +7,6 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -23,6 +22,7 @@ use crate::io::files::{Upload, wait};
 use crate::io::objects::Objects;
 use crate::io::table::uuid_text;
 use crate::memory_bank::{MemoryAccount, MemoryGrant};
+use crate::sync::Mutex;
 
 /// The most a JSON object read whole from the log may hold.
 const MAX_JSON_BYTES: u64 = 64 * 1024 * 1024;
@@ -38,9 +38,10 @@ pub(crate) struct Log {
     dir: String,
     /// The destination as its author named it, for the log's lines. The table's key until [`Log::named`].
     subject: String,
-    /// Whether this worker's maintenance has to shorten the log ([`Log::commit`]). Every committer that
-    /// this process has on the table shares it, because only the newest one's copy runs maintenance.
-    pub(crate) to_shorten: Arc<AtomicBool>,
+    /// The versions whose commits make this worker's maintenance shorten the log ([`Log::commit`]). A version stays here
+    /// until the log is shortened. Every committer that this process has on the table shares them, because only the
+    /// newest one's copy runs maintenance.
+    pub(crate) to_shorten: Arc<Mutex<Vec<i64>>>,
 }
 
 /// One entry of the log as a listing gives it.
@@ -217,7 +218,7 @@ impl Log {
         let committed = self.create(&commit_name(version), body.into_bytes())?;
         let shortens = [COMPACTED_COMMITS, checkpoint::interval(&snapshot.metadata)];
         if committed && shortens.iter().any(|every| version % every == 0) {
-            self.to_shorten.store(true, Ordering::Relaxed);
+            self.to_shorten.lock().push(version);
         }
         Ok(committed)
     }

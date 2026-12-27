@@ -73,9 +73,9 @@ worker has the table open:
 - Within a minute of a commit that takes a multiple of ten, the worker shortens
   the Delta table's log. It does this even when the destination does not
   maintain the table:
-  - It writes a checkpoint if one is due. `delta.checkpointInterval` sets the
-    number of commits between checkpoints, and a commit that takes a multiple of
-    it counts as a tenth commit does.
+  - It writes a checkpoint when its commit took a multiple of
+    `delta.checkpointInterval`, the number of commits between checkpoints. Such
+    a commit counts as a tenth commit does.
   - It writes one compacted commit for each ten commits in a row after the
     checkpoint, so the table is read from fewer files.
   - It writes a version checksum file for the checkpoint's version and for each
@@ -102,9 +102,10 @@ worker has the table open:
   because the count comes from the table's metadata.
 
 If a worker stops before it shortens the log, or another tool makes the tenth
-commit, the worker that makes the next tenth commit shortens it. Several workers
-can each expire snapshots in the same hour, and each commits only when it finds
-some to expire.
+commit, the worker that makes the next tenth commit shortens it. A checkpoint
+that was not written waits for the next multiple of `delta.checkpointInterval`.
+Several workers can each expire snapshots in the same hour, and each commits
+only when it finds some to expire.
 
 An Iceberg table or branch can set how old its snapshots may get. When neither
 does, a default age applies, and a default snapshot count shortens it on a
@@ -318,5 +319,5 @@ not support. The other writers' commits go ahead as before.
 
 ## Seams
 
-The [runtime stages](runtime-stages.md) give table maintenance a memory
-account of its own.
+The [runtime stages](runtime-stages.md) give table maintenance a memory account
+of its own.
