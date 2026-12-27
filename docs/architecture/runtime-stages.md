@@ -339,7 +339,7 @@ What happens to records given up depends on who else has them:
 | Kafka | it reads again from its last commit, and keeps its membership |
 | object, API or SQL source | it closes, and reads again from its last progress; a single-worker source waits for the leader to assign it again |
 | receiver whose sender waits for an answer | the sender hears busy, or its connection closes, and it sends them again |
-| smeltr's own metrics | their counts go in a later bucket, because the registry still has them |
+| smeltr's own metrics | their counts go in a later bucket, because the source kept them |
 | receiver that answers on receipt, and smeltr's own logs | they are lost, counted, and logged as an error |
 
 A record is lost only when the worker held the only copy, which a restart

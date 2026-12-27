@@ -51,7 +51,7 @@ its own, and sees what accumulated past it:
 
 - The heartbeat's cursor moves once the leader has answered the heartbeat.
 - A metrics source's cursor moves when a batch takes the counts. If the batch
-  is given up, the cursor moves back by those counts.
+  is given up, the source adds its counts to a later batch.
 
 Either way, a failed delivery leaves the counts pending.
 

@@ -92,7 +92,8 @@ pub type Cursor = HashMap<MetricKey, MetricValue>;
 
 /// The process-wide registry. Counters are monotonic and never reset by a read: each subscriber remembers what it
 /// last took and gets the difference, so any number of subscribers coexist. A failed delivery leaves its counts owed: a
-/// named cursor moves once its delivery has landed, and a metrics source's moves back when a batch is given up.
+/// named cursor moves once its delivery has landed, and a metrics source adds the counts of a batch given up to a
+/// later one.
 #[derive(Default)]
 pub struct Metrics {
     /// What is written straight to the registry, under no thread.
@@ -212,14 +213,6 @@ impl Metrics {
         fold(&mut self.mirrored.lock(), samples);
     }
 
-    /// The current value of every series of the worker: what this process recorded, added to what it mirrors. Where
-    /// both have a gauge, this process's value is used.
-    fn read_worker(&self) -> HashMap<MetricKey, MetricValue> {
-        let mut out = self.mirrored.lock().clone();
-        fold(&mut out, self.snapshot());
-        out
-    }
-
     /// [`Metrics::snapshot`] over what this process mirrors: each counter's total since this process started
     /// mirroring it.
     pub(crate) fn snapshot_mirrored(&self) -> Vec<MetricSample> {
@@ -331,17 +324,6 @@ fn delta(values: &HashMap<MetricKey, MetricValue>, seen: Option<&Cursor>) -> Vec
     out
 }
 
-/// Takes `counts`, which a cursor has moved past, back out of it, so they are owed again.
-fn owe_again(cursor: &mut Cursor, counts: Vec<MetricSample>) {
-    for sample in counts {
-        match (cursor.get_mut(&sample.key), sample.value) {
-            (Some(MetricValue::Counter(read)), MetricValue::Counter(count)) => *read = read.saturating_sub(count),
-            (Some(MetricValue::FloatCounter(read)), MetricValue::FloatCounter(count)) => *read -= count,
-            _ => {}
-        }
-    }
-}
-
 /// One thread's view of the registry. Every sample written through it carries a `thread` label.
 #[derive(Clone)]
 pub struct MetricsHandle {
@@ -416,12 +398,14 @@ struct Drain {
 
 /// Where a metrics source has read to.
 struct Drained {
-    /// What this source's batches carried, but for those given up. Its own: any number of metrics sources in one
-    /// process, a capture's included, each read every count. Its first batch carries what the worker has counted since
-    /// it started.
+    /// What this source's batches have carried. Its own: any number of metrics sources in one process, a capture's
+    /// included, each read every count. Its first batch carries what the worker has counted since it started.
     cursor: Cursor,
     /// The counts each batch not yet committed carries, which are owed again if the batch is given up.
     in_flight: HashMap<BatchId, Vec<MetricSample>>,
+    /// The counts of every batch given up. They are added to what the worker has counted, so a later batch carries
+    /// them.
+    given_up: HashMap<MetricKey, MetricValue>,
     /// `None` until the first batch, which is due immediately.
     last_drain: Option<Instant>,
     /// Its deployment is stopping: what it counted since its last poll is owed now, and dies with the runtime unless
@@ -511,6 +495,7 @@ impl MetricsSource {
             state: Mutex::new(Drained {
                 cursor: Cursor::default(),
                 in_flight: HashMap::new(),
+                given_up: HashMap::new(),
                 last_drain: None,
                 stopping: false,
                 subjects: Arc::default(),
@@ -549,7 +534,11 @@ impl Drain {
         // Samples past `max_rows`/`max_bytes` stay owed: a batch takes only the counts it carries.
         let mut out = crate::io::RecordChunkBuilder::new(&[], 0);
         let mut bytes = 0usize;
-        let mut samples = delta(&self.metrics.read_worker(), Some(&state.cursor));
+        // Where both processes have a gauge, this one's stands.
+        let mut counted = state.given_up.clone();
+        fold(&mut counted, self.metrics.snapshot_mirrored());
+        fold(&mut counted, self.metrics.snapshot());
+        let mut samples = delta(&counted, Some(&state.cursor));
         // Idle counters go last, so a cutoff leaves out a 0 before it leaves out a count.
         samples.sort_by_key(|s| s.value.is_idle());
         let moved = |s: &MetricSample| s.value.is_counter() && !s.value.is_idle();
@@ -580,8 +569,7 @@ impl Drain {
         // A batch with no records is never committed, so nothing would remove its entry.
         if !sent.is_empty() {
             fold(&mut state.cursor, sent.iter().cloned());
-            // A capture's polls share one id.
-            state.in_flight.entry(batch).or_default().extend(sent);
+            state.in_flight.insert(batch, sent);
         }
         let topic = crate::io::Meta::Str(METRICS_TOPIC.as_bytes());
         out.into_chunk().with_constant("__source.topic", topic).into_records()
@@ -629,12 +617,12 @@ impl Source for MetricsSource {
         state.last_drain.is_none()
     }
 
-    /// The registry still has the totals, so a later batch carries the counts. The gauges are read afresh then.
+    /// A later batch carries the counts. The gauges are read afresh then.
     fn read_again(&mut self, given_up: &[(BatchId, u64)]) -> Result<crate::io::GivenBack, IoError> {
         let mut state = self.0.state.lock();
         for (batch, _) in given_up {
             let counts = state.in_flight.remove(batch).unwrap_or_default();
-            owe_again(&mut state.cursor, counts);
+            fold(&mut state.given_up, counts);
         }
         Ok(crate::io::GivenBack::Lost(0))
     }

@@ -36,10 +36,12 @@ const MIRRORED_THREADS: [&str; 3] = ["transform-0", "transform-1", CAPTURE_LABEL
 /// One source, and where it has read to.
 struct Reader {
     source: MetricsSource,
-    /// Where it has read to: what its batches carried, but for those given up.
+    /// What its batches have carried.
     cursor: Cursor,
     /// Its batches neither committed nor given up, and the counts each carries.
     in_flight: Vec<(BatchId, Vec<MetricSample>)>,
+    /// The counts of its batches given up.
+    given_up: HashMap<MetricKey, MetricValue>,
     /// The series whose counts a batch given up carried, until a poll carries them.
     owed_again: std::collections::HashSet<MetricKey>,
     bucket: Duration,
@@ -219,22 +221,14 @@ fn whole(
     for (key, own) in values {
         let value = match (mirrored.get(key), own) {
             (Some(MetricValue::Counter(theirs)), MetricValue::Counter(ours)) => MetricValue::Counter(theirs + ours),
+            (Some(MetricValue::FloatCounter(theirs)), MetricValue::FloatCounter(ours)) => {
+                MetricValue::FloatCounter(theirs + ours)
+            }
             _ => *own,
         };
         whole.insert(key.clone(), value);
     }
     whole
-}
-
-/// Takes `carried` back out of `cursor`: the batch that carried it was given up.
-fn take_back(cursor: &mut Cursor, carried: Vec<MetricSample>) {
-    for sample in carried {
-        match (cursor.get_mut(&sample.key), sample.value) {
-            (Some(MetricValue::Counter(read)), MetricValue::Counter(carried)) => *read -= carried,
-            (Some(MetricValue::FloatCounter(read)), MetricValue::FloatCounter(carried)) => *read -= carried,
-            other => panic!("{:?} was carried and never read: {other:?}", sample.key),
-        }
-    }
 }
 
 #[test]
@@ -317,6 +311,7 @@ fn every_poll_carries_what_its_source_owes_moved_samples_first_within_its_batch(
                     source,
                     cursor: Cursor::new(),
                     in_flight: Vec::new(),
+                    given_up: HashMap::new(),
                     owed_again: Default::default(),
                     bucket,
                     subjects: named,
@@ -562,7 +557,8 @@ fn every_poll_carries_what_its_source_owes_moved_samples_first_within_its_batch(
                         ));
                     }
                     reader.owed_again.extend(carried.iter().map(|s| s.key.clone()));
-                    take_back(&mut reader.cursor, carried);
+                    let carried = carried.into_iter().map(|s| (s.key, s.value)).collect();
+                    reader.given_up = whole(&carried, &reader.given_up);
                 }
                 for _ in 0..rng.below(3) {
                     let most_rows = if rng.chance(2) { 4 } else { 500 };
@@ -614,7 +610,7 @@ fn every_poll_carries_what_its_source_owes_moved_samples_first_within_its_batch(
                         let counts = |held: &HashMap<_, MetricValue>| held.get(k).is_some_and(MetricValue::is_counter);
                         counts(&values) && counts(&mirrored)
                     };
-                    let owed = take(&whole(&values, &mirrored), &mut past);
+                    let owed = take(&whole(&values, &whole(&mirrored, &reader.given_up)), &mut past);
                     let mut owed: Vec<Owed> = owed
                         .into_iter()
                         .map(|(key, value)| {
