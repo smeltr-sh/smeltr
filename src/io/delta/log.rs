@@ -5,7 +5,6 @@
 //! application's last transaction, the domains, and the last checkpoint's files. No file action is held. Whatever
 //! needs the file actions of the commits since the last checkpoint reads them from the log (`each_since`).
 
-use crate::format::bytes_text::BytesForm;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,12 +20,14 @@ use tokio_util::bytes::Bytes;
 use super::checkpoint;
 use crate::io::files::{Upload, wait};
 use crate::io::objects::Objects;
+use crate::io::table::uuid_text;
 use crate::memory_bank::{MemoryAccount, MemoryGrant};
+use crate::sync::Mutex;
 
 /// The most a JSON object read whole from the log may hold.
 const MAX_JSON_BYTES: u64 = 64 * 1024 * 1024;
 
-/// How many commits in a row the assigned worker puts into one compacted commit.
+/// How many commits in a row go into one compacted commit.
 const COMPACTED_COMMITS: i64 = 10;
 
 /// A table's `_delta_log` in its store. Every call is bounded by `stall_after`, so a store that goes quiet is an error.
@@ -37,6 +38,10 @@ pub(crate) struct Log {
     dir: String,
     /// The destination as its author named it, for the log's lines. The table's key until [`Log::named`].
     subject: String,
+    /// The versions whose commits make this worker's maintenance shorten the log ([`Log::commit`]). A version stays
+    /// here until the log is shortened. Every committer that this process has on the table shares them, because only
+    /// the newest one's copy runs maintenance.
+    pub(crate) to_shorten: Arc<Mutex<Vec<i64>>>,
 }
 
 /// One entry of the log as a listing gives it.
@@ -62,6 +67,7 @@ impl Log {
             } else {
                 format!("{table}/_delta_log")
             },
+            to_shorten: Arc::default(),
         }
     }
 
@@ -202,6 +208,19 @@ impl Log {
             Ok(written) => Ok(written),
             Err(e) => Err(format!("writing _delta_log/{name}: {e}")),
         }
+    }
+
+    /// Commits `body` as the version after `snapshot`'s. Returns as [`Log::create`] does. A commit that takes
+    /// a multiple of ten, or of the checkpoint interval, makes its worker shorten the log at its next maintenance. Only
+    /// one commit can take each version, so only one worker does this for it.
+    pub(crate) fn commit(&self, snapshot: &Snapshot, body: String) -> Result<bool, String> {
+        let version = snapshot.version + 1;
+        let committed = self.create(&commit_name(version), body.into_bytes())?;
+        let shortens = [COMPACTED_COMMITS, checkpoint::interval(&snapshot.metadata)];
+        if committed && shortens.iter().any(|every| version % every == 0) {
+            self.to_shorten.lock().push(version);
+        }
+        Ok(committed)
     }
 
     /// Writes `name`, replacing what is there.
@@ -1152,15 +1171,7 @@ pub(crate) fn uuid() -> String {
     let mut b = crate::crypto::random_bytes(16);
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
-    let hex = BytesForm::Hex.text(&b);
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[0..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..32]
-    )
+    uuid_text(&b)
 }
 
 #[cfg(test)]

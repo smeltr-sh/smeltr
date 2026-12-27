@@ -189,7 +189,7 @@ pub(crate) fn take_window(
 ) -> Window {
     // The process's registry, read whether or not anything is deployed: what a capture recorded, and what a
     // deployment that has since stopped left owed, travel either way.
-    let peeked = heartbeat::peek_for_heartbeat(registry);
+    let peeked = registry.peek_delta(crate::metrics::SUBSCRIBER_HEARTBEAT);
     let mut own_samples: Vec<heartbeat::MetricSampleDto> =
         peeked.iter().cloned().map(heartbeat::MetricSampleDto::from).collect();
     let mut runtime_samples = Vec::new();
@@ -456,7 +456,6 @@ pub(crate) fn build_heartbeat_request(
     };
     HeartbeatRequest {
         single_worker: deployed.map(|d| d.single_worker.clone()).unwrap_or_default(),
-        tables: deployed.map(|d| d.tables.clone()).unwrap_or_default(),
         // Already capped, by `take_window`.
         progress: window.progress.clone(),
         streams: window.streams.clone(),
@@ -773,7 +772,7 @@ mod tests {
         );
 
         // Answered; both count more. The next window takes "pool-0" with all it owed, and "capture" waits.
-        heartbeat::commit_for_heartbeat(&registry, &first.own);
+        registry.commit_delta(crate::metrics::SUBSCRIBER_HEARTBEAT, &first.own);
         MetricsHandle::new(registry.clone(), "capture").incr("smeltr_capture_records_total", &[], 3);
         runtime = runtime.followed_by(child::RuntimeReport {
             state: child::RuntimeState {

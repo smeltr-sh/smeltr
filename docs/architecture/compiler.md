@@ -157,6 +157,7 @@ returns them with its records:
 - a value nothing reads: a local's, and a field's written again or deleted
   before anything reads it. A copy shares its value, so the name given is the
   last one to let it go;
+- a statement whose result is not used, such as `found.push(x);`;
 - a name that an `if` or a `try` is the first to write, read before its own
   branch writes it. The read is null;
 - statements after `drop()`, `return`, `throw`, `break` or `continue` in one
