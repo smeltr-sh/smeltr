@@ -152,7 +152,7 @@ document's systems.
 The API's contract (`api.md`) is ahead of its routes. Not built:
 
 - `/api/worker/enroll` answering the envelope at its status.
-- `GET /api/main/history` taking a cursor. It takes `limit` alone, so it answers only the newest commits.
+- `GET /api/main/history` taking a cursor. It accepts only `limit`, returning only the newest commits.
 
 ### Control plane
 
