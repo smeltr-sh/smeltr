@@ -881,8 +881,9 @@ pub struct Lookup {
 }
 
 /// Whether `text` reads as a value of `ty`, by the same reading the convert pass after a call gives it: a declared parser field's
-/// for a number or bool, `parseTime`'s for a datetime. `Str` takes anything. The bundle loader asks this of a
-/// default and the compiler of every cell in a typed row-table column, so what a worker converts always fits.
+/// for a number or bool, `parseTime`'s for a datetime. `Str` takes anything. The compiler checks this for
+/// every default and every cell in a typed row-table column, so an MMDB value is the only one a worker converts that
+/// can fail to fit.
 pub(crate) fn fits(text: &str, ty: &DataType, time_source: Option<&TimeSource>) -> bool {
     match ty {
         DataType::Str | DataType::Variant => true,

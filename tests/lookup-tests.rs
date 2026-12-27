@@ -458,6 +458,68 @@ fn an_i64_output_rounds_a_decimal_as_it_was_checked() {
     assert!(env.errors.entries().is_empty(), "{:?}", env.errors.entries());
 }
 
+/// Under `all` the default is an element of the array, so it is checked against the element's type.
+#[test]
+fn a_default_that_does_not_fit_the_type_is_a_compile_error() {
+    let row = ("t", inline(&["k", "n"], &[]));
+    let geo = (
+        "geo",
+        mmdb(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/lookup/test-data/every-type.mmdb"
+        )),
+    );
+    let refusal = |declared: &str, call: &str| {
+        let body = format!("k = \"z\"; n: {declared}; Object.assign($, {call});");
+        let errs = compile_err_with(vec![code(0, &body)], &[row.clone(), geo.clone()]);
+        errs[0].message.clone()
+    };
+    for (ty, default) in [
+        ("i64", "abc"),
+        ("i64", ""),
+        ("f64", "abc"),
+        ("bool", "maybe"),
+        ("datetime", "abc"),
+    ] {
+        let says = format!("lookup output `n` has the default {default:?}, which can't be read as {ty}");
+        let fields = format!("fields: {{n: [\"n\", {default:?}]}}");
+        assert_eq!(
+            refusal(ty, &format!("lookup(\"t\", k, {{column: \"k\", {fields}}})")),
+            says
+        );
+        assert_eq!(
+            refusal(
+                &format!("array<{ty}>"),
+                &format!("lookup(\"t\", k, {{column: \"k\", all: true, {fields}}})")
+            ),
+            says
+        );
+        assert_eq!(
+            refusal(ty, &format!("lookup(\"geo\", k, {{match: \"cidr\", {fields}}})")),
+            says
+        );
+    }
+}
+
+/// A `formats` entry reads the default as it reads a cell.
+#[test]
+fn a_datetime_default_is_checked_by_its_format() {
+    let body = |default: &str| {
+        let call = format!(
+            r#"k = "z"; t: datetime; Object.assign($, lookup("t", k, {{column: "k", fields: {{t: ["t", "{default}"]}}, formats: {{t: "%d/%m/%Y"}}}}));"#
+        );
+        vec![code(0, &call)]
+    };
+    let table = [("t", inline(&["k", "t"], &[]))];
+    let rows = Env::new().run_raw(&compile_ok_with(body("31/12/2026"), &table), &[""]);
+    assert_eq!(rows[0]["t"], "2026-12-31T00:00:00.000000Z", "{}", rows[0]);
+    let errs = compile_err_with(body("2026-12-31"), &table);
+    assert_eq!(
+        errs[0].message,
+        "lookup output `t` has the default \"2026-12-31\", which can't be read as datetime"
+    );
+}
+
 #[test]
 fn a_row_table_cell_that_does_not_fit_the_type_is_a_compile_error() {
     let errs = compile_err_with(

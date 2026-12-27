@@ -3732,24 +3732,6 @@ impl Compiler<'_> {
             }
         };
 
-        // A row table's columns are known; an MMDB record's shape is not, so a bad path there is a runtime
-        // miss.
-        if let crate::lookup::Table::Row(t) = &table {
-            for o in spec.outputs.iter() {
-                if t.column(&o.source).is_none() {
-                    self.err(
-                        Some(id),
-                        format!(
-                            "lookup output `{}` reads column `{}`, which is not one of \
-                             this table's columns",
-                            o.field, o.source
-                        ),
-                    );
-                    return;
-                }
-            }
-        }
-
         // The loader admits only these, but a `PipelineConfig` is built by hand too, and the executor's
         // conversion has no arm for anything else.
         for o in spec.outputs.iter() {
@@ -3769,31 +3751,46 @@ impl Compiler<'_> {
             }
         }
 
-        // A typed output over a row table is checked cell by cell here, so the worker never meets text
-        // that does not fit. An MMDB value is met at run time.
-        if let crate::lookup::Table::Row(t) = &table {
-            for o in spec.outputs.iter().filter(|o| o.ty != DataType::Str) {
-                let col = t.column(&o.source).expect("checked above");
-                if t.all_fit(col, &o.ty) {
-                    continue;
-                }
-                if let Some((n, cell)) = t
-                    .cells(col)
-                    .enumerate()
-                    .find(|(_, cell)| !crate::lookup::fits(cell, &o.ty, o.time_source.as_ref()))
-                {
-                    self.err(
-                        Some(id),
-                        format!(
-                            "lookup output `{}` is {}, but column `{}` of this table holds {cell:?} at row {}",
-                            o.field,
-                            o.ty,
-                            o.source,
-                            n + 1
-                        ),
-                    );
-                    return;
-                }
+        // Every text an output can take that is known before a record is read is checked here: its default, and a row
+        // table's cells. An MMDB record's shape and values are known only at run time.
+        for o in spec.outputs.iter() {
+            let misfits = |text: &str| !crate::lookup::fits(text, &o.ty, o.time_source.as_ref());
+            if let Some(default) = o.default.as_ref().filter(|default| misfits(default)) {
+                return self.err(
+                    Some(id),
+                    format!(
+                        "lookup output `{}` has the default {default:?}, which can't be read as {}",
+                        o.field, o.ty
+                    ),
+                );
+            }
+            let crate::lookup::Table::Row(t) = &table else {
+                continue;
+            };
+            let Some(col) = t.column(&o.source) else {
+                return self.err(
+                    Some(id),
+                    format!(
+                        "lookup output `{}` reads column `{}`, which is not one of \
+                         this table's columns",
+                        o.field, o.source
+                    ),
+                );
+            };
+            if o.ty == DataType::Str || t.all_fit(col, &o.ty) {
+                continue;
+            }
+            if let Some((n, cell)) = t.cells(col).enumerate().find(|(_, cell)| misfits(cell)) {
+                return self.err(
+                    Some(id),
+                    format!(
+                        "lookup output `{}` is {}, but column `{}` of this table holds {cell:?} at row {}",
+                        o.field,
+                        o.ty,
+                        o.source,
+                        n + 1
+                    ),
+                );
             }
         }
 
