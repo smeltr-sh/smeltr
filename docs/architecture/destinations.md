@@ -67,7 +67,7 @@ seen until the table's next checkpoint. Until the table has a checkpoint, every
 worker is a caretaker.
 
 Maintenance has its own thread and its own
-[memory bank](runtime-stages.md#queues-are-the-memory-budget). It runs while the
+[memory account](runtime-stages.md#queues-are-the-memory-budget). It runs while the
 worker has the table open:
 
 - Within a minute of a commit that takes a multiple of ten, the worker shortens
@@ -318,5 +318,5 @@ not support. The other writers' commits go ahead as before.
 
 ## Seams
 
-The [runtime stages](runtime-stages.md) give table maintenance a memory bank of
-its own.
+The [runtime stages](runtime-stages.md) give table maintenance a memory
+account of its own.
