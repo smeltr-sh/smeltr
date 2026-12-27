@@ -845,9 +845,9 @@ pub(super) struct Slot {
     /// what it read without holding the list. Declared before what a fill queue's callback touches, so a slot that goes
     /// with its fill queues open closes them first.
     fill_queues: Mutex<Arc<Vec<Arc<FillQueue>>>>,
-    /// How many times it was sent back to what it committed ([`Slot::read_again`]). A fill begun before the last takes
-    /// from no further fill queue.
-    sent_back: AtomicUsize,
+    /// How many times partitions were taken back from it, by the group or to be read again ([`Slot::read_again`]). A fill
+    /// begun before the last takes from no further fill queue, and a lookup of starts begun before it moves no partition.
+    taken_back: AtomicUsize,
     /// Where the next fill starts among `fill_queues`, so fills spread over them.
     next_fill: AtomicUsize,
     /// Wakes the threads that fill this source, once the runtime names them ([`crate::io::Fill::wake_with`]).
@@ -917,7 +917,7 @@ impl Slot {
             seq,
             count: fill_queues.max(1),
             fill_queues: Mutex::new(Arc::new(Vec::new())),
-            sent_back: AtomicUsize::new(0),
+            taken_back: AtomicUsize::new(0),
             next_fill: AtomicUsize::new(0),
             fillers: OnceLock::new(),
             about: tracing::Span::current(),
@@ -1049,7 +1049,7 @@ impl Slot {
                 owned.add_partition(topic, *partition);
                 *at = Partition::Waiting;
             }
-            self.sent_back.fetch_add(1, Ordering::Release);
+            self.taken_back.fetch_add(1, Ordering::Release);
             // Unassigned before anything is forgotten, so a fill that starts between the two finds nothing old to take.
             take_back(consumer, &owned)?;
         }
@@ -1061,6 +1061,8 @@ impl Slot {
 
     /// Finds where its waiting partitions start, and gives them to `consumer`. Waits on the broker, holding no lock.
     pub(super) fn place_waiting(self: &Arc<Self>, consumer: &BaseConsumer<Routes>) -> Result<(), IoError> {
+        // Read before the waiting partitions, so that a revoke of any of them counts.
+        let taken_back = self.taken_back.load(Ordering::Acquire);
         let mut waiting = TopicPartitionList::new();
         for ((topic, partition), at) in &self.lock().owned {
             if *at == Partition::Waiting {
@@ -1070,7 +1072,7 @@ impl Slot {
         if waiting.count() == 0 {
             return Ok(());
         }
-        let starts = resolve_starts(consumer, self, waiting)?;
+        let starts = resolve_starts(consumer, self, waiting, taken_back)?;
         self.place(consumer, starts)
     }
 
@@ -1140,7 +1142,7 @@ impl Slot {
             return None;
         }
         Some(View {
-            sent_back: self.sent_back.load(Ordering::Acquire),
+            taken_back: self.taken_back.load(Ordering::Acquire),
             // Each fill counts references to its own copy: fills sharing one would contend on its count on every record.
             names: self
                 .topics
@@ -1167,7 +1169,7 @@ impl Slot {
 /// What one fill reads of its source's state, taken once under the slot's lock.
 struct View {
     /// The slot's count when the fill began.
-    sent_back: usize,
+    taken_back: usize,
     /// Its topics, to name each record's by.
     names: Vec<Arc<str>>,
     keep_headers: bool,
@@ -1435,7 +1437,7 @@ impl Routes {
                 continue;
             };
             // Read under the fill queue's lock, which `Slot::read_again` takes after it counts.
-            if slot.sent_back.load(Ordering::Acquire) != view.sent_back {
+            if slot.taken_back.load(Ordering::Acquire) != view.taken_back {
                 break;
             }
             let read = fill_from(&mut queue, slot, &view, &mut out, max_rows, max_bytes);
@@ -1821,6 +1823,7 @@ impl Routes {
             for e in tpl.elements() {
                 state.owned.remove(&(e.topic().to_string(), e.partition()));
             }
+            slot.taken_back.fetch_add(1, Ordering::Release);
         }
         if let Err(error) = take_back(consumer, tpl) {
             tracing::warn!(name: "assign_failed", target: "sources", group = %self.group(), error = %error, "a Kafka client could not let go of partitions after a rebalance");
@@ -2052,11 +2055,16 @@ fn take_back(consumer: &BaseConsumer<Routes>, tpl: &TopicPartitionList) -> Resul
 ///
 /// One round trip for the committed offsets, and one for every time asked. A move, including a fresh partition's,
 /// adds a watermark query for each partition it moves to earliest or latest, and one synchronous commit.
+///
+/// Fails, having moved nothing, if partitions were taken back since `taken_back` was read. Another worker may have read
+/// and committed a partition meanwhile, and moving that partition to the latest record would skip what the other worker
+/// had not read.
 fn resolve_starts(
     consumer: &BaseConsumer<Routes>,
     slot: &Slot,
     partitions: TopicPartitionList,
-) -> Result<Vec<Start>, KafkaError> {
+    taken_back: usize,
+) -> Result<Vec<Start>, IoError> {
     let committed = consumer.committed_offsets(partitions, PLACE_TIMEOUT)?;
     let own = Tag::new(slot.start, slot.at);
     let mut starts = Vec::new();
@@ -2115,6 +2123,11 @@ fn resolve_starts(
         }
     }
     if moves.count() > 0 {
+        if slot.taken_back.load(Ordering::Acquire) != taken_back {
+            return Err(IoError::transient(
+                "partitions were taken back during the lookup".to_string(),
+            ));
+        }
         let mut tagged = TopicPartitionList::new();
         for e in moves.elements() {
             let key = (e.topic().to_string(), e.partition());
@@ -3224,6 +3237,32 @@ mod tests {
         slot.place(&consumer, vec![(waiting, Offset::Beginning, String::new())])
             .unwrap();
         assert_eq!(consumer.assignment().unwrap().count(), 0);
+        routes.close_queues();
+    }
+
+    /// A lookup of starts that a revoke overlaps moves nothing: another worker may have read the partition meanwhile.
+    #[test]
+    fn a_lookup_a_revoke_overlaps_moves_no_partition() {
+        let slot = Arc::new(Slot::new(&config(&["a"]), 0, 1));
+        let (_mock, routes, consumer) = client_on(&["a"], 3, 1, std::slice::from_ref(&slot));
+        let mut partitions = TopicPartitionList::new();
+        partitions.add_partition("a", 0);
+        let committed = || {
+            let committed = consumer.committed_offsets(partitions.clone(), PLACE_TIMEOUT).unwrap();
+            committed.elements()[0].offset()
+        };
+
+        let before = slot.taken_back.load(Ordering::Acquire);
+        routes.revoked(&consumer, &partitions);
+        assert!(resolve_starts(&consumer, &slot, partitions.clone(), before).is_err());
+        assert_eq!(committed(), Offset::Invalid);
+
+        let now = slot.taken_back.load(Ordering::Acquire);
+        assert_eq!(
+            resolve_starts(&consumer, &slot, partitions.clone(), now).unwrap().len(),
+            1
+        );
+        assert_ne!(committed(), Offset::Invalid);
         routes.close_queues();
     }
 
