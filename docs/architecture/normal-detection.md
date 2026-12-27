@@ -98,13 +98,13 @@ known across a restart, and the gap learns a year of quiet spells less those
 that warned. The Status page ranks sources by how far each is from the same
 normal.
 
-An editor in the source's worker group may do any of three things about it.
-Normal and Outage mark what a below-normal warning was. Outage marks a real
-outage: the warning turns into info until it ends, stays on the Issues page for
-everyone, and is not learned. Normal marks it normal: the warning turns into
-info and is learned whole. A warning nobody marked stays a warning, and is not
-learned. Reset history forgets what the source read before now, so it has no
-normal until it has a week of records again.
+An editor in a source's worker group may do any of three things about that
+source. Normal and Outage mark what a below-normal warning was. Outage marks a
+real outage: the warning turns into info until it ends, stays on the Issues
+page for everyone, and is not learned. Normal marks it normal: the warning
+turns into info and is learned whole. A warning nobody marked stays a warning,
+and is not learned. Reset history forgets what the source read before now, so
+it has no normal until it has a week of records again.
 
 The source's History tab on the Map charts its records against its range. It
 lists the source's warnings of the past year, including the one that is up, and
