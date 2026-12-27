@@ -67,7 +67,7 @@ const CLIENT_POLL: Duration = Duration::from_millis(100);
 /// How often a resize looks again for the sources still holding the consumer it closes.
 const CONSUMER_RELEASE_WAIT: Duration = Duration::from_millis(10);
 
-/// The most records one batch call takes off the client's own queue.
+/// The most records one batch call takes off a fill queue.
 pub(super) const FETCH_BATCH: usize = 256;
 
 /// How long a changed subscription waits for the next change before it is sent. A deployment attaches its sources
@@ -376,7 +376,7 @@ pub(super) struct Client {
     _ticket: Option<super::kerberos::Held>,
 }
 
-/// The client thread and the sampler, both sharing the consumer, and the client's own queues they read.
+/// The client thread and the sampler, both sharing the consumer, and the consumer's queue.
 struct Engine {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -629,7 +629,7 @@ impl Drop for QueueHandle {
     }
 }
 
-/// Wakes the client thread when one of its queues goes from empty to holding something.
+/// Wakes the client thread when the consumer's queue goes from empty to holding something.
 #[derive(Default)]
 pub(super) struct Wake {
     ready: Mutex<bool>,
@@ -1077,6 +1077,10 @@ impl Slot {
     /// Gives `consumer` each partition of `starts` that still waits, at its start.
     fn place(self: &Arc<Self>, consumer: &BaseConsumer<Routes>, mut starts: Vec<Start>) -> Result<(), IoError> {
         let mut state = self.lock();
+        // A queue opened on a client that a resize is closing would keep the client from ever closing.
+        if state.settling {
+            return Ok(());
+        }
         // One revoked meanwhile is no longer this source's to read.
         starts.retain(|(key, ..)| state.owned.get(key) == Some(&Partition::Waiting));
         let mut assign = TopicPartitionList::new();
@@ -1915,7 +1919,8 @@ impl ClientContext for Routes {
 }
 
 impl ConsumerContext for Routes {
-    /// Hands each partition the group assigned to its source, whose reader places it, and takes back each one it revoked.
+    /// Hands each partition the group assigned to its source, whose reader places it, and takes back each one the group
+    /// revoked.
     fn rebalance(
         &self,
         base_consumer: &BaseConsumer<Self>,
@@ -3222,6 +3227,22 @@ mod tests {
         routes.close_queues();
     }
 
+    /// A start found while the client settles for a resize places nothing and opens no fill queue, which would keep the
+    /// consumer the resize closes from ever closing. The partition still waits.
+    #[test]
+    fn a_start_found_while_its_client_settles_places_nothing() {
+        let slot = Arc::new(Slot::new(&config(&["a"]), 0, 1));
+        let (_mock, routes, consumer) = client_on(&["a"], 3, 1, std::slice::from_ref(&slot));
+        let waiting = ("a".to_string(), 1);
+        slot.lock().owned.insert(waiting.clone(), Partition::Waiting);
+        slot.lock().settling = true;
+        routes.close_queues();
+        slot.place(&consumer, vec![(waiting.clone(), Offset::Beginning, String::new())])
+            .unwrap();
+        assert!(slot.fill_queues.lock().is_empty(), "no fill queue opened");
+        assert_eq!(slot.lock().owned[&waiting], Partition::Waiting);
+    }
+
     /// A partition whose lag cannot be measured is logged at warn as it begins and while it lasts, and measuring it
     /// ends the failure.
     #[test]
@@ -3253,6 +3274,7 @@ mod tests {
         assert_eq!(measure(false), unread(1), "a new failure");
         routes.close_queues();
     }
+
     /// A record stamped at or past the source's stop ends its partition: it and those after it are dropped, the
     /// partition is marked at its stop, once, and the reader is asked to pause it.
     #[test]
@@ -3576,7 +3598,7 @@ mod tests {
         assert_eq!(client.routes.sizing().expansion, 25);
         assert!(
             client.routes.0.events.lock().is_some(),
-            "the new consumer's partitions deliver to the client's own queue"
+            "the client thread polls the new consumer's queue"
         );
         let (_, high) = client
             .consumer()

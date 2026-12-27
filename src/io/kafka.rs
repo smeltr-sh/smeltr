@@ -501,7 +501,7 @@ pub struct KafkaSource {
     stop: Option<StopPosition>,
     /// When `place_waiting` may next ask the broker.
     place_retry_at: Instant,
-    /// Placing the held partitions failing.
+    /// Placing the waiting partitions failing.
     place_failing: crate::logs::Relog,
     /// Commits dropped because the group had moved on (`is_stale_commit`). Logged once per burst rather than per
     /// commit.
