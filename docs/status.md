@@ -36,7 +36,7 @@ document's systems.
 | area | status |
 |---|---|
 | Elasticsearch via the Bulk API, `create` and `index` actions (Runtime stages) | built, on the HTTP destination core (`io::http`) |
-| Elasticsearch data streams made from the pipelines that write them (Config plane) | built (`io::elastic_templates`) |
+| Elasticsearch data streams made from the pipelines that write them (Destinations) | built (`io::elastic_templates`) |
 | Splunk HEC: event or raw endpoint, indexer acknowledgement (Runtime stages) | built (`io::splunk`) |
 | Event Hubs (`eventHubs`), through its Kafka endpoint (Runtime stages, Config plane, Security) | built, as a Kafka destination signed in with a connection string, a service principal, the host's managed identity or, in an AKS pod, its workload identity. Not built: the managed identities of App Service, Container Apps and Functions, which Azure's instance metadata service does not serve; a live test of Entra sign-in, which the emulator lacks. Compression is none or gzip, which only the Premium and Dedicated tiers take; the emulator refuses gzip, so the live fuzzer checks it only as refused |
 | HTTP (`http`) (Runtime stages, Config plane, Secrets boundary) | built (`io::http_post`) |
@@ -199,6 +199,7 @@ catalog's volume entry both wait on it.
 - **Browser tests reach only what a user story names,** and none reads Kafka or Elasticsearch.
 - **The functions that read an array's elements take an array of scalars** (Language). `includes`, `indexOf`, `lastIndexOf`, `sort` and `join` refuse an array of variants, of arrays or of objects.
 - **A typed source's NaN or infinity reaches the language.** The language's `f64` holds neither, but Avro, Postgres, MySQL and the OTLP and Prometheus receivers write one into an `f64` field as it is (`values::column`, `otlp::columns`), so a field `x` holds it while `x + 0` is null with an exception. A source that reads text refuses it.
+- **A guarded write of null under a key keeps the key's plain value** (Language). `if (g) { o.j.z = n; }`, where `n` is null and the record holds `j: 7`, leaves `o.j` at 7 on the records the `if` takes. The same write outside an `if` or a loop removes `j`.
 
 ### GUI
 

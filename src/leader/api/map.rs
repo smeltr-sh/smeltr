@@ -2,7 +2,9 @@
 
 use crate::config_file;
 use crate::core::time::now_millis;
-use crate::leader::api::route_list::{INVALID, Methods, NOT_FOUND, Routes, refusing};
+use crate::leader::api::branch::NOT_A_BRANCH_NAME;
+use crate::leader::api::config::{BAD_NAME, NO_GROUP};
+use crate::leader::api::route_list::{Methods, Routes, refusing};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::{AppState, api, blocking};
 
@@ -14,7 +16,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "Read the topology of sources, pipelines and destinations",
                 "Leave out `branch` to read main. The answer includes only the worker groups you can \
                  view.",
-                refusing!(get_map, 404 => NOT_FOUND, 422 => INVALID),
+                refusing!(get_map, 422 => NOT_A_BRANCH_NAME),
             ),
         )
         .route(
@@ -23,7 +25,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "Read live measurements for nodes on the map",
                 "If `commit` is not the commit of the map you read, read the map again. Leave out \
                  `branch` to read main. The answer includes only the worker groups you can view.",
-                refusing!(get_map_measurements, 404 => NOT_FOUND, 422 => INVALID),
+                refusing!(get_map_measurements, 422 => NOT_A_BRANCH_NAME),
             ),
         )
         .route(
@@ -34,7 +36,12 @@ pub(crate) fn routes() -> Routes<AppState> {
                  pipeline or destination. `windowMinutes` can be from 1 to 43200, which \
                  is 30 days. The answer has `source`, `pipeline` or `destination`, \
                  whichever `kind` names. Leave out `branch` to read main.",
-                refusing!(get_stats, 404 => NOT_FOUND, 422 => INVALID),
+                refusing! { get_stats,
+                    404 => NO_GROUP,
+                    404 => "The worker group has no object of this `kind` with this `id`. Look it up in `GET \
+                        /api/map`.",
+                    422 => BAD_NAME,
+                },
             ),
         )
 }
@@ -193,9 +200,7 @@ async fn get_stats(
             let loaded = api::config::Reading::open(&branch, &group).and_then(|reading| {
                 let repo = crate::leader::git::repo_path(&crate::startup_config::leader_data_dir());
                 crate::leader::tree::known_group_at(&repo, &reading.commit, &group)?
-                    .ok_or_else(|| Refusal::not_found(format!("there is no worker group {group:?}")))?
-                    .without_errors()
-                    .map_err(|e| Refusal::internal(e.to_string()))
+                    .ok_or_else(|| Refusal::not_found(format!("Worker group {group:?} not found")))
             });
             Ok(match loaded {
                 Err(e) => crate::leader::stats::Stats::failed(&group, kind, &id, e),

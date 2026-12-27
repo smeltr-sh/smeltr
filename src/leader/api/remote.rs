@@ -1,7 +1,8 @@
 //! The git host the leader follows: its settings, a sync now, and overwriting a branch the host moved.
 
 use crate::core::time::now_millis;
-use crate::leader::api::route_list::{CONFLICT, Methods, Routes, refusing};
+use crate::leader::api::route_list::{Methods, Routes, refusing};
+use crate::leader::api::secrets::KEY_IS_BROKEN;
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::remote::{
     MAX_POLL, MIN_POLL, PushFailure, Remote, SyncState, TOKEN_KEY, check_url, configured, forget, host_branch,
@@ -13,6 +14,10 @@ use axum::Json;
 use axum::extract::State;
 use std::time::Duration;
 
+pub(crate) const REMOTE_FAILED: &str = "The Git remote refused the push, or the leader could not reach the remote. \
+                                        `errors` says why. Fix the cause, and then send the request again.";
+const NO_REMOTE: &str = "The leader follows no Git remote. Set one with `PUT /api/settings/git-remote`.";
+
 pub(crate) fn routes() -> Routes<AppState> {
     Routes::new()
         .route(
@@ -22,9 +27,16 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "This discards the commits that only the remote's branch has. Use it if \
                  `push.state` of the branch in `GET /api/branches` is `refused`. Send the \
                  branch's `head` as `tip` and its `push.hostTip` as `hostTip`. Omit `hostTip` \
-                 if `push.hostTip` is omitted. If either branch has moved since, the request is \
-                 refused with 409. Read `GET /api/branches` again before you retry.",
-                refusing!(overwrite, 409 => CONFLICT),
+                 if `push.hostTip` is omitted.",
+                refusing! { overwrite,
+                    409 => NO_REMOTE,
+                    409 => "The branch is not on the leader, or it has moved on the leader or on the remote since you \
+                        read it. Read `GET /api/branches` again before you retry.",
+                    422 => "The branch is main. The leader never replaces main on the remote. Name a work branch.",
+                    422 => "`hostTip` is not a commit ID. Send the branch's `push.hostTip` from `GET /api/branches`. If \
+                        the branch has none, leave out `hostTip`.",
+                    502 => REMOTE_FAILED,
+                },
             ),
         )
         .route(
@@ -48,7 +60,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                      Set `approvePushes` to true to deploy changes on the leader. Each deploy then \
                      pushes the change to the remote's main. If it is false, merge each change on \
                      the remote, and the leader follows it.",
-                    refusing!(put_settings, 409 => CONFLICT),
+                    refusing!(put_settings, 409 => KEY_IS_BROKEN),
                 ),
         )
         .route(
@@ -56,8 +68,8 @@ pub(crate) fn routes() -> Routes<AppState> {
             Methods::new().post(
                 "Fetch from the Git remote now",
                 "The answer comes when the sync has ended. If the sync failed, `sync.failure` \
-                 says why. If no remote is set, the request is refused with 409.",
-                refusing!(post_sync, 409 => CONFLICT),
+                 says why.",
+                refusing!(post_sync, 409 => NO_REMOTE),
             ),
         )
 }
@@ -95,13 +107,9 @@ pub(crate) async fn overwrite(
                 "{name} has been updated since it was viewed; review the branch before overwriting"
             )));
         }
-        match push_branch(&repo, &remote, &name, Some(&request.tip), request.host_tip.as_deref())
-            .map_err(Refusal::internal)?
-        {
+        match push_branch(&repo, &remote, &name, Some(&request.tip), request.host_tip.as_deref())? {
             git::Pushed::Done => Ok(None),
-            git::Pushed::Refused => host_branch(&remote, &name)
-                .map(|host_tip| Some((request.tip, host_tip)))
-                .map_err(Refusal::internal),
+            git::Pushed::Refused => Ok(Some((request.tip, host_branch(&remote, &name)?))),
         }
     });
     let pushed = crate::leader::accounts::audited(state.store.clone(), push, move |refused| {
@@ -116,6 +124,7 @@ pub(crate) async fn overwrite(
             let failed = PushFailure {
                 tip: Some(tip),
                 message: refused_push(&branch),
+                logged: Default::default(),
                 refused: true,
                 host_tip,
                 at: now_millis(),

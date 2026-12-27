@@ -481,6 +481,36 @@ test('History rolls the fleet back to an earlier commit and holds it there', asy
   await expect(admin.getByText(/The fleet is held at/)).toHaveCount(0);
 });
 
+test('History shows more commits until the first one', async ({ admin, api, leader }) => {
+  for (const id of ['a', 'b', 'c', 'd']) {
+    await arrangeChange(api, id, `Add table ${id}`, [table(id)]);
+    await api.deploy(id);
+  }
+  const { commits } = await api.get('/api/main/history');
+  const all = commits.map((c: { subject: string }) => c.subject);
+  expect(all.length).toBeGreaterThan(4);
+  // The page asks for 50 commits at a time. Two at a time make a history of several pages out of a few commits.
+  await admin.route(/\/api\/main\/history\?limit=50/, (route) =>
+    route.continue({ url: route.request().url().replace('limit=50', 'limit=2') }),
+  );
+
+  await goto(admin, leader, '#/changes/history');
+  const shown = admin.locator('tbody td.change strong');
+  const more = admin.getByRole('button', { name: 'Show more' });
+  await expect(shown).toHaveText(all.slice(0, 2));
+
+  // A change deployed between two pages leaves no gap or repeat in the list.
+  await arrangeChange(api, 'meanwhile', 'Add another table', [table('meanwhile')]);
+  await api.deploy('meanwhile');
+  for (let listed = 4; listed < all.length + 2; listed += 2) {
+    await more.click();
+    await expect(shown).toHaveText(all.slice(0, listed));
+  }
+  await expect(more).toHaveCount(0);
+  await expect(historyRow(admin, 'Add table d')).toContainText('running now');
+  await expect(admin.getByRole('button', { name: 'Deploy this' })).toHaveCount(0);
+});
+
 test('main is read-only and History says which commit is deployed and how', async ({
   admin,
   api,
@@ -915,6 +945,27 @@ test('the dock’s count of tests opens the Tests tab', async ({ admin, api, lea
   await goto(admin, leader, '#/changes/review/tested');
   await admin.getByRole('button', { name: /of 1 test/ }).click();
   await expect(admin.getByRole('tab', { name: /^Tests/ })).toHaveAttribute('aria-selected', 'true');
+});
+
+test('a change whose tests could not be run says so beside Approve & deploy', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  await arrangeChange(api, 'untested', 'A new table', [table('colors')]);
+  await admin.route('**/api/branches/untested/test-runs', (route) =>
+    route.fulfill({
+      status: 500,
+      json: { ok: false, errors: [{ message: 'the leader could not read the branch' }] },
+    }),
+  );
+
+  await goto(admin, leader, '#/changes/review/untested');
+  await expect(admin.getByRole('button', { name: 'Approve & deploy' })).toBeVisible();
+  await admin.getByRole('button', { name: 'Tests could not be run' }).click();
+  const tab = admin.getByRole('tab', { name: 'Tests', exact: true });
+  await expect(tab).toHaveAttribute('aria-selected', 'true');
+  await expect(admin.getByText('the leader could not read the branch')).toBeVisible();
 });
 
 test('a review and History name the first three objects a change touches, and a button shows the rest', async ({

@@ -16,6 +16,7 @@
     reviews,
     tests,
     testsLoading,
+    testsError,
     behind,
     schemaFindings,
     onopen,
@@ -31,6 +32,8 @@
     reviews: Reviews;
     tests: TestsTally;
     testsLoading: boolean;
+    /** Why the tests could not be run, or `''` if there is no such error. */
+    testsError: string;
     /** Commits `main` has that the branch does not. */
     behind: number;
     /** Where the rows do not fit a schema their pipeline produces, absent while they are read. */
@@ -77,6 +80,9 @@
       {#if testsLoading}
         <StateMark state="info" size={17} />
         <span class="dim">Running tests&hellip;</span>
+      {:else if testsError}
+        <StateMark state="warning" size={17} />
+        {@render opens('tests', 'Tests could not be run')}
       {:else if tests.total === 0}
         <StateMark state="info" size={17} />
         <span class="dim">No tests</span>

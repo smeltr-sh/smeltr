@@ -6,7 +6,6 @@ A released smeltr starts on whatever an earlier supported release left, and
 carries it forward with no manual step. A worker takes a deployment from any
 leader of its own major release, so besides the leader's own stores the
 configuration and the messages between leader and workers cross builds too.
-
 Every store is checked when its process starts. A damaged one is recovered
 where it can be, and otherwise stops the process.
 
@@ -48,9 +47,8 @@ flowchart TD
   or a build that is not a release included, must be one commit. Within a
   major, a newer release reads what an older one wrote with the same meaning,
   and an older one refuses what it does not know and never reads it otherwise.
-- **A major release is one that breaks that.** It also raises the upgrade
-  floor or ships a breaking store step; a minor adds only additive steps, a
-  patch adds none, and `just cut-release` refuses a release named otherwise.
+- **A major release is one that breaks compatibility**, or ships a breaking
+  store step; a minor adds only additive steps, and a patch adds none.
 - **Messages between builds only grow.** Heartbeat and enrollment messages
   gain optional fields and ignore ones they do not know, so a leader and a
   worker one release apart still hear each other.
@@ -123,13 +121,10 @@ A worker removes a damaged clone or lookup file and fetches it again.
   stays beside it, named with the time it was set aside. The first `ledgers.db`
   takes the ledgers `leader.db` kept before `ledgers.db` existed, and
   `leader.db` keeps none after the copy.
-- **`registry.db` is set aside, not rebuilt.** The next heartbeats fill the
-  empty one with what workers report now. These are not sent again, so they
-  start over: the leader's own log lines, the security events among them; the
-  series each source's normal is learned from; and each source's past warnings
-  and quiet spells, which teach how long it may go without a
-  record. The damaged file stays beside it, named with the time it was set
-  aside.
+- **`registry.db` is set aside, not rebuilt.** The next heartbeats fill a new,
+  empty file with what workers report now. Workers do not re-send historical
+  data, so the registry history resets. The damaged file stays beside the new
+  one, named with the time it was set aside.
 - **`config.git` is not rebuilt.** A git host holds its `main` and pushed
   branches but not unpushed saves, changes or the deploy log, so what to
   restore it from is the operator's call. The refusal names the host.

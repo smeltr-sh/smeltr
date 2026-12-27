@@ -12,13 +12,25 @@ use axum::http::StatusCode;
 
 use crate::config_file;
 use crate::leader::api::config::{
-    Addressed, BranchQuery, ConfigQuery, Reading, Save, Writing, open_for_read, read_status,
+    Addressed, BAD_NAME, BAD_NAME_OR_COMMIT, BAD_WRITE, BRANCH_MOVED, BranchQuery, ConfigQuery, NO_GROUP,
+    NOT_IN_HISTORY, Reading, Save, Writing, open_for_read, read_status,
 };
-use crate::leader::api::route_list::{CONFLICT, INVALID, Methods, NOT_FOUND, Routes, refusing};
+use crate::leader::api::route_list::{Methods, Routes, refusing};
 use crate::leader::envelope::{ApiError, Envelope, Refusal};
 use crate::leader::store::Actor;
 use crate::leader::{AppState, blocking, git};
 use crate::startup_config::leader_data_dir;
+
+pub(crate) const NO_SAMPLE: &str =
+    "There is no sample with this ID in the area. Look it up in `GET /api/areas/{area}/samples`.";
+pub(crate) const ID_CLASHES: &str = "Another ID differs from this one only in capital letters, spaces, punctuation or \
+                                     letters outside A to Z. Use an ID with other letters from A to Z, or other \
+                                     digits.";
+pub(crate) const SAMPLE_IS_BROKEN: &str = "A file that cannot be read is stored under this ID. Delete it with `DELETE \
+                                           /api/areas/{area}/samples/{id}` first, or use another ID.";
+
+const NOT_AN_ID: &str = "The ID has no letter from A to Z and no digit, so no sample can have it. Look up the ID in \
+                         `GET /api/areas/{area}/samples`.";
 
 pub(crate) fn routes() -> Routes<AppState> {
     Routes::new()
@@ -31,7 +43,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  last saved, in seconds since the Unix epoch. `captured` is when its records \
                  were captured or pasted. If a file cannot be read, the answer is 500. `errors` \
                  then names the file, and the samples from the other files are still listed.",
-                refusing!(list_samples, 404 => NOT_FOUND, 422 => INVALID),
+                refusing!(list_samples, 422 => BAD_NAME),
             ),
         )
         .route(
@@ -44,7 +56,12 @@ pub(crate) fn routes() -> Routes<AppState> {
                      `columns`. A column with a `value` has that value in every row, and \
                      the rows leave it out. A 404 with a commit means that the commit does \
                      not have the sample.",
-                    refusing!(get_sample, 404 => NOT_FOUND, 422 => INVALID),
+                    refusing! { get_sample,
+                        404 => NO_SAMPLE,
+                        404 => NOT_IN_HISTORY,
+                        422 => BAD_NAME_OR_COMMIT,
+                        422 => NOT_AN_ID,
+                    },
                 )
                 .put(
                     "Create or replace a sample on a branch",
@@ -53,13 +70,23 @@ pub(crate) fn routes() -> Routes<AppState> {
                      them. A sample has from 1 to 1000 records. The ID in the path wins \
                      over the ID in the body. A test of the sample fails when the number \
                      of records changes.",
-                    refusing!(put_sample, 404 => NOT_FOUND, 409 => CONFLICT),
+                    refusing! { put_sample,
+                        404 => NO_GROUP,
+                        409 => BRANCH_MOVED,
+                        409 => ID_CLASHES,
+                        409 => SAMPLE_IS_BROKEN,
+                    },
                 )
                 .delete(
                     "Delete a sample on a branch",
                     "Name a work branch in `branch`. Main cannot be edited directly. The sample's \
                      tests cannot run without it. Delete them as well, as they will otherwise remain.",
-                    refusing!(delete_sample, 404 => NOT_FOUND, 409 => CONFLICT, 422 => INVALID),
+                    refusing! { delete_sample,
+                        404 => NO_GROUP,
+                        409 => BRANCH_MOVED,
+                        422 => BAD_WRITE,
+                        422 => NOT_AN_ID,
+                    },
                 ),
         )
 }
@@ -108,6 +135,15 @@ async fn list_samples(
     Ok(Envelope::with(body, status, errors))
 }
 
+/// The sample stored under `id`, or `None` if the bundle holds no such file.
+pub(crate) fn read_sample(
+    files: &mut dyn config_file::FileSet,
+    id: &str,
+) -> Result<Option<config_file::SampleDto>, Refusal> {
+    config_file::sample_path(id).map_err(|e| Refusal::invalid(e.to_string()))?;
+    config_file::read_sample(files, id).map_err(|e| Refusal::internal(e.to_string()))
+}
+
 /// A sample at the branch's tip, or at the commit `at` names.
 async fn get_sample(
     AxPath((area, id)): AxPath<(String, String)>,
@@ -115,8 +151,7 @@ async fn get_sample(
 ) -> Result<Envelope<Sample>, Refusal> {
     let read = blocking(move || {
         let reading = q.open_in(&leader_data_dir(), &area)?;
-        let sample =
-            config_file::read_sample(&mut reading.files(), &id).map_err(|e| Refusal::internal(e.to_string()))?;
+        let sample = read_sample(&mut reading.files(), &id)?;
         Ok::<_, Refusal>((sample, reading.commit))
     })
     .await;

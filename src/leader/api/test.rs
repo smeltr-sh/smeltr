@@ -16,7 +16,9 @@ use axum::extract::{Extension, Path as AxPath, Query};
 
 use crate::config_file::{self, Impact, Lock, Locked, TestDto, TestSummary, Verdict};
 use crate::leader::access::{Access, Level};
-use crate::leader::api::route_list::{CONFLICT, INVALID, Methods, NOT_FOUND, Routes, refusing};
+use crate::leader::api::branch::{NO_BRANCH, NOT_A_BRANCH_NAME};
+use crate::leader::api::route_list::{Methods, Routes, refusing};
+use crate::leader::api::samples::ID_CLASHES;
 use crate::leader::deploy_checks::FailingTest;
 use crate::leader::envelope::{ApiError, Envelope, Refusal};
 use crate::leader::preview::{TestResult, lock_test, run_test};
@@ -25,7 +27,13 @@ use crate::leader::{AppState, blocking};
 use crate::startup_config::leader_data_dir;
 
 use crate::leader::api;
-use crate::leader::api::config::{Addressed, BranchQuery, ConfigQuery, Save};
+use crate::leader::api::config::{
+    Addressed, BAD_NAME, BAD_NAME_OR_COMMIT, BAD_WRITE, BRANCH_MOVED, BranchQuery, ConfigQuery, NO_GROUP,
+    NOT_IN_HISTORY, Save,
+};
+
+const NOT_AN_ID: &str = "The ID has no letter from A to Z and no digit, so no test can have it. Look up the ID in \
+                         `GET /api/areas/{area}/tests`.";
 
 pub(crate) fn routes() -> Routes<AppState> {
     Routes::new()
@@ -37,7 +45,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  whether it passes. To run the tests, send `POST /api/areas/{area}/test-runs`. \
                  If a file cannot be read, the answer is 500. `errors` then names the file, and \
                  the tests from the other files are still listed.",
-                refusing!(list_tests, 404 => NOT_FOUND, 422 => INVALID),
+                refusing!(list_tests, 422 => BAD_NAME),
             ),
         )
         .route(
@@ -48,7 +56,13 @@ pub(crate) fn routes() -> Routes<AppState> {
                     "Leave out `branch` to read main. Set `at` to read a specific commit. \
                      `table` is the output that the test expects, in the form a sample's \
                      records have.",
-                    refusing!(get_test, 404 => NOT_FOUND, 422 => INVALID),
+                    refusing! { get_test,
+                        404 => "There is no test with this ID in the area. Look it up in `GET \
+                            /api/areas/{area}/tests`.",
+                        404 => NOT_IN_HISTORY,
+                        422 => BAD_NAME_OR_COMMIT,
+                        422 => NOT_AN_ID,
+                    },
                 )
                 .put(
                     "Create or replace a test on a branch",
@@ -62,12 +76,23 @@ pub(crate) fn routes() -> Routes<AppState> {
                      the spelling of each field, because the leader does not refuse a field \
                      or row that the output does not have. It saves the field or row as \
                      missing, and the test then fails if it appears.",
-                    refusing!(put_test, 404 => NOT_FOUND, 409 => CONFLICT),
+                    refusing! { put_test,
+                        404 => NO_GROUP,
+                        409 => BRANCH_MOVED,
+                        409 => ID_CLASHES,
+                        409 => "A file that cannot be read is stored under this ID. Delete it with `DELETE \
+                            /api/areas/{area}/tests/{id}` first, or use another ID.",
+                    },
                 )
                 .delete(
                     "Delete a test on a branch",
                     "Name a work branch in `branch`. Main cannot be edited directly.",
-                    refusing!(delete_test, 404 => NOT_FOUND, 409 => CONFLICT, 422 => INVALID),
+                    refusing! { delete_test,
+                        404 => NO_GROUP,
+                        409 => BRANCH_MOVED,
+                        422 => BAD_WRITE,
+                        422 => NOT_AN_ID,
+                    },
                 ),
         )
         .route(
@@ -80,7 +105,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  each pipeline and route the changes affect, and why. The request succeeds even \
                  when tests fail, so check every result. `verdict.passed` says whether the test \
                  passed, and `error` says why it could not run.",
-                refusing!(run_tests, 404 => NOT_FOUND),
+                run_tests,
             ),
         )
         .route(
@@ -92,7 +117,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  `POST /api/branches/{name}/test-runs`. If a file cannot be read, the answer is \
                  500. `errors` then names the file, and the tests from the other files are \
                  still listed.",
-                refusing!(list_change_tests, 404 => NOT_FOUND, 422 => INVALID),
+                refusing!(list_change_tests, 404 => NO_BRANCH, 422 => NOT_A_BRANCH_NAME),
             ),
         )
         .route(
@@ -106,7 +131,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  why. The request succeeds even when tests fail, so check every result. \
                  `verdict.passed` says whether the test passed, and `error` says why it could \
                  not run.",
-                refusing!(run_change_tests, 404 => NOT_FOUND),
+                refusing!(run_change_tests, 404 => NO_BRANCH),
             ),
         )
 }
@@ -216,6 +241,7 @@ async fn get_test(
 ) -> Result<Envelope<Test>, Refusal> {
     let read = blocking(move || {
         let reading = q.open_in(&leader_data_dir(), &area)?;
+        config_file::test_path(&id).map_err(|e| Refusal::invalid(e.to_string()))?;
         config_file::read_test(&mut reading.files(), &id).map_err(|e| Refusal::internal(e.to_string()))
     })
     .await;
@@ -267,16 +293,15 @@ fn locked_on(reading: &api::config::Reading, lock: &Lock) -> Result<Locked, Refu
 /// A test naming no pipeline routes its sample by its source, which `SampleDto.source` may not name. Refused here
 /// rather than stored and failed on every later run: whether it is lockable is knowable now, from the sample alone.
 fn check_lockable(files: &mut dyn config_file::FileSet, sample: &str) -> Result<(), Refusal> {
-    match config_file::read_sample(files, sample) {
-        Ok(Some(found)) if found.source.is_some() => Ok(()),
-        Ok(Some(_)) => Err(Refusal::invalid(format!(
+    match api::samples::read_sample(files, sample)? {
+        Some(found) if found.source.is_some() => Ok(()),
+        Some(_) => Err(Refusal::invalid(format!(
             "this test names no pipeline and its sample {sample:?} names no source, so it cannot be routed -- \
              give the test a pipeline, or give the sample a source"
         ))),
-        Ok(None) => Err(Refusal::invalid(format!(
+        None => Err(Refusal::invalid(format!(
             "this test runs over the sample {sample:?}, which is not on this branch"
         ))),
-        Err(e) => Err(Refusal::internal(e.to_string())),
     }
 }
 

@@ -907,7 +907,7 @@
       {:else if loadFailed}
         <!-- The error bar says why. -->
       {:else if codes.length === 0}
-        <p>No enrollment code is waiting to be used, and none has brought a worker in.</p>
+        <p>There are no enrollment codes to show.</p>
       {:else}
         <div class="table-wrap">
           <table class="readings">

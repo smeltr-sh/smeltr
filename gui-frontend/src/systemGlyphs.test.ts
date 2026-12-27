@@ -17,6 +17,7 @@ describe('mapGlyph', () => {
     expect(mapGlyph({ kind: 'destination', system: 'splunkHec' })).toBe(SYSTEM_GLYPHS.splunkHec);
     expect(mapGlyph({ kind: 'destination', system: 'http' })).toBe(SYSTEM_GLYPHS.http);
     expect(mapGlyph({ kind: 'pipeline' })).toBe(PIPELINE_GLYPH);
+    expect(mapGlyph({ kind: 'source' })).toBe(UNKNOWN_SYSTEM_GLYPH);
   });
 
   it('gives HTTP a sign of its own', () => {

@@ -15,12 +15,19 @@ use crate::config_file::{
     self, Credential, FileConfig, FileSet, Objects, Part, PartId, TestSummary, list_tests, sample_path, slugify,
     test_path,
 };
-use crate::leader::api::route_list::{INVALID, Methods, NOT_FOUND, Routes, Shaped, Shapes, Types, refusing};
+use crate::leader::api::route_list::{Methods, Routes, Shaped, Shapes, Types, refusing};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::{AppState, blocking, streamed};
 use crate::startup_config::leader_data_dir;
 
-use crate::leader::api::config::{ConfigQuery, Reading, merged_file};
+use crate::leader::api::config::{BAD_NAME_OR_COMMIT, ConfigQuery, NO_PIPELINE, NOT_IN_HISTORY, Reading, merged_file};
+use crate::leader::api::lookups::lookup_file;
+
+const NO_TABLE_FILE: &str = "The pipeline uses a lookup table whose file is not on the branch or in the commit. \
+                             `errors` names the file. Upload the file to a work branch with `POST \
+                             /api/areas/{area}/lookups/upload`, in the area that has the table. Then set the table's \
+                             `path` to the `path` in the answer, and send all of the area's tables with `PUT \
+                             /api/areas/{area}/lookups`. Then export the pipeline from that branch.";
 
 pub(crate) fn routes() -> Routes<AppState> {
     Routes::new()
@@ -35,7 +42,12 @@ pub(crate) fn routes() -> Routes<AppState> {
                  objects out, set `leftOut` to a JSON list such as \
                  `[{\"part\":\"test\",\"id\":\"parse-test\"}]`, URL-encoded. Before you import \
                  the zip, preview it with `POST /api/areas/{area}/preview/imports`.",
-                refusing!(export_pipeline, 404 => NOT_FOUND, 422 => INVALID),
+                refusing! { export_pipeline,
+                    404 => NO_PIPELINE,
+                    404 => NOT_IN_HISTORY,
+                    409 => NO_TABLE_FILE,
+                    422 => BAD_NAME_OR_COMMIT,
+                },
             ),
         )
         .route(
@@ -47,7 +59,12 @@ pub(crate) fn routes() -> Routes<AppState> {
                  `bytes` is the size of a lookup table's file. `credentials` names each \
                  secret and certificate that the exported sources and destinations use. \
                  Their values are never exported.",
-                refusing!(export_contents, 404 => NOT_FOUND, 422 => INVALID),
+                refusing! { export_contents,
+                    404 => NO_PIPELINE,
+                    404 => NOT_IN_HISTORY,
+                    409 => NO_TABLE_FILE,
+                    422 => BAD_NAME_OR_COMMIT,
+                },
             ),
         )
 }
@@ -288,7 +305,7 @@ fn declared_in<'a>(scopes: &[(&'a Reading, FileConfig)], declares: impl Fn(&File
 
 /// The lookup file at `path` in `scope`, mapped where the store holds it.
 fn lookup_bytes(scope: &Reading, path: &config_file::LookupPath) -> Result<Held, Refusal> {
-    let file = scope.at().lookup(path).map_err(|e| Refusal::not_found(e.to_string()))?;
+    let file = lookup_file(scope, path, Refusal::conflict)?;
     Ok(Held::Mapped(file.map().map_err(|e| Refusal::internal(e.to_string()))?))
 }
 
@@ -319,6 +336,7 @@ mod tests {
 
     use crate::leader::git;
     use crate::leader::store::Actor;
+    use axum::http::StatusCode;
     use serde_json::json;
 
     use super::*;
@@ -463,6 +481,25 @@ mod tests {
             .err()
             .unwrap();
         assert!(refused.message().contains("no pipeline"), "{}", refused.message());
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_pipeline_whose_lookup_file_is_missing_is_a_conflict() {
+        let data = seeded("no-lookup-file");
+        let repo = git::repo_path(&data);
+        let main = git::main_head(&repo).unwrap();
+        let gone = git::FileEdit {
+            path: "shared/lookups/sites.csv".into(),
+            content: None,
+        };
+        git::commit_edits(&repo, "main", &main, Some(&main), &[gone], "gone", &Actor::system()).unwrap();
+        let refused = contents_in(&data, "west", "audit", &query()).err().unwrap();
+        assert_eq!(refused.status, StatusCode::CONFLICT);
+        assert!(
+            refused.message().contains("`lookups/sites.csv` is not in commit"),
+            "{refused}"
+        );
         let _ = std::fs::remove_dir_all(&data);
     }
 

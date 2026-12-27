@@ -7,7 +7,7 @@ use crate::leader::registry::authority_to_hand;
 use crate::leader::{AppState, BUILD_HEADER, LEDGER_PAGE, LEDGER_UNREADABLE, RELEASE_HEADER};
 use crate::leader::{Refused, record};
 use crate::leader::{auth, blocking, build_name, capture, entitled_now, forget, git};
-use crate::leader::{relog, run_store, settle_assignments, store, streamed, tls, to_run, upload_pack};
+use crate::leader::{run_store, settle_assignments, store, streamed, tls, to_run, upload_pack};
 use axum::Router;
 use axum::extract::{Extension, Json, Path, Query, State};
 use axum::http::{StatusCode, header};
@@ -62,7 +62,7 @@ pub(crate) async fn heartbeat(
     record(&state, &mut req, threads, now_ms).await?;
     // Before the worker is forgotten below, so a stopping ephemeral worker's last progress lands, and settling its
     // assignments does not bring back a worker already forgotten.
-    let crate::leader::assignments::Answered { assignments, tables } = settle_assignments(&state, &mut req).await?;
+    let assignments = settle_assignments(&state, &mut req).await?;
     let (pointer, entitled, sender_fields) = entitled_now(&state, &group_id).await;
     // The one moment a replaced authority can reach a worker: it asks, over a connection its own token
     // authenticates and its current authority verified.
@@ -87,7 +87,6 @@ pub(crate) async fn heartbeat(
     );
     Ok(Json(HeartbeatResponse {
         assignments,
-        tables,
         deployed: pointer,
         authority,
         directive,
@@ -168,9 +167,7 @@ pub(crate) async fn ledger(
         let Some(group) = registry.assignments.assigned_in(&worker_id, &lookup) else {
             return Ok(None);
         };
-        let assigned = store
-            .assignment(&group, &(&lookup).into())?
-            .map(|assignment| assignment.worker);
+        let assigned = store.assignment(&group, &lookup)?.map(|assignment| assignment.worker);
         Ok((assigned.as_deref() == Some(worker_id.as_str())).then_some(group))
     })
     .await;
@@ -185,9 +182,7 @@ pub(crate) async fn ledger(
         let mut after: Option<String> = None;
         loop {
             let page = store.ledger_page(&group, &key, after.as_deref(), LEDGER_PAGE).map_err(|e| {
-                if let Some(error) = relog(&LEDGER_UNREADABLE, e.to_string()) {
-                    tracing::warn!(name: "ledger_unreadable", target: "store", %group, source = %key.source, place = %key.place, error, "what a source has already read could not be listed in full, so the worker may read some of it again");
-                }
+                crate::retry_failed!(LEDGER_UNREADABLE.lock().fail_due(e.to_string()), name: "ledger_unreadable", target: "store", "what a source has already read could not be listed in full, so the worker may read some of it again", %group, source = %key.source, place = %key.place);
                 std::io::Error::other(e.to_string())
             })?;
             for entry in &page {
@@ -222,7 +217,7 @@ async fn git_http(
         return (
             axum::http::StatusCode::CONFLICT,
             format!(
-                "this leader is {}, and deploys to no worker on {}",
+                "this leader is running {}, which is incompatible with workers on {}",
                 build_name(crate::version::commit(), crate::version::RELEASE),
                 build_name(asked, asked_release),
             ),

@@ -2,9 +2,9 @@
 //!
 //! With a remote set, the host owns `main`. The leader fetches the host's `main`, on a timer and on Sync now, fetches
 //! from the host's LFS server any lookup file it names that the store lacks, and follows it (`git::follow`). The fleet
-//! moves with it unless that would break a group that runs now; then the fleet stays where it was, so the fix can be
-//! approved on top of the host's `main`, and the leader says why ([`Failure`]) until a sync succeeds. Workers never
-//! talk to the host: they fetch from the leader as before.
+//! moves with `main`, even where a group has an error, unless a rollback holds the fleet. So the fix can be approved on
+//! top of the host's `main`. A sync that fails leaves `main` where it was, and the leader says why ([`Failure`]) until
+//! one succeeds. Workers never talk to the host: they fetch from the leader as before.
 //!
 //! Every other branch goes the other way: a save is a local commit at once, and the leader pushes it to the host's
 //! branch of the same name, its lookup files to the host's LFS server first, by a lease on what it last pushed
@@ -20,6 +20,7 @@ use std::time::Duration;
 use crate::lookup::store::{self, Pointer};
 
 use super::envelope::Refusal;
+use super::git::GitError;
 use super::pkt_line::{Packet, line as pkt_line};
 use super::secrets::Secret;
 use super::store::{Actor, Store, StoreError, StoredSettings};
@@ -135,10 +136,11 @@ fn is_plain(url: &str) -> bool {
 pub(crate) struct Failure {
     /// The remote's head it was about, when the fetch got that far.
     pub(crate) commit: Option<String>,
-    /// Logged when the sync first failed this way.
-    pub(crate) message: crate::logs::Noted,
+    pub(crate) message: String,
     /// When syncs began failing, unix millis.
     pub(crate) since: i64,
+    #[serde(skip)]
+    logged: crate::logs::Relog,
 }
 
 /// What the last sync found, as the settings page shows it.
@@ -167,7 +169,7 @@ pub fn sync(repo: &Path, roots: &Path, remote: &Remote) -> Result<Option<String>
                 None,
                 "the remote's main appeared while it was being given ours".to_string(),
             )),
-            Err(e) => Err((None, e)),
+            Err(e) => Err((None, e.message)),
         };
     };
     let refused = |e: String| (Some(head.clone()), e);
@@ -333,27 +335,31 @@ fn lookup_pointers(repo: &Path, commit: &str) -> Result<std::collections::HashMa
 
 /// Upload to the host's LFS server every lookup file `commit` names that it lacks, from the leader's store, so a clone
 /// of the host with git-lfs gets every file.
-fn upload_lookup_files(repo: &Path, commit: &str, branch: &str, remote: &Remote) -> Result<(), String> {
-    let pointers: Vec<Pointer> = lookup_pointers(repo, commit)?.into_keys().collect();
+fn upload_lookup_files(repo: &Path, commit: &str, branch: &str, remote: &Remote) -> Result<(), GitError> {
+    let pointers = lookup_pointers(repo, commit).map_err(GitError::failed)?;
+    let pointers: Vec<Pointer> = pointers.into_keys().collect();
     if pointers.is_empty() {
         return Ok(());
     }
-    let endpoint = lfs_endpoint(repo, commit, remote)?;
+    let endpoint = lfs_endpoint(repo, commit, remote).map_err(GitError::failed)?;
+    let reference = format!("refs/heads/{branch}");
     let pointers: Vec<&Pointer> = pointers.iter().collect();
     for batch in pointers.chunks(BATCH_SIZE) {
-        for (oid, actions) in lfs_batch(remote, &endpoint, "upload", &format!("refs/heads/{branch}"), batch)? {
+        for (oid, actions) in lfs_batch(remote, &endpoint, "upload", &reference, batch).map_err(GitError::remote)? {
             // No upload asked for is the server holding the file already.
             let Some(upload) = actions.upload else {
                 continue;
             };
-            let failed = |e: &dyn std::fmt::Display| format!("uploading lookup file sha256 {oid} did not work: {e}");
+            let failed = |e: &dyn std::fmt::Display| {
+                GitError::remote(format!("uploading lookup file sha256 {oid} did not work: {e}"))
+            };
             let size = batch
                 .iter()
                 .find(|p| p.oid == oid)
                 .ok_or_else(|| failed(&"the remote's LFS server asked for a file it was not offered"))?
                 .size;
             let file = std::fs::File::open(store::path_of(repo, &oid))
-                .map_err(|e| failed(&format!("the leader's store does not hold it: {e}")))?;
+                .map_err(|e| GitError::failed(failed(&format!("the leader's store does not hold it: {e}")).message))?;
             check_url(&upload.href, is_plain(&remote.url)).map_err(|e| failed(&e))?;
             let mut request = agent(remote, &upload.href, DOWNLOAD_BUDGET, true)
                 .put(&upload.href)
@@ -649,9 +655,9 @@ struct Advertised {
 }
 
 /// Where `branch` is on the host, or `None` when the host has no such branch.
-pub(crate) fn host_branch(remote: &Remote, branch: &str) -> Result<Option<String>, String> {
-    git::check_branch_name(branch).map_err(|e| e.message)?;
-    let host = advertised(remote, "git-upload-pack")?;
+pub(crate) fn host_branch(remote: &Remote, branch: &str) -> Result<Option<String>, GitError> {
+    git::check_branch_name(branch)?;
+    let host = advertised(remote, "git-upload-pack").map_err(GitError::remote)?;
     Ok(host.refs.get(&format!("refs/heads/{branch}")).cloned())
 }
 
@@ -664,14 +670,16 @@ fn push(
     branch: &str,
     new: Option<&str>,
     lease: Option<&str>,
-) -> Result<git::Pushed, String> {
-    git::check_branch_name(branch).map_err(|e| e.message)?;
+) -> Result<git::Pushed, GitError> {
+    git::check_branch_name(branch)?;
     for commit in new.iter().chain(lease.iter()) {
-        git::check_commit_id(commit).map_err(|e| e.message)?;
+        git::check_commit_id(commit)?;
     }
-    let failed = |why: &dyn std::fmt::Display| format!("pushing {branch} to {} did not work: {why}", remote.url);
+    let failed = |why: &dyn std::fmt::Display| {
+        GitError::remote(format!("pushing {branch} to {} did not work: {why}", remote.url))
+    };
     let reference = format!("refs/heads/{branch}");
-    let host = advertised(remote, "git-receive-pack")?;
+    let host = advertised(remote, "git-receive-pack").map_err(GitError::remote)?;
     let at = host.refs.get(&reference).map(String::as_str);
     if at != lease {
         return Ok(git::Pushed::Refused);
@@ -709,7 +717,7 @@ fn push(
     body.extend_from_slice(b"0000");
     if let Some(new) = new {
         let haves: Vec<&str> = host.refs.values().map(String::as_str).collect();
-        body.extend(git::pack_reaching(repo, &[new], &haves).map_err(|e| e.message)?);
+        body.extend(git::pack_reaching(repo, &[new], &haves)?);
     }
 
     let url = format!("{}/git-receive-pack", remote.url.trim_end_matches('/'));
@@ -944,21 +952,23 @@ pub(crate) async fn sync_now(state: &AppState) -> Result<SyncState, Refusal> {
                 held.synced_at = Some(now);
                 held.remote_head = commit.clone();
             }
-            let since = held.failure.as_ref().map_or(now, |f| f.since);
-            // A sync failing the same way as the last is the same failure, logged once.
-            let message = match held.failure.take() {
-                Some(f) if f.message == *message => f.message,
-                // The failure is the catalog's "remote not followed" issue, which `issue` says, so the catalog's
-                // "leader logged warnings" entry leaves this line out rather than raising the same thing twice.
-                _ => crate::noted!(
-                    name: "sync_failed", target: "git",
-                    "syncing the remote failed",
-                    message,
-                    issue = super::warnings::Condition::RemoteNotFollowed.name(),
-                    commit = commit.as_deref()
-                ),
-            };
-            held.failure = Some(Failure { commit, message, since });
+            let was = held.failure.take().map(|f| (f.since, f.logged));
+            let (since, mut logged) = was.unwrap_or((now, Default::default()));
+            // The failure is the catalog's "remote not followed" issue, which `issue` says, so the catalog's
+            // "leader logged warnings" entry leaves this line out rather than raising the same thing twice.
+            crate::retry_failed!(
+                logged.fail_due(message.clone()),
+                name: "sync_failed", target: "git",
+                "syncing the remote failed",
+                issue = super::warnings::Condition::RemoteNotFollowed.name(),
+                commit = commit.as_deref()
+            );
+            held.failure = Some(Failure {
+                commit,
+                message,
+                since,
+                logged,
+            });
         }
     }
     Ok(held.clone())
@@ -998,8 +1008,9 @@ pub async fn poll(state: AppState) {
 pub struct PushFailure {
     /// The save that did not go out; `None` is the branch's deletion. A newer save is pushed afresh.
     pub tip: Option<String>,
-    /// Logged when the push failed.
-    pub message: crate::logs::Noted,
+    pub message: String,
+    #[serde(skip)]
+    pub(crate) logged: crate::logs::Relog,
     /// The host's branch is not what this leader last pushed, so the lease refused the push. It stays refused until
     /// the host's branch is overwritten ([`overwrite`]) or the branch is saved again.
     pub refused: bool,
@@ -1015,8 +1026,7 @@ const PUSH_SCAN: Duration = Duration::from_secs(2);
 /// Push every save to the host for as long as the leader runs. A push that fails is tried again at the poll
 /// interval, so a host that was down gets the save once it is back.
 pub async fn push_saves(state: AppState) {
-    // The scan itself failing -- the settings or the branch list unreadable -- is said once per change and on the
-    // interval, not every two seconds, and said over when a scan works again.
+    // The scan itself failing: the settings or the branch list unreadable.
     let mut failing = crate::logs::Relog::default();
     loop {
         tokio::time::sleep(PUSH_SCAN).await;
@@ -1037,9 +1047,7 @@ pub async fn push_saves(state: AppState) {
         let pushed = blocking(move || push_all(&repo, &remote, &failures, now, retry)).await;
         match pushed {
             Ok(failures) => {
-                if failing.clear() {
-                    tracing::info!(name: "push_scan_recovered", target: "git", "branches are being checked for pushes again");
-                }
+                crate::recovered!(failing.clear(), name: "push_scan_recovered", target: "git", "branches are being checked for pushes again");
                 *state.remote.pushes.lock() = failures;
             }
             Err(e) => scan_failed(&mut failing, e),
@@ -1048,10 +1056,7 @@ pub async fn push_saves(state: AppState) {
 }
 
 fn scan_failed(failing: &mut crate::logs::Relog, why: String) {
-    failing.fail(why);
-    if let Some(error) = failing.due() {
-        tracing::warn!(name: "push_scan_failed", target: "git", error, "branches could not be checked for pushes, so none is pushed until the check works again");
-    }
+    crate::retry_failed!(failing.fail_due(why), name: "push_scan_failed", target: "git", "branches could not be checked for pushes, so none is pushed until the check works again");
 }
 
 /// Push every branch whose tip is not what the leader last pushed, and delete on the host each one deleted here.
@@ -1083,17 +1088,25 @@ pub fn push_all(
             continue;
         }
         let tip = tip.map(String::as_str);
-        let failed = |message: crate::logs::Noted, refused: bool, host_tip: Option<String>| PushFailure {
+        let failed = |message, logged, refused, host_tip| PushFailure {
             tip: tip.map(str::to_string),
             message,
+            logged,
             refused,
             host_tip,
             at: now,
         };
-        // A push failing the way the last try did is the same failure, logged once, not once per retry.
-        let not_pushed = |message: String| match failures.get(branch) {
-            Some(f) if f.tip.as_deref() == tip && same_failure(&f.message, &message) => f.message.clone(),
-            _ => failed_push(branch, message),
+        // The push did not reach the host, or the host would not take it, for `why`.
+        let not_pushed = |why: String| {
+            let was = failures.get(branch).filter(|f| f.tip.as_deref() == tip);
+            let mut logged = was.map(|f| f.logged.clone()).unwrap_or_default();
+            crate::retry_failed!(
+                logged.fail_due(why.clone()),
+                name: "push_failed", target: "git",
+                "a branch was not pushed",
+                %branch
+            );
+            failed(why, logged, false, None)
         };
         match push_branch(repo, remote, branch, tip, last.map(String::as_str)) {
             Ok(git::Pushed::Done) => {}
@@ -1104,13 +1117,13 @@ pub fn push_all(
             // Refused only once the host has said where its branch is: that is what an overwrite leases on.
             Ok(git::Pushed::Refused) => {
                 let failure = match host_branch(remote, branch) {
-                    Ok(host_tip) => failed(refused_push(branch), true, host_tip),
-                    Err(e) => failed(not_pushed(e), false, None),
+                    Ok(host_tip) => failed(refused_push(branch), Default::default(), true, host_tip),
+                    Err(e) => not_pushed(e.message),
                 };
                 still.insert(branch.clone(), failure);
             }
-            Err(message) => {
-                still.insert(branch.clone(), failed(not_pushed(message), false, None));
+            Err(e) => {
+                still.insert(branch.clone(), not_pushed(e.message));
             }
         }
     }
@@ -1118,24 +1131,14 @@ pub fn push_all(
 }
 
 /// The host's branch has moved past what this leader pushed, so the lease refused the push.
-pub(crate) fn refused_push(branch: &str) -> crate::logs::Noted {
-    crate::noted!(
+pub(crate) fn refused_push(branch: &str) -> String {
+    let error = format!("{branch} on the remote has commits this leader did not push");
+    tracing::warn!(
         name: "push_refused", target: "git",
-        "the host refused a push: its branch has commits this leader did not push",
-        format!("{branch} on the remote has commits this leader did not push"),
-        %branch
-    )
-}
-
-/// Whether two of git's failures say the same thing. curl's text says how long it took, and on a timeout how much
-/// came, which differ from one try to the next where refusing a connect takes time, as it does on Windows.
-fn same_failure(a: &str, b: &str) -> bool {
-    crate::logs::steady(a) == crate::logs::steady(b)
-}
-
-/// The push did not reach the host, or the host would not take it, for `message`.
-fn failed_push(branch: &str, message: String) -> crate::logs::Noted {
-    crate::noted!(name: "push_failed", target: "git", "a branch was not pushed", message, %branch)
+        error, %branch,
+        "the host refused a push: its branch has commits this leader did not push"
+    );
+    error
 }
 
 /// Push `tip` to `branch` on the host, or delete it there for `None`, while the host's branch is at `lease`. Lookup
@@ -1147,13 +1150,13 @@ pub(crate) fn push_branch(
     branch: &str,
     tip: Option<&str>,
     lease: Option<&str>,
-) -> Result<git::Pushed, String> {
+) -> Result<git::Pushed, GitError> {
     if let Some(tip) = tip {
         upload_lookup_files(repo, tip, branch, remote)?;
     }
     let pushed = push(repo, remote, branch, tip, lease)?;
     if pushed == git::Pushed::Done {
-        git::record_host_branch(repo, branch, tip).map_err(|e| e.message)?;
+        git::record_host_branch(repo, branch, tip)?;
     }
     Ok(pushed)
 }
@@ -1194,9 +1197,7 @@ pub fn approve_at(
         git::MAIN_BRANCH,
         Some(&squash.commit),
         Some(&squash.head),
-    )
-    .map_err(Refusal::internal)?
-    {
+    )? {
         git::Pushed::Done => {}
         git::Pushed::Refused => {
             return Err(Refusal::conflict(
@@ -1237,9 +1238,11 @@ mod tests {
     use super::*;
     use crate::format::bytes_text::BytesForm;
     use crate::leader::api::remote::{Overwrite, PutRemoteSettings, get_settings, overwrite, post_sync, put_settings};
+    use crate::leader::envelope::ErrorKind;
     use crate::sync::Mutex;
     use axum::Json;
     use axum::extract::State;
+    use axum::http::StatusCode;
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -2410,6 +2413,7 @@ mod tests {
         }
         let refused = approve(data_dir(&repo), &remote, "al/more", &Actor::system()).unwrap_err();
         assert!(refused.message().contains("main is protected"), "{refused:?}");
+        assert_eq!(refused.status, StatusCode::BAD_GATEWAY, "{refused:?}");
         assert_eq!(git::main_head(&host.repo), head);
         assert_eq!(git::main_head(&repo), head);
         assert_eq!(git::deployed(&repo), head);
@@ -2478,18 +2482,6 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_differing_only_in_how_long_curl_took_to_connect_is_the_same() {
-        let at = |ms: u32| {
-            format!("unable to access: Failed to connect to 127.0.0.1 port 9 after {ms} ms: Couldn't connect")
-        };
-        assert!(same_failure(&at(0), &at(2041)));
-        assert!(!same_failure(&at(0), "unable to access: Could not resolve host"));
-        let timed_out =
-            |ms: u32, got: u32| format!("Operation timed out after {ms} milliseconds with {got} bytes received");
-        assert!(same_failure(&timed_out(30000, 0), &timed_out(30004, 12)));
-    }
-
-    #[test]
     fn a_host_that_is_down_gets_the_save_once_it_is_back() {
         let host = Host::start("down-host");
         let repo = following(&host, "down");
@@ -2516,6 +2508,21 @@ mod tests {
                 .any(|(_, class, kind, _)| (class.as_str(), kind.as_str()) == ("git", "push_failed")),
             "{said:?}"
         );
+        let mut elsewhere = down.clone();
+        elsewhere.url = "http://127.0.0.1:19/host.git".to_string();
+        let other = push_all(&repo, &elsewhere, &failed, 61_000, 60_000).unwrap();
+        assert_ne!(other["al/fix"].message, failed["al/fix"].message);
+        let back = push_all(&repo, &down, &other, 121_000, 60_000).unwrap();
+        assert_eq!(
+            back["al/fix"].message, failed["al/fix"].message,
+            "the latest, logged or not"
+        );
+        let mut lasting = failed.clone();
+        lasting.get_mut("al/fix").unwrap().logged.age();
+        let logged = crate::logs::tried(|| {
+            push_all(&repo, &down, &lasting, 61_000, 60_000).unwrap();
+        });
+        assert_eq!(logged, [("push_failed".to_string(), Some(1))], "it is while it lasts");
 
         // Not tried again before the retry is due, then pushed once it is.
         assert_eq!(push_all(&repo, &host.remote(), &failed, 2_000, 60_000).unwrap(), failed);
@@ -2605,7 +2612,9 @@ mod tests {
         let main = git::main_head(&repo).unwrap();
         let mut remote = host.remote();
         remote.token = Some(Secret::from("wrong".to_string()));
-        let why = push(&repo, &remote, "al/x", Some(&main), None).unwrap_err();
+        let refused = push(&repo, &remote, "al/x", Some(&main), None).unwrap_err();
+        assert_eq!(refused.kind, ErrorKind::Remote);
+        let why = refused.message;
         assert!(
             why.ends_with("401 Unauthorized. Check that the token can push to this repository, and check the URL"),
             "{why}"
@@ -2762,6 +2771,9 @@ mod tests {
             Some(theirs.as_str())
         );
         assert_eq!(git::branch_tip(&host.repo, "al/fix"), Some(theirs.clone()));
+
+        let not_an_id = overwrite_with(&ours, "nothex").await.unwrap_err();
+        assert_eq!(not_an_id.status, StatusCode::UNPROCESSABLE_ENTITY, "{not_an_id}");
 
         assert!(overwrite_with(&ours, &theirs).await.unwrap().succeeded());
         assert_eq!(git::branch_tip(&host.repo, "al/fix"), Some(ours));
