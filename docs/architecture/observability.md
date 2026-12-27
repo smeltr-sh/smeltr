@@ -53,7 +53,7 @@ its own, and sees what accumulated past it:
 - A metrics source's cursor moves when a batch takes the counts. If the batch
   is given up, the cursor moves back by those counts.
 
-Either way, a failed delivery leaves the counts owed.
+Either way, a failed delivery leaves the counts pending.
 
 A scrape reads totals, beside every cursor rather than through one, and
 Prometheus takes the differences itself.
@@ -63,7 +63,7 @@ subject from a silent process: only a process that stopped reporting
 leaves a gap, and a subject reports before its first record.
 
 A metrics source remembers the counts each batch carried until the batch
-commits. When a destination [gives a batch up](runtime-stages.md#giving-memory-back),
+commits. When a destination [gives up a batch](runtime-stages.md#giving-memory-back),
 a later bucket carries its counts. The cost is that a destination that already
 took the batch, whole or in part, gets those counts twice. A gauge's old value
 is not sent again: each bucket carries the current one.
