@@ -56,7 +56,7 @@ use crate::io::iceberg::metadata::{
 use crate::io::parquet::{Chunk, Columns};
 use crate::io::parquet_variant::tests::read as read_variant;
 use crate::io::settings::{Compression, DestinationConfig, RecordOf, SecretRef, TableChanges};
-use crate::io::table::tests::{as_described, describing_some};
+use crate::io::table::tests::{as_described, describing_some, table_as_described};
 use crate::io::table::{uuid_bytes, uuid_text};
 use crate::io::{Destination, OwnedRecord};
 use crate::plan::config::OtherKeys;
@@ -77,6 +77,8 @@ const SHORT_INTERVAL: Duration = Duration::from_millis(20);
 /// What a run must reach over its seeds.
 const COVERED: &[&str] = &[
     "comments given",
+    "table comment given",
+    "table comment kept",
     "comments given again",
     "comments kept",
     "comments not given",
@@ -1300,9 +1302,10 @@ fn send_rows(
     Ok(())
 }
 
-/// Opens a table four times and writes to it after each. The columns without a comment take the descriptions of the
-/// pipeline's schemas at each opening, and between openings another writer comments a column or clears its comment. An
-/// opening before the last may meet a fault, and its rows are written with or without the comments.
+/// Opens a table four times and writes to it after each. At each opening, a table without a comment takes its
+/// rows' comment, and a column without one takes the description from the pipeline's schemas. Between openings another
+/// writer sets or clears the comment of a column, and that of the table. An opening before the last may meet a fault,
+/// and its rows are written with or without the comments.
 fn comments_given(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result<(), String> {
     let (fake, store) = (Arc::new(Mutex::new(Fake::default())), Arc::new(InMemory::new()));
     let mut config = IcebergDestinationConfig {
@@ -1317,6 +1320,12 @@ fn comments_given(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Resu
         ..w.config.clone()
     };
     let schemas = describing_some(rng, w.record);
+    config.comment = rng.chance(2).then(|| "Rows of one kind".to_string());
+    let table_comment = || {
+        let fake = fake.lock();
+        let properties = &fake.table.as_ref().expect("the table is made").properties;
+        properties.get("comment").cloned().unwrap_or_default()
+    };
     let comments = || -> Result<BTreeMap<String, String>, String> {
         let metadata = serde_json::to_value(&fake.lock().table).map_err(|e| e.to_string())?;
         let mut found = BTreeMap::new();
@@ -1332,7 +1341,7 @@ fn comments_given(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Resu
         config.changes.evolve_schema = opening == 1 || opening == 4 || !rng.chance(4);
         let mut committer =
             committer(&config, w.d, w.secrets, w.record, &store, w.runtime).map_err(|e| format!("{e:?}"))?;
-        let had = comments()?;
+        let (had, table_had) = (comments()?, table_comment());
         if opening < 4 && rng.chance(2) {
             let faults = [Fault::Lost, Fault::Late, Fault::Dropped, Fault::Refused, Fault::Denied];
             fake.lock().faults.push(*rng.pick(&faults));
@@ -1340,19 +1349,25 @@ fn comments_given(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Resu
         let said = crate::logs::said(|| committer.describe(&schemas));
         // A fault that no change met.
         fake.lock().faults.clear();
-        let has = comments()?;
+        let (has, table_has) = (comments()?, table_comment());
         if !config.changes.evolve_schema {
-            if has != had {
+            if has != had || table_has != table_had {
                 return Err("columns got comments with evolve schema off".into());
             }
             reached.push("comments with evolve schema off".into());
-        } else if said.iter().any(|(_, _, name, _)| name == "column_comments_not_added") {
-            if has != had {
-                return Err(format!("the columns' comments were refused, and are {has:?}"));
+        } else if said.iter().any(|(_, _, name, _)| name == "comments_not_added") {
+            if has != had || table_has != table_had {
+                return Err(format!("the comments were refused, and are {table_has:?} and {has:?}"));
             }
             reached.push("comments not given".into());
         } else {
             as_described(&schemas, &had, &has).map_err(|e| format!("opening {opening}: {e}"))?;
+            table_as_described(config.comment.as_deref(), &table_had, &table_has)?;
+            if table_has != table_had {
+                reached.push("table comment given".into());
+            } else if table_has == "another writer's" && config.comment.is_some() {
+                reached.push("table comment kept".into());
+            }
             if has != had {
                 reached.push("comments given".into());
                 if std::mem::take(&mut cleared) {
@@ -1368,6 +1383,8 @@ fn comments_given(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Resu
         drop(dest);
         let mut fake = fake.lock();
         let table = fake.table.as_mut().ok_or("no table was made")?;
+        let theirs = *rng.pick(&["another writer's", ""]);
+        table.properties.insert("comment".into(), theirs.into());
         // As an engine changes a comment: in a schema like the current one, which it adds where the table does not have
         // it.
         let mut schema = table.schema().ok_or("the table has no current schema")?.clone();
@@ -2594,7 +2611,7 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
             runtime.clone(),
         );
         let (opened, asked) = (opened.clone(), asked.clone());
-        move |table: &str, _: &WrittenRecord, listed: &ListedColumns| {
+        move |table: &str, _: &WrittenRecord, listed: &ListedColumns, comment: Option<String>| {
             asked.lock().push(table.to_string());
             let (fake, store) = (opened.lock().entry(table.to_string()))
                 .or_insert_with(|| (Arc::new(Mutex::new(Fake::default())), Arc::new(InMemory::new())))
@@ -2610,9 +2627,11 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
                     ..config.changes
                 },
                 listed: listed.clone(),
+                comment,
                 ..config.clone()
             };
-            let committer = committer(&config, &d, &secrets, &record, &store, &runtime)?;
+            let mut committer = committer(&config, &d, &secrets, &record, &store, &runtime)?;
+            committer.describe(&[]);
             let (table, _) = assemble(&config, &record, committer, store)?;
             Ok(table)
         }
@@ -3665,6 +3684,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         },
         count_distinct_values: seed % 9 != 4,
         listed: Default::default(),
+        comment: None,
     };
     let mut d = DestinationConfig {
         refused: Default::default(),

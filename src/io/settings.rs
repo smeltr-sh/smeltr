@@ -801,6 +801,8 @@ pub struct IcebergDestinationConfig {
     pub count_distinct_values: bool,
     /// What the rows a table is opened for list for it. Set as a table is opened, as its name is.
     pub listed: ListedColumns,
+    /// The comment those rows give it, if any.
+    pub comment: Option<String>,
 }
 
 /// What a table destination may change of its table. When the table needs a change the destination may not make, the
@@ -852,6 +854,8 @@ pub struct DeltaDestinationConfig {
     pub changes: TableChanges,
     /// What the rows a table is opened for list for it. Set as a table is opened, as its name is.
     pub listed: ListedColumns,
+    /// The comment those rows give it, if any.
+    pub comment: Option<String>,
 }
 
 /// A table source: the rows of the table `T` says, and then of each commit to it.

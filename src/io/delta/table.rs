@@ -150,9 +150,10 @@ pub(crate) fn destination(
             secrets.clone(),
             runtime.clone(),
         );
-        move |table: &str, record: &WrittenRecord, listed: &ListedColumns| {
+        move |table: &str, record: &WrittenRecord, listed: &ListedColumns, comment: Option<String>| {
             let mut config = config.clone();
             config.listed = listed.clone();
+            config.comment = comment;
             if let Some(unity) = &mut config.table.unity_catalog {
                 unity.table = table.to_string();
             }
@@ -631,21 +632,32 @@ impl DeltaCommitter {
         Ok(())
     }
 
-    /// Gives each of the table's columns that has no comment the description `schemas` give its field, when `evolve
-    /// schema` lets the destination change the table.
+    /// Gives the table the comment its rows give it, and each column the description `schemas` give its field, when
+    /// `evolve schema` lets the destination change the table. A comment that is already there stays.
     fn describe(&mut self, schemas: &[Arc<crate::schema::Schema>]) {
         if !self.config.changes.evolve_schema {
             return;
         }
-        let commented = change(&self.log, &mut self.snapshot, "the column comments", |table| {
+        let commented = change(&self.log, &mut self.snapshot, "the comments", |table| {
             fits(table).map_err(IoError::rejected)?;
             let mut metadata = table.metadata.clone();
             let mut schema = StructType::parse(&metadata.schema_string).map_err(IoError::rejected)?;
-            if !schema::describe(&mut schema.fields, "", schemas) {
+            let described = schema::describe(&mut schema.fields, "", schemas);
+            if described {
+                metadata.schema_string = schema.to_json();
+            }
+            let blank = metadata.description.as_deref().is_none_or(str::is_empty);
+            if blank && self.config.comment.is_some() {
+                metadata.description = self.config.comment.clone();
+            } else if !described {
                 return Ok(Next::Done(()));
             }
-            metadata.schema_string = schema.to_json();
-            Ok(Next::Commit("CHANGE COLUMN", Box::new(metadata)))
+            let operation = if described {
+                "CHANGE COLUMN"
+            } else {
+                "SET TBLPROPERTIES"
+            };
+            Ok(Next::Commit(operation, Box::new(metadata)))
         });
         // The change may have read other writers' commits.
         self.unfit = self.fit().err();
@@ -1975,6 +1987,7 @@ mod tests {
             other_keys: OtherKeys::default(),
             changes: TableChanges::ALL,
             listed: ListedColumns::default(),
+            comment: None,
         }
     }
 
@@ -5285,7 +5298,7 @@ mod tests {
                 assert!(table.commit(1).is_none());
                 continue;
             }
-            assert_eq!(described(&mut open, &schemas), ["column_comments_added"]);
+            assert_eq!(described(&mut open, &schemas), ["comments_added"]);
             assert!(described(&mut open, &schemas).is_empty(), "nothing to add");
             assert!(table.commit(2).is_none());
 
@@ -5308,6 +5321,50 @@ mod tests {
 
             open.commit(&[file(&open, &[], &[], None)]).unwrap();
             assert_eq!(adds(&table.commit(2).unwrap()).len(), 1, "the table still takes files");
+        }
+    }
+
+    /// With `evolve schema` on, a table with no description, or an empty one, takes its rows' comment in the commit that
+    /// gives its columns theirs. A description that is already there stays.
+    #[test]
+    fn a_table_takes_the_comment_of_its_rows() {
+        let record = st(&[("a", DataType::Str)]);
+        let schemas = [crate::schema::tests::describing(&[("a", "str", "of a")])];
+        for (theirs, evolve_schema, schemas, operation) in [
+            (None, true, &schemas[..], Some("CHANGE COLUMN")),
+            (None, true, &[], Some("SET TBLPROPERTIES")),
+            (Some(""), true, &[], Some("SET TBLPROPERTIES")),
+            (Some("an analyst's"), true, &[], None),
+            (None, false, &schemas[..], None),
+        ] {
+            let table = table_with(&record, &[], |a| {
+                if let (Some(m), Some(theirs)) = (a.get_mut("metaData"), theirs) {
+                    m["description"] = json!(theirs);
+                }
+            });
+            let config = DeltaDestinationConfig {
+                changes: TableChanges {
+                    evolve_schema,
+                    ..TableChanges::ALL
+                },
+                comment: Some("Logins".into()),
+                ..config(&[])
+            };
+            let mut open = table.open_as(&record, &config).unwrap();
+            let events = described(&mut open, schemas);
+            let Some(operation) = operation else {
+                assert!(events.is_empty() && table.commit(1).is_none(), "{theirs:?}");
+                continue;
+            };
+            assert_eq!(events, ["comments_added"]);
+            let actions = table.commit(1).unwrap();
+            assert_eq!(action(&actions, "commitInfo")["operation"], operation);
+            let metadata = action(&actions, "metaData");
+            assert_eq!(metadata["description"], "Logins");
+            let columns = metadata["schemaString"].as_str().unwrap();
+            assert_eq!(columns.contains("of a"), !schemas.is_empty());
+            assert!(described(&mut open, schemas).is_empty(), "nothing to add");
+            assert!(table.commit(2).is_none());
         }
     }
 

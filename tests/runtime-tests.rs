@@ -1084,6 +1084,27 @@ fn the_columns_a_pipeline_lists_reach_the_destination_with_each_row() {
     );
 }
 
+/// Each row carries the description it gives its table, which may be made from its fields. A description that
+/// is not text counts as none.
+#[test]
+fn the_description_a_row_gives_its_table_reaches_the_destination() {
+    let body = r#"
+        if (_raw == "zeek") { __destination.tableDescription = "Records of " + _raw; }
+        else if (_raw == "blank") { __destination.tableDescription = null; }"#;
+    let texts = ["zeek", "none", "blank"];
+    let src = FakeSource::new((0..).zip(texts).map(|(offset, text)| record(text, offset, 0)));
+    let mut w = worker(plain_route(), vec![pipeline(0, vec![code(0, body)])], &src);
+    let dest = FakeDestination::new();
+    w.add_destination(keyed(DestId::new(0), dest.clone()));
+
+    tick(&mut w).unwrap();
+
+    let sent = dest.sent();
+    let given: Vec<Option<&str>> = sent.iter().map(|r| r.table_description.as_deref()).collect();
+    assert_eq!(given, [Some("Records of zeek"), None, None]);
+    assert_eq!(text(&sent[0].value), r#"{"_raw":"zeek"}"#);
+}
+
 /// A row an exception answer delivers carries its placement and id like a row the delivery rules placed.
 #[test]
 fn a_row_an_exception_delivers_keeps_its_placement_and_id() {

@@ -57,7 +57,7 @@ use crate::io::delta::log::{
 use crate::io::parquet::{Chunk, Columns};
 use crate::io::sort::curve::{self, tests::property_for};
 use crate::io::sort::{SortKey, SortOrder, Sorter};
-use crate::io::table::tests::{as_described, describing_some};
+use crate::io::table::tests::{as_described, describing_some, table_as_described};
 use crate::plan::config::OtherKeys;
 
 /// The seeds a run takes.
@@ -91,6 +91,9 @@ const COVERED: &[&str] = &[
     "evolve schema off",
     "evolve schema refused",
     "comments given",
+    "table comment given",
+    "table comment kept",
+    "other table comment",
     "comments given again",
     "comments with evolve schema off",
     "other comment",
@@ -1935,6 +1938,7 @@ fn run(seed: u64) -> Result<(), String> {
         true => describing_some(&mut comments, &record),
         false => Vec::new(),
     };
+    let comment = comments.chance(2).then(|| "Rows of one kind".to_string());
     let table = Table::new();
     let log = table.log();
     let mut run = Run {
@@ -1955,6 +1959,7 @@ fn run(seed: u64) -> Result<(), String> {
                 sort_order,
                 ..ListedColumns::default()
             },
+            comment,
             ..config(&[])
         },
         committer: None,
@@ -2601,17 +2606,18 @@ impl Run {
             .collect())
     }
 
-    /// Gives the open table's columns the descriptions of the pipeline's schemas, as the destination does after each
-    /// opening.
+    /// Gives the open table its rows' comment and its columns the descriptions of the pipeline's schemas, as the
+    /// destination does after each opening.
     fn describe(&mut self) -> Result<(), String> {
         let (before, had) = (self.latest(), self.column_comments()?);
+        let table_had = self.load()?.metadata.description.unwrap_or_default();
         let committer = self.committer.as_mut().expect("the table is open");
         committer.describe(&self.schemas);
         self.harvest()?;
         let has = self.column_comments()?;
         if !self.config.changes.evolve_schema {
             if self.latest() != before {
-                return Err("the writer gave columns comments with evolve schema off".into());
+                return Err("the writer gave comments with evolve schema off".into());
             }
             if !self.schemas.is_empty() {
                 reach("comments with evolve schema off");
@@ -2620,6 +2626,13 @@ impl Run {
         }
         // The destination commits again after a fault, so every comment is there.
         as_described(&self.schemas, &had, &has)?;
+        let table_has = self.load()?.metadata.description.unwrap_or_default();
+        table_as_described(self.config.comment.as_deref(), &table_had, &table_has)?;
+        if table_has != table_had {
+            reach("table comment given");
+        } else if table_has == "another writer's" && self.config.comment.is_some() {
+            reach("table comment kept");
+        }
         if has != had {
             reach("comments given");
             if std::mem::take(&mut self.cleared) {
@@ -3064,6 +3077,11 @@ impl Run {
                     }
                 }
                 metadata.schema_string = schema.to_json();
+                lines.push(json!({"metaData": metadata}));
+            }
+            _ if self.config.comment.is_some() && self.comments.chance(8) => {
+                reach("other table comment");
+                metadata.description = self.comments.chance(2).then(|| "another writer's".into());
                 lines.push(json!({"metaData": metadata}));
             }
             _ if order.keys.len() > 1 && self.sorts.chance(3) => {

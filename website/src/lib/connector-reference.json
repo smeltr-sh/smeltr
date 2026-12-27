@@ -8003,7 +8003,12 @@
             "what": "The longest time records wait before they are committed to the table, in seconds. Each commit is a snapshot the table keeps until it is expired; records are acknowledged only once committed, so a source is held open up to this long. 5 to 3600."
           }
         ],
-        "reads": ["__destination.table", "__destination.bloomFilters", "__destination.sortOrder"],
+        "reads": [
+          "__destination.table",
+          "__destination.bloomFilters",
+          "__destination.sortOrder",
+          "__destination.tableDescription"
+        ],
         "form": [
           {
             "settings": [
@@ -8340,7 +8345,11 @@
             "what": "The longest time records wait before they are committed to the table, in seconds. Each commit is an entry of the table's log; records are acknowledged only once committed, so a source is held open up to this long. 5 to 3600."
           }
         ],
-        "reads": ["__destination.table", "__destination.sortOrder"],
+        "reads": [
+          "__destination.table",
+          "__destination.sortOrder",
+          "__destination.tableDescription"
+        ],
         "form": [
           {
             "settings": [

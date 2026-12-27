@@ -377,9 +377,9 @@ fn sharing(config: Config, answers: &[Answer], share: usize) -> Table {
                     .zip(ROUTE_RECORDS)
                     .map(|(r, t)| (RecordOf::Route(r), t.into()))
                     .collect(),
-                open: Box::new(move |name, record, listed| match name {
+                open: Box::new(move |name, record, listed, comment| match name {
                     "main" => Ok(main.lock().take().expect("main opens once")),
-                    _ => others(name, record, listed),
+                    _ => others(name, record, listed, comment),
                 }),
             })
         }
@@ -1855,6 +1855,8 @@ struct Opened {
     records: Mutex<HashMap<String, Record>>,
     stores: Mutex<HashMap<String, Arc<InMemory>>>,
     asked: Mutex<Vec<(String, DataType)>>,
+    /// The comment each table was opened with, in the order they were opened.
+    comments: Mutex<Vec<Option<String>>>,
     /// What each table was opened with, by name, then all it was asked for.
     listed: Arc<Mutex<Vec<Asked>>>,
 }
@@ -1889,8 +1891,9 @@ fn many_of(
 ) -> (Table, Arc<Opened>) {
     let opened = Arc::new(Opened::default());
     let asked = opened.clone();
-    c.others = Some(Box::new(move |name, record, listed| {
+    c.others = Some(Box::new(move |name, record, listed, comment| {
         asked.listed.lock().push((name.to_string(), listed.clone()));
+        asked.comments.lock().push(comment);
         asked.asked.lock().push((name.to_string(), record.record.clone()));
         let answers = open(name)?;
         let record = Record::default();
@@ -2104,6 +2107,23 @@ fn tables_a_batch_names_stay_open_while_the_others_open() {
     assert_eq!(refused.len(), 1);
     assert_eq!(t.completed(1), vec![1]);
     assert_eq!(rows_in(&opened.commits("one")), 1);
+}
+
+/// A table opens with the first description its rows give that is not blank, as a comment.
+#[test]
+fn a_table_opens_with_the_first_description_of_its_rows() {
+    let (t, opened) = many(&[], |_| Ok(Vec::new()));
+    let mut rows = naming(&["one:a", "one:b", "one:c", "one:d"]);
+    for (row, description) in rows
+        .iter_mut()
+        .zip([None, Some(" \n"), Some("The\nfirst"), Some("later")])
+    {
+        row.table_description = description.map(str::to_string);
+    }
+    rows.extend(naming(&["two:e"]));
+    t.d.prepare(&rows[..4]).unwrap();
+    t.d.prepare(&rows[4..]).unwrap();
+    assert_eq!(*opened.comments.lock(), [Some("The first".to_string()), None]);
 }
 
 #[test]
