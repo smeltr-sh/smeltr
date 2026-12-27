@@ -1,6 +1,6 @@
 //! Whether a newer release is out, and whether the leader checks for one.
 
-use crate::leader::api::route_list::{Methods, Routes};
+use crate::leader::api::route_list::{Methods, Routes, refusing};
 use crate::leader::envelope::{Envelope, Refusal, Settings};
 use crate::leader::store::{Actor, StoredSettings};
 use crate::leader::updates::{Checking, TIMEOUT, checking};
@@ -36,7 +36,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  failed. Otherwise, `newerRelease` is there if a newer release is published. \
                  The request is refused with 409 if the daily check is off, if the leader's \
                  build is not a release, or if the check takes too long.",
-                post_check,
+                refusing(&[409], post_check),
             ),
         )
 }
