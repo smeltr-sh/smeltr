@@ -22,7 +22,7 @@ There is no row-wise fallback. What the values mean is the
 
 ## Columns
 
-Most columns are a flat buffer and a validity bitmap. Three kinds differ:
+Most columns are a flat buffer and a validity bitmap. Four kinds differ:
 
 - A **variant** column holds a value whose shape only the row knows. Each row is
   one encoded value, kept as it arrived: a null, a bool, a number, a string, a
@@ -30,6 +30,8 @@ Most columns are a flat buffer and a validity bitmap. Three kinds differ:
   moving, selecting and copying rows cost what they cost for text.
 - An **empty** column is all null and has no buffers.
 - A **constant** column is one value and a row count, and has no buffers.
+- An **object** column is one column for each of its fields, plus its unclaimed
+  fields where it is open. It has no buffer or validity bitmap of its own.
 
 A reader that can use a constant column's one value reads it, as the encoder
 and a comparison do, so `status == 200` reads one column, not two. Every other
@@ -75,8 +77,9 @@ its name is its key there: after `http.x = 1`, a parse that finds
 `http.method` lays `method` into `http`'s unclaimed fields.
 
 - A parse can find a value that is not an object where the tree has an object.
-  For example, after `http.x = 1`, it finds `"http": 5`. The value is dropped,
-  and the record carries an exception.
+  Text becomes the object's `#text`, where the object is open or names `#text`.
+  Any other value is dropped, and the record carries an exception. For example,
+  after `http.x = 1`, `"http": 5` is dropped.
 - A parse lays its keys over the object's unclaimed fields from before it.
   Where both hold a key, the later value replaces it. Where both hold an object
   there, the two are one object.
@@ -112,7 +115,7 @@ parser and a rename included.
 
 Unroll is the one exception. It changes how many rows there are, and a row the
 guard does not take would have no element for the field it unrolls. So an
-unroll under a guard is a compile error.
+unroll is a compile error under a guard, in a loop or in a `try`.
 
 When no row of the batch takes a side of a guard, neither of these is computed:
 
@@ -148,7 +151,7 @@ it leaves:
 | `continue` | the trip |
 | `break` | the loop |
 | `return` | the body |
-| a failure | the nearest `try` with a `catch`, or with none the outermost `try` |
+| an exception | the nearest `try` with a `catch`, or with none the outermost `try` |
 
 A row that left blends its prior value for every later write, as a row the
 guard never took does. A `finally` runs on every row that entered its `try`.
@@ -255,7 +258,7 @@ A table can hold a string column named for a key before the key arrives, and
 partition on it: a row's partition is then the key's value as a string, or the
 column's write default where the row lacks the key or holds null for it.
 
-Loading also refuses a config in two cases:
+Loading refuses a config over unclaimed fields in two cases:
 
 - A declared field of an open object has the name of the column that holds its
   unclaimed fields.
