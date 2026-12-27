@@ -2,6 +2,7 @@
 
 use crate::core::time::now_millis;
 use crate::leader::api::route_list::{Methods, Routes, refusing};
+use crate::leader::api::secrets::KEY_IS_BROKEN;
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::remote::{
     MAX_POLL, MIN_POLL, PushFailure, Remote, SyncState, TOKEN_KEY, check_url, configured, forget, host_branch,
@@ -13,6 +14,8 @@ use axum::Json;
 use axum::extract::State;
 use std::time::Duration;
 
+const NO_REMOTE: &str = "The leader follows no Git remote. Set one with `PUT /api/settings/git-remote`.";
+
 pub(crate) fn routes() -> Routes<AppState> {
     Routes::new()
         .route(
@@ -22,9 +25,12 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "This discards the commits that only the remote's branch has. Use it if \
                  `push.state` of the branch in `GET /api/branches` is `refused`. Send the \
                  branch's `head` as `tip` and its `push.hostTip` as `hostTip`. Omit `hostTip` \
-                 if `push.hostTip` is omitted. If either branch has moved since, the request is \
-                 refused with 409. Read `GET /api/branches` again before you retry.",
-                refusing(&[409], overwrite),
+                 if `push.hostTip` is omitted.",
+                refusing! { overwrite,
+                    409 => NO_REMOTE,
+                    409 => "The branch is not on the leader, or it has moved on the leader or on the remote since you \
+                        read it. Read `GET /api/branches` again before you retry.",
+                },
             ),
         )
         .route(
@@ -48,7 +54,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                      Set `approvePushes` to true to deploy changes on the leader. Each deploy then \
                      pushes the change to the remote's main. If it is false, merge each change on \
                      the remote, and the leader follows it.",
-                    refusing(&[409], put_settings),
+                    refusing!(put_settings, 409 => KEY_IS_BROKEN),
                 ),
         )
         .route(
@@ -56,8 +62,8 @@ pub(crate) fn routes() -> Routes<AppState> {
             Methods::new().post(
                 "Fetch from the Git remote now",
                 "The answer comes when the sync has ended. If the sync failed, `sync.failure` \
-                 says why. If no remote is set, the request is refused with 409.",
-                refusing(&[409], post_sync),
+                 says why.",
+                refusing!(post_sync, 409 => NO_REMOTE),
             ),
         )
 }

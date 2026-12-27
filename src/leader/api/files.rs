@@ -10,12 +10,19 @@ use axum::extract::Path as AxPath;
 use axum::extract::{Extension, Query};
 
 use crate::config_file;
-use crate::leader::api::config::{Addressed, BranchQuery, ConfigQuery, Reading, Save, Writing, added_errors};
+use crate::leader::api::config::{
+    Addressed, BAD_NAME, BAD_NAME_OR_COMMIT, BAD_WRITE, BRANCH_MOVED, BranchQuery, ConfigQuery, NO_GROUP,
+    NOT_IN_HISTORY, Reading, Save, Writing, added_errors,
+};
 use crate::leader::api::route_list::{Methods, Routes, refusing};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::store::Actor;
 use crate::leader::{AppState, blocking, git};
 use crate::startup_config::leader_data_dir;
+
+const NOT_BROKEN: &str = "The area has no unreadable file at this path. Look it up in `GET \
+                          /api/areas/{area}/unreadable`. Leave out `shared/`, or `groups/` and the worker group's ID, \
+                          from the start of its path.";
 
 pub(crate) fn routes() -> Routes<AppState> {
     Routes::new()
@@ -30,7 +37,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  `/api/areas/{area}/files/{path}`. For `groups/east/pipelines/broken.json`, \
                  `area` is `east` and `path` is `pipelines/broken.json`. You can delete the \
                  file only if `deletable` is true.",
-                refusing(&[404, 422], get_unreadable),
+                refusing!(get_unreadable, 404 => NOT_IN_HISTORY, 422 => BAD_NAME_OR_COMMIT),
             ),
         )
         .route(
@@ -42,9 +49,9 @@ pub(crate) fn routes() -> Routes<AppState> {
                      `groups/` and the worker group's ID, from the start of the path. For \
                      `groups/east/pipelines/broken.json`, `area` is `east` and `path` is \
                      `pipelines/broken.json`. For a file under `shared/`, `area` is `shared`, even \
-                     if a worker group's list names it. Any other file is refused with 404. Leave \
-                     out `branch` to read main. To repair the file, use PUT on the same path.",
-                    refusing(&[404, 422], get_file),
+                     if a worker group's list names it. Leave out `branch` to read main. To repair \
+                     the file, use PUT on the same path.",
+                    refusing!(get_file, 404 => NOT_BROKEN, 422 => BAD_NAME),
                 )
                 .put(
                     "Repair a configuration file that cannot be read",
@@ -52,14 +59,20 @@ pub(crate) fn routes() -> Routes<AppState> {
                      corrected file in `text`. Only a file that `GET /api/areas/{area}/unreadable` \
                      lists for the branch can be repaired this way. The file is saved even if it \
                      still cannot be read, so read that list again afterwards.",
-                    refusing(&[404, 409], put_file),
+                    refusing!(put_file, 404 => NO_GROUP, 404 => NOT_BROKEN, 409 => BRANCH_MOVED),
                 )
                 .delete(
                     "Delete a configuration file that cannot be read",
                     "Name a work branch in `branch`. Main cannot be edited directly. Only a file \
                      that `GET /api/areas/{area}/unreadable` lists for the branch can be deleted \
                      this way, and only if its `deletable` is true.",
-                    refusing(&[404, 409, 422], delete_file),
+                    refusing! { delete_file,
+                        404 => NO_GROUP,
+                        404 => NOT_BROKEN,
+                        409 => BRANCH_MOVED,
+                        422 => "A worker group's `system.json` cannot be deleted. Repair it instead.",
+                        422 => BAD_WRITE,
+                    },
                 ),
         )
 }

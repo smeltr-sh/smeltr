@@ -35,7 +35,10 @@ pub(crate) fn routes() -> Routes<Auth> {
                      To read one heading, send its `id` as `section`. `text` is then what is under \
                      that heading, with its subheadings. To read the whole page at once, send \
                      `whole` as true. The answer then has `sections`, and each has its own `text`.",
-                refusing(&[404], page),
+                refusing! { page,
+                    404 => "The docs have no page with this `path`, or the page has no such `section`. Look them up in \
+                        `GET /api/docs`.",
+                },
             ),
         )
 }

@@ -23,6 +23,7 @@ use crate::leader::{accounts, blocking, web};
 use crate::leader::api::accounts::store_call;
 use crate::leader::api::gate::Auth;
 use crate::leader::api::route_list::{Methods, Routes, refusing};
+use crate::leader::api::secrets::KEY_IS_BROKEN;
 
 pub(crate) fn routes() -> Routes<Auth> {
     Routes::new()
@@ -47,9 +48,8 @@ pub(crate) fn routes() -> Routes<Auth> {
                      `administrator` to true only if your agent may do everything that you may do \
                      as an administrator. If your account is not an administrator, `administrator` \
                      changes nothing.\n\n\
-                     If AI agents are turned off, the request is refused with 409. An agent cannot \
-                     send this request.",
-                    refusing(&[404, 409], put_permissions),
+                     An agent cannot send this request.",
+                    refusing!(put_permissions, 409 => TURN_AGENTS_ON),
                 ),
         )
         .route(
@@ -66,9 +66,8 @@ pub(crate) fn routes() -> Routes<Auth> {
                     "Set the instructions that your AI agent follows",
                     "Your agent follows them from your next message on. They can be up to 16 KiB. \
                      To remove them, send an empty string.\n\n\
-                     If AI agents are turned off, the request is refused with 409. An agent cannot \
-                     send this request.",
-                    refusing(&[404, 409], put_instructions),
+                     An agent cannot send this request.",
+                    refusing!(put_instructions, 409 => TURN_AGENTS_ON),
                 ),
         )
         .route(
@@ -76,16 +75,19 @@ pub(crate) fn routes() -> Routes<Auth> {
             Methods::new().get(
                 "Read a web page that AI agents may read",
                 "This reads the page at `url` and does not search the web. The page must be on \
-                     a site that an administrator lists, or on a subdomain of one. If it is not, \
-                     the request is refused with 403. An administrator can read the list as `sites` \
-                     in `GET /api/settings/agent`. The leader does not follow a redirect. It \
-                     refuses the request with 502, and the error names the address to send instead.\n\n\
+                     a site that an administrator lists, or on a subdomain of one. An administrator can read the list \
+                     as `sites` in `GET /api/settings/agent`. The leader does not follow a redirect.\n\n\
                      An HTML page comes without scripts, styles, or any attribute but `href`.\n\n\
                      A long page comes in parts. If the answer has `next`, send that number as \
-                     `from` to read on.\n\n\
-                     If AI agents are turned off, the request is refused with 409. If the leader \
-                     cannot read the page, it is refused with 502.",
-                refusing(&[409, 502], web_page),
+                     `from` to read on.",
+                refusing! { web_page,
+                    403 => "The page is not on a site that agents may read. An administrator sets the sites with `PUT \
+                        /api/settings/agent`.",
+                    403 => "`url` is not a valid `http://` or `https://` address, or it has a user name or a password.",
+                    409 => TURN_AGENTS_ON,
+                    502 => "The site redirects to another address. `errors` names it. Send that address as `url`.",
+                    502 => "The leader could not read the page. `errors` says why.",
+                },
             ),
         )
         .route(
@@ -112,7 +114,7 @@ pub(crate) fn routes() -> Routes<Auth> {
                      can read web pages only on the `sites` you list, such as `docs.example.com`, \
                      and on their subdomains. List only sites you trust, because an agent could \
                      send them data it has read. An agent cannot set `instructions` or `sites`.",
-                    refusing(&[409], put_settings),
+                    refusing!(put_settings, 409 => KEY_IS_BROKEN),
                 ),
         )
 }
@@ -136,6 +138,9 @@ fn too_long(instructions: &str) -> Option<String> {
 
 /// Why a request that needs AI agents is refused while they are off.
 pub(crate) const AGENTS_ARE_OFF: &str = "AI agents are not turned on";
+
+/// What to do about [`AGENTS_ARE_OFF`].
+pub(crate) const TURN_AGENTS_ON: &str = "AI agents are off. Turn them on with `PUT /api/settings/agent`.";
 
 /// Refuses while AI agents are off.
 pub(crate) async fn agents_are_on(auth: &Auth) -> Result<(), Refusal> {

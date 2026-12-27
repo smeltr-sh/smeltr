@@ -22,6 +22,16 @@ use crate::startup_config::leader_data_dir;
 
 use crate::leader::envelope::{Envelope, Refusal};
 
+pub(crate) const NO_BRANCH: &str =
+    "There is no branch with this name that you can view. Look it up in `GET /api/branches`.";
+pub(crate) const NOT_A_BRANCH_NAME: &str = "This is not a valid branch name. Look up the name in `GET /api/branches`.";
+const NOT_OPEN: &str = "The branch is not open for review. Open it with `POST /api/branches/{name}/open`.";
+const NEVER_OPENED: &str = "The branch was never opened for review. Open it with `POST /api/branches/{name}/open`.";
+const CHANGE_MOVED: &str = "Another request updated this change at the same time. Read `GET \
+                            /api/branches/{name}/timeline` before you retry.";
+const HAS_PROBLEMS: &str = "The configuration has problems, and `problems` lists them. To deploy it anyway, send \
+                            `confirm` as true.";
+
 pub(crate) fn routes() -> Routes<AppState> {
     Routes::new()
         .route(
@@ -35,9 +45,12 @@ pub(crate) fn routes() -> Routes<AppState> {
                 )
                 .post(
                     "Create a work branch from main",
-                    "Send the returned `head` as the base commit of your first save. A name that is already \
-                     taken is refused with 409.",
-                    refusing(&[409], create_branch),
+                    "Send the returned `head` as the base commit of your first save.",
+                    refusing! { create_branch,
+                        409 => "A branch already has this name. Use another name.",
+                        409 => "This name clashes with another branch's name, as `fix` does with `fix/parser`. Use \
+                            another name.",
+                    },
                 ),
         )
         .route(
@@ -49,15 +62,19 @@ pub(crate) fn routes() -> Routes<AppState> {
                      stays as it is. To remove the description, send an empty `description`. \
                      When the change deploys, its commit on main has the change's title and \
                      description.",
-                    refusing(&[404, 409], retitle_change),
+                    refusing!(retitle_change, 404 => NO_BRANCH, 409 => NOT_OPEN, 409 => CHANGE_MOVED),
                 )
                 .delete(
                     "Delete a branch and discard its changes",
                     "You cannot undo this. To end the review and keep the changes, send \
                      `POST /api/branches/{name}/close` instead. If the leader follows a Git remote, \
                      the branch is deleted there too, unless the remote's branch has commits that \
-                     the leader did not push. Main cannot be deleted.",
-                    refusing(&[404, 409, 422], delete_branch),
+                     the leader did not push.",
+                    refusing! { delete_branch,
+                        404 => NO_BRANCH,
+                        422 => "Main cannot be deleted.",
+                        422 => NOT_A_BRANCH_NAME,
+                    },
                 ),
         )
         .route(
@@ -67,7 +84,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "The branch is compared with the commit it left main at, so what has landed on \
                  main since then is not shown. Set `path` to read one file. In `files`, a \
                  `status` of `A` means added, `M` means modified and `D` means deleted.",
-                refusing(&[404, 422], branch_diff),
+                refusing!(branch_diff, 404 => NO_BRANCH, 422 => NOT_A_BRANCH_NAME),
             ),
         )
         .route(
@@ -78,7 +95,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  is the ID of the step where the problem is. If `breaks` is false, the pipeline \
                  only lacks fields that the schema recommends, and `recommended` lists them. If \
                  a worker group's configuration does not load, none of its problems are listed.",
-                refusing(&[404, 422], schema_findings),
+                refusing!(schema_findings, 404 => NO_BRANCH, 422 => NOT_A_BRANCH_NAME),
             ),
         )
         .route(
@@ -95,7 +112,13 @@ pub(crate) fn routes() -> Routes<AppState> {
                  `conflicts`. In `picks`, add one entry for each item in `conflicts.conflicts`, \
                  with its `path`, and its `id` if it has one. Set `side` to `main` to keep \
                  main's version, or to `work` to keep the branch's.",
-                refusing(&[404, 409], bring_current),
+                refusing! { bring_current,
+                    404 => NO_BRANCH,
+                    409 => "Main and the branch changed the same thing in different ways. Send the request again with \
+                        `choices`. In its `picks`, set a `side` for each item in `conflicts.conflicts`.",
+                    409 => "The branch or main moved, or `picks` names something that is not a conflict. Send `{}` \
+                        again. If the answer has `conflicts`, choose a side for each.",
+                },
             ),
         )
         .route(
@@ -104,9 +127,14 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "Open a branch for review",
                 "A branch must be open for review before it can deploy. Opening it does not \
                  deploy it. When the change deploys, its commit on main has this title and \
-                 description. If the branch has no saves, or is already open, the request is \
-                 refused with 409. A closed change can be opened again.",
-                refusing(&[404, 409], open_change),
+                 description. A closed change can be opened again.",
+                refusing! { open_change,
+                    404 => NO_BRANCH,
+                    409 => "The branch has no changes yet. Save some work on it first.",
+                    409 => "The branch is already open for review. Change its title or description with `PATCH \
+                        /api/branches/{name}`.",
+                    409 => CHANGE_MOVED,
+                },
             ),
         )
         .route(
@@ -114,9 +142,12 @@ pub(crate) fn routes() -> Routes<AppState> {
             Methods::new().post(
                 "Close a change without deploying it",
                 "The branch keeps its changes. To open the change again, send \
-                 `POST /api/branches/{name}/open`. If the change is not open, the request is \
-                 refused with 409.",
-                refusing(&[404, 409], close_change),
+                 `POST /api/branches/{name}/open`.",
+                refusing! { close_change,
+                    404 => NO_BRANCH,
+                    409 => "The branch is not open for review, so there is nothing to close.",
+                    409 => CHANGE_MOVED,
+                },
             ),
         )
         .route(
@@ -128,25 +159,29 @@ pub(crate) fn routes() -> Routes<AppState> {
                  `changes-requested`. To reply to a comment or resolve its thread, use the `id` \
                  of the comment that started the thread. In a reply, `replyTo` is that ID. If \
                  `outdated` is true, the file that the thread is about has changed since the \
-                 thread started. If the branch was never opened for review, the request is \
-                 refused with 409.",
-                refusing(&[404, 409, 422], change_timeline),
+                 thread started.",
+                refusing!(change_timeline, 404 => NO_BRANCH, 409 => NEVER_OPENED, 422 => NOT_A_BRANCH_NAME),
             ),
         )
         .route(
             "/api/branches/{name}/comments",
             Methods::new().post(
                 "Comment on a change",
-                "The branch must have been opened for review. A closed change can still take \
-                 comments. To comment on one part of the change, set `anchor`. In an anchor of \
-                 the kind `object`, `section` is `sources`, `destinations`, `routes`, \
+                "A closed change can still take comments. To comment on one part of the change, set \
+                 `anchor`. In an anchor of the kind `object`, `section` is `sources`, `destinations`, `routes`, \
                  `lookupTables`, `grokPatterns`, `schemas` or `pipelines`, and `step` is the ID \
                  of a pipeline's step. In one of the kind `line`, `path` is a file from \
                  `GET /api/branches/{name}/diff`, and `line` is counted from 1. To reply, leave \
                  out `anchor` and set `replyTo` to the ID of the comment that started the \
                  thread. Read the ID of the new comment from \
                  `GET /api/branches/{name}/timeline`.",
-                refusing(&[404, 409], comment_on_change),
+                refusing! { comment_on_change,
+                    404 => NO_BRANCH,
+                    404 => "There is no comment with the ID in `replyTo`. Look it up in `GET \
+                        /api/branches/{name}/timeline`.",
+                    409 => NEVER_OPENED,
+                    409 => CHANGE_MOVED,
+                },
             ),
         )
         .route(
@@ -155,9 +190,15 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "Resolve or reopen a comment thread",
                 "`{id}` is the ID of the comment that started the thread. Read it from \
                  `GET /api/branches/{name}/timeline`. Send `resolved` as true to resolve the \
-                 thread, or as false to reopen it. If the thread is already in that state, the \
-                 request is refused with 409.",
-                refusing(&[404, 409], resolve_thread),
+                 thread, or as false to reopen it.",
+                refusing! { resolve_thread,
+                    404 => NO_BRANCH,
+                    404 => "There is no comment with this ID. Look it up in `GET /api/branches/{name}/timeline`.",
+                    409 => "The thread is already in the state that `resolved` asks for. There is nothing to do.",
+                    409 => CHANGE_MOVED,
+                    422 => "`{id}` is not the ID of a comment that started a thread. If `{id}` is a reply, send \
+                        that comment's `replyTo` instead.",
+                },
             ),
         )
         .route(
@@ -167,7 +208,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "This does not deploy the change. A change can deploy without an approval, and \
                  even after someone requests changes. The change must be open for review. If \
                  you set `verdict` to `request-changes`, say in `body` what to change.",
-                refusing(&[404, 409], review_change),
+                refusing!(review_change, 404 => NO_BRANCH, 409 => NOT_OPEN, 409 => CHANGE_MOVED),
             ),
         )
         .route(
@@ -182,10 +223,22 @@ pub(crate) fn routes() -> Routes<AppState> {
                  group, and `effect` says what its workers will do if you deploy. To deploy \
                  anyway, send `confirm` as true.\n\n\
                  After a rollback, the change goes onto main, but the workers do not run it \
-                 until you deploy main's newest commit with `POST /api/main/deploy`. If the \
-                 leader follows a Git remote and `approvePushes` in `GET /api/branches` is \
-                 false, the request is refused. Merge the change on the remote instead.",
-                refusing(&[404, 409], deploy_change),
+                 until you deploy main's newest commit with `POST /api/main/deploy`.",
+                refusing! { deploy_change,
+                    404 => NO_BRANCH,
+                    409 => HAS_PROBLEMS,
+                    409 => NOT_OPEN,
+                    409 => "The branch is behind main. Merge main into it with `POST \
+                        /api/branches/{name}/bring-current`.",
+                    409 => "The branch does not change anything on main, so there is nothing to deploy.",
+                    409 => "The branch moved while the leader handled the request. Read `GET /api/branches` again \
+                        before you retry.",
+                    409 => "The leader follows a Git remote, and `approvePushes` in `GET /api/branches` is false. \
+                        Merge the change on the remote instead.",
+                    409 => "Main on the Git remote is not at the leader's commit. Send `POST \
+                        /api/settings/git-remote/sync`, and then merge main into the branch with `POST \
+                        /api/branches/{name}/bring-current`.",
+                },
             ),
         )
         .route(
@@ -210,7 +263,10 @@ pub(crate) fn routes() -> Routes<AppState> {
                  the commit to return to as `to`. Set `path` to get the `diff` of one file. \
                  `files` still lists every file that differs. In `files`, a `status` of `A` \
                  means added, `M` means modified and `D` means deleted.",
-                refusing(&[404, 422], commit_diff),
+                refusing! { commit_diff,
+                    404 => "The leader has no commit with the ID in `from` or `to`. Look it up in `GET \
+                        /api/main/history` or `GET /api/branches`.",
+                },
             ),
         )
         .route(
@@ -222,13 +278,17 @@ pub(crate) fn routes() -> Routes<AppState> {
                  commit ID from `GET /api/main/history` in `commit`. An older commit is a \
                  rollback. The workers stay on it, even when a change deploys, until you deploy \
                  main's newest commit. To end a rollback, send the `held.head` that \
-                 `GET /api/main/history` answers. If the commit is already deployed, the \
-                 request is refused with 409.\n\n\
+                 `GET /api/main/history` answers.\n\n\
                  If the configuration at that commit has problems, the answer is 409 with \
                  `problems`, and nothing is deployed. In `problems`, `why` says what is wrong \
                  in a worker group, and `effect` says what its workers will do if you deploy. \
                  To deploy anyway, send `confirm` as true.",
-                refusing(&[404, 409], deploy_commit),
+                refusing! { deploy_commit,
+                    404 => "The leader has no commit with this ID. Look it up in `GET /api/main/history`.",
+                    409 => HAS_PROBLEMS,
+                    409 => "The commit is already deployed. There is nothing to do.",
+                    409 => "The commit is not on main. Send one from `GET /api/main/history`.",
+                },
             ),
         )
 }

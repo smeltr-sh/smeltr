@@ -32,9 +32,15 @@ use crate::leader::store::{Actor, ConversationRecord, StoreError};
 
 use crate::leader::api::accounts::{store_call, unavailable};
 use crate::leader::api::agent_catalog::CATALOG;
-use crate::leader::api::agents::{AGENTS_ARE_OFF, agents_are_on};
+use crate::leader::api::agents::{AGENTS_ARE_OFF, TURN_AGENTS_ON, agents_are_on};
 use crate::leader::api::gate::{Auth, CSRF_HEADER, presented_key, presented_token};
 use crate::leader::api::route_list::{Methods, Routes, refusing};
+
+const NOT_YOUR_CONVERSATION: &str =
+    "Your account has no conversation with this ID. Look it up in `GET /api/agent/conversations`.";
+const STILL_ANSWERING: &str = "The agent is still answering. Wait until `running` is false in `GET \
+                               /api/agent/conversations/{id}`. To make it end sooner, stop the agent with `POST \
+                               /api/agent/conversations/{id}/stop`.";
 
 pub(crate) fn routes() -> Routes<Auth> {
     Routes::new()
@@ -49,7 +55,7 @@ pub(crate) fn routes() -> Routes<Auth> {
                      By default, the leader deletes a conversation 90 days after its last message. \
                      An administrator can change the number of days as `keepDays` in `PUT \
                      /api/settings/agent`.",
-                    refusing(&[409], list),
+                    refusing!(list, 409 => TURN_AGENTS_ON),
                 )
                 .post(
                     "Start a conversation with your AI agent",
@@ -61,9 +67,8 @@ pub(crate) fn routes() -> Routes<Auth> {
                      account.\n\n\
                      To choose a model, send an `id` from `GET /api/agent/models` as `model`, and \
                      one of its `efforts` as `effort`. `page` tells the agent which page of the GUI \
-                     you are on, so a script leaves it out.\n\n\
-                     If AI agents are turned off, the request is refused with 409.",
-                    refusing(&[404, 409], start),
+                     you are on, so a script leaves it out.",
+                    refusing!(start, 409 => TURN_AGENTS_ON),
                 )
                 .succeeds(202),
         )
@@ -90,12 +95,12 @@ pub(crate) fn routes() -> Routes<Auth> {
                      older matches, use `skip` to specify how many of the newest matches to skip.\n\n\
                      An agent can read only the conversation it works in. It sends `this` as the \
                      ID, and at least one of `from`, `to` and `q`.",
-                    refusing(&[404, 409], read),
+                    refusing!(read, 404 => NOT_YOUR_CONVERSATION, 409 => TURN_AGENTS_ON),
                 )
                 .delete(
                     "Delete a conversation with your AI agent",
                     "You cannot undo this. If the agent is still answering, it stops.",
-                    refusing(&[404, 409], delete),
+                    refusing!(delete, 404 => NOT_YOUR_CONVERSATION, 409 => TURN_AGENTS_ON),
                 ),
         )
         .route(
@@ -104,11 +109,14 @@ pub(crate) fn routes() -> Routes<Auth> {
                 .post(
                     "Send your AI agent another message",
                     "The status of the answer is 202, and the agent has not answered yet. Send `GET \
-                     /api/agent/conversations/{id}` until `running` is false. If the agent is still \
-                     answering your last message, the request is refused with 409.\n\n\
+                     /api/agent/conversations/{id}` until `running` is false.\n\n\
                      If you leave out `model` and `effort`, the agent uses those of its last \
                      answer.",
-                    refusing(&[404, 409], add_message),
+                    refusing! { add_message,
+                        404 => NOT_YOUR_CONVERSATION,
+                        409 => STILL_ANSWERING,
+                        409 => TURN_AGENTS_ON,
+                    },
                 )
                 .succeeds(202),
         )
@@ -119,7 +127,7 @@ pub(crate) fn routes() -> Routes<Auth> {
                 "The agent stops before its next step, so it can still finish the request it is \
                      making. Send `GET /api/agent/conversations/{id}` until `running` is false. If \
                      the agent is not answering, nothing changes.",
-                refusing(&[404, 409], stop),
+                refusing!(stop, 404 => NOT_YOUR_CONVERSATION, 409 => TURN_AGENTS_ON),
             ),
         )
         .route(
@@ -131,9 +139,14 @@ pub(crate) fn routes() -> Routes<Auth> {
                      conversation. If `summarize` is true, it reads a summary of it instead. You \
                      can still read the whole conversation.\n\n\
                      The status of the answer is 202. Send `GET /api/agent/conversations/{id}` \
-                     until `running` is false. If nothing was said since the agent last forgot or \
-                     summarized the conversation, the request is refused with 409.",
-                    refusing(&[404, 409], context),
+                     until `running` is false.",
+                    refusing! { context,
+                        404 => NOT_YOUR_CONVERSATION,
+                        409 => STILL_ANSWERING,
+                        409 => "Nothing was said since the agent last forgot or summarized the conversation, so there \
+                            is nothing to forget.",
+                        409 => TURN_AGENTS_ON,
+                    },
                 )
                 .succeeds(202),
         )
@@ -143,10 +156,12 @@ pub(crate) fn routes() -> Routes<Auth> {
                 "List the models that your AI agent can use",
                 "The leader asks the provider for the list. `default` is the model that an \
                      administrator set. A new conversation uses it unless you choose another. \
-                     `efforts` and `contextTokens` are there only if the provider reports them.\n\n\
-                     If AI agents are turned off, the request is refused with 409. If the provider \
-                     does not answer, it is refused with 502.",
-                refusing(&[409, 502], models),
+                     `efforts` and `contextTokens` are there only if the provider reports them.",
+                refusing! { models,
+                    409 => TURN_AGENTS_ON,
+                    502 => "The provider did not send the list. Read `errors`. An administrator can check the \
+                        provider in `GET /api/settings/agent`.",
+                },
             ),
         )
 }
