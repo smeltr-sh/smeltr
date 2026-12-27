@@ -36,6 +36,10 @@
 //! - The destination's share of the worker's memory pool, or the buffer it states, bounds what it may hold as a
 //!   receiver's window does: the sender holds to the lesser of it and cwnd, and a link the share holds back reads as
 //!   the bottleneck, not as a source with nothing to send (the draft's receiver flow control limits).
+//! - A batch in flight while the destination's service held back requests gives no round trip sample, so the draft's
+//!   RS.rtt is absent for it: what it waited is the service's quota, not the path. The draft samples the round trip on
+//!   every acknowledgment whose timing is unambiguous, and leaves min_rtt to ProbeRTT, which drains the queue. A hold
+//!   does not drain with the queue, so a sample taken under one would put it in min_rtt, and the window would grow by it.
 //! - The initial window is ten batches, within the share.
 //! - A ProbeBW cycle that runs [`MAX_BW_CYCLE_TIMER`] without ending ends the max_bw filter's slot all the same. The
 //!   draft counts the filter's window in cycles and a cycle mostly in round trips, and leaves a fall in capacity to
@@ -230,6 +234,8 @@ struct Pacing {
     app_limited: u64,
     /// C.min_rtt: the least round trip over the flow's life.
     lifetime_min_rtt: Option<Duration>,
+    /// When the last hold by the destination's service ends: a batch sent by then gives no round trip.
+    held_back_until: Option<Instant>,
     /// Whether cwnd was full at some point in this round trip, and in the last.
     cwnd_limited_now: bool,
     cwnd_limited_last: bool,
@@ -312,6 +318,7 @@ impl Pacing {
             sent: 0,
             app_limited: 0,
             lifetime_min_rtt: None,
+            held_back_until: None,
             cwnd_limited_now: false,
             cwnd_limited_last: false,
             recovery: None,
@@ -475,10 +482,9 @@ impl Pacing {
         let send_elapsed = p.send_time.saturating_duration_since(p.first_send_time);
         let ack_elapsed = now.saturating_duration_since(p.delivered_time);
         self.first_send_time = p.send_time;
-        let rtt = now.saturating_duration_since(p.send_time);
-        if self.lifetime_min_rtt.is_none_or(|m| rtt < m) {
-            self.lifetime_min_rtt = Some(rtt);
-        }
+        let held_back = self.held_back_until.is_some_and(|until| p.send_time <= until);
+        let rtt = (!held_back).then(|| now.saturating_duration_since(p.send_time));
+        self.lifetime_min_rtt = self.lifetime_min_rtt.into_iter().chain(rtt).min();
         if self.app_limited != 0 && self.delivered > self.app_limited {
             self.app_limited = 0;
         }
@@ -687,13 +693,14 @@ impl Pacing {
         self.extra_acked = self.extra_acked_filter.update(len, self.round_count, extra);
     }
 
-    fn update_min_rtt(&mut self, rtt: Duration, now: Instant) {
+    /// UpdateMinRTT, where `rtt` is RS.rtt, `None` for a batch that gives no sample.
+    fn update_min_rtt(&mut self, rtt: Option<Duration>, now: Instant) {
         self.min_rtt_expired = now.saturating_duration_since(self.min_rtt_stamp) > MIN_RTT_FILTER_LEN;
         if self.min_rtt_expired {
             self.probe_rtt_cwnd = self.bdp_multiple(self.bw, PROBE_RTT_CWND_GAIN);
         }
-        if self.min_rtt.is_none_or(|m| rtt < m) || self.min_rtt_expired {
-            self.min_rtt = Some(rtt);
+        if rtt.is_some_and(|rtt| self.min_rtt.is_none_or(|m| rtt < m) || self.min_rtt_expired) {
+            self.min_rtt = rtt;
             self.min_rtt_stamp = now;
         }
     }
@@ -1108,6 +1115,11 @@ impl Pacer {
         self.model.check_app_limited(nothing_to_send);
     }
 
+    /// The destination's service holds back requests until `until`: see [`crate::io::Destination::held_back_until`].
+    pub(super) fn set_held_back_until(&mut self, until: Option<Instant>) {
+        self.model.held_back_until = until;
+    }
+
     /// A batch of `bytes` handed to the destination now: what the model is told when it is acknowledged.
     pub(super) fn dispatched(&mut self, bytes: usize) -> Completion {
         Completion {
@@ -1196,7 +1208,9 @@ mod tests {
     /// A path, and the source feeding it: a bottleneck that carries `capacity` bytes a second, a round trip of `rtt`
     /// besides, and each acknowledgment seen up to `late` after it arrives (cycling through that span), as an egress
     /// thread that polls sees it. The source has a batch whenever asked, or offers `offered` bytes a second. A
-    /// destination with a `limit` asks to be sent less for each batch sent while more than that was out.
+    /// destination with a `limit` asks to be sent less for each batch sent while more than that was out. A service with
+    /// a `quota` takes the first `quota` bytes of each [`QUOTA_WINDOW`] at once and holds back every later one until
+    /// the next, and tells the model so if it `says_it_holds`.
     #[derive(Clone, Copy)]
     struct Path {
         capacity: f64,
@@ -1204,7 +1218,12 @@ mod tests {
         late: Duration,
         offered: Option<f64>,
         limit: Option<u64>,
+        quota: Option<u64>,
+        says_it_holds: bool,
     }
+
+    /// As long as a Kafka broker's default quota windows together, and longer than BBR.MinRTTFilterLen.
+    const QUOTA_WINDOW: Duration = Duration::from_secs(11);
 
     impl Path {
         fn new(capacity: f64, rtt: Duration) -> Path {
@@ -1214,6 +1233,8 @@ mod tests {
                 late: Duration::ZERO,
                 offered: None,
                 limit: None,
+                quota: None,
+                says_it_holds: false,
             }
         }
     }
@@ -1224,6 +1245,8 @@ mod tests {
         start: Instant,
         now: Instant,
         link_free: Instant,
+        /// When the quota's window began, and what of the quota it has taken.
+        window: (Instant, u64),
         /// (acknowledged at, completion, throttled), soonest last.
         out: Vec<(Instant, Completion, bool)>,
         source_next: Instant,
@@ -1243,6 +1266,7 @@ mod tests {
                 start,
                 now: start,
                 link_free: start,
+                window: (start, 0),
                 out: Vec::new(),
                 source_next: start,
                 sent: 0,
@@ -1289,6 +1313,7 @@ mod tests {
             let sent = self.p.dispatched(BATCH, self.now);
             let throttled = self.path.limit.is_some_and(|l| held + BATCH as u64 > l);
             self.link_free = self.link_free.max(self.now) + Duration::from_secs_f64(BATCH as f64 / self.path.capacity);
+            self.hold_back();
             let span = self.path.late.as_micros() as u64;
             let late = if span == 0 { 0 } else { (self.sent * 7919) % span };
             self.sent += 1;
@@ -1297,6 +1322,23 @@ mod tests {
             self.out.sort_by_key(|(at, ..)| std::cmp::Reverse(*at));
             if let Some(rate) = self.path.offered {
                 self.source_next = self.source_next.max(self.now) + Duration::from_secs_f64(BATCH as f64 / rate);
+            }
+        }
+
+        /// The service takes the batch that has just crossed the link once its quota has room for it.
+        fn hold_back(&mut self) {
+            let Some(quota) = self.path.quota else { return };
+            let (began, taken) = &mut self.window;
+            while self.link_free >= *began + QUOTA_WINDOW || *taken + BATCH as u64 > quota {
+                *began += QUOTA_WINDOW;
+                *taken = 0;
+            }
+            *taken += BATCH as u64;
+            if *began > self.link_free {
+                self.link_free = *began;
+                if self.path.says_it_holds {
+                    self.p.held_back_until = Some(*began);
+                }
             }
         }
 
@@ -1581,6 +1623,63 @@ mod tests {
         );
         let carried = s.throughput(90.0, 120.0) / GIB;
         assert!(carried > 0.09, "the link stays full: {carried:.3} GiB/s");
+    }
+
+    /// A service that takes four batches in 11 seconds and holds back the rest. Told of the holds, the model takes
+    /// no round trip from them and its window stays near where it began. Untold, it takes the holds for the path, and
+    /// the window grows with them. The quota sets the throughput either way.
+    #[test]
+    fn a_service_that_holds_back_requests_never_grows_the_window() {
+        let run = |says_it_holds| {
+            let path = Path {
+                quota: Some(4 * BATCH as u64),
+                says_it_holds,
+                ..Path::new(GIB, Duration::from_millis(20))
+            };
+            let mut s = Sim::new(BATCH, 4096 * MIB, path);
+            s.run_to(1200.0);
+            s
+        };
+        let (told, untold) = (run(true), run(false));
+        let batches = |s: &Sim| s.p.window() / BATCH as f64;
+        assert!(batches(&told) <= 2.0 * INITIAL_CWND, "told: {} batches", batches(&told));
+        assert!(batches(&untold) > 100.0, "untold: {} batches", batches(&untold));
+        assert!(told.states.contains(&State::ProbeRtt), "a hold never stops ProbeRTT");
+        let quota = 4.0 * BATCH as f64 / QUOTA_WINDOW.as_secs_f64();
+        for s in [&told, &untold] {
+            assert!(s.throughput(200.0, 1200.0) > 0.95 * quota, "the quota is used");
+        }
+    }
+
+    /// A batch sent while the service held back requests is acknowledged, and gives no round trip even once min_rtt has
+    /// expired. One sent after the hold does.
+    #[test]
+    fn a_batch_held_back_is_acknowledged_and_gives_no_round_trip() {
+        let (mut p, c, start) = one_batch_out();
+        let first = Duration::from_millis(10);
+        p.completed(c, false, start + first);
+        let sent = start + MIN_RTT_FILTER_LEN;
+        let held = p.dispatched(BATCH, sent);
+        p.held_back_until = Some(sent + Duration::from_secs(5));
+        let c = Completion {
+            bytes: BATCH,
+            sent: held,
+        };
+        p.completed(c, false, sent + Duration::from_secs(5));
+        assert_eq!(p.delivered, 2 * BATCH as u64, "delivered");
+        assert_eq!(p.min_rtt, Some(first), "with no round trip taken from it");
+        assert!(p.min_rtt_expired, "min_rtt expires on time all the same");
+        assert_eq!(p.state, State::ProbeRtt, "and is probed for");
+
+        let sent = sent + Duration::from_secs(6);
+        let after = p.dispatched(BATCH, sent);
+        let c = Completion {
+            bytes: BATCH,
+            sent: after,
+        };
+        let shorter = Duration::from_millis(5);
+        p.completed(c, false, sent + shorter);
+        assert_eq!(p.min_rtt, Some(shorter), "a batch sent after the hold is a sample");
     }
 
     /// A flow with one batch handed over at `now`, and what its answer tells the model.

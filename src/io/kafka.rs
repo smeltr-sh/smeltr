@@ -1246,7 +1246,7 @@ struct DeliveryTracker {
     about: tracing::Span,
 }
 
-/// Whether the producer reaches a broker, as its callbacks tell it.
+/// Whether the producer reaches a broker, and how long one holds it back, as its callbacks tell it.
 ///
 /// A connection error alone does not make a destination unreachable: one broker of several can be down while the rest
 /// take every record. So an error counts only while the latest statistics show no broker up, and the next statistics
@@ -1257,6 +1257,9 @@ struct Reach {
     error: Option<String>,
     /// Whether the latest statistics showed a broker up. `false` until the first arrive.
     up: bool,
+    /// The latest end of any quota delay that a broker reported. A report comes up to `STATS_INTERVAL` after the delay
+    /// began and does not say when that was, so the delay is counted from the report.
+    held_back_until: Option<Instant>,
 }
 
 impl Reach {
@@ -1279,6 +1282,17 @@ fn is_connection_error(error: &KafkaError) -> bool {
                 | RDKafkaErrorCode::Authentication
         )
     )
+}
+
+/// The longest quota delay a broker reported since the last snapshot, `None` if none did.
+fn longest_hold(stats: &Statistics) -> Option<Duration> {
+    let longest = stats
+        .brokers
+        .values()
+        .filter_map(|b| b.throttle.as_ref())
+        .map(|w| w.max)
+        .max()?;
+    (longest > 0).then(|| Duration::from_millis(longest.unsigned_abs()))
 }
 
 /// Whether a snapshot shows a broker this producer is connected to. The client's own internal and logical brokers
@@ -1327,6 +1341,9 @@ impl ClientContext for DeliveryTracker {
         if reach.up {
             reach.error = None;
         }
+        reach.held_back_until = reach
+            .held_back_until
+            .max(longest_hold(&stats).map(|hold| Instant::now() + hold));
     }
 
     /// Seen within seconds, where a record sent to an unreachable broker fails only once `message.timeout.ms` runs
@@ -2104,6 +2121,10 @@ impl Destination for KafkaDestination {
         self.producer.context().reach.lock().unreachable()
     }
 
+    fn held_back_until(&self) -> Option<Instant> {
+        self.producer.context().reach.lock().held_back_until
+    }
+
     /// What librdkafka holds of each record, queued and in its request, until it is delivered.
     fn sending_cost(&self) -> Option<crate::io::SendingCost> {
         let cost = self.cost;
@@ -2703,6 +2724,31 @@ mod tests {
             matches!(find("smeltr_destination_buffered_bytes"), Some(MetricValue::Gauge(v)) if v == 132.0),
             "the queue is a level, not a total"
         );
+    }
+
+    /// The longest delay is the one that says how long requests may still wait, whichever broker reported it. A window
+    /// with none reports 0, which is no hold.
+    #[test]
+    fn the_longest_quota_delay_of_any_broker_is_how_long_it_holds_back() {
+        let stats = |delays: &[i64]| Statistics {
+            brokers: (delays.iter().enumerate())
+                .map(|(i, &max)| {
+                    let throttle = Some(rdkafka::statistics::Window {
+                        max,
+                        ..Default::default()
+                    });
+                    let broker = rdkafka::statistics::Broker {
+                        throttle,
+                        ..Default::default()
+                    };
+                    (format!("b{i}"), broker)
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(longest_hold(&stats(&[30, 1200, 0])), Some(Duration::from_millis(1200)));
+        assert_eq!(longest_hold(&stats(&[0, 0])), None);
+        assert_eq!(longest_hold(&stats(&[])), None);
     }
 
     /// A single-broker mock cluster (`rdkafka::mocking`, no Docker needed) with `topic` already created, so a

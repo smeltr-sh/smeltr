@@ -180,12 +180,21 @@ throttle within the round trip that drew it, as TCP hears a loss. A
 destination that delivers a batch in order waits a throttle out itself, since
 its rows cannot go back behind those after them.
 
+A service can also hold requests back without refusing any, as a Kafka broker
+does to a producer over its quota. The destination tells egress when the
+hold ends, and a batch in flight during a hold gives the model no round trip.
+That wait is the quota's, not the path's: it does not shorten when the queue
+drains, so a window sized by it would grow to the destination's limit. The
+draft takes a round trip from every batch whose timing is unambiguous, so this
+departs from it. In every other way the model reads such a batch like any
+other.
+
 Every destination is handed each delivery unit by the transform thread that
 made it, once the destination is open and the budget has room for it. A
 hand-over never waits on the network: one that would, such as an Avro record
 whose schema is not yet registered, is left to the egress thread, which
 prepares it and hands it over. The egress thread answers for what was handed
-over: it polls the destination, gives the pacing model each round trip, gives
+over: it polls the destination, tells the pacing model of each answer, gives
 the memory back, reports to the reader, and hands over again what was not
 delivered.
 

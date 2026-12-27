@@ -665,6 +665,7 @@ fn run(queue: &Arc<Queue>, unopened: Option<Opener<dyn Destination>>, metrics: &
                 let nothing_to_send = again.is_empty() && !queue.denied.swap(false, Ordering::Relaxed);
                 if let Some(p) = ledger.pacer.as_mut() {
                     p.check_app_limited(nothing_to_send);
+                    p.set_held_back_until(destination.held_back_until());
                 }
                 for c in done {
                     let Some(mut owed) = ledger.owed.remove(&c.batch) else {

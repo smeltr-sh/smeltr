@@ -325,6 +325,7 @@ struct AsyncState {
     fail_next_poll: Option<String>,
     fail_next_deliver: Option<String>,
     connection_error: Option<String>,
+    held_back_until: Option<std::time::Instant>,
     /// The thread each batch was sent on, in order.
     threads: Vec<Option<String>>,
     /// Whether each batch is answered as it is sent ([`AsyncDestination::complete_on_send`]).
@@ -437,6 +438,11 @@ impl AsyncDestination {
         self.0.lock().connection_error = error.map(str::to_string);
     }
 
+    /// What `held_back_until` answers from now on, as a client whose service enforces a quota does.
+    pub fn hold_back_until(&self, until: std::time::Instant) {
+        self.0.lock().held_back_until = Some(until);
+    }
+
     /// Acknowledge every batch handed over and not yet acknowledged.
     pub fn acknowledge_all(&self) {
         let mut st = self.0.lock();
@@ -489,6 +495,10 @@ impl Destination for AsyncDestination {
 
     fn connection_error(&self) -> Option<String> {
         self.0.lock().connection_error.clone()
+    }
+
+    fn held_back_until(&self) -> Option<std::time::Instant> {
+        self.0.lock().held_back_until
     }
 }
 

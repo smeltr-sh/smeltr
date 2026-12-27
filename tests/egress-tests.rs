@@ -1430,28 +1430,27 @@ fn budget(registry: &Metrics, id: u32) -> Option<usize> {
     })
 }
 
-/// A paced queue starts at one batch and, while its source presses and the destination keeps up, grows its budget
-/// toward its share of the pool; it never passes that share.
-#[test]
-fn a_paced_queue_grows_from_one_batch_while_its_source_presses() {
+/// One batch of a pressed queue, and what its account may borrow above that.
+const PRESSED_BATCH: usize = 64 * 1024;
+const PRESSED_BORROWABLE: usize = 64 * 1024 * 1024;
+
+/// The most a paced queue's budget reaches in two seconds, handing `dest` batches from a source that always has more,
+/// over a link a few milliseconds away.
+fn most_budget_while_pressed(dest: &AsyncDestination) -> usize {
     let registry = Arc::new(Metrics::new());
-    let row = vec![b'x'; 64 * 1024];
-    let borrowable = 64 * 1024 * 1024;
-    let bank = MemoryBank::new(row.len() + borrowable);
-    let dest = AsyncDestination::new();
+    let row = vec![b'x'; PRESSED_BATCH];
+    let bank = MemoryBank::new(PRESSED_BATCH + PRESSED_BORROWABLE);
     let egress = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
         timeout(),
-        borrowable,
-        bank.open(row.len()),
+        PRESSED_BORROWABLE,
+        bank.open(PRESSED_BATCH),
         MetricsHandle::new(registry.clone(), "egress-0"),
     )
-    .paced(row.len());
+    .paced(PRESSED_BATCH);
     let mut h = Handle::of(&egress);
-
-    // A source that always has more, over a link a few milliseconds away.
     let mut link = Link::default();
     let started = std::time::Instant::now();
     let mut batch = 0;
@@ -1461,11 +1460,33 @@ fn a_paced_queue_grows_from_one_batch_while_its_source_presses() {
             batch += 1;
         }
         std::thread::sleep(Duration::from_millis(1));
-        link.answer(&dest);
+        link.answer(dest);
         most = most.max(budget(&registry, 0).unwrap_or(0));
     }
-    assert!(most >= 8 * row.len(), "the budget grew from one batch: {most}");
-    assert!(most <= row.len() + borrowable, "never past the share: {most}");
+    most
+}
+
+/// A paced queue starts at one batch and, while its source presses and the destination keeps up, grows its budget
+/// toward its share of the pool; it never passes that share.
+#[test]
+fn a_paced_queue_grows_from_one_batch_while_its_source_presses() {
+    let most = most_budget_while_pressed(&AsyncDestination::new());
+    assert!(most >= 8 * PRESSED_BATCH, "the budget grew from one batch: {most}");
+    assert!(
+        most <= PRESSED_BATCH + PRESSED_BORROWABLE,
+        "never past the share: {most}"
+    );
+}
+
+/// A destination that says it is held back gives the pacing model no round trip, so the model has no path to size the
+/// budget by. The same link reached without that grows the budget several times as far.
+#[test]
+fn a_destination_that_says_it_is_held_back_gives_the_pacing_model_no_round_trip() {
+    let held_back = AsyncDestination::new();
+    held_back.hold_back_until(std::time::Instant::now() + timeout());
+    let held_back = most_budget_while_pressed(&held_back);
+    let free = most_budget_while_pressed(&AsyncDestination::new());
+    assert!(3 * held_back < free, "held back: {held_back}, free: {free}");
 }
 
 /// Two paced queues on one pool smaller than either would hold alone. The first, alone, grows over most of it; once

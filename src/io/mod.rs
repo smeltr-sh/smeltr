@@ -1082,6 +1082,14 @@ pub trait Destination: Send + Sync {
     fn connection_error(&self) -> Option<String> {
         None
     }
+
+    /// When the service's last hold on this destination's requests ends, for a client that says so: a batch in flight
+    /// before then waited on the service's quota as well as the path. `None` if it never has, or for a kind whose
+    /// service answers a throttled request instead of holding it. Asked by the egress thread after each
+    /// `poll_completions`.
+    fn held_back_until(&self) -> Option<std::time::Instant> {
+        None
+    }
 }
 
 /// Why [`Destination::send`] did not hand a batch over.
