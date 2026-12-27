@@ -214,10 +214,6 @@
   </p>
   <ul>
     <li>
-      If the worker's CPU does not have room for one more busy core, or if compaction of a table
-      with a sort order takes too long, add cores.
-    </li>
-    <li>
       If other programs on the worker's host need some of its cores, set
       <code>worker.runtime.thread_limit</code> below the number of cores the worker has. Transform then
       has fewer threads, and compaction of a table with a sort order takes longer.
