@@ -54,7 +54,6 @@ use super::transform::{
     TablePartitioner, literal_of, murmur3_x86_32, partition_name, partition_path, partition_term, result_type,
 };
 use crate::core::column::DataType;
-use crate::heartbeat::TableKey;
 use crate::io::compact::longest_name;
 use crate::io::files::{
     Ask, CommitError, Committer, DataFile, FileConfig, FileDestination, Layout, ParquetFormat, Partition, Refused,
@@ -70,8 +69,11 @@ use crate::io::settings::{
 };
 use crate::io::sort::curve::Day;
 use crate::io::sort::{Asked, SortOrder, log_asked};
-use crate::io::table::{Listed, Maintain, Maintenance, NOT_CREATED, ROW_GROUPS, log_commented, not_evolved, sweep};
+use crate::io::table::{
+    Listed, Maintain, Maintenance, NOT_CREATED, ROW_GROUPS, TableKey, log_commented, not_evolved, sweep,
+};
 use crate::io::vended::{self, Credential};
+use crate::io::writers::{WriterId, Writers};
 use crate::io::{IoError, ListedColumns};
 use crate::memory_bank::{MemoryAccount, MemoryGrant};
 use crate::plan::config::OtherKeys;
@@ -931,6 +933,8 @@ struct IcebergCommitter {
     catalog: Catalog,
     /// The destination, as its author named it, for its lines.
     subject: String,
+    /// This worker's id in the table, which the name of each data file has when this worker maintains the table.
+    writer: WriterId,
     /// The table as last loaded or committed, and how files are written to it. Its uuid is the one the destination
     /// started on. A table of the same name with another uuid replaced the first table, and the files do not carry the
     /// new table's ids.
@@ -1004,6 +1008,8 @@ struct Hashed {
 struct IcebergMaintainer {
     catalog: Catalog,
     subject: String,
+    /// The writers of the files that this worker has read of the table.
+    writers: Writers,
     objects: Objects,
     config: IcebergDestinationConfig,
     /// The new files that compaction has read since it last checked the table's ranges.
@@ -1037,6 +1043,7 @@ impl Committer for IcebergCommitter {
             Some(Hashed { partitioned: false }) => String::new(),
             _ => partition.path.join("/"),
         };
+        let id = self.writer.data_name(self.config.changes.maintain_table, id);
         let file = format!("{id}.parquet");
         let key = if folder.is_empty() {
             self.fit.data_key(&file)
@@ -1087,14 +1094,16 @@ impl Maintain for IcebergMaintainer {
         if let Err(why) = self.expire(&mut fit) {
             tracing::warn!(name: "snapshots_not_expired", target: "destinations", destination = %self.subject, table = %self.config.table.name, error = %why, "the table's snapshots could not all be expired: the worker tries again in an hour");
         }
+        // Before the orphan files, because it reads which workers wrote the table's files.
+        if let Err(why) = self.compact(&mut fit, maintenance) {
+            tracing::warn!(name: "files_not_compacted", target: "destinations", destination = %self.subject, table = %self.config.table.name, error = %why, "the table's files could not all be compacted");
+        }
         if maintenance == Maintenance::Daily
+            && self.writers.caretaker()
             && gc_enabled(&fit.metadata)
             && let Err(why) = fit.sweep(SystemTime::now() - ORPHAN_AGE)
         {
             tracing::warn!(name: "orphan_files_left", target: "destinations", destination = %self.subject, table = %self.config.table.name, error = %why, "the table's orphan files could not all be removed: the worker tries again in a day");
-        }
-        if let Err(why) = self.compact(&mut fit, maintenance) {
-            tracing::warn!(name: "files_not_compacted", target: "destinations", destination = %self.subject, table = %self.config.table.name, error = %why, "the table's files could not all be compacted");
         }
     }
 }
@@ -1123,19 +1132,20 @@ impl IcebergCommitter {
         if parquet::codec(named, config.compression).is_none() {
             tracing::warn!(name: "codec_not_written", target: "destinations", destination = %d.name, table = %config.table.name, codec = named, "the table asks for a codec Smeltr does not write, so Smeltr uses the destination's codec");
         }
+        let key = TableKey {
+            destination: d.name.clone(),
+            place: fit.location.uri(""),
+        };
         let mut committer = IcebergCommitter {
             catalog,
             subject: d.name.clone(),
+            writer: WriterId::of(&key),
             fit,
             added: None,
             maintained: None,
             config: config.clone(),
         };
         if config.changes.maintain_table {
-            let key = TableKey {
-                destination: d.name.clone(),
-                place: committer.fit.location.uri(""),
-            };
             committer.maintained = Some(Listed::new(key, Box::new(committer.maintainer())));
         }
         Ok(committer)
@@ -1146,6 +1156,7 @@ impl IcebergCommitter {
         IcebergMaintainer {
             catalog: self.catalog.another(),
             subject: self.subject.clone(),
+            writers: Writers::seen_by(self.writer.clone()),
             objects: self.fit.objects.clone(),
             config: self.config.clone(),
             day: Day::default(),
@@ -2098,6 +2109,7 @@ mod tests {
     use crate::io::files::Partition;
     use crate::io::iceberg::manifest::Status;
     use crate::io::settings::{AccessKey, Compression};
+    use crate::io::writers::tests::{lowest_writer, named_by};
 
     /// What goes wrong with the fake catalog's next commit.
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2645,7 +2657,7 @@ mod tests {
     ) -> IcebergCommitter {
         let mut catalog = client(url);
         let (loaded, schema) = open(&mut catalog, "d", config, record).unwrap();
-        let committer = IcebergCommitter::new(
+        IcebergCommitter::new(
             catalog,
             &destination(config),
             config,
@@ -2658,10 +2670,7 @@ mod tests {
                 memory: crate::memory_bank::ample(),
             },
         )
-        .unwrap();
-        // As the leader answers once the worker lists the table.
-        crate::io::table::assign(crate::io::table::listed());
-        committer
+        .unwrap()
     }
 
     fn file(committer: &IcebergCommitter, values: &[(&str, &str)], rows: u64) -> DataFile {
@@ -2672,7 +2681,7 @@ mod tests {
             values: values.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect(),
         };
         DataFile {
-            path: committer.file_path(&partition, &objects::object_id()),
+            path: committer.file_path(&partition, &crate::io::writers::file_id()),
             partition,
             size_bytes: 100,
             record_count: rows,
@@ -2776,7 +2785,9 @@ mod tests {
     fn a_table_that_asks_for_object_storage_paths_has_its_files_behind_a_hash() {
         let fake = Arc::new(Mutex::new(Fake::default()));
         let url = serve(fake.clone());
-        let config = config(&url, &["host"]);
+        // This destination's files carry no writer's id, so their hashes are known.
+        let mut config = config(&url, &["host"]);
+        config.changes.maintain_table = false;
         let open = |properties: &[(&str, &str)]| {
             if let Some(table) = &mut fake.lock().table {
                 table.properties = (properties.iter().map(|(k, v)| (k.to_string(), v.to_string()))).collect();
@@ -2838,13 +2849,13 @@ mod tests {
             ]
         );
         assert_eq!(committer.fit.schema, *table.schema().unwrap());
-        assert_eq!(
-            committer.file_path(
-                &file(&committer, &[("host", "a"), ("ts_day", "2026-10-11")], 1).partition,
-                "f"
-            ),
-            "wh/t/data/host=a/ts_day=2026-10-11/f.parquet"
+        let partition = file(&committer, &[("host", "a"), ("ts_day", "2026-10-11")], 1).partition;
+        let path = committer.file_path(&partition, &crate::io::writers::file_id());
+        assert!(
+            path.starts_with("wh/t/data/host=a/ts_day=2026-10-11/") && path.ends_with(".parquet"),
+            "{path}"
         );
+        assert!(named_by(&committer.writer, &path));
     }
 
     #[test]
@@ -4416,17 +4427,20 @@ mod tests {
                     s.timestamp_ms -= 6 * 24 * 60 * 60 * 1000;
                 }
             }
-            crate::io::table::maintain_assigned(&crate::memory_bank::ample());
+            crate::io::table::maintain_due(&crate::memory_bank::ample());
             assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 2);
         }
     }
 
     #[test]
-    fn only_the_assigned_worker_s_maintenance_expires_old_snapshots_and_no_commit_does() {
+    fn every_worker_expires_old_snapshots_and_no_commit_does() {
         let fake = Arc::new(Mutex::new(Fake::default()));
         let url = serve(fake.clone());
         let record = st(&[("host", DataType::Str)]);
-        let mut committer = committer(&url, &config(&url, &[]), &record, &Arc::new(InMemory::new()));
+        let store = Arc::new(InMemory::new());
+        let open = || committer(&url, &config(&url, &[]), &record, &store);
+        let (mut committer, mut lowest) = (open(), open());
+        lowest.writer = lowest_writer();
         committer.commit(&[file(&committer, &[], 3)]).unwrap();
         committer.commit(&[file(&committer, &[], 4)]).unwrap();
         // Both are past the five days a table keeps by default.
@@ -4434,20 +4448,18 @@ mod tests {
             s.timestamp_ms -= 6 * 24 * 60 * 60 * 1000;
         }
         committer.reload().unwrap();
-        committer.commit(&[file(&committer, &[], 5)]).unwrap();
-        assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 3);
+        lowest.reload().unwrap();
+        lowest.commit(&[file(&lowest, &[], 5)]).unwrap();
+        let snapshots = || fake.lock().table.as_ref().unwrap().snapshots.len();
+        assert_eq!(snapshots(), 3);
 
-        crate::io::table::assign(Vec::new());
-        crate::io::table::maintain_assigned(&crate::memory_bank::ample());
-        assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 3);
-        crate::io::table::assign(crate::io::table::listed());
-        crate::io::table::maintain_assigned(&crate::memory_bank::ample());
-        assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 1);
+        (committer.maintainer()).maintain(Maintenance::Hourly, &crate::memory_bank::ample());
+        assert_eq!(snapshots(), 1);
     }
 
     #[test]
-    fn the_daily_chore_removes_orphan_files_unless_the_table_turns_gc_off() {
-        for gc_off in [false, true] {
+    fn the_caretaker_removes_orphan_files_daily_unless_the_table_turns_gc_off() {
+        for (gc_off, caretaker) in [(false, true), (true, true), (false, false)] {
             let fake = Arc::new(Mutex::new(Fake::default()));
             let url = serve(fake.clone());
             let record = st(&[("host", DataType::Str)]);
@@ -4455,7 +4467,12 @@ mod tests {
             // Every file the commit writes goes to a store that can say a file is old.
             let aged = Arc::new(crate::io::delta::fake_store::FakeStore::default());
             committer.fit.objects.store = aged.clone();
+            let writer = committer.writer.clone();
+            if !caretaker {
+                committer.writer = lowest_writer();
+            }
             committer.commit(&[file(&committer, &[], 3)]).unwrap();
+            committer.writer = writer;
             let orphan = committer.fit.data.key("orphan.parquet");
             committer.fit.put(&orphan, vec![0]).unwrap();
             aged.aged.lock().insert(orphan.clone(), 4);
@@ -4469,7 +4486,7 @@ mod tests {
                 .maintain(Maintenance::Daily, &crate::memory_bank::ample());
             let runtime = committer.fit.objects.runtime.clone();
             let left = runtime.block_on(aged.inner.head(&Path::from(orphan.as_str()))).is_ok();
-            assert_eq!(left, gc_off, "gc off: {gc_off}");
+            assert_eq!(left, gc_off || !caretaker, "gc off: {gc_off}, caretaker: {caretaker}");
         }
     }
 

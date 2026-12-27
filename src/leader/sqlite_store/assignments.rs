@@ -1,21 +1,21 @@
-//! Which worker each single-worker source and table is assigned to, and how far each source has read.
+//! Which worker each single-worker source is assigned to, and how far it has read.
 
 use rusqlite::OptionalExtension;
 
 use super::Store;
-use crate::heartbeat::{AssignmentKey, AssignmentKind, LedgerEntry, SourceKey};
+use crate::heartbeat::{LedgerEntry, SourceKey};
 use crate::io::Progress;
 use crate::leader::store::{AssignedSource, SourceAssignment, StoreError};
 
 impl Store {
     /// Which worker `key` is assigned to in `group`, and the cursor a source resumes from. `None` when no worker ever
     /// has.
-    pub(crate) fn assignment(&self, group: &str, key: &AssignmentKey) -> Result<Option<SourceAssignment>, StoreError> {
+    pub(crate) fn assignment(&self, group: &str, key: &SourceKey) -> Result<Option<SourceAssignment>, StoreError> {
         let conn = self.conn();
         let assignment = conn
             .query_row(
-                "SELECT worker, cursor FROM assignments WHERE grp = ?1 AND kind = ?2 AND name = ?3 AND place = ?4",
-                (group, key.kind.as_str(), &key.name, &key.place),
+                "SELECT worker, cursor FROM assignments WHERE grp = ?1 AND source = ?2 AND place = ?3",
+                (group, &key.source, &key.place),
                 |row| {
                     Ok(SourceAssignment {
                         worker: row.get(0)?,
@@ -29,14 +29,14 @@ impl Store {
 
     /// Gives `key` in `group` to `worker`, and returns the cursor the source resumes from. The source's progress is
     /// kept.
-    pub(crate) fn assign(&self, group: &str, key: &AssignmentKey, worker: &str) -> Result<Option<String>, StoreError> {
+    pub(crate) fn assign(&self, group: &str, key: &SourceKey, worker: &str) -> Result<Option<String>, StoreError> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let cursor = tx.query_row(
-            "INSERT INTO assignments (grp, kind, name, place, worker) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(grp, kind, name, place) DO UPDATE SET worker = excluded.worker
+            "INSERT INTO assignments (grp, source, place, worker) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(grp, source, place) DO UPDATE SET worker = excluded.worker
              RETURNING cursor",
-            (group, key.kind.as_str(), &key.name, &key.place, worker),
+            (group, &key.source, &key.place, worker),
             |row| row.get(0),
         )?;
         tx.commit()?;
@@ -60,7 +60,7 @@ impl Store {
         self.ledgers.write(group, key, &progress.removed, &progress.added)?;
         if let Some(cursor) = &progress.cursor {
             self.conn().execute(
-                "UPDATE assignments SET cursor = ?4 WHERE grp = ?1 AND kind = 'source' AND name = ?2 AND place = ?3",
+                "UPDATE assignments SET cursor = ?4 WHERE grp = ?1 AND source = ?2 AND place = ?3",
                 (group, &key.source, &key.place, cursor),
             )?;
         }
@@ -85,9 +85,8 @@ impl Store {
     pub fn assigned_sources(&self) -> Result<Vec<AssignedSource>, StoreError> {
         let sizes = self.ledgers.sizes()?;
         let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT grp, name, place, worker FROM assignments WHERE kind = 'source' ORDER BY grp, name, place",
-        )?;
+        let mut stmt =
+            conn.prepare("SELECT grp, source, place, worker FROM assignments ORDER BY grp, source, place")?;
         let rows = stmt
             .query_map([], |row| {
                 let name: (String, String, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
@@ -104,60 +103,33 @@ impl Store {
         Ok(rows)
     }
 
-    /// Every hold of either kind, by group.
-    pub(crate) fn assigned(&self) -> Result<Vec<(String, AssignmentKey)>, StoreError> {
+    /// The source of every assignment, by group.
+    pub(crate) fn assigned(&self) -> Result<Vec<(String, SourceKey)>, StoreError> {
         let conn = self.conn();
-        let mut stmt =
-            conn.prepare("SELECT grp, kind, name, place FROM assignments ORDER BY grp, kind, name, place")?;
+        let mut stmt = conn.prepare("SELECT grp, source, place FROM assignments ORDER BY grp, source, place")?;
         let rows = stmt
             .query_map([], |row| {
-                let kind = match row.get::<_, String>(1)?.as_str() {
-                    "source" => AssignmentKind::Source,
-                    "table" => AssignmentKind::Table,
-                    other => {
-                        let unknown = format!("an assignment of the unknown kind {other:?}").into();
-                        return Err(rusqlite::Error::FromSqlConversionFailure(
-                            1,
-                            rusqlite::types::Type::Text,
-                            unknown,
-                        ));
-                    }
+                let key = SourceKey {
+                    source: row.get(1)?,
+                    place: row.get(2)?,
                 };
-                Ok((
-                    row.get(0)?,
-                    AssignmentKey {
-                        kind,
-                        name: row.get(2)?,
-                        place: row.get(3)?,
-                    },
-                ))
+                Ok((row.get(0)?, key))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
 
-    /// Forgets `key` in `group`: its assignment, and a source's cursor and whole ledger. For a source no bundle reads
-    /// any more, or a table no worker writes; a source or table that comes back starts afresh. The ledger goes first,
-    /// so an error between the two leaves an assignment that reads everything again rather than a ledger nobody keeps.
-    pub(crate) fn forget(&self, group: &str, key: &AssignmentKey) -> Result<(), StoreError> {
-        let source = key.kind == AssignmentKind::Source;
-        if source {
-            let ledger = SourceKey {
-                source: key.name.clone(),
-                place: key.place.clone(),
-            };
-            self.ledgers.forget(group, &ledger)?;
-        }
+    /// Forgets `key` in `group`: its assignment, cursor and whole ledger. For a source no bundle reads any more; one
+    /// that comes back starts afresh. The ledger goes first, so an error between the two leaves an assignment that
+    /// reads everything again rather than a ledger nobody keeps.
+    pub(crate) fn forget(&self, group: &str, key: &SourceKey) -> Result<(), StoreError> {
+        self.ledgers.forget(group, key)?;
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        tx.execute(
-            "DELETE FROM assignments WHERE grp = ?1 AND kind = ?2 AND name = ?3 AND place = ?4",
-            (group, key.kind.as_str(), &key.name, &key.place),
-        )?;
-        if source {
+        for table in ["assignments", "source_ledger"] {
             tx.execute(
-                "DELETE FROM source_ledger WHERE grp = ?1 AND source = ?2 AND place = ?3",
-                (group, &key.name, &key.place),
+                &format!("DELETE FROM {table} WHERE grp = ?1 AND source = ?2 AND place = ?3"),
+                (group, &key.source, &key.place),
             )?;
         }
         tx.commit()?;
@@ -188,8 +160,8 @@ mod tests {
         };
 
         let first = Store::open(&db, &key).unwrap();
-        assert_eq!(first.assignment("g", &AssignmentKey::from(&source)).unwrap(), None);
-        first.assign("g", &AssignmentKey::from(&source), "w1").unwrap();
+        assert_eq!(first.assignment("g", &source).unwrap(), None);
+        first.assign("g", &source, "w1").unwrap();
         first
             .apply_source_progress(
                 "g",
@@ -213,13 +185,13 @@ mod tests {
             )
             .unwrap();
         // A new assigned worker keeps what the old one delivered.
-        let resumes_from = first.assign("g", &AssignmentKey::from(&source), "w2").unwrap();
+        let resumes_from = first.assign("g", &source, "w2").unwrap();
         assert_eq!(resumes_from.as_deref(), Some("c1"));
         drop(first);
 
         let again = Store::open(&db, &key).unwrap();
         assert_eq!(
-            again.assignment("g", &AssignmentKey::from(&source)).unwrap(),
+            again.assignment("g", &source).unwrap(),
             Some(SourceAssignment {
                 worker: "w2".to_string(),
                 cursor: Some("c1".to_string()),
@@ -232,7 +204,7 @@ mod tests {
             [entry("c", "v1")]
         );
         // Another group, another place: nothing of this one's.
-        assert_eq!(again.assignment("h", &AssignmentKey::from(&source)).unwrap(), None);
+        assert_eq!(again.assignment("h", &source).unwrap(), None);
         let moved = SourceKey {
             place: "bucket/other".to_string(),
             ..source.clone()
@@ -244,10 +216,10 @@ mod tests {
     #[test]
     fn an_assignment_that_is_not_committed_is_an_error() {
         let store = store();
-        let key = AssignmentKey::from(&SourceKey {
+        let key = SourceKey {
             source: "logs".to_string(),
             place: "bucket/prefix".to_string(),
-        });
+        };
         store.assign("g", &key, "w1").unwrap();
         // SQLite checks a deferred foreign key at the commit, not at the statement, so this row fails the commit.
         let refuse = "PRAGMA foreign_keys = ON;
@@ -282,13 +254,13 @@ mod tests {
             removed: Vec::new(),
         };
         for (group, key) in [("g", &here), ("g", &there), ("h", &here)] {
-            store.assign(group, &AssignmentKey::from(key), "w1").unwrap();
+            store.assign(group, key, "w1").unwrap();
             store.apply_source_progress(group, key, &progress).unwrap();
         }
 
-        store.forget("g", &AssignmentKey::from(&here)).unwrap();
+        store.forget("g", &here).unwrap();
 
-        assert_eq!(store.assignment("g", &AssignmentKey::from(&here)).unwrap(), None);
+        assert_eq!(store.assignment("g", &here).unwrap(), None);
         assert!(store.ledger_page("g", &here, None, 10).unwrap().is_empty());
         let left: Vec<_> = store
             .assigned_sources()
@@ -304,9 +276,9 @@ mod tests {
             ]
         );
 
-        store.assign("g", &AssignmentKey::from(&here), "w2").unwrap();
+        store.assign("g", &here, "w2").unwrap();
         assert_eq!(
-            store.assignment("g", &AssignmentKey::from(&here)).unwrap(),
+            store.assignment("g", &here).unwrap(),
             Some(SourceAssignment {
                 worker: "w2".to_string(),
                 cursor: None,
@@ -336,14 +308,14 @@ mod tests {
             removed: Vec::new(),
         };
         let (logs, moved, cursor) = (key("logs", "s3://b/new"), key("logs", "s3://b/old"), key("tables", "t"));
-        store.assign("g", &AssignmentKey::from(&logs), "w1").unwrap();
+        store.assign("g", &logs, "w1").unwrap();
         store.apply_source_progress("g", &logs, &items(&["a", "b"])).unwrap();
-        store.assign("g", &AssignmentKey::from(&moved), "w0").unwrap();
+        store.assign("g", &moved, "w0").unwrap();
         store
             .apply_source_progress("g", &moved, &items(&["a", "b", "c"]))
             .unwrap();
-        store.assign("g", &AssignmentKey::from(&cursor), "w2").unwrap();
-        store.assign("h", &AssignmentKey::from(&logs), "w3").unwrap();
+        store.assign("g", &cursor, "w2").unwrap();
+        store.assign("h", &logs, "w3").unwrap();
         store.apply_source_progress("h", &logs, &items(&["z"])).unwrap();
 
         let assigned = |group: &str, key: &SourceKey, worker: &str, ledger_entries: u64| AssignedSource {
@@ -388,7 +360,7 @@ mod tests {
             entry: "v".to_string(),
         };
         let rows = crate::leader::ledgers::ROWS_AT_ONCE + 5;
-        store.assign("g", &AssignmentKey::from(&key), "w1").unwrap();
+        store.assign("g", &key, "w1").unwrap();
         let first = Progress {
             cursor: Some("c0".to_string()),
             added: (0..rows).map(|i| entry(format!("old-{i}"))).collect(),
@@ -410,13 +382,7 @@ mod tests {
              BEGIN SELECT RAISE(ABORT, 'refused'); END;",
         );
         store.apply_source_progress("g", &key, &progress).unwrap_err();
-        let cursor = || {
-            store
-                .assignment("g", &AssignmentKey::from(&key))
-                .unwrap()
-                .unwrap()
-                .cursor
-        };
+        let cursor = || store.assignment("g", &key).unwrap().unwrap().cursor;
         assert_eq!(
             cursor().as_deref(),
             Some("c0"),

@@ -3826,7 +3826,7 @@ export function mintEnrollmentCode(
   return apiJson('/api/enrollment-codes', json('POST', request));
 }
 
-/** An enrollment code still outstanding: not spent out, not expired, not withdrawn. */
+/** An enrollment code that can still be used, or that brought in a worker the leader still has. */
 export interface EnrollmentCodeDto {
   id: string;
   groupId: string;
@@ -5586,11 +5586,14 @@ export interface HistoryResult {
   /** Present while a rollback holds the fleet behind `main`'s head. */
   held?: HeldDto;
   commits: CommitDto[];
+  /** What to send as `before` for the commits older than these, while there are any. */
+  nextBefore?: string;
 }
 
-/** `main`'s history, newest first, with what the fleet runs and any hold. */
-export function history(limit?: number): Promise<HistoryResult> {
-  return readJson(`/api/main/history${limit ? `?limit=${limit}` : ''}`);
+/** `main`'s history, newest first, with what the fleet runs and any hold. `before` is the `nextBefore` of the page
+ * before. */
+export function history(limit: number, before?: string): Promise<HistoryResult> {
+  return readJson(`/api/main/history?limit=${limit}${before ? `&before=${before}` : ''}`);
 }
 
 /** Deploy a commit already in `main`'s history. A rollback is this and

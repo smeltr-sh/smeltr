@@ -656,7 +656,6 @@ struct Seen {
     provider: bool,
     /// A file of a clustered table names no clustering provider.
     no_provider: bool,
-    cleaned: bool,
     orphans_removed: bool,
     /// The log's last version.
     latest: i64,
@@ -738,7 +737,6 @@ fn live_generated_tables_hold_every_row_once_in_a_consistent_log() {
                 "created clustered",
                 "file naming a clustering provider",
                 "file naming no clustering provider",
-                "log cleaned",
                 "orphans removed",
                 "comments given again",
                 "comments with evolve schema off",
@@ -783,9 +781,6 @@ fn live_generated_tables_hold_every_row_once_in_a_consistent_log() {
             }
             if seen.no_provider {
                 coverage.reach("file naming no clustering provider");
-            }
-            if seen.cleaned {
-                coverage.reach("log cleaned");
             }
             if !case.keep_nothing {
                 coverage.reach(match case.evolve_schema {
@@ -1223,7 +1218,6 @@ fn keep_nothing(s3: &str, root: &str, seen: &mut Seen, case: &Case) {
         assert_eq!(deleted, orphans, "the planted files maintenance deleted");
         seen.orphans_removed = true;
         let first = *versions.first().expect("a version");
-        seen.cleaned = first > 0;
         assert!(
             first == 0 || after.contains(&format!("{root}/_delta_log/{first:020}.checkpoint.parquet")),
             "the log starts at {first}, where it has no checkpoint"
@@ -1561,8 +1555,10 @@ fn verify(s3: &str, root: &str, case: &Case) -> Seen {
             let held = read[0].column_by_name(column).is_some();
             assert_eq!(held, !case.leaves_out_partitions(), "{path} has the column {column}");
         }
-        // The name of a file on a Hilbert curve gives its ranges, after its cluster and its place there.
-        let on_curve = path.rsplit('/').next().is_some_and(|name| name.split('-').count() == 3);
+        // The name of a file on a Hilbert curve gives its ranges, after its UUID and its place in its cluster. Its
+        // writer comes first when the destination maintains the table.
+        let parts = path.rsplit('/').next().map_or(0, |name| name.split('-').count());
+        let on_curve = parts == if case.maintain_table { 8 } else { 7 };
         if on_curve {
             assert!(case.order.len() > 1, "{path} is on a curve of {:?}", case.order);
             assert!(add["tags"]["smeltr.sortOrder"].is_null(), "{path}'s tags");

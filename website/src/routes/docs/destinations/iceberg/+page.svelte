@@ -207,15 +207,22 @@
   <h2 id="maintenance">Manage retention, cleanup and compaction</h2>
 
   <p>
-    Set <code>maintainTable</code> to <code>false</code> if another service maintains the table.
+    Turn off <code>maintainTable</code> if another tool maintains the table.
   </p>
   <p>
-    Otherwise, Smeltr assigns one worker in the group to maintain each table. The assigned worker
-    runs maintenance in the background while it has the table open:
+    Otherwise, every worker that writes to a table also maintains it, in the background while the
+    worker has the table open:
   </p>
   <ul>
-    <li>Every hour, it checks for old snapshots to expire and small files to compact.</li>
-    <li>Once a day, it also checks for orphan files to remove.</li>
+    <li>
+      Every hour, each worker checks for old snapshots to expire, and for small files to compact
+      among the files that it wrote.
+    </li>
+    <li>
+      Smeltr picks one of these workers to also compact the files that are at least a day old,
+      whichever worker or tool wrote them.
+    </li>
+    <li>Once a day, that same worker also checks for orphan files to remove.</li>
   </ul>
   <p>All workers can continue writing to the table.</p>
   <p>
@@ -271,15 +278,15 @@
   </p>
   <p>
     Each new file leaves out deleted rows. If the table uses row lineage, each row keeps its row ID
-    and last updated sequence number. If another writer changes those files during compaction, the
-    assigned worker leaves them for the next compaction. The replaced files stay in older snapshots.
-    Orphan removal deletes them after those snapshots expire.
+    and last updated sequence number. If another writer changes those files during compaction,
+    Smeltr leaves them for the next compaction. The replaced files stay in older snapshots. Orphan
+    removal deletes them after those snapshots expire.
   </p>
   <h3 id="deletes-during-merges">When another tool deletes or updates rows</h3>
   <p>
     If another tool often deletes or updates rows in a table that has a <a href="#sort-order"
       >sort order</a
-    >, the assigned worker may keep discarding its merges. To prevent this, do one or more of these:
+    >, Smeltr may keep discarding its merges. To prevent this, do one or more of these:
   </p>
   <ul>
     <li>
@@ -294,20 +301,20 @@
     </li>
     <li>
       <strong>Have that tool write a position delete file for each data file,</strong> if it can. A position
-      delete file that covers several data files makes the assigned worker discard every merge that is
-      running on the table, even in other partitions.
+      delete file that covers several data files makes Smeltr discard every merge that is running on the
+      table, even in other partitions.
     </li>
   </ul>
   <p>
     A merge reads a group of files and replaces them with new ones. If another tool deletes or
-    updates a row in any of those files before the merge finishes, the assigned worker discards the
-    whole merge. An equality delete file is the exception, and never causes this. The other tool's
-    change stays, and no rows are lost. A later check starts the merge again.
+    updates a row in any of those files before the merge finishes, Smeltr discards the whole merge.
+    An equality delete file is the exception, and never causes this. The other tool's change stays,
+    and no rows are lost. A later check starts the merge again.
   </p>
   <p>
-    If another tool changes the same files at shorter intervals than a large merge takes, the
-    assigned worker may discard every large merge. Queries then keep reading more files. Smeltr does
-    not log a discarded merge.
+    If another tool changes the same files at shorter intervals than a large merge takes, Smeltr may
+    discard every large merge. Queries then keep reading more files. Smeltr does not log a discarded
+    merge.
   </p>
   <p>
     A merge can also finish while the other tool is deleting rows from the same files. Check that
@@ -316,7 +323,7 @@
   <h3>When files are deleted</h3>
   <ul>
     <li>
-      <strong>Snapshot expiry.</strong> Every hour, the assigned worker checks the table’s
+      <strong>Snapshot expiry.</strong> Every hour, Smeltr checks the table’s
       <a href="https://iceberg.apache.org/spec/#snapshot-retention-policy">retention policy</a>. It
       expires all eligible snapshots together.
       <p>
@@ -329,15 +336,14 @@
         <li>Its branch has at least 10,000 newer snapshots.</li>
       </ul>
       <p>
-        The assigned worker always keeps the newest snapshots of each branch, as many as <code
+        Smeltr always keeps the newest snapshots of each branch, as many as <code
           >history.expire.min-snapshots-to-keep</code
-        > says. If it is not set, the assigned worker keeps the newest one.
+        > says. If it is not set, Smeltr keeps the newest one.
       </p>
     </li>
     <li>
       <strong>Orphan removal.</strong> Give each table its own data and metadata paths. Store no
-      other files there. Once a day, the assigned worker deletes any file there that meets both
-      conditions:
+      other files there. Once a day, Smeltr deletes any file there that meets both conditions:
       <ul>
         <li>The table does not reference it.</li>
         <li>It was last modified more than three days ago.</li>
@@ -439,10 +445,7 @@
     </li>
     <li>
       With two or more sort columns, keep <code>maintainTable</code> on, so that a query that filters
-      on any one of them can skip files. Smeltr's first compaction that reads at least 1,000 rows finds
-      how the values in the sort columns are spread. Files written after that keep rows with close values
-      in every sort column together, along a Hilbert curve. Until then, each file is sorted by the first
-      column, then by the next.
+      on any one of them can skip files.
     </li>
     <li>
       Do not sort a table by a column that partitions it without a transform. For example, do not
@@ -664,8 +667,8 @@
       >
     </dt>
     <dd>
-      You do not need to do anything. The run finished. The assigned worker maintains one table at a
-      time. The other tables it maintains waited for this run.
+      The run has finished, and you do not need to do anything. A worker maintains one table at a
+      time, so its other tables waited for this run.
     </dd>
   </dl>
   <h3 id="compaction-errors">Compaction errors</h3>
@@ -917,6 +920,14 @@
       for <a href="https://iceberg.apache.org/spec/#row-lineage">row lineage</a>.
     </li>
   </ul>
+  <p>
+    To see when Smeltr started a data file, decode the
+    <a href="https://www.rfc-editor.org/rfc/rfc9562#name-uuid-version-7">UUIDv7</a> in its name. In
+    <code>3f9a1c07-01a2b4e8-7940-7d42-a335-0e9f71bc2d48.parquet</code>, the UUIDv7 starts after the
+    first dash. Files that compaction wrote together have the same UUIDv7, so they show the same
+    time. The 8 characters before the first dash identify the worker that wrote the file. They are
+    left out when <code>maintainTable</code> is off, so the name then starts with the UUIDv7.
+  </p>
   <h3>When a commit fails</h3>
   <p>
     If another writer commits first, Smeltr waits a short random time, then commits again on the

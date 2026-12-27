@@ -3377,7 +3377,7 @@ fn a_new_egress_reports_its_rows_delivered_at_zero() {
         crate::harness::account(16_000_000),
         MetricsHandle::new(registry.clone(), "egress-3"),
     );
-    let read = registry.take_delta(&mut smeltr::metrics::Cursor::default());
+    let read = registry.snapshot();
     let delivered = read
         .iter()
         .find(|s| s.key.name == "smeltr_rows_delivered_total")

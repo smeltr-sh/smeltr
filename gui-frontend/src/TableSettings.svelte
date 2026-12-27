@@ -128,8 +128,7 @@
 </Field>
 <Field optional field="maintainTable" label="maintain table">
   {#snippet help()}
-    Turn this off if another tool maintains the table. Smeltr assigns one worker in the group to
-    maintain each table.
+    Turn this off if another tool maintains the table.
     {#if inS3Tables !== undefined}
       This setting is off by default for
       <a
@@ -139,14 +138,15 @@
         rel="noreferrer">Amazon S3 Tables, which manages its own maintenance</a
       >.
     {/if}
+    When it is on, Smeltr does this maintenance:
     <ul>
       <li>
         Iceberg: expires old snapshots every hour, according to the table's retention settings.
       </li>
-      <li>Delta: deletes old log entries every hour.</li>
+      <li>Delta: deletes old log entries after each checkpoint.</li>
       <li>
-        Both: compacts small files every hour, and removes files the table no longer uses once a
-        day.
+        Both: compacts small files every hour. Once a day, removes files that the table no longer
+        uses.
       </li>
     </ul>
   {/snippet}

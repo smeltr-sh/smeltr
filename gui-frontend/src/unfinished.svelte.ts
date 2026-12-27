@@ -41,7 +41,7 @@ export class UnfinishedRows {
   }
 
   /** `steps` without their unfinished rows and Call steps, and `restore`, which
-   * renumbers a preview error's row from the rows sent to the rows on screen. */
+   * renumbers a preview error's or warning's row from the rows sent to the rows on screen. */
   hold(steps: Step[]): { steps: Step[]; restore: <E extends PreviewError>(e: E) => E } {
     const kept = new Map<string, number[]>();
     const strip = (list: Step[]): Step[] =>

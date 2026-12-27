@@ -507,23 +507,20 @@ pub(crate) const STEPS: &[&str] = &[
     // offers a secret only where it can work. Additive: an older build stores a value without it, which reads as
     // unknown.
     "ALTER TABLE secret_versions ADD COLUMN format TEXT;",
-    // 23 -- assignments of every kind: a single-worker source to read, or a table to maintain (`assignments`). A
-    // source and a destination may share an id, so the key names the kind. The ledgers and their sizes stay in
-    // `ledgers.db`; the triggers that counted `source_ledger` go with that table. Breaking: an older build cannot read
-    // the assignments this step writes.
+    // 23 -- a source is assigned to a worker, and the names say so. The ledgers and their sizes stay in `ledgers.db`;
+    // the triggers that counted `source_ledger` go with that table. Breaking: an older build cannot read the renamed
+    // table.
     "CREATE TABLE assignments (
          grp    TEXT NOT NULL,
-         kind   TEXT NOT NULL CHECK (kind IN ('source', 'table')),
-         -- The source's id, or the destination's.
-         name   TEXT NOT NULL,
+         source TEXT NOT NULL,
          place  TEXT NOT NULL,
          worker TEXT NOT NULL,
-         -- NULL until a source names a position. A table never does.
+         -- NULL until the source names a position.
          cursor TEXT,
-         PRIMARY KEY (grp, kind, name, place)
+         PRIMARY KEY (grp, source, place)
      );
-     INSERT INTO assignments (grp, kind, name, place, worker, cursor)
-     SELECT grp, 'source', source, place, holder, cursor FROM source_holds;
+     INSERT INTO assignments (grp, source, place, worker, cursor)
+     SELECT grp, source, place, holder, cursor FROM source_holds;
      DROP TRIGGER source_ledger_added;
      DROP TRIGGER source_ledger_removed;
      DROP TABLE source_holds;",
@@ -2024,8 +2021,7 @@ mod tests {
         assert_eq!(sizes, [("empty".to_string(), 1), ("logs".to_string(), 1)]);
     }
 
-    /// The step to assignments of every kind is breaking, and keeps every source's assignment, its worker and its
-    /// cursor.
+    /// The step that renames holds to assignments is breaking, and keeps every assignment, its worker and its cursor.
     #[test]
     fn the_assignments_step_keeps_every_source_s_assignment() {
         assert!(!super::super::steps::is_additive(STEPS[22]));
@@ -2036,32 +2032,18 @@ mod tests {
         )
         .unwrap();
         super::super::steps::upgrade_sqlite(&mut conn, "leader.db", &STEPS[..23]).unwrap();
-        let assignments: Vec<(String, String, String, String, String, Option<String>)> = conn
-            .prepare("SELECT grp, kind, name, place, worker, cursor FROM assignments ORDER BY grp")
+        let assignments: Vec<(String, String, String, String, Option<String>)> = conn
+            .prepare("SELECT grp, source, place, worker, cursor FROM assignments ORDER BY grp")
             .unwrap()
             .query_map([], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                ))
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
             })
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        let assignment = |grp: &str, name: &str, place: &str, worker: &str, cursor: Option<&str>| {
+        let assignment = |grp: &str, source: &str, place: &str, worker: &str, cursor: Option<&str>| {
             let text = |t: &str| t.to_string();
-            (
-                text(grp),
-                text("source"),
-                text(name),
-                text(place),
-                text(worker),
-                cursor.map(text),
-            )
+            (text(grp), text(source), text(place), text(worker), cursor.map(text))
         };
         assert_eq!(
             assignments,
@@ -2089,7 +2071,7 @@ mod tests {
             .unwrap()
             .conn()
             .execute_batch(
-                "INSERT INTO assignments (grp, kind, name, place, worker) VALUES ('g', 'source', 'logs', 'p', 'w1');
+                "INSERT INTO assignments (grp, source, place, worker) VALUES ('g', 'logs', 'p', 'w1');
                  INSERT INTO source_ledger (grp, source, place, item, entry)
                  VALUES ('g', 'logs', 'p', 'a', 'v'), ('g', 'logs', 'p', 'b', 'v'), ('g', 'forgotten', 'p', 'c', 'v');",
             )

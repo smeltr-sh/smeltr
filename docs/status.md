@@ -36,7 +36,7 @@ document's systems.
 | area | status |
 |---|---|
 | Elasticsearch via the Bulk API, `create` and `index` actions (Runtime stages) | built, on the HTTP destination core (`io::http`) |
-| Elasticsearch data streams made from the pipelines that write them (Config plane) | built (`io::elastic_templates`) |
+| Elasticsearch data streams made from the pipelines that write them (Destinations) | built (`io::elastic_templates`) |
 | Splunk HEC: event or raw endpoint, indexer acknowledgement (Runtime stages) | built (`io::splunk`) |
 | Event Hubs (`eventHubs`), through its Kafka endpoint (Runtime stages, Config plane, Security) | built, as a Kafka destination signed in with a connection string, a service principal, the host's managed identity or, in an AKS pod, its workload identity. Not built: the managed identities of App Service, Container Apps and Functions, which Azure's instance metadata service does not serve; a live test of Entra sign-in, which the emulator lacks. Compression is none or gzip, which only the Premium and Dedicated tiers take; the emulator refuses gzip, so the live fuzzer checks it only as refused |
 | HTTP (`http`) (Runtime stages, Config plane, Secrets boundary) | built (`io::http_post`) |

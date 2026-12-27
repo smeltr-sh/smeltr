@@ -80,7 +80,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::heartbeat::{CaptureInvitation, HeartbeatRequest, SecretDelivery, SenderFields, ThreadHeartbeat};
+use crate::heartbeat::{
+    Assignment, CaptureInvitation, HeartbeatRequest, SecretDelivery, SenderFields, ThreadHeartbeat,
+};
 use envelope::Refusal;
 use registry::{Registry, WorkerFacts};
 use store::{Store, StoreError};
@@ -367,13 +369,12 @@ async fn record(
     Ok(())
 }
 
-/// Settles which single-worker sources and tables are assigned to this worker, and saves its progress for the sources.
+/// Settles which single-worker sources are assigned to this worker, and saves its progress for them.
 /// Refused when the progress may not have been saved, so the worker sends it again rather than count it as recorded.
-async fn settle_assignments(state: &AppState, req: &mut HeartbeatRequest) -> Result<assignments::Answered, Refused> {
+async fn settle_assignments(state: &AppState, req: &mut HeartbeatRequest) -> Result<Vec<Assignment>, Refused> {
     let registry = state.registry.clone();
     let (worker, group, stopping) = (req.worker_id.clone(), req.group_id.clone(), req.stopping);
     let runs = std::mem::take(&mut req.single_worker);
-    let tables = std::mem::take(&mut req.tables);
     let progress = std::mem::take(&mut req.progress);
     let clock = assignments::Clock::at(state.registry.up_for());
     let settled = run_store(state.store.clone(), move |store| {
@@ -381,7 +382,6 @@ async fn settle_assignments(state: &AppState, req: &mut HeartbeatRequest) -> Res
             worker: &worker,
             group: &group,
             runs,
-            tables,
             progress,
             stopping,
         };
@@ -391,7 +391,7 @@ async fn settle_assignments(state: &AppState, req: &mut HeartbeatRequest) -> Res
     settled.map_err(|e| {
         (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            format!("could not record which single-worker sources and tables are assigned to this worker: {e}"),
+            format!("could not record which single-worker sources are assigned to this worker: {e}"),
         )
     })
 }
@@ -412,9 +412,7 @@ async fn entitled_now(state: &AppState, group_id: &str) -> (Option<String>, Vec<
                 &entitled(&data_dir, &entitlements, &for_group),
                 // Unreadable, a beat entitles no certificate and the next one tries again.
                 &certificate_versions(&store).unwrap_or_else(|e| {
-                    if let Some(error) = relog(&CERTIFICATES_UNREADABLE, e) {
-                        tracing::warn!(name: "unreadable", target: "certificates", subject = %for_group, error, "the certificate versions could not be read, so this heartbeat is answered with none");
-                    }
+                    crate::retry_failed!(CERTIFICATES_UNREADABLE.lock().fail_due(e), name: "unreadable", target: "certificates", "the certificate versions could not be read, so this heartbeat is answered with none", subject = %for_group);
                     Default::default()
                 }),
             ),
@@ -442,9 +440,7 @@ async fn to_run(
     tokio::task::spawn_blocking(move || {
         let captures_for = captures.invitations_for(&worker_id, &group_id, |source| registry.assignments.worker(&group_id, source));
         let secrets = store.secrets_for_delivery(&entitled, &held).unwrap_or_else(|e| {
-            if let Some(error) = relog(&SECRETS_NOT_DELIVERED, e.to_string()) {
-                tracing::warn!(name: "not_delivered", target: "secrets", subject = %worker_id, group = %group_id, error, "the secrets a worker is entitled to could not be read, so this heartbeat delivers none");
-            }
+            crate::retry_failed!(SECRETS_NOT_DELIVERED.lock().fail_due(e.to_string()), name: "not_delivered", target: "secrets", "the secrets a worker is entitled to could not be read, so this heartbeat delivers none", subject = %worker_id, group = %group_id);
             Default::default()
         });
         (captures_for, secrets)
@@ -616,15 +612,15 @@ async fn prune_source_progress(state: &AppState) {
         .map(|assigned| {
             assigned
                 .into_iter()
-                .map(|(group, key)| format!("{group} {} {} at {}", key.kind.as_str(), key.name, key.place))
+                .map(|(group, key)| format!("{group} {} at {}", key.source, key.place))
                 .collect::<Vec<_>>()
         });
     match forgotten {
         Ok(forgotten) if forgotten.is_empty() => {}
         Ok(forgotten) => tracing::info!(
             name: "progress_forgotten", target: "heartbeats",
-            assignments = %forgotten.join(", "),
-            "the assignments of sources no deployed bundle reads, and of tables no worker writes, were forgotten"
+            sources = %forgotten.join(", "),
+            "the progress of sources no deployed bundle reads was forgotten"
         ),
         Err(e) => tracing::warn!(
             name: "progress_not_pruned", target: "heartbeats",
@@ -864,19 +860,10 @@ mod blocking_tests {
 
 // -- shared by the leader's modules -----------------------------------------
 
-/// A fault a request path meets on every request while it lasts, said once per change and on the interval
-/// (`logs::Relog`): what is due its log now, with the fault under way as `why`.
-fn relog(failing: &'static Mutex<crate::logs::Relog>, why: String) -> Option<String> {
-    failing.lock().fail_due(why).map(str::to_string)
-}
-
-const fn relogged() -> Mutex<crate::logs::Relog> {
-    Mutex::new(crate::logs::Relog::new())
-}
-
-static CERTIFICATES_UNREADABLE: Mutex<crate::logs::Relog> = relogged();
-static SECRETS_NOT_DELIVERED: Mutex<crate::logs::Relog> = relogged();
-static LEDGER_UNREADABLE: Mutex<crate::logs::Relog> = relogged();
+// Failures each request meets while they last.
+static CERTIFICATES_UNREADABLE: Mutex<crate::logs::Relog> = Mutex::new(crate::logs::Relog::new());
+static SECRETS_NOT_DELIVERED: Mutex<crate::logs::Relog> = Mutex::new(crate::logs::Relog::new());
+static LEDGER_UNREADABLE: Mutex<crate::logs::Relog> = Mutex::new(crate::logs::Relog::new());
 
 /// How recently a worker must have beaten to count as heartbeating: the window past which what it said stops
 /// counting as current.
@@ -1183,7 +1170,6 @@ mod secrets_delivery_tests {
     pub(super) fn beat(group: &str, held: Vec<(String, i64)>) -> HeartbeatRequest {
         HeartbeatRequest {
             single_worker: Vec::new(),
-            tables: Vec::new(),
             progress: Vec::new(),
             streams: None,
             streams_window: None,
@@ -1511,6 +1497,7 @@ mod authority_delivery_tests {
 #[cfg(test)]
 mod worker_lifecycle_tests {
     use axum::extract::{Path, State};
+    use axum::http::StatusCode;
 
     use super::secrets_delivery_tests::{answer, beat, state};
     use super::*;
@@ -1545,6 +1532,15 @@ mod worker_lifecycle_tests {
         assert_eq!(sent.action, DirectiveAction::Restart);
         assert_eq!(answer(&state, accepting(None)).await.directive, Some(sent.clone()));
         assert!(answer(&state, accepting(Some(&sent.id))).await.directive.is_none());
+    }
+
+    #[tokio::test]
+    async fn only_a_worker_that_exists_is_refused_for_being_offline() {
+        let state = state("lifecycle-unknown");
+        heard(&state);
+        let asked = |id: &str| restart_worker(State(state.clone()), None, Path(id.to_string()));
+        assert_eq!(asked("w1").await.unwrap_err().status, StatusCode::CONFLICT);
+        assert_eq!(asked("w9").await.unwrap_err().status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

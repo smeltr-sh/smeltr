@@ -441,7 +441,7 @@ test('a test run the leader refuses says why on the Tests page', async ({ admin,
 
 for (const [page, read, empty] of [
   ['#/build/tests', '**/api/areas/shared/tests?*', 'No tests locked yet'],
-  ['#/admin/enrollment', '**/api/enrollment-codes', 'No enrollment code is waiting'],
+  ['#/admin/enrollment', '**/api/enrollment-codes', 'There are no enrollment codes to show.'],
 ])
   test(`a list the leader refuses is not shown as empty on ${page}`, async ({ admin, leader }) => {
     await admin.route(read, (r) =>

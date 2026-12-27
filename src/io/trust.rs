@@ -9,9 +9,9 @@
 //!   A[the connector's authorities] --> R
 //! ```
 //!
-//! A receiver never takes these: whom it admits is its own authorities alone (`io::receiver`). What a connector
-//! presents, a client's certificate or a receiver's, is read here too ([`presented`]), so every connector says the
-//! same thing about a certificate or a key it cannot use.
+//! A receiver never takes these: it admits a sender by its own authorities or by the fingerprints it lists
+//! (`io::receiver`). What a connector presents, a client's certificate or a receiver's, is read here too
+//! ([`presented`]), so every connector says the same thing about a certificate or a key it cannot use.
 
 use std::sync::{Arc, OnceLock};
 

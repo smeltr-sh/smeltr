@@ -8,7 +8,7 @@ use smeltr::io::http::percent_encode;
 /// How long maintenance waits between runs while a fuzzer's writers commit.
 pub const MAINTAIN_EVERY: std::time::Duration = std::time::Duration::from_millis(200);
 
-/// Runs `maintenance` on every table a writer here has open, as the worker the leader gives them to does.
+/// Runs `maintenance` on every table a writer here has open.
 pub fn maintain(maintenance: smeltr::io::table::Maintenance) {
     maintain_in("", maintenance);
 }
@@ -16,11 +16,8 @@ pub fn maintain(maintenance: smeltr::io::table::Maintenance) {
 /// [`maintain`], on the tables whose location names `namespace` alone: tests that run beside this one have tables open
 /// too, and may count on nothing else changing them.
 pub fn maintain_in(namespace: &str, maintenance: smeltr::io::table::Maintenance) {
-    let mut tables = smeltr::io::table::listed();
-    tables.retain(|table| table.place.contains(namespace));
-    smeltr::io::table::assign(tables);
     let memory = smeltr::memory_bank::MemoryBank::new(1 << 30).open(0);
-    smeltr::io::table::maintain_now(maintenance, &memory);
+    smeltr::io::table::maintain_now(maintenance, namespace, &memory);
 }
 
 /// The address of a live Kafka broker, or `None` to skip this test.
