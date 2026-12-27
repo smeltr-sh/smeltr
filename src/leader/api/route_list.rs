@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Multipart, Path, Query, Request, State};
 use axum::handler::Handler;
-use axum::http::{HeaderMap, Method};
+use axum::http::{HeaderMap, Method, Uri};
 use axum::middleware::{Next, from_fn};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{MethodFilter, MethodRouter};
@@ -254,6 +254,8 @@ struct Operation {
     /// What a caller must know to use it, or empty.
     note: &'static str,
     shapes: fn(&mut Types) -> Shapes,
+    /// The names of the query parameters it takes.
+    takes: Vec<String>,
     /// The status of its answer when nothing is refused.
     success: u16,
     /// The causes that [`refusing!`] names.
@@ -270,6 +272,11 @@ impl Operation {
         if gated {
             causes.extend([
                 (400, "The request has both a key and a session. Send only one."),
+                (
+                    400,
+                    "The query has a parameter that the request does not take. `errors` names it and says which ones \
+                     the request takes.",
+                ),
                 (
                     401,
                     "The request has no key or session that the leader knows, or the session has ended. Send a valid \
@@ -321,6 +328,23 @@ impl Operation {
             refusals.entry(status).or_default().push(cause);
         }
         refusals
+    }
+
+    /// Refuses a query with a parameter that the operation does not take, so that a misspelled one is not silently
+    /// ignored.
+    fn only_takes(&self, uri: &Uri) -> Result<(), Refusal> {
+        let Query(sent) =
+            Query::<Vec<(String, String)>>::try_from_uri(uri).map_err(|e| Refusal::bad_request(e.body_text()))?;
+        let Some((unknown, _)) = sent.iter().find(|(name, _)| !self.takes.contains(name)) else {
+            return Ok(());
+        };
+        let takes = match self.takes.is_empty() {
+            true => "no query parameters".to_string(),
+            false => format!("`{}`", self.takes.join("`, `")),
+        };
+        Err(Refusal::bad_request(format!(
+            "this request does not take the query parameter `{unknown}`. It takes {takes}"
+        )))
     }
 
     /// Whether `status` is one it answers with on `path`.
@@ -405,12 +429,14 @@ impl<S: Clone + Send + Sync + 'static> Methods<S> {
     {
         let filter = MethodFilter::try_from(method.clone()).expect("axum routes this method");
         let refuses = handler.refuses();
+        let query = H::shapes(&mut Types::new()).query.unwrap_or_default();
         self.router = self.router.on(filter, handler);
         self.list.push(Operation {
             method,
             summary,
             note,
             shapes: H::shapes,
+            takes: fields(&query).keys().cloned().collect(),
             success: 200,
             refuses,
         });
@@ -433,13 +459,10 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
     }
 
     pub(crate) fn route(mut self, path: &'static str, methods: Methods<S>) -> Self {
-        let mut router = methods.router;
-        if cfg!(debug_assertions) {
-            let operations: Arc<[Operation]> = methods.list.clone().into();
-            router = router.route_layer(from_fn(move |request: Request, next: Next| {
-                checked(path, operations.clone(), request, next)
-            }));
-        }
+        let operations: Arc<[Operation]> = methods.list.clone().into();
+        let router = methods.router.route_layer(from_fn(move |request: Request, next: Next| {
+            checked(path, operations.clone(), request, next)
+        }));
         self.router = self.router.route(path, router);
         let listed = methods.list.into_iter();
         self.list.extend(listed.map(|operation| Listed { path, operation }));
@@ -453,22 +476,33 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
     }
 }
 
-/// The answer to `request`, or a 500 when the answer's status is not one that its operation lists. A test that gets
-/// such a status then fails. Only a build with debug assertions uses this.
+/// The answer to `request`, once its query is one that its operation takes. A public operation takes any query, because
+/// an identity provider or a health check may add parameters of its own.
+///
+/// With debug assertions, an answer whose status its operation does not list becomes a 500, which fails the test that
+/// gets it.
 async fn checked(path: &'static str, operations: Arc<[Operation]>, request: Request, next: Next) -> Response {
     let method = match request.method() {
         &Method::HEAD => Method::GET,
         method => method.clone(),
     };
+    let Some(operation) = operations.iter().find(|operation| operation.method == method) else {
+        return next.run(request).await;
+    };
+    if need(&method, path) != Need::Public
+        && let Err(refused) = operation.only_takes(request.uri())
+    {
+        return refused.into_response();
+    }
     let answer = next.run(request).await;
     let status = answer.status().as_u16();
-    match operations.iter().find(|operation| operation.method == method) {
-        Some(operation) if !operation.answers(path, status) => Refusal::internal(format!(
+    if cfg!(debug_assertions) && !operation.answers(path, status) {
+        return Refusal::internal(format!(
             "{method} {path} answered {status}, which its entry in the route list does not name"
         ))
-        .into_response(),
-        _ => answer,
+        .into_response();
     }
+    answer
 }
 
 /// `list` as routes of the AI agent's catalog, without the uploads, which it cannot send. The text is leaked: the
@@ -934,7 +968,7 @@ mod tests {
         // Every status that it lists says why, each cause in a paragraph of its own.
         let secret = &document["paths"]["/api/secrets"]["post"]["responses"];
         let causes = |status: &str| secret[status]["description"].as_str().unwrap().split("\n\n").count();
-        assert_eq!([causes("400"), causes("409"), causes("413")], [2, 2, 1], "{secret}");
+        assert_eq!([causes("400"), causes("409"), causes("413")], [3, 2, 1], "{secret}");
         // A save that conflicts says where, in a field of its own.
         let save = &document["paths"]["/api/areas/{area}/pipelines/{id}"]["put"]["responses"]["409"]["$ref"];
         let refusal = document

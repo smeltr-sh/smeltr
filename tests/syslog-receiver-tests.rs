@@ -268,15 +268,16 @@ fn tls_receiver(
     trusted: Option<&Authority>,
     max: usize,
 ) -> Box<dyn Source> {
-    admitting(at, authority, key, trusted, Senders::default(), allow_from, max)
+    let pem = trusted.map(|trusted| trusted.pem.clone());
+    admitting(at, authority, key, pem, Senders::default(), allow_from, max)
 }
 
-/// [`tls_receiver`], admitting `senders` by their certificates besides those `trusted` vouches for.
+/// [`tls_receiver`], admitting `senders` by their certificates besides those the PEM `trusted` vouches for.
 fn admitting(
     at: SocketAddr,
     authority: &Authority,
     key: rcgen::KeyPair,
-    trusted: Option<&Authority>,
+    trusted: Option<String>,
     senders: Senders,
     allow_from: &[&str],
     max: usize,
@@ -293,7 +294,7 @@ fn admitting(
     let tls = Tls {
         of: "source \"receiver\"".into(),
         certificate: Some("receiver".into()),
-        authorities: trusted.map(|trusted| trusted.pem.clone()),
+        authorities: trusted,
         trust_public: false,
         side: smeltr::io::trust::Side::Server,
         senders,
@@ -587,6 +588,33 @@ fn a_receiver_admits_a_sender_by_its_certificates_fingerprint() {
     assert!(read(at, &authority, &issued, &mut source));
 }
 
+/// A receiver admits a sender whose own certificate is pasted among its trusted authorities, whoever issued it, and,
+/// when it names hosts, only under one of them.
+#[test]
+fn a_receiver_admits_a_sender_by_its_pasted_certificate() {
+    let authority = Authority::new("syslog tests");
+    let own = self_signed("sender");
+    let strangers = Authority::new("syslog senders");
+    let issued = strangers.issue("sender", vec!["sender".to_string()]);
+    let misnamed = self_signed("stranger");
+    let at = free_loopback();
+    let pasted = [&own, &issued, &misnamed].map(|c| c.certificate.as_str()).join("\n");
+    let senders = Senders {
+        fingerprints: Vec::new(),
+        names: vec!["sender".into()],
+    };
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut source = admitting(at, &authority, key, Some(pasted), senders, &["127.0.0.1"], 1 << 16);
+
+    let unpasted = strangers.issue("sender", vec!["sender".to_string()]);
+    for certificate in [&misnamed, &unpasted] {
+        assert!(refused(at, &authority, Some(certificate)));
+    }
+    nothing_arrives(&mut source);
+    assert!(read(at, &authority, &own, &mut source));
+    assert!(read(at, &authority, &issued, &mut source));
+}
+
 /// A receiver that names hosts admits, of the senders its authorities vouch for, only one issued to a host it names:
 /// by the certificate's dNSName, or its common name where it has none, a `*` standing for one left-most label (RFC
 /// 5425, 5.2).
@@ -600,7 +628,15 @@ fn a_receiver_naming_hosts_admits_only_senders_issued_to_one() {
         names: vec!["*.example.com".into(), "Exact.Example.org".into()],
     };
     let key = rcgen::KeyPair::generate().unwrap();
-    let mut source = admitting(at, &authority, key, Some(&vouching), senders, &["127.0.0.1"], 1 << 16);
+    let mut source = admitting(
+        at,
+        &authority,
+        key,
+        Some(vouching.pem.clone()),
+        senders,
+        &["127.0.0.1"],
+        1 << 16,
+    );
 
     let unnamed = [
         vouching.issue("a.example.com", vec!["example.com".into(), "a.b.example.com".into()]),

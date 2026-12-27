@@ -40,8 +40,9 @@ Either kind of code ends with the root it names. A worker spends a code for a
 durable credential that is its identity, and the leader keeps only hashes.
 
 An enrollment code names the root to accept as well as the secret, so the two
-cannot be copied apart. It cannot be re-pointed either, which is why replacing
-that root withdraws every enrollment code naming it.
+cannot be copied apart. It cannot be re-pointed either, so once the leader stops
+signing under that root, a code naming it brings nobody in. An operator
+withdraws that code and mints another.
 
 ### The roots a worker trusts
 
@@ -375,9 +376,10 @@ it names:
   credential like any other.
 - **A certificate.** The receiver is served under a certificate, and the
   sender's certificate chains to one of the receiver's trusted authorities, or
-  is one the receiver names by fingerprint, whoever issued it (RFC 5425, 5.1).
-  When the receiver names hosts, it admits only those of them issued to one of
-  the named hosts (RFC 5425, 5.2).
+  is one the receiver names, whoever issued it: by fingerprint (RFC 5425, 5.1),
+  or pasted among the trusted authorities. A certificate outside its dates is
+  refused however it is trusted. When the receiver names hosts, it admits only
+  senders whose certificate is issued to one of them (RFC 5425, 5.2).
 
 A receiver that names no token, authority, fingerprint or network is refused at
 load. A sender it refuses by its certificate is refused in the handshake.
@@ -392,9 +394,8 @@ what the receiver may hold. A gzip body counts as it inflates, and is held to
 the receiver's request limit.
 
 **The health path needs no token**, and says only whether the receiver takes
-requests. A receiver that names trusted authorities admits no connection without
-a certificate that chains to them or is named by fingerprint, including the
-health path.
+requests. A receiver that names trusted authorities or fingerprints admits no
+connection without a certificate they trust, including on the health path.
 
 **The syslog protocol and a socket receiver's protocols carry no token.** These
 receivers admit a sender by the networks it connects from and by its

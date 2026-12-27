@@ -96,9 +96,11 @@
     <dt><strong>The sender cannot connect</strong></dt>
     <dd>
       Check that the port is open on every worker and that the sender's address reaches them. A
-      receiver with <code>trustedAuthorities</code> refuses a connection with no certificate that chains
-      to them. A receiver with a Source error on the Issues page takes no connections until you fix the
-      error.
+      receiver with <code>trustedAuthorities</code> or <code>senderFingerprints</code> refuses a
+      sender in the handshake if its certificate has expired, or if no authority there issued it and
+      you neither pasted it nor named its fingerprint. With <code>senderNames</code>, it also
+      refuses a sender whose certificate is issued to none of those names. A receiver with a Source
+      error on the Issues page takes no connections until you fix the error.
     </dd>
     <dt><strong>Every request is answered 401</strong></dt>
     <dd>
@@ -133,8 +135,8 @@
   <h2 id="senders">Authenticate senders</h2>
   <p>
     Whoever a receiver admits puts records into the worker group's pipelines, so a receiver needs
-    <code>tokens</code>, an <code>certificate</code> and <code>trustedAuthorities</code>, or both. A
-    receiver with neither is refused at load.
+    <code>tokens</code>, a <code>certificate</code> with <code>trustedAuthorities</code> or
+    <code>senderFingerprints</code>, or both. A receiver with neither is refused at load.
   </p>
   <ul>
     <li>
@@ -146,8 +148,10 @@
     <li>
       <strong>Client certificates:</strong> under a
       <a href="/docs/certificates#connectors">certificate</a>, the receiver serves TLS with it. With
-      <code>trustedAuthorities</code>, every connection must present a certificate that chains to
-      one of them, health checks included.
+      <code>trustedAuthorities</code>
+      or <code>senderFingerprints</code>, every connection, health checks included, must present a
+      certificate that one of the authorities issued, or one that you pasted into
+      <code>trustedAuthorities</code> or named by fingerprint.
     </li>
   </ul>
   <p>With both, a sender presents a certificate and a token.</p>
@@ -194,8 +198,8 @@
     <code>GET /health</code> on the receiver's port answers 200 while the receiver takes requests
     and 503 while it is full, blocked or stopping. It needs no token, and says only whether the
     receiver takes requests. Point a balancer's health check or a readiness probe at it, so a busy
-    worker gets no requests until it can take them. With <code>trustedAuthorities</code> it needs a client
-    certificate like any other request.
+    worker gets no requests until it can take them. With <code>trustedAuthorities</code> or
+    <code>senderFingerprints</code>, it needs a client certificate like any other request.
   </p>
 
   <h2 id="port">Open the listener port</h2>

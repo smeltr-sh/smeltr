@@ -347,6 +347,10 @@ fn connection(rng: &mut Rng, n: usize, framing: &Framing, max: usize, labels: &m
     }
 }
 
+/// The most bytes of datagrams a sender sends before the receiver has taken them. The system drops a datagram that finds
+/// the receiver's socket buffer full, and Linux's holds 212,992 bytes by default, counting what each datagram costs it.
+const SOCKET_BUFFER: usize = 64 * 1024;
+
 /// The kinds of datagram a sender sends.
 const DATAGRAMS: &[&str] = &[
     "a datagram",
@@ -428,7 +432,15 @@ fn every_framing_takes_each_frame_once_however_it_is_written() {
         });
         let mut source = open(&settings, &pki);
         let remote = settings.connect.ip().to_string();
-        let mut expected: Vec<Vec<u8>> = Vec::new();
+        let (mut expected, mut records): (Vec<Vec<u8>>, Vec<Vec<u8>>) = (Vec::new(), Vec::new());
+        // Nothing says when a receiver is done, so it is given `settle` once all that must arrive has.
+        let mut take = |expected: usize, records: &mut Vec<Vec<u8>>, settle: Duration| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            receiver::drain(&mut source, Duration::from_millis(20), settle, deadline, |batch| {
+                records.extend(receiver::read_back(batch, &remote)?);
+                Ok(records.len() >= expected)
+            })
+        };
         let mut labels: Vec<String> = Vec::new();
         let mut what = Vec::new();
         match settings.transport {
@@ -472,9 +484,15 @@ fn every_framing_takes_each_frame_once_however_it_is_written() {
                     SocketAddr::V6(_) => "[::1]:0".parse().unwrap(),
                 };
                 let sender = UdpSocket::bind(local).unwrap();
+                let mut unread = 0;
                 for n in 0..1 + rng.below(12) {
                     let mut label = String::new();
                     let (datagram, record) = datagram(&mut rng, n, max, &mut label);
+                    unread += datagram.len();
+                    if unread > SOCKET_BUFFER {
+                        take(expected.len(), &mut records, Duration::ZERO)?;
+                        unread = datagram.len();
+                    }
                     what.push(format!("datagram {n} of {} bytes", datagram.len()));
                     if allowed {
                         labels.push(label);
@@ -494,19 +512,7 @@ fn every_framing_takes_each_frame_once_however_it_is_written() {
             what.join("; ")
         );
 
-        // Nothing says when a receiver is done, so it is given a moment once all that must arrive has.
-        let mut records = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(20);
-        receiver::drain(
-            &mut source,
-            Duration::from_millis(20),
-            Duration::from_millis(200),
-            deadline,
-            |batch| {
-                records.extend(receiver::read_back(batch, &remote).map_err(|why| format!("{what}: {why}"))?);
-                Ok(records.len() >= expected.len())
-            },
-        )?;
+        take(expected.len(), &mut records, Duration::from_millis(200)).map_err(|why| format!("{what}: {why}"))?;
         if records != expected {
             let show = |records: &[Vec<u8>]| -> Vec<String> {
                 records

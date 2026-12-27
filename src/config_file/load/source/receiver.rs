@@ -252,8 +252,7 @@ fn check_socket_receiver(
     let vouches = check_listener(what, listener, tls, errors);
     if transport == Transport::Udp && tls.is_set() {
         errors.at("certificate").push(format!(
-            "{what} takes UDP, which it serves without TLS; take its certificate and trusted authorities off, or switch it to \
-             TCP to serve TLS"
+            "{what} takes UDP, which it serves without TLS; remove its TLS settings, or switch it to TCP to serve TLS"
         ));
     }
     let vouches = vouches && transport == Transport::Tcp;
@@ -316,11 +315,12 @@ fn check_listener(what: &str, listener: &ReceiverSettingsDto, tls: &ServedTlsDto
         }
     }
     let authorities = tls.trusted_authorities.as_deref().is_some_and(|a| !blank(a));
-    if !tls.sender_names.is_empty() && !authorities {
+    let vouches = authorities || !tls.sender_fingerprints.is_empty();
+    if !tls.sender_names.is_empty() && !vouches {
         errors.at("senderNames").push(format!(
-            "{what} names its senders' hosts and trusts no authority, so no certificate can match those names; paste \
-             the trusted authorities their certificates chain to"
+            "{what} names its senders' hosts and trusts no authority or fingerprint, so it would admit none of them; \
+             give the authorities that issued their certificates, or their certificates' fingerprints"
         ));
     }
-    authorities || !tls.sender_fingerprints.is_empty()
+    vouches
 }
