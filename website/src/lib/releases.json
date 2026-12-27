@@ -500,6 +500,10 @@
           {
             "text": "Anyone who can reach your leader can now read its docs without signing in. To read them from a script or an AI tool, call `GET /api/docs` and `GET /api/docs/page` on your leader. Before, both needed a signed-in account or an API key.",
             "prs": [1772]
+          },
+          {
+            "text": "Scripts can now read main's whole history with `GET /api/main/history`. For older commits, send `nextBefore` from the answer as `before`. Before, a script could read only the newest 500 commits.",
+            "prs": []
           }
         ]
       },

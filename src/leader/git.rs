@@ -608,7 +608,7 @@ fn tree_of(repo_path: &Path, commit: &str) -> Result<String, GitError> {
 
 /// Whether `commit` is reachable from `rev`. A commit with no ancestry in common is not, which is the same answer
 /// `merge-base --is-ancestor` gives by failing.
-fn is_ancestor(repo_path: &Path, commit: &str, rev: &str) -> Result<bool, GitError> {
+pub(crate) fn is_ancestor(repo_path: &Path, commit: &str, rev: &str) -> Result<bool, GitError> {
     let repo = open(repo_path)?;
     let commit = resolve(&repo, commit)?;
     let rev = resolve(&repo, rev)?;
@@ -1186,16 +1186,17 @@ pub(crate) fn forget_host(repo_path: &Path) -> Result<(), GitError> {
     Ok(())
 }
 
+/// The commit the ref `name` is at, or `None` when there is no such ref.
+fn tip_of(repo: &gix::Repository, name: &str) -> Option<gix::ObjectId> {
+    let tip = repo.find_reference(name).ok()?.into_fully_peeled_id().ok()?;
+    Some(tip.detach())
+}
+
 /// The commit `branch` points at. `None` when there is no such branch.
 pub fn branch_tip(repo_path: &Path, branch: &str) -> Option<String> {
     check_branch_name(branch).ok()?;
     let repo = open(repo_path).ok()?;
-    let id = repo
-        .find_reference(&format!("refs/heads/{branch}"))
-        .ok()?
-        .into_fully_peeled_id()
-        .ok()?;
-    Some(id.detach().to_string())
+    Some(tip_of(&repo, &format!("refs/heads/{branch}"))?.to_string())
 }
 
 /// `main`'s head: what a deploy moves the fleet to, and what a branch starts from. `None` when the repository has no
