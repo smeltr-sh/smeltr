@@ -24,7 +24,7 @@ use crate::leader::{accounts, blocking, sessions};
 use crate::leader::api;
 use crate::leader::api::gate::{AccessDto, Auth, store_unavailable_because};
 use crate::leader::api::key_accounts::KeyDto;
-use crate::leader::api::route_list::{Methods, Routes, refusing};
+use crate::leader::api::route_list::{CONFLICT, Methods, NOT_FOUND, Routes, refusing};
 
 pub(crate) fn routes() -> Routes<Auth> {
     Routes::new()
@@ -51,7 +51,7 @@ pub(crate) fn routes() -> Routes<Auth> {
                      provider is created at the first sign-in, so you cannot create one here.\n\n\
                      If the username is taken, the request is refused with 409.\n\n\
                      The status of the answer is 201.",
-                    refusing(&[409], create_account),
+                    refusing!(create_account, 409 => CONFLICT),
                 )
                 .succeeds(201),
         )
@@ -68,7 +68,7 @@ pub(crate) fn routes() -> Routes<Auth> {
                      signs in with a password. It is also refused with 409 if you send `roles` for \
                      an account with `authSource` set to `oidc`, because the groups at the OpenID \
                      provider decide its roles.",
-                    refusing(&[404, 409], patch_account),
+                    refusing!(patch_account, 404 => NOT_FOUND, 409 => CONFLICT),
                 )
                 .delete(
                     "Delete a disabled account",
@@ -77,7 +77,7 @@ pub(crate) fn routes() -> Routes<Auth> {
                      Disable the account first with `PATCH /api/accounts/{id}`. The request is \
                      refused with 409 for an enabled account, and always for the account with the \
                      username `admin`.",
-                    refusing(&[404, 409], delete_account),
+                    refusing!(delete_account, 404 => NOT_FOUND, 409 => CONFLICT),
                 ),
         )
         .route(
@@ -89,7 +89,7 @@ pub(crate) fn routes() -> Routes<Auth> {
                      The person chooses a new password at the next sign-in.\n\n\
                      Only an account with `authSource` set to `local` has a password. For any other \
                      account, the request is refused with 409.",
-                refusing(&[404, 409], reset_password),
+                refusing!(reset_password, 404 => NOT_FOUND, 409 => CONFLICT),
             ),
         )
         .route(
@@ -100,7 +100,7 @@ pub(crate) fn routes() -> Routes<Auth> {
                      that ended.\n\n\
                      An account with `authSource` set to `key` has no sessions. To stop one of its \
                      keys, send `DELETE /api/accounts/{id}/keys/{key}`.",
-                refusing(&[404], revoke_sessions),
+                refusing!(revoke_sessions, 404 => NOT_FOUND),
             ),
         )
         .route(
