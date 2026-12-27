@@ -71,7 +71,7 @@ document's systems.
 | Elasticsearch receiver (`elasticReceiver`), the Bulk API (Runtime stages, Config plane, Security) | built. Not built: `update` and `delete`, the single-document paths such as `/{index}/_doc`, and a `filter_path` that excludes a field or matches part of a name |
 | Single-worker sources: assignments and progress (Control plane, Runtime stages) | built (`worker::assigned`, `leader::assignments`) |
 | Decoding a source's text encoding, `auto` detection (Columnar data model) | built |
-| The record object, `RecordFields`, `SourceMeta` (Runtime stages, Compiler) | built. No source declares typed fields yet, and a Parquet destination refuses a typed record no pipeline ran on. The ack direction (per-source nack, non-Kafka commit shapes) is not built |
+| The record object, `RecordFields`, `SourceMeta` (Runtime stages, Compiler) | built |
 
 ### Runtime
 
@@ -166,9 +166,6 @@ deploy while the group has live workers would close it.
 **An enrollment code does not carry the leader's address.** The Workers page
 fills one in from where the browser reached the leader. A leader reached over
 a bastion offers an address its workers cannot use.
-
-**What normal is has no answer yet** (E3). The map's color channel and the
-catalog's volume entry both wait on it.
 
 ### Worker recovery
 
