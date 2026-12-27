@@ -91,6 +91,7 @@ const OPTIONS: &[&str] = &[
     "compression.gzip",
     "compressionLevel",
     "tls.trustedAuthorities",
+    "tls.trustedFingerprints",
     "tls.certificate",
     "inFlight",
     "maxRequestBytes",
@@ -305,6 +306,7 @@ fn draw(rng: &mut Rng, cov: &mut Reached, target: Target) -> Draw {
                 ClientTls::Trusts
             },
         );
+        destination::draw_fingerprint(rng, cov, &mut d);
     }
 
     draw_limits(rng, cov, target, &mut d);
@@ -528,9 +530,7 @@ fn bundle(draw: &Draw) -> Value {
         "pipelines": [{"id": "p", "name": "p", "steps": []}],
         "routes": [{"id": "r", "source": "s", "pipeline": "p", "deliver": [{"to": ["hec"]}]}],
     });
-    if let Some(authorities) = b["destinations"][0].get_mut("trustedAuthorities") {
-        *authorities = json!(pki().authority.pem);
-    }
+    destination::put_trust(&mut b["destinations"][0], pki());
     b
 }
 

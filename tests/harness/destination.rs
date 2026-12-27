@@ -650,6 +650,30 @@ pub fn set_tls(d: &mut serde_json::Map<String, serde_json::Value>, tls: ClientTl
     }
 }
 
+/// Stands for the fingerprint of the service's certificate, as [`AUTHORITIES`] stands for the authority.
+const FINGERPRINT: &str = "@fingerprint";
+
+/// Half the time, has `d` trust the service by its certificate's fingerprint in place of the authority [`set_tls`]
+/// gave it.
+pub fn draw_fingerprint(rng: &mut Rng, cov: &mut Reached, d: &mut serde_json::Map<String, serde_json::Value>) {
+    if rng.chance(2) && d.remove("trustedAuthorities").is_some() {
+        cov.reach("tls.trustedFingerprints");
+        d.insert("trustedFingerprints".into(), serde_json::json!([FINGERPRINT]));
+    }
+}
+
+/// Puts what `pki` minted in `d` where [`set_tls`] and [`draw_fingerprint`] left what stands for it.
+pub fn put_trust(d: &mut serde_json::Value, pki: &Pki) {
+    use smeltr::io::peers::{Fingerprint, Hash};
+    if let Some(authorities) = d.get_mut("trustedAuthorities") {
+        *authorities = serde_json::json!(pki.authority.pem);
+    }
+    if let Some(fingerprints) = d.get_mut("trustedFingerprints") {
+        let served = &certs::certificates(&pki.served.certificate)[0];
+        *fingerprints = serde_json::json!([Fingerprint::of(Hash::Sha256, served).to_string()]);
+    }
+}
+
 /// What a destination answered of one batch: the rows it refused, each carrying its row as egress gives it one, and
 /// what it did not deliver, with why.
 pub struct Answer {

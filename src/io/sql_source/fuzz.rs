@@ -979,7 +979,13 @@ fn source_options(o: &mut Options<'_>) -> serde_json::Value {
             .unwrap()
             .pem()
     };
-    let optional: [(&str, &[serde_json::Value], &[serde_json::Value]); 8] = [
+    // MySQL's client library checks a server by its authorities alone, so any fingerprint is refused there.
+    let fingerprint = json!([format!("sha-256{}", ":AB".repeat(32))]);
+    let (named, misnamed) = match kind {
+        "mysql" => (vec![], vec![fingerprint]),
+        _ => (vec![fingerprint], vec![json!(["AB:CD"]), json!([3])]),
+    };
+    let optional: [(&str, &[serde_json::Value], &[serde_json::Value]); 9] = [
         (
             "port",
             &[json!(5432), json!(1), json!(65535)],
@@ -993,6 +999,7 @@ fn source_options(o: &mut Options<'_>) -> serde_json::Value {
         ("tls", &[json!("require"), json!("disable")], &[json!("prefer")]),
         ("certificate", &[json!("pg-client")], &[json!(""), json!(" ")]),
         ("trustedAuthorities", &[json!(pem)], &[json!("nope"), json!("")]),
+        ("trustedFingerprints", &named, &misnamed),
         ("trustPublic", &[json!(true)], &[json!("yes")]),
         ("pollIntervalSecs", &[json!(1), json!(60)], &[json!(0), json!(u64::MAX)]),
         (
@@ -1013,14 +1020,20 @@ fn source_options(o: &mut Options<'_>) -> serde_json::Value {
     // TLS settings are for an encrypted connection; a sound draw turns encryption on for them. Whether public roots
     // are trusted says nothing on its own, so a sound draw gives it an authority to stand beside.
     if !o.breaking
-        && ["certificate", "trustedAuthorities", "trustPublic"]
-            .iter()
-            .any(|k| source.get(k).is_some())
+        && [
+            "certificate",
+            "trustedAuthorities",
+            "trustedFingerprints",
+            "trustPublic",
+        ]
+        .iter()
+        .any(|k| source.get(k).is_some())
     {
         source["tls"] = json!("require");
         if source.get("trustPublic").is_some()
             && source.get("certificate").is_none()
             && source.get("trustedAuthorities").is_none()
+            && source.get("trustedFingerprints").is_none()
         {
             source["trustedAuthorities"] = json!(pem);
         }
@@ -1045,6 +1058,8 @@ fn any_sql_source_a_file_declares_loads_or_is_refused() {
         "config tls",
         "config certificate",
         "config trustedAuthorities",
+        "config trustedFingerprints",
+        "refused fingerprint in mysql",
         "config trustPublic",
         "config pollIntervalSecs",
         "config batch",
@@ -1060,8 +1075,10 @@ fn any_sql_source_a_file_declares_loads_or_is_refused() {
             coverage: &mut coverage,
         };
         let source = source_options(&mut options);
+        let unchecked = source["type"] == "mysql" && source.get("trustedFingerprints").is_some();
         let json = serde_json::json!({"version": 1, "sources": [source]}).to_string();
         match crate::config_file::load_str(&json) {
+            Ok(_) if unchecked => return Err(format!("{json} loads, with a fingerprint MySQL cannot check")),
             Ok(system) => {
                 coverage.reach("loads");
                 system
@@ -1069,7 +1086,12 @@ fn any_sql_source_a_file_declares_loads_or_is_refused() {
                     .map_err(|e| format!("{json} loads and does not compile: {e:?}"))?;
             }
             Err(e) if !breaking => return Err(format!("{json} is sound and is refused: {e:?}")),
-            Err(_) => coverage.reach("refused"),
+            Err(_) => {
+                coverage.reach("refused");
+                if unchecked {
+                    coverage.reach("refused fingerprint in mysql");
+                }
+            }
         }
         Ok(())
     });

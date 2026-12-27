@@ -277,7 +277,7 @@ impl Transport for Takes {
 }
 
 /// Every setting of an OTLP destination, as a bundle names it.
-const SETTINGS: [&str; 13] = [
+const SETTINGS: [&str; 14] = [
     "url",
     "zoneUrls",
     "signal",
@@ -287,6 +287,7 @@ const SETTINGS: [&str; 13] = [
     "credentials",
     "certificate",
     "trustedAuthorities",
+    "trustedFingerprints",
     "trustPublic",
     "inFlight",
     "maxRequestBytes",
