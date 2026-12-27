@@ -284,8 +284,8 @@ impl Operation {
                 ),
                 (
                     403,
-                    "The account needs a role with more access, the key was revoked or has expired, or the key's \
-                     account is disabled. `errors` says why.",
+                    "The account needs a role with more access, or must change its password first. With a key, the key was \
+                     revoked or has expired, or its account is disabled. `errors` says why.",
                 ),
             ]);
         }
