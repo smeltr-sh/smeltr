@@ -136,6 +136,24 @@ pub enum Value<'a> {
     Bytes(&'a [u8]),
 }
 
+impl Value<'_> {
+    /// The name of the value's type, as the language spells it.
+    pub(crate) fn type_name(&self) -> &'static str {
+        match self {
+            Value::Null => "null",
+            Value::Bool(_) => "bool",
+            Value::I64(_) => "i64",
+            Value::F64(_) => "f64",
+            Value::Str(_) => "str",
+            Value::Array(_) => "array",
+            Value::Object(_) => "object",
+            Value::DateTime(_) => "datetime",
+            Value::Duration(_) => "duration",
+            Value::Bytes(_) => "bytes",
+        }
+    }
+}
+
 /// An array's elements, each as its own encoded value.
 #[derive(Clone, Copy, Debug)]
 pub struct Items<'a> {
