@@ -7,7 +7,7 @@
   button undoes it. The map has its own group filter, defaulting to all groups: unrelated to the
   scope chip in the nav, which stays the authoring surface's -- "a group is a filter on that view
   rather than a mode that hides the rest" (`docs/user-stories.md` G2). A group that does not
-  compile shows its problems where its band would be; the groups that do still draw.
+  load shows its problems where its band would be; the groups that do still draw.
 
   Geometry, search, lines and the path are `map.ts`'s, pure and tested there; this wires them to
   a fetch, a search box, the group filter and a click.

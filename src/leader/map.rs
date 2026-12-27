@@ -6,9 +6,9 @@
 //! two groups is therefore two nodes, one per group, each marked that it came from `shared/`, never deduplicated
 //! into a band of its own: the map draws the COMPILED topology, and a shared source running in two groups is two
 //! running things (design doc "One fleet, many groups" -- "a group is a filter on that view rather than a mode that
-//! hides the rest"). Each group draws what its workers would run (`LoadedSystem::compile_runnable`): a pipeline no route
-//! names is left out, and a source with an error is drawn without its routes. A group whose workers would refuse the
-//! whole configuration reports its problems in `group_errors` instead of a graph. "Every group" is every group the
+//! hides the rest"). Each group draws what its workers would run (`LoadedSystem::compile_runnable`): a pipeline no
+//! route names is left out, and a source with an error is drawn without its routes. A group whose workers would refuse
+//! the whole configuration reports its problems in `group_errors` instead of a graph. "Every group" is every group the
 //! caller holds viewer in ([`visible_groups`]): a group they do not hold is not drawn, nor read.
 //!
 //! A call is never a node or an edge here -- `expand_calls` (`config_file::load`) has already spliced it away before
@@ -111,7 +111,7 @@ impl System {
     }
 
     /// The system behind a destination of `kind`, or `None` where its settings do not load.
-    fn of_destination(kind: &crate::io::settings::DestinationKind) -> Option<System> {
+    pub fn of_destination(kind: &crate::io::settings::DestinationKind) -> Option<System> {
         use crate::io::settings::DestinationKind;
         Some(match kind {
             DestinationKind::Kafka(k) => match k.service {
@@ -257,7 +257,7 @@ pub struct GroupError {
 }
 
 /// The fleet's map. Its envelope is not `ok` only for a problem that stopped every group from being read at all --
-/// the repository, the branch, or `shared/` itself; one group failing to compile does not clear `nodes`, it is
+/// the repository, the branch, or `shared/` itself; one group failing to load does not clear `nodes`, it is
 /// reported in `group_errors` while every other group still draws (module doc).
 #[derive(Debug, Default, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -268,7 +268,7 @@ pub struct Map {
     pub unmatched: Vec<UnmatchedEdge>,
     pub exceptions: Vec<ExceptionEdge>,
     pub poison: Vec<PoisonEdge>,
-    /// One entry per group that did not compile. Empty when every group the branch holds drew.
+    /// One entry per group that did not load. Empty when every group the branch holds drew.
     pub group_errors: Vec<GroupError>,
     /// The commit this was compiled from. `measurements::Measurements::commit` moving away from it is what says the
     /// topology has changed since.
@@ -996,15 +996,21 @@ mod tests {
 
     /// Settings that do not load say no system, and the config still says the type.
     #[test]
-    fn a_source_whose_settings_do_not_load_is_drawn_by_its_type() {
+    fn a_source_or_destination_whose_settings_do_not_load_is_drawn_by_its_type() {
         let receiver = serde_json::json!({ "id": "hook", "type": "httpReceiver", "framing": "lines", "port": 0,
             "tokens": { "t": "TOKEN" } });
-        let file = config(vec![serde_json::from_value(receiver).unwrap()], vec![], vec![], vec![]);
+        let kafka = serde_json::json!({ "id": "out", "type": "kafka", "brokers": "", "defaultTopic": "t" });
+        let file = config(
+            vec![serde_json::from_value(receiver).unwrap()],
+            vec![serde_json::from_value(kafka).unwrap()],
+            vec![],
+            vec![],
+        );
         let map = build_fleet(vec![group_bundle("ingest-1", file)]);
 
         assert_eq!(map.group_errors, vec![]);
-        assert_eq!(map.nodes[0].system, None);
-        assert_eq!(map.nodes[0].config_type.as_deref(), Some("httpReceiver"));
+        let drawn: Vec<_> = map.nodes.iter().map(|n| (n.system, n.config_type.as_deref())).collect();
+        assert_eq!(drawn, [(None, Some("httpReceiver")), (None, Some("kafka"))]);
     }
 
     /// A callee spliced into its caller is not on the map at all: not as a node, and not as any edge naming it --
