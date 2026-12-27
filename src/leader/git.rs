@@ -34,7 +34,7 @@ pub(crate) use packs::*;
 
 /// A git operation that did not do what it was asked. `kind` says whether it failed or the repository's state
 /// refused it, which is what a route answers it at (`envelope::Refusal`).
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct GitError {
     pub(crate) kind: ErrorKind,
     pub(crate) message: String,
@@ -58,6 +58,10 @@ impl GitError {
 
     pub(crate) fn invalid(message: impl Into<String>) -> Self {
         GitError::of(ErrorKind::Invalid, message)
+    }
+
+    pub(crate) fn remote(message: impl Into<String>) -> Self {
+        GitError::of(ErrorKind::Remote, message)
     }
 
     pub(crate) fn of(kind: ErrorKind, message: impl Into<String>) -> Self {
@@ -114,6 +118,11 @@ fn resolve(repo: &gix::Repository, rev: &str) -> Result<gix::ObjectId, GitError>
     repo.rev_parse_single(rev)
         .map(|id| id.detach())
         .map_err(|e| GitError::not_found(format!("{rev:?} not found: {e}")))
+}
+
+/// The commit a rev names. A tree is not one.
+fn commit_at(repo: &gix::Repository, rev: &str) -> Result<gix::ObjectId, GitError> {
+    resolve(repo, &format!("{rev}^{{commit}}"))
 }
 
 /// The tree a rev holds. Readers are handed both kinds: a commit for what a branch is at, and a bare tree for a

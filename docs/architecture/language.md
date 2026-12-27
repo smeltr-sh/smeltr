@@ -178,7 +178,7 @@ and the record carries an exception.
   f64       a finite decimal, trimmed        widen   keep    ·       ·         ·         ·      ·
   str       keep, untrimmed                  render  render  render  render    render    base64 JSON text
   datetime  a time, recognized or by format  epoch   epoch   ·       keep      ·         ·      ·
-  duration  a duration, recognized           micros  micros  ·       ·         keep      ·      ·
+  duration  micros                           micros  micros  ·       ·         keep      ·      ·
   bytes     base64, untrimmed                ·       ·       ·       ·         ·         keep   ·
   array<T>  one                              one     one     one     one       one       one    an array: each element to T; an object: one
   struct    its `#text`                      ·       ·       ·       ·         ·         ·      each declared leaf; the rest kept if open, else dropped

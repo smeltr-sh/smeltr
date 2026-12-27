@@ -40,6 +40,9 @@ pub(crate) fn routes() -> Routes<AppState> {
                         409 => "The leader's authority has expired. If the leader serves the certificate `leader`, \
                             replace the authority with `POST /api/settings/tls/rotation`. If it serves another, \
                             choose a certificate from a valid authority with `PUT /api/settings/tls`.",
+                        409 => "The leader cannot serve the certificate that you chose, and workers cannot verify the \
+                            one it serves instead. `unserved` in `GET /api/settings/tls` says why. Fix the cause and \
+                            choose the certificate again with `PUT /api/settings/tls`, or choose another one.",
                     },
                 ),
         )
@@ -159,7 +162,7 @@ async fn mint(
         Err(e) => return Err(Refusal::internal(e)),
     }
 
-    let (authority, authority_expires) = authority_of(&state).map_err(Refusal::internal)?;
+    let (authority, authority_expires) = authority_of(&state)?;
 
     let secret = auth::generate_secret();
     // Named independently of what it holds. An id derived from the secret's hash would be a public prefix of it,
