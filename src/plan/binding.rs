@@ -301,7 +301,7 @@ impl<'e> Draft<'e> {
             self.fields.insert(key.clone(), laid);
         }
         // `o`'s unclaimed fields may hold a key this object has as a field, which they replace on the rows they do.
-        if let Some(u) = o.unclaimed {
+        if let Some(u) = o.unclaimed.filter(|&u| !syms.is_null(u)) {
             let laid = |k: &String| !o.fields.contains_key(k) && !o.removed.contains(k);
             for (key, part) in self.fields.iter_mut().filter(|(k, _)| laid(k)) {
                 part.lay(Source::Member(Box::new(Source::Slot(u)), key.clone()));

@@ -716,6 +716,17 @@ cases! {
         "xs: array<{...}>; Object.assign($, json(_raw)); o = {}; for (let x of xs) { Object.assign($, x); Object.assign(o, x); } delete(xs);",
         [r#"{"xs": [{"a": 1}, {"b": 2}], "a": 0}"#, r#"{"xs": [], "a": 0}"#],
         Rows(&[(r#"{"a": 1, "b": 2, "o": {"a": 1, "b": 2}}"#, None), (r#"{"a": 0}"#, None)]);
+    an_open_objects_keys_take_the_type_of_the_field_they_meet:
+        "f: bool; n: i64; m: i64; v: {m: i64, ...}; Object.assign($, json(_raw)); if (f) { Object.assign($, v); } n = n + m; delete(f, v);",
+        [r#"{"f": true, "n": 1, "m": 0, "v": {"m": 2, "n": "5"}}"#, r#"{"f": false, "n": 1, "m": 0, "v": {"m": 2, "n": "5"}}"#],
+        Rows(&[(r#"{"n": 7, "m": 2}"#, None), (r#"{"n": 1, "m": 0}"#, None)]);
+    a_merge_in_a_loop_keeps_each_fields_type:
+        "by: bytes; n: i64; xs: array<{...}>; Object.assign($, json(_raw)); for (let x of xs) { Object.assign($, x); Object.assign($, {l: length(by)}); } n = n + 1; delete(by, xs);",
+        [r#"{"by": "aGk=", "n": 1, "xs": [{"n": 2}, {"by": "aGkh", "k": 3}]}"#],
+        Rows(&[(r#"{"n": 3, "k": 3, "l": 3}"#, None)]);
+    a_record_write_that_changes_a_fields_type_in_a_loop_is_refused:
+        "n: i64; Object.assign($, json(_raw)); for (let x of [1, 2]) { $ = {n: $.v}; }",
+        [r#"{"n": 1, "v": "a"}"#], Error(&["`n`", "must keep one type"]);
     a_literals_constant_gives_its_field_its_type: r#"Object.assign($, json(_raw)); n = "x"; Object.assign($, {n: 5}); m = n + 1;"#,
         ["{}"], Rows(&[(r#"{"n": 5, "m": 6}"#, None)]);
     a_literals_value_that_may_be_null_keeps_the_field_where_it_is:

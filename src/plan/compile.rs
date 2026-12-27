@@ -2284,6 +2284,9 @@ impl Compiler<'_> {
                     },
                     here,
                 ),
+                (None, _) if root && let Some(keys) = self.unnamed_keys(source) => {
+                    self.lay_apart(source, keys, here);
+                }
                 (_, None) if !root => return self.err(Some(id), format!("`{target}` is not a field")),
                 (_, Some(Node::Leaf(s))) if !root && *self.syms.type_of(*s) != DataType::Variant => {
                     let held = self.syms.type_of(*s).spell();
@@ -2323,6 +2326,59 @@ impl Compiler<'_> {
                 }
             }
         }
+    }
+
+    /// The keys nothing names of the object `source` names, at every depth, as one variant. `None` where it is known to
+    /// hold none, or names no object.
+    fn unnamed_keys(&self, source: &Expr) -> Option<Ir> {
+        fn keys(o: &Object, syms: &SymbolTable, span: Span) -> Option<Ir> {
+            let own = (o.unclaimed)
+                .filter(|&u| !syms.is_null(u))
+                .map(|u| Layer::Spread(unclaimed_ir(u, &o.removed, span)));
+            let under = o.fields.iter().filter_map(|(key, node)| match node {
+                Node::Object(o) => {
+                    let name = Ir::new(DataType::Str, span, IrKind::Literal(Value::Str(key.clone())));
+                    Some(Layer::Key(name, keys(o, syms, span)?))
+                }
+                Node::Leaf(_) => None,
+            });
+            let layers: Vec<Layer> = own.into_iter().chain(under).collect();
+            (!layers.is_empty()).then(|| Ir::new(DataType::Variant, span, IrKind::Merge(layers)))
+        }
+        match &source.kind {
+            ExprKind::Field(name) => keys(self.syms.object(name)?, &self.syms, source.span),
+            _ => None,
+        }
+    }
+
+    /// Lay the object `source` names into the record in two parts: `keys`, which nothing names, as a variant's, so each
+    /// takes the type of the field it meets; then its fields, each at its own type.
+    fn lay_apart(&mut self, source: &Expr, keys: Ir, here: Here) {
+        let ExprKind::Field(name) = &source.kind else {
+            unreachable!("`unnamed_keys` found an object by its name")
+        };
+        let fields: Vec<(Place, SlotId)> = (self.syms.object(name).into_iter().flat_map(Object::places))
+            .filter(|(place, _)| matches!(place, Place::Leaf(_)))
+            .map(|(place, slot)| (place.under(OBJECT_TEMP), slot))
+            .collect();
+        let slot = self.syms.temp(DataType::Variant, Origin::Temp);
+        self.emit_under(here.guard, Op::Eval { ir: keys }, slot, DataType::Variant, here.id);
+        let dest = Dest {
+            target: "",
+            ty: None,
+            merge: true,
+        };
+        self.parse_call(&ParseCall::variant(source, None), Some(slot), dest, here);
+        let scope = self.syms.open_scope(OBJECT_TEMP);
+        self.syms.unbind(OBJECT_TEMP);
+        for (place, slot) in &fields {
+            self.syms.put_place(place, *slot);
+        }
+        if !fields.is_empty() {
+            let object = Expr::new(source.span, ExprKind::Field(OBJECT_TEMP.to_string()));
+            self.object_assign(tree::ROOT, &[object], false, false, here);
+        }
+        self.syms.close_scope(&scope);
     }
 
     /// Run `write` with a name that holds `value`, an object the code writes or a parse gives, so what lays it down
@@ -2419,6 +2475,13 @@ impl Compiler<'_> {
                     let ty = self.resolved_ty(r);
                     self.note_write(name, None, ty);
                 }
+            }
+        }
+        // An object the record does not hold yet takes the record's key of its name ahead of the write, so a row that
+        // skips the write keeps it.
+        if blended {
+            for (place, _) in writes.iter().filter(|(p, _)| matches!(p, Place::Unclaimed(_))) {
+                self.open_path(&place.to_string(), id);
             }
         }
         self.bind_writes("", writes, false, here);
@@ -4491,7 +4554,7 @@ impl Compiler<'_> {
         for (name, (read_slot, write_slot)) in names.iter().zip(accumulators) {
             let after = self.syms.type_of(*write_slot).clone();
             let Some(r) = read_slot else { continue };
-            // A variant is compatible with any type, and a `null` meets any. A row that runs no trip keeps a variant
+            // A variant holds any type, and a `null` meets any. A row that runs no trip keeps a variant
             // it held before, so the result is a variant.
             if *self.syms.type_of(*r) == DataType::Variant {
                 // Safe to retype: the loop made `write_slot` after any open snapshot, and a restore drops every slot
@@ -4499,11 +4562,8 @@ impl Compiler<'_> {
                 self.syms.layout[*write_slot] = DataType::Variant;
                 continue;
             }
-            if *self.syms.type_of(*write_slot) == DataType::Variant {
-                continue;
-            }
             let before = self.syms.type_of(*r).clone();
-            if before != after {
+            if before != after && before != DataType::Null {
                 self.err(Some(id), accumulator_type_change(name, kind, &before, &after));
                 return false;
             }
