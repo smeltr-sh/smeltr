@@ -1236,7 +1236,7 @@ fn read_from_runtime_frames(from: impl std::io::Read, inbox: &Arc<RuntimeInbox>,
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::core::time::now_millis;
 
@@ -1319,13 +1319,10 @@ mod tests {
         );
     }
 
-    /// A descendant that leaves the group survives the kill this worker can send, so the process it belonged to
-    /// is not this worker's to confirm dead. `exited` says so rather than reporting a handle it cannot tell from
-    /// one still running -- the ambiguity `RuntimeHandle::exited` exists to remove.
-    #[test]
+    /// A runtime that ends and leaves behind a descendant that this worker's kill does not reach, so the runtime's end
+    /// cannot be confirmed.
     #[cfg(unix)]
-    fn a_descendant_that_leaves_the_group_is_exited_but_unconfirmed() {
-        let inbox = Arc::new(RuntimeInbox::default());
+    pub(crate) fn leaves_a_descendant(inbox: &Arc<RuntimeInbox>) -> RuntimeHandle {
         let mut cmd = std::process::Command::new("sh");
         // `setsid` puts the sleep in a session -- and so a process group -- of its own; the group kill this
         // worker sends is a signal to *its* group, and never reaches one. The shell exits only once the descendant
@@ -1333,7 +1330,16 @@ mod tests {
         cmd.arg("-c").arg(
             r#"read -r _; f=$(mktemp -u); mkfifo "$f"; setsid sh -c ': > "$1"; exec sleep 30' _ "$f" & read -r _ < "$f"; rm "$f"; exit 0"#,
         );
-        let mut handle = RuntimeHandle::start_as(cmd, spec(), &inbox).expect("a runtime stands up");
+        RuntimeHandle::start_as(cmd, spec(), inbox).expect("a runtime stands up")
+    }
+
+    /// A descendant that leaves the group survives the kill this worker can send, so the process it belonged to
+    /// is not this worker's to confirm dead. `exited` says so rather than reporting a handle it cannot tell from
+    /// one still running -- the ambiguity `RuntimeHandle::exited` exists to remove.
+    #[test]
+    #[cfg(unix)]
+    fn a_descendant_that_leaves_the_group_is_exited_but_unconfirmed() {
+        let mut handle = leaves_a_descendant(&Arc::new(RuntimeInbox::default()));
 
         let unconfirmed = (0..500).any(|_| {
             std::thread::sleep(Duration::from_millis(10));
