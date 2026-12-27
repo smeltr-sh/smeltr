@@ -1,4 +1,5 @@
-// The API reference covers every operation on the leader's route list, which openapi.json is written from.
+// Checks that the API reference covers every operation on the leader's route list, which openapi.json is written from,
+// and that the sizing guide gives the right worker sizes.
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import catalog from '../src/lib/operator-api.json' with { type: 'json' };
 import examples from '../src/lib/api-examples.json' with { type: 'json' };
@@ -6,6 +7,7 @@ import openapi from '../src/lib/openapi.json' with { type: 'json' };
 import { listed } from '../src/lib/openapi.ts';
 import { current, opening, reference, slug, unreleased } from '../src/lib/api-reference.ts';
 import { newestFirst } from '../src/lib/release.ts';
+import { sizeFor } from '../src/lib/worker-size.ts';
 
 const routed = new Set();
 for (const [path, operations] of Object.entries(openapi.paths))
@@ -52,6 +54,18 @@ for (const [linked, opens] of [
     throw Error(`Linked to "${linked}", it opens ${opening(linked, '1.10.0', older)}`);
 if (['1.9.0', '1.10.0', '1.10.1'].sort(newestFirst).join() !== '1.10.1,1.10.0,1.9.0')
   throw Error('Releases are not newest first');
+// The worker size the sizing guide gives, by GB a day and bytes a record.
+for (const [gigabytes, recordBytes, expected] of [
+  [1, 1600, '1 x 2'],
+  [1000, 400, '1 x 2'],
+  [10000, 200, '1 x 16'],
+  [10000, 800, '1 x 4'],
+  [200000, 800, '3 x 32'],
+]) {
+  const { workers, cores } = sizeFor(gigabytes, recordBytes);
+  if (`${workers} x ${cores}` !== expected)
+    throw Error(`${gigabytes} GB a day in ${recordBytes}-byte records gets ${workers} x ${cores}`);
+}
 // Each release since 1.5.1, the first with an API reference, keeps the operations it shipped with.
 const at = (path) => new URL('../' + path, import.meta.url);
 const kept = at('src/lib/api-releases/');
