@@ -11,6 +11,7 @@
 //! the table's ranges ([`Property`]). When the ranges no longer fit those spreads, the table gets new ones.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
@@ -572,17 +573,15 @@ impl Day {
         if !is_due {
             return None;
         }
-        let (present, mut newest) = stored.map_or((None, Vec::new()), |stored| (Some(stored.ranges), stored.newest));
+        let (present, mut newest) = stored
+            .map(|stored| (Some(stored.ranges), stored.newest))
+            .unwrap_or_default();
         let today = now.as_micros().div_euclid(MICROS_PER_DAY);
-        match newest.last_mut() {
-            Some(last) if last.day == today => last.spread.merge(day),
-            _ => newest.push(Kept {
-                day: today,
-                spread: day.clone(),
-            }),
+        newest.entry(today).or_insert(Spread::new(order)?).merge(day);
+        while newest.len() > KEPT {
+            newest.pop_first();
         }
-        newest.drain(..newest.len().saturating_sub(KEPT));
-        let points = Spread::sum(order, newest.iter().map(|kept| Some(kept.spread.clone())))?.points();
+        let points = Spread::sum(order, newest.values().cloned().map(Some))?.points();
         let fits = |ranges: &Ranges| {
             let mut columns = ranges.starts.iter().zip(&points);
             columns.all(|(starts, points)| fullest(starts, points) <= MOST_IN_RANGE)
@@ -598,24 +597,16 @@ impl Day {
 #[derive(Serialize, Deserialize)]
 pub(super) struct Property {
     pub(super) ranges: Ranges,
-    /// How the rows of the table's newest data are spread, a day at a time, the oldest first.
-    newest: Vec<Kept>,
-}
-
-/// How the rows that a table's workers added on one day are spread.
-#[derive(Serialize, Deserialize)]
-struct Kept {
-    /// In days since the Unix epoch.
-    day: i64,
-    spread: Spread,
+    /// How the rows that workers added on each of the table's newest days are spread, keyed by the day, counted from the
+    /// Unix epoch.
+    newest: BTreeMap<i64, Spread>,
 }
 
 impl Property {
     /// What the property `stored` has, when its ranges put rows on a curve in `order`.
     pub(super) fn read(stored: &str, order: &SortOrder) -> Option<Property> {
         let property: Property = serde_json::from_str(stored).ok()?;
-        (property.ranges.sorts(order) && property.newest.iter().all(|kept| kept.spread.is_of(order)))
-            .then_some(property)
+        (property.ranges.sorts(order) && property.newest.values().all(|spread| spread.is_of(order))).then_some(property)
     }
 }
 
@@ -642,7 +633,7 @@ pub(crate) mod tests {
         let spread = spread_of(order, rows);
         json(&Property {
             ranges: Ranges::new(&order.name, &spread.points()),
-            newest: vec![Kept { day: 0, spread }],
+            newest: BTreeMap::from([(0, spread)]),
         })
     }
 
@@ -979,7 +970,7 @@ pub(crate) mod tests {
         crowded.ranges.starts[1].push(Point::Number(1));
         let crowded = json(&crowded);
         let mut torn: serde_json::Value = serde_json::from_str(&text).unwrap();
-        torn["newest"][0]["spread"]["sketches"][0] = "AAAA".into();
+        torn["newest"]["0"]["sketches"][0] = "AAAA".into();
         let torn = torn.to_string();
         for (stored, name) in [
             (None, "o"),
@@ -1020,7 +1011,7 @@ pub(crate) mod tests {
     /// How many rows the property `stored` describes.
     pub(crate) fn rows_described(stored: &str) -> u64 {
         let property: Property = serde_json::from_str(stored).unwrap();
-        property.newest.iter().map(|kept| kept.spread.rows()).sum()
+        property.newest.values().map(Spread::rows).sum()
     }
 
     /// Noon of the day `day`.
@@ -1031,7 +1022,7 @@ pub(crate) mod tests {
     /// The property of a table sorted by `order` after a daily run that read one file of `rows`, when it was `stored`: a
     /// day after its last.
     fn after(stored: Option<&Property>, order: &SortOrder, rows: &RecordBatch) -> Property {
-        let next = stored.map_or(0, |stored| stored.newest.last().unwrap().day + 1);
+        let next = stored.map_or(0, |stored| stored.newest.last_key_value().unwrap().0 + 1);
         after_on(next, stored, order, rows)
     }
 
@@ -1176,7 +1167,7 @@ pub(crate) mod tests {
             let rows = rows_with(rng, |v| day * 5000 + v).slice(0, 500);
             property = after(Some(&property), &order, &rows);
         }
-        let newest = property.newest.last().unwrap().spread.points()[1].last().cloned();
+        let newest = property.newest.last_key_value().unwrap().1.points()[1].last().cloned();
         let least = Point::Number(in_total_order((days * 5000) as f64 - 25_000.0));
         assert!(newest > Some(least), "the newest value is of one of the last few days");
         assert_ne!(
@@ -1229,7 +1220,7 @@ pub(crate) mod tests {
         let order = in_turn(&["a", "b"]).on_curve(None, "o");
         let rows = rows_with(&mut Rng::seeded(4), |v| v);
         let kept = |property: &Property| {
-            let of = |kept: &Kept| (kept.day, kept.spread.rows());
+            let of = |(day, spread): (&i64, &Spread)| (*day, spread.rows());
             property.newest.iter().map(of).collect::<Vec<_>>()
         };
         let mut property = after_on(10, None, &order, &rows);
@@ -1246,6 +1237,11 @@ pub(crate) mod tests {
         assert_eq!(kept(&property), five);
         property = after_on(17, Some(&property), &order, &rows);
         assert_eq!(kept(&property), [&five[1..], &[(17, 5000)]].concat(), "the oldest goes");
+        // The clocks of two workers are slow, one by a day and one by many.
+        property = after_on(16, Some(&property), &order, &rows);
+        property = after_on(1, Some(&property), &order, &rows);
+        let five = [(11, 5000), (12, 5000), (15, 5000), (16, 10_000), (17, 5000)];
+        assert_eq!(kept(&property), five, "the other workers' days stay");
     }
 
     #[test]
@@ -1283,7 +1279,7 @@ pub(crate) mod tests {
             property = after(Some(&property), &order, &rows());
         }
         let column = |at: usize| -> usize {
-            let sketches = property.newest.iter().map(|kept| json(&kept.spread.sketches[at]).len());
+            let sketches = property.newest.values().map(|spread| json(&spread.sketches[at]).len());
             sketches.sum()
         };
         let all = json(&property).len();
