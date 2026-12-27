@@ -111,6 +111,10 @@
             "prs": [2072]
           },
           {
+            "text": "Scripts that send `POST /api/branches/{name}/deploy` or `POST /api/branches/{name}/overwrite`: handle a 502. The leader now sends it when the Git remote refuses the push or cannot be reached. Before, it sent 500.",
+            "prs": [2108]
+          },
+          {
             "text": "Scripts that read `GET /api/map/measurements`: a source's `holder` is now `assignedWorker`, and `holderHeardMillis` is now `assignedWorkerHeardMillis`. Read the new keys instead.",
             "prs": [1648]
           },
