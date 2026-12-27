@@ -27,7 +27,6 @@ use crate::io::iceberg::metadata::Snapshot;
 use crate::io::iceberg::read::{Deletes, Listed, last_updated, row_id};
 use crate::io::iceberg::schema::{initial_defaults, parquet_annotations, with_field_ids};
 use crate::io::parquet::FileWriter;
-use crate::io::sort::SortOrder;
 use crate::io::sort::curve::{self, Day};
 use crate::io::table::Maintenance;
 use crate::memory_bank::MemoryGrant;
@@ -160,17 +159,9 @@ impl IcebergMaintainer {
             subject: &self.subject,
         };
         rewrite.write(inputs, writer, |file| {
-            let mut entry = DataFileEntry::added(
-                // `commit_together` puts the new snapshot's id here.
-                read.snapshot_id,
-                fit.location.at(&file.key),
-                first.entry.partition.clone(),
-                file.rows as i64,
-                file.size as i64,
-                manifest::stats(&file.metadata, &fit.schema, &fit.metrics),
-            );
+            // `commit_together` puts the new snapshot's id in place of this one.
+            let mut entry = fit.entry_in(read.snapshot_id, &file, first.entry.partition.clone());
             entry.sequence_number = Some(read.sequence_number);
-            entry.sort_order_id = file.order.as_ref().and_then(SortOrder::declared_id);
             Ok(entry)
         })
     }
