@@ -40,14 +40,15 @@ export async function screen(page: Page): Promise<'sign-in' | 'choose-password' 
   return 'other';
 }
 
-/** What holds every control a person can reach on `page` now: the docs panel where it covers a narrow window, else an
- * open dialog or popover, else null for the page itself. */
+/** What holds every control a person can reach on `page` now: an open popover, else the docs panel where it covers a
+ * narrow window, else an open dialog, else null for the page itself. A popover opened before the docs stays over them
+ * when a key opens them. */
 export function topLayer(page: Page) {
   return page.evaluateHandle(
     () =>
+      [...document.querySelectorAll('[popover]')].find((p) => p.matches(':popover-open')) ??
       [...document.querySelectorAll('.docs-panel')].find((p) => p.clientWidth >= innerWidth - 1) ??
       document.querySelector('dialog[open]') ??
-      [...document.querySelectorAll('[popover]')].find((p) => p.matches(':popover-open')) ??
       null,
   );
 }
@@ -123,6 +124,8 @@ export async function onScreen(page: Page, mayLock: boolean): Promise<string[]> 
             moved.top + moved.height / 2,
           );
         if (!hit || reaches(hit)) continue;
+        // The end of a row too wide for the room beside the docs, which a person narrows or closes to reach it.
+        if (e.closest('table') && hit.closest('.docs-panel')) continue;
         // Under a menu the person opened, which floats over the page until they close it.
         if (menuOpen) {
           let floating = false;
