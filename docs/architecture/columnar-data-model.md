@@ -32,10 +32,10 @@ Most columns are a flat buffer and a validity bitmap. Four kinds differ:
 - An **object** column is one column for each of its fields, plus its unclaimed
   fields where it is open. It has no buffer or validity bitmap of its own.
 
-A reader that can use a constant column's one value reads it, as the encoder
-and a comparison do, so `status == 200` reads one column, not two. Every other
-reader is given rows, built from the batch's own pool, so it pays the cost of a
-literal broadcast to every row.
+A reader supporting constant columns reads the single value directly, so
+`status == 200` reads one column, not two. Every other reader is given rows,
+built from the batch's own pool, so it pays the cost of a literal broadcast to
+every row.
 
 Two values are held once for the whole batch:
 
@@ -119,8 +119,8 @@ unroll is a compile error under a guard, in a loop or in a `try`.
 When no row of the batch takes a side of a guard, neither of these is computed:
 
 - The side itself.
-- What a guarded step computes ahead of its blend, a parse among it unless it
-  merges into an object's unclaimed fields.
+- What a guarded step computes ahead of its blend, including parses unless
+  they merge into an object's unclaimed fields.
 
 Two things skip a masked row:
 
