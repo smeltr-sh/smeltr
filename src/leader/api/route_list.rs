@@ -198,7 +198,6 @@ pub(crate) type Cause = (u16, &'static str);
 pub(crate) const NOT_FOUND: &str = "Something that the request names does not exist. Check its name or ID.";
 pub(crate) const CONFLICT: &str =
     "The request does not fit the current state of what it changes. Read that state before you retry.";
-pub(crate) const INVALID: &str = "The leader does not accept a value in the request. `errors` says which.";
 pub(crate) const UPSTREAM: &str =
     "A service that the leader called did not answer as it should. `errors` says what happened.";
 
@@ -313,7 +312,7 @@ impl Operation {
                 ),
                 (
                     422,
-                    "A field is missing or unknown, or the leader does not accept its value. Read `errors`.",
+                    "A field is missing or unknown, or the leader does not accept a value. Read `errors`.",
                 ),
             ]);
         }

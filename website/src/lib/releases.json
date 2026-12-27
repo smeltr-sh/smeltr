@@ -762,6 +762,10 @@
             "prs": [1799]
           },
           {
+            "text": "If the leader cannot run a change's tests, the bar at the bottom of the change's page now says \"Tests could not be run\" and links to the error. Before, it said \"No tests\".",
+            "prs": [2093]
+          },
+          {
             "text": "A script that configures single sign-on with `PUT /api/settings/oidc` can now omit `groupsClaim` to keep the stored value. To go back to `groups`, send an empty `groupsClaim`. Before, omitting it reset the groups claim to `groups`.",
             "prs": [1753]
           },

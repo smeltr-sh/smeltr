@@ -520,9 +520,9 @@
                 {:else if t === 'saves'}Saves <span class="pill"
                     >{timelineLoading ? '…' : saves.length}</span
                   >
-                {:else if t === 'tests'}Tests <span class="pill"
-                    >{testsLoading ? '…' : `${tally.passed}/${tally.total}`}</span
-                  >
+                {:else if t === 'tests'}Tests {#if !testsError}<span class="pill"
+                      >{testsLoading ? '…' : `${tally.passed}/${tally.total}`}</span
+                    >{/if}
                 {:else}Schemas <span class="pill">{schemasLoading ? '…' : schemaFound}</span>
                 {/if}
               {/snippet}
@@ -626,6 +626,7 @@
         reviews={reviewState}
         tests={tally}
         {testsLoading}
+        {testsError}
         schemaFindings={schemasLoading ? undefined : schemaFound}
         onopen={openTab}
         behind={loaded.branch.behind}
