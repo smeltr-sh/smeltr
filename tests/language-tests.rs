@@ -24,11 +24,11 @@ use crate::harness;
 use harness::*;
 
 /// What a case must give.
-enum Expect {
+enum Expect<'a> {
     /// One output per input row, and the text its exception holds, if it has one.
-    Rows(&'static [(&'static str, Option<&'static str>)]),
+    Rows(&'a [(&'a str, Option<&'a str>)]),
     /// A compile error holding each of these.
-    Error(&'static [&'static str]),
+    Error(&'a [&'a str]),
 }
 use Expect::*;
 
@@ -574,10 +574,12 @@ cases! {
     a_guarded_root_write_takes_known_keys: "a: i64; f: bool; Object.assign($, json(_raw)) if (f) $ = {a: a, g: 1};",
         [r#"{"a": 1, "f": true, "b": 2}"#, r#"{"a": 1, "f": false, "b": 2}"#],
         Rows(&[(r#"{"a": 1, "g": 1}"#, None), (r#"{"a": 1, "f": false, "b": 2}"#, None)]);
-    a_guarded_root_write_of_unnamed_keys_is_refused: "f: bool; Object.assign($, json(_raw)) if (f) $ = undeclared($);",
-        [r#"{}"#], Error(&["nothing names"]);
-    a_guarded_root_parse_is_refused: "f: bool; Object.assign($, json(_raw)) if (f) $ = json(_raw);",
-        [r#"{}"#], Error(&["nothing names"]);
+    a_guarded_root_write_of_unnamed_keys_runs_only_on_its_rows: "f: bool; Object.assign($, json(_raw)) if (f) $ = undeclared($);",
+        [r#"{"f": true, "b": 2}"#, r#"{"f": false, "b": 2}"#],
+        Rows(&[(r#"{"b": 2}"#, None), (r#"{"f": false, "b": 2}"#, None)]);
+    a_guarded_root_parse_runs_only_on_its_rows: "f: bool; s: str; Object.assign($, json(_raw)) if (f) $ = json(s);",
+        [r#"{"f": true, "s": "{\"b\": 1}", "b": 0, "w": 2}"#, r#"{"f": false, "s": "{\"b\": 1}", "b": 0, "w": 2}"#],
+        Rows(&[(r#"{"b": 1}"#, None), (r#"{"f": false, "s": "{\"b\": 1}", "b": 0, "w": 2}"#, None)]);
     a_root_write_in_a_loop_keeps_each_leafs_type: "Object.assign($, json(_raw)) a = 1; for (let x of [1]) { $ = {_raw: _raw}; }",
         [r#"{}"#], Rows(&[(r#"{}"#, None)]);
     a_root_write_that_fails_in_a_try_writes_nothing: "a = 1; caught = false; try { $ = {b: parseInt(_raw), caught: caught}; } catch { caught = true; }",
@@ -588,8 +590,15 @@ cases! {
         [r#"{"f": false, "b": 2}"#, r#"{"f": true, "b": 2}"#], Rows(&[(r#"{"f": false, "b": 2}"#, None), (r#"{"b": 1}"#, None)]);
     a_guarded_root_write_under_a_value_is_refused: "a = \"x\"; f: bool; Object.assign($, json(_raw)) if (f) $ = {a: {b: 1}};",
         [r#"{}"#], Error(&["`a` is a value here"]);
-    a_root_parse_in_a_try_is_refused: "a = 1; try { $ = json(_raw); } catch { }",
-        [r#"{}"#], Error(&["skip this `if`, loop or `try`"]);
+    a_root_parse_that_fails_in_a_try_keeps_the_record: "s: str; Object.assign($, json(_raw)) try { $ = json(s); } catch { bad = 1; }",
+        [r#"{"s": "{\"b\": 1}", "w": 2}"#, r#"{"s": "{\"b\": 1", "w": 2}"#],
+        Rows(&[(r#"{"b": 1}"#, None), (r#"{"s": "{\"b\": 1", "w": 2, "bad": 1}"#, None)]);
+    a_guarded_keyed_write_into_the_record_keeps_the_rows_it_skips: "f: bool; k: str; a: i64; Object.assign($, json(_raw)) if (f) { $[k] = 1; } delete(f, k);",
+        [r#"{"f": true, "k": "z", "z": 0, "a": 5}"#, r#"{"f": false, "k": "z", "z": 0, "a": 5}"#, r#"{"f": true, "k": "a", "z": 0, "a": 5}"#],
+        Rows(&[(r#"{"z": 1, "a": 5}"#, None), (r#"{"z": 0, "a": 5}"#, None), (r#"{"z": 0, "a": 1}"#, None)]);
+    a_keyed_write_into_the_record_in_a_loop_adds_to_the_last_trips: "ks: array<str>; Object.assign($, json(_raw)) for (let k of ks) { $[k] = 1; } delete(ks);",
+        [r#"{"ks": ["a", "b"], "a": 0, "c": 2}"#, r#"{"ks": [], "a": 0, "c": 2}"#],
+        Rows(&[(r#"{"a": 1, "b": 1, "c": 2}"#, None), (r#"{"a": 0, "c": 2}"#, None)]);
     a_guarded_object_write_keeps_the_objects_type: r#"f: bool; Object.assign($, json(_raw)) o = {a: 1}; if (f) { o = {a: "x"}; }"#,
         [r#"{"f": true}"#], Error(&["to change the type of `o`"]);
     a_root_write_replaces_the_records_types: r#"a: i64 = 1; $ = {a: "x"};"#,
@@ -703,9 +712,23 @@ cases! {
         r#"kind: str; Object.assign($, json(_raw)); v = {n: 1}; if (kind == "a") { Object.assign($, v); }"#,
         [r#"{"kind": "a"}"#, r#"{"kind": "b"}"#],
         Rows(&[(r#"{"kind": "a", "v": {"n": 1}, "n": 1}"#, None), (r#"{"kind": "b", "v": {"n": 1}}"#, None)]);
-    object_assign_under_an_if_refuses_unknown_keys:
-        r#"kind: str; Object.assign($, json(_raw)); v = json(kind); if (kind == "a") { Object.assign($, v); }"#,
-        [r#"{"kind": "a"}"#], Error(&["`v` may hold keys nothing names"]);
+    object_assign_in_a_loop_lays_each_trips_object:
+        "xs: array<{...}>; Object.assign($, json(_raw)); o = {}; for (let x of xs) { Object.assign($, x); Object.assign(o, x); } delete(xs);",
+        [r#"{"xs": [{"a": 1}, {"b": 2}], "a": 0}"#, r#"{"xs": [], "a": 0}"#],
+        Rows(&[(r#"{"a": 1, "b": 2, "o": {"a": 1, "b": 2}}"#, None), (r#"{"a": 0}"#, None)]);
+    a_literals_constant_gives_its_field_its_type: r#"Object.assign($, json(_raw)); n = "x"; Object.assign($, {n: 5}); m = n + 1;"#,
+        ["{}"], Rows(&[(r#"{"n": 5, "m": 6}"#, None)]);
+    a_literals_value_that_may_be_null_keeps_the_field_where_it_is:
+        "n: i64; q: i64; Object.assign($, json(_raw)); Object.assign($, {n: q}); m = n + 1;",
+        [r#"{"n": 1, "q": 5}"#, r#"{"n": 1}"#],
+        Rows(&[(r#"{"n": 5, "q": 5, "m": 6}"#, None), (r#"{"n": 1, "m": 2}"#, None)]);
+    a_literals_value_of_another_type_blends_to_a_variant:
+        r#"Object.assign($, json(_raw)); n = "x"; Object.assign($, {n: parseInt("5")}); m = n + 1;"#,
+        ["{}"], Error(&["`n: type = n;`"]);
+    a_guarded_merge_into_a_closed_object_keeps_it_closed:
+        "f: bool; Object.assign($, json(_raw)); o: {n: i64} = {n: 1}; if (f) { Object.assign(o, {n: 2, z: 3}); }",
+        [r#"{"f": true}"#, r#"{"f": false}"#],
+        Rows(&[(r#"{"f": true, "o": {"n": 2}}"#, None), (r#"{"f": false, "o": {"n": 1}}"#, None)]);
     a_null_over_an_object_keeps_its_fields_types:
         r#"o: {a: str, b: {c: str}, ...} = json(_raw); o.b = null; p = o; c: str = o.b.c ?? "none";"#,
         [r#"{"a": "x", "b": {"c": "y"}}"#],
@@ -863,4 +886,55 @@ cases! {
         [r#"{"f": true}"#, r#"{"f": false}"#], Rows(&[(r#"{"f": true, "v": "a"}"#, None), (r#"{"f": false, "v": 1}"#, None)]);
     v4_mixed_numbers_are_a_variant: r#"v: variant; Object.assign($, json(_raw)) n: i64 = v;"#,
         [r#"{"v": 1}"#, r#"{"v": 2.5}"#], Rows(&[(r#"{"v": 1, "n": 1}"#, None), (r#"{"v": 2.5, "n": 3}"#, None)]);
+}
+
+/// `Object.assign` merges an object into the object of its name and lays no null, whatever gives the object, wherever
+/// the merge stands and wherever it writes. A record the merge skips keeps what it held.
+#[test]
+fn every_object_merges_alike_wherever_the_merge_stands() {
+    let sources = [
+        ("s: str;", "json(s)"),
+        ("", "v"),
+        ("v: {...};", "v"),
+        ("v: {a: {...}, ...};", "v"),
+        ("v: {a: {b: i64}, n: i64};", "v"),
+        ("", "{a: {b: 1}, n: null}"),
+    ];
+    let places = [
+        "#",
+        "if (f) { # }",
+        "for (let x of [1, 2]) { # }",
+        "try { # } catch { }",
+    ];
+    let targets = [
+        ("$", "", ""),
+        ("$", "a: {c: i64, ...}; n: i64;", ""),
+        ("o", "", "o = {a: {c: 9}, n: 4};"),
+    ];
+    for (declared, source) in sources {
+        for place in places {
+            for (target, fields, made) in targets {
+                let merge = place.replace('#', &format!("Object.assign({target}, {source});"));
+                let result = if target == "$" { "{a: $.a, n: $.n}" } else { "o" };
+                let code = format!(
+                    "f: bool; {declared} {fields} Object.assign($, json(_raw)); {made} {merge} $ = {{r: {result}, f: f}};"
+                );
+                let row = |f| {
+                    format!(
+                        r#"{{"f": {f}, "a": {{"c": 9}}, "n": 4, "v": {{"a": {{"b": 1}}, "n": null}}, "s": "{{\"a\": {{\"b\": 1}}, \"n\": null}}"}}"#
+                    )
+                };
+                let skipped = match place.starts_with("if") {
+                    true => r#"{"r": {"a": {"c": 9}, "n": 4}, "f": false}"#,
+                    false => r#"{"r": {"a": {"c": 9, "b": 1}, "n": 4}, "f": false}"#,
+                };
+                let taken = r#"{"r": {"a": {"c": 9, "b": 1}, "n": 4}, "f": true}"#;
+                case(
+                    &code,
+                    &[&row(true), &row(false)],
+                    Rows(&[(taken, None), (skipped, None)]),
+                );
+            }
+        }
+    }
 }

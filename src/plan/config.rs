@@ -403,8 +403,8 @@ impl ParserKind {
     /// Whether this parser finds keys nobody declared, which it lays into the unclaimed fields.
     ///
     /// Only JSON, key-value, CEF and XML take a field's name from the record. Grok reads its names off the pattern and
-    /// CSV off its column table, so both produce exactly `declared`. A dynamic parser is refused under a guard, and
-    /// each name a step after it writes claims the record's key of that name (the parse's `dropped`).
+    /// CSV off its column table, so both produce exactly `declared`. Each name a step after a
+    /// dynamic parser writes claims the record's key of that name (the parse's `dropped`).
     pub(crate) fn is_dynamic(&self) -> bool {
         match self {
             ParserKind::Json { .. }

@@ -2280,6 +2280,14 @@ mod tests {
                 "Object.assign($, kv(_raw));",
                 ["time=42 user.name=7 other=5", "time=soon"],
             ),
+            (
+                "$ = json(_raw);",
+                [r#"{"time":"42","user":{"name":7},"other":"5"}"#, r#"{"time":"soon"}"#],
+            ),
+            (
+                "if (length(_raw) > 1) { $ = json(_raw); }",
+                [r#"{"time":"42","user":{"name":7},"other":"5"}"#, r#"{"time":"soon"}"#],
+            ),
         ] {
             let step = format!(r#"{{"id":"s","type":"code","body":{}}}"#, serde_json::json!(body));
             let config = producing(r#"["login"]"#).replace(r#"{"id":"s","type":"code","body":"x = 1;"}"#, &step);

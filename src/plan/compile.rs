@@ -436,6 +436,19 @@ impl Plan {
     }
 }
 
+/// The name `Compiler::with_object` gives an object while it is laid into another: a local's (`inline::lexical`), so
+/// the record leaves it out, and one code cannot spell.
+const OBJECT_TEMP: &str = "__loc0_#object";
+
+/// Where the schemas the pipeline produces name what a parse writes into `target`: a parse into `OBJECT_TEMP` becomes
+/// the record.
+fn schema_path(target: &str) -> &str {
+    match target {
+        OBJECT_TEMP => "",
+        _ => target,
+    }
+}
+
 /// Where a parse or a lookup writes: `target`, `""` for the record, its declared `ty` where it has one, and whether the
 /// write merges into it or replaces it (`Compiler::parse_into`).
 #[derive(Clone, Copy)]
@@ -1832,15 +1845,6 @@ impl Compiler<'_> {
             return;
         }
         if (guard.is_some() || self.in_loop()) && !self.syms.is_local(target) {
-            // The record may hold the key, which the write would hide on the rows it skips (Language).
-            if name.is_empty() {
-                return self.err(
-                    Some(id),
-                    "`$[key] = value` writes a key the record may hold, which a write inside an `if` or a loop would \
-                     hide on the rows it skips; write it outside the `if` or the loop"
-                        .to_string(),
-                );
-            }
             // A first write by key makes an open object with nothing in it: what a typing pass notes for the name.
             if node.is_none()
                 && let Pass::Typing(typing) = &mut self.pass
@@ -2181,7 +2185,12 @@ impl Compiler<'_> {
         let writes = match (typed, self.syms.node(target)) {
             (false, Some(Node::Object(_))) if replaces => writes,
             (false, Some(node)) => {
-                let held = node_type(&self.syms, node);
+                // `Object.assign` lays keys in an object, which its value's type says (`object_assign`).
+                let laid = shape(&self.syms, node, true);
+                let held = match &value.kind {
+                    ExprKind::Coerce { ty, .. } if *ty == laid => laid,
+                    _ => node_type(&self.syms, node),
+                };
                 match self.keep_type(target, &held, writes, value, id) {
                     Some(writes) => writes,
                     None => return,
@@ -2239,10 +2248,10 @@ impl Compiler<'_> {
         );
     }
 
-    /// `e` as a spread of a variant, where it names one outside a loop: its keys on each row lay into an object's
+    /// `e` as a spread of a variant, where it names one: its keys on each row lay into an object's
     /// fields as a parse lays them, its datetimes read as `time` says.
     fn spread_of<'e>(&mut self, e: &'e Expr, time: Option<&'e TimeSource>) -> Option<ParseCall<'e>> {
-        if self.in_loop() || !matches!(e.kind, ExprKind::Field(_)) {
+        if !matches!(e.kind, ExprKind::Field(_)) {
             return None;
         }
         let ir = resolve(e, &mut self.syms, &mut self.res).ok()?;
@@ -2253,9 +2262,16 @@ impl Compiler<'_> {
     /// over what `p` holds, typed by it, as a parse into the record does; any other source is `p = {...p, ...a} as T`,
     /// `T` the type `p` holds.
     fn object_assign(&mut self, target: &str, sources: &[Expr], declares: bool, typed: bool, here: Here) {
-        let Here { guard, id } = here;
+        let Here { id, .. } = here;
         let root = target == tree::ROOT;
         for source in sources {
+            // A literal is an object as any other: its nulls lay nothing, and its objects merge.
+            if matches!(source.kind, ExprKind::Object(_)) {
+                self.with_object(source, here, |c, object| {
+                    c.object_assign(target, std::slice::from_ref(object), declares, typed, here)
+                });
+                continue;
+            }
             let call = ParseCall::of(source).or_else(|| self.spread_of(source, None));
             match (call, self.syms.node(target)) {
                 (Some(call), _) if root => self.parse_call(
@@ -2268,7 +2284,6 @@ impl Compiler<'_> {
                     },
                     here,
                 ),
-                (None, _) if root && (guard.is_some() || self.in_loop()) => self.assign_keys(source, here),
                 (_, None) if !root => return self.err(Some(id), format!("`{target}` is not a field")),
                 (_, Some(Node::Leaf(s))) if !root && *self.syms.type_of(*s) != DataType::Variant => {
                     let held = self.syms.type_of(*s).spell();
@@ -2310,40 +2325,22 @@ impl Compiler<'_> {
         }
     }
 
-    /// `Object.assign($, source)` under a guard or in a loop: each key `source` is known to hold is a write of that
-    /// field, so the rows the guard skips keep theirs. A source that may hold other keys is refused, since they would
-    /// reach those rows.
-    fn assign_keys(&mut self, source: &Expr, here: Here) {
-        let Here { id, .. } = here;
-        let field = |name: String| Expr::new(source.span, ExprKind::Field(name));
-        let keys: Option<Vec<(String, Expr)>> = match &source.kind {
-            ExprKind::Object(entries) => entries.iter().map(|(k, v)| Some((k.clone()?, v.clone()))).collect(),
-            ExprKind::Field(name) => self.syms.object(name).filter(|o| self.syms.no_keys(o)).map(|o| {
-                o.fields
-                    .keys()
-                    .map(|k| (tree::spell(k).into_owned(), field(tree::child(name, k))))
-                    .collect()
-            }),
-            _ => None,
-        };
-        let Some(keys) = keys else {
-            return self.unnamed_keys(source, id);
-        };
-        for (key, value) in keys {
-            self.assign(&key, &value, false, false, here);
+    /// Run `write` with a name that holds `value`, an object the code writes or a parse gives, so what lays it down
+    /// reads each field of it from a slot. The name is gone after.
+    fn with_object(&mut self, value: &Expr, here: Here, write: impl FnOnce(&mut Self, &Expr)) {
+        let scope = self.syms.open_scope(OBJECT_TEMP);
+        match ParseCall::of(value) {
+            Some(call) => self.parse_write(OBJECT_TEMP, &call, None, here),
+            None => {
+                if let Some(writes) = self.resolve_writes(OBJECT_TEMP, value, here.id) {
+                    self.bind_writes(OBJECT_TEMP, writes, true, here);
+                }
+            }
         }
-    }
-
-    /// Refuses a write of `source` into the record under a guard or in a loop: `source` may hold keys nothing names.
-    fn unnamed_keys(&mut self, source: &Expr, id: FunctionId) {
-        self.err(
-            Some(id),
-            format!(
-                "`{e}` may hold keys nothing names, and they would reach the rows that skip this `if`, loop or \
-                 `try`; write each key as `key = …`, or merge `{e}` outside it",
-                e = describe_expr(source)
-            ),
-        );
+        if self.syms.node(OBJECT_TEMP).is_some() {
+            write(self, &Expr::new(value.span, ExprKind::Field(OBJECT_TEMP.to_string())));
+        }
+        self.syms.close_scope(&scope);
     }
 
     /// In a construct's typing pass, notes a write of `target` to a value of type `now`, or a declaration of the type
@@ -2377,43 +2374,18 @@ impl Compiler<'_> {
     }
 
     /// `$ = value`: `value` replaces the record. The engine's own `__` fields and the locals stay. Under a guard or in a
-    /// loop it replaces the record on the rows it runs on, as any write does, and so it takes only a value whose keys
-    /// are all known (`assign_keys`).
+    /// loop it replaces the record on the rows it runs on, as any write does.
     fn assign_root(&mut self, value: &Expr, here: Here) {
         let Here { guard, id } = here;
         let blended = guard.is_some() || self.in_loop();
-        // `$ = f(text)`: the text is read, the record goes, and the parse writes a new one.
-        if let Some(call) = ParseCall::of(value) {
-            if blended {
-                return self.unnamed_keys(value, id);
-            }
-            let Some(input) = self.input_slot(call.input, Here { guard: None, ..here }) else {
-                return;
-            };
-            self.replace(self.places_at(""), Here { guard: None, ..here });
-            return self.parse_call(
-                &call,
-                Some(input),
-                Dest {
-                    target: "",
-                    ty: None,
-                    merge: true,
-                },
-                Here { guard: None, ..here },
-            );
+        // The text is read before the record it may be in goes, and a row the parse fails on in a `try` keeps its record.
+        if ParseCall::of(value).is_some() {
+            return self.with_object(value, here, |c, object| c.assign_root(object, here));
         }
         let Some(writes) = self.resolve_writes("", value, id) else {
             return;
         };
         let writes = self.split_objects(writes, here);
-        // A literal has no keys nothing names, so it passes; it lays null over the record's unclaimed fields.
-        let unnamed = |(p, r): &(Place, Resolved)| {
-            *p == Place::Unclaimed(String::new())
-                && !matches!(r, Resolved::Ir(ir) if matches!(ir.kind, IrKind::Literal(Value::Null)))
-        };
-        if blended && writes.iter().any(unnamed) {
-            return self.unnamed_keys(value, id);
-        }
         if let [(Place::Leaf(n), r)] = writes.as_slice()
             && n.is_empty()
         {
@@ -2827,6 +2799,10 @@ impl Compiler<'_> {
     /// Bind `place` to what `r` fills it with. An unguarded copy outside a loop shares the slot.
     fn bind_resolved(&mut self, place: &Place, r: Resolved, here: Here) {
         let Here { guard, id } = here;
+        // A spread lays a name's own value back: nothing to write.
+        if matches!(r, Resolved::Slot(s) if self.syms.slot_of(place) == Some(s)) {
+            return;
+        }
         let ir = match r {
             Resolved::Slot(s) if guard.is_none() && !self.in_loop() => {
                 self.syms.put_place(place, s);
@@ -2844,6 +2820,8 @@ impl Compiler<'_> {
             Resolved::Unclaimed(s, removed) => unclaimed_ir(s, &removed, Span::default()),
             Resolved::Ir(ir) => ir,
         };
+        let filled =
+            tree::head(place.name()) == OBJECT_TEMP && matches!(&ir.kind, IrKind::Literal(v) if *v != Value::Null);
         // A write of null, or of a copy of what is null on every row, leaves its target null on every row, under any
         // guard, if nothing or only null was there before.
         let null = match ir.kind {
@@ -2874,6 +2852,9 @@ impl Compiler<'_> {
         let out = self.syms.bind_place(place, ty.clone(), Origin::Function(id));
         if null {
             self.syms.note_null(out);
+        }
+        if filled {
+            self.syms.filled.insert(out);
         }
         self.emit(Op::Eval { ir }, out, ty, id);
     }
@@ -3032,7 +3013,7 @@ impl Compiler<'_> {
             ParserKind::Json { .. } | ParserKind::KeyValue(_) | ParserKind::Cef { .. } | ParserKind::Xml { .. }
         ) && let Some(o) = objects.iter_mut().find(|o| o.name.is_empty())
         {
-            o.schema = self.schema_keys(target).map(std::sync::Arc::new);
+            o.schema = self.schema_keys(schema_path(target)).map(std::sync::Arc::new);
         }
         // A declared object the tree does not hold is new, and replaces what held its name, as each object a parse
         // into a name writes does.
@@ -3555,7 +3536,8 @@ impl Compiler<'_> {
                     declared.push(match self.held_type(target, &name, ty) {
                         Some(ty) => field(name, ty),
                         None => {
-                            let Holds { ty, time_source } = holds.under(self.produces, &name);
+                            let path = tree::join(schema_path(target), &k);
+                            let Holds { ty, time_source } = holds.under(self.produces, &path);
                             DeclaredField { name, ty, time_source }
                         }
                     });

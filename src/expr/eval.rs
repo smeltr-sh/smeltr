@@ -296,7 +296,7 @@ fn unclaimed_of(col: &Column, rows: usize, ctx: &mut Ctx) -> Column {
 
 /// `IrKind::Merge`: each row's object is built from the layers in order. A key lays its value at its name, replacing
 /// everything under it, and a null there removes it; a key the row gives as null lays nothing. A spread lays each key
-/// of the object the row holds. A row whose object ends up empty is null.
+/// of the object the row holds, an object over the object of its name. A row whose object ends up empty is null.
 fn eval_merge(layers: &[Layer], batch: &Batch, ctx: &mut Ctx, rows: usize) -> Column {
     use crate::format::tag::{self, Tag};
     // Each key only the row knows, and each layer's value.
@@ -325,7 +325,7 @@ fn eval_merge(layers: &[Layer], batch: &Batch, ctx: &mut Ctx, rows: usize) -> Co
                     }
                     (Layer::Spread(_), Some(Tag::Object(entries))) if fields.is_empty() => fields = entries,
                     (Layer::Spread(_), Some(Tag::Object(entries))) => {
-                        tag::write_each(&mut fields, entries.into_iter().map(|(k, v)| (k, Some(v))).collect());
+                        tag::lay(&mut fields, entries);
                     }
                     (Layer::Spread(_), _) => {}
                 }

@@ -260,6 +260,7 @@ impl<'e> Draft<'e> {
         for (key, node) in &o.fields {
             let at = tree::child(name, key);
             let laid = match (self.fields.remove(key), node) {
+                (_, Node::Leaf(slot)) if syms.filled.contains(slot) => Part::Leaf(Source::Slot(*slot)),
                 // An earlier spread's unclaimed fields may hold the key, which the leaf lays over (rule 3).
                 (None, Node::Leaf(slot)) => {
                     Part::Leaf(self.unclaimed.iter().rev().fold(Source::Slot(*slot), |top, u| {
