@@ -63,10 +63,10 @@ is drawn in [`data-paths.md`](../data-paths.md).
 
 ## Source
 
-A source hands over a batch and, when told, commits it. A source whose reader
-polls it holds what it has received in an inbox until its reader takes it. It
-hands over a batch once it holds a batch's worth or its oldest record has
-waited a moment, so records arriving a few at a time still make whole batches.
+A source hands over a batch and, when told, commits it. A polled source holds
+received items in an inbox until the reader takes them. It hands over a batch
+once it holds a batch's worth or its oldest record has waited a moment, so
+records arriving a few at a time still make whole batches.
 
 ### What divides a source's input
 
@@ -196,8 +196,8 @@ slices.
 
 A route selects a pipeline for a source's records.
 
-- Routes have no order: every route sees every record of its source, and a
-  record two routes match runs both pipelines.
+- Routes have no order: every route sees every record of its source, and
+  records matching two routes run both pipelines.
 - Delivery belongs to the route as a list of rules over the pipeline's
   output. Rules are additive, so a record matching two goes to both.
 - Every record a pipeline finishes is delivered, dropped by a drop its author
