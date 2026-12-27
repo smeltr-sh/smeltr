@@ -223,10 +223,11 @@ log { source(s_src); destination(d_smeltr); };`;
     <dt><strong>The sender cannot connect</strong></dt>
     <dd>
       Check that the port is open on every worker and that the sender's address reaches them. A
-      receiver with <code>trustedAuthorities</code> or <code>senderFingerprints</code> refuses, in
-      the handshake, a sender whose certificate neither chains to one of the authorities nor is
-      named by its fingerprint, and one with <code>senderNames</code> a sender issued to none of them.
-      A receiver with a Source error on the Issues page takes no connections until you fix the error.
+      receiver with <code>trustedAuthorities</code> or <code>senderFingerprints</code> refuses a
+      sender in the handshake if its certificate has expired, or if no authority there issued it and
+      you neither pasted it nor named its fingerprint. With <code>senderNames</code>, it also
+      refuses a sender whose certificate is issued to none of those names. A receiver with a Source
+      error on the Issues page takes no connections until you fix the error.
     </dd>
     <dt><strong>The sender connects and is closed at once</strong></dt>
     <dd>
@@ -300,21 +301,23 @@ log { source(s_src); destination(d_smeltr); };`;
       <a href="/docs/certificates#connectors">certificate</a>, the receiver serves TLS (RFC 5425)
       with it. With
       <code>trustedAuthorities</code> or <code>senderFingerprints</code>, every sender must present
-      a certificate that chains to one of the authorities or is named by its fingerprint. With
+      a certificate that one of the authorities issued, or one that you pasted into
+      <code>trustedAuthorities</code>
+      or named by fingerprint. With
       <code>allowFrom</code> empty, every sender TLS admits is admitted.
     </li>
     <li>
       <strong>Fingerprints:</strong> <code>senderFingerprints</code> admits a sender by its own
       certificate, whoever issued it, such as a self-signed one. Each is the certificate's
       fingerprint as RFC 5425 writes one, <code>sha-256:AB:CD:…</code>, which
-      <a href="/docs/certificates">Admin &rarr; Certificates</a> copies for a certificate it holds. The
-      certificate's dates are not checked, so a sender stays admitted after its certificate expires until
-      its fingerprint is removed.
+      <a href="/docs/certificates">Admin &rarr; Certificates</a> copies for a certificate it holds. A
+      sender whose certificate has expired is refused, so replace the fingerprint when the sender renews
+      its certificate.
     </li>
     <li>
-      <strong>Host names:</strong> with <code>senderNames</code>, of the senders whose certificate
-      chains to <code>trustedAuthorities</code>, only those issued to one of the names are admitted.
-      <code>*.example.com</code> stands for any one host in example.com.
+      <strong>Host names:</strong> with <code>senderNames</code>, the receiver admits only senders
+      whose certificate is issued to one of the names. <code>*.example.com</code> stands for any one host
+      in example.com.
     </li>
   </ul>
   <p>With both, a sender must connect from a listed network and present a certificate.</p>

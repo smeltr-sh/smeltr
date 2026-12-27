@@ -342,8 +342,9 @@ PEM in the bundle. A worker presents the entry's newest version. A form's
 save refuses a name the list does not hold. A client
 trusts the authorities on top of the public roots, Mozilla's and its host's,
 unless told to trust the authorities alone; a receiver serves the certificate,
-admits a sender by the authorities or by the certificate fingerprints the
-receiver lists, and trusts no public root. One shape for every
+admits a sender by the authorities, by the sender's own certificate pasted among
+them, or by the certificate fingerprints the receiver lists, and trusts no
+public root. One shape for every
 connector, because a connector must not have to know that one kind of client
 reaches TLS through properties and another through a client the code builds.
 TLS a connector also answers by hand, or under a protocol that negotiates no

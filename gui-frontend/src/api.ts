@@ -87,15 +87,15 @@ export type TlsDto = {
   /** The certificate it presents, from the list on Admin -> Certificates, by name. A worker presents the newest
    * version. A receiver serves TLS only with one. */
   certificate?: string;
-  /** PEM. What the far end's certificate must chain to; several may follow one another. A receiver admits a sender
-   * by these alone. */
+  /** PEM. What the far end's certificate must chain to; several may follow one another. A receiver also admits a
+   * sender whose own certificate is one of these. */
   trustedAuthorities?: string;
   /** Absent is true: a client trusts the public roots and `trustedAuthorities` both. False trusts `trustedAuthorities` alone. */
   trustPublic?: boolean;
   /** A receiver's: senders it admits by their own certificate, whoever issued it, as RFC 5425 writes a fingerprint,
    * `sha-256:AB:CD:…`. Mirrors `config_file::dto::ServedTlsDto`. */
   senderFingerprints?: string[];
-  /** A receiver's: of the senders `trustedAuthorities` vouch for, only those issued to one of these hosts. */
+  /** A receiver's: it admits only senders whose certificate is issued to one of these hosts. */
   senderNames?: string[];
 };
 
