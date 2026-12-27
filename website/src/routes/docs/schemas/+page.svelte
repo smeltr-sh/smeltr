@@ -227,10 +227,9 @@
       schema listed first in the <strong>Produces</strong> bar.
     </li>
     <li>
-      If several pipelines write one table, empty comments get their descriptions from the pipeline
-      that sends the first record after Smeltr opens the table.
+      If your catalog refuses a long description, shorten it. Until then, Smeltr logs a warning and
+      adds none of the table's comments.
     </li>
-    <li>Smeltr cuts a description to 255 bytes.</li>
   </ul>
   <h2 id="fields">Fill in a schema's fields</h2>
   <p>

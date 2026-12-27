@@ -668,17 +668,11 @@ pub(crate) fn takes_leaf(t: &DataType, own: impl FnOnce(&DataType) -> bool, narr
         && (own(t) || narrow.is_some_and(|to| crate::io::parquet::narrows(t, &to)))
 }
 
-/// The most bytes a column's comment has: AWS Glue takes no more
-/// (https://docs.aws.amazon.com/glue/latest/dg/aws-glue-api-catalog-tables.html).
-const COMMENT_BYTES: usize = 255;
-
-/// The comment for the column at `path`: the description `schemas` give its field, on one line and at most
-/// `COMMENT_BYTES` long. None when they give none.
+/// The comment for the column at `path`: the description `schemas` give its field, on one line. None when they give
+/// none.
 pub(crate) fn comment(schemas: &[Arc<crate::schema::Schema>], path: &str) -> Option<String> {
     let words: Vec<&str> = crate::schema::description(schemas, path)?.split_whitespace().collect();
-    let mut text = words.join(" ");
-    text.truncate(text.floor_char_boundary(COMMENT_BYTES));
-    Some(text)
+    Some(words.join(" "))
 }
 
 /// Logs whether `destination` gave `table`'s columns comments. Records are written with or without them.
@@ -1194,7 +1188,7 @@ pub(crate) mod tests {
     }
 
     /// One or two schemas that each describe some of `record`'s fields, at any depth, in the kinds of text a person
-    /// writes: blank, on several lines, or too long for a comment.
+    /// writes: blank, on several lines, or long.
     pub(crate) fn describing_some(rng: &mut Rng, record: &DataType) -> Vec<Arc<crate::schema::Schema>> {
         fn walk(t: &DataType, path: &str, out: &mut Vec<String>) {
             match t {
@@ -1250,13 +1244,8 @@ pub(crate) mod tests {
                 .flat_map(str::split_whitespace)
                 .collect();
             let description = words.join(" ");
-            let right = match had.is_empty() {
-                false => now == had,
-                true if description.len() <= 255 => *now == description,
-                // Cut at the last character that fits, and none is over 4 bytes.
-                true => description.starts_with(now) && (252..=255).contains(&now.len()),
-            };
-            if !right {
+            let expected = if had.is_empty() { &description } else { had };
+            if now != expected {
                 return Err(format!(
                     "{path} had the comment {had:?}, its description is {description:?}, and it has {now:?}"
                 ));
