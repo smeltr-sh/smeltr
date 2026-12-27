@@ -582,10 +582,7 @@ pub(crate) fn write_each<'d>(fields: &mut Vec<(Cow<'d, str>, Tag<'d>)>, writes: 
 /// `over` laid over `fields`: an object over the object of its name, a key at a time, and any other value in place of
 /// what is there.
 pub(crate) fn lay<'d>(fields: &mut Vec<(Cow<'d, str>, Tag<'d>)>, over: Vec<(Cow<'d, str>, Tag<'d>)>) {
-    let mut laid = Keys::default();
-    for (key, value) in std::mem::take(fields) {
-        laid.push(key, value);
-    }
+    let mut laid: Keys<_, _> = std::mem::take(fields).into_iter().collect();
     for (key, value) in over {
         let beneath = laid.find(&key).and_then(|i| laid.at_mut(i));
         match (beneath, value) {

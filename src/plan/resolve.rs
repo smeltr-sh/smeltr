@@ -1506,8 +1506,16 @@ pub(crate) fn source_ir(
         Source::Expr(e) => resolve(e, syms, res)?,
         Source::Slot(s) => field_ir(*s, span, syms),
         Source::Unclaimed(s, removed) => unclaimed_ir(*s, removed, span),
-        // `top ?? beneath`, as an author would write it.
-        Source::Over(top, beneath) => blend(None, source_ir(top, syms, res)?, source_ir(beneath, syms, res)?)?,
+        // `top ?? beneath`, as an author would write it. A key nothing names takes the type of the field it meets, as a
+        // key a parse finds does.
+        Source::Over(top, beneath) => {
+            let (laid, held) = (source_ir(top, syms, res)?, source_ir(beneath, syms, res)?);
+            let laid = match **top {
+                Source::Member(..) if held.ty != DataType::Null => coerce_ir(laid, &held.ty, span)?,
+                _ => laid,
+            };
+            blend(None, laid, held)?
+        }
         Source::Member(value, member) => {
             let base = source_ir(value, syms, res)?;
             let index = Ir::new(DataType::Str, base.span, IrKind::Literal(Value::Str(member.clone())));

@@ -2284,9 +2284,6 @@ impl Compiler<'_> {
                     },
                     here,
                 ),
-                (None, _) if root && let Some(keys) = self.unnamed_keys(source) => {
-                    self.lay_apart(source, keys, here);
-                }
                 (_, None) if !root => return self.err(Some(id), format!("`{target}` is not a field")),
                 (_, Some(Node::Leaf(s))) if !root && *self.syms.type_of(*s) != DataType::Variant => {
                     let held = self.syms.type_of(*s).spell();
@@ -2326,59 +2323,6 @@ impl Compiler<'_> {
                 }
             }
         }
-    }
-
-    /// The keys nothing names of the object `source` names, at every depth, as one variant. `None` where it is known to
-    /// hold none, or names no object.
-    fn unnamed_keys(&self, source: &Expr) -> Option<Ir> {
-        fn keys(o: &Object, syms: &SymbolTable, span: Span) -> Option<Ir> {
-            let own = (o.unclaimed)
-                .filter(|&u| !syms.is_null(u))
-                .map(|u| Layer::Spread(unclaimed_ir(u, &o.removed, span)));
-            let under = o.fields.iter().filter_map(|(key, node)| match node {
-                Node::Object(o) => {
-                    let name = Ir::new(DataType::Str, span, IrKind::Literal(Value::Str(key.clone())));
-                    Some(Layer::Key(name, keys(o, syms, span)?))
-                }
-                Node::Leaf(_) => None,
-            });
-            let layers: Vec<Layer> = own.into_iter().chain(under).collect();
-            (!layers.is_empty()).then(|| Ir::new(DataType::Variant, span, IrKind::Merge(layers)))
-        }
-        match &source.kind {
-            ExprKind::Field(name) => keys(self.syms.object(name)?, &self.syms, source.span),
-            _ => None,
-        }
-    }
-
-    /// Lay the object `source` names into the record in two parts: `keys`, which nothing names, as a variant's, so each
-    /// takes the type of the field it meets; then its fields, each at its own type.
-    fn lay_apart(&mut self, source: &Expr, keys: Ir, here: Here) {
-        let ExprKind::Field(name) = &source.kind else {
-            unreachable!("`unnamed_keys` found an object by its name")
-        };
-        let fields: Vec<(Place, SlotId)> = (self.syms.object(name).into_iter().flat_map(Object::places))
-            .filter(|(place, _)| matches!(place, Place::Leaf(_)))
-            .map(|(place, slot)| (place.under(OBJECT_TEMP), slot))
-            .collect();
-        let slot = self.syms.temp(DataType::Variant, Origin::Temp);
-        self.emit_under(here.guard, Op::Eval { ir: keys }, slot, DataType::Variant, here.id);
-        let dest = Dest {
-            target: "",
-            ty: None,
-            merge: true,
-        };
-        self.parse_call(&ParseCall::variant(source, None), Some(slot), dest, here);
-        let scope = self.syms.open_scope(OBJECT_TEMP);
-        self.syms.unbind(OBJECT_TEMP);
-        for (place, slot) in &fields {
-            self.syms.put_place(place, *slot);
-        }
-        if !fields.is_empty() {
-            let object = Expr::new(source.span, ExprKind::Field(OBJECT_TEMP.to_string()));
-            self.object_assign(tree::ROOT, &[object], false, false, here);
-        }
-        self.syms.close_scope(&scope);
     }
 
     /// Run `write` with a name that holds `value`, an object the code writes or a parse gives, so what lays it down
