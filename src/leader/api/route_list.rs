@@ -313,7 +313,7 @@ impl Operation {
                 ),
                 (
                     422,
-                    "A field is missing or unknown, or the leader does not accept its value. Read `errors`.",
+                    "A field is missing or unknown, or the leader does not accept a value. Read `errors`.",
                 ),
             ]);
         }
