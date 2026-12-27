@@ -122,6 +122,7 @@ pub(crate) async fn overwrite(
             let failed = PushFailure {
                 tip: Some(tip),
                 message: refused_push(&branch),
+                logged: Default::default(),
                 refused: true,
                 host_tip,
                 at: now_millis(),

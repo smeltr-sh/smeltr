@@ -192,8 +192,8 @@ pub struct Reader {
     /// What it is blocked on, while `blocked`, which tells the leader what clears it. `None` exactly when
     /// `block_reason` is.
     pub block_cause: Option<BlockCause>,
-    /// Whether the last offset commit was refused, so the log fires on the transition rather than every turn.
-    commit_failing: bool,
+    /// Offset commits refused.
+    commit_failing: crate::logs::Relog,
     /// Why the last poll failed. `None` once a poll succeeds.
     poll_failure: Option<String>,
     /// A tracked batch the handoff would not take. Offered again before the next poll: it is already the oldest thing
@@ -203,10 +203,10 @@ pub struct Reader {
     pub membership_after: Duration,
     /// Since when the reader has been unable to take work. `None` while it is taking it.
     full_since: Option<std::time::Instant>,
-    /// The source letting senders go, said once per change and on the interval with what it dropped meanwhile.
+    /// The source letting senders go, and what it dropped since the last line.
     losing: crate::logs::Relog,
     dropped_unsaid: u64,
-    /// The source unreadable, said once per change and on the interval, with the recovery.
+    /// The source unreadable.
     unreachable: crate::logs::Relog,
     /// Recent refusals every destination this reader hears from gave, for the heartbeat. Shared with the transform
     /// threads serving the same destinations; a fresh, private ring until [`Reader::with_refusals`] injects a

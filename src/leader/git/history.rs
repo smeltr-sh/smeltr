@@ -64,9 +64,11 @@ pub fn diff_of_files(
 }
 
 /// One commit, as a history entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct CommitSummary {
     pub commit: String,
+    /// A deployed change's title, which is what the merge carried onto `main`.
     pub subject: String,
     pub body: String,
     /// Committer date, unix seconds.
@@ -77,9 +79,12 @@ pub struct CommitSummary {
     pub author: String,
     /// The account behind that name, taken back out of the synthetic address. `None` for a commit whose author is
     /// not one, which is what makes "mine" answerable without matching on display names.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub author_id: Option<String>,
     /// Who deployed it, where the commit says. `None` for anything but a deploy, where there is only one person.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub deployer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub deployer_id: Option<String>,
 }
 
@@ -431,16 +436,23 @@ impl gix::diff::blob::unified_diff::ConsumeHunk for Hunks {
 /// The newest `limit` commits reachable from `rev`, each with the files it touched.
 ///
 /// One tree diff per commit read, and each answers for itself.
-pub fn log(repo_path: &Path, rev: &str, limit: u32) -> Result<Vec<CommitSummary>, GitError> {
-    log_where(repo_path, rev, limit, |_| true)
+pub fn log(repo_path: &Path, rev: &str, limit: usize) -> Result<Vec<CommitSummary>, GitError> {
+    log_where(repo_path, rev, None, limit, |_| true)
+}
+
+/// Why a page of `main`'s history cannot be read on from the cursor given.
+pub(crate) fn no_such_page() -> GitError {
+    GitError::not_found("`before` does not name a page of main's history")
 }
 
 /// [`log`] of the commits whose files `keep` takes: the newest `limit` of those, read back as far as it takes to
-/// find them.
+/// find them. With `after`, only those the walk from `rev` reaches after that commit, and a refusal when it never
+/// reaches it.
 pub fn log_where(
     repo_path: &Path,
     rev: &str,
-    limit: u32,
+    after: Option<&str>,
+    limit: usize,
     mut keep: impl FnMut(&[String]) -> bool,
 ) -> Result<Vec<CommitSummary>, GitError> {
     let repo = open(repo_path)?;
@@ -467,9 +479,19 @@ pub fn log_where(
         Err(_) => None,
     };
 
+    let mut walk = repo.rev_walk([start]).all().map_err(|e| failed(e.to_string()))?;
+    if let Some(after) = after {
+        let after = gix::ObjectId::from_hex(after.as_bytes()).map_err(|_| no_such_page())?;
+        loop {
+            let passed = walk.next().ok_or_else(no_such_page)?;
+            if passed.map_err(|e| failed(e.to_string()))?.id == after {
+                break;
+            }
+        }
+    }
     let mut commits = Vec::new();
-    for info in repo.rev_walk([start]).all().map_err(|e| failed(e.to_string()))? {
-        if commits.len() >= limit as usize {
+    for info in walk {
+        if commits.len() >= limit {
             break;
         }
         let info = info.map_err(|e| failed(e.to_string()))?;

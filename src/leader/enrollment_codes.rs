@@ -9,7 +9,6 @@
 
 use crate::core::time::now_millis;
 use crate::enrollment_code::Authority;
-use crate::leader::relogged;
 use crate::leader::store::Actor;
 use crate::leader::{AppState, run_store, tls};
 use crate::sync::Mutex;
@@ -295,7 +294,7 @@ pub async fn withdraw_off_authority(state: &AppState, actor: &Actor) {
     }
 }
 
-pub(crate) static ENROLLMENT_RETRIED: Mutex<crate::logs::Relog> = relogged();
+pub(crate) static ENROLLMENT_RETRIED: Mutex<crate::logs::Relog> = Mutex::new(crate::logs::Relog::new());
 
 #[cfg(test)]
 mod tests {

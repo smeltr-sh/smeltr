@@ -95,6 +95,7 @@ pub(crate) mod table_source;
 pub mod trust;
 pub mod values;
 mod vended;
+pub(crate) mod writers;
 
 pub use stored::{Cells, RecordObject, SourceFields, raw_object, unclaimed_of, value_at};
 

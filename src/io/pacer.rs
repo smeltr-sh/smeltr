@@ -75,21 +75,16 @@ impl Pacer {
         self.relog();
     }
 
-    /// Logs the failure under way when it is due: on its first failure, when its message changes, and again every
-    /// [`crate::logs::RELOG_EVERY`] while it lasts, so its warning stands as long as it does.
+    /// Logs the failure under way when it is due.
     pub(crate) fn relog(&mut self) {
         let kind = self.kind;
-        if let Some(why) = self.failing.due() {
-            tracing::warn!(name: "poll_failed", target: "sources", kind, error = %why, "a source could not read; trying again");
-        }
+        crate::retry_failed!(self.failing.due(), name: "poll_failed", target: "sources", "a source could not read; trying again", kind);
     }
 
     /// A read landed: the failure is over, and the next one waits the first backoff.
     pub(crate) fn landed(&mut self) {
         self.backoff.succeeded();
-        if self.failing.clear() {
-            tracing::info!(name: "poll_recovered", target: "sources", kind = self.kind, "a source reads again");
-        }
+        crate::recovered!(self.failing.clear(), name: "poll_recovered", target: "sources", "a source reads again", kind = self.kind);
     }
 
     /// The failure under way.
@@ -124,17 +119,12 @@ impl Pacer {
     pub(crate) fn retry_now(&mut self) {
         self.backoff.retry_at = None;
     }
-
-    /// The failure under way, when it is due its log, counted as logged.
-    #[cfg(test)]
-    fn due(&mut self) -> Option<&str> {
-        self.failing.due()
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::logs::tried;
 
     #[test]
     fn an_asked_wait_is_honoured_and_never_less_than_the_first_backoff() {
@@ -162,17 +152,15 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_is_due_its_log_once_until_its_message_changes() {
+    fn a_failure_waited_out_is_logged_again_with_its_tries_and_its_end_once() {
         let mut p = Pacer::new("test");
-        p.failing.fail("down".into());
-        assert_eq!(p.due(), Some("down"));
-        assert_eq!(p.due(), None, "logged already");
-        p.failing.fail("down".into());
-        assert_eq!(p.due(), None, "the same failure again");
-        p.failing.fail("refused".into());
-        assert_eq!(p.due(), Some("refused"), "a changed message");
-        p.landed();
-        p.failing.fail("refused".into());
-        assert_eq!(p.due(), Some("refused"), "a fault that returns after a landed read");
+        let failed = |tries| [("poll_failed".to_string(), Some(tries))];
+        assert_eq!(tried(|| p.failed("down".into(), None)), failed(1));
+        assert_eq!(tried(|| p.failed("down".into(), None)), [], "logged already");
+        assert_eq!(tried(|| p.failed("down".into(), None)), [], "nor again");
+        p.failing.age();
+        assert_eq!(tried(|| p.relog()), failed(2), "the tries since the last line");
+        assert_eq!(tried(|| p.landed()), [("poll_recovered".to_string(), None)]);
+        assert_eq!(tried(|| p.landed()), []);
     }
 }

@@ -67,9 +67,9 @@ struct State {
     looked: Option<Instant>,
     /// A sender is looking up now; the others go on with what is known.
     looking: bool,
-    /// Sniffing never worked: said once per change and on the interval, until it does.
+    /// Sniffing failing, and no nodes known yet.
     failing: Relog,
-    /// A refresh failing while nodes are known: said the same way, cleared by one that lands.
+    /// A refresh failing while nodes are known.
     refreshing: Relog,
 }
 
@@ -112,14 +112,12 @@ impl Nodes {
         self.learn_if_due(deadline);
         let mut state = self.state();
         let now = Instant::now();
-        if let Some(why) = state.failing.due() {
-            tracing::warn!(
-                name: "sniff_failed", target: "destinations",
-                destination = %self.subject,
-                error = %why,
-                "an Elasticsearch destination could not learn the cluster's nodes, so it sends to the URL it was given"
-            );
-        }
+        crate::retry_failed!(
+            state.failing.due(),
+            name: "sniff_failed", target: "destinations",
+            "an Elasticsearch destination could not learn the cluster's nodes, so it sends to the URL it was given",
+            destination = %self.subject
+        );
         let alive: Vec<usize> = (0..state.nodes.len()).filter(|&i| state.nodes[i].alive(now)).collect();
         let in_zone: Vec<usize> = alive.iter().copied().filter(|&i| state.nodes[i].node.in_zone).collect();
         let from = if in_zone.is_empty() { alive } else { in_zone };
@@ -192,10 +190,8 @@ impl Nodes {
         state.looked = Some(Instant::now());
         match learned {
             Ok(nodes) => {
-                state.failing.clear();
-                if state.refreshing.clear() {
-                    tracing::info!(name: "refresh_recovered", target: "destinations", destination = %self.subject, "an Elasticsearch destination learned the cluster's nodes again");
-                }
+                let failed_secs = state.failing.clear().map(|lasted| lasted.as_secs());
+                crate::recovered!(state.refreshing.clear(), name: "refresh_recovered", target: "destinations", "an Elasticsearch destination learned the cluster's nodes again", destination = %self.subject);
                 let before: Vec<&Node> = state.nodes.iter().map(|l| &l.node).collect();
                 if before != nodes.iter().collect::<Vec<_>>() {
                     tracing::info!(
@@ -203,6 +199,7 @@ impl Nodes {
                         destination = %self.subject,
                         nodes = nodes.len(),
                         in_zone = nodes.iter().filter(|n| n.in_zone).count(),
+                        failed_secs,
                         "an Elasticsearch destination learned the cluster's nodes"
                     );
                 }
@@ -226,14 +223,12 @@ impl Nodes {
             // leaves the nodes already learned taking requests.
             Err(why) if state.nodes.is_empty() => state.failing.fail(why),
             Err(why) => {
-                if let Some(error) = state.refreshing.fail_due(why) {
-                    tracing::warn!(
-                        name: "refresh_failed", target: "destinations",
-                        destination = %self.subject,
-                        error,
-                        "an Elasticsearch destination could not refresh the cluster's nodes, so it sends to those it knew"
-                    );
-                }
+                crate::retry_failed!(
+                    state.refreshing.fail_due(why),
+                    name: "refresh_failed", target: "destinations",
+                    "an Elasticsearch destination could not refresh the cluster's nodes, so it sends to those it knew",
+                    destination = %self.subject
+                );
             }
         }
     }
