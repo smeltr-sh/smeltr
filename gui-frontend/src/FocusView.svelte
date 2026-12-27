@@ -34,7 +34,6 @@
   import { chartRange, type SourceGap } from './map';
   import {
     conditionLabel,
-    errorMessage,
     errorText,
     getSourceChart,
     getSourcePast,

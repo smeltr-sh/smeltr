@@ -33,11 +33,9 @@
     moveObjects,
     previewMove,
     errorMessage,
-    type MoveResult,
     type MoveRow,
   } from './api';
   import { editableAreas, type Area } from './areas';
-  import { bareError } from './errors.svelte';
   import { untrack } from 'svelte';
 
   let {

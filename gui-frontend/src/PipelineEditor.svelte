@@ -1461,16 +1461,14 @@
   // The sample's own types, as its source reads it before any step: what the
   // whole pipeline's "before" side declares.
   let sampleDeclared = $state<Declared | null>(null);
+  const declaring = new Latest();
 
   $effect(() => {
     const sample = lastSample;
     sampleDeclared = null;
-    if (!sample) return;
-    untrack(() => fetchPreview([], sample)).then(
-      (res) => {
-        if (lastSample === sample) sampleDeclared = res.ok ? declaredOf(res) : null;
-      },
-      () => {},
+    void declaring.ask(
+      async () => (sample ? untrack(() => fetchPreview([], sample)) : null),
+      (res) => (sampleDeclared = res?.ok ? declaredOf(res) : null),
     );
   });
 

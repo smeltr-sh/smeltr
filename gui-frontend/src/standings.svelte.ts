@@ -1,5 +1,6 @@
 import { editable } from './access';
 import { runTests } from './api';
+import { Latest } from './latest.svelte';
 import { standingOf, type Standing } from './objectChanges';
 
 /**
@@ -9,21 +10,20 @@ import { standingOf, type Standing } from './objectChanges';
  */
 export class Standings {
   of: Record<string, Standing> | undefined = $state();
-  #runs = 0;
+  #running = new Latest();
 
-  async run(ids: string[]): Promise<void> {
-    const run = ++this.#runs;
-    this.of = undefined;
+  run(ids: string[]): Promise<void> {
     // An empty `ids` would run every test.
-    if (!editable() || ids.length === 0) return;
-    this.of = {};
-    let found: Record<string, Standing> | undefined;
-    try {
-      const res = await runTests({ ids });
-      if (res.ok) found = Object.fromEntries(res.results.map((r) => [r.id, standingOf(r)]));
-    } catch {
-      // A failed run leaves `of` absent.
-    }
-    if (run === this.#runs) this.of = found;
+    const runs = editable() && ids.length > 0;
+    this.of = runs ? {} : undefined;
+    return this.#running.ask(
+      async () => (runs ? runTests({ ids }) : null),
+      (res) => {
+        this.of = res?.ok
+          ? Object.fromEntries(res.results.map((r) => [r.id, standingOf(r)]))
+          : undefined;
+      },
+      () => (this.of = undefined),
+    );
   }
 }
