@@ -2,8 +2,8 @@
 //!
 //! One provider, installed once at startup, taken from there by everything that opens a connection: the leader's
 //! server, a worker's heartbeat, the Elasticsearch transport and the git fetch inside curl. Kafka is not among
-//! them -- librdkafka speaks its own TLS, over the same AWS-LC module but with its own set of suites and groups,
-//! which the design document's Cryptography section states and this module cannot reach.
+//! them: librdkafka speaks its own TLS, over the same AWS-LC module, and [`KAFKA_TLS`] holds it to the same suites
+//! and groups, unless a connector's properties replace them.
 //!
 //! Every suite and group in it sits inside the linked module's validation boundary, because `rustls`'s `fips`
 //! feature leaves nothing else to offer. There is one set, so nothing selects between sets and no deployment
@@ -13,6 +13,24 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rustls::crypto::CryptoProvider;
+
+/// The librdkafka properties that hold Kafka's TLS to what the provider offers, in AWS-LC's names. The signature
+/// algorithms are the provider's, except those that AWS-LC's OpenSSL API cannot name.
+pub(crate) const KAFKA_TLS: [(&str, &str); 3] = [
+    (
+        "ssl.cipher.suites",
+        "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256:\
+         ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES128-GCM-SHA256:\
+         ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-GCM-SHA256",
+    ),
+    ("ssl.curves.list", "X25519MLKEM768:P-256:P-384"),
+    (
+        "ssl.sigalgs.list",
+        "ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384:ecdsa_secp521r1_sha512:ed25519:\
+         rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:\
+         rsa_pkcs1_sha256:rsa_pkcs1_sha384:rsa_pkcs1_sha512",
+    ),
+];
 
 /// The provider this process is using.
 ///
