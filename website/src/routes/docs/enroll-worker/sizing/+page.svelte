@@ -22,14 +22,7 @@
     { bytes: 800, logs: 'Suricata, FortiGate or Kubernetes container logs' },
     { bytes: 1600, logs: 'AWS CloudTrail events' },
   ];
-  const estimates = $derived(
-    gigabytes > 0
-      ? [
-          { tables: 'No', ...sizeFor(gigabytes, recordBytes, false) },
-          { tables: 'Yes', ...sizeFor(gigabytes, recordBytes, true) },
-        ]
-      : [],
-  );
+  const size = $derived(gigabytes > 0 ? sizeFor(gigabytes, recordBytes) : undefined);
 </script>
 
 <GuideLayout
@@ -58,17 +51,11 @@
   </div>
   <div class="table-scroll" role="status">
     <table>
-      <thead
-        ><tr
-          ><th
-            ><a href="#maintain-tables"><code>maintainTable</code></a> is on for an Iceberg or Delta table</th
-          ><th>Workers</th><th>Cores per worker</th><th>Memory per worker</th></tr
-        ></thead
-      >
+      <thead><tr><th>Workers</th><th>Cores per worker</th><th>Memory per worker</th></tr></thead>
       <tbody>
-        {#each estimates as e (e.tables)}
-          <tr><td>{e.tables}</td><td>{e.workers}</td><td>{e.cores}</td><td>{e.gib} GiB</td></tr>
-        {/each}
+        {#if size}
+          <tr><td>{size.workers}</td><td>{size.cores}</td><td>{size.gib} GiB</td></tr>
+        {/if}
       </tbody>
     </table>
   </div>
@@ -80,6 +67,7 @@
   <ul>
     <li>Times of day when more data than average arrives</li>
     <li>Pipelines that do a lot of work for each record</li>
+    <li><a href="#maintain-tables">Compaction of Iceberg and Delta tables</a></li>
     <li>Catching up after a worker or a destination was down</li>
   </ul>
 
@@ -222,20 +210,15 @@
     destination's tables then adds to what a worker needs. It can keep one core busy. If no core is
     free, it takes CPU time from the worker's other work. If a table has a sort order, compaction
     also uses the worker's free cores, and gives them up when other work needs them. It also takes a
-    share of the worker's <a href="#share-memory">memory</a>. You can:
+    share of the worker's <a href="#share-memory">memory</a>.
   </p>
   <ul>
-    <li>Leave the worker as it is, if its CPU has room for one more busy core.</li>
     <li>
-      Add cores, if it does not have that room, or if compaction of a table with a sort order takes
-      too long.
+      If other programs on the worker's host need some of its cores, set
+      <code>worker.runtime.thread_limit</code> below the number of cores the worker has. Transform then
+      has fewer threads, and compaction of a table with a sort order takes longer.
     </li>
-    <li>
-      Set <code>worker.runtime.thread_limit</code> below the worker's cores, to leave some for other programs
-      on its host. Transform then has fewer threads, and compaction of a table with a sort order takes
-      longer.
-    </li>
-    <li>Turn off <code>maintainTable</code>, if another tool maintains the table.</li>
+    <li>If another tool maintains the table, turn off <code>maintainTable</code>.</li>
   </ul>
 
   <h2 id="disk">Disk</h2>

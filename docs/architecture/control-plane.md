@@ -230,11 +230,14 @@ flowchart LR
   column. The curve always steps to a neighbouring range, so rows close together
   on it have close values in every column. Rows in one place are sorted by each
   column in turn.
-- A column's spread is a KLL sketch of its values. Each file's footer has the
-  sketch of each sort column, up to about 20 KB each for numbers and short text,
-  and the ranges that sorted the file. A merge adds up the sketches of the files
-  it reads instead of looking at every row again, so its sketches still count
-  rows that have been deleted. Each file it writes has a share of the sum.
+- A column's spread is a KLL sketch of its values. A column with many values in
+  a file is sampled. Its values are divided into groups of equal size. The
+  sketch takes one value from each group, picked at random, and counts it for
+  the whole group. Each file's footer has the sketch of each sort column, up to
+  about 20 KB each for numbers and short text, and the ranges that sorted the
+  file. A merge adds up the sketches of the files it reads instead of looking at
+  every row again, so its sketches still count rows that have been deleted. Each
+  file it writes has a share of the sum.
 - The table property `smeltr.sortRanges` has the table's ranges and the spread
   of its newest data, as much as fills one sorted file cluster. Each save
   replaces the whole property, so it does not grow. Every version checksum file

@@ -161,6 +161,10 @@
           {
             "text": "Workers can share their memory differently after the upgrade. If destinations or sources fall behind, raise `worker.runtime.destinations_weight` or `worker.runtime.sources_weight` in the worker's startup settings, or give the worker more memory. The number of sources and destinations no longer changes how much weight each part has.",
             "prs": [1878]
+          },
+          {
+            "text": "If a pipeline produces several schemas, check its Produces bar before you upgrade. Remove each schema whose records the pipeline does not write. After the upgrade, Smeltr reports a field that any one of the schemas requires and the pipeline never writes. It also reports a field whose type does not match one of the schemas, even if it matches another. These findings show in the pipeline editor, in review, and on the Issues page as Rows do not fit a schema. They never block a deploy. Before, a missing field was reported only when every schema required it, and a wrong type only when it matched none of the schemas that name the field.",
+            "prs": [2056]
           }
         ]
       },
@@ -230,6 +234,10 @@
           {
             "text": "In a Code step, you can now put a variant, such as `$.user`, in an array: write `[$.user]`, or use `push`, `insert` or `a[0] = $.user` on an `array<variant>`. An array can also mix types: `[1, \"a\"]`, `[1] + [\"a\"]` and `push([1], \"a\")` are each an `array<variant>`. `+`, `concat`, `slice`, `remove` and `resize` now also take arrays whose items are variants, objects or arrays. In a function you write, a parameter or return declared as `variant` now accepts a variant.",
             "prs": [2020]
+          },
+          {
+            "text": "In the pipeline editor's Fields menu, Export Elasticsearch mapping now uses a field's mapping even when another of the pipeline's schemas lists the field without one. Before, the field got the default mapping for its type.",
+            "prs": [2056]
           }
         ]
       },
@@ -470,7 +478,7 @@
             "prs": [1702]
           },
           {
-            "text": "The Size a worker page in the docs now estimates how many workers you need, and how many cores and how much memory to give each one. Enter how much uncompressed data you get per day, and choose your average record size. The estimate has no extra room, so add some for busy times. It also shows the size you need if Smeltr maintains your Iceberg or Delta tables.",
+            "text": "The Size a worker page in the docs now estimates how many workers you need, and how many cores and how much memory to give each one. Enter how much uncompressed data you get per day, and choose your average record size. The estimate has no extra room, so add some for busy times and for compaction of Iceberg and Delta tables.",
             "prs": [2055]
           },
           {
