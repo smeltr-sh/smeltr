@@ -195,12 +195,6 @@ described!(A B C D E F);
 /// A status that an operation refuses with, its cause and what to do about it.
 pub(crate) type Cause = (u16, &'static str);
 
-pub(crate) const NOT_FOUND: &str = "Something that the request names does not exist. Check its name or ID.";
-pub(crate) const CONFLICT: &str =
-    "The request does not fit the current state of what it changes. Read that state before you retry.";
-pub(crate) const UPSTREAM: &str =
-    "A service that the leader called did not answer as it should. `errors` says what happened.";
-
 /// A handler, and each status that it refuses with. Each status comes with why and what to do. One status can have
 /// several causes. Leave out what [`Operation::refusals`] adds.
 macro_rules! refusing {
@@ -954,7 +948,7 @@ mod tests {
 
     async fn answered(status: StatusCode, method: Method) -> StatusCode {
         let handler = move || async move { status };
-        let methods = Methods::<()>::new().get("Answer", "", refusing!(handler, 404 => NOT_FOUND));
+        let methods = Methods::<()>::new().get("Answer", "", refusing!(handler, 404 => "There is no such answer."));
         let mut router = Routes::new().route("/api/health", methods).router;
         let request = Request::builder().method(method).uri("/api/health");
         let request = request.body(axum::body::Body::empty()).unwrap();
