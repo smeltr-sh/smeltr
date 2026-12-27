@@ -282,7 +282,7 @@ What a beat that fails costs:
 - A beat past the leader's limit is refused, and its window is dropped rather
   than kept, since sent again it would be refused again. Its progress goes back
   for the next window.
-- A beat the leader cannot record is refused too, and its window goes again.
+- A beat the leader cannot record is refused too, and its window is re-sent.
   Only streams that will not write are left out and the rest recorded, since
   they would fail the same way every time the window came.
 - The last heartbeat is the notice that the worker is stopping, and nothing is
@@ -368,8 +368,8 @@ configuration and the clock rather than the traffic.
 
 ### What a record no route took is keyed by
 
-A record no route took is keyed on every batch, because a stream nothing
-selects is what those records are. Its key is:
+A record no route took is keyed on every batch, representing streams formed by
+unrouted records. Its key is:
 
 - a HEC or S2S sender's sourcetype,
 - an Elasticsearch sender's index,
