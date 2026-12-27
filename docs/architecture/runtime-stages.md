@@ -124,8 +124,9 @@ always does.
 An S2S receiver is the exception for one case. A Splunk forwarder sends no
 more of a line while its window, the bytes it has sent and not had
 acknowledged, is full. So the receiver acknowledges a line longer than the
-window before the line ends, and a stop, a crash or a destination giving back
-its memory before then loses it.
+window before the line ends. The line is lost if the receiver stops before the
+line ends. It is also lost if, before the line is delivered, the receiver
+crashes or a destination gives back its memory.
 
 A receiver counts everything it holds against one ceiling.
 
