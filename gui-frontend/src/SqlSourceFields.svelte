@@ -517,6 +517,11 @@
       <p class="banner">
         This poll is not checked yet. Run again checks its plan and shows what it would read.
       </p>
+    {:else if ran.verdict.type === 'indexed' && ran.verdict.indexes.length === 0}
+      <p class="banner good">
+        Each poll reads the table in full; this is fine for small tables. If the table grows, add an
+        index.
+      </p>
     {:else if ran.verdict.type === 'indexed'}
       <p class="banner good">
         Each poll reads through {ran.verdict.indexes.length === 1 ? 'the index' : 'the indexes'}
