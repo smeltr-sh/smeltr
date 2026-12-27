@@ -81,7 +81,8 @@ pub use load::{
     validation_errors_at,
 };
 pub(crate) use load::{
-    RESERVED_KAFKA_PROPS, TLS_KAFKA_PROPS, line_breaker_refusal, plain_off_this_host, source_kind, web_url,
+    RESERVED_KAFKA_PROPS, TLS_KAFKA_PROPS, from_file_config_at, line_breaker_refusal, plain_off_this_host, source_kind,
+    web_url,
 };
 pub(crate) use merge::{
     SectionMerge, Side, is_object_file, is_section_file, merge_section, text_merge_keeps_each_side,

@@ -10,8 +10,8 @@ use axum::response::{IntoResponse, Response};
 
 use crate::config_file::{self, LookupSourceDto, LookupTableDto};
 use crate::leader::api::config::{
-    Addressed, BAD_NAME_OR_COMMIT, BAD_WRITE, BRANCH_MOVED, ConfigQuery, NO_GROUP, NOT_IN_HISTORY, Save, Touches,
-    Writing,
+    Addressed, BAD_NAME_OR_COMMIT, BAD_WRITE, BRANCH_MOVED, ConfigQuery, NO_GROUP, NOT_IN_HISTORY, Reading, Save,
+    Touches, Writing,
 };
 use crate::leader::api::route_list::{Methods, Routes, Shaped, Shapes, Types, refusing};
 use crate::leader::envelope::{Envelope, Refusal};
@@ -454,16 +454,22 @@ fn lookup_text_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<Lo
 fn read_lookup_file_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<(LookupFile, String), Refusal> {
     let path = &config_file::LookupPath::try_from(q.path.clone()).map_err(Refusal::invalid)?;
     let reading = q.read.open_in(data_dir, area)?;
+    let file = lookup_file(&reading, path, Refusal::not_found)?;
+    Ok((file, reading.commit))
+}
+
+/// The lookup file at `path` in what `reading` reads. `missing` makes the refusal when its commit does not have it.
+pub(crate) fn lookup_file(
+    reading: &Reading,
+    path: &config_file::LookupPath,
+    missing: fn(String) -> Refusal,
+) -> Result<LookupFile, Refusal> {
     let at = format!("{}/{path}", reading.prefix);
     if git::open_tree(&reading.repo, &reading.commit)?.size(&at)?.is_none() {
-        let missing = format!("lookup file `{path}` is not in commit {}", reading.commit);
-        return Err(Refusal::not_found(missing));
+        let why = format!("lookup file `{path}` is not in commit {}", reading.commit);
+        return Err(missing(why));
     }
-    let file = reading
-        .at()
-        .lookup(path)
-        .map_err(|e| Refusal::not_found(e.to_string()))?;
-    Ok((file, reading.commit))
+    (reading.at().lookup(path)).map_err(|e| Refusal::internal(e.to_string()))
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
