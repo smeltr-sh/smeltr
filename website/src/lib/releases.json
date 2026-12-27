@@ -171,7 +171,7 @@
             "prs": [2070]
           },
           {
-            "text": "Sources that read files, such as Amazon S3 and Azure Blob sources: in the first week after the upgrade, check yourself for directories that stop sending files. Smeltr learns these sources' directories again under their new names. Until it has, no issue says that one directory is below normal. Issues about a whole source, and about senders named by other fields, are still raised.",
+            "text": "Sources that read files, such as Amazon S3 and Azure Blob sources: in the first week after the upgrade, check for directories that stop sending files. Smeltr learns these sources' directories again under their new names. Until it has, no issue says that one directory is below normal. Issues about a whole source, and about senders named by other fields, are still raised.",
             "prs": [2089]
           }
         ]
