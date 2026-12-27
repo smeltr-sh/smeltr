@@ -48910,7 +48910,7 @@
           },
           "422": {
             "$ref": "#/components/responses/GET_api_settings_workers",
-            "description": "The stored time is shorter than 60 seconds or longer than 2592000 seconds. Set another with `PUT /api/settings/workers`."
+            "description": "The stored time cannot be read, or is not from 60 to 2592000 seconds. Set another with `PUT /api/settings/workers`."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_settings_workers"
@@ -50126,7 +50126,7 @@
           },
           "409": {
             "$ref": "#/components/responses/POST_api_workers__worker_id__restart",
-            "description": "The worker is not online, or there is no worker with this ID. Check `GET /api/workers`.\n\nThe worker is revoked, so it cannot take a request from the leader. Stop it where it runs. To replace it, enroll a new worker."
+            "description": "The worker is not online. Check `GET /api/workers`.\n\nThe worker is revoked, so it cannot take a request from the leader. Stop it where it runs. To replace it, enroll a new worker."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_workers__worker_id__restart"
@@ -50278,7 +50278,7 @@
           },
           "409": {
             "$ref": "#/components/responses/POST_api_workers__worker_id__shutdown",
-            "description": "The worker is not online, or there is no worker with this ID. Check `GET /api/workers`.\n\nThe worker is revoked, so it cannot take a request from the leader. Stop it where it runs. To replace it, enroll a new worker.\n\nThe worker runs inside the leader. It stops when the leader stops."
+            "description": "The worker is not online. Check `GET /api/workers`.\n\nThe worker is revoked, so it cannot take a request from the leader. Stop it where it runs. To replace it, enroll a new worker.\n\nThe worker runs inside the leader. It stops when the leader stops."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_workers__worker_id__shutdown"
