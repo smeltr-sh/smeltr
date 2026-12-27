@@ -137,7 +137,7 @@ pub(crate) fn squash_change_from(
 ) -> Result<Squash, GitError> {
     check_branch_name(branch)?;
     if branch == MAIN_BRANCH {
-        return Err(GitError::failed(format!(
+        return Err(GitError::invalid(format!(
             "{MAIN_BRANCH} is what a deploy moves, not what it deploys"
         )));
     }
