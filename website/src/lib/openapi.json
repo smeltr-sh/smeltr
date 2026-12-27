@@ -41533,7 +41533,7 @@
     },
     "/api/enrollment-codes": {
       "get": {
-        "description": "The answer never includes the code itself, which is shown only when it is issued.",
+        "description": "The answer never includes the code itself, which is shown only when it is issued. A code that can no longer be used stays in the list until every worker that used it is removed or forgotten.",
         "parameters": [],
         "responses": {
           "200": {

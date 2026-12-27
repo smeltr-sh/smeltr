@@ -773,9 +773,9 @@ pub(crate) struct EnrollmentCodeRecord {
 
 /// An enrollment code that can still bring a worker in, carrying only what deciding about one needs.
 ///
-/// Not an [`EnrollmentCodeRecord`]: that listing also answers with every enrollment code ever spent, as provenance, and
-/// reads each one's workers back in a query of its own. A rotation is watched on a poll a couple of seconds apart, and
-/// that is a scan it should not repeat.
+/// Not an [`EnrollmentCodeRecord`]: that listing also answers with enrollment codes that can no longer be used, while the
+/// leader still has a worker they brought in, and reads each one's workers back in a query of its own. A rotation is
+/// watched on a poll a couple of seconds apart, and that is a scan it should not repeat.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UsableEnrollmentCode {
     pub(crate) id: String,
