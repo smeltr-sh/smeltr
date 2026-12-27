@@ -1753,7 +1753,7 @@ impl Encoder {
                 .max_by_key(|(_, f)| held(f))
                 .map(|(p, _)| p.clone());
             let Some(most) = most.filter(|_| total >= share) else {
-                return Ok(share.saturating_sub(total));
+                return Ok(share.saturating_sub(total).max(share / 4));
             };
             let file = &mut self.open.get_mut(&most).expect("found just now").file;
             if file.encoder.in_progress_bytes() > 0 {

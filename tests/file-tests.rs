@@ -745,6 +745,24 @@ fn a_group_larger_than_a_row_group_is_written_in_several_row_groups() {
 }
 
 #[test]
+fn a_room_smaller_than_a_part_still_makes_row_groups_of_many_rows() {
+    let schema = raw_schema();
+    let mut c = config(&schema, Arc::new(Unpartitioned));
+    c.commit_interval = LONG;
+    let mut t = sharing(c, &[], TAKE_BYTES / 4);
+    let texts: Vec<String> = (0..6000).map(|i| format!("{i:08}").repeat(128)).collect();
+    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    assert!(t.deliver(1, &rows(&schema, &texts)).is_empty());
+    t.d.finish();
+    assert_eq!(t.completed(1), [1]);
+    let files = t.commits().concat();
+    let groups: usize = (files.iter())
+        .map(|file| file.metadata.as_ref().unwrap().num_row_groups())
+        .sum();
+    assert!(groups <= 12, "{groups} row groups");
+}
+
+#[test]
 fn a_row_group_ends_at_the_bytes_asked_past_a_files_share_or_short_of_it() {
     // Forty distinct texts of a mebibyte each, uncompressed.
     let texts: Vec<String> = (0..40u8)
@@ -1621,7 +1639,11 @@ fn a_file_that_ends_at_its_take_gets_no_rows_after_one_that_makes_room() {
     assert_eq!(t.completed(32), (1..=32).collect::<Vec<_>>());
     let files = t.commits().concat();
     assert_eq!(files.iter().map(|f| f.record_count).sum::<u64>(), 32);
-    assert!(files.len() > 2, "a file that is taken from ends");
+    let files = files.len();
+    assert!(
+        (3..=16).contains(&files),
+        "a file that is taken from ends, and no other: {files}"
+    );
 }
 
 /// Twenty-six files of a hundred columns would use more than the open files' room if each opened its columns at its
