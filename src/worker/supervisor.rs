@@ -1513,7 +1513,7 @@ impl Supervisor {
         };
         match (slot::exited(handle), content) {
             (Exited::Running(handle), Some(content)) => Slot::Running { handle, inbox, content },
-            (Exited::Running(handle) | Exited::Unconfirmed(handle), None) => Slot::Blocked { handle, inbox },
+            (Exited::Running(handle) | Exited::Unconfirmed(handle), None) => self.blocked(handle, inbox),
             (Exited::Unconfirmed(handle), Some(_)) => {
                 tracing::error!(
                     name: "exit_unconfirmed", target: "processes",
@@ -4132,6 +4132,16 @@ mod tests {
         );
         assert_eq!(*supervisor.commit.lock(), None, "it was still reported as running");
         assert!(supervisor.supervising.lock().failure.is_some(), "nothing said why");
+
+        *inbox.report.lock() = Some(report(progress_of("a", 3, "a3")));
+        supervisor.absorb(&inbox);
+        let slot = supervisor.retire_exited(slot, &mut s);
+        assert!(matches!(slot, Slot::Blocked { .. }), "the runtime's end was confirmed");
+        let held = supervisor.runtime.lock().clone().unwrap();
+        assert!(
+            held.state.single_worker.is_empty(),
+            "a later report offered its sources again"
+        );
     }
 
     /// A source is granted when it is new to the runtime, and again once a grant the runtime applied did not take
