@@ -310,13 +310,13 @@ fn unified_between(
 /// somebody else's commit on the branch they share, which is neither a branch against `main` nor a deploy.
 pub fn changed_between(repo_path: &Path, from: &str, to: &str) -> Result<Vec<FileChange>, GitError> {
     let repo = open(repo_path)?;
-    let (old, new) = (resolve(&repo, from)?, resolve(&repo, to)?);
+    let (old, new) = (commit_at(&repo, from)?, commit_at(&repo, to)?);
     files_between(&repo, old, new)
 }
 
 pub fn diff_between(repo_path: &Path, from: &str, to: &str, path: Option<&str>) -> Result<String, GitError> {
     let repo = open(repo_path)?;
-    let (old, new) = (resolve(&repo, from)?, resolve(&repo, to)?);
+    let (old, new) = (commit_at(&repo, from)?, commit_at(&repo, to)?);
     unified_between(&repo, old, new, path)
 }
 
@@ -926,6 +926,16 @@ mod tests {
         let diff = diff_between(&repo, &read_at, &moved, None).unwrap();
         assert!(diff.contains("-[{\"id\":\"one\"}]"), "{diff}");
         assert!(diff.contains("+[{\"id\":\"two\"}]"), "{diff}");
+
+        let tree = open(&repo)
+            .unwrap()
+            .rev_parse_single(format!("{moved}^{{tree}}").as_str())
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            changed_between(&repo, &read_at, &tree).unwrap_err().kind,
+            ErrorKind::NotFound
+        );
 
         // The branch against `main` is a different question, and answers both commits at once.
         let whole = diff_unified(&repo, "work", None).unwrap();

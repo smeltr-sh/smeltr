@@ -14,6 +14,7 @@ use axum::http::StatusCode;
 
 use crate::config_file;
 use crate::leader::access::{Access, Level};
+use crate::leader::api::remote::REMOTE_FAILED;
 use crate::leader::api::route_list::{Methods, Routes, refusing};
 use crate::leader::git::Diff;
 use crate::leader::store::Actor;
@@ -238,6 +239,9 @@ pub(crate) fn routes() -> Routes<AppState> {
                     409 => "Main on the Git remote is not at the leader's commit. Send `POST \
                         /api/settings/git-remote/sync`, and then merge main into the branch with `POST \
                         /api/branches/{name}/bring-current`.",
+                    422 => "The branch is main. Name a work branch. To deploy a commit that is on main, use `POST \
+                        /api/main/deploy`.",
+                    502 => REMOTE_FAILED,
                 },
             ),
         )

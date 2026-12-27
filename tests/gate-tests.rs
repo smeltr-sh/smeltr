@@ -3154,6 +3154,20 @@ fn a_request_refused_unread_ends_without_a_reset() {
     }
 }
 
+/// No sample or test can have an ID with no letter or digit, and main is not a change to deploy: the request's mistake,
+/// not the leader's.
+#[test]
+fn what_a_request_can_never_name_answers_422() {
+    let leader = start("never-named");
+    let admin = operator(&leader);
+    for path in ["/api/areas/shared/samples/--", "/api/areas/shared/tests/--"] {
+        let (status, answer) = leader.get_as(&admin.session, path);
+        assert_eq!(status, 422, "{path}: {answer}");
+    }
+    let (status, answer) = leader.post_as(&admin, "/api/branches/main/deploy", serde_json::json!({}));
+    assert_eq!(status, 422, "{answer}");
+}
+
 /// A commit, a branch or a lookup file that does not exist is the request's mistake, not the leader's: 404, not 500.
 #[test]
 fn what_does_not_exist_answers_404() {
