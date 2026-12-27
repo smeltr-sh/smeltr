@@ -107,7 +107,6 @@
     if (op.answers) args.push("-F 'answers={}'");
     if (op.body !== undefined) args.push('--json @request.json');
     if (op.format === 'zip') args.push('-o export.zip');
-    if (op.format === 'openapi') args.push('-o openapi.json');
     args.push('"' + leader + examplePath(op, query) + '"');
     return args.join(' \\\n  ');
   }
@@ -150,11 +149,6 @@
     body fields, <code>?</code> marks an optional field. Review writes before running them against a
     live leader. See
     <a href="/docs/api/access">authentication and HTTP errors</a>.
-  </p>
-  <p>
-    To use the API in a tool that reads OpenAPI, <a href="#get-openapi.json"
-      >download the OpenAPI file from your leader</a
-    >.
   </p>
   {#if ready}
     <div class="filters" data-pagefind-ignore>
@@ -245,7 +239,6 @@
                 Success returns an <code>application/zip</code> download. Check the HTTP status before
                 extracting it.
               </p>
-            {:else if op.format === 'openapi'}<p>Success returns the file.</p>
             {:else if op.format === 'metrics'}<pre><code># TYPE smeltr_warning gauge</code></pre>
             {:else}
               <p><strong>Example success response</strong></p>

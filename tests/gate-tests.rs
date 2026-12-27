@@ -323,7 +323,6 @@ const SESSIONLESS: &[(&str, &str)] = &[
     ("GET", "/api/auth/oidc/start"),
     ("GET", "/api/auth/oidc/callback"),
     ("GET", "/api/docs"),
-    ("GET", "/api/openapi.json"),
     ("GET", "/api/health"),
     ("GET", "/api/docs/page"),
     ("POST", "/api/worker/heartbeat"),
@@ -742,20 +741,6 @@ fn anyone_reads_the_docs() {
     assert_eq!(anonymous_get(&leader.base, "/api/docs?q=kafka"), 200);
     // Were the route not public, the gate would refuse this request before the handler looked for the page.
     assert_eq!(anonymous_get(&leader.base, "/api/docs/page?path=/docs/none"), 404);
-}
-
-/// The OpenAPI file answers a caller with no session: the website's file, with this leader's version and address.
-#[test]
-fn anyone_downloads_the_openapi_file() {
-    let leader = start("openapi");
-    let response = ureq::get(format!("{}/api/openapi.json", leader.base)).call().unwrap();
-    assert_eq!(response.headers()["content-type"], "application/json");
-    let mut body = response.into_body();
-    let document: serde_json::Value = body.with_config().limit(1 << 24).read_json().unwrap();
-    let mut expected = smeltr::leader::api::openapi();
-    expected["info"]["version"] = smeltr::version::RELEASE.unwrap_or(smeltr::version::VERSION).into();
-    expected["servers"] = serde_json::json!([{ "url": leader.base }]);
-    assert!(document == expected, "{} {}", document["info"], document["servers"]);
 }
 
 /// The status route answers anonymously rather than refusing: it is what the GUI asks to find out whether there
@@ -3194,9 +3179,9 @@ fn the_openapi_file_is_what_a_leader_answers() {
             let place = format!("/paths/{}/{method}", route.replace('/', "~1"));
             let responses = operation["responses"].as_object().unwrap();
             let success = responses.iter().find(|(status, _)| status.starts_with('2'));
-            // A redirect has no success with a body, and the OpenAPI file has no schema.
+            // A redirect has no success with a body.
             let Some((status, answer)) = success else { continue };
-            if contract.called.contains(&place) || answer["content"]["application/json"]["schema"].is_null() {
+            if contract.called.contains(&place) || answer["content"]["application/json"].is_null() {
                 continue;
             }
             let name = format!("{} {route}", method.to_uppercase());

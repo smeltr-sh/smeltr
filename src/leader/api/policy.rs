@@ -158,8 +158,8 @@ pub fn need(method: &Method, path: &str) -> Need {
         | (Method::GET | Method::HEAD | Method::DELETE, ["agent", "conversations", _])
         | (Method::POST, ["agent", "conversations", _, "messages" | "stop" | "context"]) => Need::Account,
 
-        // The user docs, the OpenAPI file, the health check, and how a caller signs in.
-        (Method::GET | Method::HEAD, ["docs"] | ["docs", "page"] | ["openapi.json"] | ["health"])
+        // The user docs, the health check, and how a caller signs in.
+        (Method::GET | Method::HEAD, ["docs"] | ["docs", "page"] | ["health"])
         | (Method::GET | Method::HEAD | Method::DELETE, ["auth", "session"])
         | (Method::POST, ["auth", "login"] | ["auth", "session", "activity"])
         | (Method::PUT, ["auth", "password"])

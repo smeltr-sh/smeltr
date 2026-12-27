@@ -698,7 +698,11 @@ pub(crate) fn openapi(list: &[Listed]) -> Value {
         let done = match shapes.redirect {
             true => json!({ "303": { "description": "`Location` says where the browser goes next." } }),
             false => {
-                let done = json!({ "description": "Done. `errors` holds any warnings.", "content": answers(true) });
+                let description = match shapes.content_type {
+                    Some(_) => "Done.",
+                    None => "Done. `errors` holds any warnings.",
+                };
+                let done = json!({ "description": description, "content": answers(true) });
                 json!({ operation.success.to_string(): done })
             }
         };
@@ -742,6 +746,7 @@ pub(crate) fn openapi(list: &[Listed]) -> Value {
     let document = json!({
         "openapi": "3.1.0",
         "info": { "title": "Smeltr operator API", "version": "unreleased" },
+        "servers": [{ "url": "https://leader.example.com", "description": "Replace this address with your leader's." }],
         "paths": paths,
         "x-smeltr-types": named_types,
         "components": {
@@ -912,6 +917,14 @@ mod tests {
         let schema = shape::<Any>(&mut Types::new().answers);
         let fields = &schema.as_value()["properties"];
         assert_eq!((&fields["value"], &fields["list"]["items"]), (&json!({}), &json!({})));
+    }
+
+    #[test]
+    fn only_an_answer_that_has_errors_says_so() {
+        let document = openapi(&listed_routes());
+        let done = |path: &str| document["paths"][path]["get"]["responses"]["200"]["description"].clone();
+        assert_eq!(done("/api/metrics"), "Done.");
+        assert_eq!(done("/api/workers"), "Done. `errors` holds any warnings.");
     }
 
     #[test]
