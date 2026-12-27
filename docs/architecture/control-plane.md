@@ -338,7 +338,7 @@ leader, so a runtime hang is recoverable there and a supervisor hang is not.
 
 A blocked worker reports that it runs nothing, so the leader
 [moves its assignments](#when-an-assignment-moves) to other workers of the group
-once the grace period passes. If the runtime does read on, its records are
+once the grace period passes. If the runtime continues reading, its records are
 delivered twice. In a group with no other worker, those sources wait until the
 runtime is confirmed dead.
 
@@ -351,8 +351,8 @@ happen anyway is enforced without it: a runtime holds an advisory lock on its
 worker's directory for as long as it lives, and a runtime that cannot take that
 lock refuses to start. The operating system releases it when the holder exits,
 crash included. So an orphan draining alone keeps it, a replacement supervisor's
-first runtime is refused while that lasts, and two runtimes of one worker is the
-state the system has no way to reach rather than one it tries to avoid.
+first runtime is refused while that lasts, and running two runtimes for a single
+worker is prevented entirely rather than merely avoided.
 
 ## Warnings
 
