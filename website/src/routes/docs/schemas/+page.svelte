@@ -247,7 +247,10 @@
       If two of the pipeline's schemas describe one field, the column gets the description from the
       schema listed first in the <strong>Produces</strong> bar.
     </li>
-    <li>Smeltr cuts a description to 255 bytes.</li>
+    <li>
+      If your catalog refuses a long description, shorten it. Until then, Smeltr logs a warning and
+      adds none of the table's comments.
+    </li>
   </ul>
   <h2 id="fields">Fill in a schema's fields</h2>
   <p>

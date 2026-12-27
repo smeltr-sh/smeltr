@@ -3677,13 +3677,13 @@
       "name": "__destination.tableDescription",
       "type": "str",
       "setBy": "pipeline",
-      "what": "The comment for the Iceberg or Delta table that the record goes to, such as `\"One row for each login\"`. Smeltr adds it when it opens the table, if the table has no comment and `evolveSchema` is on. Null or blank text adds no comment. Smeltr puts the text on one line and cuts it to 255 bytes."
+      "what": "The comment for the Iceberg or Delta table that the record goes to, such as `\"One row for each login\"`. Smeltr adds it when it opens the table, if the table has no comment and `evolveSchema` is on. Null or blank text adds no comment. Smeltr puts the text on one line."
     },
     {
       "name": "__destination.columnDescriptions",
       "type": "{field: str}",
       "setBy": "pipeline",
-      "what": "The comments for the columns of an Iceberg or Delta table, such as `{ risk_score: \"Risk from 0 to 100\" }`. Write each text in quotes. Name a nested field by its path in quotes, such as `\"source.ip\"`. Each text takes the place of the description in the pipeline's schemas. Smeltr adds it when it opens the table, if the column has no comment and `evolveSchema` is on. Smeltr puts the text on one line and cuts it to 255 bytes."
+      "what": "The comments for the columns of an Iceberg or Delta table, such as `{ risk_score: \"Risk from 0 to 100\" }`. Write each text in quotes. Name a nested field by its path in quotes, such as `\"source.ip\"`. Each text takes the place of the description in the pipeline's schemas. Smeltr adds it when it opens the table, if the column has no comment and `evolveSchema` is on. Smeltr puts the text on one line."
     },
     {
       "name": "__destination.index",

@@ -69,12 +69,12 @@ blank among the records it is opened for. Each column without a
 comment—including nested columns—takes the description of its field. A pipeline
 describes its own fields in `__destination.columnDescriptions`, and that
 description wins over the schemas'. If two of its schemas describe a field, the
-one the pipeline lists first is used. A comment is cut to one line of at most
-255 bytes: AWS Glue takes no more for a column, and a table's comment has the
-same limit. A record that a destination refuses gives no description to the
-table that takes refused records. Smeltr never changes a comment that is already
-there. A comment that someone clears is given again the next time a destination
-opens the table. If a table refuses the comments, records are still written.
+one the pipeline lists first is used. The whole description is written, on one
+line. A record that a destination refuses gives no description to the table that
+takes refused records. Smeltr never changes a comment that is already there. A
+comment that someone clears is given again the next time a destination opens the
+table. If a table refuses one comment, it gets none of them, and records are
+still written.
 
 An Iceberg or Delta table can have a sort order. A destination's `sortOrder` is
 the default for every table it writes. A pipeline can name another, or set an

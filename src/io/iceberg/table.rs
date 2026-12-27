@@ -3136,12 +3136,10 @@ mod tests {
                 continue;
             }
             assert_eq!(described(&mut table, &schemas), ["comments_added"]);
-            // Of two bytes each, so a 128th would pass the 255 bytes.
-            let cut = "é".repeat(127);
             let expected = [
                 ("a", "two lines"),
                 ("kept", "an analyst's"),
-                ("source.ip", &cut),
+                ("source.ip", &long),
                 ("users", "who"),
                 ("users.name", "a name"),
             ]
