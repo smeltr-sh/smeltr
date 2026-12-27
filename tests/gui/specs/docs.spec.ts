@@ -382,3 +382,44 @@ test('a table beside the widest docs can be scrolled or folded to its last colum
   await expect(admin.getByRole('button', { name: 'zeek_dns fields' })).toBeVisible();
   await expect(admin.getByRole('button', { name: /^windows.* fields$/ })).toBeHidden();
 });
+
+test('a table that does not fold scrolls to its last column beside the widest docs', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  await api.put('/api/areas/shared/lookups?branch=work', [
+    { id: 'stores', type: 'inline', headers: ['store', 'region'], rows: [['a', 'west']] },
+  ]);
+  await api.put('/api/areas/shared/pipelines/store-regions?branch=work', {
+    id: 'store-regions',
+    name: 'store-regions',
+    steps: [
+      {
+        type: 'lookup',
+        id: 'west-region',
+        input: 'store',
+        table: 'stores',
+        matchKind: 'exact',
+        multiplicity: 'first',
+        keyColumn: 'store',
+        into: 'region',
+        outputs: ['region'],
+      },
+    ],
+  });
+  await admin.setViewportSize({ width: 1100, height: 900 });
+  await goto(admin, leader, '#/admin/system/logging');
+  await admin.getByRole('button', { name: 'Docs', exact: true }).click();
+  await drag(admin, admin.getByRole('separator', { name: 'Resize the docs panel' }), 0, 300);
+
+  await admin.getByLabel('class or service').selectOption('class:api');
+  await admin.getByRole('button', { name: 'Add', exact: true }).click({ timeout: 5_000 });
+  await expect(admin.getByLabel('level for api')).toBeVisible();
+
+  await goto(admin, leader, '#/build/lookups');
+  await admin.getByRole('tab', { name: 'Used by' }).click();
+  const last = admin.getByRole('columnheader', { name: 'reads → writes' });
+  await last.getByRole('button').click({ timeout: 5_000 });
+  await expect(last).toHaveAttribute('aria-sort', 'ascending');
+});

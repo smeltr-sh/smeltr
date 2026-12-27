@@ -338,24 +338,26 @@
 
 <!-- An MMDB file's facts are one row, which no sort orders: it comes without one. -->
 {#snippet facts(head: string[], body: unknown[][], sort?: TableSort<string>)}
-  <table class="facts">
-    <thead>
-      <tr>
-        {#each head as h, j (h)}
-          {#if sort}<th aria-sort={sort.aria(String(j))}
-              ><SortButton {sort} key={String(j)}>{h}</SortButton></th
-            >{:else}<th>{h}</th>{/if}
-        {/each}
-      </tr>
-    </thead>
-    <tbody>
-      {#each sort ? sorted(sort, head, body) : body as row (row)}
+  <div class="table-wrap">
+    <table class="facts">
+      <thead>
         <tr>
-          {#each row as v, j (j)}<td>{v === '' ? '—' : v}</td>{/each}
+          {#each head as h, j (h)}
+            {#if sort}<th aria-sort={sort.aria(String(j))}
+                ><SortButton {sort} key={String(j)}>{h}</SortButton></th
+              >{:else}<th>{h}</th>{/if}
+          {/each}
         </tr>
-      {/each}
-    </tbody>
-  </table>
+      </thead>
+      <tbody>
+        {#each sort ? sorted(sort, head, body) : body as row (row)}
+          <tr>
+            {#each row as v, j (j)}<td>{v === '' ? '—' : v}</td>{/each}
+          </tr>
+        {/each}
+      </tbody>
+    </table>
+  </div>
 {/snippet}
 
 {#if showJson && editor.loaded}

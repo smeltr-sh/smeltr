@@ -119,76 +119,82 @@
         class, a class and one type, or a service at its own level. A line takes the first override
         that names it: its class and type, then its service, then its class.
       {/snippet}
-      <table>
-        <thead><tr><th>For</th><th>Level</th><th></th></tr></thead>
-        <tbody>
-          {#each rows as row, i (key(row))}
-            {@const named = row.service ?? [row.class, row.type].filter(Boolean).join(' ')}
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>For</th><th>Level</th><th></th></tr></thead>
+          <tbody>
+            {#each rows as row, i (key(row))}
+              {@const named = row.service ?? [row.class, row.type].filter(Boolean).join(' ')}
+              <tr>
+                <td>
+                  {#if row.service}
+                    service <code>{row.service}</code>
+                  {:else}
+                    class <code>{row.class}</code>{#if row.type}, type <code>{row.type}</code>{/if}
+                  {/if}
+                </td>
+                <td>
+                  <select bind:value={row.level} aria-label="level for {named}">
+                    {#each labels as label (label)}<option value={label}>{label}</option>{/each}
+                  </select>
+                </td>
+                <td
+                  ><CrossButton
+                    removes
+                    label="Remove override"
+                    onclick={() => rows.splice(i, 1)}
+                  /></td
+                >
+              </tr>
+            {/each}
             <tr>
               <td>
-                {#if row.service}
-                  service <code>{row.service}</code>
-                {:else}
-                  class <code>{row.class}</code>{#if row.type}, type <code>{row.type}</code>{/if}
-                {/if}
+                <div class="for">
+                  <select bind:value={adding} aria-label="class or service">
+                    <option value="" disabled>choose…</option>
+                    <optgroup label="Classes">
+                      {#each classes as c (c)}<option value="class:{c}">{c}</option>{/each}
+                    </optgroup>
+                    <optgroup label="Services">
+                      {#each services as s (s)}<option value="service:{s}">{s}</option>{/each}
+                    </optgroup>
+                  </select>
+                  {#if adding.startsWith('class:')}
+                    <input
+                      bind:value={addingType}
+                      placeholder="type (optional)"
+                      aria-label="type"
+                    />
+                  {/if}
+                </div>
               </td>
               <td>
-                <select bind:value={row.level} aria-label="level for {named}">
+                <select bind:value={addingLevel} aria-label="level">
                   {#each labels as label (label)}<option value={label}>{label}</option>{/each}
                 </select>
               </td>
-              <td
-                ><CrossButton
-                  removes
-                  label="Remove override"
-                  onclick={() => rows.splice(i, 1)}
-                /></td
-              >
+              <td>
+                <Button
+                  type="button"
+                  disabled={added === null
+                    ? 'Choose a class or a service first.'
+                    : added.type !== undefined && !/^[a-z][a-z0-9]*(_[a-z0-9]+)*$/.test(added.type)
+                      ? 'A type is lower-case letters, digits and underscores.'
+                      : rows.some((r) => key(r) === key(added))
+                        ? 'An override already names this.'
+                        : ''}
+                  onclick={() => {
+                    if (added) rows.push(added);
+                    adding = '';
+                    addingType = '';
+                    addingLevel = 'trace';
+                  }}>Add</Button
+                >
+              </td>
             </tr>
-          {/each}
-          <tr>
-            <td>
-              <div class="for">
-                <select bind:value={adding} aria-label="class or service">
-                  <option value="" disabled>choose…</option>
-                  <optgroup label="Classes">
-                    {#each classes as c (c)}<option value="class:{c}">{c}</option>{/each}
-                  </optgroup>
-                  <optgroup label="Services">
-                    {#each services as s (s)}<option value="service:{s}">{s}</option>{/each}
-                  </optgroup>
-                </select>
-                {#if adding.startsWith('class:')}
-                  <input bind:value={addingType} placeholder="type (optional)" aria-label="type" />
-                {/if}
-              </div>
-            </td>
-            <td>
-              <select bind:value={addingLevel} aria-label="level">
-                {#each labels as label (label)}<option value={label}>{label}</option>{/each}
-              </select>
-            </td>
-            <td>
-              <Button
-                type="button"
-                disabled={added === null
-                  ? 'Choose a class or a service first.'
-                  : added.type !== undefined && !/^[a-z][a-z0-9]*(_[a-z0-9]+)*$/.test(added.type)
-                    ? 'A type is lower-case letters, digits and underscores.'
-                    : rows.some((r) => key(r) === key(added))
-                      ? 'An override already names this.'
-                      : ''}
-                onclick={() => {
-                  if (added) rows.push(added);
-                  adding = '';
-                  addingType = '';
-                  addingLevel = 'trace';
-                }}>Add</Button
-              >
-            </td>
-          </tr>
-        </tbody>
-      </table>
+          </tbody>
+        </table>
+      </div>
     </Field>
 
     {#if message}
