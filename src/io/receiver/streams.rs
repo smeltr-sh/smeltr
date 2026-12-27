@@ -273,15 +273,16 @@ pub(super) async fn serve_datagrams<C>(
     let mut failing = crate::logs::Relog::default();
     loop {
         let (length, peer) = match socket.recv_from(&mut buffer).await {
-            Ok((length, peer)) => (length.min(keep), peer),
+            Ok((length, peer)) => {
+                failing.clear();
+                (length.min(keep), peer)
+            }
             Err(e) => {
-                if let Some(error) = failing.fail_due(e.to_string()) {
-                    tracing::warn!(
-                        name: "receiver_datagram_failed", target: "sources",
-                        error,
-                        "a receiver could not read a datagram"
-                    );
-                }
+                crate::retry_failed!(
+                    failing.fail_due(e.to_string()),
+                    name: "receiver_datagram_failed", target: "sources",
+                    "a receiver could not read a datagram"
+                );
                 continue;
             }
         };
@@ -366,15 +367,16 @@ async fn serve_streams<H, F>(
             }
         };
         let (tcp, peer) = match accepted {
-            Ok(accepted) => accepted,
+            Ok(accepted) => {
+                accepting.clear();
+                accepted
+            }
             Err(e) => {
-                if let Some(error) = accepting.fail_due(e.to_string()) {
-                    tracing::warn!(
-                        name: "receiver_accept_failed", target: "sources",
-                        error,
-                        "a receiver could not accept a connection"
-                    );
-                }
+                crate::retry_failed!(
+                    accepting.fail_due(e.to_string()),
+                    name: "receiver_accept_failed", target: "sources",
+                    "a receiver could not accept a connection"
+                );
                 // Out of descriptors, accepting again at once fails again at once.
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;

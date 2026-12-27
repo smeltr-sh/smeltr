@@ -38,6 +38,7 @@ use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType as Arrow, Fields};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutPayload};
+use std::time::{Duration, SystemTime};
 use tokio_util::bytes::Bytes;
 
 use super::tests::{Table, config, str_col};
@@ -57,6 +58,8 @@ use crate::io::delta::log::{
 use crate::io::parquet::{Chunk, Columns};
 use crate::io::sort::curve::{self, tests::property_for};
 use crate::io::sort::{SortKey, SortOrder, Sorter};
+use crate::io::table::TableKey;
+use crate::io::writers::{WriterId, file_id_at, started};
 use crate::plan::config::OtherKeys;
 
 /// The seeds a run takes.
@@ -285,8 +288,10 @@ const COVERED: &[&str] = &[
     "old file the table names kept",
     "orphans kept, the table not maintained here",
     "table maintenance off",
+    "another worker's files left to it",
+    "another worker's old file compacted",
+    "orphans left to the caretaker",
     "sorted file cluster size",
-    "table not assigned",
     "created with a sort order",
     "sort order set",
     "sort order kept",
@@ -1845,6 +1850,10 @@ struct Run {
     apart: Rng,
     /// What sort orders are drawn from, apart for the same reason.
     sorts: Rng,
+    /// What the worker that opens the table and the names of old files are drawn from, apart for the same reason.
+    workers: Rng,
+    /// A second worker that writes the table.
+    second: WriterId,
     table: Table,
     log: Log,
     record: DataType,
@@ -1880,8 +1889,6 @@ struct Run {
     default: Option<Defaulting>,
     /// That column's default as it was when the writer last opened.
     opened_default: Option<ArrayRef>,
-    /// Whether the leader gives this worker the table, so this worker maintains it.
-    assigned: bool,
 }
 
 /// Runs seed `seed`. Err names the property it breaks.
@@ -1916,10 +1923,13 @@ fn run(seed: u64) -> Result<(), String> {
     };
     let table = Table::new();
     let log = table.log();
+    let mut workers = Rng::seeded(seed.rotate_left(29));
     let mut run = Run {
         rng,
         apart,
         sorts,
+        second: worker(&mut workers),
+        workers,
         log,
         table,
         record,
@@ -1949,8 +1959,6 @@ fn run(seed: u64) -> Result<(), String> {
         other_identity: BTreeMap::new(),
         default: None,
         opened_default: None,
-        // Drawn from a seed of its own, so it varies independently of the other options.
-        assigned: !Rng::seeded(seed.rotate_left(29)).chance(5),
     };
     let must_refuse = run.existing()?;
     run.harvest()?;
@@ -1973,7 +1981,13 @@ fn run(seed: u64) -> Result<(), String> {
                     run.other_compacted_commit(&mut compacting)?;
                 }
             }
-            16 => run.other_checkpoint()?,
+            16 => {
+                run.other_checkpoint()?;
+                // Compaction reads the checkpoint's files, and a commit soon after it leaves some of them out.
+                if compacting.chance(2) {
+                    run.maintain()?;
+                }
+            }
             17 => run.maintain()?,
             _ => {
                 reach("restart");
@@ -1990,11 +2004,11 @@ fn run(seed: u64) -> Result<(), String> {
 }
 
 impl Run {
-    /// Runs maintenance on the table once, as the assigned worker does every day, every hour and every minute.
+    /// Runs maintenance on the table once, as a worker does every day, every hour and every minute.
     fn maintain(&mut self) -> Result<(), String> {
         let (before, checked, compacted) = (self.latest(), self.checked.len(), self.compacted.len());
         let maintenance = *(self.rng).pick(&[Maintenance::Daily, Maintenance::Hourly, Maintenance::EveryMinute]);
-        crate::io::table::maintain_now(maintenance, &crate::memory_bank::ample());
+        crate::io::table::maintain_now(maintenance, "", &crate::memory_bank::ample());
         self.harvest()?;
         if self.latest() > before {
             reach("files compacted");
@@ -2012,9 +2026,10 @@ impl Run {
     /// with this one's, and under names starting with `_` or `.`), then runs the day's maintenance. Afterwards:
     /// - every file a commit added or removed is still there;
     /// - the planted files are still there;
-    /// - the assigned worker deleted each unreferenced file older than the table's
-    ///   `delta.deletedFileRetentionDuration`, and kept each younger one;
-    /// - a worker not assigned to the table deleted none.
+    /// - the worker deleted each unreferenced file older than the table's
+    ///   `delta.deletedFileRetentionDuration`, unless another worker's files are in the table, and kept each younger
+    ///   one;
+    /// - a worker that may not maintain the table deleted none.
     fn orphans_removed(&mut self) -> Result<(), String> {
         use futures_util::TryStreamExt;
         use object_store::ObjectStoreExt;
@@ -2068,7 +2083,7 @@ impl Run {
             .collect::<Result<_, _>>()?;
         let named_old = (named.iter()).any(|k| before.contains(k) && store.aged.lock().get(k).is_some_and(|d| *d > 7));
 
-        crate::io::table::maintain_now(Maintenance::Daily, &crate::memory_bank::ample());
+        crate::io::table::maintain_now(Maintenance::Daily, "", &crate::memory_bank::ample());
         self.harvest()?;
 
         let after = keys()?;
@@ -2080,7 +2095,7 @@ impl Run {
                 false => Err(format!("maintenance deleted {key}, which a checkpoint names")),
             }
         })?;
-        let maintains = self.config.changes.maintain_table && self.assigned;
+        let maintains = self.config.changes.maintain_table;
         for key in named
             .iter()
             .filter(|k| before.contains(*k))
@@ -2099,12 +2114,25 @@ impl Run {
                 ));
             }
         }
-        for key in old {
-            match (after.contains(key), maintains) {
-                (true, true) => return Err(format!("{key}, old and named by no commit, was kept")),
-                (false, false) => return Err(format!("{key} was deleted, and this worker may not maintain the table")),
-                _ => {}
+        // Another worker with files in the table may be its caretaker, which alone removes orphan files.
+        let writer = self.committer.as_ref().map(|c| &c.writer);
+        let is_alone = (named.iter())
+            .filter_map(|key| named_for(&json!({"path": key})))
+            .all(|(by, _)| Some(&by) == writer);
+        let kept = old.iter().filter(|key| after.contains(**key)).count();
+        match (kept, maintains) {
+            (0, true) => {}
+            (kept, true) if kept == old.len() && !is_alone => {
+                reach("orphans left to the caretaker");
+                return Ok(());
             }
+            (_, true) => return Err(format!("{kept} of {old:?}, old and named by no commit, were kept")),
+            (kept, false) if kept < old.len() => {
+                return Err(format!(
+                    "{kept} of {old:?} are left, and this worker may not maintain the table"
+                ));
+            }
+            _ => {}
         }
         if maintains {
             reach("orphans removed");
@@ -2473,12 +2501,6 @@ impl Run {
                 .open_as(&self.record, &self.config)
                 .map_err(|e| e.to_string()),
         };
-        // As the leader answers once the worker lists the table.
-        crate::io::table::assign(if self.assigned {
-            crate::io::table::listed()
-        } else {
-            Vec::new()
-        });
         self.harvest()?;
         match opened {
             // A table it may not change keeps its log, and one it may not create is refused for that.
@@ -2510,7 +2532,11 @@ impl Run {
             Ok(_) if no_max.is_some() && self.ids_without_max() != no_max => {
                 Err("the writer gave a new column an id in a table without maxColumnId".to_string())
             }
-            Ok(committer) => {
+            Ok(mut committer) => {
+                if self.workers.chance(8) {
+                    committer.writer = self.second.clone();
+                    committer.list();
+                }
                 if no_max.is_some() {
                     reach("mapping without maxColumnId written");
                 }
@@ -3066,7 +3092,14 @@ impl Run {
             0..=4 => {
                 reach("other add");
                 self.other_txn += 1;
-                let path = format!("other-{}.parquet", self.other_txn);
+                // Now and then a file that a worker started two days ago, which has stopped since.
+                let path = match self.workers.chance(8) {
+                    true => {
+                        let started = SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60);
+                        format!("{}.parquet", worker(&mut self.workers).name(&file_id_at(started)))
+                    }
+                    false => format!("other-{}.parquet", self.other_txn),
+                };
                 lines.push(json!({"txn": {"appId": OTHER, "version": self.other_txn}}));
                 let records = 1 + rng.below(5) as i64;
                 // A file whose only column is one the table lacks, for compaction to read.
@@ -3876,10 +3909,9 @@ impl Run {
             held += matches!(Name::of(&e.name), Name::Commit(_)) as i64;
             true
         })?;
-        match (held <= latest, self.config.changes.maintain_table && self.assigned) {
+        match (held <= latest, self.config.changes.maintain_table) {
             (true, false) => return Err("the log was cleaned, and this worker may not maintain the table".into()),
             (true, true) => reach("log cleaned"),
-            (false, false) if !self.assigned => reach("table not assigned"),
             (false, false) => reach("table maintenance off"),
             (false, true) => {}
         }
@@ -4008,14 +4040,28 @@ impl Run {
     }
 }
 
+/// The id of one of many workers.
+fn worker(rng: &mut Rng) -> WriterId {
+    WriterId::of_worker(&format!("w-{}", rng.below(1000)), &TableKey::default())
+}
+
+/// The worker that the name of the file of `action` gives, and whether it started the file at least a day ago.
+fn named_for(action: &Value) -> Option<(WriterId, bool)> {
+    let (writer, rest) = WriterId::split(action["path"].as_str()?.rsplit('/').next()?)?;
+    let age = SystemTime::now().duration_since(started(rest)?).unwrap_or_default();
+    Some((writer, age >= Duration::from_secs(24 * 60 * 60)))
+}
+
 impl Run {
     /// Each file that compaction writes holds the rows of the files it replaces, except the rows their deletion vectors
-    /// delete.
+    /// delete. A worker compacts its own files, and those of others only once they are a day old.
     fn check_compacted_rows(&self) -> Result<(), String> {
         let records = |file: &Value| -> Option<i64> {
             serde_json::from_str::<Value>(file["stats"].as_str()?).ok()?["numRecords"].as_i64()
         };
         let mut held: BTreeMap<String, i64> = BTreeMap::new();
+        // The table's files whose names say who wrote them.
+        let mut live: BTreeMap<String, (WriterId, bool)> = BTreeMap::new();
         for (version, bytes) in &self.history {
             let lines: Vec<Value> = (std::str::from_utf8(bytes).unwrap().lines())
                 .map(|l| serde_json::from_str(l).unwrap())
@@ -4023,9 +4069,20 @@ impl Run {
             // Each partition's rows before the compaction less those after it.
             let mut lost: BTreeMap<String, i64> = BTreeMap::new();
             let (mut groups, mut removed) = (0, BTreeMap::<String, (usize, usize)>::new());
+            let compacted_by = (lines.iter().filter_map(|l| l.get("add")))
+                .filter(|add| add["dataChange"] == json!(false))
+                .find_map(|add| named_for(add).map(|(writer, _)| writer));
             for line in &lines {
                 if let Some(remove) = line.get("remove").filter(|r| r["dataChange"] == json!(false)) {
                     let path = remove["path"].as_str().unwrap_or_default();
+                    if let (Some(by), Some((writer, is_old))) = (&compacted_by, named_for(remove))
+                        && writer != *by
+                    {
+                        if !is_old {
+                            return Err(format!("commit {version} of {by:?} compacts {path} of {writer:?}"));
+                        }
+                        reach("another worker's old file compacted");
+                    }
                     let rows = held
                         .get(path)
                         .ok_or(format!("commit {version} compacts {path}, which held no rows"))?;
@@ -4051,6 +4108,21 @@ impl Run {
             // One file is rewritten alone for its deleted rows, or to sort it.
             if removed.values().any(|files| *files == (1, 1)) {
                 reach("one file compacted for its deleted rows");
+            }
+            for line in &lines {
+                if let Some(path) = line["remove"]["path"].as_str() {
+                    live.remove(path);
+                }
+            }
+            if let Some(by) = &compacted_by
+                && live.values().any(|(writer, is_old)| writer != by && !is_old)
+            {
+                reach("another worker's files left to it");
+            }
+            for add in lines.iter().filter_map(|l| l.get("add")) {
+                if let (Some(path), Some(named)) = (add["path"].as_str(), named_for(add)) {
+                    live.insert(path.to_string(), named);
+                }
             }
             if let Some((partition, rows)) = lost.iter().find(|(_, rows)| **rows != 0) {
                 return Err(format!("commit {version} compacts {partition} and loses {rows} rows"));

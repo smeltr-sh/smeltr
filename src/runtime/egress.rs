@@ -396,15 +396,15 @@ const POLL_INTERVAL: Duration = Duration::from_millis(5);
 struct Stall {
     /// Since it last took any, or since its first failure or throttle.
     since: Instant,
-    /// When it was last logged, `None` while it has only throttled what it was sent.
-    logged: Option<Instant>,
+    /// Why it fails. Nothing while it has only throttled what it was sent.
+    failing: crate::logs::Relog,
 }
 
 impl Stall {
     fn begin() -> Stall {
         Stall {
             since: Instant::now(),
-            logged: None,
+            failing: crate::logs::Relog::new(),
         }
     }
 }
@@ -553,12 +553,6 @@ impl Drop for Egress {
 const RETRY_MIN: Duration = Duration::from_millis(50);
 const RETRY_MAX: Duration = Duration::from_secs(5);
 
-/// Whether a stall is due its log: it has none yet, or its last is [`crate::logs::RELOG_EVERY`] old, so the error
-/// the leader tells on Destination unreachable stands for the whole outage.
-fn stall_log_due(stall: Option<&Stall>) -> bool {
-    (stall.and_then(|s| s.logged)).is_none_or(|at| at.elapsed() >= crate::logs::RELOG_EVERY)
-}
-
 /// Tries `opener` until the destination opens or the deployment stops, reporting each failure as a stall.
 fn open(queue: &Queue, mut opener: Opener<dyn Destination>, metrics: &MetricsHandle, id: DestId, name: &str) {
     let mut backoff = RETRY_MIN;
@@ -570,7 +564,7 @@ fn open(queue: &Queue, mut opener: Opener<dyn Destination>, metrics: &MetricsHan
             }
             Err(e) => {
                 let why = queue.told(&e.message, e.sign_in_refused());
-                note_stall(queue, metrics, id, name, &why);
+                note_stall(queue, metrics, id, name, why);
                 queue.sleep(Phase::Running, backoff);
                 backoff = (backoff * 2).min(RETRY_MAX);
             }
@@ -636,7 +630,7 @@ fn run(queue: &Arc<Queue>, unopened: Option<Opener<dyn Destination>>, metrics: &
         if !failed_sends.is_empty() {
             for (delivery_unit, e) in failed_sends {
                 let why = queue.told(&e.message, e.sign_in_refused());
-                note_stall(queue, metrics, id, name, &why);
+                note_stall(queue, metrics, id, name, why);
                 again.push(failed(delivery_unit));
             }
             cut_off = false;
@@ -691,7 +685,7 @@ fn run(queue: &Arc<Queue>, unopened: Option<Opener<dyn Destination>>, metrics: &
                         if throttled.is_none() {
                             let error = &undelivered.error;
                             let why = queue.told(&error.message, error.sign_in_refused());
-                            note_stall(queue, metrics, id, name, &why);
+                            note_stall(queue, metrics, id, name, why);
                             failures = true;
                         } else {
                             // Not a failure to report, but nothing is delivered until it ends.
@@ -758,7 +752,7 @@ fn run(queue: &Arc<Queue>, unopened: Option<Opener<dyn Destination>>, metrics: &
             }
             Err(e) => {
                 let why = queue.told(&e.message, e.sign_in_refused());
-                note_stall(queue, metrics, id, name, &why);
+                note_stall(queue, metrics, id, name, why);
                 cut_off = false;
                 take_back_all(queue, &mut queue.ledger.lock(), &mut again);
                 queue.sleep(phase, backoff);
@@ -1050,24 +1044,27 @@ fn abandon<'a>(units: impl Iterator<Item = &'a DeliveryUnit>) {
     }
 }
 
-/// Count a failure, mark the destination unhealthy, and log the stall, again every [`crate::logs::RELOG_EVERY`]
-/// while it lasts. This thread owns the client, so it is the only writer of `smeltr_destination_healthy` and
-/// `smeltr_destination_stalls_total`.
-fn note_stall(queue: &Queue, metrics: &MetricsHandle, id: DestId, name: &str, why: &str) {
+/// Count a failure, mark the destination unhealthy, and log the stall when it is due. This thread owns the client, so
+/// it is the only writer of `smeltr_destination_healthy` and `smeltr_destination_stalls_total`.
+fn note_stall(queue: &Queue, metrics: &MetricsHandle, id: DestId, name: &str, why: String) {
     let label = id.to_string();
     metrics.incr("smeltr_destination_stalls_total", &[("destination", label.as_str())], 1);
     metrics.gauge("smeltr_destination_healthy", &[("destination", label.as_str())], 0.0);
     let mut stall = queue.stall.lock();
-    if stall_log_due(stall.as_ref()) {
-        stall.get_or_insert_with(Stall::begin).logged = Some(Instant::now());
-        tracing::warn!(
-            name: "stalled", target: "destinations",
-            destination = name,
-            error = why,
-            "a destination is not taking records: the worker keeps trying until it does. Nothing is committed past the \
-             records waiting for it, and each source that sends to it stops reading once its queue is full."
-        );
-    }
+    let stall = stall.get_or_insert_with(Stall::begin);
+    stall.failing.fail(why);
+    log_stall(stall, name);
+}
+
+/// Log why the destination `name` is stalled, when that is due.
+fn log_stall(stall: &mut Stall, name: &str) {
+    crate::retry_failed!(
+        stall.failing.due(),
+        name: "stalled", target: "destinations",
+        "a destination is not taking records: the worker keeps trying until it does. Nothing is committed past the \
+         records waiting for it, and each source that sends to it stops reading once its queue is full.",
+        destination = name
+    );
 }
 
 /// Mark the destination down as soon as its client says it reaches nothing, without waiting for a send to fail, and
@@ -1082,19 +1079,22 @@ fn note_cut_off(
     cut_off: &mut bool,
     backoff: &mut Duration,
 ) {
-    let stalled = queue.stall.lock();
-    match error {
+    let mut stalled = queue.stall.lock();
+    let failing = stalled.as_mut().filter(|s| s.failing.why().is_some());
+    match (error, failing) {
         // On the stall, not `cut_off`: a send that succeeded clears the stall while the client may still say it reaches
-        // nothing. A cut-off stall is told again once its log is due; a failed send's is told by its retries.
-        Some(e)
-            if !stalled.as_ref().is_some_and(|s| s.logged.is_some())
-                || (*cut_off && stall_log_due(stalled.as_ref())) =>
-        {
+        // nothing.
+        (Some(e), None) => {
             drop(stalled);
             *cut_off = true;
-            note_stall(queue, metrics, id, name, &e);
+            note_stall(queue, metrics, id, name, e);
         }
-        None if *cut_off => {
+        // The client tries by itself, so nothing here counts its tries. A failed send's stall is told by its retries.
+        (Some(e), Some(stall)) if *cut_off => {
+            stall.failing.hold(e);
+            log_stall(stall, name);
+        }
+        (None, _) if *cut_off => {
             *cut_off = false;
             drop(stalled);
             clear_stall(queue, metrics, id, name, backoff);
@@ -1243,13 +1243,12 @@ fn clear_stall(queue: &Queue, metrics: &MetricsHandle, id: DestId, name: &str, b
     *backoff = RETRY_MIN;
     let label = id.to_string();
     metrics.gauge("smeltr_destination_healthy", &[("destination", label.as_str())], 1.0);
-    if queue.stall.lock().take().is_some_and(|stall| stall.logged.is_some()) {
-        tracing::info!(
-            name: "recovered", target: "destinations",
-            destination = name,
-            "a destination recovered"
-        );
-    }
+    crate::recovered!(
+        queue.stall.lock().take().and_then(|mut stall| stall.failing.clear()),
+        name: "recovered", target: "destinations",
+        "a destination recovered",
+        destination = name
+    );
 }
 
 /// One transform thread's view of one destination: `send` hands rows to the destination as one delivery unit. It
@@ -1305,6 +1304,7 @@ impl EgressHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::logs::tried;
     use crate::memory_bank::MemoryBank;
 
     const STALL_AFTER: Duration = Duration::from_secs(30);
@@ -1315,25 +1315,6 @@ mod tests {
             value: vec![0; bytes],
             ..OwnedRecord::default()
         }]
-    }
-
-    /// A stall is logged when it begins and again once its last log is [`crate::logs::RELOG_EVERY`] old, so the
-    /// leader's warning for it never fades while it lasts.
-    #[test]
-    fn a_stall_is_logged_again_once_its_last_log_is_old() {
-        assert!(stall_log_due(None), "a new stall is logged");
-        let logged_at = |at| Stall {
-            logged: Some(at),
-            ..Stall::begin()
-        };
-        assert!(
-            !stall_log_due(Some(&logged_at(Instant::now()))),
-            "one just logged is not"
-        );
-        let old = Instant::now()
-            .checked_sub(crate::logs::RELOG_EVERY)
-            .expect("the clock reaches back that far");
-        assert!(stall_log_due(Some(&logged_at(old))), "one logged a relog ago is again");
     }
 
     /// A delivery unit of `bytes` on `queue`, with the room taken for it.
@@ -1686,7 +1667,45 @@ mod tests {
     /// `queue`'s destination first failed its stall threshold ago.
     fn take_down(queue: &Queue) {
         let since = Instant::now().checked_sub(STALL_AFTER).expect("the clock reaches back");
-        *queue.stall.lock() = Some(Stall { since, logged: None });
+        *queue.stall.lock() = Some(Stall {
+            since,
+            ..Stall::begin()
+        });
+    }
+
+    /// A stall is logged again while it lasts, with the sends that failed since the last line. One the client itself
+    /// reports adds no try.
+    #[test]
+    fn a_stall_is_logged_again_with_the_sends_that_failed() {
+        let bank = MemoryBank::new(20);
+        let queue = queue(100, &bank, 0);
+        let metrics = MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "test");
+        let failed = |sends| {
+            tried(|| (0..sends).for_each(|_| note_stall(&queue, &metrics, DestId::new(0), "d", "reset".to_string())))
+        };
+        let age = || queue.stall.lock().as_mut().expect("a stall").failing.age();
+        let stalled = |tries| [("stalled".to_string(), Some(tries))];
+        assert_eq!(failed(1), stalled(1));
+        assert_eq!(failed(32), [], "logged already");
+        age();
+        assert_eq!(failed(1), stalled(33));
+        let mut backoff = RETRY_MIN;
+        let recovered = [("recovered".to_string(), None)];
+        assert_eq!(
+            tried(|| clear_stall(&queue, &metrics, DestId::new(0), "d", &mut backoff)),
+            recovered
+        );
+
+        let mut cut_off = false;
+        let mut look = |error: Option<&str>| {
+            let error = error.map(str::to_string);
+            tried(|| note_cut_off(&queue, &metrics, DestId::new(0), "d", error, &mut cut_off, &mut backoff))
+        };
+        assert_eq!(look(Some("no broker")), stalled(1));
+        assert_eq!(look(Some("no broker")), []);
+        age();
+        assert_eq!(look(Some("no broker")), stalled(0), "still down, and nothing sent");
+        assert_eq!(look(None), recovered);
     }
 
     /// A queue that is down borrows nothing past its reserve.

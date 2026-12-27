@@ -252,9 +252,14 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "The newest commit is first. `deployed` is the commit that the workers run. \
                  `held` is present only if `deployed` is not main's newest commit. `held.head` \
                  is then the newest commit, and `held.behind` is how many commits the workers \
-                 do not run yet. `limit` is 50 by default and 500 at most. Commits that change \
-                 an area you cannot view are left out.",
-                history,
+                 do not run yet. `limit` is 50 by default and 500 at most. For older commits, \
+                 send `nextBefore` as `before`. Stop when the answer has no `nextBefore`. Commits \
+                 that change an area you cannot view are left out.",
+                refusing!(
+                    history,
+                    404 => "`before` does not name a page of main's history. Send `nextBefore` from the last \
+                            answer, or leave `before` out to start again.",
+                ),
             ),
         )
         .route(
@@ -1235,33 +1240,13 @@ fn brought_current(
 #[serde(deny_unknown_fields)]
 pub struct HistoryQuery {
     /// How many commits to answer with, of those the caller sees. Fifty unless asked otherwise.
-    limit: Option<u32>,
+    limit: Option<usize>,
+    /// The `nextBefore` of the last answer, to read the commits older than it. Leave it out to start at the newest.
+    before: Option<String>,
 }
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct CommitOut {
-    commit: String,
-    /// A deployed change's title, which is what the merge carried onto `main`.
-    subject: String,
-    body: String,
-    /// Unix seconds.
-    time: i64,
-    files: Vec<String>,
-    /// Who wrote it, as they were called then.
-    author: String,
-    /// The account behind that name, where the leader wrote the commit itself.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    author_id: Option<String>,
-    /// Who deployed it. Present on a deploy commit, absent everywhere else; equal to the author when somebody
-    /// deployed their own change.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    deployer: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    deployer_id: Option<String>,
-}
-
-#[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct History {
     /// What the fleet is running.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1269,7 +1254,10 @@ pub struct History {
     /// Present while a rollback holds the fleet behind `main`'s head.
     #[serde(skip_serializing_if = "Option::is_none")]
     held: Option<HeldOut>,
-    commits: Vec<CommitOut>,
+    commits: Vec<git::CommitSummary>,
+    /// The cursor for older commits, present only when the caller can see commits older than these.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_before: Option<String>,
 }
 
 /// A hold, as History shows it beside the commit the fleet is held at.
@@ -1297,7 +1285,7 @@ async fn history(
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
     let answered = blocking(move || {
         let repo = repo()?;
-        let commits = seen_history(&repo, &access, limit)?;
+        let (commits, next_before) = seen_history(&repo, &access, q.before.as_deref(), limit)?;
         let held = git::hold(&repo)?.map(|h| HeldOut {
             head: h.head,
             behind: h.behind,
@@ -1309,31 +1297,45 @@ async fn history(
         Ok::<_, Refusal>(History {
             deployed: git::deployed(&repo),
             held,
-            commits: commits
-                .into_iter()
-                .map(|c| CommitOut {
-                    commit: c.commit,
-                    subject: c.subject,
-                    body: c.body,
-                    time: c.time,
-                    files: c.files,
-                    author: c.author,
-                    author_id: c.author_id,
-                    deployer: c.deployer,
-                    deployer_id: c.deployer_id,
-                })
-                .collect(),
+            commits,
+            next_before,
         })
     })
     .await;
     answered.map(Envelope::ok)
 }
 
-/// The newest `limit` commits on `main` that `access` sees all of, however far back they are.
-fn seen_history(repo: &Path, access: &Access, limit: u32) -> Result<Vec<git::CommitSummary>, git::GitError> {
-    git::log_where(repo, git::MAIN_BRANCH, limit, |files| {
+/// The newest `limit` commits on `main` that `access` sees all of, however far back they are, and the cursor for the
+/// ones after them. `cursor` is the one the page before answered.
+///
+/// A cursor names the head its first page was read from and the last commit answered. Every page then walks the same
+/// history in the same order, so a merge that lands on `main` between two pages moves no commit past the cursor,
+/// whatever the commits' times say.
+fn seen_history(
+    repo: &Path,
+    access: &Access,
+    cursor: Option<&str>,
+    limit: usize,
+) -> Result<(Vec<git::CommitSummary>, Option<String>), git::GitError> {
+    let main = git::main_head(repo).unwrap_or_default();
+    let (head, last) = match cursor.map(|cursor| cursor.split_once('-')) {
+        None => (main.as_str(), None),
+        Some(Some((head, last))) if git::reachable_from(repo, head, git::MAIN_BRANCH).unwrap_or(false) => {
+            (head, Some(last))
+        }
+        Some(_) => {
+            return Err(git::no_such_page());
+        }
+    };
+    // One past the page, which is how a page cut short is told from the last one.
+    let mut commits = git::log_where(repo, head, last, limit + 1, |files| {
         sees_all(access, files.iter().map(String::as_str))
-    })
+    })?;
+    let more = commits.len() > limit;
+    commits.truncate(limit);
+    let last = commits.last().filter(|_| more);
+    let next = last.map(|last| format!("{head}-{}", last.commit));
+    Ok((commits, next))
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -2071,14 +2073,138 @@ mod tests {
         let repo = repo_at(&data).unwrap();
         let west = holding(&[("west", Level::Viewer)]);
         let subjects = |limit| -> Vec<String> {
-            seen_history(&repo, &west, limit)
+            seen_history(&repo, &west, None, limit)
                 .unwrap()
+                .0
                 .into_iter()
                 .map(|c| c.subject)
                 .collect()
         };
         assert_eq!(subjects(2), ["west two", "west one"]);
         assert_eq!(subjects(1), ["west two"]);
+    }
+
+    /// The commits of every page of `limit` that `access` reads from `cursor` on, and how many each page had.
+    fn read_on(repo: &Path, access: &Access, mut cursor: Option<String>, limit: usize) -> (Vec<String>, Vec<usize>) {
+        let (mut read, mut pages) = (Vec::new(), Vec::new());
+        loop {
+            let (commits, next) = seen_history(repo, access, cursor.as_deref(), limit).unwrap();
+            pages.push(commits.len());
+            read.extend(commits.into_iter().map(|c| c.commit));
+            match next {
+                Some(_) => cursor = next,
+                None => return (read, pages),
+            }
+        }
+    }
+
+    /// Following the cursor reads each commit the caller sees once, down to the first, and the last page has none.
+    #[test]
+    fn history_pages_to_the_first_commit() {
+        let data = temp_dir("history-pages");
+        seed_main(&data, &["west", "east"]);
+        let mut west_saves = Vec::new();
+        for n in 0..4 {
+            let body = format!("[{n}]");
+            let file = |area: &str| format!("groups/{area}/routes.json");
+            west_saves.insert(
+                0,
+                save(&data, git::MAIN_BRANCH, &[(&file("west"), body.as_bytes())], "west"),
+            );
+            save(&data, git::MAIN_BRANCH, &[(&file("east"), body.as_bytes())], "east");
+        }
+        let repo = repo_at(&data).unwrap();
+        let whole: Vec<String> = (git::log(&repo, git::MAIN_BRANCH, 100).unwrap().into_iter())
+            .map(|c| c.commit)
+            .collect();
+        for limit in 1..=whole.len() + 1 {
+            let (read, pages) = read_on(&repo, &Access::Administrator, None, limit);
+            assert_eq!(read, whole, "pages of {limit}");
+            assert_eq!(pages.len(), whole.len().div_ceil(limit), "no page is empty: {pages:?}");
+        }
+        let west = holding(&[("west", Level::Viewer)]);
+        let (read, pages) = read_on(&repo, &west, None, 2);
+        assert_eq!(read[..4], west_saves, "the cursor passes what the caller does not see");
+        assert!(pages.iter().all(|&held| held > 0), "{pages:?}");
+    }
+
+    /// A merge that lands on `main` between two pages, of commits as old as those already read or older than their
+    /// parents, neither hides a commit from the next page nor repeats one.
+    #[test]
+    fn a_merge_between_two_pages_moves_no_commit_past_the_cursor() {
+        let data = temp_dir("history-merge");
+        seed_main(&data, &["west"]);
+        let repo = repo_at(&data).unwrap();
+        let git = |time: i64, args: &[&str]| {
+            let date = format!("@{time} +0000");
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=host", "-c", "user.email=host@example.com"])
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_AUTHOR_DATE", &date)
+                .env("GIT_COMMITTER_DATE", &date)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        let commit = |time, message, parents: &[&str]| {
+            let mut args = vec!["commit-tree", "main^{tree}", "-m", message];
+            args.extend(parents.iter().flat_map(|parent| ["-p", parent]));
+            git(time, &args)
+        };
+        // The second and third share a time, and the fourth is older than its parent.
+        let mut line = vec![commit(5_000, "line", &[])];
+        for time in [6_000, 6_000, 1_000, 7_000, 7_000] {
+            let parent = line.last().unwrap().clone();
+            line.push(commit(time, "line", &[&parent]));
+        }
+        let newest_first: Vec<String> = line.iter().rev().cloned().collect();
+        for fork in 0..line.len() {
+            for read in 1..line.len() {
+                git(0, &["update-ref", "refs/heads/main", line.last().unwrap()]);
+                let (first, next) = seen_history(&repo, &Access::Administrator, None, read).unwrap();
+                let side = commit(7_000, "side", &[&line[fork]]);
+                // The side first, as a pull merges `main` into the branch it is on.
+                let merge = commit(8_000, "merge", &[&side, line.last().unwrap()]);
+                git(0, &["update-ref", "refs/heads/main", &merge]);
+                let mut all: Vec<String> = first.into_iter().map(|c| c.commit).collect();
+                all.extend(read_on(&repo, &Access::Administrator, next, 2).0);
+                assert_eq!(
+                    all, newest_first,
+                    "a side from commit {fork}, landing after {read} were read"
+                );
+            }
+        }
+    }
+
+    /// A cursor that names no page of `main`'s history is refused, so a reader never takes it for the end.
+    #[test]
+    fn a_cursor_off_mains_history_is_refused() {
+        let data = temp_dir("history-cursor");
+        seed_main(&data, &["west"]);
+        let repo = repo_at(&data).unwrap();
+        let main = git::main_head(&repo).unwrap();
+        let work = save(&data, "work", &[("groups/west/routes.json", b"[]")], "edit");
+        for cursor in [
+            "",
+            &main,
+            &format!("{main}-"),
+            &format!("{main}-{work}"),
+            &format!("{work}-{main}"),
+            &format!("0123456-{main}"),
+            // A revision git would resolve, which could say what is in a commit the caller does not see.
+            &format!("main-{main}"),
+            &format!(":/edit-{main}"),
+            &format!(":/nothing says this-{main}"),
+        ] {
+            let refused = seen_history(&repo, &Access::Administrator, Some(cursor), 5).unwrap_err();
+            assert_eq!(Refusal::from(refused), git::no_such_page().into(), "{cursor:?}");
+        }
     }
 
     /// A deploy squashes the tip it judged: a save landing after the judgment refuses the deploy rather than

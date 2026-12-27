@@ -502,7 +502,7 @@ pub struct KafkaSource {
     stop: Option<StopPosition>,
     /// When `place_held` may next ask the broker.
     place_retry_at: Instant,
-    /// Placement that keeps failing, said at debug once in a while rather than every poll.
+    /// Placing the held partitions failing.
     place_failing: crate::logs::Relog,
     /// Commits dropped because the group had moved on (`is_stale_commit`). Logged once per burst rather than per
     /// commit.
@@ -714,16 +714,13 @@ impl KafkaSource {
         let resolved = match client::resolve_starts(&self.consumer(), &held) {
             Ok(resolved) => resolved,
             Err(e) => {
-                let due = self
-                    .place_failing
-                    .fail_due(format!("its partitions' starts could not be resolved: {e}"))
-                    .is_some();
-                crate::debug_when!(due, name: "placement_failed", target: "sources", group = %self.client.routes.group(), topic = %self.topic, error = %e, "a source still cannot place its held partitions; they wait for the next poll");
+                self.place_failed(format!("their starts could not be resolved: {e}"));
                 return Ok(());
             }
         };
         // One seek for them all, so one timeout bounds the poll however many partitions are held.
         let mut placed = Vec::new();
+        let mut refused = None;
         let mut seeks = TopicPartitionList::new();
         let mut tags = HashMap::new();
         for ((topic, partition), off, tag) in resolved {
@@ -734,20 +731,17 @@ impl KafkaSource {
             match self.consumer().seek_partitions(seeks, PLACE_TIMEOUT) {
                 Ok(sought) => {
                     for e in sought.elements() {
-                        if e.error().is_err() {
-                            continue;
+                        match e.error() {
+                            Ok(()) => placed.push((e.topic().to_string(), e.partition())),
+                            Err(why) => refused = Some(format!("they could not be sought: {why}")),
                         }
-                        placed.push((e.topic().to_string(), e.partition()));
                     }
                 }
-                Err(e) => {
-                    let due = self
-                        .place_failing
-                        .fail_due(format!("its partitions could not be sought: {e}"))
-                        .is_some();
-                    crate::debug_when!(due, name: "placement_failed", target: "sources", group = %self.client.routes.group(), topic = %self.topic, error = %e, "a source could not seek its held partitions; they wait for the next poll");
-                }
+                Err(e) => refused = Some(format!("they could not be sought: {e}")),
             }
+        }
+        if let Some(why) = refused {
+            self.place_failed(why);
         }
         let mut state = self.slot.lock();
         if state.unplaced.iter().all(|k| placed.contains(k)) {
@@ -763,6 +757,16 @@ impl KafkaSource {
             state.tags.insert(key, tag);
         }
         self.slot.sync(&self.consumer(), &state)
+    }
+
+    /// A try at placing the held partitions failed for `why`.
+    fn place_failed(&mut self, why: String) {
+        crate::retry_failed!(
+            self.place_failing.fail_due(why),
+            name: "placement_failed", target: "sources",
+            "a source could not place the partitions it was assigned, so it does not read them; trying again",
+            group = %self.client.routes.group(), topic = %self.topic
+        );
     }
 
     /// Hands `tpl` to librdkafka with the consumer's own queue as the reply queue, so the broker's answer comes back
@@ -2879,6 +2883,31 @@ mod tests {
             vec![0, 1, 2, 3],
             "the range from its start, not the earliest record"
         );
+    }
+
+    /// A partition that still cannot be placed on a later poll is logged, and its placing ends the failure.
+    #[test]
+    fn a_partition_that_stays_unplaced_is_logged_until_it_is_placed() {
+        let topic = "stays-unplaced";
+        let mock = mock_cluster_with_topic(topic);
+        produce_range(&mock, topic, 0);
+        let config = range_config(&mock, &[topic], "stays-unplaced-group");
+        let mut source = KafkaSource::new(&config, None, &Default::default()).unwrap();
+        drain_until_exhausted(&mut [&mut source], &mut Vec::new());
+
+        source.slot.lock().unplaced.insert((topic.to_string(), 0));
+        mock.request_errors(
+            rdkafka::types::RDKafkaApiKey::OffsetFetch,
+            &[rdkafka::types::RDKafkaRespErr::RD_KAFKA_RESP_ERR_GROUP_AUTHORIZATION_FAILED],
+        );
+        let logged = crate::logs::tried(|| {
+            for _ in 0..2 {
+                source.place_retry_at = Instant::now();
+                source.place_held().unwrap();
+            }
+        });
+        assert_eq!(logged, [("placement_failed".to_string(), Some(1))]);
+        assert_eq!(source.place_failing.why(), None);
     }
 
     /// What `group` has committed for each of `topic`'s first `partitions`: the offset and its metadata.

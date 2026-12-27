@@ -206,7 +206,7 @@ pub(crate) fn deploy_squash(data_dir: &Path, squash: &Squash, author: &Actor) ->
     // A rollback holds the fleet through an approval: only a release ends it.
     let git = open(&repo)?;
     let (new, old_head) = (resolve(&git, &squash.commit)?, resolve(&git, &squash.head)?);
-    let running = deployed_in(&git);
+    let running = tip_of(&git, DEPLOYED_REF);
     let moved = |_| {
         GitError::conflict(format!(
             "{MAIN_BRANCH} moved while this was being deployed -- bring {branch:?} current and try again"
@@ -261,7 +261,7 @@ pub fn deploy_commit(data_dir: &Path, commit: &str, author: &Actor) -> Result<St
     let git = open(&repo)?;
     let target = resolve(&git, commit)?;
     let short = short(commit);
-    let running = deployed_in(&git);
+    let running = tip_of(&git, DEPLOYED_REF);
     if running == Some(target) {
         return Err(GitError::conflict(format!("{short} is already what is deployed")));
     }
@@ -309,19 +309,9 @@ const HOLD_TRAILER: &str = "Smeltr-Hold: yes";
 /// The subject a rollback's marker had before [`HOLD_TRAILER`], which marks the same thing in a log written then.
 const ROLLED_BACK_SUBJECT: &str = "Roll back to ";
 
-fn deployed_in(repo: &gix::Repository) -> Option<gix::ObjectId> {
-    Some(
-        repo.find_reference(DEPLOYED_REF)
-            .ok()?
-            .into_fully_peeled_id()
-            .ok()?
-            .detach(),
-    )
-}
-
 /// The commit the fleet runs. `None` before anything has been deployed.
 pub fn deployed(repo_path: &Path) -> Option<String> {
-    deployed_in(&*open(repo_path).ok()?).map(|id| id.to_string())
+    tip_of(&*open(repo_path).ok()?, DEPLOYED_REF).map(|id| id.to_string())
 }
 
 /// What a deployment can read in the `group` and `shared` folders of a commit: each entry's name and object id, with
@@ -429,11 +419,7 @@ pub(super) fn deploy_in(
     hold: bool,
     author: &Actor,
 ) -> Result<(), GitError> {
-    let log = repo
-        .find_reference(DEPLOY_LOG_REF)
-        .ok()
-        .and_then(|r| r.into_fully_peeled_id().ok())
-        .map(|id| id.detach());
+    let log = tip_of(repo, DEPLOY_LOG_REF);
     let empty = repo
         .write_object(gix::objs::Tree::empty())
         .map_err(|e| GitError::failed(format!("writing the empty tree: {e}")))?
@@ -513,7 +499,7 @@ pub(crate) fn follow(repo_path: &Path, commit: &str) -> Result<(), GitError> {
     let git = open(repo_path)?;
     let new = resolve(&git, commit)?;
     let head = main_head(repo_path).map(|head| resolve(&git, &head)).transpose()?;
-    let running = deployed_in(&git);
+    let running = tip_of(&git, DEPLOYED_REF);
     let moved = |_| {
         GitError::conflict(format!(
             "{MAIN_BRANCH} moved while {short} was being followed -- the next sync tries again"
@@ -585,31 +571,22 @@ pub struct Hold {
 pub fn hold(repo_path: &Path) -> Result<Option<Hold>, GitError> {
     let repo = open(repo_path)?;
     let failed = |e: String| GitError::failed(format!("reading the deploy log: {e}"));
-    let log_tip = || -> Option<gix::ObjectId> {
-        Some(
-            repo.find_reference(DEPLOY_LOG_REF)
-                .ok()?
-                .into_fully_peeled_id()
-                .ok()?
-                .detach(),
-        )
-    };
-    let main = || -> Option<gix::ObjectId> {
-        Some(
-            repo.find_reference(&format!("refs/heads/{MAIN_BRANCH}"))
-                .ok()?
-                .into_fully_peeled_id()
-                .ok()?
-                .detach(),
+    let main_ref = format!("refs/heads/{MAIN_BRANCH}");
+    let tips = || {
+        (
+            tip_of(&repo, DEPLOY_LOG_REF),
+            tip_of(&repo, DEPLOYED_REF),
+            tip_of(&repo, &main_ref),
         )
     };
     // Three refs read one after another. A deploy moves them in one transaction, so a read that spans one is read
     // again rather than answered with a mix of before and after.
     loop {
-        let (Some(marker), Some(running), Some(head)) = (log_tip(), deployed_in(&repo), main()) else {
+        let read = tips();
+        let (Some(marker), Some(running), Some(head)) = read else {
             return Ok(None);
         };
-        let unmoved = || log_tip() == Some(marker) && deployed_in(&repo) == Some(running) && main() == Some(head);
+        let unmoved = || tips() == read;
         if running == head {
             if unmoved() {
                 return Ok(None);
@@ -819,7 +796,7 @@ mod tests {
         deploy_in(
             &git,
             target,
-            deployed_in(&git),
+            tip_of(&git, DEPLOYED_REF),
             Main::Stays,
             &subject,
             false,

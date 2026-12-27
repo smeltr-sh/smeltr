@@ -2347,6 +2347,31 @@ fn a_renamed_person_keeps_the_commits_they_wrote() {
     assert_eq!(newest["authorId"].as_str().unwrap(), id, "{history}");
 }
 
+/// A script that sends `nextBefore` back as `before` reads `main`'s history to its first commit.
+#[test]
+fn a_script_reads_mains_history_to_its_end() {
+    let leader = start("history-pages");
+    let op = operator(&leader);
+    deploy_something(&leader, &op);
+    let read = |query: &str| {
+        let (status, page) = leader.get_as(&op.session, &format!("/api/main/history?{query}"));
+        assert_eq!(status, 200, "{page}");
+        page
+    };
+    let whole = read("limit=500");
+    assert!(whole.get("nextBefore").is_none(), "{whole}");
+    let mut page = read("limit=1");
+    let mut commits = page["commits"].as_array().unwrap().clone();
+    while let Some(next) = page["nextBefore"].as_str() {
+        page = read(&format!("limit=1&before={next}"));
+        commits.extend(page["commits"].as_array().unwrap().clone());
+    }
+    assert!(commits.len() > 1, "{whole}");
+    assert_eq!(&serde_json::json!(commits), &whole["commits"]);
+    let (status, refused) = leader.get_as(&op.session, "/api/main/history?before=gone");
+    assert_eq!(status, 404, "{refused}");
+}
+
 /// Commits the leader made for itself say so, rather than borrowing whoever happened to be signed in. The seeded
 /// first commit on `main` is one.
 #[test]

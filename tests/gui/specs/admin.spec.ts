@@ -81,12 +81,10 @@ test('an enrollment code withdrawn under Enrollment codes is no longer offered',
     .click();
   // A code withdrawn before it brought anybody in has nothing left to show.
   await expect(code).toHaveCount(0);
-  await expect(
-    admin.getByText('No enrollment code is waiting to be used, and none has brought a worker in.'),
-  ).toBeVisible();
+  await expect(admin.getByText('There are no enrollment codes to show.')).toBeVisible();
 });
 
-test('a revoked worker is shown revoked, and once removed it leaves the list', async ({
+test('a revoked worker is shown revoked, and once removed it and its enrollment code leave the lists', async ({
   admin,
   fleet,
   leader,
@@ -108,6 +106,19 @@ test('a revoked worker is shown revoked, and once removed it leaves the list', a
     .click();
   await expect(row.getByRole('cell', { name: 'Revoked', exact: true })).toBeVisible();
 
+  // The enrollment code still says whom it brought in.
+  await openWorkersTab(admin, 'Enrollment codes');
+  const used = admin.getByRole('cell', { name: /1 of 1.*w-revoke/ });
+  await expect(used).toBeVisible();
+  // On a phone a row wraps onto lines of its own, and each cell names its column.
+  const desktop = admin.viewportSize()!;
+  await admin.setViewportSize({ width: 400, height: 800 });
+  await expect
+    .poll(() => used.evaluate((td) => getComputedStyle(td, '::before').content))
+    .toContain('Used');
+  await admin.setViewportSize(desktop);
+  await openWorkersTab(admin, 'Workers');
+
   // A revoked worker is removed at once: its last heartbeat, still recent, came before the revocation.
   await admin.getByRole('button', { name: 'More actions for w-revoke' }).click();
   await expect(admin.getByRole('button', { name: 'Remove', exact: true })).toBeVisible();
@@ -120,16 +131,9 @@ test('a revoked worker is shown revoked, and once removed it leaves the list', a
   await expect(workerRowOf(admin, 'w-revoke')).toHaveCount(0);
   await admin.reload();
   await expect(workerRowOf(admin, 'w-revoke')).toHaveCount(0);
-  // The enrollment code still says whom it brought in; the worker itself is in no list.
+  // Its used-up enrollment code goes with it.
   await openWorkersTab(admin, 'Enrollment codes');
-  await expect(admin.getByRole('cell', { name: /1 of 1.*w-revoke/ })).toBeVisible();
-
-  // On a phone a row wraps onto lines of its own, and each cell names its column.
-  await admin.setViewportSize({ width: 400, height: 800 });
-  const used = admin.getByRole('cell', { name: /1 of 1.*w-revoke/ });
-  await expect
-    .poll(() => used.evaluate((td) => getComputedStyle(td, '::before').content))
-    .toContain('Used');
+  await expect(admin.getByText('There are no enrollment codes to show.')).toBeVisible();
 });
 
 test("the Cluster page shows each worker's deployed commit and what it does offline", async ({
