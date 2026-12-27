@@ -12,7 +12,7 @@ use axum::extract::{Path, State};
 
 use crate::core::time::now_millis;
 use crate::leader::api::gate::Auth;
-use crate::leader::api::route_list::{Methods, Routes};
+use crate::leader::api::route_list::{Methods, Routes, refusing};
 use crate::leader::certificates::{self, CertificateList, CertificateRequest, NewCertificate};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::store::Actor;
@@ -93,7 +93,7 @@ pub(crate) fn routes() -> Routes<Certificates> {
                      then serves the new certificate as soon as every worker holds that authority, \
                      or at `rotation.deadlineMillis`. A worker that does not hold the authority by \
                      then can no longer verify the leader, and must enroll again.",
-                    install,
+                    refusing(&[404, 409], install),
                 ),
         )
         .route(
@@ -112,7 +112,7 @@ pub(crate) fn routes() -> Routes<Certificates> {
                      `leader.tls.ca_validity` decides.\n\n\
                      If the leader serves a certificate other than `leader`, or a rotation is \
                      already running, the request is refused with 409.",
-                    begin_rotation,
+                    refusing(&[404, 409], begin_rotation),
                 )
                 .delete(
                     "Abandon the rotation of the leader's authority",
@@ -120,7 +120,7 @@ pub(crate) fn routes() -> Routes<Certificates> {
                      `fingerprint` of `rotation.incoming` in `GET /api/settings/tls` as `incoming`. \
                      If the leader is not rotating to that authority, the request is refused with \
                      409.",
-                    abandon_rotation,
+                    refusing(&[409], abandon_rotation),
                 ),
         )
         .route(
@@ -133,7 +133,7 @@ pub(crate) fn routes() -> Routes<Certificates> {
                      from the leader, so give them the new one yourself. Enrollment codes that name \
                      the old authority stop working.\n\n\
                      Send the `fingerprint` of `rotation.incoming` as `incoming`.",
-                cut_over,
+                refusing(&[409], cut_over),
             ),
         )
         .route(
@@ -146,7 +146,7 @@ pub(crate) fn routes() -> Routes<Certificates> {
                      the future, and no later than `rotation.latestDeadlineMillis` in `GET \
                      /api/settings/tls`. Send the `fingerprint` of `rotation.incoming` as \
                      `incoming`.",
-                move_deadline,
+                refusing(&[409], move_deadline),
             ),
         )
         .route(
@@ -172,7 +172,7 @@ pub(crate) fn routes() -> Routes<Certificates> {
                      expires if that is sooner. If you leave out `validityDays`, it is 365. If the \
                      leader does not serve TLS, it cannot issue a certificate, and the request is \
                      refused with 409.",
-                    create,
+                    refusing(&[409], create),
                 ),
         )
         .route(
@@ -187,7 +187,7 @@ pub(crate) fn routes() -> Routes<Certificates> {
                      The request is refused with 409 if the new version cannot do something the old \
                      one can, such as serving TLS. It is also refused for a certificate that the \
                      leader renews itself.",
-                replace,
+                refusing(&[404, 409], replace),
             ),
         )
 }

@@ -27,7 +27,7 @@ use crate::leader::api::gate::{
     AccessDto, Auth, access_of, admitted, check_browser_protections, presented_token, store_unavailable,
     store_unavailable_because,
 };
-use crate::leader::api::route_list::{Methods, Routes, Shaped, Shapes, Types};
+use crate::leader::api::route_list::{Methods, Routes, Shaped, Shapes, Types, refusing};
 
 pub(crate) fn routes() -> Routes<Auth> {
     Routes::new()
@@ -67,7 +67,7 @@ pub(crate) fn routes() -> Routes<Auth> {
                      before you do anything else.\n\n\
                      After too many attempts, the request is refused with 429. The header \
                      `Retry-After` in the answer says how many seconds to wait.",
-                login,
+                refusing(&[401, 403, 429], login),
             ),
         )
         .route(
@@ -93,7 +93,7 @@ pub(crate) fn routes() -> Routes<Auth> {
                      through your OpenID provider.\n\n\
                      To give another person a new password, send `POST \
                      /api/accounts/{id}/reset-password`.",
-                password,
+                refusing(&[429], password),
             ),
         )
 }

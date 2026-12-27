@@ -139,6 +139,15 @@
       "what": "Rows not yet uploaded, and as much again for the open files encoding and uploading them. One batch is reserved for it. More borrows from the shared memory for destinations."
     },
     {
+      "id": "checkpoints",
+      "part": "Delta checkpoints",
+      "kinds": ["delta"],
+      "least": "128 MiB",
+      "most": "the shared memory for table maintenance, or for destinations if no destination has maintain table on",
+      "each": "worker with a Delta destination",
+      "what": "128 MiB is reserved to write checkpoints, even with maintain table off. One reserve serves every table. Memory by part shows it as table maintenance."
+    },
+    {
       "id": "maintenance",
       "part": "Table maintenance",
       "kinds": ["iceberg", "delta"],
