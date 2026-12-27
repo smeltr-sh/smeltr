@@ -20,7 +20,9 @@ pub(crate) fn routes() -> Routes<AppState> {
             Methods::new()
                 .get(
                     "List enrollment codes, their limits and the workers that used them",
-                    "The answer never includes the code itself, which is shown only when it is issued.",
+                    "The answer never includes the code itself, which is shown only when it is issued. A \
+                     code that can no longer be used stays in the list until every worker that used it \
+                     is removed or forgotten.",
                     list,
                 )
                 .post(
@@ -246,25 +248,19 @@ async fn list(State(state): State<AppState>) -> Result<Envelope<EnrollmentCodes>
     let now_ms = now_millis();
     // An empty list reads as "nothing outstanding", which is the one answer a leader that cannot read its own enrollment
     // code table must not give.
-    let listed = run_store(state.store, move |s| {
-        let codes = s.list_enrollment_codes(now_ms)?;
+    let codes = run_store(state.store, move |s| {
+        let codes = s.list_enrollment_codes(now_ms)?.into_iter();
         // Resolved here rather than on the page: the page has no roster, and an account id names nobody.
-        let mut named = Vec::with_capacity(codes.len());
-        for code in codes {
-            let who = s
-                .username_of(&code.minted_by)?
-                .unwrap_or_else(|| code.minted_by.clone());
-            named.push((code, who));
-        }
-        Ok(named)
+        codes
+            .map(|code| {
+                let minted_by = s.username_of(&code.minted_by)?;
+                let minted_by = minted_by.unwrap_or_else(|| code.minted_by.clone());
+                Ok(dto(code, minted_by, &presenting))
+            })
+            .collect()
     })
     .await?;
-    Ok(Envelope::ok(EnrollmentCodes {
-        codes: listed
-            .into_iter()
-            .map(|(code, minted_by)| dto(code, minted_by, &presenting))
-            .collect(),
-    }))
+    Ok(Envelope::ok(EnrollmentCodes { codes }))
 }
 
 fn dto(code: EnrollmentCodeRecord, minted_by: String, presenting: &Presenting) -> EnrollmentCodeDto {
