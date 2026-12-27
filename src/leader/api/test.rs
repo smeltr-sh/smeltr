@@ -16,7 +16,7 @@ use axum::extract::{Extension, Path as AxPath, Query};
 
 use crate::config_file::{self, Impact, Lock, Locked, TestDto, TestSummary, Verdict};
 use crate::leader::access::{Access, Level};
-use crate::leader::api::route_list::{Methods, Routes, refusing};
+use crate::leader::api::route_list::{CONFLICT, INVALID, Methods, NOT_FOUND, Routes, refusing};
 use crate::leader::deploy_checks::FailingTest;
 use crate::leader::envelope::{ApiError, Envelope, Refusal};
 use crate::leader::preview::{TestResult, lock_test, run_test};
@@ -37,7 +37,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  whether it passes. To run the tests, send `POST /api/areas/{area}/test-runs`. \
                  If a file cannot be read, the answer is 500. `errors` then names the file, and \
                  the tests from the other files are still listed.",
-                refusing(&[404, 422], list_tests),
+                refusing!(list_tests, 404 => NOT_FOUND, 422 => INVALID),
             ),
         )
         .route(
@@ -48,7 +48,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                     "Leave out `branch` to read main. Set `at` to read a specific commit. \
                      `table` is the output that the test expects, in the form a sample's \
                      records have.",
-                    refusing(&[404, 422], get_test),
+                    refusing!(get_test, 404 => NOT_FOUND, 422 => INVALID),
                 )
                 .put(
                     "Create or replace a test on a branch",
@@ -62,12 +62,12 @@ pub(crate) fn routes() -> Routes<AppState> {
                      the spelling of each field, because the leader does not refuse a field \
                      or row that the output does not have. It saves the field or row as \
                      missing, and the test then fails if it appears.",
-                    refusing(&[404, 409], put_test),
+                    refusing!(put_test, 404 => NOT_FOUND, 409 => CONFLICT),
                 )
                 .delete(
                     "Delete a test on a branch",
                     "Name a work branch in `branch`. Main cannot be edited directly.",
-                    refusing(&[404, 409, 422], delete_test),
+                    refusing!(delete_test, 404 => NOT_FOUND, 409 => CONFLICT, 422 => INVALID),
                 ),
         )
         .route(
@@ -80,7 +80,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  each pipeline and route the changes affect, and why. The request succeeds even \
                  when tests fail, so check every result. `verdict.passed` says whether the test \
                  passed, and `error` says why it could not run.",
-                refusing(&[404], run_tests),
+                refusing!(run_tests, 404 => NOT_FOUND),
             ),
         )
         .route(
@@ -92,7 +92,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  `POST /api/branches/{name}/test-runs`. If a file cannot be read, the answer is \
                  500. `errors` then names the file, and the tests from the other files are \
                  still listed.",
-                refusing(&[404, 422], list_change_tests),
+                refusing!(list_change_tests, 404 => NOT_FOUND, 422 => INVALID),
             ),
         )
         .route(
@@ -106,7 +106,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  why. The request succeeds even when tests fail, so check every result. \
                  `verdict.passed` says whether the test passed, and `error` says why it could \
                  not run.",
-                refusing(&[404], run_change_tests),
+                refusing!(run_change_tests, 404 => NOT_FOUND),
             ),
         )
 }

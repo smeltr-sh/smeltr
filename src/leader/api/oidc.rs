@@ -43,6 +43,7 @@ use crate::leader::api::accounts::unprintable;
 use crate::leader::api::auth::{NO_AREA, bounded};
 use crate::leader::api::gate::{Auth, store_unavailable_because};
 use crate::leader::api::route_list::{Methods, Routes, refusing};
+use crate::leader::api::secrets::KEY_IS_BROKEN;
 
 /// The routes of a sign-in through the provider.
 pub(crate) fn public_routes() -> Routes<Auth> {
@@ -111,7 +112,7 @@ pub(crate) fn routes() -> Routes<Auth> {
                      `issuer` or `clientId`. To remove it, send an empty `clientSecret`. \
                      `groupsClaim` names the claim that holds a person's groups. If you leave it \
                      out, the stored one is kept. To go back to `groups`, send it empty.",
-                refusing(&[409], put_settings),
+                refusing!(put_settings, 409 => KEY_IS_BROKEN),
             ),
     )
 }

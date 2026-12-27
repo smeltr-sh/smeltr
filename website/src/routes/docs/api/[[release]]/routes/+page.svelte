@@ -258,18 +258,21 @@
               {/if}
             {/if}
           {/if}
-          {#if op.refusals.length}<p>
-              <strong>Errors</strong> · {#each op.refusals as status (status)}<code>{status}</code
-                >{' '}{/each}·
-              {#if op.path.startsWith('/api/auth/')}Check the browser session and Origin.
-              {:else if op.refusals.includes('401')}401 for missing or unknown credentials. 403 for
-                denied access.{/if}
-              {op.refusals.includes('404') ? 'Check resource identifiers on 404.' : ''}
-              {op.refusals.includes('409') ? 'Read the current state before retrying on 409.' : ''}
-              {op.refusals.includes('415')
-                ? 'Check the JSON content type on 415 and validation messages on 422.'
-                : ''} <a href="/docs/api/access#errors">Status reference</a>
-            </p>{/if}
+          {#if op.refusals.length}
+            <p><strong>Errors</strong> · <a href="/docs/api/access#errors">Status reference</a></p>
+            <ul class="refusals">
+              {#each op.refusals as { status, causes } (status)}
+                <li>
+                  <strong>{status}</strong>
+                  {#if causes.length > 1}
+                    <ul>
+                      {#each causes as cause (cause)}<li><Prose text={cause} /></li>{/each}
+                    </ul>
+                  {:else}<Prose text={causes[0]} />{/if}
+                </li>
+              {/each}
+            </ul>
+          {/if}
           <p>
             <a href={'/docs/api/' + group.id}>Read the guide</a>{#each related(op) as link}
               · <a href={'#' + link.id}>{link.method} {link.path}</a>{/each}
@@ -407,6 +410,15 @@
     background: var(--bg);
     max-width: 100%;
     overflow: auto;
+  }
+  .refusals strong {
+    float: left;
+    margin-right: 0.35rem;
+  }
+  .refusals ul {
+    display: flow-root;
+    margin: 0;
+    padding-left: 1.1rem;
   }
   @media (max-width: 40rem) {
     .description {

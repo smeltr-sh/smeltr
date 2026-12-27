@@ -6,48 +6,62 @@ use crate::core::error::ExceptionKind;
 use crate::core::id::Id;
 use crate::plan::compile::ingest_fields;
 use crate::plan::fields::{Entry, Format, SOURCE_BYTES, SourceMeta, TOPIC_FIELDS};
+use crate::plan::tree::spell_quoted;
 
 mod stored;
 
-/// The part of an object's key that names its stream: its directories up to the first one with a digit in it, since
-/// a date, an hour or a sequence number is where one stream's keys stop agreeing. `logs/okta/2026/10/14/a.json.gz`
-/// and `logs/okta/2026/10/15/b.json.gz` are one stream, `logs/okta/`. The object's own name is never part of it.
-fn object_prefix(key: &[u8]) -> std::borrow::Cow<'_, str> {
-    let dirs = key.iter().rposition(|&b| b == b'/').map_or(&key[..0], |at| &key[..=at]);
-    let mut kept = 0;
-    for segment in dirs.split_inclusive(|&b| b == b'/') {
-        if segment.iter().any(u8::is_ascii_digit) {
-            break;
-        }
-        kept += segment.len();
+/// The part of an object's key that names its stream: its directories, with each one that has a digit in it written
+/// `*`, since a date, an account or a sequence number is where one stream's keys differ. `*` directories at the end are
+/// left out, so `logs/okta/2026/10/14/a.json.gz` is in the stream `logs/okta/`, and
+/// `AWSLogs/123456789012/CloudTrail/us-east-1/2026/10/14/a.json.gz` in `AWSLogs/*/CloudTrail/`. The object's own name
+/// is never part of it.
+fn object_prefix(key: &str) -> String {
+    let directories: Vec<&str> = key
+        .split_inclusive('/')
+        .filter(|part| part.ends_with('/'))
+        .map(|directory| match directory.contains(|c: char| c.is_ascii_digit()) {
+            true => "*/",
+            false => directory,
+        })
+        .collect();
+    let named = directories.iter().rposition(|&directory| directory != "*/");
+    directories[..named.map_or(0, |last| last + 1)].concat()
+}
+
+/// A condition that takes the object keys under `prefix` ([`object_prefix`]).
+fn under_prefix(prefix: &str) -> String {
+    if !prefix.split('/').any(|directory| directory == "*") {
+        return format!("startsWith(__source.key, {})", spell_quoted(prefix));
     }
-    String::from_utf8_lossy(&dirs[..kept])
+    let directories = prefix.split('/').map(|directory| match directory {
+        "*" => r"[^/]*[0-9][^/]*".to_string(),
+        name => regex::escape(name),
+    });
+    format!(
+        r"test(__source.key, /^{}/)",
+        directories.collect::<Vec<_>>().join(r"\/")
+    )
 }
 
 impl SourceMeta {
-    /// What its kind files `record` under, for the leader to tell one stream reaching a source from another
-    /// (`heartbeat::UnmatchedStreams`): a HEC or S2S sender's sourcetype, an Elasticsearch sender's index, an
-    /// object's bucket and directory prefix (`object_prefix`), a table's name, and otherwise the record's topic, which
-    /// a receiver fills with the sender's address and Kafka with the topic read. `None` where a sender named nothing.
+    /// The name of `record`'s stream, by which the leader tells apart the streams that reach a source
+    /// (`heartbeat::UnmatchedStreams`): an object's bucket and directories (`object_prefix`), and otherwise the
+    /// record's [`Self::stream_field`]. `None` where a sender named nothing.
     pub(crate) fn stream_key<'r>(&self, record: &'r crate::io::SourceRecord) -> Option<std::borrow::Cow<'r, str>> {
-        match self.kind {
-            "hecReceiver" | "s2sReceiver" => record.text("__source.sourcetype"),
-            "elasticReceiver" => record.text("__source.index"),
-            "delta" | "iceberg" => record.text("__source.bucket"),
-            _ if self.source.iter().any(|(f, _)| *f == "__source.key") => {
-                let (bucket, key) = (record.text("__source.bucket"), record.text("__source.key"));
-                let prefix = object_prefix(key.as_deref().unwrap_or_default().as_bytes()).into_owned();
-                Some(std::borrow::Cow::Owned(format!(
-                    "{}/{prefix}",
-                    bucket.unwrap_or_default()
-                )))
+        match self.stream_field()? {
+            "__source.key" => {
+                let bucket = record.text("__source.bucket").unwrap_or_default();
+                let prefix = object_prefix(&record.text("__source.key").unwrap_or_default());
+                Some(std::borrow::Cow::Owned(format!("{bucket}/{prefix}")))
             }
-            _ => TOPIC_FIELDS.into_iter().find_map(|f| record.text(f)),
+            field => record.text(field),
         }
     }
 
-    /// The `__source` field that names what [`Self::stream_key`] files a record under, where a sender is counted
-    /// under it (`runtime::streams::SenderTally`). `None` where the kind declares none.
+    /// The `__source` field that names a record's stream, under which [`Self::stream_key`] files it and
+    /// `runtime::streams::SenderTally` counts its sender: a HEC or S2S sender's sourcetype, an Elasticsearch sender's
+    /// index, a table's name, an object's key, and otherwise the record's topic, which a receiver fills with the
+    /// sender's address and Kafka with the topic read. `None` where the kind declares none.
     pub(crate) fn stream_field(&self) -> Option<&'static str> {
         let declares = |field: &str| self.source.iter().any(|(f, _)| *f == field);
         match self.kind {
@@ -64,30 +78,19 @@ impl SourceMeta {
     /// prefix, which is the most a condition can say without the prefix rule itself. `None` where this kind files
     /// no field a condition could read.
     pub(crate) fn stream_condition(&self, key: &str) -> Option<String> {
-        let literal = |s: &str| serde_json::to_string(s).expect("a string serializes");
-        // A sender that names nothing is keyed as the empty key, and its field reads null.
-        let filed_as = |field: &str, key: &str| match key {
-            "" => format!("({field} ?? \"\") == \"\""),
-            key => format!("{field} == {}", literal(key)),
-        };
-        let declares = |field: &str| self.source.iter().any(|(f, _)| *f == field);
-        match self.kind {
-            "hecReceiver" | "s2sReceiver" => Some(filed_as("__source.sourcetype", key)),
-            "elasticReceiver" => Some(filed_as("__source.index", key)),
-            "delta" | "iceberg" => Some(filed_as("__source.bucket", key)),
-            _ if declares("__source.key") => {
+        Some(match (self.stream_field()?, key) {
+            ("__source.key", key) => {
                 let (bucket, prefix) = key.split_once('/').unwrap_or((key, ""));
-                let bucket = format!("__source.bucket == {}", literal(bucket));
-                Some(match prefix {
+                let bucket = format!("__source.bucket == {}", spell_quoted(bucket));
+                match prefix {
                     "" => bucket,
-                    prefix => format!("{bucket} && startsWith(__source.key, {})", literal(prefix)),
-                })
+                    prefix => format!("{bucket} && {}", under_prefix(prefix)),
+                }
             }
-            _ => TOPIC_FIELDS
-                .into_iter()
-                .find(|f| declares(f))
-                .map(|f| format!("{f} == {}", literal(key))),
-        }
+            // A sender that names nothing is keyed as the empty key, and its field reads null.
+            (field, "") => format!("({field} ?? \"\") == \"\""),
+            (field, key) => format!("{field} == {}", spell_quoted(key)),
+        })
     }
 }
 
@@ -551,20 +554,30 @@ mod tests {
     use crate::heartbeat::pasted_from;
 
     #[test]
-    fn an_objects_stream_is_its_directories_up_to_the_first_dated_one() {
-        assert_eq!(object_prefix(b"logs/okta/2026/10/14/a.json.gz"), "logs/okta/");
-        assert_eq!(object_prefix(b"logs/okta/2026/10/15/b.json.gz"), "logs/okta/");
-        assert_eq!(
-            object_prefix(b"okta-logs/a.json"),
-            "okta-logs/",
-            "the object's name is not the stream's"
-        );
-        assert_eq!(object_prefix(b"a.json"), "");
-        assert_eq!(
-            object_prefix(b"dt=2026-10-14/part-0.parquet"),
-            "",
-            "dated from the root"
-        );
+    fn an_objects_stream_is_its_directories_with_those_that_vary_starred() {
+        for (key, stream) in [
+            ("logs/okta/2026/10/14/a.json.gz", "logs/okta/"),
+            ("logs/okta/2026/10/15/b.json.gz", "logs/okta/"),
+            ("logs/v2/app/2026/10/14/a.json.gz", "logs/*/app/"),
+            ("logs/v2/db/2026/10/14/a.json.gz", "logs/*/db/"),
+            (
+                "AWSLogs/123456789012/CloudTrail/us-east-1/2026/10/14/a.json.gz",
+                "AWSLogs/*/CloudTrail/",
+            ),
+            (
+                "AWSLogs/aws-account-id=123456789012/aws-service=vpcflowlogs/aws-region=us-east-1/year=2026/a.log.gz",
+                "AWSLogs/*/aws-service=vpcflowlogs/",
+            ),
+            ("2026/10/14/app/a.json", "*/*/*/app/"),
+            // The object's name is not the stream's, with a digit or without.
+            ("okta-logs/a1.json", "okta-logs/"),
+            ("a.json", ""),
+            ("dt=2026-10-14/part-0.parquet", ""),
+            ("logs//a.json", "logs//"),
+            ("журнал/2026/a.json", "журнал/"),
+        ] {
+            assert_eq!(object_prefix(key), stream, "{key}");
+        }
     }
 
     #[test]
