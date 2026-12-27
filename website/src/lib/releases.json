@@ -595,6 +595,10 @@
           {
             "text": "The list of enrollment codes no longer grows forever. A code that can no longer be used leaves the list once every worker it brought in is removed or forgotten.",
             "prs": [2099]
+          },
+          {
+            "text": "After you rotate the leader's certificate authority, withdraw the enrollment codes that name the old one, in Admin → Workers → Enrollment codes. They enroll no worker, but a rotation no longer withdraws them.",
+            "prs": [2117]
           }
         ]
       }
