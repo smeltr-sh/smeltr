@@ -107,6 +107,10 @@
             "prs": [2022]
           },
           {
+            "text": "Scripts that restart or shut down a worker through the API: handle a 404. The leader now sends it for a worker ID that does not exist. Before, it sent 409, the same as for a worker that is not online.",
+            "prs": [2072]
+          },
+          {
             "text": "Scripts that read `GET /api/map/measurements`: a source's `holder` is now `assignedWorker`, and `holderHeardMillis` is now `assignedWorkerHeardMillis`. Read the new keys instead.",
             "prs": [1648]
           },
