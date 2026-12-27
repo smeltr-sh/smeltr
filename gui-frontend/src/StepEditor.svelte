@@ -171,7 +171,7 @@
   const placedIn = (field: string) => stepErrors.find((e) => e.field === field && e.span);
   let stepWarnings = $derived(warningsByStep.get(step) ?? []);
   let stepWarningMessages = $derived([...new Set(stepWarnings.map((w) => w.message))]);
-  /** Where an error naming an assignment by row number points after rows
+  /** Where an error or a warning naming an assignment by row number points after rows
    * above it were removed; null once its own row is gone. */
   const moved = new SvelteMap<PreviewError, number | null>();
   const rowOf = (e: PreviewError) => (moved.has(e) ? moved.get(e) : e.assignmentIndex);
@@ -187,7 +187,7 @@
     unfinished?.left(row, from.closest('.target-field') ? 'target' : 'expr');
   }
   function removeAssignment(i: number) {
-    for (const e of stepErrors) {
+    for (const e of [...stepErrors, ...stepWarnings]) {
       const row = rowOf(e);
       if (row === i) moved.set(e, null);
       else if (row != null && row > i) moved.set(e, row - 1);
@@ -1158,7 +1158,9 @@
                   placeholder="true"
                   bind:value={ps.filter}
                   errors={stepErrorMessages}
-                  warnings={warningsFor()}
+                  warnings={warningsFor('filter')}
+                  forced={placedIn('filter')?.message ?? null}
+                  at={placedIn('filter')?.span ?? null}
                   autocomplete="condition"
                   ask={askAt?.({ step: step.id })}
                   wrap

@@ -32,6 +32,8 @@ let sortColumns: [string, string, string | null][];
 let partitionedBy: Record<string, string[]>;
 let long: string[];
 let suggested: string[];
+/** The warnings each preview answers. */
+let warned: object[];
 /** What the leader answers a request for the steps that parse a sample. */
 let proposal: object;
 /** The steps each saved pipeline opens with. */
@@ -55,6 +57,7 @@ beforeEach(async () => {
   suggested = ['source.ip', 'user.name'];
   proposal = { ok: false, errors: [] };
   saved = [];
+  warned = [];
   const kept = new Map<string, string>();
   vi.stubGlobal('localStorage', {
     getItem: (k: string) => kept.get(k) ?? null,
@@ -92,6 +95,7 @@ beforeEach(async () => {
           ok: true,
           stage: null,
           errors: [],
+          warnings: warned,
           rows: [],
           parsers: [],
           bloom_filters: ran.includes('__destination.bloomFilters') ? undefined : suggested,
@@ -428,6 +432,44 @@ describe('the warning for text too long to search in Elasticsearch', () => {
     dataStreams = false;
     await open();
     expect(warnings()).toEqual([]);
+  });
+});
+
+describe('a warning about an eval row', () => {
+  it('is marked on its row on screen while a row above it is still being written', async () => {
+    const expr = '[1].map(v => { if (true) { return v; } return 2; })';
+    saved = [
+      {
+        id: 'on',
+        type: 'eval',
+        assignments: [
+          { target: 'blank', expr: '' },
+          { target: 'n', expr },
+          { target: 'm', expr: '[2, 3].concat([4, 5, 6])' },
+        ],
+      },
+    ];
+    // The leader is sent two rows and counts them from 0.
+    warned = [
+      {
+        step: 'on',
+        function: 0,
+        assignmentIndex: 0,
+        field: 'expr',
+        span: { start: 19, end: 23 },
+        message: '`true` is always true',
+      },
+    ];
+    saveExpanded('on', true);
+    vi.useFakeTimers();
+    await openOn('a', 's1');
+    await lastRan('s1');
+    await vi.advanceTimersByTimeAsync(RECOMPUTE_MS);
+    await vi.waitFor(() => expect(target.querySelector('.squiggle')).not.toBeNull());
+    const marks = [...target.querySelectorAll('.squiggle')];
+    expect(marks.map((m) => [m.textContent, m.parentElement!.textContent!.trim()])).toEqual([
+      ['true', expr],
+    ]);
   });
 });
 
