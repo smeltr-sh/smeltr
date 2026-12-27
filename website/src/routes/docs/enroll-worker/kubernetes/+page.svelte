@@ -102,9 +102,9 @@ spec:
           resources:
             requests:
               cpu: "2"
-              memory: 2Gi
+              memory: 4Gi
             limits:
-              memory: 2Gi
+              memory: 4Gi
           volumeMounts:
             - name: config
               mountPath: /config
@@ -239,9 +239,9 @@ spec:
           resources:
             requests:
               cpu: "2"
-              memory: 2Gi
+              memory: 4Gi
             limits:
-              memory: 2Gi
+              memory: 4Gi
           volumeMounts:
             - name: config
               mountPath: /config
