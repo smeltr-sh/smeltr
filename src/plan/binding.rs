@@ -291,14 +291,15 @@ impl<'e> Draft<'e> {
                     }
                     t => return Err(unmet(key, &t.spell(), "an object")),
                 },
-                (Some(Part::Leaf(beneath)), Node::Object(o)) => match &beneath {
-                    Source::Slot(s) if syms.type_of(*s) == &DataType::Null => Part::Object(copied(o)),
-                    Source::Expr(e) if matches!(e.kind, ExprKind::Literal(Value::Null)) => Part::Object(copied(o)),
-                    Source::Slot(s) => {
-                        return Err(unmet(key, "an object", &syms.type_of(*s).spell()));
+                // What is beneath keeps the keys it has on the rows it is an object, and any other value gives way.
+                (Some(Part::Leaf(beneath)), Node::Object(o)) => {
+                    let mut child = Draft::default();
+                    if variant(&beneath, syms) {
+                        child.unclaimed.push(beneath);
                     }
-                    _ => return Err(unmet(key, "an object", "a value")),
-                },
+                    child.lay_object(&at, o, syms)?;
+                    Part::Object(child)
+                }
             };
             self.fields.insert(key.clone(), laid);
         }
@@ -346,6 +347,16 @@ impl<'e> Part<'e> {
             }
             Part::Object(draft) => draft.lay_variant(value),
         }
+    }
+}
+
+/// Whether `source` is a value only a row knows the type of.
+fn variant(source: &Source, syms: &SymbolTable) -> bool {
+    match source {
+        Source::Slot(s) => *syms.type_of(*s) == DataType::Variant,
+        Source::Expr(_) => false,
+        Source::Over(top, beneath) => variant(top, syms) || variant(beneath, syms),
+        _ => true,
     }
 }
 

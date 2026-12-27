@@ -537,7 +537,7 @@ impl Object {
     }
 
     /// Visit every node under this object, depth first, with its name.
-    fn walk<'s>(&'s self, prefix: &str, f: &mut impl FnMut(&str, &'s Node)) {
+    pub(crate) fn walk<'s>(&'s self, prefix: &str, f: &mut impl FnMut(&str, &'s Node)) {
         for (key, node) in &self.fields {
             let name = child(prefix, key);
             f(&name, node);

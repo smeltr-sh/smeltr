@@ -2306,8 +2306,26 @@ impl Compiler<'_> {
                     );
                 }
                 (None, _) => {
-                    let at = Expr::new(source.span, ExprKind::Field(target.to_string()));
-                    let mut spread = Expr::new(source.span, ExprKind::Object(vec![(None, at), (None, source.clone())]));
+                    let field = |name: String| Expr::new(source.span, ExprKind::Field(name));
+                    let mut layers = vec![(None, field(target.to_string())), (None, source.clone())];
+                    // On the rows a write skips a variant holds any value, so it stays one, and takes the object whole.
+                    if root
+                        && (here.guard.is_some() || self.in_loop())
+                        && let ExprKind::Field(name) = &source.kind
+                        && let Some(object) = self.syms.object(name)
+                    {
+                        object.walk("", &mut |key, node| {
+                            let held = self.syms.lookup(key).map(|s| self.syms.type_of(s));
+                            if matches!(node, Node::Object(_)) && held == Some(&DataType::Variant) {
+                                let both = vec![(None, field(key.to_string())), (None, field(tree::join(name, key)))];
+                                let value = Box::new(Expr::new(source.span, ExprKind::Object(both)));
+                                let ty = DataType::Variant;
+                                let merged = Expr::new(source.span, ExprKind::Coerce { ty, value });
+                                layers.push((Some(key.to_string()), merged));
+                            }
+                        });
+                    }
+                    let mut spread = Expr::new(source.span, ExprKind::Object(layers));
                     // `p` may hold keys after it, on every row: types are the batch's.
                     if !root {
                         let ty = self.syms.node(target).map(|n| shape(&self.syms, n, true));

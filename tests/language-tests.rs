@@ -1012,18 +1012,60 @@ fn an_exception_in_a_literal_names_its_key() {
     }
 }
 
-/// An object and a value do not merge, however either is written.
+/// An object merges into an object and takes the place of anything else, however either is written.
 #[test]
-fn an_object_and_a_value_do_not_merge() {
-    for (made, laid) in [
-        ("x = 5;", "{x: {b: 1}}"),
-        ("x = $.v;", "{x: {b: 1}}"),
-        ("x = {b: 1};", "{x: 5}"),
-        ("x = {b: 1};", "{x: length(s)}"),
-        ("x = {b: 1}; o = {x: 5};", "o"),
+fn an_object_replaces_what_is_no_object() {
+    let row = |u: &str| format!(r#"{{"f": true, "u": {u}}}"#);
+    for (made, kept) in [("x = 5;", false), ("x = $.u;", true), ("x: i64 = 5;", false)] {
+        for merge in [
+            "Object.assign($, {x: {b: 1}});",
+            "o = {x: {b: 1}}; Object.assign($, o);",
+        ] {
+            let whole = r#"{"x": {"b": 1}, "b": 2}"#;
+            let both = r#"{"x": {"b": 1, "c": 9}, "b": 2}"#;
+            case(
+                &format!("Object.assign($, json(_raw)); {made} {merge} $ = {{x: x, b: x.b + 1}};"),
+                &[&row(r#"{"c": 9, "b": 4}"#), &row("5"), &row("null")],
+                Rows(&[(if kept { both } else { whole }, None), (whole, None), (whole, None)]),
+            );
+        }
+    }
+}
+
+/// Where a merge skips records, a variant stays one: it takes the object merged into what it holds on the records the
+/// merge runs on, and keeps what it holds on the rest.
+#[test]
+fn an_object_merges_into_a_variant_on_the_records_the_merge_runs_on() {
+    for (place, skips) in [
+        ("if (f) { # }", true),
+        ("for (let i of [1, 2]) { # }", false),
+        ("try { # } catch { }", false),
     ] {
+        for (made, target, laid) in [
+            ("x = $.u;", "x", "{x: {b: 1, d: null}}"),
+            ("a = {x: $.u};", "a.x", "{a: {x: {b: 1, d: null}}}"),
+        ] {
+            let merge = place.replace('#', &format!("Object.assign($, {laid});"));
+            let row = |f, u| format!(r#"{{"f": {f}, "u": {u}}}"#);
+            case(
+                &format!("f: bool; Object.assign($, json(_raw)); {made} {merge} $ = {{x: {target}}};"),
+                &[&row(true, r#"{"c": 9}"#), &row(true, "5"), &row(false, "5")],
+                Rows(&[
+                    (r#"{"x": {"b": 1, "c": 9}}"#, None),
+                    (r#"{"x": {"b": 1}}"#, None),
+                    (if skips { r#"{"x": 5}"# } else { r#"{"x": {"b": 1}}"# }, None),
+                ]),
+            );
+        }
+    }
+}
+
+/// A value does not take the place of an object, whose fields would then be there on some records only.
+#[test]
+fn a_value_over_an_object_is_refused() {
+    for laid in ["{x: 5}", "{x: length(s)}", "o"] {
         case(
-            &format!("s: str; Object.assign($, json(_raw)); {made} Object.assign($, {laid});"),
+            &format!("s: str; Object.assign($, json(_raw)); x = {{b: 1}}; o = {{x: 5}}; Object.assign($, {laid});"),
             &[],
             Error(&["`x`"]),
         );
