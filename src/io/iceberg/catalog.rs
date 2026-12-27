@@ -1295,8 +1295,9 @@ mod tests {
                 held.push(conn);
             }
         });
-        let agent = ureq::Agent::config_builder().proxy(None).build().new_agent();
-        let mut catalog = Catalog::new(url, None, Auth::None, agent, Duration::from_millis(300));
+        let mut catalog = catalog(&url, None, Auth::None);
+        catalog.open().unwrap();
+        catalog.stall_after = Duration::from_millis(300);
         assert!(matches!(
             catalog.commit(&ns(), "logs", &[], &[]),
             Err(CommitFailure::Unknown(_))
