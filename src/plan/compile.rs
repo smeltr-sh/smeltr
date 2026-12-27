@@ -836,8 +836,28 @@ fn condition_text(e: &Expr) -> String {
     }
 }
 
-/// Whether `e` runs no code that could do more than give a value. A function the author wrote could, called or passed by
-/// name, and so could an arrow whose body does more than return a value.
+/// Adds to `idle` each statement of `stmts` that only gives a value, at any depth and in an arrow's body too.
+fn idle_statements(stmts: &[Stmt], idle: &mut Vec<Span>) {
+    Stmt::find_map::<()>(stmts, &|_| true, &mut |stmt| {
+        for e in stmt.exprs() {
+            e.find_map::<()>(&mut |e| {
+                if let ExprKind::Arrow(f) = &e.kind {
+                    idle_statements(&f.body, idle);
+                }
+                None
+            });
+        }
+        if let Stmt::Expr(e) = stmt
+            && only_gives_a_value(e)
+        {
+            idle.push(e.span);
+        }
+        None
+    });
+}
+
+/// Whether `e` runs no code that could do more than give a value. A function the author wrote could, called or passed
+/// by name, and so could an arrow whose body does more than return a value.
 fn only_gives_a_value(e: &Expr) -> bool {
     let does_more = |e: &Expr| match &e.kind {
         ExprKind::Call { name, args } => {
@@ -4763,18 +4783,12 @@ impl Compiler<'_> {
                         for ender in shape.unreachable {
                             self.warn(id, format!("nothing after `{ender}` in this block runs"));
                         }
-                        Stmt::find_map::<()>(&stmts, &|_| true, &mut |stmt| {
-                            if let Stmt::Expr(e) = stmt
-                                && only_gives_a_value(e)
-                            {
-                                let text = e.span.slice(body);
-                                self.warn(
-                                    id,
-                                    format!("the result of `{text}` is not used, so this statement does nothing"),
-                                );
-                            }
-                            None
-                        });
+                        let mut idle = Vec::new();
+                        idle_statements(&stmts, &mut idle);
+                        for span in idle {
+                            let text = span.slice(body);
+                            self.warn(id, format!("the result of `{text}` is not used"));
+                        }
                         self.code(&stmts, here)
                     }
                     Err(e) => (self.errors).push(
@@ -5441,7 +5455,7 @@ mod tests {
 
     /// A statement that only gives a value is a warning, wherever it stands; one that could do more is not.
     #[test]
-    fn a_statement_that_does_nothing_is_a_warning() {
+    fn a_result_nothing_uses_is_a_warning() {
         let given = "a = [1]; x = 1; function set(v) { y = v; return v; }";
         for statement in [
             "a.push(2)",
@@ -5461,12 +5475,14 @@ mod tests {
             "a.map(v => v * 2)",
             "a.filter(v => { return v > 1; })",
         ] {
-            let want = format!("the result of `{statement}` is not used, so this statement does nothing");
+            let want = format!("the result of `{statement}` is not used");
             for body in [
                 format!("{given} {statement};"),
                 format!("{given} if (_raw == \"a\") {{ {statement} }}"),
                 format!("{given} for (let i of [1, 2]) {{ {statement}; }}"),
                 format!("{given} function f() {{ {statement}; z = 1; }} f();"),
+                format!("{given} let f = v => {{ {statement}; z = v; }}; f(1);"),
+                format!("{given} z = a.map(v => {{ {statement}; return v; }});"),
             ] {
                 assert_eq!(warnings(&body), [want.as_str()], "{body}");
             }
@@ -5786,6 +5802,7 @@ mod tests {
         };
         for (body, fault) in [
             ("x = 1;\ny = \"a\" - 2;", "\"a\" - 2"),
+            ("y = (\"a\" - 2);", "(\"a\" - 2)"),
             ("y = 1 + nope(2);", "nope(2)"),
             ("y = [1, 2][\"k\"];", "[1, 2][\"k\"]"),
             ("for (let v of [1]) { y = v - \"x\"; }", "v - \"x\""),

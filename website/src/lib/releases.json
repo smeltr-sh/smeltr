@@ -248,7 +248,7 @@
             "prs": [2087]
           },
           {
-            "text": "The pipeline editor now warns when a statement in a Code step does nothing because its result is not used. For example, `found.push(x);` does not change `found`. Write `found = found.push(x);` instead.",
+            "text": "The pipeline editor now warns when the result of a statement in a Code step is not used. For example, `found.push(x);` does not change `found`. Write `found = found.push(x);` instead.",
             "prs": [2095]
           },
           {

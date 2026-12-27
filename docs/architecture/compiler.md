@@ -116,6 +116,8 @@ with its records:
 - a value nothing reads: a local's, and a field's written again or deleted
   before anything reads it. A copy shares its value, so the name given is the
   last one to let it go;
+- a statement that only computes a value that nothing uses, such as
+  `found.push(x);`;
 - statements after `drop()`, `return`, `throw`, `break` or `continue` in one
   block;
 - a `switch` case with statements of its own that runs on into the next;
