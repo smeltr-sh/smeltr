@@ -91,8 +91,9 @@ pub(crate) const SUBSCRIBER_MIRROR: &str = "mirror";
 pub type Cursor = HashMap<MetricKey, MetricValue>;
 
 /// The process-wide registry. Counters are monotonic and never reset by a read: each subscriber remembers what it
-/// last took and gets the difference, so any number of subscribers coexist. A named cursor moves once its delivery
-/// has landed, so a failed delivery there loses nothing; a metrics source's own cursor moves on the read.
+/// last took and gets the difference, so any number of subscribers coexist. A failed delivery leaves its counts owed: a
+/// named cursor moves once its delivery has landed, and a metrics source adds the counts of a batch given up to a
+/// later one.
 #[derive(Default)]
 pub struct Metrics {
     /// What is written straight to the registry, under no thread.
@@ -100,7 +101,7 @@ pub struct Metrics {
     /// What each thread writes through its [`MetricsHandle`], by thread name. A thread writes only its own values, so
     /// no writer waits on another thread's writes; a reader locks each in turn.
     threads: Mutex<HashMap<Arc<str>, Arc<Values>>>,
-    /// The named cursors, each moved only once its delivery has landed.
+    /// The named cursors.
     cursors: Mutex<HashMap<String, Cursor>>,
     /// What another process of this worker recorded and sent here ([`Metrics::mirror`]). A metrics source and the
     /// metrics endpoint read it beside `values`; no named cursor does, so it is never reported onward and the leader
@@ -167,7 +168,10 @@ impl Metrics {
     /// Advance `subscriber`'s cursor past `delivered`. Anything not named stays owed.
     pub(crate) fn commit_delta(&self, subscriber: &str, delivered: &[MetricSample]) {
         let mut cursors = self.cursors.lock();
-        advance(cursors.entry(subscriber.to_string()).or_default(), delivered);
+        fold(
+            cursors.entry(subscriber.to_string()).or_default(),
+            delivered.iter().cloned(),
+        );
     }
 
     /// Forget every key whose `thread` label names a thread not in `live`, and answer how many went.
@@ -206,15 +210,7 @@ impl Metrics {
 
     /// Fold in samples another process read out of its own registry: a counter's increase adds, a gauge replaces.
     pub(crate) fn mirror(&self, samples: impl IntoIterator<Item = MetricSample>) {
-        let mut mirrored = self.mirrored.lock();
-        for sample in samples {
-            let held = mirrored.entry(sample.key).or_insert(MetricValue::Counter(0));
-            match (held, sample.value) {
-                (MetricValue::Counter(total), MetricValue::Counter(more)) => *total += more,
-                (MetricValue::FloatCounter(total), MetricValue::FloatCounter(more)) => *total += more,
-                (held, value) => *held = value,
-            }
-        }
+        fold(&mut self.mirrored.lock(), samples);
     }
 
     /// [`Metrics::snapshot`] over what this process mirrors: each counter's total since this process started
@@ -228,23 +224,6 @@ impl Metrics {
     /// with its own share, then never falls, which Prometheus would read as a reset and count again.
     pub(crate) fn forget_mirrored(&self) {
         self.mirrored.lock().retain(|_, value| value.is_counter());
-    }
-
-    /// [`Metrics::take_delta`] over what this process mirrors rather than what it recorded.
-    #[cfg(test)]
-    pub(crate) fn take_mirrored_delta(&self, cursor: &mut Cursor) -> Vec<MetricSample> {
-        let out = delta(&self.mirrored.lock(), Some(cursor));
-        advance(cursor, &out);
-        out
-    }
-
-    /// Read and move a cursor the caller holds, for a subscriber that never learns whether delivery succeeded
-    /// (`MetricsSource`). The cursor is the caller's alone, so no other subscriber moves it between the read and the
-    /// move.
-    pub fn take_delta(&self, cursor: &mut Cursor) -> Vec<MetricSample> {
-        let out = delta(&self.read(), Some(cursor));
-        advance(cursor, &out);
-        out
     }
 }
 
@@ -307,6 +286,18 @@ impl Values {
     }
 }
 
+/// Adds `samples` to `values`: a counter's increase adds, a gauge replaces.
+fn fold(values: &mut HashMap<MetricKey, MetricValue>, samples: impl IntoIterator<Item = MetricSample>) {
+    for sample in samples {
+        let held = values.entry(sample.key).or_insert(MetricValue::Counter(0));
+        match (held, sample.value) {
+            (MetricValue::Counter(total), MetricValue::Counter(more)) => *total += more,
+            (MetricValue::FloatCounter(total), MetricValue::FloatCounter(more)) => *total += more,
+            (held, value) => *held = value,
+        }
+    }
+}
+
 /// Every counter's increase past `seen`, 0 included, plus every gauge's current value. With no cursor, a counter's
 /// increase is its whole total. An unmoved counter reports 0 so a reader can tell idle from silent: only a process
 /// that stopped reporting leaves a gap.
@@ -331,24 +322,6 @@ fn delta(values: &HashMap<MetricKey, MetricValue>, seen: Option<&Cursor>) -> Vec
         });
     }
     out
-}
-
-/// Move `seen` past every counter in `delivered`.
-fn advance(seen: &mut Cursor, delivered: &[MetricSample]) {
-    for sample in delivered {
-        let held = seen.entry(sample.key.clone());
-        match sample.value {
-            MetricValue::Counter(reported) => match held.or_insert(MetricValue::Counter(0)) {
-                MetricValue::Counter(total) => *total += reported,
-                other => *other = MetricValue::Counter(reported),
-            },
-            MetricValue::FloatCounter(reported) => match held.or_insert(MetricValue::FloatCounter(0.0)) {
-                MetricValue::FloatCounter(total) => *total += reported,
-                other => *other = MetricValue::FloatCounter(reported),
-            },
-            MetricValue::Gauge(_) => {}
-        }
-    }
 }
 
 /// One thread's view of the registry. Every sample written through it carries a `thread` label.
@@ -418,18 +391,21 @@ pub struct MetricsSource(Arc<Drain>);
 struct Drain {
     metrics: std::sync::Arc<Metrics>,
     bucket: Duration,
-    /// Held while a batch is taken: one batch at a time moves the cursors.
+    /// Held while a batch is taken, so no two batches carry the same counts.
     state: Mutex<Drained>,
     fillers: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 /// Where a metrics source has read to.
 struct Drained {
-    /// Where this source has read to. Its own: any number of metrics sources in one process, a capture's included,
-    /// each read every count. Its first batch carries what the process has counted since it started.
+    /// What this source's batches have carried. Its own: any number of metrics sources in one process, a capture's
+    /// included, each read every count. Its first batch carries what the worker has counted since it started.
     cursor: Cursor,
-    /// The same, over what the registry mirrors from the worker's other process.
-    mirrored: Cursor,
+    /// The counts each batch not yet committed carries, which are owed again if the batch is given up.
+    in_flight: HashMap<BatchId, Vec<MetricSample>>,
+    /// The counts of every batch given up. They are added to what the worker has counted, so a later batch carries
+    /// them.
+    given_up: HashMap<MetricKey, MetricValue>,
     /// `None` until the first batch, which is due immediately.
     last_drain: Option<Instant>,
     /// Its deployment is stopping: what it counted since its last poll is owed now, and dies with the runtime unless
@@ -518,7 +494,8 @@ impl MetricsSource {
             bucket: config.bucket,
             state: Mutex::new(Drained {
                 cursor: Cursor::default(),
-                mirrored: Cursor::default(),
+                in_flight: HashMap::new(),
+                given_up: HashMap::new(),
                 last_drain: None,
                 stopping: false,
                 subjects: Arc::default(),
@@ -545,7 +522,7 @@ impl Drain {
 
     /// What was counted since the last batch, up to `max_rows` samples and `max_bytes` of them, the first whatever its
     /// size, once the bucket has elapsed. Nothing before.
-    fn take(&self, max_rows: usize, max_bytes: usize) -> Vec<SourceRecord> {
+    fn take(&self, batch: BatchId, max_rows: usize, max_bytes: usize) -> Vec<SourceRecord> {
         let mut state = self.state.lock();
         let state = &mut *state;
         if state.last_drain.is_some_and(|last| last.elapsed() < self.bucket) {
@@ -554,23 +531,20 @@ impl Drain {
         state.last_drain = Some(Instant::now());
         let ts_millis = now_millis();
 
-        // Samples past `max_rows`/`max_bytes` stay owed: a cursor moves past only what a batch carries.
+        // Samples past `max_rows`/`max_bytes` stay owed: a batch takes only the counts it carries.
         let mut out = crate::io::RecordChunkBuilder::new(&[], 0);
         let mut bytes = 0usize;
-        // What this process recorded, then what the worker's other process did: one worker, one stream.
-        let own = delta(&self.metrics.read(), Some(&state.cursor));
-        let mirrored = delta(&self.metrics.mirrored.lock(), Some(&state.mirrored));
-        let mut samples: Vec<(bool, MetricSample)> = own
-            .into_iter()
-            .map(|s| (false, s))
-            .chain(mirrored.into_iter().map(|s| (true, s)))
-            .collect();
+        // Where both processes have a gauge, this one's stands.
+        let mut counted = state.given_up.clone();
+        fold(&mut counted, self.metrics.snapshot_mirrored());
+        fold(&mut counted, self.metrics.snapshot());
+        let mut samples = delta(&counted, Some(&state.cursor));
         // Idle counters go last, so a cutoff leaves out a 0 before it leaves out a count.
-        samples.sort_by_key(|(_, s)| s.value.is_idle());
+        samples.sort_by_key(|s| s.value.is_idle());
         let moved = |s: &MetricSample| s.value.is_counter() && !s.value.is_idle();
-        let owed = samples.iter().filter(|(_, s)| moved(s)).count();
-        let (mut sent, mut sent_mirrored) = (Vec::new(), Vec::new());
-        for (is_mirrored, sample) in samples {
+        let owed = samples.iter().filter(|s| moved(s)).count();
+        let mut sent = Vec::new();
+        for sample in samples {
             if out.len() >= max_rows {
                 break;
             }
@@ -583,19 +557,20 @@ impl Drain {
             }
             bytes += raw.len();
             out.push(&[&raw], &[]);
-            if is_mirrored {
-                sent_mirrored.push(sample)
-            } else {
-                sent.push(sample)
+            if moved(&sample) {
+                sent.push(sample);
             }
         }
         // A count the cutoff left out is polled again at once, not at the next bucket: the cut falls on the same keys
         // every time, and waiting would starve them. A gauge or an idle counter left out owes nothing.
-        if sent.iter().chain(&sent_mirrored).filter(|s| moved(s)).count() < owed {
+        if sent.len() < owed {
             state.last_drain = None;
         }
-        advance(&mut state.cursor, &sent);
-        advance(&mut state.mirrored, &sent_mirrored);
+        // A batch with no records is never committed, so nothing would remove its entry.
+        if !sent.is_empty() {
+            fold(&mut state.cursor, sent.iter().cloned());
+            state.in_flight.insert(batch, sent);
+        }
         let topic = crate::io::Meta::Str(METRICS_TOPIC.as_bytes());
         out.into_chunk().with_constant("__source.topic", topic).into_records()
     }
@@ -609,7 +584,7 @@ impl Source for MetricsSource {
     /// straight back a turn it has no wait of its own to take, and spin a core for the life of the deployment.
     fn poll_batch(
         &mut self,
-        _batch: BatchId,
+        batch: BatchId,
         max_rows: usize,
         max_bytes: usize,
         timeout: Duration,
@@ -619,11 +594,15 @@ impl Source for MetricsSource {
             std::thread::sleep(wait.min(timeout));
         }
         // The caller's budget may be shorter than the time left in the bucket: then it gets the empty poll it asked for.
-        Ok(self.0.take(max_rows, max_bytes))
+        Ok(self.0.take(batch, max_rows, max_bytes))
     }
 
-    /// Nothing upstream to acknowledge.
-    fn commit(&mut self, _done: &[BatchId]) -> Result<(), IoError> {
+    /// Forgets what each batch carried: its counts are delivered. A capture commits none.
+    fn commit(&mut self, done: &[BatchId]) -> Result<(), IoError> {
+        let mut state = self.0.state.lock();
+        for batch in done {
+            state.in_flight.remove(batch);
+        }
         Ok(())
     }
 
@@ -638,9 +617,14 @@ impl Source for MetricsSource {
         state.last_drain.is_none()
     }
 
-    /// Nothing else holds them.
+    /// A later batch carries the counts. The gauges are read afresh then.
     fn read_again(&mut self, given_up: &[(BatchId, u64)]) -> Result<crate::io::GivenBack, IoError> {
-        Ok(crate::io::GivenBack::Lost(given_up.iter().map(|(_, rows)| rows).sum()))
+        let mut state = self.0.state.lock();
+        for (batch, _) in given_up {
+            let counts = state.in_flight.remove(batch).unwrap_or_default();
+            fold(&mut state.given_up, counts);
+        }
+        Ok(crate::io::GivenBack::Lost(0))
     }
 
     fn filler(&self) -> Option<Arc<dyn crate::io::Fill>> {
@@ -658,9 +642,9 @@ impl Source for MetricsSource {
 }
 
 impl crate::io::Fill for Drain {
-    fn fill(&self, _batch: BatchId, max_rows: usize, max_bytes: usize) -> crate::io::Filled {
+    fn fill(&self, batch: BatchId, max_rows: usize, max_bytes: usize) -> crate::io::Filled {
         crate::io::Filled {
-            records: self.take(max_rows, max_bytes),
+            records: self.take(batch, max_rows, max_bytes),
             serve: false,
         }
     }
@@ -762,15 +746,20 @@ mod tests {
         ));
     }
 
+    /// What `subscriber` is owed, delivered.
+    fn read_and_commit(m: &Metrics, subscriber: &str) -> Vec<MetricSample> {
+        let read = m.peek_delta(subscriber);
+        m.commit_delta(subscriber, &read);
+        read
+    }
+
     #[test]
     fn a_read_reports_a_delta_without_resetting_the_counter() {
         let m = Metrics::new();
         m.incr("rows_in", &[], 10);
         m.gauge("queue_depth", &[], 2.0);
 
-        let mut s = Cursor::default();
-        let read = m.take_delta(&mut s);
-        assert_eq!(read.len(), 2);
+        assert_eq!(read_and_commit(&m, "a").len(), 2);
 
         // The stored counter still holds the running total, not zero.
         assert!(matches!(value_of(&m, "rows_in", &[]), Some(MetricValue::Counter(10))));
@@ -784,10 +773,9 @@ mod tests {
     fn a_read_reflects_only_writes_since_that_subscribers_last_read() {
         let m = Metrics::new();
         m.incr("rows_in", &[], 10);
-        let mut s = Cursor::default();
-        m.take_delta(&mut s);
+        read_and_commit(&m, "a");
         m.incr("rows_in", &[], 3);
-        let second = m.take_delta(&mut s);
+        let second = read_and_commit(&m, "a");
         let sample = second.iter().find(|s| s.key.name == "rows_in").unwrap();
         assert!(matches!(sample.value, MetricValue::Counter(3)));
     }
@@ -797,15 +785,14 @@ mod tests {
         let m = Metrics::new();
         m.incr("rows_in", &[], 10);
 
-        let (mut a, mut b) = (Cursor::default(), Cursor::default());
-        let read_a = m.take_delta(&mut a);
-        let read_b = m.take_delta(&mut b);
+        let read_a = read_and_commit(&m, "a");
+        let read_b = read_and_commit(&m, "b");
         assert!(matches!(read_a[0].value, MetricValue::Counter(10)));
         assert!(matches!(read_b[0].value, MetricValue::Counter(10)));
 
         // And each moves on independently from there.
         m.incr("rows_in", &[], 4);
-        let a2 = m.take_delta(&mut a);
+        let a2 = read_and_commit(&m, "a");
         assert!(matches!(a2[0].value, MetricValue::Counter(4)));
     }
 
@@ -814,10 +801,9 @@ mod tests {
         let m = Metrics::new();
         m.incr("rows_in", &[], 10);
         m.gauge("queue_depth", &[], 2.0);
-        let mut s = Cursor::default();
-        m.take_delta(&mut s);
+        read_and_commit(&m, "a");
 
-        let second = m.take_delta(&mut s);
+        let second = read_and_commit(&m, "a");
         assert_eq!(second.len(), 2);
         let rows = second.iter().find(|s| s.key.name == "rows_in").unwrap();
         assert!(matches!(rows.value, MetricValue::Counter(0)));
@@ -863,7 +849,7 @@ mod tests {
         assert!(value_of(&m, "rows_in", &[("source", "a")]).is_none());
 
         m.start("rows_in", &[("source", "a")]);
-        let read = m.take_delta(&mut Cursor::default());
+        let read = m.snapshot();
         assert!(matches!(
             read[..],
             [MetricSample {
@@ -1134,6 +1120,112 @@ mod tests {
         for source in &mut sources {
             assert_eq!(value_read(source), 4);
         }
+    }
+
+    /// The counts of a batch given up go in a later batch, with what was counted since. That batch has none of the
+    /// counts of a batch still in flight, or of one committed out of order.
+    #[test]
+    fn a_batch_given_up_has_its_counts_sent_in_a_later_one() {
+        let m = Arc::new(Metrics::new());
+        let mirror = |more| {
+            m.mirror([MetricSample {
+                key: MetricKey::new("mirrored", &[]),
+                value: MetricValue::Counter(more),
+            }])
+        };
+        let mut source = MetricsSource::new(m.clone(), MetricsSourceConfig { bucket: Duration::ZERO });
+        let read = |source: &mut MetricsSource| {
+            let batch = crate::fake::poll(source, 100, 1 << 20, Duration::ZERO).unwrap();
+            let value = |name: &str| {
+                (batch.iter())
+                    .map(|r| serde_json::from_slice::<serde_json::Value>(r.bytes().unwrap()).unwrap())
+                    .find(|r| r["metric"] == name)
+                    .and_then(|r| r["value"].as_u64())
+                    .unwrap()
+            };
+            (batch.ids[0], value("own"), value("mirrored"))
+        };
+
+        m.incr("own", &[], 5);
+        mirror(50);
+        let (given_up, own, mirrored) = read(&mut source);
+        assert_eq!((own, mirrored), (5, 50));
+        m.incr("own", &[], 3);
+        mirror(30);
+        let (delivered, own, mirrored) = read(&mut source);
+        assert_eq!((own, mirrored), (3, 30), "not what the first batch still carries");
+
+        source.commit(&[delivered]).unwrap();
+        assert_eq!(
+            source.read_again(&[(given_up, 2)]).unwrap(),
+            crate::io::GivenBack::Lost(0)
+        );
+        m.incr("own", &[], 1);
+        mirror(10);
+        let (again, own, mirrored) = read(&mut source);
+        assert_eq!((own, mirrored), (6, 60), "the first batch's counts and those since");
+
+        // The reader commits a batch given up too, once its source has let go of it.
+        source.commit(&[given_up, again]).unwrap();
+        let (_, own, mirrored) = read(&mut source);
+        assert_eq!((own, mirrored), (0, 0));
+    }
+
+    /// A counter of seconds that did not grow gives exactly 0, however many batches in flight carry its counts and in
+    /// whatever order they commit.
+    #[test]
+    fn an_idle_counter_of_seconds_reads_zero_with_batches_in_flight() {
+        let m = Arc::new(Metrics::new());
+        let mut source = MetricsSource::new(m.clone(), MetricsSourceConfig { bucket: Duration::ZERO });
+        let read = |source: &mut MetricsSource| {
+            let batch = crate::fake::poll(source, 100, 1 << 20, Duration::ZERO).unwrap();
+            let row: serde_json::Value = serde_json::from_slice(batch[0].bytes().unwrap()).unwrap();
+            (batch.ids[0], row["value"].as_f64().unwrap())
+        };
+        let mut in_flight = Vec::new();
+        for i in 1..200 {
+            m.incr_seconds("busy", &[], 0.001 / f64::from(i));
+            in_flight.push(read(&mut source).0);
+            assert_eq!(read(&mut source).1, 0.0, "after {i} batches");
+            if i % 3 == 0 {
+                source.commit(&[in_flight.remove(in_flight.len() / 2)]).unwrap();
+            }
+        }
+    }
+
+    /// Either process may run a capture, so a series both recorded is one record of what they counted together.
+    #[test]
+    fn a_series_both_processes_recorded_is_one_record() {
+        let m = Arc::new(Metrics::new());
+        let key = |name| MetricKey::new(name, &[(THREAD_LABEL, "capture")]);
+        m.incr("records", &[(THREAD_LABEL, "capture")], 2);
+        m.gauge("depth", &[(THREAD_LABEL, "capture")], 1.0);
+        m.mirror([
+            MetricSample {
+                key: key("records"),
+                value: MetricValue::Counter(3),
+            },
+            MetricSample {
+                key: key("depth"),
+                value: MetricValue::Gauge(9.0),
+            },
+        ]);
+        let mut source = MetricsSource::new(m, MetricsSourceConfig { bucket: Duration::ZERO });
+        let mut rows: Vec<serde_json::Value> = crate::fake::poll(&mut source, 100, 1 << 20, Duration::ZERO)
+            .unwrap()
+            .iter()
+            .map(|r| serde_json::from_slice(r.bytes().unwrap()).unwrap())
+            .collect();
+        rows.sort_by_key(|r| r["metric"].to_string());
+        let read: Vec<_> = rows
+            .iter()
+            .map(|r| (r["metric"].as_str(), r["value"].as_f64()))
+            .collect();
+        assert_eq!(
+            read,
+            [(Some("depth"), Some(1.0)), (Some("records"), Some(5.0))],
+            "this process's own gauge stands"
+        );
     }
 
     #[test]

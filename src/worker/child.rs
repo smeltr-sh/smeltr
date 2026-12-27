@@ -1823,7 +1823,7 @@ mod tests {
             },
             &runtime
         ));
-        let mirrored = registry.take_mirrored_delta(&mut Default::default());
+        let mirrored = registry.snapshot_mirrored();
         assert_eq!(mirrored.len(), 1, "{mirrored:?}");
         assert_eq!(mirrored[0].key.name, "smeltr_logs_dropped_total");
         assert!(

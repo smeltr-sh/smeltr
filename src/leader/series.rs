@@ -984,7 +984,7 @@ impl RegistryStore {
     // -- series -----------------------------------------------------------------
 
     /// Add a counter's delta into the fine bucket covering `bucket_ms`. Deltas already: the heartbeat's cursor
-    /// (`heartbeat::peek_for_heartbeat`) subtracts what a subscriber last committed, so two samples landing in one
+    /// (`Metrics::peek_delta`) subtracts what a subscriber last committed, so two samples landing in one
     /// bucket are summed here, not replaced.
     pub fn record_delta(&self, metric: &str, subject_key: &str, bucket_ms: i64, delta: f64) -> Result<(), StoreError> {
         self.record_point(metric, subject_key, bucket_ms, true, delta)

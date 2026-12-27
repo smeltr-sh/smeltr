@@ -883,7 +883,8 @@ impl Supervisor {
     fn window_answered(&self) {
         if let Some(window) = self.owed.lock().window.take() {
             // Against the process's registry, so a worker with nothing deployed commits what it still reported.
-            heartbeat::commit_for_heartbeat(&self.registry, &window.own);
+            self.registry
+                .commit_delta(crate::metrics::SUBSCRIBER_HEARTBEAT, &window.own);
             crate::logs::delivered(window.own_logs);
         }
     }
@@ -897,7 +898,8 @@ impl Supervisor {
         let Some(window) = self.owed.lock().window.take() else {
             return;
         };
-        heartbeat::commit_for_heartbeat(&self.registry, &window.own);
+        self.registry
+            .commit_delta(crate::metrics::SUBSCRIBER_HEARTBEAT, &window.own);
         crate::logs::delivered(window.own_logs);
         if let Some(held) = self.runtime.lock().as_mut() {
             let since = std::mem::replace(&mut held.gathered.progress, window.progress);
@@ -4582,9 +4584,12 @@ mod tests {
         assert_eq!(parts(registry.snapshot()), expected);
 
         // Recorded once, at deploy, and still on the heartbeat's read after the last one was sent.
-        let sent = crate::heartbeat::peek_for_heartbeat(&registry);
-        crate::heartbeat::commit_for_heartbeat(&registry, &sent);
-        assert_eq!(parts(crate::heartbeat::peek_for_heartbeat(&registry)), expected);
+        let sent = registry.peek_delta(crate::metrics::SUBSCRIBER_HEARTBEAT);
+        registry.commit_delta(crate::metrics::SUBSCRIBER_HEARTBEAT, &sent);
+        assert_eq!(
+            parts(registry.peek_delta(crate::metrics::SUBSCRIBER_HEARTBEAT)),
+            expected
+        );
         stop_deployment(deployment);
     }
 

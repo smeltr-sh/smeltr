@@ -7,7 +7,7 @@ use crate::core::time::DateTime;
 
 use serde::{Deserialize, Serialize};
 
-use crate::metrics::{MetricSample, MetricValue, Metrics};
+use crate::metrics::{MetricSample, MetricValue};
 
 /// How many logs one heartbeat carries. A worker out of contact accumulates more than this, so the queue
 /// drains over several beats rather than turning one request into an unbounded body.
@@ -305,17 +305,6 @@ fn intern(name: String) -> &'static str {
     let leaked: &'static str = Box::leak(name.into_boxed_str());
     names.insert(leaked);
     leaked
-}
-
-/// The registry's increase since the heartbeat's last commit. The cursor advances only in [`commit_for_heartbeat`],
-/// once the request has landed, so a failed send leaves the window's counts owed.
-pub(crate) fn peek_for_heartbeat(metrics: &Metrics) -> Vec<MetricSample> {
-    metrics.peek_delta(crate::metrics::SUBSCRIBER_HEARTBEAT)
-}
-
-/// Advance the heartbeat's cursor past `sent`, once the request landed.
-pub(crate) fn commit_for_heartbeat(metrics: &Metrics, sent: &[MetricSample]) {
-    metrics.commit_delta(crate::metrics::SUBSCRIBER_HEARTBEAT, sent);
 }
 
 /// A topic-partition a worker thread currently owns, reported so the leader's health view shows ownership without a
@@ -2290,7 +2279,7 @@ mod tests {
 
     use super::*;
 
-    use crate::metrics::MetricsHandle;
+    use crate::metrics::{Metrics, MetricsHandle};
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -2315,15 +2304,15 @@ mod tests {
 
     /// A successful heartbeat: peek, ship, commit.
     fn heartbeat_ok(registry: &Metrics) -> HashMap<String, Vec<MetricSampleDto>> {
-        let peeked = peek_for_heartbeat(registry);
+        let peeked = registry.peek_delta(crate::metrics::SUBSCRIBER_HEARTBEAT);
         let split = split_by_thread(&peeked);
-        commit_for_heartbeat(registry, &peeked);
+        registry.commit_delta(crate::metrics::SUBSCRIBER_HEARTBEAT, &peeked);
         split
     }
 
     /// A heartbeat whose send failed: read, but never commit.
     fn heartbeat_failed(registry: &Metrics) {
-        let _ = peek_for_heartbeat(registry);
+        let _ = registry.peek_delta(crate::metrics::SUBSCRIBER_HEARTBEAT);
     }
 
     #[test]
@@ -2403,32 +2392,6 @@ mod tests {
             heartbeat_ok(&registry)["t0"][0].value,
             MetricValueDto::Counter(3)
         ));
-    }
-
-    /// The heartbeat and a `MetricsSource` each see every increment: a source's read moves its own cursor and
-    /// never the heartbeat's.
-    #[test]
-    fn two_subscribers_each_see_every_increment() {
-        let registry = Arc::new(Metrics::new());
-        MetricsHandle::new(registry.clone(), "t0").incr("smeltr_rows_polled_total", &[], 5);
-
-        let source = registry.take_delta(&mut crate::metrics::Cursor::default());
-        let heartbeat = registry.peek_delta(crate::metrics::SUBSCRIBER_HEARTBEAT);
-
-        let five = |read: &[MetricSample]| {
-            matches!(
-                read,
-                [MetricSample {
-                    value: MetricValue::Counter(5),
-                    ..
-                }]
-            )
-        };
-        assert!(five(&source), "{source:?}");
-        assert!(
-            five(&heartbeat),
-            "the source's read took the heartbeat's count: {heartbeat:?}"
-        );
     }
 
     /// A worker older than the transform pool sends no `kind`. It still enrolls, heartbeats and receives a directive;
