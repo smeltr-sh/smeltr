@@ -599,6 +599,10 @@
           {
             "text": "After you rotate the leader's certificate authority, withdraw the enrollment codes that name the old one, in Admin → Workers → Enrollment codes. They enroll no worker, but a rotation no longer withdraws them.",
             "prs": [2117]
+          },
+          {
+            "text": "The History page now reaches every commit on main that you can view. Each click of Show more adds the next 50. Before, the page stopped at 200.",
+            "prs": [2110]
           }
         ]
       }

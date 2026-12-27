@@ -456,7 +456,7 @@ describe('a listing', () => {
     ['samples', () => listSamples()],
     ['tests', () => listTests()],
     ['enrollment codes', () => listEnrollmentCodes()],
-    ['history', () => history()],
+    ['history', () => history(50)],
   ])('of %s that is refused is thrown', async (_, read) => {
     answering(404, refusal);
     await expect(read()).rejects.toThrow('no such area');
