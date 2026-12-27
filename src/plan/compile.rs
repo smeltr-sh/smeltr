@@ -4107,8 +4107,8 @@ impl Compiler<'_> {
 
     /// Declare, ahead of the construct about to be compiled, the names the typing pass found that nothing binds yet.
     /// A path under a local waits for the construct that writes it, which `written`, the names assigned in this
-    /// construct, shows. Any other name is declared ahead of the outermost. `loops` says whether the construct
-    /// is a loop.
+    /// construct, shows. Any other name is declared ahead of the outermost. `loops` says whether the construct is a
+    /// loop.
     fn declare_ahead(&mut self, outermost: bool, written: &[String], loops: bool, here: Here) {
         let Pass::Compiling { found, .. } = &self.pass else {
             return;
@@ -4127,7 +4127,8 @@ impl Compiler<'_> {
         for (name, first) in ahead {
             // A value with no type binds nothing (Language): the write itself says so. Where the record may
             // hold a key of the name, the rows no write runs on keep it, so the name binds, as a variant. Outside a
-            // loop, a key a local does not hold yet waits for its write, so a copy of the local before that lacks the key.
+            // loop, a new key of a local is not declared ahead, so a copy of the local made before the write does not have
+            // the key.
             let keyed = self.record_key(&name, Span::default()).is_some();
             if !keyed && (holds_null(&first.ty) || !loops && self.syms.is_local(&name)) {
                 continue;
