@@ -4716,7 +4716,16 @@ mod tests {
         apply_client_config(&mut config, &literal(props), None, &HeldSecrets::default()).expect("applies");
         // librdkafka connects from threads of its own while the producer lives.
         let _producer: BaseProducer = config.create().expect("builds");
-        let (mut stream, _) = broker.accept().unwrap();
+        broker.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut stream = loop {
+            match broker.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) => assert!(Instant::now() < deadline, "no client connected: {e}"),
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        stream.set_nonblocking(false).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let mut hello = rustls::server::Acceptor::default();
         loop {
@@ -4779,6 +4788,19 @@ mod tests {
         );
         assert_eq!(hello.named_groups(), Some(&[rustls::NamedGroup::X25519][..]));
         assert_eq!(hello.signature_schemes(), [rustls::SignatureScheme::RSA_PKCS1_SHA1]);
+    }
+
+    /// AWS-LC keeps TLS 1.2 and TLS 1.3 suites in two lists. It accepts a value that names suites for only one of them.
+    #[test]
+    fn a_connector_may_name_only_tls_1_3_suites() {
+        let accepted = client_hello(&[
+            ("security.protocol", "SSL"),
+            ("ssl.cipher.suites", "TLS_AES_256_GCM_SHA384"),
+        ]);
+        assert_eq!(
+            accepted.client_hello().cipher_suites(),
+            [rustls::CipherSuite::TLS13_AES_256_GCM_SHA384]
+        );
     }
 
     /// Counts what librdkafka asks it for a token with.

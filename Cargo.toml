@@ -435,4 +435,4 @@ codegen-units = 1
 # leader member has asked. Its `ssl.cipher.suites` sets the TLS 1.3 suites too, which AWS-LC keeps in a list of
 # their own.
 [patch.crates-io]
-rdkafka-sys = { git = "https://github.com/smeltr-sh/rust-rdkafka", rev = "3cc36ca11416658e1c7c096b58fcc014105b0047" }
+rdkafka-sys = { git = "https://github.com/smeltr-sh/rust-rdkafka", rev = "f77e178fa53fe415750ca4f9b7280198a8a39831" }
