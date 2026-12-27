@@ -71,9 +71,9 @@ destination is checked against the list. A site on the leader's own network is
 opened like any other once listed, and may offer only plain HTTP, where anyone
 on the network path can read or modify the page. Each page request is recorded
 in the audit log before it is opened. The leader removes scripts, styles, and
-all attributes except link addresses from a page's HTML. The agent controls the URL it requests, which can include data it has read
-(for example, in the path or query string), so only list sites the administrator
-trusts with that data.
+all attributes except link addresses from a page's HTML. The agent controls the
+URL it requests, which can include data it has read (for example, in the path or
+query string), so only list sites the administrator trusts with that data.
 
 ## Conversations
 
