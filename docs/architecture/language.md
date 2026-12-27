@@ -85,21 +85,21 @@ template literal or `toString()`; a number from text is `parseInt()` or
 `parseFloat()`. No operator renders a value to fit beside another.
 
 `bytes` is not text. A function of text, `trim`, `split`, a regex or
-`parseTime` among them, takes `str`, and `bytes` there is a compile error. What
-reads bytes as bytes takes them: `length` counts bytes, `md5`, `sha1`, `sha256`
-and `sha512` hash either, `==` and `!=` compare two, `indexOf`, `lastIndexOf`
-and `includes` search them, and `concat` joins bytes to bytes, never to text.
-Bytes have one spelling as text, base64, wherever they become text without a
-form named: the encoder, `toString`, `as str`, a template literal, `join`, and
-a field's text, such as an Elasticsearch index read from a `bytes` field.
-`toString(b, form)` names the form, `"base64"`, `"hex"` or `"binary"`, and
-`parseBytes(text, form)` reads it back; `as bytes` and a declared `bytes` field
-read base64. `decode(b, encoding)` reads bytes as text in an encoding, as a
-source's `encoding` reads its records, and marks the row `InvalidUtf8` where it
-replaces a byte or `GuessedEncoding` where `"auto"` guesses, as a source does;
-`encode(text, encoding)` is the text's bytes in a charset. A form or an
-encoding the call cannot use, text that is not the form, or a character the
-charset cannot spell is null with a `CoercionRefused` error.
+`parseTime` among them, takes `str`, and `bytes` there is a compile error.
+Functions that handle bytes operate directly on them: `length` counts bytes,
+`md5`, `sha1`, `sha256` and `sha512` hash either, `==` and `!=` compare two,
+`indexOf`, `lastIndexOf` and `includes` search them, and `concat` joins bytes
+to bytes, never to text. Bytes have one spelling as text, base64, wherever they
+become text without a form named: the encoder, `toString`, `as str`, a template
+literal, `join`, and a field's text, such as an Elasticsearch index read from a
+`bytes` field. `toString(b, form)` names the form, `"base64"`, `"hex"` or
+`"binary"`, and `parseBytes(text, form)` reads it back; `as bytes` and a
+declared `bytes` field read base64. `decode(b, encoding)` reads bytes as text
+in an encoding, as a source's `encoding` reads its records, and marks the row
+`InvalidUtf8` where it replaces a byte or `GuessedEncoding` where `"auto"`
+guesses, as a source does; `encode(text, encoding)` is the text's bytes in a
+charset. A form or an encoding the call cannot use, text that is not the form,
+or a character the charset cannot spell is null with a `CoercionRefused` error.
 
 A binary message is read out of `bytes` by byte position: a number with
 `readInt` or `readFloat`, in the byte order the call names or big, and bytes
@@ -658,15 +658,14 @@ Each trip writes the record's unclaimed fields whole, so a loop writing n keys
 costs time in n²; `fromEntries(pairs)` builds the same object in time linear
 in n.
 
-A parser that lays down the keys it does not declare, `json`, `kv`, `cef` or `xml`,
-gives open objects, the record among them, so after one `$.typo` is a
-variant, null on every record. A closed object type keeps its fields and drops
-each other key, wherever it meets an object: one
-the parser declares, one in a declared array, and a variant converted to it,
-`q: {name: str} = q`. A variant converted to an open object type keeps the
-keys the type does not name. `csv` and `grok` give
-closed objects. An object literal is closed unless it spreads an open
-object, and a copy is open as its source is.
+Parsers that output undeclared keys (`json`, `kv`, `cef`, or `xml`) produce
+open objects, including the record itself, so `$.typo` is a variant that
+evaluates to null on every record. A closed object type keeps its fields and
+drops each other key, wherever it meets an object: one the parser declares, one
+in a declared array, and a variant converted to it, `q: {name: str} = q`. A
+variant converted to an open object type keeps the keys the type does not name.
+`csv` and `grok` give closed objects. An object literal is closed unless it
+spreads an open object, and a copy is open as its source is.
 
 An object type names each field by its path. The fields under one key make
 one object type there, open where the type is: `{a.b: i64, a.c: str, ...}` is
