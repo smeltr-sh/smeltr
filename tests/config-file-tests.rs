@@ -6949,6 +6949,22 @@ fn a_connector_going_out_trusts_a_server_by_fingerprint() {
     }
 }
 
+/// A script that still sends a receiver's fingerprints under the name version 6 gave them is told so, rather than
+/// having them dropped.
+#[test]
+fn a_current_file_naming_sender_fingerprints_is_refused() {
+    let receiver = |version: u32| {
+        format!(
+            r#"{{"version":{version},"sources":[{{"id":"r","type":"otlpReceiver","port":4318,"certificate":"c",
+                "senderFingerprints":["sha-256{}"]}}]}}"#,
+            ":AB".repeat(32)
+        )
+    };
+    let refused = load_str(&receiver(7)).unwrap_err().to_string();
+    assert!(refused.contains("senderFingerprints"), "{refused}");
+    load_str(&receiver(6)).expect("version 6 names them so");
+}
+
 /// A receiver holds the default maximum of connections unless told otherwise, and an admin may tighten that, cap one
 /// sender, and close idle connections. Over UDP, which holds no connection, the settings are refused.
 #[test]
