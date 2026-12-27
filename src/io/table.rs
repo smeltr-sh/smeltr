@@ -448,8 +448,8 @@ impl<'a> Batches<'a> {
             // decimal, and at most 8 for any other number.
             let of_type = column.column_descr();
             let number = if of_type.type_precision() > 0 { 16 } else { 8 };
-            let width = i64::from(of_type.type_length().max(number));
-            let in_arrow = uncompressed.max(width * rows + column.unencoded_byte_array_data_bytes().unwrap_or(0));
+            let values = column.num_values() * i64::from(of_type.type_length().max(number));
+            let in_arrow = uncompressed.max(values + column.unencoded_byte_array_data_bytes().unwrap_or(0));
             let batch = in_arrow * rows.min(self.rows_per_batch as i64) / rows.max(1);
             column.compressed_size() + uncompressed.min(DECODED_COLUMN_BYTES) + batch
         });

@@ -3888,7 +3888,12 @@ mod tests {
             Arc::new(values.with_precision_and_scale(9, 2).unwrap()) as ArrayRef
         };
         let fixed = (0..rows).map(|row| [(row % 50) as u8; 40]);
-        let columns: [(&str, ArrayRef); 7] = [
+        let mut arrays = arrow_array::builder::ListBuilder::new(arrow_array::builder::Int64Builder::new());
+        for row in 0..rows {
+            arrays.append_value((0..10).map(|at| Some((row + at) % 50)));
+        }
+        let columns: [(&str, ArrayRef); 8] = [
+            ("arrays of repeated numbers", Arc::new(arrays.finish())),
             ("repeated decimals", decimals(&|row| row % 50)),
             ("distinct decimals", decimals(&|row| row * 7919)),
             (
