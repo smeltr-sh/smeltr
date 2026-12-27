@@ -5,8 +5,8 @@ A system of the [design document](../smeltr-design.md).
 A batch is a set of typed columns, one per field, each a flat buffer with a
 validity bitmap; a row is an index into all of them. A pipeline step is one
 call over every row, so per-row dispatch cost disappears into the batch. A
-single record is a batch of length one. There is no row-wise fallback. What the values mean is the
-[language](language.md); this file says how they are held.
+single record is a batch of length one. There is no row-wise fallback. What the
+values mean is the [language](language.md); this file says how they are held.
 
 ```text
   a batch of n rows, one column per field
