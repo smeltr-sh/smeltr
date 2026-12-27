@@ -1441,9 +1441,11 @@ impl Supervisor {
     }
 
     /// Holds a runtime whose end could not be confirmed. This worker reports that it runs nothing, so the leader gives
-    /// its sources to the group's other workers. If the runtime does read on, its records are delivered twice.
+    /// its sources to the group's other workers. If the runtime does read on, its records are delivered twice. New
+    /// senders to its receivers are refused.
     fn blocked(&self, handle: child::RuntimeHandle, inbox: Arc<child::RuntimeInbox>) -> Slot {
         self.retired(&inbox);
+        self.receiver_sockets.lock().refuse_senders();
         self.note_failure(Some(
             "a runtime could not be confirmed dead, so nothing will start in its place",
         ));
@@ -1717,7 +1719,7 @@ impl Supervisor {
                 *self.named.lock() = Named::default();
                 // Nothing runs, so nothing may look as if it listens: a sender is refused at once rather than
                 // left waiting in a queue nobody takes from. The retry binds again.
-                self.receiver_sockets.lock().keep_only(&[]);
+                self.receiver_sockets.lock().refuse_senders();
                 // The same target again once the backoff has run: a process that ended before it was ready may start
                 // the next time.
                 s.back_off();
@@ -1828,9 +1830,7 @@ impl Supervisor {
                 name: "unkillable", target: "processes",
                 subject = %handle.commit,
                 error = %e,
-                "a runtime could not be confirmed dead, so nothing will be started in its place until it is: \
-                 this needs an operator, since a replacement beside a reader that may still be consuming is \
-                 two consumers on one source"
+                "a runtime could not be confirmed dead, so nothing will be started in its place until it is"
             );
             handle
         })
@@ -4063,6 +4063,12 @@ mod tests {
         supervisor.absorb(&inbox);
         *inbox.report.lock() = Some(report(progress_of("a", 2, "a2")));
 
+        let listen = crate::io::settings::Listen {
+            transport: crate::io::settings::Transport::Tcp,
+            address: crate::port::free_loopback(),
+        };
+        supervisor.receiver_sockets.lock().hold(&[listen]);
+
         let mut slot = Slot::Running {
             handle: child::tests::leaves_a_descendant(&inbox),
             inbox: inbox.clone(),
@@ -4090,6 +4096,10 @@ mod tests {
         );
         assert_eq!(*supervisor.commit.lock(), None, "it was still reported as running");
         assert!(supervisor.supervising.lock().failure.is_some(), "nothing said why");
+        assert!(
+            std::net::TcpStream::connect(listen.address).is_err(),
+            "a sender still connected"
+        );
 
         *inbox.report.lock() = Some(report(progress_of("a", 3, "a3")));
         supervisor.absorb(&inbox);

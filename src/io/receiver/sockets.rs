@@ -217,6 +217,17 @@ impl Sockets {
         self.held.retain(|listen, _| wanted.contains(listen));
     }
 
+    /// Refuse new senders at every held address, and close its socket. A runtime that has not ended shares that
+    /// socket, so closing it here alone would leave it listening. A TCP socket is therefore stopped first. Only Linux
+    /// is known to stop a listening socket this way.
+    pub(crate) fn refuse_senders(&mut self) {
+        for (listen, socket) in self.held.drain() {
+            if listen.transport == Transport::Tcp {
+                let _ = socket.shutdown(std::net::Shutdown::Read);
+            }
+        }
+    }
+
     /// Each held socket, as [`SOCKETS_ENV`] names it, and its descriptor, for a runtime about to be started.
     #[cfg(unix)]
     pub(crate) fn handed(&self, listens: &[Listen]) -> (String, Vec<i32>) {
@@ -278,6 +289,29 @@ mod tests {
         assert!(!sockets.held.contains_key(&tcp));
         sockets.keep_only(&[]);
         assert!(sockets.held.is_empty());
+    }
+
+    /// A runtime that has not ended keeps its copy of a socket. A sender is refused all the same, and the address binds
+    /// again once that copy is closed.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_sender_is_refused_while_a_runtime_still_has_the_socket() {
+        let listen = Listen {
+            transport: Transport::Tcp,
+            address: free_loopback(),
+        };
+        let mut sockets = Sockets::default();
+        sockets.hold(&[listen]);
+        let runtimes = sockets.held[&listen].try_clone().expect("a second copy");
+        std::net::TcpStream::connect(listen.address).expect("a held socket takes connections");
+
+        sockets.refuse_senders();
+        let refused = std::net::TcpStream::connect(listen.address).map_err(|e| e.kind());
+        assert_eq!(refused.err(), Some(std::io::ErrorKind::ConnectionRefused));
+
+        drop(runtimes);
+        sockets.hold(&[listen]);
+        std::net::TcpStream::connect(listen.address).expect("the address is held again");
     }
 
     /// A receiver that cannot open refuses TCP senders and keeps UDP datagrams, and takes both once it opens.
