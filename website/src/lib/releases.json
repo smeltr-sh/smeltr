@@ -550,10 +550,6 @@
           {
             "text": "Smeltr's own logs now include names as well as IDs.",
             "prs": [1686]
-          },
-          {
-            "text": "A failure that Smeltr keeps retrying now logs warnings until it ends. Smeltr logs a warning when the failure starts, and for each of the first 8 different messages it gives. While the failure lasts, Smeltr logs it again at the first failed try after four minutes. The `tries` field says how many tries failed since the last warning. Before, a failed push to the Git host, a failed sync, a failed alert and a worker's failed fetch logged a warning only when the message changed, however long the failure lasted. A Kafka source whose lag could not be measured logged nothing above debug.",
-            "prs": [2097]
           }
         ]
       },
