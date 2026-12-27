@@ -845,8 +845,9 @@ pub(super) struct Slot {
     /// what it read without holding the list. Declared before what a fill queue's callback touches, so a slot that goes
     /// with its fill queues open closes them first.
     fill_queues: Mutex<Arc<Vec<Arc<FillQueue>>>>,
-    /// How many times partitions were taken back from it, by the group or to be read again ([`Slot::read_again`]). A fill
-    /// begun before the last takes from no further fill queue, and a lookup of starts begun before it moves no partition.
+    /// How many times partitions were taken back from it, by the group or to be read again ([`Slot::read_again`]). A
+    /// fill begun before the last takes from no further fill queue, and a lookup of starts begun before it moves no
+    /// partition.
     taken_back: AtomicUsize,
     /// Where the next fill starts among `fill_queues`, so fills spread over them.
     next_fill: AtomicUsize,
@@ -1821,9 +1822,10 @@ impl Routes {
         for slot in &slots {
             let mut state = slot.lock();
             for e in tpl.elements() {
-                state.owned.remove(&(e.topic().to_string(), e.partition()));
+                if state.owned.remove(&(e.topic().to_string(), e.partition())).is_some() {
+                    slot.taken_back.fetch_add(1, Ordering::Release);
+                }
             }
-            slot.taken_back.fetch_add(1, Ordering::Release);
         }
         if let Err(error) = take_back(consumer, tpl) {
             tracing::warn!(name: "assign_failed", target: "sources", group = %self.group(), error = %error, "a Kafka client could not let go of partitions after a rebalance");
