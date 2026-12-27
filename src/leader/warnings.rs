@@ -466,8 +466,8 @@ pub(crate) fn issue_facts(issues: &[Warning], clocked: &HashSet<FactKey>) -> Has
     issues.iter().filter(|w| !is_timed(w)).map(issue_key).collect()
 }
 
-/// The fact of `w`'s condition about its subject, in its group. A group-not-deployed fact is keyed by the worker
-/// alone, the key the clock stores its start under.
+/// The fact of `w`'s condition about its subject, in its worker group. `GroupNotDeployed` and `DeployDoesNotLoad` are
+/// keyed by the subject alone, because the clock already stores their starts under those keys.
 fn issue_key(w: &Warning) -> FactKey {
     let subject = match &w.group {
         Some(group) if !matches!(w.condition, Condition::GroupNotDeployed | Condition::DeployDoesNotLoad) => {
@@ -7401,8 +7401,13 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let said = encryption_key_warnings(&held, &[], &kept);
+        let mut said = encryption_key_warnings(&held, &[], &kept);
         assert_eq!(said.len(), 5);
+        date_by_clock(
+            &mut said,
+            &HashMap::from([(FactKey::new(Condition::SecretNeedsValue, "es-auth"), NOW)]),
+        );
+        assert_eq!(said[0].since_millis, Some(NOW));
         assert!(
             said.iter()
                 .all(|w| w.condition == Condition::SecretNeedsValue && w.severity == Severity::Warning)
