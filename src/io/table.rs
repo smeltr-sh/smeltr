@@ -668,7 +668,7 @@ pub(crate) fn takes_leaf(t: &DataType, own: impl FnOnce(&DataType) -> bool, narr
         && (own(t) || narrow.is_some_and(|to| crate::io::parquet::narrows(t, &to)))
 }
 
-/// The most bytes a comment has: AWS Glue takes no more
+/// The most bytes a table's or column's comment has. It is the most that AWS Glue takes for a column's
 /// (https://docs.aws.amazon.com/glue/latest/dg/aws-glue-api-catalog-tables.html).
 const COMMENT_BYTES: usize = 255;
 
@@ -1247,8 +1247,8 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// Whether `after` is the comment a table should have, when its comment was `before` and its rows gave `comment`. An
-    /// empty string stands for no comment.
+    /// Whether `after` is the comment a table should have, when its comment was `before` and its rows gave `comment`.
+    /// An empty string stands for no comment.
     pub(crate) fn table_as_described(comment: Option<&str>, before: &str, after: &str) -> Result<(), String> {
         let expected = if before.is_empty() {
             comment.unwrap_or_default()

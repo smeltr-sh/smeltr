@@ -882,7 +882,8 @@ impl OwnedRecord {
             unfit,
             placement,
             doc_id,
-            table_description: self.table_description.as_deref(),
+            // It describes the table the record was meant for, not the one `dlq` writes.
+            table_description: None,
             listed: self.listed.as_ref(),
             key: self.key.as_deref(),
             salvaged: true,

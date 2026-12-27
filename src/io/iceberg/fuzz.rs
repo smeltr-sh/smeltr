@@ -78,6 +78,7 @@ const SHORT_INTERVAL: Duration = Duration::from_millis(20);
 const COVERED: &[&str] = &[
     "comments given",
     "table comment given",
+    "table comment given by its rows",
     "table comment kept",
     "comments given again",
     "comments kept",
@@ -2656,6 +2657,8 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
     // The bloom filters each table's rows name, and the first sort order.
     let mut filters: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut orders: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // The comment each table has: the first description not blank among the rows it is opened for.
+    let mut comments: BTreeMap<String, String> = BTreeMap::new();
     // The tables whose rows name one only after the table holds files.
     let mut late: BTreeSet<String> = BTreeSet::new();
     let mut next_id = 1i64;
@@ -2715,6 +2718,15 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
                     bloom_filters: named,
                     sort_order: (refuses_default || !sort_order.is_empty()).then_some(sort_order),
                 }));
+            }
+            if rng.chance(3) {
+                let table = name.as_deref().unwrap_or(&config.table.name);
+                let described = rng.pick(&["", "Rows of one kind", "Rows of another"]).to_string();
+                // Only the first batch and `two`'s second open a table.
+                if !described.is_empty() && (batch == 1 || table == "two") {
+                    comments.entry(table.to_string()).or_insert_with(|| described.clone());
+                }
+                row.table_description = Some(described);
             }
             row.placement = name;
             row.record_of = Some(RecordOf::Route(0));
@@ -2786,6 +2798,16 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
             return Err(format!("table {table} is sorted, and nothing asked for an order"));
         } else if refuses_default {
             reached.push("destination's sort order refused by its rows".into());
+        }
+        let comment = table_now.properties.get("comment");
+        if comment != comments.get(table) {
+            return Err(format!(
+                "table {table} has the comment {comment:?}, and its rows gave {:?}",
+                comments.get(table)
+            ));
+        }
+        if comment.is_some() {
+            reached.push("table comment given by its rows".into());
         }
         let held: BTreeSet<String> = (table_now.properties.iter())
             .filter_map(|(key, on)| Some(key.strip_prefix(BLOOM_FILTER).filter(|_| on == "true")?.to_string()))
