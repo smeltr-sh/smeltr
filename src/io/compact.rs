@@ -220,9 +220,9 @@ impl<F> Group<F> {
 }
 
 impl Run {
-    pub(crate) fn new(writer: WriterId, target: u64, cluster_bytes: u64, day: Day) -> Run {
+    pub(crate) fn new(writer: &WriterId, target: u64, cluster_bytes: u64, day: Day) -> Run {
         Run {
-            writer,
+            writer: writer.clone(),
             target,
             cluster_bytes,
             day: RefCell::new(day),
@@ -1527,7 +1527,7 @@ mod tests {
     }
 
     fn sized(target: u64, cluster_bytes: u64) -> Run {
-        Run::new(writer(), target, cluster_bytes, Day::default())
+        Run::new(&writer(), target, cluster_bytes, Day::default())
     }
 
     /// The names in each group of [`Run::rewrites`], with clusters of the target size, for a table of a sort order whose
@@ -1643,10 +1643,12 @@ mod tests {
                 }));
             }
         }
-        let merged = |worker: &WriterId, caretaker: bool| {
-            let its =
-                |(_, _, _, path): &(_, u64, _, String)| crate::io::writers::merges(worker, caretaker, path, None, now);
-            let its = files.iter().filter(|file| its(file)).cloned();
+        let merged = |worker: &WriterId| {
+            let mut writers = crate::io::writers::Writers::seen_by(worker.clone());
+            files.iter().for_each(|(_, _, _, path)| writers.saw(path));
+            let its = (files.iter())
+                .filter(|(_, _, _, path)| writers.merges(path, None, now))
+                .cloned();
             let run = sized(100, 10_000);
             let groups = run.rewrites(
                 its,
@@ -1660,8 +1662,11 @@ mod tests {
                 .map(|group| (group.clusters.len(), group.clusters.concat()))
                 .collect::<Vec<_>>()
         };
-        assert!(merged(&workers[0], false).is_empty(), "each has one cluster of its own");
-        let [(clusters, paths)] = <[_; 1]>::try_from(merged(&workers[0], true)).unwrap();
+        let caretaker = workers.iter().min().unwrap();
+        for other in workers.iter().filter(|worker| *worker != caretaker) {
+            assert!(merged(other).is_empty(), "each has one cluster of its own");
+        }
+        let [(clusters, paths)] = <[_; 1]>::try_from(merged(caretaker)).unwrap();
         assert_eq!(clusters, 16);
         assert!(paths.iter().all(|path| path.starts_with("yesterday/")));
     }

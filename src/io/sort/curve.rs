@@ -7,8 +7,9 @@
 //!
 //! The ranges come from how the table's values are spread. Each file's footer has the spread of its own rows and the
 //! ranges that put them on the curve ([`Footer`]). A worker's compaction adds up the spread of the new files it reads
-//! ([`Day`]). Once a day it adds that to today's spread. A table property keeps the spreads of the last five days with
-//! the table's ranges ([`Property`]). When the ranges no longer fit those spreads, the table gets new ones.
+//! ([`Day`]). Once a day it adds that to today's spread, unless the two are already alike. A table property keeps the
+//! spreads of the last five days with the table's ranges ([`Property`]). When the ranges no longer fit those spreads, the
+//! table gets new ones.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -383,6 +384,14 @@ impl Spread {
         *self.order == *order.name && self.sketches.len() == order.keys.len()
     }
 
+    /// Whether no column has more than a ninth of its rows elsewhere than `other` has them, so that `other` can stand for
+    /// these rows too.
+    fn is_like(&self, other: &Spread) -> bool {
+        (self.points().iter().zip(&other.points())).all(|(own, other)| {
+            (own.iter()).all(|point| range_of(own, point).abs_diff(range_of(other, point)) <= MOST_IN_RANGE)
+        })
+    }
+
     /// How many rows these are.
     fn rows(&self) -> u64 {
         let rows = self.sketches.iter().map(|sketch| sketch.0.total_weight());
@@ -553,7 +562,7 @@ impl Day {
 
     /// The new value of the property, which is now `stored`, for a table sorted by `order`. None leaves it as it is, as
     /// every run before the `daily` one does unless the table has no ranges yet. All the files that workers add on the
-    /// day of `now` go into one spread.
+    /// day of `now` go into one spread. When this worker's files are already like that spread, the value is `stored`.
     pub(crate) fn property(
         &self,
         stored: Option<&str>,
@@ -565,18 +574,15 @@ impl Day {
         if !day.is_of(order) {
             return None;
         }
-        let stored = stored.and_then(|stored| Property::read(stored, order));
-        let is_due = match stored {
-            Some(_) => daily,
-            None => day.rows() >= FEWEST_ROWS,
+        let (present, mut newest) = match stored.and_then(|stored| Property::read(stored, order)) {
+            Some(kept) if daily => (Some(kept.ranges), kept.newest),
+            None if day.rows() >= FEWEST_ROWS => (None, BTreeMap::new()),
+            _ => return None,
         };
-        if !is_due {
-            return None;
-        }
-        let (present, mut newest) = stored
-            .map(|stored| (Some(stored.ranges), stored.newest))
-            .unwrap_or_default();
         let today = now.as_micros().div_euclid(MICROS_PER_DAY);
+        if newest.get(&today).is_some_and(|spread| day.is_like(spread)) {
+            return stored.map(str::to_string);
+        }
         newest.entry(today).or_insert(Spread::new(order)?).merge(day);
         while newest.len() > KEPT {
             newest.pop_first();
@@ -1003,9 +1009,15 @@ pub(crate) mod tests {
         day
     }
 
-    /// A day that read 5000 rows of a table sorted by `order`, two columns of numbers.
-    pub(crate) fn day_of_numbers(order: &SortOrder) -> Day {
-        day(order, &rows_with(&mut Rng::seeded(1), |v| v))
+    /// A day that read 5000 rows of a table sorted by `order`, two columns of numbers. The second has those after `from`.
+    pub(crate) fn day_of_numbers(order: &SortOrder, from: i64) -> Day {
+        day(order, &rows_with(&mut Rng::seeded(1), |v| from + v))
+    }
+
+    impl Day {
+        pub(crate) fn is_empty(&self) -> bool {
+            self.spreading.is_none()
+        }
     }
 
     /// How many rows the property `stored` describes.
@@ -1078,7 +1090,7 @@ pub(crate) mod tests {
         let read = day(&order, &rows);
         let first = read.property(None, &order, false, noon(0)).unwrap();
         assert!(read.property(Some(&first), &order, false, noon(0)).is_none());
-        let next = day(&order, &few).property(Some(&first), &order, true, noon(0));
+        let next = day(&order, &few).property(Some(&first), &order, true, noon(1));
         assert!(next.is_some_and(|next| next != first));
     }
 
@@ -1226,9 +1238,11 @@ pub(crate) mod tests {
         };
         let mut property = after_on(10, None, &order, &rows);
         assert_eq!(kept(&property), [(10, 5000)]);
-        // Several workers add their files on one day.
-        for _ in 0..2 {
+        // Several workers have files on one day, and those of the first are like only some of the others'.
+        for (from, all) in [(0, 5000), (0, 5000), (1_000_000, 10_000), (0, 15_000)] {
+            let rows = rows_with(&mut Rng::seeded(4), |v| from + v);
             property = after_on(10, Some(&property), &order, &rows);
+            assert_eq!(kept(&property), [(10, all)], "{from}");
         }
         assert_eq!(kept(&property), [(10, 15_000)]);
         for day in [11, 12, 15, 16] {
@@ -1241,8 +1255,25 @@ pub(crate) mod tests {
         // The clocks of two workers are slow, one by a day and one by many.
         property = after_on(16, Some(&property), &order, &rows);
         property = after_on(1, Some(&property), &order, &rows);
-        let five = [(11, 5000), (12, 5000), (15, 5000), (16, 10_000), (17, 5000)];
+        let five = [(11, 5000), (12, 5000), (15, 5000), (16, 5000), (17, 5000)];
         assert_eq!(kept(&property), five, "the other workers' days stay");
+    }
+
+    #[test]
+    fn rows_are_like_others_until_more_than_a_ninth_of_any_column_is_elsewhere() {
+        let order = in_turn(&["a", "b"]).on_curve(None, "o");
+        // Rows whose first column is all alike, and whose second has `moved` of 5000 values past the others.
+        let moved = |moved: i64| {
+            let values = (0..5000).map(|v| if v < moved { v + 1_000_000 } else { v });
+            spread_of(&order, &batch(vec![longs(0..5000), longs(values.collect::<Vec<_>>())]))
+        };
+        for (elsewhere, like) in [(0, true), (400, true), (700, false), (5000, false)] {
+            assert_eq!(moved(elsewhere).is_like(&moved(0)), like, "{elsewhere}");
+            assert_eq!(moved(0).is_like(&moved(elsewhere)), like, "{elsewhere}");
+        }
+        let common = |rows| spread_of(&order, &batch(vec![longs(0..rows), longs(vec![7; rows as usize])]));
+        assert!(common(5000).is_like(&common(5000)), "one value has every row");
+        assert!(!common(5000).is_like(&moved(0)) && !moved(0).is_like(&common(5000)));
     }
 
     #[test]

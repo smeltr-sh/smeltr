@@ -40,7 +40,6 @@ use crate::io::parquet::FileWriter;
 use crate::io::sort::SortOrder;
 use crate::io::sort::curve::{self, Day};
 use crate::io::table::{Maintenance, ROW_GROUPS};
-use crate::io::writers::merges;
 use crate::memory_bank::MemoryGrant;
 
 /// The table properties that name the materialized columns: each row's id, then its commit version.
@@ -104,16 +103,13 @@ impl DeltaMaintainer {
         let order = sort::order(&fit.snapshot, &fit.schema, self.config.table.name());
         let written = |add: &Value| add["modificationTime"].as_i64();
         files.iter().for_each(|(live, _)| self.writers.saw(&live.path));
-        let (caretaker, now) = (self.writers.caretaker_is(&self.writer), SystemTime::now());
+        let (writers, now) = (self.writers.clone(), SystemTime::now());
         let files = (files.into_iter())
             .map(|(live, add)| (live.partition_values.clone(), live.size, written(&add), (live, add)))
-            .filter(|(_, _, written, (live, _))| {
-                merges(&self.writer, caretaker, &live.path, written.map(at_millis), now)
-            });
-        let (writer, writers) = (self.writer.clone(), self.writers.clone());
-        let worn = |(live, add): &(Live, Value)| worn(maintenance, add) && writers.drops_deleted(&writer, &live.path);
+            .filter(|(_, _, written, (live, _))| writers.merges(&live.path, written.map(at_millis), now));
+        let worn = |(live, add): &(Live, Value)| worn(maintenance, add) && writers.drops_deleted(&live.path);
         let cluster_bytes = compact::cluster_bytes(self.config.changes.sorted_file_cluster_bytes, target);
-        let run = Run::new(writer.clone(), target, cluster_bytes, std::mem::take(&mut self.day));
+        let run = Run::new(&writers.own, target, cluster_bytes, std::mem::take(&mut self.day));
         let file_order = |(_, add): &(Live, Value)| sort::file_order(add, &order);
         let groups = run.rewrites(files, maintenance, &order, file_order, worn, |(live, _)| &live.path);
         let rewrite = |fit: &mut Fit, group: &Group<(Live, Value)>| {
@@ -143,12 +139,12 @@ impl DeltaMaintainer {
             // As the table has it now, because another worker may have added its new files to the
             // spreads since.
             let stored = table.metadata.property(curve::PROPERTY);
-            if added.is_some() && added.as_deref() == stored {
-                return Ok(Next::Done(()));
+            if added.is_none() || added.as_deref() != stored {
+                let daily = maintenance == Maintenance::Daily;
+                added = self.day.property(stored, order, daily, DateTime::now());
             }
-            let daily = maintenance == Maintenance::Daily;
-            added = self.day.property(stored, order, daily, DateTime::now());
-            Ok(added.clone().map_or(Next::Done(()), |ranges| {
+            let changed = added.clone().filter(|ranges| Some(ranges.as_str()) != stored);
+            Ok(changed.map_or(Next::Done(()), |ranges| {
                 let mut metadata = table.metadata.clone();
                 (metadata.configuration).insert(curve::PROPERTY.into(), ranges);
                 Next::Commit("SET TBLPROPERTIES", Box::new(metadata))

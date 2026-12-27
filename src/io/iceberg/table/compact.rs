@@ -30,7 +30,6 @@ use crate::io::iceberg::schema::{initial_defaults, parquet_annotations, with_fie
 use crate::io::parquet::FileWriter;
 use crate::io::sort::curve::{self, Day};
 use crate::io::table::Maintenance;
-use crate::io::writers::merges;
 use crate::memory_bank::MemoryGrant;
 
 /// Files rewritten and not yet committed.
@@ -61,11 +60,8 @@ impl IcebergMaintainer {
         // None once the snapshot that added the file has expired.
         let written = |file: &Listed| (file.entry.snapshot_id).and_then(|id| snapshots.get(&id).copied());
         data.iter().for_each(|file| self.writers.saw(&file.entry.file_path));
-        let (writer, writers) = (self.writer.clone(), self.writers.clone());
-        let (caretaker, now) = (writers.caretaker_is(&writer), SystemTime::now());
-        let merged = |l: &Listed| {
-            l.spec_id == fit.spec.spec_id && merges(&writer, caretaker, &l.entry.file_path, written(l), now)
-        };
+        let (writers, now) = (self.writers.clone(), SystemTime::now());
+        let merged = |l: &Listed| l.spec_id == fit.spec.spec_id && writers.merges(&l.entry.file_path, written(l), now);
         let files = data.into_iter().filter(merged).map(|l| {
             let (bytes, written) = (l.entry.file_size_in_bytes as u64, l.entry.file_sequence_number);
             (l.partition(), bytes, written, l)
@@ -74,9 +70,9 @@ impl IcebergMaintainer {
         let worn = |file: &Listed| {
             let deleted = deleted.get(file.entry.file_path.as_str());
             deleted.is_some_and(|&deleted| compact::worn(maintenance, deleted, file.entry.record_count))
-                && writers.drops_deleted(&writer, &file.entry.file_path)
+                && writers.drops_deleted(&file.entry.file_path)
         };
-        let run = Run::new(writer.clone(), target, cluster_bytes, std::mem::take(&mut self.day));
+        let run = Run::new(&writers.own, target, cluster_bytes, std::mem::take(&mut self.day));
         let file_order = |file: &Listed| fit.file_order(file);
         let groups = run.rewrites(files, maintenance, &fit.order, file_order, worn, |file| {
             &file.entry.file_path
@@ -111,9 +107,11 @@ impl IcebergMaintainer {
         let Some(ranges) = ranges(&self.day, fit) else {
             return Ok(());
         };
-        let updates = [Update::SetProperties([(curve::PROPERTY.to_string(), ranges)].into())];
-        let set = fit.set(&mut self.catalog, &self.config, &updates);
-        set.map_err(|why| format!("the table's sort ranges could not be set: {why}"))?;
+        if fit.metadata.properties.get(curve::PROPERTY) != Some(&ranges) {
+            let updates = [Update::SetProperties([(curve::PROPERTY.to_string(), ranges)].into())];
+            let set = fit.set(&mut self.catalog, &self.config, &updates);
+            set.map_err(|why| format!("the table's sort ranges could not be set: {why}"))?;
+        }
         self.day = Day::default();
         Ok(())
     }
@@ -1284,7 +1282,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn the_days_of_workers_that_read_the_sort_ranges_at_once_are_all_added() {
+    fn of_workers_that_read_the_sort_ranges_at_once_only_those_with_other_values_add_to_the_first_ones_day() {
         use super::super::super::sort::tests::{declare, field};
         use crate::io::sort::curve::tests::{day_of_numbers, rows_described};
         let fake = Arc::new(Mutex::new(Fake::default()));
@@ -1302,19 +1300,24 @@ pub(super) mod tests {
             declare(table, 1, columns);
         }
         committer.reopen().unwrap();
-        let workers = [(); 3].map(|()| {
+        // Two workers with like files, and one with other values.
+        let workers = [0, 0, 1_000_000].map(|from| {
             let mut maintainer = committer.maintainer();
-            maintainer.day = day_of_numbers(&committer.fit.order);
+            maintainer.day = day_of_numbers(&committer.fit.order, from);
             let fit = maintainer.read().unwrap();
             (maintainer, fit)
         });
         for (mut maintainer, mut fit) in workers {
             maintainer.set_ranges(&mut fit, Maintenance::Daily).unwrap();
+            assert!(
+                maintainer.day.is_empty(),
+                "a day that is not added is not kept for the next"
+            );
         }
         let fake = fake.lock();
         assert_eq!(
             rows_described(&fake.table.as_ref().unwrap().properties[curve::PROPERTY]),
-            15_000
+            10_000
         );
     }
 

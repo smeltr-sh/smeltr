@@ -171,12 +171,20 @@ flowchart LR
   instead of looking at every row again, so its sketches still count rows that
   have been deleted. Each file it writes has a share of the sum.
 - The table property `smeltr.sortRanges` has the table's ranges and one spread
-  for each of the last five days on which files were added to it. All the files
-  that workers add on one day go into one spread, so workers that write
-  different values do not change the ranges in turn. The cost is that a table
-  that gets little data a day has ranges made from little data. When its values
-  keep changing, it gets new ranges often.
-- The property is up to about 40 KB for each number column and 140 KB for each
+  for each of the last five days on which files were added to it. The first
+  worker of a day adds the files it has read to that day's spread. A later
+  worker adds its files only when they are spread differently from it: when, in
+  any sort column, more than a ninth of their rows lie at other values.
+- Workers that write similar values change the property once a day. Workers that
+  write different values each change it, so the ranges fit all their
+  values. A day counts for as many rows as were added to it, which can be fewer
+  than the table got that day. A table that gets little data a day has ranges
+  made from little data. When its values keep changing, it gets new ranges
+  often.
+- Each change to the property changes the table's metadata. On a Delta table,
+  that can make another engine's
+  [concurrent write fail](https://docs.delta.io/concurrency-control/#metadatachangedexception).
+- The property is less than 40 KB for each number column and 150 KB for each
   column of short text. Every version checksum file of a Delta table, and every
   metadata file of an Iceberg table, repeats it.
 - Every writer reads the ranges from the property, so files from different
@@ -188,14 +196,14 @@ flowchart LR
 
 Two rules keep the ranges fitting the data:
 
-1. **Once a day, each maintainer adds its new files to the table's spreads, and
-   checks the ranges.** It checks them against all the spreads together, in
-   which every row counts the same. The table gets new ranges when one range of
-   any sort column has more than a ninth of the rows, not counting the range's
-   commonest value. That value does not count because no new ranges could divide
-   it. New ranges have about a thirty-second of the rows each. When one value
-   has eight ninths of the rows or more, a change among the others is not
-   noticed.
+1. **Once a day, each maintainer compares its new files with that day's spread.
+   When it adds them, it checks the ranges.** It checks them against the five
+   days' spreads together, in which every row counts the same. The table gets
+   new ranges when one range of any sort column has more than a ninth of the
+   rows, not counting the range's commonest value. That value does not count
+   because no new ranges could divide it. New ranges have about a thirty-second
+   of the rows each. When one value has eight ninths of the rows or more, a
+   change among the others is not noticed.
 2. **Clusters on earlier ranges are brought together once they add up to the
    sorted file cluster size.** Files on the same ranges are always merged with
    each other, whether or not the table still uses those ranges. When a

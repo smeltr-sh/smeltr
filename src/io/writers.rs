@@ -101,47 +101,56 @@ fn writer_of(path: &str) -> Option<(WriterId, SystemTime)> {
     Some((writer, started(rest)?))
 }
 
-/// The writers whose ids a table's data files have, each with when it started its newest file.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Writers(BTreeMap<WriterId, SystemTime>);
+/// The writers whose ids a table's data files have, as the writer `own` has seen them.
+#[derive(Clone, Debug)]
+pub(crate) struct Writers {
+    pub(crate) own: WriterId,
+    /// Each writer, with when it started its newest file.
+    seen: BTreeMap<WriterId, SystemTime>,
+}
 
 impl Writers {
+    pub(crate) fn seen_by(own: WriterId) -> Writers {
+        let seen = BTreeMap::new();
+        Writers { own, seen }
+    }
+
     /// Counts the data file at `path`. One from a later time than now was named by a clock that is wrong, and would
     /// keep its writer's place after it stops.
     pub(crate) fn saw(&mut self, path: &str) {
         if let Some((writer, at)) = writer_of(path).filter(|(_, at)| *at <= SystemTime::now()) {
-            let last = self.0.entry(writer).or_insert(at);
+            let last = self.seen.entry(writer).or_insert(at);
             *last = at.max(*last);
         }
     }
 
-    /// Whether `writer` is the table's caretaker: the lowest id on the table's recent files is its own. While no file
-    /// has an id, every worker is.
-    pub(crate) fn caretaker_is(&self, writer: &WriterId) -> bool {
-        self.writing().next().is_none_or(|lowest| lowest == writer)
+    /// Whether `own` is the table's caretaker: the lowest id on the table's recent files is its own. While no file has
+    /// an id, every worker is.
+    pub(crate) fn caretaker(&self) -> bool {
+        self.writing().next().is_none_or(|lowest| *lowest == self.own)
     }
 
     /// The writers that have recent files, the lowest id first.
     fn writing(&self) -> impl Iterator<Item = &WriterId> {
-        let newest = self.0.values().max();
-        (self.0.iter())
+        let newest = self.seen.values().max();
+        (self.seen.iter())
             .filter(move |(_, at)| newest.is_none_or(|newest| **at + RECENT > *newest))
             .map(|(writer, _)| writer)
     }
 
-    /// Whether `writer` rewrites the file at `path` for its deleted rows alone: its own file, or one whose writer has
-    /// stopped writing. Of the latter, a run reads only those that it [`merges`].
-    pub(crate) fn drops_deleted(&self, writer: &WriterId, path: &str) -> bool {
-        writer_of(path).is_none_or(|(by, _)| by == *writer || !self.writing().any(|writing| *writing == by))
+    /// Whether `own` merges the file at `path` at the time `now`: its own file, or, when it is the caretaker, any that
+    /// was written a day ago or longer. `at` is when a file whose name has no writer's id was written, or `None` when
+    /// that was too long ago for the table to record.
+    pub(crate) fn merges(&self, path: &str, at: Option<SystemTime>, now: SystemTime) -> bool {
+        let (by, at) = writer_of(path).map_or((None, at), |(by, at)| (Some(by), Some(at)));
+        by.as_ref() == Some(&self.own) || (at.is_none_or(|at| at + SETTLED <= now) && self.caretaker())
     }
-}
 
-/// Whether `writer` merges the file at `path` at the time `now`: its own file, or, when it is the `caretaker`, any that
-/// was written a day ago or longer. `at` is when a file whose name has no writer's id was written, or `None` when that
-/// was too long ago for the table to record.
-pub(crate) fn merges(writer: &WriterId, caretaker: bool, path: &str, at: Option<SystemTime>, now: SystemTime) -> bool {
-    let (by, at) = writer_of(path).map_or((None, at), |(by, at)| (Some(by), Some(at)));
-    by.as_ref() == Some(writer) || (caretaker && at.is_none_or(|at| at + SETTLED <= now))
+    /// Whether `own` rewrites the file at `path` for its deleted rows alone: its own file, or one whose writer has
+    /// stopped writing. Of the latter, a run reads only those that `own` [`Writers::merges`].
+    pub(crate) fn drops_deleted(&self, path: &str) -> bool {
+        writer_of(path).is_none_or(|(by, _)| by == self.own || !self.writing().any(|writing| *writing == by))
+    }
 }
 
 #[cfg(test)]
@@ -227,28 +236,28 @@ pub(crate) mod tests {
     fn the_caretaker_has_the_lowest_id_on_the_files_of_the_last_two_hours_before_the_newest() {
         let (low, high) = (id('3'), id('4'));
         let now = UNIX_EPOCH + 100 * HOUR;
-        let mut writers = Writers::default();
-        assert!(
-            writers.caretaker_is(&low) && writers.caretaker_is(&high),
-            "no file has an id"
-        );
-        writers.saw("t/written-by-another-tool.parquet");
-        assert!(writers.caretaker_is(&high));
+        // The low and the high writer, who each read the files at `paths`.
+        let caretakers = |paths: &[String]| {
+            [&low, &high].map(|own| {
+                let mut writers = Writers::seen_by(own.clone());
+                paths.iter().for_each(|path| writers.saw(path));
+                writers.caretaker()
+            })
+        };
+        assert_eq!(caretakers(&[]), [true, true], "no file has an id");
+        let others = "t/written-by-another-tool.parquet".to_string();
+        assert_eq!(caretakers(&[others]), [true, true]);
 
-        let mut saw = |writer, at| writers.saw(&path(writer, at));
-        saw(&low, now - RECENT);
-        saw(&high, now - RECENT);
-        assert!(writers.caretaker_is(&low) && !writers.caretaker_is(&high));
-        writers.saw(&path(&high, now));
-        assert!(writers.caretaker_is(&high) && !writers.caretaker_is(&low));
-
-        writers.saw(&path(&low, SystemTime::now() + HOUR));
-        assert!(!writers.caretaker_is(&low), "a wrong clock named the file");
-        writers.saw(&path(&low, now - HOUR));
-        assert!(writers.caretaker_is(&low) && !writers.caretaker_is(&high));
-        writers.saw(&path(&low, now - 9 * HOUR));
-        assert!(
-            writers.caretaker_is(&low),
+        let (lows, highs) = (path(&low, now - RECENT), path(&high, now - RECENT));
+        let highs_newest = path(&high, now);
+        assert_eq!(caretakers(&[lows.clone(), highs.clone()]), [true, false]);
+        assert_eq!(caretakers(&[lows.clone(), highs, highs_newest.clone()]), [false, true]);
+        let wrong_clock = path(&low, SystemTime::now() + HOUR);
+        assert_eq!(caretakers(&[lows, highs_newest.clone(), wrong_clock]), [false, true]);
+        let (newer, older) = (path(&low, now - HOUR), path(&low, now - 9 * HOUR));
+        assert_eq!(
+            caretakers(&[highs_newest, newer, older]),
+            [true, false],
             "an older file does not make a writer's newest older"
         );
     }
@@ -257,7 +266,11 @@ pub(crate) mod tests {
     fn a_worker_merges_its_own_files_and_the_caretaker_every_file_a_day_old() {
         let (low, high) = (id('3'), id('4'));
         let now = UNIX_EPOCH + 100 * HOUR;
-        let merges = |writer: &WriterId, file: &str, at| merges(writer, *writer == low, file, at, now);
+        let merges = |writer: &WriterId, file: &str, at| {
+            let mut writers = Writers::seen_by(writer.clone());
+            [&low, &high].iter().for_each(|writer| writers.saw(&path(writer, now)));
+            writers.merges(file, at, now)
+        };
         let file = |writer, at| path(writer, at);
         for at in [now, now - SETTLED] {
             assert!(merges(&low, &file(&low, at), None) && merges(&high, &file(&high, at), None));
@@ -277,14 +290,15 @@ pub(crate) mod tests {
     fn a_file_loses_its_deleted_rows_to_its_writer_until_that_writer_stops_writing() {
         let (low, high) = (id('3'), id('4'));
         let now = UNIX_EPOCH + 100 * HOUR;
-        let mut writers = Writers::default();
         let highs = path(&high, now - RECENT + HOUR);
-        writers.saw(&path(&low, now));
-        writers.saw(&highs);
-        assert!(writers.drops_deleted(&high, &highs));
-        assert!(!writers.drops_deleted(&low, &highs));
-        writers.saw(&path(&low, now + HOUR));
-        assert!(writers.drops_deleted(&low, &highs), "its writer has stopped");
-        assert!(writers.drops_deleted(&low, "t/written-by-another-tool.parquet"));
+        let drops = |writer: &WriterId, lows_newest, file: &str| {
+            let mut writers = Writers::seen_by(writer.clone());
+            writers.saw(&path(&low, lows_newest));
+            writers.saw(&highs);
+            writers.drops_deleted(file)
+        };
+        assert!(drops(&high, now, &highs) && !drops(&low, now, &highs));
+        assert!(drops(&low, now + HOUR, &highs), "its writer has stopped");
+        assert!(drops(&low, now, "t/written-by-another-tool.parquet"));
     }
 }

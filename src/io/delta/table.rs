@@ -690,8 +690,7 @@ impl DeltaCommitter {
         let maintainer = DeltaMaintainer {
             log: self.log.clone(),
             root: self.root.clone(),
-            writer: self.writer.clone(),
-            writers: Writers::default(),
+            writers: Writers::seen_by(self.writer.clone()),
             config: self.config.clone(),
             day: Day::default(),
         };
@@ -872,7 +871,6 @@ fn add_lines<'a>(
 struct DeltaMaintainer {
     log: Log,
     root: Location,
-    writer: WriterId,
     /// The writers of the files that this worker has read of the table.
     writers: Writers,
     config: DeltaDestinationConfig,
@@ -996,7 +994,7 @@ impl DeltaMaintainer {
         }
         // Compaction may have stopped at a commit that this writer does not support, so the table is read again.
         if maintenance == Maintenance::Daily
-            && self.writers.caretaker_is(&self.writer)
+            && self.writers.caretaker()
             && let Err(why) = (self.read()).and_then(|fit| checkpoint::sweep(&self.log, &self.root, &fit))
         {
             tracing::warn!(name: "orphan_files_left", target: "destinations", destination = self.log.subject(), error = %why, "the table's orphan files could not all be removed: the worker tries again in a day");
@@ -4144,8 +4142,7 @@ mod tests {
         DeltaMaintainer {
             log: committer.log.clone(),
             root: committer.root.clone(),
-            writer: committer.writer.clone(),
-            writers: Writers::default(),
+            writers: Writers::seen_by(committer.writer.clone()),
             config: committer.config.clone(),
             day: Day::default(),
         }
@@ -6032,23 +6029,30 @@ mod tests {
     }
 
     #[test]
-    fn the_days_of_workers_that_read_the_sort_ranges_at_once_are_all_added() {
+    fn of_workers_that_read_the_sort_ranges_at_once_only_those_with_other_values_add_to_the_first_ones_day() {
         let table = Table::new();
         let record = st(&[("a", DataType::I64), ("b", DataType::I64)]);
         let mut committer = table.open_as(&record, &sorted_config(&[], &["a", "b"])).unwrap();
         let order = committer.order.clone();
-        let workers = [(); 3].map(|()| {
+        let version = committer.snapshot.version;
+        // Two workers with like files, and one with other values.
+        let workers = [0, 0, 1_000_000].map(|from| {
             let mut maintainer = maintainer(&committer);
-            maintainer.day = day_of_numbers(&order);
+            maintainer.day = day_of_numbers(&order, from);
             let fit = maintainer.read().unwrap();
             (maintainer, fit)
         });
         for (mut maintainer, mut fit) in workers {
             maintainer.set_ranges(&mut fit, &order, Maintenance::Daily).unwrap();
+            assert!(
+                maintainer.day.is_empty(),
+                "a day that is not added is not kept for the next"
+            );
         }
         committer.advance().unwrap();
+        assert_eq!(committer.snapshot.version, version + 2);
         let property = committer.snapshot.metadata.property("smeltr.sortRanges").unwrap();
-        assert_eq!(rows_described(property), 15_000);
+        assert_eq!(rows_described(property), 10_000);
     }
 
     #[test]

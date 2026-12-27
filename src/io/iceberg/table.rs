@@ -1002,7 +1002,6 @@ struct Hashed {
 struct IcebergMaintainer {
     catalog: Catalog,
     subject: String,
-    writer: WriterId,
     /// The writers of the files that this worker has read of the table.
     writers: Writers,
     objects: Objects,
@@ -1094,7 +1093,7 @@ impl Maintain for IcebergMaintainer {
             tracing::warn!(name: "files_not_compacted", target: "destinations", destination = %self.subject, table = %self.config.table.name, error = %why, "the table's files could not all be compacted");
         }
         if maintenance == Maintenance::Daily
-            && self.writers.caretaker_is(&self.writer)
+            && self.writers.caretaker()
             && gc_enabled(&fit.metadata)
             && let Err(why) = fit.sweep(SystemTime::now() - ORPHAN_AGE)
         {
@@ -1151,8 +1150,7 @@ impl IcebergCommitter {
         IcebergMaintainer {
             catalog: self.catalog.another(),
             subject: self.subject.clone(),
-            writer: self.writer.clone(),
-            writers: Writers::default(),
+            writers: Writers::seen_by(self.writer.clone()),
             objects: self.fit.objects.clone(),
             config: self.config.clone(),
             day: Day::default(),
