@@ -248,6 +248,10 @@
             "prs": [2087]
           },
           {
+            "text": "The pipeline editor now warns when a statement in a Code step does nothing because its result is not used. For example, `found.push(x);` does not change `found`. Write `found = found.push(x);` instead.",
+            "prs": [2095]
+          },
+          {
             "text": "In the pipeline editor's Fields menu, Export Elasticsearch mapping now uses a field's mapping even when another of the pipeline's schemas lists the field without one. Before, the field got the default mapping for its type.",
             "prs": [2056]
           }
