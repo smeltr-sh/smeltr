@@ -386,6 +386,17 @@ impl Stmt {
         }
     }
 
+    /// `target: type = value;` as a rewrite writes it, with `value` checked against the type. The statement has no text
+    /// of its own, so `target` takes the span of `value`.
+    pub(crate) fn typed(target: String, value: Expr) -> Stmt {
+        Stmt::Assign {
+            target,
+            target_span: value.span,
+            value,
+            typed: true,
+        }
+    }
+
     /// The expressions this statement holds itself, outside its blocks, in source order.
     pub(crate) fn exprs(&self) -> Vec<&Expr> {
         match self {
