@@ -22,8 +22,9 @@ use crate::startup_config::leader_data_dir;
 
 use crate::leader::envelope::{Envelope, Refusal};
 
-const NO_BRANCH: &str = "There is no branch with this name that you can view. Look it up in `GET /api/branches`.";
-const NOT_A_BRANCH_NAME: &str = "This is not a valid branch name. Look up the name in `GET /api/branches`.";
+pub(crate) const NO_BRANCH: &str =
+    "There is no branch with this name that you can view. Look it up in `GET /api/branches`.";
+pub(crate) const NOT_A_BRANCH_NAME: &str = "This is not a valid branch name. Look up the name in `GET /api/branches`.";
 const NOT_OPEN: &str = "The branch is not open for review. Open it with `POST /api/branches/{name}/open`.";
 const NEVER_OPENED: &str = "The branch was never opened for review. Open it with `POST /api/branches/{name}/open`.";
 const CHANGE_MOVED: &str = "Another request updated this change at the same time. Read `GET \
