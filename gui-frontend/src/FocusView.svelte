@@ -450,11 +450,6 @@
     return perSecond === undefined ? 'no reading' : `${perSecondText(perSecond)} rows/s`;
   }
 
-  function lagTrend(): string {
-    if (lagClimbing) return 'growing';
-    return reading?.lag === undefined ? '—' : 'not growing';
-  }
-
   function intake(): string {
     if (held) return 'held';
     return reading?.rate === undefined ? 'unknown' : 'flowing';
@@ -894,7 +889,7 @@
   <Figure
     label="Lag"
     help="{counts.help} {HELP.lag}"
-    note={lagTrend()}
+    note={lagClimbing ? 'growing' : undefined}
     tone={lagClimbing ? 'warn' : undefined}
     >{reading?.lag === undefined ? '—' : count(reading.lag, counts.unit)}</Figure
   >
