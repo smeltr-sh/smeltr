@@ -169,13 +169,16 @@
   let stepErrorMessages = $derived([...new Set(stepErrors.map((e) => e.message))]);
   /** The step's first error the compiler places in its setting `field`, with where in the text it is. */
   const placedIn = (field: string) => stepErrors.find((e) => e.field === field && e.span);
-  let stepWarningMessages = $derived([
-    ...new Set((warningsByStep.get(step) ?? []).map((e) => e.message)),
-  ]);
+  let stepWarnings = $derived(warningsByStep.get(step) ?? []);
+  let stepWarningMessages = $derived([...new Set(stepWarnings.map((w) => w.message))]);
   /** Where an error naming an assignment by row number points after rows
    * above it were removed; null once its own row is gone. */
   const moved = new SvelteMap<PreviewError, number | null>();
   const rowOf = (e: PreviewError) => (moved.has(e) ? moved.get(e) : e.assignmentIndex);
+  /** The step's warnings that may be about its setting `field`, or about row `i`'s: each the compiler places there, and
+   * each it places nowhere. */
+  const warningsFor = (field?: string, i: number | null = null) =>
+    stepWarnings.filter((w) => !w.span || (w.field === field && rowOf(w) === i));
   const unfinished = unfinishedRows();
   /** Focus left a box of `row`: blank, it is now a mistake the preview shows.
    * The remove button is neither box. */
@@ -649,7 +652,7 @@
             placeholder="condition, e.g. status >= 400"
             bind:value={step.condition}
             errors={stepErrorMessages}
-            warnings={stepWarningMessages}
+            warnings={warningsFor('condition')}
             forced={placedIn('condition')?.message ?? null}
             at={placedIn('condition')?.span ?? null}
             autocomplete="condition"
@@ -783,7 +786,7 @@
                 placeholder="true"
                 bind:value={step.filter}
                 errors={stepErrorMessages}
-                warnings={stepWarningMessages}
+                warnings={warningsFor('filter')}
                 forced={placedIn('filter')?.message ?? null}
                 at={placedIn('filter')?.span ?? null}
                 autocomplete="condition"
@@ -813,7 +816,7 @@
                         schemaPaths
                         bind:value={step.assignments[i].target}
                         errors={stepErrorMessages}
-                        warnings={stepWarningMessages}
+                        warnings={warningsFor()}
                         forced={targetError?.message ?? null}
                       />
                     </Locked>
@@ -824,7 +827,7 @@
                       placeholder="expression"
                       bind:value={step.assignments[i].expr}
                       errors={stepErrorMessages}
-                      warnings={stepWarningMessages}
+                      warnings={warningsFor('expr', i)}
                       forced={assignmentError?.message ?? null}
                       at={assignmentError?.span ?? null}
                       autocomplete="assignment"
@@ -857,7 +860,7 @@
                 placeholder={'let n = status; n += 1; msg = `status=${n}`;'}
                 bind:value={step.body}
                 errors={stepErrorMessages}
-                warnings={stepWarningMessages}
+                warnings={warningsFor('body')}
                 forced={placedIn('body')?.message ?? null}
                 at={placedIn('body')?.span ?? null}
                 autocomplete="code"
@@ -875,7 +878,7 @@
                 placeholder="e.g. status == 500"
                 bind:value={step.condition}
                 errors={stepErrorMessages}
-                warnings={stepWarningMessages}
+                warnings={warningsFor('condition')}
                 forced={placedIn('condition')?.message ?? null}
                 at={placedIn('condition')?.span ?? null}
                 autocomplete="condition"
@@ -899,7 +902,7 @@
                       placeholder="from"
                       bind:value={step.pairs[i].from}
                       errors={stepErrorMessages}
-                      warnings={stepWarningMessages}
+                      warnings={warningsFor()}
                     />
                   </Locked>
                   <span class="eq">→︎</span>
@@ -909,7 +912,7 @@
                       bind:value={step.pairs[i].to}
                       schemaPaths
                       errors={stepErrorMessages}
-                      warnings={stepWarningMessages}
+                      warnings={warningsFor()}
                     />
                   </Locked>
                   {#if !readOnly}
@@ -1097,7 +1100,7 @@
                           placeholder="name"
                           bind:value={ps.declared[i].name}
                           errors={stepErrorMessages}
-                          warnings={stepWarningMessages}
+                          warnings={warningsFor()}
                         />
                       </Locked>
                     {/snippet}
@@ -1135,7 +1138,7 @@
                 <ValidatedField
                   bind:value={ps.input}
                   errors={stepErrorMessages}
-                  warnings={stepWarningMessages}
+                  warnings={warningsFor()}
                 />
               </Field>
               <Field
@@ -1147,7 +1150,7 @@
                 <ValidatedField
                   bind:value={ps.into}
                   errors={stepErrorMessages}
-                  warnings={stepWarningMessages}
+                  warnings={warningsFor()}
                 />
               </Field>
               <Field optional label="filter">
@@ -1155,7 +1158,7 @@
                   placeholder="true"
                   bind:value={ps.filter}
                   errors={stepErrorMessages}
-                  warnings={stepWarningMessages}
+                  warnings={warningsFor()}
                   autocomplete="condition"
                   ask={askAt?.({ step: step.id })}
                   wrap
@@ -1330,7 +1333,7 @@
               <ValidatedField
                 bind:value={step.input}
                 errors={stepErrorMessages}
-                warnings={stepWarningMessages}
+                warnings={warningsFor()}
               />
             </Field>
 
@@ -1410,7 +1413,7 @@
               <ValidatedField
                 bind:value={step.into}
                 errors={stepErrorMessages}
-                warnings={stepWarningMessages}
+                warnings={warningsFor()}
               />
             </Field>
             <LookupOutputs {step} {columns} table={tableOf(step.table)} {readOnly} />
