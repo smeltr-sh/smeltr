@@ -2347,6 +2347,7 @@ fn the_worker_sizing_table_matches_the_engine() {
         ("buffer", (None, None)),
         ("senders", (Some(m::SENDER_BYTES), None)),
         ("objectBuffer", (None, None)),
+        ("checkpoints", (Some(m::CHECKPOINT_RESERVE), None)),
         ("maintenance", (None, None)),
     ]
     .into_iter()
