@@ -79,10 +79,10 @@ no infinite or NaN `f64`: an infinity is an `Overflow`, a NaN, as `(-8) ** 0.5`
 gives, a `NaN`, and a literal too large for a float is a compile error. A
 `datetime` or `duration` operand yields the type its operator says.
 
-`+` takes two texts, two numbers or two arrays; `str + i64` is a compile error.
-Text from a number is a template literal or `toString()`; a number from text is
-`parseInt()` or `parseFloat()`. No operator renders a value to fit beside
-another.
+`+` takes two texts, two numbers, two arrays, a `datetime` and a `duration`, or
+two `duration`s; `str + i64` is a compile error. Text from a number is a
+template literal or `toString()`; a number from text is `parseInt()` or
+`parseFloat()`. No operator renders a value to fit beside another.
 
 `bytes` is not text. A function of text, `trim`, `split`, a regex or
 `parseTime` among them, takes `str`, and `bytes` there is a compile error. What
@@ -224,23 +224,20 @@ cannot blend with the writes before it is a compile error: `[]` is an array, so
 `let l = []; l = "s";` is refused. A name so typed before an `if`, a loop or a
 `try` keeps that type inside it, as `let l = [1]` would. With no write after it
 to give one, the first write names the type: `x: i64 = null`, `xs: array<str> =
-[]`.
-
-A declaration after it of the type it holds restates it and does nothing, so a
-pipeline another calls may declare the fields its caller writes. One of another
-type is a compile error, as is one of a path under it or of a key an open
-object may hold: after `x = $.v`, `x: i64;`, `x.a: str;` and, after a JSON
+[]`. A declaration after it of the type it holds restates it and does nothing,
+so a pipeline another calls may declare the fields its caller writes. One of
+another type is a compile error, as is one of a path under it or of a key an
+open object may hold: after `x = $.v`, `x: i64;`, `x.a: str;` and, after a JSON
 parse, `k: str;` each name the conversion instead.
 
 A later assignment keeps the type and converts nothing: an `i64` widens to
 `f64`, a value holds in a `variant`, and any other value is a compile error
 naming `expr as type`. An object written over an object replaces it, type and
-all, as `$ = e` replaces the record.
-
-Inside an `if` or a loop, where the write reaches only some records, the object
-keeps its type the same way: its fields take the value's, a field the value
-lacks is null, a key of the value that an open object has no field for joins
-the object's unclaimed fields, and an open value does not fit a closed object.
+all, as `$ = e` replaces the record. Inside an `if` or a loop, where the write
+reaches only some records, the object keeps its type the same way: its fields
+take the value's, a field the value lacks is null, a key of the value that an
+open object has no field for joins the object's unclaimed fields, and an open
+value does not fit a closed object.
 
 `expr as type` converts the value, whatever it is, by the same table. Only
 `name: type = expr` changes a leaf's type, and it converts only a variant: `x:
@@ -264,13 +261,11 @@ A parse function that cannot read its text is an exception, as a declared field
 that refuses is.
 
 A record key no field declares passes through untouched in the unclaimed
-fields, and leaves as it arrived: an integer stays an integer, a float a
-float, and records that disagree each keep their own. The object that holds it
-is open ([below](#an-object-is-closed-or-open)), so a read reaches it as a
-variant, and a conversion, `n: i64 = $.k`, is the only path to a typed value
-from it. A
-read of a key a closed object lacks is a compile error, wherever it
-appears.
+fields, and leaves as it arrived: an integer stays an integer, a float a float,
+and records that disagree each keep their own. The object that holds it is open
+([below](#an-object-is-closed-or-open)), so a read reaches it as a variant, and
+a conversion, `n: i64 = $.k`, is the only path to a typed value from it. A read
+of a key a closed object lacks is a compile error, wherever it appears.
 
 ```text
   record key ──► declared?  ── yes ──► coerce ──► typed column
