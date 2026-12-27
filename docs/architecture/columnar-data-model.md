@@ -47,8 +47,9 @@ Two values are held once for the whole batch:
 
 A parser writes each declared field into a column of its own, typed. Every
 other key a parser finds goes into the **unclaimed fields** of an object: a
-variant object per row, holding those keys nested at their dots, however many
-there are.
+variant object per row, with those keys, however many there are. A key is
+nested at its dots where the parse
+[splits dots](language.md#a-record-is-one-tree-of-paths).
 
 Each object in the [name tree](compiler.md#the-name-tree) has its own unclaimed
 fields, including the record since it is the root object. Each is a slot the
