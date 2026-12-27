@@ -56,8 +56,11 @@ pub(crate) fn routes() -> Routes<Auth> {
                      that has it. From its next request on, an account loses what only that role \
                      allowed. A person who has no other role can no longer sign in.\n\n\
                      If you create the role again, you must give it to `local` and `key` accounts \
-                     again. The role `administrator` cannot be deleted.",
-                    refusing(&[404, 409], delete_role),
+                     again.",
+                    refusing! { delete_role,
+                        404 => "There is no role with this name. Look it up in `GET /api/roles`.",
+                        409 => "The role `administrator` can never be deleted.",
+                    },
                 ),
         )
 }

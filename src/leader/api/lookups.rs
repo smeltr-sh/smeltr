@@ -10,7 +10,7 @@ use axum::response::{IntoResponse, Response};
 
 use crate::config_file::{self, LookupSourceDto, LookupTableDto};
 use crate::leader::api::config::{Addressed, ConfigQuery, Save, Touches, Writing};
-use crate::leader::api::route_list::{Methods, Routes, Shaped, Shapes, Types, refusing};
+use crate::leader::api::route_list::{CONFLICT, INVALID, Methods, NOT_FOUND, Routes, Shaped, Shapes, Types, refusing};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::store::Actor;
 use crate::leader::{AppState, blocking, git, streamed};
@@ -31,7 +31,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  does not use commas. Uploading does not create a table. To use the file, set a \
                  table's `path` to the `path` in the answer, and send the tables to `PUT \
                  /api/areas/{area}/lookups`.",
-                    refusing(&[404, 409, 422], upload_lookup),
+                    refusing!(upload_lookup, 404 => NOT_FOUND, 409 => CONFLICT, 422 => INVALID),
                 )
                 .up_to(crate::lookup::store::MAX_FILE_BYTES as usize),
         )
@@ -45,7 +45,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  a `csv` table, send the entire file text in `contents`. For a new `csv` \
                  table, also set `path` to an empty string. To use a file you uploaded, set \
                  `path` to the path that `POST /api/areas/{area}/lookups/upload` returns.",
-                refusing(&[404, 409], put_lookup_tables),
+                refusing!(put_lookup_tables, 404 => NOT_FOUND, 409 => CONFLICT),
             ),
         )
         .route(
@@ -54,7 +54,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "Read a CSV lookup file's text",
                 "Leave out `branch` to read main. Set `at` to read a specific commit. `path` is \
                  the path that the lookup table has, such as `lookups/sites.csv`.",
-                refusing(&[404, 422], get_lookup_file),
+                refusing!(get_lookup_file, 404 => NOT_FOUND, 422 => INVALID),
             ),
         )
         .route(
@@ -65,7 +65,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  the path that the lookup table has, such as `lookups/sites.csv`. Set \
                  `delimiter` if the CSV does not use commas. A lookup step can read each column \
                  that `columns` names.",
-                refusing(&[404, 422], get_lookup_columns),
+                refusing!(get_lookup_columns, 404 => NOT_FOUND, 422 => INVALID),
             ),
         )
         .route(
@@ -77,7 +77,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  look up an address. `record` is then what the database has for it, or null if \
                  it has nothing. `networks` is how many networks the database has. `buildEpoch` \
                  is when it was built, in seconds since the Unix epoch.",
-                refusing(&[404, 422], get_lookup_mmdb),
+                refusing!(get_lookup_mmdb, 404 => NOT_FOUND, 422 => INVALID),
             ),
         )
 }
