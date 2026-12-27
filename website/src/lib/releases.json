@@ -341,7 +341,7 @@
             "prs": [1618, 1894]
           },
           {
-            "text": "Iceberg and Delta destinations now have a maintain table switch under Advanced. It's on by default, except for Amazon S3 Tables, which manages its own maintenance. Smeltr assigns one worker in the group to maintain each table. Turn it off if another tool maintains the table. Smeltr then stops expiring Iceberg snapshots and deleting old Delta log entries. It also stops compacting small files and removing orphan files in either kind of table.",
+            "text": "Iceberg and Delta destinations now have a maintain table switch under Advanced. It's on by default, except for Amazon S3 Tables, which manages its own maintenance. Turn it off if another tool maintains the table. Smeltr then stops expiring Iceberg snapshots and deleting old Delta log entries. It also stops compacting small files and removing orphan files in either kind of table.",
             "prs": [1621, 1640, 1868]
           },
           {
@@ -357,8 +357,8 @@
             "prs": [1633]
           },
           {
-            "text": "Iceberg and Delta destinations with maintain table on now compact small files. Compaction combines small files in the same partition into fewer, larger files. A file is small when it is under three quarters of the table's target file size. Every hour, the destination checks for partitions whose small files total at least the target. Once a day, it also checks for partitions with at least two small files. The daily check also rewrites any file with more than 5% of its rows deleted, whatever its size. In Iceberg, rows deleted by equality delete files, or by position delete files that cover several data files, don't count. In Delta, compaction leaves files that another tool clustered. Run that tool's own compaction for them. The new files leave out deleted rows. When Iceberg row lineage or Delta row tracking is enabled, each row keeps its row ID. The destination logs a warning when a table's maintenance takes more than an hour. Before, small files stayed until another engine compacted them.",
-            "prs": [1640, 1693, 1798, 1916]
+            "text": "Iceberg and Delta destinations with maintain table on now compact small files. Compaction combines small files in the same partition into fewer, larger files. A file is small when it is under three quarters of the table's target file size. Each worker compacts the small files that it wrote. Files that are at least a day old are compacted together, whichever worker or tool wrote them. Every hour, a worker checks for partitions whose small files total at least the target. Once a day, it also checks for partitions with at least two small files. The daily check also rewrites any file with more than 5% of its rows deleted, whatever its size. In Iceberg, rows deleted by equality delete files, or by position delete files that cover several data files, don't count. In Delta, compaction leaves files that another tool clustered. Run that tool's own compaction for them. The new files leave out deleted rows. When Iceberg row lineage or Delta row tracking is enabled, each row keeps its row ID. The destination logs a warning when a table's maintenance takes more than an hour. Before, small files stayed until another engine compacted them.",
+            "prs": [1640, 1693, 1798, 1916, 2081]
           },
           {
             "text": "If your destinations fall behind after the upgrade, give more memory to each worker that has an Iceberg or Delta destination with maintain table on. Or lower `worker.runtime.maintenance_weight` on those workers. These workers now allocate part of the shared memory to table maintenance, such as compacting small files.",
@@ -397,24 +397,20 @@
             "prs": [1909]
           },
           {
-            "text": "A Delta destination with maintain table on now checks every hour for old log entries to delete. Before, it deleted them when it wrote a checkpoint.",
-            "prs": [1640]
+            "text": "A Delta destination now writes a checkpoint every 100 commits by default. To keep the old default, set `delta.checkpointInterval` to `10` on the table. Deliveries no longer wait for a checkpoint to be written. Before, the default was every 10 commits, and the deliveries of the worker that wrote the checkpoint waited.",
+            "prs": [1896, 2081]
           },
           {
-            "text": "The worker assigned to a Delta table now writes the table's checkpoints, one every 100 commits by default. To keep the old default, set `delta.checkpointInterval` to `10` on the table. Before, any worker that wrote to the table could write a checkpoint, every 10 commits by default. That worker's deliveries waited until the checkpoint was written.",
-            "prs": [1896]
+            "text": "A Delta destination now also writes a compacted commit for every 10 commits since the last checkpoint. These are `.compacted.json` files in `_delta_log/`. A reader that supports them can open the table from fewer files.",
+            "prs": [1904, 2081]
           },
           {
-            "text": "The worker assigned to a Delta table now also writes a compacted commit for every 10 commits since the last checkpoint. These are `.compacted.json` files in `_delta_log/`. A reader that supports them can open the table from fewer files.",
-            "prs": [1904]
+            "text": "A Delta destination now also writes a version checksum file for the last checkpoint's version and each version after it. These are `.crc` files in `_delta_log/`. Each one records the number of data files in its version and their total size. A reader that supports them can use them to check that it read the log correctly.",
+            "prs": [1985, 2081]
           },
           {
-            "text": "The worker assigned to a Delta table now also writes a version checksum file for the last checkpoint's version and each version after it. These are `.crc` files in `_delta_log/`. They hold the number of data files in the version and their total size. A reader that supports them can use them to check that it read the log correctly.",
-            "prs": [1985]
-          },
-          {
-            "text": "Delta destinations now write V2 checkpoints to a table that has the `v2Checkpoint` feature and sets `delta.checkpointPolicy` to `v2`. Before, they wrote classic checkpoints to every table. With maintain table on, they also delete the sidecar files that no checkpoint uses, once a day.",
-            "prs": [1867]
+            "text": "Delta destinations now write V2 checkpoints to a table that has the `v2Checkpoint` feature and sets `delta.checkpointPolicy` to `v2`. Before, they wrote classic checkpoints to every table. With maintain table on, they also delete the sidecar files that no checkpoint uses, after each checkpoint.",
+            "prs": [1867, 2081]
           },
           {
             "text": "Smeltr can now write to required Iceberg columns and non-nullable Delta columns. Previously, these columns could prevent the destination from starting. If an individual record supplies a null value for one of these columns, Smeltr refuses that record. Other valid records can still be written. Delta also treats empty partition values as null, so Smeltr refuses empty values in non-nullable Delta partition columns.",
