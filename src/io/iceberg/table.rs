@@ -1219,8 +1219,8 @@ impl IcebergCommitter {
             (table.current_schema_id == current).then(|| {
                 let like =
                     |s: &&Schema| s.fields == schema.fields && s.identifier_field_ids == schema.identifier_field_ids;
-                // A comment cleared and then given again can make a schema the table already has. A catalog may refuse to
-                // add it again, so make that one current.
+                // A comment cleared and then given again can make a schema the table already has. A catalog may refuse
+                // to add it again, so make that one current.
                 let updates = match table.schemas.iter().find(like) {
                     Some(had) => vec![Update::SetCurrentSchema(had.schema_id)],
                     None => {
@@ -2347,8 +2347,8 @@ mod tests {
                     let message = "Cannot add a snapshot: first-row-id is null";
                     return (400, json!({"error": {"message": message}}));
                 }
-                // As Iceberg's `TableMetadata.Builder` takes a schema that the table already has: it adds none, and then
-                // refuses to make the last added one current.
+                // As Iceberg's `TableMetadata.Builder` takes a schema that the table already has: it adds none, and
+                // then refuses to make the last added one current.
                 if (updates.iter().filter(|u| u["action"] == "add-schema"))
                     .any(|u| table.schemas.iter().any(|s| json!(s.fields) == u["schema"]["fields"]))
                 {

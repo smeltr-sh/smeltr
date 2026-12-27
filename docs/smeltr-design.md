@@ -29,8 +29,8 @@ history, and a worker runs exactly one at a time.
                 └────── commit ◄──── acknowledgments ──┘
 ```
 
-Ten systems make this up. Five live inside a worker, four describe how work
-reaches it, one crosses both tiers. [Definitions](definitions.md) gives the
+Fourteen systems make this up. Six live inside a worker, five describe how work
+reaches it, three cross both tiers. [Definitions](definitions.md) gives the
 one name each thing in the data path goes by.
 
 | system | governs |
@@ -41,13 +41,17 @@ one name each thing in the data path goes by.
 | [Compiler](architecture/compiler.md) | turning declared configuration into executable instructions |
 | [Runtime stages](architecture/runtime-stages.md) | source, reader, transform, egress, destination: what each touches and how it scales |
 | [Exception taxonomy](architecture/exception-taxonomy.md) | what a stage does when a record or a batch goes wrong |
+| [Destinations](architecture/destinations.md) | what a destination does besides sending: the tables it maintains |
 | **How work arrives** | |
 | [Control plane](architecture/control-plane.md) | what a worker is running and when it changes |
 | [Config plane](architecture/config-plane.md) | the bundle, its validation, the schemas its records are held to, and how a change becomes a commit on `main` |
 | [Security](architecture/security.md) | trust between worker and leader, people and their access, credentials, and the cryptography under them |
 | [API](architecture/api.md) | the routes the leader answers, who may call each, and the shape of an answer |
+| [Upgrades](architecture/upgrades.md) | what one build reads of what another wrote, and what a damaged store costs |
 | **Cross-cutting** | |
 | [Observability](architecture/observability.md) | the metrics registry and the cursors that read it, logs, and what each source's streams look like |
+| [Captures](architecture/captures.md) | the records a worker copies for the leader, to preview a change over |
+| [Normal detection](architecture/normal-detection.md) | how many records each source and sender normally reads, and when reading fewer warns |
 
 A system nests inside another when it has no meaning without it: the failure
 taxonomy needs stages for things to fail in, the secrets boundary needs a
@@ -79,6 +83,11 @@ flowchart LR
   observability -- the heartbeat --> control
   security[Security] -- what a bundle may hold --> config
   security -- tokens, roots, credentials --> control
+  control -- which worker maintains a table --> destinations[Destinations]
+  control -- the invitation --> captures[Captures]
+  observability -- what each source and sender read --> normal[Normal detection]
+  normal -- below-normal warnings --> control
+  upgrades[Upgrades] -- which leader's deployments a worker takes --> control
 ```
 
 ---

@@ -322,7 +322,7 @@ routes take is one record of its sender. A field is reported as counted in a win
 even when no record held it, because a sender is judged only where its field was
 counted. A field that passes its cap of values on a worker is counted no more
 there, and every report after says so; a value too long to name is not counted.
-Which fields an editor stopped watching or added (Control plane) reaches each
+Which fields an editor stopped watching or added (Normal detection) reaches each
 worker whole on every heartbeat answer.
 
 What one report carries is bounded by the code: a cap on field names per Parser

@@ -38,11 +38,7 @@ pub(crate) async fn heartbeat(
             ),
         ));
     }
-    // One "now" for the whole request: what buckets every subject-scoped sample lands in (`Registry::record_heartbeat`,
-    // when durable), and, below, the warning catalog's other periodic tick (design doc, Control plane: "recomputed
-    // ... on
-    // every heartbeat") -- reconciling the fact clock while the timing is exact, rather than waiting for someone to
-    // ask for `/api/warnings`, since nothing else has a source of "now" if a fact starts and clears between two reads.
+    // Read the time once, so every sample in this request lands in the same bucket (`Registry::record_heartbeat`).
     let now_ms = now_millis();
     tracing::trace!(
         name: "received", target: "heartbeats",
