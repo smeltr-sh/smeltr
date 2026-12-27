@@ -723,7 +723,6 @@ mod tests {
         );
         let heartbeat = crate::heartbeat::HeartbeatRequest {
             single_worker: Vec::new(),
-            tables: Vec::new(),
             progress: Vec::new(),
             streams: None,
             streams_window: None,

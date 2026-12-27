@@ -27,7 +27,7 @@ use arrow_array::{ArrayRef, Int64Array, RecordBatch};
 use arrow_schema::{DataType as Arrow, Field, Schema as ArrowSchema};
 use serde_json::{Value, json};
 
-use super::log::{Log, Metadata, Snapshot, commit_name, line};
+use super::log::{Log, Metadata, Snapshot, line};
 use super::schema::{self, StructField, StructType};
 use crate::io::files::{CommitError, Refused, Retry};
 use crate::io::parquet::{Columns, Computed};
@@ -282,13 +282,12 @@ impl Sequences {
     }
 
     fn commit(&self, snapshot: &Snapshot, raised: Raised) -> Result<(), CommitError> {
-        let version = snapshot.version + 1;
         let body = [
             line("commitInfo", &snapshot.commit_info(now_millis(), "CHANGE COLUMN")),
             line("metaData", &raised.metadata),
         ]
         .join("\n");
-        match self.log.create(&commit_name(version), body.into_bytes()) {
+        match self.log.commit(snapshot, body) {
             Ok(true) => {
                 self.reserved(raised);
                 Ok(())

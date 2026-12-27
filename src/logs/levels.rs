@@ -248,6 +248,7 @@ mod tests {
             "table",
             "trust",
             "values",
+            "writers",
         ];
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/io");
         let mut unplaced = Vec::new();
