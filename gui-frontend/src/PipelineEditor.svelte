@@ -458,30 +458,28 @@
   let existedAtBase = $state(true);
   let undoBusy = $state(false);
   let undoError = $state('');
-  let compares = 0;
+  const comparing = new Latest();
 
   $effect(() => {
     const base = branchBase;
     const at = readAtCommit;
     const pipelineId = loadedId;
-    const mine = ++compares;
-    if (!base || !at || !pipelineId || loading) {
-      changedOnBranch = false;
-      return;
-    }
+    const ready = !loading;
     const scope = currentScope();
-    Promise.all([
-      pipelineAt(editingBranch, scope, pipelineId, base),
-      pipelineAt(editingBranch, scope, pipelineId, at),
-    ])
-      .then(([before, after]) => {
-        if (mine !== compares) return;
-        existedAtBase = before !== null;
-        changedOnBranch = canonicalJson(before) !== canonicalJson(after);
-      })
-      .catch(() => {
-        if (mine === compares) changedOnBranch = false;
-      });
+    void comparing.ask(
+      async () =>
+        base && at && pipelineId && ready
+          ? Promise.all([
+              pipelineAt(editingBranch, scope, pipelineId, base),
+              pipelineAt(editingBranch, scope, pipelineId, at),
+            ])
+          : null,
+      (versions) => {
+        if (versions) existedAtBase = versions[0] !== null;
+        changedOnBranch = !!versions && canonicalJson(versions[0]) !== canonicalJson(versions[1]);
+      },
+      () => (changedOnBranch = false),
+    );
   });
 
   async function undoPipeline() {

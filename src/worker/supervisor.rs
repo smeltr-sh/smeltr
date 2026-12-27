@@ -70,6 +70,8 @@ pub(crate) struct Supervisor {
     log_levels: Relayed<heartbeat::LogLevels>,
     /// What an editor changed of each source's sender fields, as the leader last sent it.
     sender_fields: Relayed<Vec<heartbeat::SenderFields>>,
+    /// Whether the progress waiting for the leader here is past [`assigned::BACKLOG_FULL`].
+    backlogged: Relayed<bool>,
     /// The commit the leader's last answer said it deploys. `None` when the last beat went unanswered or the leader
     /// did not say, and then discovery fetches to find out.
     deployed_cue: Mutex<Option<String>>,
@@ -135,8 +137,8 @@ pub(crate) struct Supervisor {
 const ASSIGNMENT_RETRY_MIN: Duration = Duration::from_secs(5);
 const ASSIGNMENT_RETRY_MAX: Duration = Duration::from_secs(300);
 
-/// What the leader last sent of a setting the runtime keeps too, whole on every answer, and what the running runtime
-/// was last told of it: `None` for one that has just started.
+/// A value that this worker keeps and its runtime needs too, and what the running runtime was last told of it:
+/// `None` for one that has just started.
 #[derive(Default)]
 pub(crate) struct Relayed<T>(Mutex<(T, Option<T>)>);
 
@@ -223,10 +225,6 @@ pub(crate) struct Assignments {
     epoch: u64,
     /// The epoch a ledger fetch is running for.
     fetching: Option<u64>,
-    /// Whether the progress waiting for the leader here is past [`assigned::BACKLOG_FULL`], and what the running
-    /// runtime was last told of it: `None` for one that has just started.
-    backlogged: bool,
-    told_backlogged: Option<bool>,
     /// A frame whose ledgers have been fetched, for the deployer to send.
     fetched: Option<(u64, Vec<(assigned::Granted, Offer)>)>,
 }
@@ -289,7 +287,6 @@ impl Assignments {
     pub(crate) fn restarted(&mut self) {
         self.told.clear();
         self.epoch += 1;
-        self.told_backlogged = None;
     }
 
     /// Record frame `seq` as sent, with what it asked of each source.
@@ -460,6 +457,7 @@ impl Supervisor {
             heartbeat_failing: Default::default(),
             log_levels: Default::default(),
             sender_fields: Default::default(),
+            backlogged: Default::default(),
             deployed_cue: Mutex::new(None),
             target: Mutex::new(None),
             arrived: Condvar::new(),
@@ -1690,6 +1688,7 @@ impl Supervisor {
                 self.assignments.lock().restarted();
                 self.log_levels.restarted();
                 self.sender_fields.restarted();
+                self.backlogged.restarted();
                 self.represent(s, commit);
                 // What the runtime that started names and nothing else: a version it does not quote is of no
                 // further use here, and a worker that kept everything it had ever been sent would hold a
@@ -2220,46 +2219,28 @@ impl Supervisor {
             owed.window.as_ref().map_or(0, |w| assigned::backlog(&w.progress))
                 + runtime.as_ref().map_or(0, |r| assigned::backlog(&r.gathered.progress))
         };
-        let full = {
-            let mut assignments = self.assignments.lock();
-            let full = assigned::backlogged(assignments.backlogged, weight);
-            if full != assignments.backlogged {
-                assignments.backlogged = full;
-                if full {
-                    tracing::warn!(
-                        name: "progress_backlogged", target: "pipelines",
-                        weight,
-                        "more progress is waiting for the leader than this worker keeps, so its assigned sources read \
-                         nothing new until the leader takes it"
-                    );
-                } else {
-                    tracing::info!(
-                        name: "progress_drained", target: "pipelines",
-                        weight,
-                        "the progress waiting for the leader has drained, so this worker's assigned sources read again"
-                    );
-                }
-            }
-            if assignments.told_backlogged == Some(full) {
-                return false;
-            }
-            full
-        };
-        let Some(handle) = running else { return false };
-        match handle.backlogged(full) {
-            Ok(()) => {
-                self.assignments.lock().told_backlogged = Some(full);
-                false
-            }
-            Err(e) => {
+        let full = assigned::backlogged(self.backlogged.held().0, weight);
+        if self.backlogged.follow(&full) {
+            if full {
                 tracing::warn!(
-                    name: "backlog_not_forwarded", target: "pipelines",
-                    error = %e,
-                    "could not tell the runtime whether its progress is backlogged, so it is being ended"
+                    name: "progress_backlogged", target: "pipelines",
+                    weight,
+                    "more progress is waiting for the leader than this worker keeps, so its assigned sources read \
+                     nothing new until the leader takes it"
                 );
-                true
+            } else {
+                tracing::info!(
+                    name: "progress_drained", target: "pipelines",
+                    weight,
+                    "the progress waiting for the leader has drained, so this worker's assigned sources read again"
+                );
             }
         }
+        self.backlogged.route(
+            running,
+            child::RuntimeHandle::backlogged,
+            "whether progress is backlogged",
+        )
     }
 
     /// Fetch the ledger of each source `plan` grants, on a thread of its own, and leave the frame for the deployer.
@@ -4271,7 +4252,7 @@ mod tests {
         assert!(!supervisor.route_backlog(Some(&mut handle)));
         assert_eq!(frames(3)[2], r#"{"kind":"backlogged","full":false}"#);
 
-        supervisor.assignments.lock().restarted();
+        supervisor.backlogged.restarted();
         assert!(!supervisor.route_backlog(Some(&mut handle)));
         assert_eq!(frames(4).len(), 4, "a runtime that started was not told");
 

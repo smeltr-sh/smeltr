@@ -20,6 +20,7 @@
 </script>
 
 <script lang="ts">
+  import { Latest } from './latest.svelte';
   import Ticked from './Ticked.svelte';
   import { Busy } from './busy.svelte';
   import Button, { BUSY, SAVE_FIRST } from './Button.svelte';
@@ -71,8 +72,7 @@
   let to = $state('');
   let rows = $state<MoveRow[]>([]);
   let exceptions = $state<string[]>([]);
-  /** Counts the asks, so an answer to one the person has since changed is dropped. */
-  let asked = 0;
+  const listing = new Latest();
   const busy = new Busy();
 
   const key = (r: { part: ImportPart; id: string }) => `${r.part}\u0000${r.id}`;
@@ -89,13 +89,17 @@
   /** Asks the leader what moving with `ticked` would do, or with the least the move takes when it is undefined. */
   async function list(ticked: { part: ImportPart; id: string }[] | undefined) {
     if (!to) return;
-    const mine = ++asked;
-    const res = await previewMove({ part, id, to, also: moving?.also, ticked }, readAt).catch(
-      (e: unknown): MoveResult => ({ ok: false, errors: [bareError(errorMessage(e))] }),
+    await listing.ask(
+      () => previewMove({ part, id, to, also: moving?.also, ticked }, readAt),
+      (res) => {
+        rows = res.rows ?? [];
+        exceptions = [...(res.exceptions ?? []), ...res.errors.map((e) => e.message)];
+      },
+      (e) => {
+        rows = [];
+        exceptions = [errorMessage(e)];
+      },
     );
-    if (mine !== asked) return;
-    rows = res.rows ?? [];
-    exceptions = [...(res.exceptions ?? []), ...res.errors.map((e) => e.message)];
   }
 
   const ticks = () => rows.filter((r) => r.ticked).map((r) => ({ part: r.part, id: r.id }));
