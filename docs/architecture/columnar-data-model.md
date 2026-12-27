@@ -259,8 +259,10 @@ Loading also refuses a config in two cases:
 
 - A declared field of an open object has the name of the column that holds its
   unclaimed fields.
-- An open object with no fields drops its unclaimed fields and so writes
-  nothing.
+- The record is an open object with no fields that drops its unclaimed fields,
+  so it would write nothing.
+
+A nested object like that is not refused. It is left out of what is written.
 
 ## Seams
 
