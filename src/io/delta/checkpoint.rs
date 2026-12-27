@@ -518,7 +518,8 @@ impl Out {
             typed = with_add_field(typed, "stats_parsed", |field, _| typed_stats(adds, field))?;
         }
         let ended = self.file.write(typed, 0, usize::MAX)?;
-        self.held.resize(self.file.holds())?;
+        self.held
+            .resize(self.file.encoder.writer.memory_bytes() + self.file.upload.pending())?;
         Ok(ended)
     }
 }

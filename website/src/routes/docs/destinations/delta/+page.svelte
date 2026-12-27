@@ -654,8 +654,8 @@
       Raise the memory limit of every worker in the worker group, or raise
       <code>worker.runtime.maintenance_weight</code> to give table maintenance
       <a href="/docs/enroll-worker/sizing#share-memory">a larger share</a>. A table with more
-      columns needs more memory. For example, with 128 MiB row groups, Smeltr calculates about 3 GiB
-      for a table with 100 columns.
+      columns needs more memory. For example, with 128 MiB row groups, Smeltr calculates about 1.8
+      GiB for a table with 25 columns and 2.5 GiB for one with 100.
     </dd>
     <dt>
       <strong
