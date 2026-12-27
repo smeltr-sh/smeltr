@@ -1753,7 +1753,11 @@ impl Gen {
                 Some(id) if !top || self.rng.chance(2) => id,
                 _ if top => {
                     let e = self.expr(&ty, 0);
-                    out.push(S::Assign(self.field(format!("f{}", self.bindings.len()), ty), e));
+                    let field = self.field(format!("f{}", self.bindings.len()), ty);
+                    out.push(match self.rng.chance(2) {
+                        true => S::Typed(field, e),
+                        false => S::Assign(field, e),
+                    });
                     continue;
                 }
                 _ => continue,
@@ -2336,6 +2340,10 @@ impl Writer<'_> {
                     .iter()
                     .map(|s| match s {
                         S::Assign(to, e) => (self.name(*to), self.expr(e)),
+                        S::Typed(to, e) => {
+                            let ty = self.p.bindings[*to].ty.spell();
+                            (format!("{}: {ty}", self.name(*to)), self.expr(e))
+                        }
                         _ => unreachable!("an eval step holds assignments"),
                     })
                     .collect(),
