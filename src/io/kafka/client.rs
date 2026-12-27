@@ -1977,7 +1977,7 @@ impl ClientContext for Routes {
         if learned <= sizing.brokers {
             last.unnamed.clear();
         } else if let Some(due) = last.unnamed.fail_due(format!(
-            "the client fetches from {learned} brokers, where memory is sized for the {} its bootstrap list names",
+            "the client fetches from {learned} brokers, but memory is sized for only {} brokers in its bootstrap list",
             sizing.brokers
         )) {
             tracing::warn!(name: "unnamed_brokers", target: "sources", group = %self.group(), error = due.error, "a Kafka source reads from more brokers than its `brokers` field names, so its worker may run out of memory; name every broker of the cluster there");

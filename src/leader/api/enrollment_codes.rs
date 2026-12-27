@@ -358,8 +358,8 @@ pub(crate) async fn enroll(State(state): State<AppState>, Json(req): Json<Enroll
         // accepting here spends the enrollment code against no check at all, which is what every refusal above exists
         // to prevent.
         return refuse(
-            "this leader cannot read which certificate authority it signs under, so it cannot tell whether that \
-             enrollment code still names one a worker could verify it by. Try again in a moment."
+            "this leader cannot read its signing certificate authority to verify this enrollment code. Try again in a \
+             moment."
                 .to_string(),
         );
     };
@@ -451,8 +451,8 @@ pub(crate) async fn enroll(State(state): State<AppState>, Json(req): Json<Enroll
                     );
                 }
                 refuse(
-                    "this leader cannot read which certificate authority it signs under, so it cannot tell \
-                     whether that enrollment code still names one a worker could verify it by. Try again in a moment."
+                    "this leader cannot read its signing certificate authority to verify this enrollment code. Try \
+                     again in a moment."
                         .to_string(),
                 )
             }

@@ -220,7 +220,7 @@ async fn git_http(
         return (
             axum::http::StatusCode::CONFLICT,
             format!(
-                "this leader is {}, and deploys to no worker on {}",
+                "this leader is running {}, which is incompatible with workers on {}",
                 build_name(crate::version::commit(), crate::version::RELEASE),
                 build_name(asked, asked_release),
             ),
