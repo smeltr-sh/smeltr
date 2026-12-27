@@ -2,16 +2,16 @@
 
 A system of the [design document](../smeltr-design.md).
 
-A process keeps three accounts of itself: metrics, in one registry; logs, in
-one buffer; and streams, what it saw of its data. Each is one per process. The
-heartbeat carries all three to the leader, and a bundle can route the first two
-through a pipeline to any destination.
+A process keeps two accounts of itself: metrics, in one registry, and logs, in
+one buffer. A worker's runtime keeps a third, streams: what it saw of its data.
+The heartbeat carries all three to the leader, and a bundle can route the first
+two through a pipeline to any destination.
 
 ```mermaid
 flowchart LR
   T[a process's threads] --> R[registry]
   T --> B[log buffer]
-  T --> A[streams]
+  TT[a runtime's transform threads] --> A[streams]
   R -- heartbeat --> L[leader]
   B -- heartbeat --> L
   A -- heartbeat --> L
@@ -225,8 +225,8 @@ A failure and what repeats:
 
 What the leader's API logs:
 
-- Every refused answer the leader gives is logged by the layer that shapes it.
-- Every security event is logged by the store, once the change it records has
+- Every refused answer the leader gives is logged by the layer that shapes
+  it, and every security event by the store, once the change it records has
   committed, so neither depends on the handler remembering to. A security
   event is a `recorded` line of class `api`, and nothing else holds it.
 - Every request a person or a key makes that changes something leaves a record
@@ -283,7 +283,6 @@ Each part of a window has its share of the leader's limit:
 - Gauges go with the window, every thread's in every window, none waiting a
   turn. A window sent again carries them as first read.
 - Facts are state: every beat reads them again for every thread.
-- One loud worker can fill the leader's cap at the expense of the rest.
 
 What a beat that fails costs:
 
@@ -356,7 +355,7 @@ flowchart LR
   U[records no route took, every batch] -- stream key --> A
   D[records delivered, every batch] -- each sender's records --> A
   A -- report, then heartbeat --> L[leader: by field and by key]
-  A -- report, then heartbeat --> S[leader: a day row per sender]
+  A -- report, then heartbeat --> S[leader: each sender's records]
   L --> API["/api/streams"]
 ```
 
@@ -428,10 +427,10 @@ nothing twice.
 
 The leader accumulates what every worker of a group reports, by field and by
 key, each with when it was first and last seen. A proposed declaration reads
-production over the range its author picks. What the leader holds is kept as
-long as the registry's longest tier. The caps on field names and keys hold for
-what the leader holds too, so it grows with the configuration and not with the
-traffic.
+production over the range its author picks. A Parser's counts, and those of
+its fields, are kept as long as the registry's longest tier. The caps on field
+names and keys hold at the leader too, so what it holds of Parsers and streams
+grows with the configuration and not with the traffic.
 
 That accumulated shape is what a proposed declaration, a drift warning and the
 map's unrouted streams read (design doc, Deferred: runtime schema and learning
@@ -455,19 +454,21 @@ when it was last reported.
 
 A source warns that a stream is unrouted while records no route took arrive
 under it within the drift window, from workers running what its group is
-deployed at now. The warning clears once a window passes with none, or at once when a
-deploy changes what the group runs.
+deployed at now. The warning clears once a window passes with none, or at once
+when a deploy changes what the group runs.
 
 ## What the leader keeps
 
 The leader serves back what reaches it, newest first -- which is what holds a
-reader steady against the cap, since the cap takes from the other end. A
-worker states its group on the beat that carries them, so a log keeps the
-group it was delivered under. What a group's workers saw of their streams is
-summed under the group, and served whole by `/api/streams` to whoever holds
-viewer in it.
+reader steady against the cap, since the cap takes from the other end. One
+loud worker can fill the leader's cap on log lines at the expense of the rest.
+A worker states its group on the beat that carries them, so a log keeps the
+group it was delivered under.
 
-### Streams
+### A group's streams
+
+What a group's workers saw of their streams is summed under the group, and
+served whole by `/api/streams` to whoever holds viewer in it.
 
 A sum holds only while it still describes a running pipeline:
 
