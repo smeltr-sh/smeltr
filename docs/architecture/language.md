@@ -42,8 +42,8 @@ preview or a step's field: keys joined by dots, except that a key holding any
 of `.` `[` `]` `"` `\` is written as a JSON string in brackets,
 `labels["app.kubernetes.io/name"]`. That is the path code reads it by, and a
 step's field is read as one. An Eval step's target may end in a type, as in
-`customer: str`, so a key that contains a colon followed by a space is
-written in brackets there.
+`customer: str`, so keys containing a colon followed by a space must be
+written in brackets.
 
 A bare name is letters, digits, `_` and `$`, dotted. A field whose name
 holds anything else, ECS's `@timestamp` or a header's `user-agent`, is
