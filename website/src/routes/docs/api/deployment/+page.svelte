@@ -92,7 +92,8 @@
     <code>GET /api/main/history</code> requires Viewer access in at least one area. The optional
     integer <code>limit</code> defaults to 50 and is bounded to 1–500. The <code>commits</code>
     array lists visible commits newest first. Each entry includes its commit ID, subject, author, changed
-    files and <code>time</code> in Unix seconds.
+    files and <code>time</code> in Unix seconds. To read older commits, send <code>nextBefore</code>
+    from the answer as <code>before</code>. The last page has no <code>nextBefore</code>.
   </p>
   <p>
     Read <code>deployed</code> for the deployed commit when available. A rollback can leave the
