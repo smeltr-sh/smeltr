@@ -503,7 +503,7 @@
           },
           {
             "text": "Scripts can now read main's whole history with `GET /api/main/history`. For older commits, send `nextBefore` from the answer as `before`. Before, a script could read only the newest 500 commits.",
-            "prs": []
+            "prs": [2096]
           }
         ]
       },
