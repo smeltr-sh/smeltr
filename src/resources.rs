@@ -132,9 +132,9 @@ impl Sampler {
             if over.is_zero() || cpu.limit_cores <= 0.0 {
                 return None;
             }
-            // A tree's total falls when a process leaves it without a parent in the tree to carry
-            // its time on: always on Windows, on Linux an orphan adopted outside the tree. Such a
-            // total starts over rather than reading as idle.
+            // On Linux the total falls when the sample is taken while a runtime is being killed: the
+            // runtime is no longer listed, and its time has not yet moved to this process's cutime.
+            // The sampler then starts over from this total rather than reading the worker as idle.
             let used = time.checked_sub(*prev_time)?;
             let percent = (used.as_secs_f64() / over.as_secs_f64() / cpu.limit_cores * 100.0).max(0.0);
             Some((CpuUsed { time: used, over }, percent))
@@ -1881,8 +1881,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// A tree's total falls when a process leaves it with no parent in the tree to carry its time:
-    /// a runtime ending, on Windows. Reading that drop as zero would call a busy worker idle.
+    /// The total falls when a runtime being killed is no longer counted. Reading that drop as zero would call a busy
+    /// worker idle.
     #[test]
     fn a_falling_total_starts_over_rather_than_reading_as_idle() {
         let start = Instant::now();

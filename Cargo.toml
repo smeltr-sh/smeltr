@@ -321,6 +321,10 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Threading",
 ] }
 
+# The worker tests find a worker's runtime in a process snapshot.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Diagnostics_ToolHelp"] }
+
 # Kerberos (GSSAPI), per platform because the providers differ. Windows has
 # one already: librdkafka selects SSPI on `_WIN32` alone, needing nothing
 # linked, and `sasl2-sys` refuses to build there at all. Linux needs Cyrus
