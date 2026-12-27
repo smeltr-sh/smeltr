@@ -1,26 +1,17 @@
-//! Who reads each single-worker source, and who maintains each table a destination writes: one live worker of the
-//! group, for as long as it stays live. A source's assignment carries where its reading resumes; a table's carries
-//! nothing.
+//! Who reads each single-worker source: one live worker of the group, for as long as it stays live. An assignment
+//! carries where the source's reading resumes.
 //!
-//! Every worker of a group runs the same bundle, so each lists the same single-worker sources, and the tables it has
-//! open, on its heartbeat. On each beat the leader settles that worker's share: an assignment it already has stays
-//! with it, one another live worker has stays with that one, and a free one goes to whichever worker listing it has
-//! fewest assignments. Which worker is assigned what is kept in `leader.db` (`assignments`), so a restart keeps every
-//! assignment where it was. Who is live and what each lists is only in memory, rebuilt by the next round of beats.
+//! Every worker of a group runs the same bundle, so each lists the same single-worker sources on its heartbeat. On each
+//! beat the leader settles that worker's share: a source already assigned to it stays with it, one assigned to another
+//! live worker stays with that one, and a free one goes to whichever worker listing it has fewest assignments. Which
+//! worker is assigned what is kept in `leader.db` (`assignments`), so a restart keeps every assignment where it was.
+//! Who is live and what each lists is only in memory, rebuilt by the next round of beats.
 //!
-//! An assigned worker is live while it has beaten, and listed the source or table, within the grace period, three
-//! heartbeat intervals. So a redeploy that runs nothing for less than the grace period keeps its assignments. Past
-//! that:
-//! - The assignment is free, and the next worker to beat that lists it takes it. A source resumes from the last
-//!   progress stored.
+//! An assigned worker is live while it has beaten, and listed the source, within the grace period, three heartbeat
+//! intervals. So a redeploy that runs nothing for less than the grace period keeps its assignments. Past that:
+//! - The source is free, and the next worker to beat that lists it takes it, from the last progress stored.
 //! - An assigned worker that was only slow reads on until its next answer leaves the source out. That is duplicates,
 //!   never lost rows.
-//! - A table that the slow worker and the next both maintain meanwhile is maintained twice, and that is safe:
-//!   - An Iceberg expiry commits only on the table as it read it.
-//!   - A Delta log cleanup deletes only entries older than the table's log retention.
-//!   - Orphan-file removal deletes only files the table no longer uses.
-//!   - Compaction commits only on the files as it read them.
-//!   - A Delta checkpoint has the whole table as of its version, so either worker's will do.
 //!
 //! A beat that says the worker is stopping has its progress kept, then frees every assignment it had.
 //!
@@ -40,10 +31,7 @@ use crate::sync::{Mutex, RwLock};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use crate::heartbeat::{
-    Assignment, AssignmentKey, AssignmentKind, MAX_CURSOR, MAX_LEDGER_ENTRY, MAX_LEDGER_ITEM, SourceKey,
-    SourceProgress, TableKey,
-};
+use crate::heartbeat::{Assignment, MAX_CURSOR, MAX_LEDGER_ENTRY, MAX_LEDGER_ITEM, SourceKey, SourceProgress};
 use crate::io::Progress;
 
 use super::store::{Store, StoreError};
@@ -71,11 +59,11 @@ struct Workers {
 struct Heard {
     group: String,
     at: Instant,
-    /// When this worker last listed each source or table, within the grace period. An assigned worker keeps one it
+    /// When this worker last listed each source, within the grace period. An assigned worker keeps one it
     /// stops listing for that long, so a redeploy or a runtime restart between two beats does not free its assignments.
-    listed: HashMap<AssignmentKey, Instant>,
+    listed: HashMap<SourceKey, Instant>,
     /// The assignments this worker was last answered with.
-    answered: Vec<AssignmentKey>,
+    answered: Vec<SourceKey>,
 }
 
 /// What this leader has heard from a stored assigned worker ([`Assignments::seen`]).
@@ -87,14 +75,12 @@ pub enum Seen {
     Unheard,
 }
 
-/// What one heartbeat says about single-worker sources and the tables it writes.
+/// What one heartbeat says about single-worker sources.
 pub(crate) struct Beat<'a> {
     pub(crate) worker: &'a str,
     pub(crate) group: &'a str,
     /// Every single-worker source the worker's deployment runs: the ones it may be assigned.
     pub(crate) runs: Vec<SourceKey>,
-    /// Every table the worker's deployment writes and may maintain: the ones it may be assigned.
-    pub(crate) tables: Vec<TableKey>,
     pub(crate) progress: Vec<SourceProgress>,
     /// The worker is going. Its progress is recorded, it is assigned nothing, and what it was assigned is free.
     pub(crate) stopping: bool,
@@ -138,7 +124,7 @@ impl Clock {
 impl Workers {
     /// Whether `worker` still has `key` in `group`: heard within the grace period, and listed it within the grace
     /// time.
-    fn reading(&self, worker: &str, group: &str, key: &AssignmentKey, clock: Clock) -> bool {
+    fn reading(&self, worker: &str, group: &str, key: &SourceKey, clock: Clock) -> bool {
         match self.heard.get(worker) {
             Some(w) => w.group == group && clock.within(w.at) && w.listed.get(key).is_some_and(|&at| clock.within(at)),
             None => clock.young() && !self.gone.contains(worker),
@@ -148,15 +134,15 @@ impl Workers {
 
 impl Assignments {
     /// Records the progress `beat` reports for every source the store assigns to its worker, settles which of the
-    /// sources it runs and the tables it writes are assigned to it, and answers those, each source with where it
-    /// resumes. Progress for a source not assigned to it is a former assigned worker's late report and is dropped.
+    /// sources it runs are assigned to it, and answers those, each with where it resumes. Progress for a source not
+    /// assigned to it is a former assigned worker's late report and is dropped.
     ///
     /// An error is a beat whose progress may not all be recorded: the worker sends it again on its next beat.
     ///
     /// Records the progress first, and beats record theirs side by side. Settling assignments is serialized across
     /// workers, so two beats never both take one free source. Blocking: it reads and writes the store, and settles
     /// under the lock every other call here takes.
-    pub(crate) fn beat(&self, store: &Store, mut beat: Beat<'_>, clock: Clock) -> Result<Answered, StoreError> {
+    pub(crate) fn beat(&self, store: &Store, mut beat: Beat<'_>, clock: Clock) -> Result<Vec<Assignment>, StoreError> {
         {
             let _landing = self.landing.read();
             land(store, beat.worker, beat.group, std::mem::take(&mut beat.progress))?;
@@ -167,16 +153,12 @@ impl Assignments {
         }
         let answered = settle(&workers, &self.landing, store, &mut beat, clock)?;
         let Beat {
-            worker,
-            group,
-            runs,
-            tables,
-            ..
+            worker, group, runs, ..
         } = beat;
         if beat.stopping {
             workers.heard.remove(worker);
             workers.gone.insert(worker.to_string());
-            return Ok(Answered::of(answered));
+            return Ok(answered);
         }
         let heard = workers.heard.entry(worker.to_string()).or_insert_with(|| Heard {
             group: group.to_string(),
@@ -190,12 +172,8 @@ impl Assignments {
         }
         heard.at = clock.now;
         heard.listed.retain(|_, &mut at| clock.within(at));
-        let listed = runs
-            .iter()
-            .map(AssignmentKey::from)
-            .chain(tables.iter().map(AssignmentKey::from));
-        heard.listed.extend(listed.map(|key| (key, clock.now)));
-        heard.answered = answered.iter().map(|(key, _)| key.clone()).collect();
+        heard.listed.extend(runs.into_iter().map(|key| (key, clock.now)));
+        heard.answered = answered.iter().map(|a| a.key.clone()).collect();
         tracing::trace!(
             name: "assignments_settled", target: "heartbeats",
             %worker,
@@ -203,7 +181,7 @@ impl Assignments {
             assignments = answered.len(),
             "the leader settled the assignments a heartbeat listed"
         );
-        Ok(Answered::of(answered))
+        Ok(answered)
     }
 
     /// The group `key` is assigned to `worker` in, by its last answer. The store still has the last word: an assignment
@@ -211,11 +189,7 @@ impl Assignments {
     pub(crate) fn assigned_in(&self, worker: &str, key: &SourceKey) -> Option<String> {
         let workers = self.workers.lock();
         let heard = workers.heard.get(worker)?;
-        heard
-            .answered
-            .iter()
-            .any(|h| *h == AssignmentKey::from(key))
-            .then(|| heard.group.clone())
+        heard.answered.iter().any(|h| h == key).then(|| heard.group.clone())
     }
 
     /// The worker of `group` whose last answer gave it the source named `source`. Blocking: it waits on any beat in
@@ -225,13 +199,7 @@ impl Assignments {
         workers
             .heard
             .iter()
-            .find(|(_, heard)| {
-                heard.group == group
-                    && heard
-                        .answered
-                        .iter()
-                        .any(|h| h.kind == AssignmentKind::Source && h.name == source)
-            })
+            .find(|(_, heard)| heard.group == group && heard.answered.iter().any(|h| h.source == source))
             .map(|(worker, _)| worker.clone())
     }
 
@@ -243,7 +211,7 @@ impl Assignments {
     pub fn seen(&self, worker: &str, group: &str, key: &SourceKey, clock: Clock) -> Option<Seen> {
         let workers = self.workers.lock();
         match workers.heard.get(worker) {
-            Some(heard) => (heard.group == group && heard.answered.iter().any(|h| *h == AssignmentKey::from(key)))
+            Some(heard) => (heard.group == group && heard.answered.iter().any(|h| h == key))
                 .then(|| Seen::Answered(clock.now.saturating_duration_since(heard.at))),
             None => (clock.young() && !workers.gone.contains(worker)).then_some(Seen::Unheard),
         }
@@ -257,9 +225,9 @@ impl Assignments {
         workers.gone.insert(worker.to_string());
     }
 
-    /// Forgets the assignment and progress of every source the store keeps that is not in `read`, and the assignment of
-    /// every table, that no worker heard within its grace period listed: nothing reads or writes it, so nothing would
-    /// resume from it. Returns what was forgotten, by group.
+    /// Forgets the assignment and progress of every source the store keeps that is not in `read` and that no worker
+    /// heard within its grace period listed: nothing reads it, so nothing would resume from it. Returns what was
+    /// forgotten, by group.
     ///
     /// Nothing until the leader has been up for [`FORGET_AFTER_UP`], since a worker it has not heard from yet may still
     /// be reading. No beat records progress while it runs, so none is recorded for a source being forgotten. Blocking.
@@ -268,32 +236,25 @@ impl Assignments {
         store: &Store,
         read: &HashSet<(String, SourceKey)>,
         clock: Clock,
-    ) -> Result<Vec<(String, AssignmentKey)>, StoreError> {
+    ) -> Result<Vec<(String, SourceKey)>, StoreError> {
         let workers = self.workers.lock();
         let _landing = self.landing.write();
         if clock.up_for <= clock.grace.max(FORGET_AFTER_UP) {
             return Ok(Vec::new());
         }
         let _pass = tracing::trace_span!(target: "heartbeats", "a background pass", task = "forget progress of sources nothing reads").entered();
-        let listed = |group: &str, key: &AssignmentKey| {
+        let listed = |group: &str, key: &SourceKey| {
             workers.heard.values().any(|w| {
                 w.group == group && clock.within(w.at) && w.listed.get(key).is_some_and(|&at| clock.within(at))
             })
         };
-        let read = |group: &String, key: &AssignmentKey| {
-            let source = SourceKey {
-                source: key.name.clone(),
-                place: key.place.clone(),
-            };
-            key.kind == AssignmentKind::Source && read.contains(&(group.clone(), source))
-        };
         let mut forgotten = Vec::new();
-        for (group, key) in store.assigned()? {
-            if read(&group, &key) || listed(&group, &key) {
+        for assigned in store.assigned()? {
+            if read.contains(&assigned) || listed(&assigned.0, &assigned.1) {
                 continue;
             }
-            store.forget(&group, &key)?;
-            forgotten.push((group, key));
+            store.forget(&assigned.0, &assigned.1)?;
+            forgotten.push(assigned);
         }
         Ok(forgotten)
     }
@@ -305,7 +266,7 @@ impl Assignments {
 fn land(store: &Store, worker: &str, group: &str, progress: Vec<SourceProgress>) -> Result<(), StoreError> {
     for p in progress {
         if store
-            .assignment(group, &AssignmentKey::from(&p.key))?
+            .assignment(group, &p.key)?
             .is_some_and(|assignment| assignment.worker == worker)
         {
             let admitted = admitted(worker, &p.key, p.progress);
@@ -313,35 +274,6 @@ fn land(store: &Store, worker: &str, group: &str, progress: Vec<SourceProgress>)
         }
     }
     Ok(())
-}
-
-/// What a beat is answered with: the sources assigned to its worker, each with where it resumes, and the tables.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct Answered {
-    pub(crate) assignments: Vec<Assignment>,
-    pub(crate) tables: Vec<TableKey>,
-}
-
-impl Answered {
-    fn of(assigned: Vec<(AssignmentKey, Option<String>)>) -> Answered {
-        let mut answered = Answered::default();
-        for (key, cursor) in assigned {
-            match key.kind {
-                AssignmentKind::Source => answered.assignments.push(Assignment {
-                    key: SourceKey {
-                        source: key.name,
-                        place: key.place,
-                    },
-                    cursor,
-                }),
-                AssignmentKind::Table => answered.tables.push(TableKey {
-                    destination: key.name,
-                    place: key.place,
-                }),
-            }
-        }
-        answered
-    }
 }
 
 /// [`Assignments::beat`]'s work against the store, after its progress has been saved: every assignment the beat's
@@ -352,7 +284,7 @@ fn settle(
     store: &Store,
     beat: &mut Beat<'_>,
     clock: Clock,
-) -> Result<Vec<(AssignmentKey, Option<String>)>, StoreError> {
+) -> Result<Vec<Assignment>, StoreError> {
     let (worker, group) = (beat.worker, beat.group);
     if beat.stopping {
         return Ok(Vec::new());
@@ -360,54 +292,49 @@ fn settle(
 
     let mut assigned = Vec::new();
     let mut free = Vec::new();
-    let listed: BTreeSet<AssignmentKey> = (beat.runs.iter().map(AssignmentKey::from))
-        .chain(beat.tables.iter().map(AssignmentKey::from))
-        .collect();
-    for key in listed {
-        match store.assignment(group, &key)? {
-            Some(assignment) if assignment.worker == worker => assigned.push((key, assignment.cursor)),
-            Some(assignment) if workers.reading(&assignment.worker, group, &key, clock) => {}
+    let runs: BTreeSet<&SourceKey> = beat.runs.iter().collect();
+    for key in runs {
+        match store.assignment(group, key)? {
+            Some(assignment) if assignment.worker == worker => assigned.push(Assignment {
+                key: key.clone(),
+                cursor: assignment.cursor,
+            }),
+            Some(assignment) if workers.reading(&assignment.worker, group, key, clock) => {}
             assignment => free.push((key, assignment.map(|h| h.worker))),
         }
     }
     // After every assignment this worker keeps, so the count it is compared by is what it already has.
     for (key, from) in free {
         let fewer = workers.heard.iter().any(|(other, w)| {
-            other != worker && workers.reading(other, group, &key, clock) && w.answered.len() < assigned.len()
+            other != worker && workers.reading(other, group, key, clock) && w.answered.len() < assigned.len()
         });
         if !fewer {
             // Held alone, so that the former worker's progress is not being recorded while the source moves. Otherwise
             // the new worker could get a cursor from before that progress.
             let _landing = landing.write();
-            let cursor = store.assign(group, &key, worker)?;
-            let kind = key.kind.as_str();
-            let moved = match key.kind {
-                AssignmentKind::Source => {
-                    "another worker took over this source and will resume reading from the last saved position"
-                }
-                AssignmentKind::Table => "another worker took over maintenance for this table",
-            };
+            let cursor = store.assign(group, key, worker)?;
             match &from {
                 Some(from) if from != worker => tracing::info!(
                     name: "assignment_moved", target: "heartbeats",
-                    kind,
-                    name = %key.name,
+                    source = %key.source,
                     %group,
                     %from,
                     to = %worker,
-                    "{moved}"
+                    "another worker took over this source and will resume reading from the last saved position"
                 ),
                 Some(_) => {}
                 None => tracing::info!(
                     name: "assignment_granted", target: "heartbeats",
-                    kind,
-                    name = %key.name,
+                    source = %key.source,
                     %group,
                     %worker,
-                    "a worker was assigned a source to read or a table to maintain"
+                    "a worker was assigned a source to read"
                 ),
             }
-            assigned.push((key, cursor));
+            assigned.push(Assignment {
+                key: key.clone(),
+                cursor,
+            });
         }
     }
     Ok(assigned)
@@ -498,11 +425,10 @@ mod tests {
             worker,
             group,
             runs,
-            tables: Vec::new(),
             progress,
             stopping: false,
         };
-        assignments.beat(s, beat, clock).unwrap().assignments
+        assignments.beat(s, beat, clock).unwrap()
     }
 
     /// Progress is forgotten only for a source no kept bundle reads and no live worker lists, and never while the
@@ -512,7 +438,7 @@ mod tests {
         let (assignments, s, t) = (Assignments::default(), store("forget-unread"), Instant::now());
         beat(&assignments, &s, "w1", "g", vec![key("listed")], Vec::new(), at(t, 0));
         for source in ["read", "unread"] {
-            s.assign("g", &AssignmentKey::from(&key(source)), "w9").unwrap();
+            s.assign("g", &key(source), "w9").unwrap();
         }
         let read = HashSet::from([("g".to_string(), key("read"))]);
         let young = Clock {
@@ -523,16 +449,16 @@ mod tests {
         assert!(assignments.forget_unread(&s, &read, young).unwrap().is_empty());
         let forgotten = assignments.forget_unread(&s, &read, at(t, 1)).unwrap();
         assert_eq!(
-            forgotten.iter().map(|(_, key)| key.name.as_str()).collect::<Vec<_>>(),
+            forgotten.iter().map(|(_, key)| key.source.as_str()).collect::<Vec<_>>(),
             ["unread"]
         );
-        assert_eq!(s.assignment("g", &AssignmentKey::from(&key("unread"))).unwrap(), None);
-        assert!(s.assignment("g", &AssignmentKey::from(&key("read"))).unwrap().is_some());
+        assert_eq!(s.assignment("g", &key("unread")).unwrap(), None);
+        assert!(s.assignment("g", &key("read")).unwrap().is_some());
 
         // Once w1 has been silent past the grace period, what only it listed is forgotten too.
         let late = assignments.forget_unread(&s, &read, at(t, 60)).unwrap();
         assert_eq!(
-            late.iter().map(|(_, key)| key.name.as_str()).collect::<Vec<_>>(),
+            late.iter().map(|(_, key)| key.source.as_str()).collect::<Vec<_>>(),
             ["listed"]
         );
     }
@@ -548,12 +474,7 @@ mod tests {
     fn progress_lands_beside_other_beats_and_never_during_a_forget() {
         let (s, assignments, t) = (store("landing"), Assignments::default(), Instant::now());
         beat(&assignments, &s, "w1", "g", vec![key("a")], Vec::new(), at(t, 0));
-        let kept = || {
-            s.assignment("g", &AssignmentKey::from(&key("a")))
-                .unwrap()
-                .unwrap()
-                .cursor
-        };
+        let kept = || s.assignment("g", &key("a")).unwrap().unwrap().cursor;
         let lands = |c: &str| {
             let deadline = Instant::now() + LANDS_WITHIN;
             while kept().as_deref() != Some(c) {
@@ -617,7 +538,7 @@ mod tests {
             let recording = assignments.landing.read();
             let taking = threads.spawn(|| beat(&assignments, &s, "w2", "g", vec![a.clone()], Vec::new(), at(t, 60)));
             std::thread::sleep(STAYS_UNLANDED_FOR);
-            let held = s.assignment("g", &AssignmentKey::from(&a)).unwrap().unwrap();
+            let held = s.assignment("g", &a).unwrap().unwrap();
             assert_eq!(
                 held.worker, "w1",
                 "the source moved while its progress was being recorded"
@@ -714,13 +635,7 @@ mod tests {
             at(t, 0),
         );
         assert_eq!(assigned(&answer), ["a", "b"]);
-        assert_eq!(
-            s.assignment("g", &AssignmentKey::from(&key("a")))
-                .unwrap()
-                .unwrap()
-                .worker,
-            "w1"
-        );
+        assert_eq!(s.assignment("g", &key("a")).unwrap().unwrap().worker, "w1");
         // Sticky: the next beat answers the same.
         let again = beat(
             &assignments,
@@ -898,11 +813,7 @@ mod tests {
         );
         assert!(answer.is_empty(), "only what it lists is answered");
         assert_eq!(
-            s.assignment("g", &AssignmentKey::from(&key("a")))
-                .unwrap()
-                .unwrap()
-                .cursor
-                .as_deref(),
+            s.assignment("g", &key("a")).unwrap().unwrap().cursor.as_deref(),
             Some("5")
         );
         let back = beat(&assignments, &s, "w1", "g", vec![key("a")], Vec::new(), at(t, 10));
@@ -931,15 +842,14 @@ mod tests {
             worker: "w1",
             group: "g",
             runs: vec![key("a"), key("c")],
-            tables: Vec::new(),
             progress: reported("a", cursor("9")),
             stopping: true,
         };
         assert!(
-            assignments.beat(&s, last, at(t, 2)).unwrap() == Answered::default(),
+            assignments.beat(&s, last, at(t, 2)).unwrap().is_empty(),
             "a stopping worker is assigned nothing"
         );
-        assert_eq!(s.assignment("g", &AssignmentKey::from(&key("c"))).unwrap(), None);
+        assert_eq!(s.assignment("g", &key("c")).unwrap(), None);
         let taken = beat(
             &assignments,
             &s,
@@ -953,43 +863,6 @@ mod tests {
         assert_eq!(taken[1].cursor.as_deref(), Some("9"));
     }
 
-    /// A table's assignment goes to one worker of the group, separately from a source's assignment of the same name
-    /// and place, and is answered as a table.
-    #[test]
-    fn a_table_is_assigned_to_one_worker_apart_from_a_source_of_its_name() {
-        let (s, assignments, t) = (store("tables"), Assignments::default(), Instant::now());
-        let table = TableKey {
-            destination: "a".to_string(),
-            place: "bucket/a".to_string(),
-        };
-        let beat = |worker, secs| {
-            let beat = Beat {
-                worker,
-                group: "g",
-                runs: vec![key("a")],
-                tables: vec![table.clone()],
-                progress: Vec::new(),
-                stopping: false,
-            };
-            assignments.beat(&s, beat, at(t, secs)).unwrap()
-        };
-        let first = beat("w1", 0);
-        assert_eq!(assigned(&first.assignments), ["a"]);
-        assert_eq!(first.tables, std::slice::from_ref(&table));
-        assert_eq!(beat("w2", 1), Answered::default());
-        assert_eq!(
-            s.assignment("g", &AssignmentKey::from(&table)).unwrap().unwrap().worker,
-            "w1"
-        );
-        assert_eq!(
-            s.assignment("g", &AssignmentKey::from(&key("a")))
-                .unwrap()
-                .unwrap()
-                .worker,
-            "w1"
-        );
-    }
-
     /// A beat the store cannot settle is an error, so the heartbeat fails and the worker sends its progress again.
     #[test]
     fn a_store_that_cannot_be_read_fails_the_beat() {
@@ -998,7 +871,6 @@ mod tests {
             worker: "w1",
             group: "g",
             runs: vec![key("a")],
-            tables: Vec::new(),
             progress: reported("a", cursor("1")),
             stopping: false,
         };
@@ -1078,13 +950,7 @@ mod tests {
             reported("a", late),
             at(t, 1),
         );
-        assert_eq!(
-            s.assignment("g", &AssignmentKey::from(&key("a")))
-                .unwrap()
-                .unwrap()
-                .cursor,
-            None
-        );
+        assert_eq!(s.assignment("g", &key("a")).unwrap().unwrap().cursor, None);
         assert!(s.ledger_page("g", &key("a"), None, 1).unwrap().is_empty());
 
         let answer = beat(
@@ -1098,11 +964,7 @@ mod tests {
         );
         assert_eq!(answer[0].cursor.as_deref(), Some("3"));
         assert_eq!(
-            s.assignment("g", &AssignmentKey::from(&key("a")))
-                .unwrap()
-                .unwrap()
-                .cursor
-                .as_deref(),
+            s.assignment("g", &key("a")).unwrap().unwrap().cursor.as_deref(),
             Some("3")
         );
     }
