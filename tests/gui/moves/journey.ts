@@ -2686,7 +2686,7 @@ const editSample: Move = {
         .getByRole('cell')
         .nth(1)
         .click();
-      const cell = editor.getByLabel(`${field}, record ${r.n}`);
+      const cell = editor.getByLabel(`${field}, record ${r.n}`, { exact: true });
       await cell.fill(text);
       await cell.press('Enter');
       const source = r.record.__source as Record<string, unknown> | undefined;
