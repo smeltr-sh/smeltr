@@ -9,14 +9,21 @@ use axum::http::header;
 use axum::response::{IntoResponse, Response};
 
 use crate::config_file::{self, LookupSourceDto, LookupTableDto};
-use crate::leader::api::config::{Addressed, ConfigQuery, Save, Touches, Writing};
-use crate::leader::api::route_list::{CONFLICT, INVALID, Methods, NOT_FOUND, Routes, Shaped, Shapes, Types, refusing};
+use crate::leader::api::config::{
+    Addressed, BAD_NAME_OR_COMMIT, BAD_WRITE, BRANCH_MOVED, ConfigQuery, NO_GROUP, NOT_IN_HISTORY, Save, Touches,
+    Writing,
+};
+use crate::leader::api::route_list::{Methods, Routes, Shaped, Shapes, Types, refusing};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::store::Actor;
 use crate::leader::{AppState, blocking, git, streamed};
 use crate::lookup::mmdb::{MmdbTable, Survey};
 use crate::plan::config::LookupFile;
 use crate::startup_config::leader_data_dir;
+
+const NO_LOOKUP_FILE: &str = "The area has no file at this `path`. Look up the path in `config.lookupTables` in `GET \
+                              /api/areas/{area}`.";
+const NOT_IN_LOOKUPS: &str = "`path` is not the path of a lookup file. It must start with `lookups/`.";
 
 pub(crate) fn routes() -> Routes<AppState> {
     Routes::new()
@@ -31,7 +38,12 @@ pub(crate) fn routes() -> Routes<AppState> {
                  does not use commas. Uploading does not create a table. To use the file, set a \
                  table's `path` to the `path` in the answer, and send the tables to `PUT \
                  /api/areas/{area}/lookups`.",
-                    refusing!(upload_lookup, 404 => NOT_FOUND, 409 => CONFLICT, 422 => INVALID),
+                    refusing! { upload_lookup,
+                        404 => NO_GROUP,
+                        409 => BRANCH_MOVED,
+                        422 => BAD_WRITE,
+                        422 => "The leader cannot read the file as CSV. Read `errors`, and check `delimiter`.",
+                    },
                 )
                 .up_to(crate::lookup::store::MAX_FILE_BYTES as usize),
         )
@@ -45,7 +57,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  a `csv` table, send the entire file text in `contents`. For a new `csv` \
                  table, also set `path` to an empty string. To use a file you uploaded, set \
                  `path` to the path that `POST /api/areas/{area}/lookups/upload` returns.",
-                refusing!(put_lookup_tables, 404 => NOT_FOUND, 409 => CONFLICT),
+                refusing!(put_lookup_tables, 404 => NO_GROUP, 409 => BRANCH_MOVED),
             ),
         )
         .route(
@@ -54,7 +66,14 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "Read a CSV lookup file's text",
                 "Leave out `branch` to read main. Set `at` to read a specific commit. `path` is \
                  the path that the lookup table has, such as `lookups/sites.csv`.",
-                refusing!(get_lookup_file, 404 => NOT_FOUND, 422 => INVALID),
+                refusing! { get_lookup_file,
+                    404 => NO_LOOKUP_FILE,
+                    404 => NOT_IN_HISTORY,
+                    422 => BAD_NAME_OR_COMMIT,
+                    422 => NOT_IN_LOOKUPS,
+                    422 => "The file is not UTF-8 text. Read a MaxMind database with `GET \
+                        /api/areas/{area}/lookups/mmdb`.",
+                },
             ),
         )
         .route(
@@ -65,7 +84,14 @@ pub(crate) fn routes() -> Routes<AppState> {
                  the path that the lookup table has, such as `lookups/sites.csv`. Set \
                  `delimiter` if the CSV does not use commas. A lookup step can read each column \
                  that `columns` names.",
-                refusing!(get_lookup_columns, 404 => NOT_FOUND, 422 => INVALID),
+                refusing! { get_lookup_columns,
+                    404 => NO_LOOKUP_FILE,
+                    404 => NOT_IN_HISTORY,
+                    422 => BAD_NAME_OR_COMMIT,
+                    422 => NOT_IN_LOOKUPS,
+                    422 => "The leader cannot read the file as `type` says. Read `errors`, and check `type` and \
+                        `delimiter`.",
+                },
             ),
         )
         .route(
@@ -77,7 +103,15 @@ pub(crate) fn routes() -> Routes<AppState> {
                  look up an address. `record` is then what the database has for it, or null if \
                  it has nothing. `networks` is how many networks the database has. `buildEpoch` \
                  is when it was built, in seconds since the Unix epoch.",
-                refusing!(get_lookup_mmdb, 404 => NOT_FOUND, 422 => INVALID),
+                refusing! { get_lookup_mmdb,
+                    404 => NO_LOOKUP_FILE,
+                    404 => NOT_IN_HISTORY,
+                    422 => BAD_NAME_OR_COMMIT,
+                    422 => NOT_IN_LOOKUPS,
+                    422 => "The file is not a MaxMind database. Read a CSV file with `GET \
+                        /api/areas/{area}/lookups/file`.",
+                    422 => "`ip` is not an IP address.",
+                },
             ),
         )
 }

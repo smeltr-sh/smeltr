@@ -107,6 +107,10 @@
             "prs": [2022]
           },
           {
+            "text": "Scripts that restart or shut down a worker through the API: handle a 404. The leader now sends it for a worker ID that does not exist. Before, it sent 409, the same as for a worker that is not online.",
+            "prs": [2072]
+          },
+          {
             "text": "Scripts that read `GET /api/map/measurements`: a source's `holder` is now `assignedWorker`, and `holderHeardMillis` is now `assignedWorkerHeardMillis`. Read the new keys instead.",
             "prs": [1648]
           },
@@ -169,6 +173,10 @@
           {
             "text": "Kafka and Azure Event Hubs sources and destinations that connect over TLS: before you upgrade, check that each broker accepts TLS 1.2 or 1.3 with an AES-GCM cipher suite. With TLS 1.2, the suite must use ECDHE. The broker must also accept the P-256, P-384 or X25519MLKEM768 group, and sign its handshake with SHA-256 or stronger, or with Ed25519. After the upgrade, Smeltr offers a broker nothing else. To keep connecting to a broker that needs something else, name what it accepts in the Kafka connector's `ssl.cipher.suites`, `ssl.curves.list` and `ssl.sigalgs.list` properties. Azure Event Hubs connectors do not have these properties.",
             "prs": [2070]
+          },
+          {
+            "text": "Sources that read files, such as Amazon S3 and Azure Blob sources: in the first week after the upgrade, check for directories that stop sending files. Smeltr learns these sources' directories again under their new names. Until it has, no issue says that one directory is below normal. Issues about a whole source, and about senders named by other fields, are still raised.",
+            "prs": [2089]
           }
         ]
       },
@@ -500,6 +508,10 @@
           {
             "text": "Anyone who can reach your leader can now read its docs without signing in. To read them from a script or an AI tool, call `GET /api/docs` and `GET /api/docs/page` on your leader. Before, both needed a signed-in account or an API key.",
             "prs": [1772]
+          },
+          {
+            "text": "Scripts can now read main's whole history with `GET /api/main/history`. For older commits, send `nextBefore` from the answer as `before`. Before, a script could read only the newest 500 commits.",
+            "prs": [2096]
           }
         ]
       },
@@ -579,6 +591,10 @@
           {
             "text": "A load balancer's health check or a Kubernetes readiness probe can now use `GET /api/health` on the leader. It answers 200 with the leader's version, or 503 when the leader cannot read its database. It needs no API key.",
             "prs": [1773]
+          },
+          {
+            "text": "The list of enrollment codes no longer grows forever. A code that can no longer be used leaves the list once every worker it brought in is removed or forgotten.",
+            "prs": [2099]
           }
         ]
       }
@@ -683,6 +699,10 @@
           {
             "text": "When you remove or change a PostgreSQL or MySQL source while its query runs, the worker now asks the database to cancel the query. Before, the database could keep running it for up to 5 minutes.",
             "prs": [1770]
+          },
+          {
+            "text": "Check the routes that Add route made for sources that read files, such as Amazon S3 and Azure Blob sources. CloudTrail and VPC flow logs in one bucket were both listed as `AWSLogs/`, so such a route took both. The Map now names a stream by all of its directories, with `*` for each one that has a digit in its name, such as `AWSLogs/*/CloudTrail/`. For up to an hour after the upgrade, the Map can still list the old name too. Do not add a route from it.",
+            "prs": [2089]
           }
         ]
       },
@@ -740,6 +760,10 @@
           {
             "text": "When you deploy a configuration with errors, the confirmation now names each source and destination that will not run, and each worker group that will keep its old configuration.",
             "prs": [1799]
+          },
+          {
+            "text": "If the leader cannot run a change's tests, the bar at the bottom of the change's page now says \"Tests could not be run\" and links to the error. Before, it said \"No tests\".",
+            "prs": [2093]
           },
           {
             "text": "A script that configures single sign-on with `PUT /api/settings/oidc` can now omit `groupsClaim` to keep the stored value. To go back to `groups`, send an empty `groupsClaim`. Before, omitting it reset the groups claim to `groups`.",

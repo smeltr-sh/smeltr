@@ -14,13 +14,23 @@ use axum::http::StatusCode;
 
 use crate::config_file;
 use crate::leader::access::{Access, Level};
-use crate::leader::api::route_list::{CONFLICT, INVALID, Methods, NOT_FOUND, Routes, refusing};
+use crate::leader::api::route_list::{Methods, Routes, refusing};
 use crate::leader::git::Diff;
 use crate::leader::store::Actor;
 use crate::leader::{AppState, accounts, blocking, git, tree};
 use crate::startup_config::leader_data_dir;
 
 use crate::leader::envelope::{Envelope, Refusal};
+
+pub(crate) const NO_BRANCH: &str =
+    "There is no branch with this name that you can view. Look it up in `GET /api/branches`.";
+pub(crate) const NOT_A_BRANCH_NAME: &str = "This is not a valid branch name. Look up the name in `GET /api/branches`.";
+const NOT_OPEN: &str = "The branch is not open for review. Open it with `POST /api/branches/{name}/open`.";
+const NEVER_OPENED: &str = "The branch was never opened for review. Open it with `POST /api/branches/{name}/open`.";
+const CHANGE_MOVED: &str = "Another request updated this change at the same time. Read `GET \
+                            /api/branches/{name}/timeline` before you retry.";
+const HAS_PROBLEMS: &str = "The configuration has problems, and `problems` lists them. To deploy it anyway, send \
+                            `confirm` as true.";
 
 pub(crate) fn routes() -> Routes<AppState> {
     Routes::new()
@@ -35,9 +45,12 @@ pub(crate) fn routes() -> Routes<AppState> {
                 )
                 .post(
                     "Create a work branch from main",
-                    "Send the returned `head` as the base commit of your first save. A name that is already \
-                     taken is refused with 409.",
-                    refusing!(create_branch, 409 => CONFLICT),
+                    "Send the returned `head` as the base commit of your first save.",
+                    refusing! { create_branch,
+                        409 => "A branch already has this name. Use another name.",
+                        409 => "This name clashes with another branch's name, as `fix` does with `fix/parser`. Use \
+                            another name.",
+                    },
                 ),
         )
         .route(
@@ -49,15 +62,19 @@ pub(crate) fn routes() -> Routes<AppState> {
                      stays as it is. To remove the description, send an empty `description`. \
                      When the change deploys, its commit on main has the change's title and \
                      description.",
-                    refusing!(retitle_change, 404 => NOT_FOUND, 409 => CONFLICT),
+                    refusing!(retitle_change, 404 => NO_BRANCH, 409 => NOT_OPEN, 409 => CHANGE_MOVED),
                 )
                 .delete(
                     "Delete a branch and discard its changes",
                     "You cannot undo this. To end the review and keep the changes, send \
                      `POST /api/branches/{name}/close` instead. If the leader follows a Git remote, \
                      the branch is deleted there too, unless the remote's branch has commits that \
-                     the leader did not push. Main cannot be deleted.",
-                    refusing!(delete_branch, 404 => NOT_FOUND, 409 => CONFLICT, 422 => INVALID),
+                     the leader did not push.",
+                    refusing! { delete_branch,
+                        404 => NO_BRANCH,
+                        422 => "Main cannot be deleted.",
+                        422 => NOT_A_BRANCH_NAME,
+                    },
                 ),
         )
         .route(
@@ -67,7 +84,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "The branch is compared with the commit it left main at, so what has landed on \
                  main since then is not shown. Set `path` to read one file. In `files`, a \
                  `status` of `A` means added, `M` means modified and `D` means deleted.",
-                refusing!(branch_diff, 404 => NOT_FOUND, 422 => INVALID),
+                refusing!(branch_diff, 404 => NO_BRANCH, 422 => NOT_A_BRANCH_NAME),
             ),
         )
         .route(
@@ -78,7 +95,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  is the ID of the step where the problem is. If `breaks` is false, the pipeline \
                  only lacks fields that the schema recommends, and `recommended` lists them. If \
                  a worker group's configuration does not load, none of its problems are listed.",
-                refusing!(schema_findings, 404 => NOT_FOUND, 422 => INVALID),
+                refusing!(schema_findings, 404 => NO_BRANCH, 422 => NOT_A_BRANCH_NAME),
             ),
         )
         .route(
@@ -95,7 +112,13 @@ pub(crate) fn routes() -> Routes<AppState> {
                  `conflicts`. In `picks`, add one entry for each item in `conflicts.conflicts`, \
                  with its `path`, and its `id` if it has one. Set `side` to `main` to keep \
                  main's version, or to `work` to keep the branch's.",
-                refusing!(bring_current, 404 => NOT_FOUND, 409 => CONFLICT),
+                refusing! { bring_current,
+                    404 => NO_BRANCH,
+                    409 => "Main and the branch changed the same thing in different ways. Send the request again with \
+                        `choices`. In its `picks`, set a `side` for each item in `conflicts.conflicts`.",
+                    409 => "The branch or main moved, or `picks` names something that is not a conflict. Send `{}` \
+                        again. If the answer has `conflicts`, choose a side for each.",
+                },
             ),
         )
         .route(
@@ -104,9 +127,14 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "Open a branch for review",
                 "A branch must be open for review before it can deploy. Opening it does not \
                  deploy it. When the change deploys, its commit on main has this title and \
-                 description. If the branch has no saves, or is already open, the request is \
-                 refused with 409. A closed change can be opened again.",
-                refusing!(open_change, 404 => NOT_FOUND, 409 => CONFLICT),
+                 description. A closed change can be opened again.",
+                refusing! { open_change,
+                    404 => NO_BRANCH,
+                    409 => "The branch has no changes yet. Save some work on it first.",
+                    409 => "The branch is already open for review. Change its title or description with `PATCH \
+                        /api/branches/{name}`.",
+                    409 => CHANGE_MOVED,
+                },
             ),
         )
         .route(
@@ -114,9 +142,12 @@ pub(crate) fn routes() -> Routes<AppState> {
             Methods::new().post(
                 "Close a change without deploying it",
                 "The branch keeps its changes. To open the change again, send \
-                 `POST /api/branches/{name}/open`. If the change is not open, the request is \
-                 refused with 409.",
-                refusing!(close_change, 404 => NOT_FOUND, 409 => CONFLICT),
+                 `POST /api/branches/{name}/open`.",
+                refusing! { close_change,
+                    404 => NO_BRANCH,
+                    409 => "The branch is not open for review, so there is nothing to close.",
+                    409 => CHANGE_MOVED,
+                },
             ),
         )
         .route(
@@ -129,27 +160,28 @@ pub(crate) fn routes() -> Routes<AppState> {
                  of the comment that started the thread. In a reply, `replyTo` is that ID. If \
                  `outdated` is true, the file that the thread is about has changed since the \
                  thread started.",
-                refusing! { change_timeline,
-                    404 => NOT_FOUND,
-                    409 => "The branch was never opened for review. Open it with `POST /api/branches/{name}/open`.",
-                    422 => INVALID,
-                },
+                refusing!(change_timeline, 404 => NO_BRANCH, 409 => NEVER_OPENED, 422 => NOT_A_BRANCH_NAME),
             ),
         )
         .route(
             "/api/branches/{name}/comments",
             Methods::new().post(
                 "Comment on a change",
-                "The branch must have been opened for review. A closed change can still take \
-                 comments. To comment on one part of the change, set `anchor`. In an anchor of \
-                 the kind `object`, `section` is `sources`, `destinations`, `routes`, \
+                "A closed change can still take comments. To comment on one part of the change, set \
+                 `anchor`. In an anchor of the kind `object`, `section` is `sources`, `destinations`, `routes`, \
                  `lookupTables`, `grokPatterns`, `schemas` or `pipelines`, and `step` is the ID \
                  of a pipeline's step. In one of the kind `line`, `path` is a file from \
                  `GET /api/branches/{name}/diff`, and `line` is counted from 1. To reply, leave \
                  out `anchor` and set `replyTo` to the ID of the comment that started the \
                  thread. Read the ID of the new comment from \
                  `GET /api/branches/{name}/timeline`.",
-                refusing!(comment_on_change, 404 => NOT_FOUND, 409 => CONFLICT),
+                refusing! { comment_on_change,
+                    404 => NO_BRANCH,
+                    404 => "There is no comment with the ID in `replyTo`. Look it up in `GET \
+                        /api/branches/{name}/timeline`.",
+                    409 => NEVER_OPENED,
+                    409 => CHANGE_MOVED,
+                },
             ),
         )
         .route(
@@ -158,9 +190,15 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "Resolve or reopen a comment thread",
                 "`{id}` is the ID of the comment that started the thread. Read it from \
                  `GET /api/branches/{name}/timeline`. Send `resolved` as true to resolve the \
-                 thread, or as false to reopen it. If the thread is already in that state, the \
-                 request is refused with 409.",
-                refusing!(resolve_thread, 404 => NOT_FOUND, 409 => CONFLICT),
+                 thread, or as false to reopen it.",
+                refusing! { resolve_thread,
+                    404 => NO_BRANCH,
+                    404 => "There is no comment with this ID. Look it up in `GET /api/branches/{name}/timeline`.",
+                    409 => "The thread is already in the state that `resolved` asks for. There is nothing to do.",
+                    409 => CHANGE_MOVED,
+                    422 => "`{id}` is not the ID of a comment that started a thread. If `{id}` is a reply, send \
+                        that comment's `replyTo` instead.",
+                },
             ),
         )
         .route(
@@ -170,7 +208,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "This does not deploy the change. A change can deploy without an approval, and \
                  even after someone requests changes. The change must be open for review. If \
                  you set `verdict` to `request-changes`, say in `body` what to change.",
-                refusing!(review_change, 404 => NOT_FOUND, 409 => CONFLICT),
+                refusing!(review_change, 404 => NO_BRANCH, 409 => NOT_OPEN, 409 => CHANGE_MOVED),
             ),
         )
         .route(
@@ -185,10 +223,22 @@ pub(crate) fn routes() -> Routes<AppState> {
                  group, and `effect` says what its workers will do if you deploy. To deploy \
                  anyway, send `confirm` as true.\n\n\
                  After a rollback, the change goes onto main, but the workers do not run it \
-                 until you deploy main's newest commit with `POST /api/main/deploy`. If the \
-                 leader follows a Git remote and `approvePushes` in `GET /api/branches` is \
-                 false, the request is refused. Merge the change on the remote instead.",
-                refusing!(deploy_change, 404 => NOT_FOUND, 409 => CONFLICT),
+                 until you deploy main's newest commit with `POST /api/main/deploy`.",
+                refusing! { deploy_change,
+                    404 => NO_BRANCH,
+                    409 => HAS_PROBLEMS,
+                    409 => NOT_OPEN,
+                    409 => "The branch is behind main. Merge main into it with `POST \
+                        /api/branches/{name}/bring-current`.",
+                    409 => "The branch does not change anything on main, so there is nothing to deploy.",
+                    409 => "The branch moved while the leader handled the request. Read `GET /api/branches` again \
+                        before you retry.",
+                    409 => "The leader follows a Git remote, and `approvePushes` in `GET /api/branches` is false. \
+                        Merge the change on the remote instead.",
+                    409 => "Main on the Git remote is not at the leader's commit. Send `POST \
+                        /api/settings/git-remote/sync`, and then merge main into the branch with `POST \
+                        /api/branches/{name}/bring-current`.",
+                },
             ),
         )
         .route(
@@ -198,9 +248,14 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "The newest commit is first. `deployed` is the commit that the workers run. \
                  `held` is present only if `deployed` is not main's newest commit. `held.head` \
                  is then the newest commit, and `held.behind` is how many commits the workers \
-                 do not run yet. `limit` is 50 by default and 500 at most. Commits that change \
-                 an area you cannot view are left out.",
-                history,
+                 do not run yet. `limit` is 50 by default and 500 at most. For older commits, \
+                 send `nextBefore` as `before`. Stop when the answer has no `nextBefore`. Commits \
+                 that change an area you cannot view are left out.",
+                refusing!(
+                    history,
+                    404 => "`before` does not name a page of main's history. Send `nextBefore` from the last \
+                            answer, or leave `before` out to start again.",
+                ),
             ),
         )
         .route(
@@ -213,7 +268,10 @@ pub(crate) fn routes() -> Routes<AppState> {
                  the commit to return to as `to`. Set `path` to get the `diff` of one file. \
                  `files` still lists every file that differs. In `files`, a `status` of `A` \
                  means added, `M` means modified and `D` means deleted.",
-                refusing!(commit_diff, 404 => NOT_FOUND, 422 => INVALID),
+                refusing! { commit_diff,
+                    404 => "The leader has no commit with the ID in `from` or `to`. Look it up in `GET \
+                        /api/main/history` or `GET /api/branches`.",
+                },
             ),
         )
         .route(
@@ -225,13 +283,17 @@ pub(crate) fn routes() -> Routes<AppState> {
                  commit ID from `GET /api/main/history` in `commit`. An older commit is a \
                  rollback. The workers stay on it, even when a change deploys, until you deploy \
                  main's newest commit. To end a rollback, send the `held.head` that \
-                 `GET /api/main/history` answers. If the commit is already deployed, the \
-                 request is refused with 409.\n\n\
+                 `GET /api/main/history` answers.\n\n\
                  If the configuration at that commit has problems, the answer is 409 with \
                  `problems`, and nothing is deployed. In `problems`, `why` says what is wrong \
                  in a worker group, and `effect` says what its workers will do if you deploy. \
                  To deploy anyway, send `confirm` as true.",
-                refusing!(deploy_commit, 404 => NOT_FOUND, 409 => CONFLICT),
+                refusing! { deploy_commit,
+                    404 => "The leader has no commit with this ID. Look it up in `GET /api/main/history`.",
+                    409 => HAS_PROBLEMS,
+                    409 => "The commit is already deployed. There is nothing to do.",
+                    409 => "The commit is not on main. Send one from `GET /api/main/history`.",
+                },
             ),
         )
 }
@@ -1174,33 +1236,13 @@ fn brought_current(
 #[serde(deny_unknown_fields)]
 pub struct HistoryQuery {
     /// How many commits to answer with, of those the caller sees. Fifty unless asked otherwise.
-    limit: Option<u32>,
+    limit: Option<usize>,
+    /// The `nextBefore` of the last answer, to read the commits older than it. Leave it out to start at the newest.
+    before: Option<String>,
 }
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct CommitOut {
-    commit: String,
-    /// A deployed change's title, which is what the merge carried onto `main`.
-    subject: String,
-    body: String,
-    /// Unix seconds.
-    time: i64,
-    files: Vec<String>,
-    /// Who wrote it, as they were called then.
-    author: String,
-    /// The account behind that name, where the leader wrote the commit itself.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    author_id: Option<String>,
-    /// Who deployed it. Present on a deploy commit, absent everywhere else; equal to the author when somebody
-    /// deployed their own change.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    deployer: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    deployer_id: Option<String>,
-}
-
-#[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct History {
     /// What the fleet is running.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1208,7 +1250,10 @@ pub struct History {
     /// Present while a rollback holds the fleet behind `main`'s head.
     #[serde(skip_serializing_if = "Option::is_none")]
     held: Option<HeldOut>,
-    commits: Vec<CommitOut>,
+    commits: Vec<git::CommitSummary>,
+    /// The cursor for older commits, present only when the caller can see commits older than these.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_before: Option<String>,
 }
 
 /// A hold, as History shows it beside the commit the fleet is held at.
@@ -1236,7 +1281,7 @@ async fn history(
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
     let answered = blocking(move || {
         let repo = repo()?;
-        let commits = seen_history(&repo, &access, limit)?;
+        let (commits, next_before) = seen_history(&repo, &access, q.before.as_deref(), limit)?;
         let held = git::hold(&repo)?.map(|h| HeldOut {
             head: h.head,
             behind: h.behind,
@@ -1248,31 +1293,45 @@ async fn history(
         Ok::<_, Refusal>(History {
             deployed: git::deployed(&repo),
             held,
-            commits: commits
-                .into_iter()
-                .map(|c| CommitOut {
-                    commit: c.commit,
-                    subject: c.subject,
-                    body: c.body,
-                    time: c.time,
-                    files: c.files,
-                    author: c.author,
-                    author_id: c.author_id,
-                    deployer: c.deployer,
-                    deployer_id: c.deployer_id,
-                })
-                .collect(),
+            commits,
+            next_before,
         })
     })
     .await;
     answered.map(Envelope::ok)
 }
 
-/// The newest `limit` commits on `main` that `access` sees all of, however far back they are.
-fn seen_history(repo: &Path, access: &Access, limit: u32) -> Result<Vec<git::CommitSummary>, git::GitError> {
-    git::log_where(repo, git::MAIN_BRANCH, limit, |files| {
+/// The newest `limit` commits on `main` that `access` sees all of, however far back they are, and the cursor for the
+/// ones after them. `cursor` is the one the page before answered.
+///
+/// A cursor names the head its first page was read from and the last commit answered. Every page then walks the same
+/// history in the same order, so a merge that lands on `main` between two pages moves no commit past the cursor,
+/// whatever the commits' times say.
+fn seen_history(
+    repo: &Path,
+    access: &Access,
+    cursor: Option<&str>,
+    limit: usize,
+) -> Result<(Vec<git::CommitSummary>, Option<String>), git::GitError> {
+    let main = git::main_head(repo).unwrap_or_default();
+    let (head, last) = match cursor.map(|cursor| cursor.split_once('-')) {
+        None => (main.as_str(), None),
+        Some(Some((head, last))) if git::reachable_from(repo, head, git::MAIN_BRANCH).unwrap_or(false) => {
+            (head, Some(last))
+        }
+        Some(_) => {
+            return Err(git::no_such_page());
+        }
+    };
+    // One past the page, which is how a page cut short is told from the last one.
+    let mut commits = git::log_where(repo, head, last, limit + 1, |files| {
         sees_all(access, files.iter().map(String::as_str))
-    })
+    })?;
+    let more = commits.len() > limit;
+    commits.truncate(limit);
+    let last = commits.last().filter(|_| more);
+    let next = last.map(|last| format!("{head}-{}", last.commit));
+    Ok((commits, next))
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -2011,14 +2070,138 @@ mod tests {
         let repo = repo_at(&data).unwrap();
         let west = holding(&[("west", Level::Viewer)]);
         let subjects = |limit| -> Vec<String> {
-            seen_history(&repo, &west, limit)
+            seen_history(&repo, &west, None, limit)
                 .unwrap()
+                .0
                 .into_iter()
                 .map(|c| c.subject)
                 .collect()
         };
         assert_eq!(subjects(2), ["west two", "west one"]);
         assert_eq!(subjects(1), ["west two"]);
+    }
+
+    /// The commits of every page of `limit` that `access` reads from `cursor` on, and how many each page had.
+    fn read_on(repo: &Path, access: &Access, mut cursor: Option<String>, limit: usize) -> (Vec<String>, Vec<usize>) {
+        let (mut read, mut pages) = (Vec::new(), Vec::new());
+        loop {
+            let (commits, next) = seen_history(repo, access, cursor.as_deref(), limit).unwrap();
+            pages.push(commits.len());
+            read.extend(commits.into_iter().map(|c| c.commit));
+            match next {
+                Some(_) => cursor = next,
+                None => return (read, pages),
+            }
+        }
+    }
+
+    /// Following the cursor reads each commit the caller sees once, down to the first, and the last page has none.
+    #[test]
+    fn history_pages_to_the_first_commit() {
+        let data = temp_dir("history-pages");
+        seed_main(&data, &["west", "east"]);
+        let mut west_saves = Vec::new();
+        for n in 0..4 {
+            let body = format!("[{n}]");
+            let file = |area: &str| format!("groups/{area}/routes.json");
+            west_saves.insert(
+                0,
+                save(&data, git::MAIN_BRANCH, &[(&file("west"), body.as_bytes())], "west"),
+            );
+            save(&data, git::MAIN_BRANCH, &[(&file("east"), body.as_bytes())], "east");
+        }
+        let repo = repo_at(&data).unwrap();
+        let whole: Vec<String> = (git::log(&repo, git::MAIN_BRANCH, 100).unwrap().into_iter())
+            .map(|c| c.commit)
+            .collect();
+        for limit in 1..=whole.len() + 1 {
+            let (read, pages) = read_on(&repo, &Access::Administrator, None, limit);
+            assert_eq!(read, whole, "pages of {limit}");
+            assert_eq!(pages.len(), whole.len().div_ceil(limit), "no page is empty: {pages:?}");
+        }
+        let west = holding(&[("west", Level::Viewer)]);
+        let (read, pages) = read_on(&repo, &west, None, 2);
+        assert_eq!(read[..4], west_saves, "the cursor passes what the caller does not see");
+        assert!(pages.iter().all(|&held| held > 0), "{pages:?}");
+    }
+
+    /// A merge that lands on `main` between two pages, of commits as old as those already read or older than their
+    /// parents, neither hides a commit from the next page nor repeats one.
+    #[test]
+    fn a_merge_between_two_pages_moves_no_commit_past_the_cursor() {
+        let data = temp_dir("history-merge");
+        seed_main(&data, &["west"]);
+        let repo = repo_at(&data).unwrap();
+        let git = |time: i64, args: &[&str]| {
+            let date = format!("@{time} +0000");
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=host", "-c", "user.email=host@example.com"])
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_AUTHOR_DATE", &date)
+                .env("GIT_COMMITTER_DATE", &date)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        let commit = |time, message, parents: &[&str]| {
+            let mut args = vec!["commit-tree", "main^{tree}", "-m", message];
+            args.extend(parents.iter().flat_map(|parent| ["-p", parent]));
+            git(time, &args)
+        };
+        // The second and third share a time, and the fourth is older than its parent.
+        let mut line = vec![commit(5_000, "line", &[])];
+        for time in [6_000, 6_000, 1_000, 7_000, 7_000] {
+            let parent = line.last().unwrap().clone();
+            line.push(commit(time, "line", &[&parent]));
+        }
+        let newest_first: Vec<String> = line.iter().rev().cloned().collect();
+        for fork in 0..line.len() {
+            for read in 1..line.len() {
+                git(0, &["update-ref", "refs/heads/main", line.last().unwrap()]);
+                let (first, next) = seen_history(&repo, &Access::Administrator, None, read).unwrap();
+                let side = commit(7_000, "side", &[&line[fork]]);
+                // The side first, as a pull merges `main` into the branch it is on.
+                let merge = commit(8_000, "merge", &[&side, line.last().unwrap()]);
+                git(0, &["update-ref", "refs/heads/main", &merge]);
+                let mut all: Vec<String> = first.into_iter().map(|c| c.commit).collect();
+                all.extend(read_on(&repo, &Access::Administrator, next, 2).0);
+                assert_eq!(
+                    all, newest_first,
+                    "a side from commit {fork}, landing after {read} were read"
+                );
+            }
+        }
+    }
+
+    /// A cursor that names no page of `main`'s history is refused, so a reader never takes it for the end.
+    #[test]
+    fn a_cursor_off_mains_history_is_refused() {
+        let data = temp_dir("history-cursor");
+        seed_main(&data, &["west"]);
+        let repo = repo_at(&data).unwrap();
+        let main = git::main_head(&repo).unwrap();
+        let work = save(&data, "work", &[("groups/west/routes.json", b"[]")], "edit");
+        for cursor in [
+            "",
+            &main,
+            &format!("{main}-"),
+            &format!("{main}-{work}"),
+            &format!("{work}-{main}"),
+            &format!("0123456-{main}"),
+            // A revision git would resolve, which could say what is in a commit the caller does not see.
+            &format!("main-{main}"),
+            &format!(":/edit-{main}"),
+            &format!(":/nothing says this-{main}"),
+        ] {
+            let refused = seen_history(&repo, &Access::Administrator, Some(cursor), 5).unwrap_err();
+            assert_eq!(Refusal::from(refused), git::no_such_page().into(), "{cursor:?}");
+        }
     }
 
     /// A deploy squashes the tip it judged: a save landing after the judgment refuses the deploy rather than

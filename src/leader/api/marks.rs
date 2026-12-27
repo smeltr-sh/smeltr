@@ -3,7 +3,7 @@
 use crate::core::time::now_millis;
 use crate::heartbeat::SenderFields;
 use crate::leader::AppState;
-use crate::leader::api::route_list::{Methods, NOT_FOUND, Routes, refusing};
+use crate::leader::api::route_list::{Methods, Routes, refusing};
 use crate::leader::envelope::{Empty, Envelope, Refusal};
 use crate::leader::marks::{ADDED_FIELDS, LISTED_FIELDS, Marking, Marks, Reset, SourceFields, Was};
 use crate::leader::senders::Sender;
@@ -12,6 +12,9 @@ use crate::leader::throughput::{self, Preset, Subject};
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use serde::Deserialize;
+
+const NOT_DEPLOYED: &str =
+    "The source is not deployed in this worker group. Check the area and the ID, or deploy the source first.";
 
 pub(crate) fn routes() -> Routes<AppState> {
     Routes::new()
@@ -50,9 +53,12 @@ pub(crate) fn routes() -> Routes<AppState> {
                  warning's `fromMillis` from `GET /api/areas/{area}/sources/{id}/past`. \
                  The source's normal range is learned from the time of a warning marked \
                  `normal`, and not from the time of one marked `outage`. Either mark \
-                 makes the warning informational and replaces an earlier mark. If no \
-                 warning of the past year began at that time, the answer is 404.",
-                refusing!(mark, 404 => NOT_FOUND),
+                 makes the warning informational and replaces an earlier mark.",
+                refusing! { mark,
+                    404 => NOT_DEPLOYED,
+                    404 => "No warning of the past year began at `sinceMillis`. Look it up in `GET \
+                        /api/areas/{area}/sources/{id}/past`.",
+                },
             ),
         )
         .route(
@@ -66,7 +72,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  sets how many in a row must be below normal before a warning comes: 1 \
                  at `fast`, 3 at `sensitive`, 4 at `balanced` and 6 at `quiet`. A \
                  faster preset also warns on more dips. `off` never warns.",
-                refusing!(put_preset, 404 => NOT_FOUND),
+                refusing!(put_preset, 404 => NOT_DEPLOYED),
             ),
         )
         .route(
@@ -76,7 +82,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                 "The area is the source's worker group. You cannot undo a reset. Do it \
                  only after a lasting change in how much the source reads. The source \
                  gives no below-normal warnings for the next 7 days.",
-                refusing!(reset_history, 404 => NOT_FOUND),
+                refusing!(reset_history, 404 => NOT_DEPLOYED),
             ),
         )
         .route(
@@ -89,7 +95,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                  To stop watching new fields, send `locked` with the fields to keep \
                  watching. To watch new fields, leave `locked` out. Workers follow the \
                  change from their next heartbeat.",
-                refusing!(put_sender_fields, 404 => NOT_FOUND),
+                refusing!(put_sender_fields, 404 => NOT_DEPLOYED),
             ),
         )
         .route(
@@ -125,7 +131,11 @@ pub(crate) fn routes() -> Routes<AppState> {
                  from the time of one marked `outage`. The source's warning about \
                  senders below normal becomes informational once every sender still \
                  below normal is marked.",
-                refusing!(mark_sender, 404 => NOT_FOUND),
+                refusing! { mark_sender,
+                    404 => NOT_DEPLOYED,
+                    404 => "No warning of this sender in the past year began at `sinceMillis`. Look it up in `GET \
+                        /api/areas/{area}/sources/{id}/senders/past`.",
+                },
             ),
         )
 }
