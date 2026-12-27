@@ -115,11 +115,8 @@ impl FileFormat for CsvFormat {
         lines::encoder(self.compression, &self.parts.schema(partition.part).header)
     }
 
-    fn codec_bytes(&self) -> super::files::CodecBytes {
-        super::files::CodecBytes {
-            file: super::files::stream_codec_bytes(self.compression),
-            encoder: 0,
-        }
+    fn codec_bytes(&self) -> usize {
+        super::files::stream_codec_bytes(self.compression)
     }
 }
 

@@ -394,11 +394,17 @@ An admin sets the weights in a worker's startup settings.
 ### What pacing does not cover
 
 A file destination is not paced: it commits its files before what it holds
-fills its share. When its codecs' state and bloom filters need more than its
-account charges for open files, they hold memory no account charges, and an
-open file uploads what it has encoded so far, or closes early, to make room.
-So many partitions behind a codec with a large state, or with several bloom
-filters, are written as more, smaller files.
+fills its share. Its open files may use half of that share. They are counted at
+all the memory they use: rows not encoded yet, encoded bytes, codecs,
+dictionaries, bloom filters, and bytes on their way to the store.
+
+- When the files would pass their half, the file that uses the most uploads what
+  it has encoded, or closes early when it has nothing to upload. As a
+  result, many partitions of a table with many columns are written as more,
+  smaller files.
+- When the codecs, dictionaries and bloom filters of one file need more than a
+  quarter of the share, the files may use up to twice what those need. No
+  account charges the part above half of the share.
 
 Transform has one budget of its own, checked on allocation: the memory it
 takes to turn one batch into another, which no queue cap can see.

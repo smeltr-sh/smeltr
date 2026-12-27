@@ -301,35 +301,12 @@ pub trait FileFormat: Send + Sync + 'static {
     fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, Refused>;
     /// A new file's encoder for `partition`.
     fn open(&self, partition: &Partition) -> Box<dyn FileEncoder>;
-    /// What its codecs hold besides the bytes they encode.
-    fn codec_bytes(&self) -> CodecBytes;
+    /// The most that one open file's codecs hold besides the bytes they encode. For Parquet, that includes its columns'
+    /// dictionaries and bloom filters, and its sketches.
+    fn codec_bytes(&self) -> usize;
     /// Takes how each file opened from now on is written, and what sorts it in place of its schema's own order. A format
     /// that is not Parquet has no such options.
     fn set_options(&self, _options: WriterProperties, _order: Option<SortOrder>) {}
-}
-
-/// What a format's codecs hold besides the bytes they encode.
-#[derive(Clone, Copy, Default)]
-pub struct CodecBytes {
-    /// The most one open file's codec holds ([`FileEncoder::codec_bytes`]).
-    pub file: usize,
-    /// What an encoder's codec holds once for all its files, for a codec that compresses each take on the encoder's
-    /// thread.
-    pub encoder: usize,
-}
-
-impl CodecBytes {
-    /// Whether `share` can hold the codecs of the file the encoder is writing and still leave at least half of itself
-    /// for takes.
-    fn fit(self, share: usize) -> bool {
-        2 * (self.file + self.encoder) <= share
-    }
-
-    /// The room for a destination's open files given `least`: `least`, or twice what one file's codecs hold where that
-    /// is more, so the room always holds the codecs of the file an encoder is writing.
-    pub fn buffer(self, least: usize) -> usize {
-        least.max(2 * (self.file + self.encoder))
-    }
 }
 
 /// One file being written.
@@ -347,9 +324,14 @@ pub trait FileEncoder: Send {
     fn take_room(&self) -> usize {
         TAKE_BYTES.saturating_sub(self.in_progress_bytes())
     }
-    /// What its codec holds besides the bytes it has encoded: for a stream, for as long as the file is open; for a
-    /// codec that compresses each take, until the take in progress is taken.
-    fn codec_bytes(&self) -> usize;
+    /// All the memory it uses now: only what it buffers, unless it says otherwise.
+    fn memory_bytes(&self) -> usize {
+        self.in_progress_bytes()
+    }
+    /// The most memory that `take` adds until it returns: none, unless it says otherwise.
+    fn take_bytes(&self) -> usize {
+        0
+    }
     /// Every encoded byte not yet taken, ending a Parquet row group. Empty when nothing is buffered.
     fn take(&mut self) -> Vec<u8>;
     /// Whether the file ends at its first take: each take is sorted by itself, so a second would leave the file unsorted.
@@ -374,9 +356,9 @@ pub struct ParquetFormat {
     /// (`keys_of_row`). A record type Parquet cannot write has no route schema, and its part refuses its rows.
     widen: Option<(Widen, Vec<Option<Schema>>)>,
     options: RwLock<(WriterProperties, Option<SortOrder>)>,
-    /// The memory that one file's column codecs and bloom filters use, taken from the record type whose files use the
-    /// most. It rises when shredding a file's variants gives the file more columns, and when the table gains a bloom
-    /// filter.
+    /// The memory that one file's column codecs, dictionaries and bloom filters use, taken from the record type whose
+    /// files use the most. It rises when shredding a file's variants gives the file more columns, and when the table
+    /// gains a bloom filter.
     codec_bytes: Arc<AtomicUsize>,
 }
 
@@ -402,8 +384,8 @@ impl ParquetFormat {
     }
 
     /// The format of `records`, each widened by the keys its rows bring (`OtherKeys::Each`): `widen` builds record
-    /// type `i`'s schema for its record widened. A widening's columns raise the codecs the destination's buffer holds
-    /// (`CodecBytes::buffer`).
+    /// type `i`'s schema for its record widened. A widening's columns raise the room for the destination's open files
+    /// (`Shared::files_room`).
     pub fn widening(records: &[&DataType], widen: Widen, options: WriterProperties) -> ParquetFormat {
         let codec_bytes = Arc::new(AtomicUsize::new(0));
         let mut at = 0;
@@ -512,11 +494,8 @@ impl FileFormat for ParquetFormat {
         })
     }
 
-    fn codec_bytes(&self) -> CodecBytes {
-        CodecBytes {
-            file: self.codec_bytes.load(Ordering::Relaxed),
-            encoder: 0,
-        }
+    fn codec_bytes(&self) -> usize {
+        self.codec_bytes.load(Ordering::Relaxed)
     }
 
     fn set_options(&self, options: WriterProperties, order: Option<SortOrder>) {
@@ -563,8 +542,12 @@ impl FileEncoder for ParquetEncoder {
         self.writer.row_group_room()
     }
 
-    fn codec_bytes(&self) -> usize {
-        self.writer.codec_bytes()
+    fn memory_bytes(&self) -> usize {
+        self.writer.memory_bytes()
+    }
+
+    fn take_bytes(&self) -> usize {
+        self.writer.take_bytes()
     }
 
     fn take(&mut self) -> Vec<u8> {
@@ -1090,6 +1073,18 @@ pub(crate) struct OpenFile<E: FileEncoder + ?Sized = dyn FileEncoder> {
     pub(crate) uploaded: usize,
 }
 
+impl<E: FileEncoder + ?Sized> OpenFile<E> {
+    /// The memory it holds: its encoder's, and what it wrote that is not in the store yet.
+    pub(crate) fn holds(&self) -> usize {
+        self.encoder.memory_bytes() + self.upload.pending()
+    }
+
+    /// The most memory it holds while its take is under way.
+    pub(crate) fn holds_at_take(&self) -> usize {
+        self.holds() + self.encoder.take_bytes()
+    }
+}
+
 impl OpenFile {
     /// Whether the file takes no more rows: it is within a 64th of `max_bytes`, where a slice would be a few rows at a
     /// time, or it ended at its take. A file with no rows is never full, so every file gets at least one row, whatever
@@ -1139,20 +1134,18 @@ impl Shared {
     }
 
     /// The most the codecs of any open table's format hold.
-    fn codec_bytes(&self) -> CodecBytes {
+    fn codec_bytes(&self) -> usize {
         let targets = self.targets.open.read();
         let formats = targets.values().flatten().map(|t| t.layout().format.codec_bytes());
-        formats.fold(CodecBytes::default(), |most, c| CodecBytes {
-            file: most.file.max(c.file),
-            encoder: most.encoder.max(c.encoder),
-        })
+        formats.max().unwrap_or(0)
     }
 
     /// What the open files may hold now: half of `bound`, since the account charges each row's bytes twice, once for
-    /// the row and once for the files that encode it (`encoded`), or more where their codecs need it
-    /// (`CodecBytes::buffer`). A widening Parquet part raises it as its columns arrive.
+    /// the row and once for the files that encode it (`encoded`), or twice what one file's codecs hold where that is
+    /// more. So the room always holds the codecs of the file an encoder is writing. A widening Parquet part raises it as
+    /// its columns arrive.
     fn files_room(&self) -> usize {
-        self.codec_bytes().buffer(self.bound() / 2)
+        (self.bound() / 2).max(2 * self.codec_bytes())
     }
 }
 
@@ -1326,7 +1319,7 @@ impl Writer {
             (None, Some(i))
                 if queued(&self.encoders[i]) < BEHIND_BYTES
                     || self.encoders.len() >= self.shared.config.encoders.max(1)
-                    || !(self.shared.codec_bytes()).fit(self.shared.files_room() / (self.encoders.len() + 1))
+                    || 2 * self.shared.codec_bytes() > self.shared.files_room() / (self.encoders.len() + 1)
                     // While no core is free, a new encoder would only share a core with the one that is behind.
                     || !crate::resources::take_spare_core() =>
             {
@@ -1669,9 +1662,7 @@ impl Encoder {
                     let _ = reply.send(std::mem::take(&mut self.closed));
                 }
             }
-            let open = (self.open.values())
-                .map(|open| open.file.encoder.in_progress_bytes() + open.file.upload.pending())
-                .sum();
+            let open = (self.open.values()).map(|open| open.file.holds()).sum();
             self.shared.open_bytes.fetch_add(open, Ordering::Relaxed);
             self.shared
                 .open_bytes
@@ -1747,17 +1738,16 @@ impl Encoder {
     }
 
     /// How much more this encoder's open files may hold, within its share of the destination's room for open files
-    /// (`Shared::files_room`). A file holds its take and its codec's state, and the encoder holds its own codec's.
-    /// While they hold all of the share, the file that holds most gives back: its take is uploaded, or with none to
-    /// upload, it is closed. The file `writing` is never closed here, so each encoder always keeps the file it is
-    /// writing, and the share always holds that file's codecs (`CodecBytes::fit`), since an encoder starts only while
-    /// the share can.
+    /// (`Shared::files_room`). The share also keeps room for the one take that needs the most, since an encoder takes one
+    /// file at a time. While the files and that take fill the share, the file that holds most gives back: its take is
+    /// uploaded, and its parts land, or with nothing to upload, it is closed. The file `writing` is never closed here, so
+    /// each encoder always keeps the file it is writing.
     fn make_room(&mut self, writing: &Partition) -> Result<usize, String> {
         let share = self.shared.files_room() / self.shared.started.load(Ordering::Relaxed).max(1);
-        let encoder = self.shared.codec_bytes().encoder;
-        let held = |open: &EncoderFile| open.file.encoder.in_progress_bytes() + open.file.encoder.codec_bytes();
+        let held = |open: &EncoderFile| open.file.holds();
         loop {
-            let total = encoder + self.open.values().map(held).sum::<usize>();
+            let taking = self.open.values().map(|open| open.file.encoder.take_bytes()).max();
+            let total = self.open.values().map(held).sum::<usize>() + taking.unwrap_or(0);
             let most = (self.open.iter())
                 .filter(|(p, f)| held(f) > 0 && (*p != writing || f.file.encoder.in_progress_bytes() > 0))
                 .max_by_key(|(_, f)| held(f))
@@ -1768,8 +1758,9 @@ impl Encoder {
             let file = &mut self.open.get_mut(&most).expect("found just now").file;
             if file.encoder.in_progress_bytes() > 0 {
                 upload_taken(file)?;
+                file.upload.land_parts()?;
             } else {
-                tracing::debug!(name: "closed_for_room", target: "destinations", destination = %self.shared.subject, "an open file with nothing to upload was closed early: the open files' codecs filled the encoder's share of the buffer");
+                tracing::debug!(name: "closed_for_room", target: "destinations", destination = %self.shared.subject, "an open file with nothing to upload was closed early: the open files filled the encoder's share of the buffer");
                 let file = self.open.remove(&most).expect("found just now");
                 self.close(vec![file])?;
             }
@@ -1993,6 +1984,15 @@ impl Upload {
         Ok(())
     }
 
+    /// Waits for the parts on their way to the store, which frees their memory.
+    fn land_parts(&mut self) -> Result<(), String> {
+        if let Some(parts) = &mut self.parts {
+            wait(&self.runtime, self.stall_after, parts.wait_for_capacity(1))
+                .map_err(|e| format!("uploading {}: {e}", self.name))?;
+        }
+        Ok(())
+    }
+
     /// Ends the upload: the object is in the store.
     pub(crate) fn finish(self) -> Result<(), String> {
         let (runtime, after) = (self.runtime.clone(), self.stall_after);
@@ -2196,7 +2196,7 @@ mod tests {
         for (rows, ends) in [(1, Ends::Sample), (2, Ends::RowGroup), (2, Ends::File)] {
             let schema = (schema.clone()).with_shredding(Some(Shredding { rows, columns: 600 }));
             let format = ParquetFormat::new(vec![schema], options.clone());
-            assert_eq!(format.codec_bytes().file, columns_codec_bytes(2, &options));
+            assert_eq!(format.codec_bytes(), columns_codec_bytes(2, &options));
             let mut file = format.open(&partition);
             let chunk = chunk.clone();
             file.write(&[FileRow::Columns(Columns { chunk, row: 0 })]);
@@ -2205,7 +2205,7 @@ mod tests {
                 Ends::RowGroup => drop(file.take()),
                 Ends::File => drop(file.finish()),
             }
-            assert_eq!(format.codec_bytes().file, columns_codec_bytes(4, &options));
+            assert_eq!(format.codec_bytes(), columns_codec_bytes(4, &options));
         }
     }
 
@@ -2268,10 +2268,7 @@ mod tests {
         assert_eq!(upload.pending(), 10, "held before any part starts");
         upload.write(vec![0; PART_BYTES + 5]).unwrap();
         // One part goes up; the rest waits to fill the next.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while upload.pending() > 15 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        upload.land_parts().unwrap();
         assert_eq!(upload.pending(), 15);
         upload.finish().unwrap();
     }

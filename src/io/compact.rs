@@ -1036,7 +1036,7 @@ impl Rewrite<'_> {
                 false => 0,
             };
             let row_group_full = file.write(batch, threads, most_in_progress)?;
-            let held = file_held.bytes().max(file.holds());
+            let held = file_held.bytes().max(file.holds_at_take());
             files.resize(&mut file_held, held)?;
             // The rows may take more bytes than in the inputs, so the last file of the split has a limit too.
             let most = match (files.done.len() as u64) + 1 < most_files {
@@ -1324,11 +1324,6 @@ impl OpenFile<ParquetEncoder> {
             files::upload_taken(self)?;
         }
         Ok(full)
-    }
-
-    /// The memory it holds.
-    pub(crate) fn holds(&self) -> usize {
-        self.encoder.writer.memory_bytes() + self.upload.pending()
     }
 
     /// Ends the file and its upload. The file is in the store once this returns.
