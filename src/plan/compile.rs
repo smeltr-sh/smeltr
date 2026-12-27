@@ -417,9 +417,7 @@ impl Plan {
         // A value computed whole before its pieces are bound is named for the name it was computed for.
         for o in &self.provenance {
             if !names.contains_key(&o.slot) && !o.name.starts_with('<') {
-                // A value of an object being laid into another is named by its key.
-                let name = o.name.strip_prefix(OBJECT_TEMP).map(|key| key.trim_start_matches('.'));
-                names.insert(o.slot, name.unwrap_or(&o.name).to_string());
+                names.insert(o.slot, o.name.clone());
             }
         }
         // A local the inliner renamed is named as the user wrote it. An inlined function's temporaries carry no name a
@@ -438,20 +436,9 @@ impl Plan {
     }
 }
 
-/// The name `Compiler::with_object` gives an object while it is laid into another. It is a local's name
+/// The name of the object that a parse gives, until it replaces the record. It is a local's name
 /// (`inline::lexical`), so the record leaves it out. Code cannot spell it.
 const OBJECT_TEMP: &str = "__loc0_#object";
-
-/// Whether `ir` is a value the code writes out: a literal other than null, a negative number such as `-1`, or a list of
-/// these.
-fn is_constant(ir: &Ir) -> bool {
-    match &ir.kind {
-        IrKind::Literal(v) => *v != Value::Null,
-        IrKind::Unary { operand, .. } => is_constant(operand),
-        IrKind::Array(items) => items.iter().all(is_constant),
-        _ => false,
-    }
-}
 
 /// The path by which the pipeline's schemas name what a parse writes into `target`. A parse into `OBJECT_TEMP` becomes
 /// the record, so its path is empty.
@@ -2278,13 +2265,6 @@ impl Compiler<'_> {
         let Here { id, .. } = here;
         let root = target == tree::ROOT;
         for source in sources {
-            // A literal is an object like any other: its nulls lay nothing, and its objects merge.
-            if matches!(source.kind, ExprKind::Object(_)) {
-                self.with_object(source, here, |c, object| {
-                    c.object_assign(target, std::slice::from_ref(object), declares, typed, here)
-                });
-                continue;
-            }
             let call = ParseCall::of(source).or_else(|| self.spread_of(source, None));
             match (call, self.syms.node(target)) {
                 (Some(call), _) if root => self.parse_call(
@@ -2318,30 +2298,11 @@ impl Compiler<'_> {
                     );
                 }
                 (None, _) => {
-                    let field = |name: String| Expr::new(source.span, ExprKind::Field(name));
-                    let mut layers = vec![(None, field(target.to_string())), (None, source.clone())];
-                    // `$` leaves `__destination` out, so its fields are named here. On the rows a write skips, a
-                    // variant holds any value, so it stays one, and takes the object whole.
-                    let blended = here.guard.is_some() || self.in_loop();
-                    if root
-                        && let ExprKind::Field(name) = &source.kind
-                        && let Some(object) = self.syms.object(name)
-                    {
-                        object.walk("", &mut |key, node| {
-                            let held = self.syms.lookup(key).map(|s| self.syms.type_of(s));
-                            let variant = blended && held == Some(&DataType::Variant);
-                            let destination = key == tree::DESTINATION && self.syms.object(key).is_some();
-                            if !matches!(node, Node::Object(_)) || !(variant || destination) {
-                                return;
-                            }
-                            let both = vec![(None, field(key.to_string())), (None, field(tree::join(name, key)))];
-                            let mut merged = Expr::new(source.span, ExprKind::Object(both));
-                            if variant {
-                                let (ty, value) = (DataType::Variant, Box::new(merged));
-                                merged = Expr::new(source.span, ExprKind::Coerce { ty, value });
-                            }
-                            layers.push((Some(key.to_string()), merged));
-                        });
+                    let field = |name: &str| Expr::new(source.span, ExprKind::Field(name.to_string()));
+                    let mut layers = vec![(None, field(target)), (None, source.clone())];
+                    // `$` leaves `__destination` out, so it is named here for the source to merge into.
+                    if root && self.syms.node(tree::DESTINATION).is_some() {
+                        layers.insert(1, (Some(tree::DESTINATION.to_string()), field(tree::DESTINATION)));
                     }
                     let mut spread = Expr::new(source.span, ExprKind::Object(layers));
                     // `p` may hold keys after it, on every row: types are the batch's.
@@ -2360,24 +2321,6 @@ impl Compiler<'_> {
                 }
             }
         }
-    }
-
-    /// Run `write` with a name that holds `value`, an object the code writes or a parse gives, so the code that lays it
-    /// down reads each of its fields from a slot. The name is gone after.
-    fn with_object(&mut self, value: &Expr, here: Here, write: impl FnOnce(&mut Self, &Expr)) {
-        let scope = self.syms.open_scope(OBJECT_TEMP);
-        match ParseCall::of(value) {
-            Some(call) => self.parse_write(OBJECT_TEMP, &call, None, here),
-            None => {
-                if let Some(writes) = self.resolve_writes(OBJECT_TEMP, value, here.id) {
-                    self.bind_writes(OBJECT_TEMP, writes, true, here);
-                }
-            }
-        }
-        if self.syms.node(OBJECT_TEMP).is_some() {
-            write(self, &Expr::new(value.span, ExprKind::Field(OBJECT_TEMP.to_string())));
-        }
-        self.syms.close_scope(&scope);
     }
 
     /// In a construct's typing pass, notes a write of `target` to a value of type `now`, or a declaration of the type
@@ -2417,8 +2360,13 @@ impl Compiler<'_> {
         let blended = guard.is_some() || self.in_loop();
         // The text is read before the record it may be in goes, and a row the parse fails on in a `try` keeps its
         // record.
-        if ParseCall::of(value).is_some() {
-            return self.with_object(value, here, |c, object| c.assign_root(object, here));
+        if let Some(call) = ParseCall::of(value) {
+            let scope = self.syms.open_scope(OBJECT_TEMP);
+            self.parse_write(OBJECT_TEMP, &call, None, here);
+            if self.syms.node(OBJECT_TEMP).is_some() {
+                self.assign_root(&Expr::new(value.span, ExprKind::Field(OBJECT_TEMP.to_string())), here);
+            }
+            return self.syms.close_scope(&scope);
         }
         let Some(writes) = self.resolve_writes("", value, id) else {
             return;
@@ -2578,7 +2526,7 @@ impl Compiler<'_> {
         let mut names = Vec::new();
         copied(value, &mut names);
         names.into_iter().for_each(|n| self.syms.note_read(n));
-        let writes = match binding::writes(target, value, &self.syms) {
+        let writes = match binding::writes(target, value, &mut self.syms, &mut self.res) {
             Ok(writes) => writes,
             Err(message) => {
                 self.err(Some(id), message);
@@ -2651,10 +2599,7 @@ impl Compiler<'_> {
     /// computes. `None` means an error was recorded.
     fn resolve_source(&mut self, source: &Source, id: FunctionId) -> Option<Resolved> {
         Some(match source {
-            Source::Slot(s) => match self.syms.filled.get(s) {
-                Some(constant) => Resolved::Ir(constant.clone()),
-                None => Resolved::Slot(*s),
-            },
+            Source::Slot(s) => Resolved::Slot(*s),
             Source::Unclaimed(s, removed) if removed.is_empty() => Resolved::Slot(*s),
             Source::Unclaimed(s, removed) => Resolved::Unclaimed(*s, removed.clone()),
             _ => match source_ir(source, &mut self.syms, &mut self.res) {
@@ -2864,7 +2809,6 @@ impl Compiler<'_> {
             Resolved::Unclaimed(s, removed) => unclaimed_ir(s, &removed, Span::default()),
             Resolved::Ir(ir) => ir,
         };
-        let filled = (tree::head(place.name()) == OBJECT_TEMP && is_constant(&ir)).then(|| ir.clone());
         // A write of null, or of a copy of what is null on every row, leaves its target null on every row, under any
         // guard, if nothing or only null was there before.
         let null = match ir.kind {
@@ -2895,9 +2839,6 @@ impl Compiler<'_> {
         let out = self.syms.bind_place(place, ty.clone(), Origin::Function(id));
         if null {
             self.syms.note_null(out);
-        }
-        if let Some(constant) = filled {
-            self.syms.filled.insert(out, constant);
         }
         self.emit(Op::Eval { ir }, out, ty, id);
     }
@@ -4523,7 +4464,7 @@ impl Compiler<'_> {
     }
 
     /// A loop accumulator must keep one type across the loop: a row that ran zero trips holds the old type and there is
-    /// no mixed-type column. A variant or `null` slot is not checked for consistency.
+    /// no mixed-type column. A slot that held a variant or `null` before the loop is not checked.
     fn check_accumulator_types(
         &mut self,
         names: &[String],

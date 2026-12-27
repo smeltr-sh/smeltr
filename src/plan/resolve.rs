@@ -84,8 +84,6 @@ pub struct SymbolTable {
     /// Slots null on every row: each was bound to null, or to a copy of another such slot, where nothing or only null
     /// was before.
     pub(crate) nulls: HashSet<SlotId>,
-    /// The constants, by slot, that an object writes as it is laid into another (`Compiler::with_object`).
-    pub(crate) filled: HashMap<SlotId, Ir>,
     /// Slots a parse or a lookup wrote over what its name held before: its output, else the prior.
     pub(crate) blends: HashSet<SlotId>,
     /// Names whose read is a slot's value where it holds one, else what the tree reads there (`over_plan_output`).
@@ -175,7 +173,6 @@ impl SymbolTable {
             open: Vec::new(),
             opened: 0,
             nulls: HashSet::new(),
-            filled: HashMap::new(),
             blends: HashSet::new(),
             unwritten: None,
             read_unwritten: Vec::new(),
@@ -194,7 +191,6 @@ impl SymbolTable {
             open: Vec::new(),
             opened: 0,
             nulls: HashSet::new(),
-            filled: HashMap::new(),
             blends: HashSet::new(),
             unwritten: None,
             read_unwritten: Vec::new(),
@@ -1450,7 +1446,7 @@ fn resolve_array(
 /// An object literal as a value: the object its entries lay down (`binding::part`), as a name bound to it would be,
 /// built on each row.
 fn resolve_object(value: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> Result<Ir, CompileError> {
-    let part = binding::part(value, syms).map_err(|message| CompileError::new(None, message))?;
+    let part = binding::part(value, syms, res).map_err(|message| CompileError::new(None, message))?;
     part_ir(part, "", value.span, syms, res)
 }
 
@@ -1521,19 +1517,20 @@ pub(crate) fn source_ir(
         // `top ?? beneath`, as an author would write it. A key nothing names that is laid over a field takes the field's
         // type, as a key a parse finds does.
         Source::Over(top, beneath) => {
-            let (mut laid, held) = (source_ir(top, syms, res)?, source_ir(beneath, syms, res)?);
-            if matches!(**top, Source::Member(..)) && held.ty != DataType::Null {
-                laid = coerce_ir(laid, &held.ty, span)?;
+            let (mut laid, mut held) = (source_ir(top, syms, res)?, source_ir(beneath, syms, res)?);
+            match (&**top, &**beneath) {
+                // An array literal is null on no row.
+                _ if held.ty == DataType::Null || matches!(laid.kind, IrKind::Array(_)) => return Ok(laid),
+                (Source::Member(..), _) => laid = coerce_ir(laid, &held.ty, span)?,
+                (_, Source::Member(..)) if laid.ty != DataType::Null => held = coerce_ir(held, &laid.ty, span)?,
+                _ => {}
             }
             blend(None, laid, held)?
         }
         Source::Member(value, member) => {
-            let base = source_ir(value, syms, res)?;
-            // A value whose type is no object has no member.
-            if !matches!(base.ty, DataType::Variant | DataType::Struct(..)) {
+            let Some(base) = keys_ir(value, syms, res)? else {
                 return Ok(Ir::new(DataType::Null, span, IrKind::Literal(Value::Null)));
-            }
-            let base = coerce_ir(base, &DataType::Variant, span)?;
+            };
             let index = Ir::new(DataType::Str, base.span, IrKind::Literal(Value::Str(member.clone())));
             Ir::new(
                 DataType::Variant,
@@ -1547,15 +1544,30 @@ pub(crate) fn source_ir(
         Source::Layers(layers) => {
             let mut spreads = Vec::with_capacity(layers.len());
             for layer in layers {
-                spreads.push(Layer::Spread(coerce_ir(
-                    source_ir(layer, syms, res)?,
-                    &DataType::Variant,
-                    span,
-                )?));
+                spreads.extend(keys_ir(layer, syms, res)?.map(Layer::Spread));
             }
-            Ir::new(DataType::Variant, span, IrKind::Merge(spreads))
+            let kind = match spreads.is_empty() {
+                true => IrKind::Literal(Value::Null),
+                false => IrKind::Merge(spreads),
+            };
+            Ir::new(DataType::Variant, span, kind)
+        }
+        Source::Whole(draft) => {
+            let object = part_ir(Part::Object(draft.clone()), "", span, syms, res)?;
+            coerce_ir(object, &DataType::Variant, span)?
         }
     })
+}
+
+/// `source` as a variant, whose keys can be laid over others. `None` where its type is no object, since such a value has
+/// no keys.
+fn keys_ir(source: &Source, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> Result<Option<Ir>, CompileError> {
+    let ir = source_ir(source, syms, res)?;
+    let empty = matches!(source, Source::Unclaimed(u, _) if syms.is_null(*u));
+    let object = !empty && matches!(ir.ty, DataType::Variant | DataType::Struct(..));
+    object
+        .then(|| coerce_ir(ir, &DataType::Variant, Span::default()))
+        .transpose()
 }
 
 /// `isNull(operand)`. An object is null where every leaf is and its unclaimed fields are, so it is the conjunction

@@ -3866,8 +3866,6 @@ fn refused_constructs_are_compile_errors() {
         ("let o.key = 1; out = o.key;", "cannot be dotted"),
         ("for (let p.x of [1, 2]) { out = p.x; }", "cannot be dotted"),
         ("out = {a: 1, a: 2};", "duplicate key"),
-        ("out = {...{a: {b: 1}}, a: 2};", "duplicate key"),
-        ("out = {a: 1, ...{...{a: 2}}};", "duplicate key"),
         (
             "if (true) { let o = {a: {b: 1}}; } out = isNull(o.a);",
             "`o.a` is not a field",
@@ -5361,7 +5359,9 @@ fn a_spread_field_over_an_object_field_is_a_compile_error() {
     let v = || code(0, &json("v: {a: i64};"));
     let e = err(vec![v(), code(1, "u = {k: {a: {b: 1}, ...v}};")]);
     assert!(
-        e.contains("function 1: a spread lays `a` as i64 over an object, and the two do not meet"),
+        e.contains(
+            "function 1: `a` is an object, and this merges i64 into it; to change its type, write `a: type = …`"
+        ),
         "{e}"
     );
     let plan = ok(vec![v(), code(1, "u = {k: {\"a.b\": 1, ...v}};")]);

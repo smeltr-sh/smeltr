@@ -529,7 +529,8 @@ switch (c) { case "a": x = 1; break; default: x = 0; }
   `__` fields stay unless `e` names them, the locals stay, and `_raw` goes
   unless `e` carries it.
   Inside an `if`, a loop or a `try` it does so on the records it runs on. In a
-  `try`, a record whose parse fails keeps what it had.
+  `try`, a record whose parse fails keeps what it had. In a loop, a field that
+  has a type keeps it.
 - A `try` stops where an exception happens: the record leaves the body, and every
   block and loop inside it, for the nearest `try` with a `catch`. A write
   whose value fails does not happen: the name keeps what it held. The `catch`
@@ -577,9 +578,8 @@ or an object a leaf, is a compile error.
 
 An object literal is an object, its entries applied in order, bound to a name
 or held as a value alike, and `o.key = 5` rebinds one of its leaves. A key the
-literal names twice, itself or through a spread of a literal, is a compile
-error. A write under an object keeps the rest of it: `a.b.c = v` keeps what
-else `a.b` holds. Where `a.b` is still a key of `a`'s unclaimed fields, the
+literal names twice is a compile error. A write under an object keeps the rest of it: `a.b.c = v` keeps
+the rest of `a.b`. Where `a.b` is still a key of `a`'s unclaimed fields, the
 write makes `a.b` an object whose unclaimed fields are that key's other keys;
 on a record where the key holds no object, the write replaces it. Under a guard
 it does so only on the records the guard takes: a record the guard leaves keeps the
@@ -587,29 +587,29 @@ key's value, object or not. A write under a variant or a scalar is a compile
 error: convert the variant to an object first, `q: {...} = q`. A name that holds `null` gives way to the
 object.
 
-A spread `...p` lays `p` over what is before it: each leaf over the leaf of
-its name where it holds a value, each object over the object of its name, and
-its unclaimed fields over the unclaimed fields there, a key at a time. A null
-lays nothing. A key nothing names that is laid over a field is converted to the
-field's type. A value laid over a key nothing names gives a variant, since a
-record where the value is null keeps the key's value. A constant is never null,
-so a literal that `Object.assign` merges gives the field the constant's type. A
-variant lays down the keys its value has on each record. An object laid over a
-value that is no object replaces it. Over a variant it does so on the
-records where the variant is no object, and merges into it on the rest. A value
-of a scalar or array type laid over an object is a compile error. A spread
-takes an object or a variant, by name or as a literal; a spread of a scalar is
-a compile error. A spread of a literal is the same as writing its entries there,
-so a null in it clears its field and an object in it replaces. A variant that is
-no object on a record lays down nothing there.
-`Object.assign(p, a)` merges `a` into `p` by that rule, whatever gives `a`: a
-name, a parse or a literal. Into a name it is `p = {...p, ...o} as T`, where `o`
-names what `a` gives and `T` is the type `p` has, so a closed `p` keeps only
-its fields. `Object.assign($, o)` is `$ = {...$, ...o}`, and what `o` names under
-`__destination`, which `$` leaves out, merges into `__destination`. Each source
-merges in turn.
-Inside an `if`, a loop or a `try` it merges on the records it runs on, and the
-others keep what they had.
+`Object.assign(p, a)` writes each key of `a` that is not null into `p`, as
+`p.key = value` would. Where both hold an object under a key, it does the same
+with that object's keys. `{...p, ...a}` makes a new object by the same rule.
+
+- A key nothing declared takes the type of the value written to it. A record
+  where that value is null keeps the key's own value, converted to that type.
+- A value that does not fit its field's type is a compile error. So is a scalar or
+  an array written over an object, or an object written over a scalar or an array.
+  `n: i64 = …` gives `n` a new type.
+- A variant, such as what `json` returns, writes the keys its value has on each
+  record, each converted to its field's type. A key that does not convert raises
+  an exception, and the field keeps its value. The variant writes nothing where
+  its value is no object.
+- A spread of anything but an object or a variant is a compile error.
+
+A key written in a literal, `{...p, k: v}`, replaces whatever `p` has under `k`,
+even when `v` is null.
+
+`a` may also be a parse, and several sources merge in turn. A closed `p` keeps
+only its fields. `Object.assign($, {__destination: {…}})` merges into
+`__destination`. Inside an `if`, a loop or a `try`, `Object.assign` merges on the
+records it runs on, and the others keep what they had.
+
 `y = o` gives `y` the fields and
 unclaimed fields of `o`. A whole read of an object is the value its fields and
 unclaimed fields make, and the encoder nests them the same way.

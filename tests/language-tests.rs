@@ -727,15 +727,10 @@ cases! {
     a_record_write_that_changes_a_fields_type_in_a_loop_is_refused:
         "n: i64; Object.assign($, json(_raw)); for (let x of [1, 2]) { $ = {n: $.v}; }",
         [r#"{"n": 1, "v": "a"}"#], Error(&["`n`", "must keep one type"]);
-    a_literals_constant_gives_its_field_its_type: r#"Object.assign($, json(_raw)); n = "x"; Object.assign($, {n: 5}); m = n + 1;"#,
-        ["{}"], Rows(&[(r#"{"n": 5, "m": 6}"#, None)]);
     a_literals_value_that_may_be_null_keeps_the_field_where_it_is:
         "n: i64; q: i64; Object.assign($, json(_raw)); Object.assign($, {n: q}); m = n + 1;",
         [r#"{"n": 1, "q": 5}"#, r#"{"n": 1}"#],
         Rows(&[(r#"{"n": 5, "q": 5, "m": 6}"#, None), (r#"{"n": 1, "m": 2}"#, None)]);
-    a_literals_value_of_another_type_blends_to_a_variant:
-        r#"Object.assign($, json(_raw)); n = "x"; Object.assign($, {n: parseInt("5")}); m = n + 1;"#,
-        ["{}"], Error(&["`n: type = n;`"]);
     a_guarded_merge_into_a_closed_object_keeps_it_closed:
         "f: bool; Object.assign($, json(_raw)); o: {n: i64} = {n: 1}; if (f) { Object.assign(o, {n: 2, z: 3}); }",
         [r#"{"f": true}"#, r#"{"f": false}"#],
@@ -950,44 +945,48 @@ fn every_object_merges_alike_wherever_the_merge_stands() {
     }
 }
 
-/// A merge leaves a field it skips as it is, so a field no code gave a type stays a variant and keeps the record's value.
-/// A constant is there on every record, and gives the field its type.
+/// A merge writes each key that is not null as `key = value` would: a field no code gave a type takes the value's, and
+/// a value that does not fit the field's type is refused.
 #[test]
-fn a_merge_that_may_skip_an_undeclared_field_leaves_it_a_variant() {
-    let merges = [
+fn a_merge_writes_a_field_as_an_assignment_does() {
+    let rows = [r#"{"s": "5", "n": "7"}"#, r#"{"n": "7"}"#, r#"{"n": "old"}"#, "{}"];
+    let old = r#""old", which could not convert to i64 in n"#;
+    for write in [
+        "v = s as i64; if (v != null) { n = v; }",
         "Object.assign($, {n: s as i64});",
         "if (s != null) { Object.assign($, {n: s as i64}); }",
+        "$ = {...$, ...{n: s as i64}};",
         "o: {n: i64} = {n: s as i64}; Object.assign($, o);",
-    ];
-    let rows = [r#"{"s": "5", "n": "old"}"#, r#"{"n": "7"}"#, r#"{"n": "old"}"#, "{}"];
-    for merge in merges {
-        let code = format!("s: str; Object.assign($, json(_raw)); {merge}");
-        let kept = [r#"{"n": 5}"#, r#"{"n": "7"}"#, r#"{"n": "old"}"#, "{}"];
+    ] {
         case(
-            &format!("{code} $ = {{n: n}};"),
-            &rows,
-            Rows(&kept.map(|row| (row, None))),
-        );
-        case(&format!("{code} $ = {{m: n + 1}};"), &[], Error(&["`n` is a variant"]));
-        let old = r#""old", which could not convert to i64 in n"#;
-        case(
-            &format!("{code} n: i64 = n; $ = {{m: n + 1}};"),
+            &format!("s: str; Object.assign($, json(_raw)); {write} $ = {{n: n, m: n + 1}};"),
             &rows,
             Rows(&[
-                (r#"{"m": 6}"#, None),
-                (r#"{"m": 8}"#, None),
+                (r#"{"n": 5, "m": 6}"#, None),
+                (r#"{"n": 7, "m": 8}"#, None),
                 ("{}", Some(old)),
                 ("{}", None),
             ]),
         );
     }
-    for (value, read) in [("1", "n + 1"), ("-1", "n + 3"), ("[2]", "n[0]")] {
-        case(
-            &format!("Object.assign($, json(_raw)); Object.assign($, {{n: {value}}}); $ = {{m: {read}}};"),
-            &[r#"{"n": "old"}"#],
-            Rows(&[(r#"{"m": 2}"#, None)]),
-        );
+    for (held, value) in [
+        ("\"a\"", "5"),
+        ("\"a\"", "length(s)"),
+        ("1", "\"a\""),
+        ("1", "1.5"),
+        ("1", "{b: 1}"),
+        ("{b: 1}", "5"),
+        ("{b: 1}", "length(s)"),
+    ] {
+        for write in [format!("n = {value};"), format!("Object.assign($, {{n: {value}}});")] {
+            case(&format!("s: str; n = {held}; {write}"), &[], Error(&["`n: "]));
+        }
     }
+    case(
+        "avg = 1.5; for (let x of [1, 2]) { Object.assign($, {avg: 2}); } $ = {avg: avg / 4};",
+        &["{}"],
+        Rows(&[(r#"{"avg": 0.5}"#, None)]),
+    );
 }
 
 /// `__destination` holds what the code wrote there and nothing else: a key of that name in a record's data does not say
@@ -1071,10 +1070,10 @@ fn topics(code: &str, input: &[&str]) -> Vec<Option<&'static str>> {
     topics
 }
 
-/// An exception names the key a literal lays, as the author wrote it.
+/// An exception names what the author wrote to: a key of the record, or the object merged into.
 #[test]
 fn an_exception_in_a_literal_names_its_key() {
-    for target in ["$", "o"] {
+    for (target, name) in [("$", "n"), ("o", "o")] {
         case(
             &format!(
                 "s: str; Object.assign($, json(_raw)); o = {{n: 1}}; Object.assign({target}, {{n: parseInt(s)}}); $ = {{o: o}};"
@@ -1082,17 +1081,36 @@ fn an_exception_in_a_literal_names_its_key() {
             &[r#"{"s": "x"}"#],
             Rows(&[(
                 r#"{"o": {"n": 1}}"#,
-                Some(r#"s is "x", which could not convert to i64 in n"#),
+                Some(&format!(r#"s is "x", which could not convert to i64 in {name}"#)),
             )]),
         );
     }
 }
 
-/// An object merges into an object and takes the place of anything else, however either is written.
+/// A spread of an object the code writes merges as a spread of any object does. A key written beside it replaces.
 #[test]
-fn an_object_replaces_what_is_no_object() {
+fn a_spread_of_a_literal_merges_as_a_spread_of_a_name() {
+    for spread in ["o", "{n: s as i64, u: {a: 9}}"] {
+        case(
+            &format!(
+                "s: str; p = {{n: 1, u: {{a: 1, b: 2}}}}; o = {{n: s as i64, u: {{a: 9}}}}; $ = {{...p, ...{spread}}};"
+            ),
+            &["{}"],
+            Rows(&[(r#"{"n": 1, "u": {"a": 9, "b": 2}}"#, None)]),
+        );
+    }
+    case(
+        "p = {n: 1, u: {a: 1, b: 2}}; $ = {...p, n: null, u: {a: 9}, ...{n: null}};",
+        &["{}"],
+        Rows(&[(r#"{"u": {"a": 9}}"#, None)]),
+    );
+}
+
+/// An object merges into a variant where the variant is an object, and takes its place where it is not.
+#[test]
+fn an_object_merges_into_a_variant() {
     let row = |u: &str| format!(r#"{{"f": true, "u": {u}}}"#);
-    for (made, kept) in [("x = 5;", false), ("x = $.u;", true), ("x: i64 = 5;", false)] {
+    for (made, kept) in [("x = $.u;", true), ("x = null;", false)] {
         for merge in [
             "Object.assign($, {x: {b: 1}});",
             "o = {x: {b: 1}}; Object.assign($, o);",
@@ -1108,6 +1126,32 @@ fn an_object_replaces_what_is_no_object() {
     }
 }
 
+/// An object with nothing but nulls in it writes nothing, so a variant it merges into keeps its value.
+#[test]
+fn an_object_of_nulls_leaves_a_variant_as_it_is() {
+    case(
+        "s: str; Object.assign($, json(_raw)); x = $.u; Object.assign($, {x: {b: s, c: {d: s}}}); $ = {x: x};",
+        &[r#"{"u": 7}"#, r#"{"u": {"b": 1}}"#, r#"{"s": "a", "u": 7}"#],
+        Rows(&[
+            (r#"{"x": 7}"#, None),
+            (r#"{"x": {"b": 1}}"#, None),
+            (r#"{"x": {"b": "a", "c": {"d": "a"}}}"#, None),
+        ]),
+    );
+}
+
+/// An object that takes the place of a null holds the keys it gives and no other.
+#[test]
+fn an_object_that_replaces_a_null_has_only_its_own_keys() {
+    for merge in ["Object.assign($, {x: {b: 1}});", "$ = {...$, ...{x: {b: 1}}};"] {
+        case(
+            &format!("x = null; {merge} y = x.c;"),
+            &[],
+            Error(&["`x.c` is not a field"]),
+        );
+    }
+}
+
 /// What an object is laid over keeps its keys where it is an object, whatever gives it, and gives way where it is not.
 #[test]
 fn an_object_laid_over_any_value_keeps_the_keys_it_has() {
@@ -1115,9 +1159,6 @@ fn an_object_laid_over_any_value_keeps_the_keys_it_has() {
         ("u.q", r#"{"m": 2, "n": 1}"#),
         ("items[0]", r#"{"m": 3, "n": 1}"#),
         ("u.k", r#"{"n": 1}"#),
-        ("5", r#"{"n": 1}"#),
-        ("length(s)", r#"{"n": 1}"#),
-        ("[1, 2]", r#"{"n": 1}"#),
         ("null", r#"{"n": 1}"#),
     ] {
         case(
@@ -1129,11 +1170,6 @@ fn an_object_laid_over_any_value_keeps_the_keys_it_has() {
             Rows(&[(&format!(r#"{{"x": {{"q": {laid}}}}}"#), None)]),
         );
     }
-    case(
-        "a = {x: 5}; b = json(_raw); c = {x: {n: 1}}; $ = {...a, ...b, ...c};",
-        &[r#"{"x": 6}"#, "{}"],
-        Rows(&[(r#"{"x": {"n": 1}}"#, None), (r#"{"x": {"n": 1}}"#, None)]),
-    );
 }
 
 /// Where a merge skips records, a variant stays one: it takes the object merged into what it holds on the records the

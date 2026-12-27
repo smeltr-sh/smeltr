@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use crate::core::column::DataType;
 use crate::core::id::SlotId;
 use crate::expr::ast::{Expr, ExprKind, Span, Value};
-use crate::plan::resolve::SymbolTable;
+use crate::plan::resolve::{ResourceBuilder, SymbolTable, fits, source_ir};
 use crate::plan::tree::{self, Node, Object, Place};
 
 /// What a slot of an assignment's value takes.
@@ -28,11 +28,13 @@ pub(crate) enum Source<'e> {
     /// Unclaimed fields laid key by key, first to last, a later key winning. Each layer is a slot of unclaimed
     /// fields, or a variant whose value on a row, where it is an object, lays its keys.
     Layers(Vec<Source<'e>>),
+    /// An object built whole on each row, as a variant.
+    Whole(Draft<'e>),
 }
 
 /// An object as a literal or an assignment lays it down: each field and what it takes, and the layers of its unclaimed
 /// fields.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Draft<'e> {
     pub(crate) fields: BTreeMap<String, Part<'e>>,
     pub(crate) unclaimed: Vec<Source<'e>>,
@@ -40,7 +42,7 @@ pub(crate) struct Draft<'e> {
     built: bool,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum Part<'e> {
     Leaf(Source<'e>),
     Object(Draft<'e>),
@@ -53,12 +55,14 @@ pub(crate) enum Part<'e> {
 pub(crate) fn writes<'e>(
     target: &str,
     value: &'e Expr,
-    syms: &SymbolTable,
+    syms: &mut SymbolTable,
+    res: &mut ResourceBuilder,
 ) -> Result<Vec<(Place, Source<'e>)>, String> {
     let mut out = Vec::new();
+    let part = part(value, syms, res)?;
     // A literal's object takes the shape of a closed one it is written over.
     let closed = |name: &str| syms.object(name).is_some_and(|o| o.unclaimed.is_none());
-    flatten(target, part(value, syms)?, &closed, &mut out);
+    flatten(target, part, &closed, &mut out);
     Ok(out)
 }
 
@@ -101,14 +105,14 @@ pub(crate) fn layered(mut layers: Vec<Source<'_>>) -> Option<Source<'_>> {
 }
 
 /// What `value` lays down: an object literal's object, a named object's copy, or one leaf. `Err` says why it cannot.
-pub(crate) fn part<'e>(value: &'e Expr, syms: &SymbolTable) -> Result<Part<'e>, String> {
+pub(crate) fn part<'e>(value: &'e Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> Result<Part<'e>, String> {
     match &value.kind {
         ExprKind::Object(entries) => {
             let mut draft = Draft {
                 built: true,
                 ..Draft::default()
             };
-            lay_entries(&mut draft, entries, syms)?;
+            lay_entries(&mut draft, entries, syms, res)?;
             Ok(Part::Object(draft))
         }
         ExprKind::Field(name) => Ok(match syms.named(name).1 {
@@ -125,74 +129,54 @@ pub(crate) fn part<'e>(value: &'e Expr, syms: &SymbolTable) -> Result<Part<'e>, 
 fn lay_entries<'e>(
     draft: &mut Draft<'e>,
     entries: &'e [(Option<String>, Expr)],
-    syms: &SymbolTable,
+    syms: &mut SymbolTable,
+    res: &mut ResourceBuilder,
 ) -> Result<(), String> {
-    // A key the literal names twice, itself or through a spread of a literal, is known to conflict before any row
-    // runs. A spread of a name may override a key on some rows, which is no conflict.
     let mut seen: Vec<&str> = Vec::new();
     for (key, value) in entries {
-        let named = match key {
-            Some(k) => vec![k.as_str()],
-            None => literal_keys(value),
+        let Some(key) = key else {
+            spread(draft, value, syms, res)?;
+            continue;
         };
-        for k in named {
-            if seen.contains(&k) {
-                return Err(format!("object literal has a duplicate key `{k}`"));
-            }
-            seen.push(k);
+        if seen.contains(&key.as_str()) {
+            return Err(format!("object literal has a duplicate key `{key}`"));
         }
-        match key {
-            Some(k) => draft.put(k, part(value, syms)?)?,
-            None => spread(draft, value, syms)?,
-        }
+        seen.push(key);
+        draft.put(key, part(value, syms, res)?)?;
     }
     Ok(())
 }
 
-/// The keys an object literal lays down, its spreads of literals included. None for anything else.
-fn literal_keys(value: &Expr) -> Vec<&str> {
-    let ExprKind::Object(fields) = &value.kind else {
-        return Vec::new();
-    };
-    fields
-        .iter()
-        .flat_map(|(k, v)| match k {
-            Some(k) => vec![k.as_str()],
-            None => literal_keys(v),
-        })
-        .collect()
-}
-
-/// `...value` laid over `draft`. A literal's entries apply as if written in place. An object lays each leaf over the
-/// leaf of its name where it holds a value, each object over the object of its name, and its unclaimed fields over
-/// the draft's, a key at a time. A variant does the same with the keys its value has on each row. A name nothing
-/// binds is an error, and so is any other value.
-fn spread<'e>(draft: &mut Draft<'e>, value: &'e Expr, syms: &SymbolTable) -> Result<(), String> {
-    let name = match &value.kind {
-        ExprKind::Object(entries) => return lay_entries(draft, entries, syms),
-        ExprKind::Field(name) => name,
+/// `...value` laid over `draft`: an object as `Draft::lay` says, and a variant with the keys its value has on each
+/// row. A name nothing binds is an error, and so is any other value.
+fn spread<'e>(
+    draft: &mut Draft<'e>,
+    value: &'e Expr,
+    syms: &mut SymbolTable,
+    res: &mut ResourceBuilder,
+) -> Result<(), String> {
+    match &value.kind {
+        ExprKind::Field(name) if syms.named(name).1.is_none() && syms.leaf_above(name).is_none() => {
+            return Err(format!("`{name}` is not a field"));
+        }
+        ExprKind::Field(_) | ExprKind::Object(_) => {}
         _ => {
             return Err(
                 "a spread takes a name or an object literal; name the value first, `let v = …; {...v}`".to_string(),
             );
         }
-    };
-    let slot = match syms.named(name) {
-        (name, Some(Node::Object(o))) => return draft.lay_object(name, &o, syms),
-        (_, Some(Node::Leaf(slot))) => slot,
-        (_, None) => match syms.leaf_above(name) {
-            Some((_, slot)) => slot,
-            None => return Err(format!("`{name}` is not a field")),
+    }
+    match part(value, syms, res)? {
+        Part::Object(over) => draft.lay(over, syms, res),
+        Part::Leaf(over) => match over.ty(syms, res)? {
+            DataType::Variant => {
+                draft.lay_keys(over, &[]);
+                Ok(())
+            }
+            // Nothing to lay.
+            DataType::Null => Ok(()),
+            t => Err(format!("a spread takes an object, not {}", t.spell())),
         },
-    };
-    match syms.type_of(slot) {
-        DataType::Variant => {
-            draft.lay_variant(Source::Expr(Cow::Borrowed(value)));
-            Ok(())
-        }
-        // Nothing to lay.
-        DataType::Null => Ok(()),
-        t => Err(format!("a spread takes an object, not {}", t.spell())),
     }
 }
 
@@ -253,61 +237,56 @@ impl<'e> Draft<'e> {
         Ok(())
     }
 
-    /// Lay the object `o`, bound at `name`, over this one, leaf by leaf. Where a leaf meets an object, a null gives way
-    /// and a variant leaf lays its keys into the object. Any other value does not meet an object, and neither does an
-    /// object laid over a variant, which would be a write under it.
-    fn lay_object(&mut self, name: &str, o: &Object, syms: &SymbolTable) -> Result<(), String> {
-        for (key, node) in &o.fields {
-            let at = tree::child(name, key);
-            let laid = match (self.fields.remove(key), node) {
-                (None | Some(Part::Leaf(_)), Node::Leaf(slot)) if syms.filled.contains_key(slot) => {
-                    Part::Leaf(Source::Slot(*slot))
+    /// Lay the object `over` over this one: each key that is not null is written here as `key = value` would write it, and
+    /// where both hold an object, the same goes for that object's keys.
+    fn lay(&mut self, over: Draft<'e>, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> Result<(), String> {
+        let named: Vec<String> = over.fields.keys().cloned().collect();
+        for (key, part) in over.fields {
+            let laid = match (self.fields.remove(&key), part) {
+                (Some(Part::Object(mut beneath)), Part::Object(over)) => {
+                    beneath.lay(over, syms, res)?;
+                    Part::Object(beneath)
                 }
-                // An earlier spread's unclaimed fields may hold the key, which the leaf lays over (rule 3).
-                (None, Node::Leaf(slot)) => {
-                    Part::Leaf(self.unclaimed.iter().rev().fold(Source::Slot(*slot), |top, u| {
-                        let key = Source::Member(Box::new(u.clone()), key.clone());
-                        Source::Over(Box::new(top), Box::new(key))
-                    }))
-                }
-                (None, Node::Object(o)) => {
-                    let mut child = self.child(key);
-                    child.lay_object(&at, o, syms)?;
-                    Part::Object(child)
-                }
-                (Some(Part::Leaf(beneath)), Node::Leaf(slot)) => {
-                    Part::Leaf(Source::Over(Box::new(Source::Slot(*slot)), Box::new(beneath)))
-                }
-                (Some(Part::Object(mut draft)), Node::Object(o)) => {
-                    draft.lay_object(&at, o, syms)?;
-                    Part::Object(draft)
-                }
-                (Some(Part::Object(mut draft)), Node::Leaf(slot)) => match syms.type_of(*slot) {
-                    DataType::Null => Part::Object(draft),
-                    DataType::Variant => {
-                        let value = Expr::new(Span::default(), ExprKind::Field(at));
-                        draft.lay_variant(Source::Expr(Cow::Owned(value)));
-                        Part::Object(draft)
+                (Some(Part::Object(mut beneath)), Part::Leaf(top)) => {
+                    match top.ty(syms, res)? {
+                        DataType::Null => {}
+                        DataType::Variant | DataType::Struct(..) => beneath.lay_keys(top, &[]),
+                        t => return Err(unmet(&key, &t.spell(), "an object")),
                     }
-                    t => return Err(unmet(key, &t.spell(), "an object")),
+                    Part::Object(beneath)
+                }
+                (Some(Part::Leaf(beneath)), Part::Leaf(top)) => {
+                    let (from, to) = (top.ty(syms, res)?, beneath.ty(syms, res)?);
+                    if from != DataType::Null && to != DataType::Null && !fits(&from, &to) {
+                        return Err(unmet(&key, &from.spell(), &to.spell()));
+                    }
+                    Part::Leaf(Source::Over(Box::new(top), Box::new(beneath)))
+                }
+                (None, Part::Leaf(top)) => {
+                    let beneath = self.child(&key).unclaimed.into_iter().rev();
+                    Part::Leaf(beneath.fold(top, |top, beneath| Source::Over(Box::new(top), Box::new(beneath))))
+                }
+                (Some(Part::Leaf(beneath)), Part::Object(over)) => match beneath.ty(syms, res)? {
+                    DataType::Null => Part::Object(over),
+                    // A name that holds a variant keeps that type, whatever is written to it.
+                    DataType::Variant | DataType::Struct(..) => {
+                        let merged = Source::Layers(vec![beneath.clone(), Source::Whole(over)]);
+                        Part::Leaf(Source::Over(Box::new(merged), Box::new(beneath)))
+                    }
+                    held => return Err(unmet(&key, "an object", &held.spell())),
                 },
-                // On the rows where the value beneath is an object, it keeps its keys. Any other value gives way.
-                (Some(Part::Leaf(beneath)), Node::Object(o)) => {
-                    let mut child = Draft::default();
-                    child.unclaimed.push(beneath);
-                    child.lay_object(&at, o, syms)?;
+                (None, Part::Object(over)) => {
+                    let mut child = self.child(&key);
+                    child.lay(over, syms, res)?;
                     Part::Object(child)
                 }
             };
-            self.fields.insert(key.clone(), laid);
+            self.fields.insert(key, laid);
         }
-        // `o`'s unclaimed fields may hold a key this object has as a field, which they replace on the rows they do.
-        if let Some(u) = o.unclaimed.filter(|&u| !syms.is_null(u)) {
-            let laid = |k: &String| !o.fields.contains_key(k) && !o.removed.contains(k) && !tree::is_destination(k);
-            for (key, part) in self.fields.iter_mut().filter(|(k, _)| laid(k)) {
-                part.lay(Source::Member(Box::new(Source::Slot(u)), key.clone()));
-            }
-            self.unclaimed.push(Source::Unclaimed(u, o.removed.clone()));
+        // The unclaimed fields laid over may hold a key that this object has as a field. On the rows that have it,
+        // that key replaces the field.
+        for keys in over.unclaimed {
+            self.lay_keys(keys, &named);
         }
         Ok(())
     }
@@ -327,9 +306,11 @@ impl<'e> Draft<'e> {
     }
 
     /// Lay `value`, a variant, over this object: each field takes the value's key of its name on the rows the value
-    /// holds one, and the value's keys are laid over the unclaimed fields.
-    fn lay_variant(&mut self, value: Source<'e>) {
-        for (key, part) in self.fields.iter_mut().filter(|(key, _)| !tree::is_destination(key)) {
+    /// holds one, and the value's keys are laid over the unclaimed fields. A key in `named` is not taken from the
+    /// value.
+    fn lay_keys(&mut self, value: Source<'e>, named: &[String]) {
+        let laid = |key: &String| !tree::is_destination(key) && !named.contains(key);
+        for (key, part) in self.fields.iter_mut().filter(|(key, _)| laid(key)) {
             part.lay(Source::Member(Box::new(value.clone()), key.clone()));
         }
         self.unclaimed.push(value);
@@ -344,14 +325,21 @@ impl<'e> Part<'e> {
                 let under = std::mem::replace(beneath, Source::Slot(crate::core::batch::SLOT_LIVE));
                 *beneath = Source::Over(Box::new(value), Box::new(under));
             }
-            Part::Object(draft) => draft.lay_variant(value),
+            Part::Object(draft) => draft.lay_keys(value, &[]),
         }
     }
 }
 
-/// Why a spread cannot lay `key` as `is` over `was`.
+impl Source<'_> {
+    /// The type of its value.
+    fn ty(&self, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> Result<DataType, String> {
+        source_ir(self, syms, res).map(|ir| ir.ty).map_err(|e| e.message)
+    }
+}
+
+/// Why a merge cannot lay `key` as `is` over `was`.
 fn unmet(key: &str, is: &str, was: &str) -> String {
-    format!("a spread lays `{key}` as {is} over {was}, and the two do not meet")
+    format!("`{key}` is {was}, and this merges {is} into it; to change its type, write `{key}: type = …`")
 }
 
 /// Whether `name` is a path under `prefix`: `prefix`, a dot, and more.
