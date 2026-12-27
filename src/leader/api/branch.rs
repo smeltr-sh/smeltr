@@ -1431,12 +1431,11 @@ async fn commit_diff(
 ) -> Result<Envelope<Diff>, Refusal> {
     let answered = blocking(move || {
         let repo = repo()?;
-        let files = git::changed_between(&repo, &q.from, &q.to)?;
-        if !sees_all(&access, files.iter().map(|f| f.path.as_str())) {
+        let diff = git::diff_between(&repo, &q.from, &q.to, q.path.as_deref())?;
+        if !sees_all(&access, diff.files.iter().map(|f| f.path.as_str())) {
             return Err(forbidden("this range touches an area you cannot see"));
         }
-        let diff = git::diff_between(&repo, &q.from, &q.to, q.path.as_deref())?;
-        Ok(Diff { files, diff })
+        Ok(diff)
     })
     .await;
     answered.map(Envelope::ok)

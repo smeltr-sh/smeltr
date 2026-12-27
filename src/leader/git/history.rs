@@ -314,10 +314,14 @@ pub fn changed_between(repo_path: &Path, from: &str, to: &str) -> Result<Vec<Fil
     files_between(&repo, old, new)
 }
 
-pub fn diff_between(repo_path: &Path, from: &str, to: &str, path: Option<&str>) -> Result<String, GitError> {
+/// [`changed_between`] with the line diff, or the one of `path`. Both are of the same two commits, so a caller who
+/// checks `files` has checked all that `diff` shows, even when `from` or `to` is a branch that moves meanwhile.
+pub fn diff_between(repo_path: &Path, from: &str, to: &str, path: Option<&str>) -> Result<Diff, GitError> {
     let repo = open(repo_path)?;
     let (old, new) = (commit_at(&repo, from)?, commit_at(&repo, to)?);
-    unified_between(&repo, old, new, path)
+    let files = files_between(&repo, old, new)?;
+    let diff = unified_between(&repo, old, new, path)?;
+    Ok(Diff { files, diff })
 }
 
 /// [`file_patch`] of one change between two trees.
@@ -918,12 +922,12 @@ mod tests {
         let moved = branch_tip(&repo, "work").expect("it moved");
         assert_ne!(read_at, moved);
 
-        let files = changed_between(&repo, &read_at, &moved).unwrap();
+        let Diff { files, diff } = diff_between(&repo, &read_at, &moved, None).unwrap();
+        assert_eq!(files, changed_between(&repo, &read_at, &moved).unwrap());
         assert_eq!(files.len(), 1, "{files:?}");
         assert_eq!(files[0].path, "sources.json");
         assert_eq!(files[0].status, "M");
 
-        let diff = diff_between(&repo, &read_at, &moved, None).unwrap();
         assert!(diff.contains("-[{\"id\":\"one\"}]"), "{diff}");
         assert!(diff.contains("+[{\"id\":\"two\"}]"), "{diff}");
 
