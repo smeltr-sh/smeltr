@@ -48910,7 +48910,7 @@
           },
           "422": {
             "$ref": "#/components/responses/GET_api_settings_workers",
-            "description": "The stored time cannot be read, or is not from 60 to 2592000 seconds. Set another with `PUT /api/settings/workers`."
+            "description": "The stored time cannot be read, or is not between 60 and 2592000 seconds. Set another with `PUT /api/settings/workers`."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_settings_workers"
