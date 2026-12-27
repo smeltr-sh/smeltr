@@ -276,9 +276,8 @@ grok(text, ["%{INT:status}"], {patterns: {NAME: "regex"}, formats: {ts: "%d/%m/%
 lookup("geo", ip, {match: "cidr", column: "net", first: true, fields: {city: "city_name", cc: ["country", "?"]}})
 ```
 
-`Object.assign($, f(…))` writes into the record: on each record, every key it
-finds replaces what was under that name, whoever wrote it, and a key it does
-not find leaves the prior value. Last write wins. `$ = f(…)` replaces the
+`Object.assign($, f(…))` merges into the record, as it merges any object
+([below](#a-name-is-a-leaf-or-an-object)). `$ = f(…)` replaces the
 record with what the parse gives. Each bound field is a declared field
 of the parse, converted to its type, and a key no field claims goes to the
 unclaimed fields. `x = f(…)` makes `x` the object the parse gives, and binds a
@@ -297,8 +296,7 @@ custom pattern that is only `%{NAME}` gives `NAME`'s type. Any other capture is
 schemas type as it lays it into the unclaimed fields: a value that does not
 convert becomes null and raises an exception on its record. A key no schema types
 keeps what it arrived as. Every such key stays a variant to the steps after the
-parse, so a step that reads one by name declares it. A `json`, `kv`, `cef` or
-`xml` parse lays keys no guard reaches, so it runs outside every `if` and loop.
+parse, so a step that reads one by name declares it.
 
 `grok`'s built-in patterns include whole lines, a syslog line or a web access
 log line, and each of those names its own fields as the Elastic Common Schema
@@ -500,9 +498,8 @@ switch (c) { case "a": x = 1; break; default: x = 0; }
   loop and a `try`.
 - `$ = e` replaces the record's fields and unclaimed fields; the engine's
   `__` fields and the locals stay, and `_raw` goes unless `e` carries it.
-  Inside an `if`, a loop or a `try` it does so on the records it runs on, and, as
-  with `Object.assign($, a)`, an `e` that may hold keys nothing names is a
-  compile error there.
+  Inside an `if`, a loop or a `try` it does so on the records it runs on. In a
+  `try`, a record whose parse fails keeps what it had.
 - A `try` stops where an exception happens: the record leaves the body, and every
   block and loop inside it, for the nearest `try` with a `catch`. A write
   whose value fails does not happen: the name keeps what it held. The `catch`
@@ -562,16 +559,18 @@ object.
 
 A spread `...p` lays `p` over what is before it: each leaf over the leaf of
 its name where it holds a value, each object over the object of its name, and
-its unclaimed fields over the unclaimed fields there, a key at a time. A
-variant lays down the keys its value has on each record. A spread takes an object
-or a variant, by name or as a literal; a spread of a scalar is a compile
-error. A variant that is no object on a record lays down nothing there.
-`Object.assign(p, a)` is `p = {...p, ...a} as T`, `T` the type `p` holds, so a
-closed `p` keeps only its fields; each source merges in turn, and a parse,
-`Object.assign(v, grok(s, […]))`, is parsed first and merged as an object.
-Inside an `if` or a loop, `Object.assign($, a)` writes each key `a` is known to
-hold, as `key = a.key` would, so the records it skips keep theirs; an `a` that may
-hold other keys is a compile error there.
+its unclaimed fields over the unclaimed fields there, a key at a time. A null
+lays nothing. A key nothing names is converted to the type of the field it
+meets. A variant lays down the keys its value has on each record. A spread
+takes an object or a variant, by name or as a literal; a spread of a scalar is
+a compile error. A variant that is no object on a record lays down nothing
+there.
+`Object.assign(p, a)` merges `a` into `p` by that rule, whatever gives `a`: a
+name, a parse or a literal. Into a name it is `p = {...p, ...a} as T`, `T` the
+type `p` holds, so a closed `p` keeps only its fields. Into the record it is
+`$ = {...$, ...o}`, where `o` names what `a` gives. Each source merges in turn.
+Inside an `if`, a loop or a `try` it merges on the records it runs on, and the
+others keep what they had.
 `y = o` gives `y` the fields and
 unclaimed fields of `o`. A whole read of an object is the value its fields and
 unclaimed fields make, and the encoder nests them the same way.

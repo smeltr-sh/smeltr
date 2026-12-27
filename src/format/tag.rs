@@ -565,8 +565,8 @@ fn suggested(c: TagCounts, elements: Option<&Suggestion>) -> DataType {
     }
 }
 
-/// The fields `writes` make, one write at a time: a key goes from where it was, and a value lands at the end, where
-/// nothing takes the key away.
+/// The fields that `writes` make, as if applied one at a time. A written key leaves where it was, and its new value
+/// lands at the end. A write with no value takes the key away.
 pub(crate) fn write_each<'d>(writes: Vec<(Cow<'d, str>, Option<Tag<'d>>)>) -> Vec<(Cow<'d, str>, Tag<'d>)> {
     let mut last = Keys::default();
     for (key, value) in writes {

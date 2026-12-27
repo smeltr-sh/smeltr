@@ -436,12 +436,12 @@ impl Plan {
     }
 }
 
-/// The name `Compiler::with_object` gives an object while it is laid into another: a local's (`inline::lexical`), so
-/// the record leaves it out, and one code cannot spell.
+/// The name `Compiler::with_object` gives an object while it is laid into another. It is a local's name
+/// (`inline::lexical`), so the record leaves it out. Code cannot spell it.
 const OBJECT_TEMP: &str = "__loc0_#object";
 
-/// Where the schemas the pipeline produces name what a parse writes into `target`: a parse into `OBJECT_TEMP` becomes
-/// the record.
+/// The path by which the pipeline's schemas name what a parse writes into `target`. A parse into `OBJECT_TEMP` becomes
+/// the record, so its path is empty.
 fn schema_path(target: &str) -> &str {
     match target {
         OBJECT_TEMP => "",
@@ -2185,7 +2185,8 @@ impl Compiler<'_> {
         let writes = match (typed, self.syms.node(target)) {
             (false, Some(Node::Object(_))) if replaces => writes,
             (false, Some(node)) => {
-                // `Object.assign` lays keys in an object, which its value's type says (`object_assign`).
+                // `object_assign` casts its merge to the object's shape, so for that cast the object's type is the
+                // shape.
                 let laid = shape(&self.syms, node, true);
                 let held = match &value.kind {
                     ExprKind::Coerce { ty, .. } if *ty == laid => laid,
@@ -2265,7 +2266,7 @@ impl Compiler<'_> {
         let Here { id, .. } = here;
         let root = target == tree::ROOT;
         for source in sources {
-            // A literal is an object as any other: its nulls lay nothing, and its objects merge.
+            // A literal is an object like any other: its nulls lay nothing, and its objects merge.
             if matches!(source.kind, ExprKind::Object(_)) {
                 self.with_object(source, here, |c, object| {
                     c.object_assign(target, std::slice::from_ref(object), declares, typed, here)
@@ -2325,8 +2326,8 @@ impl Compiler<'_> {
         }
     }
 
-    /// Run `write` with a name that holds `value`, an object the code writes or a parse gives, so what lays it down
-    /// reads each field of it from a slot. The name is gone after.
+    /// Run `write` with a name that holds `value`, an object the code writes or a parse gives, so the code that lays it
+    /// down reads each of its fields from a slot. The name is gone after.
     fn with_object(&mut self, value: &Expr, here: Here, write: impl FnOnce(&mut Self, &Expr)) {
         let scope = self.syms.open_scope(OBJECT_TEMP);
         match ParseCall::of(value) {
@@ -2421,7 +2422,7 @@ impl Compiler<'_> {
                 }
             }
         }
-        // An object the record does not hold yet takes the record's key of its name ahead of the write, so a row that
+        // An object the record does not have yet takes the record's key of its name ahead of the write, so a row that
         // skips the write keeps it.
         if blended {
             for (place, _) in writes.iter().filter(|(p, _)| matches!(p, Place::Unclaimed(_))) {
@@ -4496,7 +4497,7 @@ impl Compiler<'_> {
         for (name, (read_slot, write_slot)) in names.iter().zip(accumulators) {
             let after = self.syms.type_of(*write_slot).clone();
             let Some(r) = read_slot else { continue };
-            // A variant holds any type, and a `null` meets any. A row that runs no trip keeps a variant
+            // A variant is compatible with any type, and a `null` meets any. A row that runs no trip keeps a variant
             // it held before, so the result is a variant.
             if *self.syms.type_of(*r) == DataType::Variant {
                 // Safe to retype: the loop made `write_slot` after any open snapshot, and a restore drops every slot

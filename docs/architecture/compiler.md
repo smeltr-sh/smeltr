@@ -98,8 +98,9 @@ Resolution walks the tree: `a.b.c` is the leaf `c` under the object `a.b`.
 A parser's slots are its declared fields. So a record key a step reads is a
 field its parser declares, and a declared object is its leaves. A parser that
 discovers keys lays every other key into the unclaimed fields of the deepest
-object at its name. No guard reaches the unclaimed fields, so a dynamic parser
-under a guard is a compile error.
+object at its name. A write under a guard reaches the unclaimed fields as it
+reaches a leaf: it goes to a fresh slot and is blended into the prior value. So
+a parse, or any other object, merges on the rows the guard takes.
 
 The plan carries the tree to the encoder, which writes each object's fields
 over its unclaimed fields. So a step that writes a name claims the record's
