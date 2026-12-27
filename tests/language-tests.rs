@@ -972,35 +972,27 @@ fn a_literals_value_keeps_its_type_over_a_key_nothing_names() {
     );
 }
 
-/// A merge into the record merges each of the engine's own fields into the one the pipeline wrote, wherever it stands. A
-/// key of that name in a record's data is no such field: it never picks where the record goes.
+/// A write of the whole record names none of the engine's own fields. A key of that name in a record's data is no such
+/// field, wherever it comes from.
 #[test]
-fn a_merge_into_the_record_reaches_the_engines_fields_and_never_their_names_in_the_data() {
-    let row = |topic| format!(r#"{{"f": true, "t": {topic}, "__destination": {{"topic": "data"}}}}"#);
-    for place in ["#", "if (f) { # }", "try { # } catch { }"] {
-        for (made, kept) in [
-            ("__destination = {topic: null as str};", "{}"),
-            (r#"__destination = {topic: "z"};"#, r#"{"r": "z"}"#),
-        ] {
-            let merge = place.replace('#', "Object.assign($, {__destination: {topic: t}});");
-            case(
-                &format!(
-                    "f: bool; t: str; Object.assign($, json(_raw)); {made} {merge} $ = {{r: __destination.topic}};"
-                ),
-                &[&row(r#""a""#), &row("null")],
-                Rows(&[(r#"{"r": "a"}"#, None), (kept, None)]),
-            );
-        }
-        let merge = place.replace(
-            '#',
-            "Object.assign($, {__destination: {topic: t}}); r = __destination.topic;",
-        );
-        case(
-            &format!("f: bool; t: str; Object.assign($, json(_raw)); {merge} $ = {{r: r}};"),
-            &[&row(r#""a""#), &row("null")],
-            Rows(&[(r#"{"r": "a"}"#, None), ("{}", None)]),
-        );
+fn a_write_of_the_record_names_none_of_the_engines_fields() {
+    for write in [
+        "Object.assign($, {__destination: {topic: s}});",
+        "if (f) { Object.assign($, {__destination: {topic: s}}); }",
+        "Object.assign($, {__destination: {topic: s}, ...v});",
+        "o = {__destination: {topic: s}}; Object.assign($, o);",
+        "$ = {a: 1, __destination: {topic: s}};",
+    ] {
+        let code = format!("f: bool; s: str; Object.assign($, json(_raw)); v: {{...}} = $.v; {write}");
+        case(&code, &[], Error(&["`__destination.topic = …`"]));
     }
+    case(
+        r#"s: str; Object.assign($, json(_raw)); __destination = {topic: "z"}; Object.assign($, json(s)); Object.assign($, v); $ = {t: __destination.topic};"#,
+        &[
+            r#"{"s": "{\"__destination\": {\"topic\": \"data\"}}", "v": {"__destination": {"topic": "data"}}, "__destination": {"topic": "data"}}"#,
+        ],
+        Rows(&[(r#"{"t": "z"}"#, None)]),
+    );
 }
 
 /// An exception names the key a literal lays, as the author wrote it.

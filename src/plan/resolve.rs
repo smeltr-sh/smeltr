@@ -84,8 +84,8 @@ pub struct SymbolTable {
     /// Slots null on every row: each was bound to null, or to a copy of another such slot, where nothing or only null
     /// was before.
     pub(crate) nulls: HashSet<SlotId>,
-    /// The constant each slot holds that an object being laid into another fills with one (`Compiler::with_object`).
-    pub(crate) filled: HashMap<SlotId, Ir>,
+    /// Slots that hold a value on every row an object is laid on (`Compiler::with_object`): a literal's constants.
+    pub(crate) filled: HashSet<SlotId>,
     /// Slots a parse or a lookup wrote over what its name held before: its output, else the prior.
     pub(crate) blends: HashSet<SlotId>,
     /// Names whose read is a slot's value where it holds one, else what the tree reads there (`over_plan_output`).
@@ -175,7 +175,7 @@ impl SymbolTable {
             open: Vec::new(),
             opened: 0,
             nulls: HashSet::new(),
-            filled: HashMap::new(),
+            filled: HashSet::new(),
             blends: HashSet::new(),
             unwritten: None,
             read_unwritten: Vec::new(),
@@ -194,7 +194,7 @@ impl SymbolTable {
             open: Vec::new(),
             opened: 0,
             nulls: HashSet::new(),
-            filled: HashMap::new(),
+            filled: HashSet::new(),
             blends: HashSet::new(),
             unwritten: None,
             read_unwritten: Vec::new(),

@@ -502,7 +502,8 @@ switch (c) { case "a": x = 1; break; default: x = 0; }
   local hides among them; the locals stay. It is refused inside an `if`, a
   loop and a `try`.
 - `$ = e` replaces the record's fields and unclaimed fields; the engine's
-  `__` fields and the locals stay, and `_raw` goes unless `e` carries it.
+  `__` fields and the locals stay, and `_raw` goes unless `e` carries it. An
+  `e` that names a `__` field is a compile error.
   Inside an `if`, a loop or a `try` it does so on the records it runs on. In a
   `try`, a record whose parse fails keeps what it had.
 - A `try` stops where an exception happens: the record leaves the body, and every
