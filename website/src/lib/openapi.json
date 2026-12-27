@@ -26300,6 +26300,25 @@
                       },
                       "type": "array"
                     },
+                    "column_descriptions": {
+                      "items": {
+                        "maxItems": 3,
+                        "minItems": 3,
+                        "prefixItems": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "string"
+                          }
+                        ],
+                        "type": "array"
+                      },
+                      "type": "array"
+                    },
                     "dictionary": {
                       "anyOf": [
                         {
@@ -26460,6 +26479,25 @@
                     "bloom_filters": {
                       "items": {
                         "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "column_descriptions": {
+                      "items": {
+                        "maxItems": 3,
+                        "minItems": 3,
+                        "prefixItems": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "string"
+                          }
+                        ],
+                        "type": "array"
                       },
                       "type": "array"
                     },

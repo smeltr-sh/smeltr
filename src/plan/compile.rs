@@ -761,16 +761,14 @@ pub(crate) fn compile_steps(
     }
     if !stops_early {
         let record = crate::plan::dictionary::record_type(&plan, crate::plan::config::DEFAULT_TAG_FIELD);
-        let strays = (plan.column_descriptions.iter())
-            .filter(|(path, _)| !crate::plan::dictionary::has_field(&record, path))
-            .map(|(path, (step, _))| {
-                let why = "which is not a field of the pipeline's record";
-                CompileError::new(
-                    Some(*step),
-                    format!("`{COLUMN_DESCRIPTIONS}` describes `{path}`, {why}"),
-                )
-            });
-        plan.warnings.extend(strays);
+        for (path, (step, _)) in &plan.column_descriptions {
+            if !crate::plan::dictionary::has_field(&record, path) {
+                let why = format!(
+                    "`{COLUMN_DESCRIPTIONS}` describes `{path}`, which is not a field of the pipeline's record"
+                );
+                plan.warnings.push(CompileError::new(Some(*step), why));
+            }
+        }
     }
     let mut instrs = std::mem::take(&mut plan.instrs);
     let mut names = None;

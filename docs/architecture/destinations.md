@@ -66,8 +66,9 @@ With `evolve schema` on, smeltr gives an Iceberg or Delta table and its columns
 their comments, in one commit when a destination opens the table. A table
 without a comment takes the first `__destination.tableDescription` that is not
 blank among the records it is opened for. Each column without a
-comment—including nested columns—takes the description of its field. If multiple
-schemas provide a description for a field, the first one produced by the
+comment—including nested columns—takes the description of its field. A pipeline
+describes its own fields in `__destination.columnDescriptions`, which comes
+before its schemas. If multiple schemas provide a description for a field, the first one produced by the
 pipeline is used. A comment is cut to one line of at most 255 bytes, the most
 AWS Glue takes. Smeltr never changes a comment that is already there. A comment
 that someone clears is given again the next time a destination opens the table.

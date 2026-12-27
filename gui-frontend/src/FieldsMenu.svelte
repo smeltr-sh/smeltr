@@ -234,7 +234,7 @@
                     }}>Show step</button
                   ></span
                 >
-              {:else if describes.ondescribe}
+              {:else}
                 <input
                   type="text"
                   class="description"
@@ -242,9 +242,10 @@
                   placeholder={tree?.description(f.path)}
                   value={own?.text ?? ''}
                   title={text}
+                  readonly={!describes.ondescribe}
                   onchange={(e) => describes.ondescribe?.(f.path, e.currentTarget.value.trim())}
                 />
-              {:else}<span class="ellipsis" class:dim={!own} title={text}>{text}</span>{/if}
+              {/if}
             {/if}
           </label>
         {/each}

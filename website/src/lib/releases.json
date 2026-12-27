@@ -463,6 +463,10 @@
           {
             "text": "A pipeline can now describe the Iceberg or Delta table that it writes. Set `__destination.tableDescription` to the text. Smeltr adds it as the table's comment when it opens the table, if evolve schema is on. Smeltr never changes a comment that a table already has.",
             "prs": [0]
+          },
+          {
+            "text": "You can now describe a pipeline's fields without a schema. In the pipeline editor, open the Fields menu and type in the description column. Smeltr makes the text the comment of that column in an Iceberg or Delta table. It takes the place of the description in the pipeline's schemas.",
+            "prs": [0]
           }
         ]
       },

@@ -21,6 +21,8 @@ export const RAWS = ['1', '2', '3'];
 export const SAMPLED = RAWS.flatMap((_raw) => Array.from({ length: 20 }, () => ({ _raw })));
 const BLOOM_FILTERS = '__destination.bloomFilters';
 const SORT_ORDER = '__destination.sortOrder';
+/** Where a step describes `_raw`, the field the Fields menu always has. */
+const DESCRIPTION = '__destination.columnDescriptions._raw';
 /** The callee whose field is an array, which an Unroll step unrolls. */
 export const ARRAY_CALLEE = 'callee-b';
 const ARRAY = `${ARRAY_CALLEE}.at`;
@@ -550,6 +552,8 @@ const disable: Move = {
   },
 };
 
+const runs = (step: StepModel) => !('disabled' in step && step.disabled);
+
 /** Whether the step writes a list of columns the editor suggested: `list`, or either. */
 const writesColumns = (step: StepModel, list?: string) =>
   step.type === 'eval' && (list ? [list] : [BLOOM_FILTERS, SORT_ORDER]).includes(step.target);
@@ -561,7 +565,7 @@ const makesClient = (step: StepModel) => step.type === 'call' && step.pipeline =
  * runs. */
 function suggests(m: Model, list: string, raws: number): boolean {
   if (!m.sampled || brokenStep(m)) return false;
-  const running = flat(m.editing).filter((s) => !('disabled' in s && s.disabled));
+  const running = flat(m.editing).filter(runs);
   const taken = running.map((s) =>
     s.type === 'drop' ? s.condition : s.type === 'remove' ? s.filter : '',
   );
@@ -612,10 +616,50 @@ const addSortOrder: Move = {
   },
 };
 
-/** The steps that `fill` edits. Call, Remove and Unroll steps keep what they were added with, and so does the step that
- * writes suggested columns. */
+const describes = (step: StepModel) => step.type === 'eval' && step.target === DESCRIPTION;
+
+/** The step whose description of `_raw` the pipeline keeps: the last that runs. */
+const describer = (m: Model) => flat(m.editing).findLast((s) => runs(s) && describes(s));
+
+const describeField: Move = {
+  name: 'describe-field',
+  // The menu changes only a step at the top, and a field that no step takes away.
+  weight: (m) => {
+    const step = describer(m);
+    const kept = !flat(m.editing).some(
+      (s) => s.type === 'remove' && runs(s) && s.fields.includes('_raw'),
+    );
+    return m.sampled && !brokenStep(m) && kept && (!step || m.editing.includes(step)) ? 2 : 0;
+  },
+  run: async (j) => {
+    const { page, rng, model } = j;
+    const step = describer(model);
+    const text = step && rng.chance(3) ? '' : `about ${model.made++}`;
+    await page.getByRole('button', { name: 'Choose fields' }).click();
+    const box = page.getByRole('textbox', { name: 'description of _raw', exact: true });
+    // The menu shows what the last preview found.
+    if (step?.type === 'eval') await expect(box).toHaveValue(JSON.parse(step.expr));
+    await box.fill(text);
+    await box.press('Enter');
+    await page.keyboard.press('Escape');
+    if (step?.type === 'eval' && text) step.expr = JSON.stringify(text);
+    else if (step) {
+      model.editing.splice(model.editing.indexOf(step), 1);
+      keepPause(model);
+    } else {
+      const card = cardOn(page, { path: [], steps: [] }, model.editing.length);
+      const id = (await card.getAttribute('id'))!.slice('step-'.length);
+      const expr = JSON.stringify(text);
+      model.editing.push({ type: 'eval', id, target: DESCRIPTION, expr, disabled: false });
+    }
+    return text ? `describe _raw as ${text}` : 'take the description of _raw away';
+  },
+};
+
+/** The steps that `fill` edits. Call, Remove and Unroll steps keep what they were added with, and so do the steps that
+ * write suggested columns or a description. */
 const edited = (step: StepModel) =>
-  !['call', 'remove', 'unroll'].includes(step.type) && !writesColumns(step);
+  !['call', 'remove', 'unroll'].includes(step.type) && !writesColumns(step) && !describes(step);
 
 const edit: Move = {
   name: 'edit',
@@ -811,6 +855,7 @@ export const MOVES: readonly Move[] = [
   disable,
   addFilters,
   addSortOrder,
+  describeField,
   edit,
   fields,
   fold,
@@ -1019,7 +1064,7 @@ function stepErrors(model: Model): Map<string, string[]> {
         );
     }
   }
-  const running = all.filter((s) => !('disabled' in s && s.disabled));
+  const running = all.filter(runs);
   if (!broken.size && !running.some(makesClient))
     for (const s of running.filter((s) => writesColumns(s)))
       broken.set(s.id, [`${CLIENT} is not a field`]);

@@ -1898,6 +1898,22 @@ mod tests {
         assert_eq!(filters_suggested(40, code), ["n", "source.ip", "user"]);
     }
 
+    #[test]
+    fn each_column_description_comes_back_with_the_step_that_gives_it() {
+        let config = serde_json::json!({"version": 1, "pipelines": [{"id": "p", "name": "P", "steps": [
+            {"id": "first", "type": "code",
+             "body": r#"n = 1; user.name = "u"; __destination.columnDescriptions = { n: "old", user: { name: "Who" } };"#},
+            {"id": "last", "type": "eval",
+             "assignments": [{"target": "__destination.columnDescriptions.n", "expr": "\"new\""}]},
+        ]}]});
+        let preview = previewed_over(config.to_string(), &crate::heartbeat::CaptureBatch::pasted(vec![]));
+        assert_eq!(preview.stage, None);
+        assert_eq!(
+            serde_json::json!(preview.column_descriptions),
+            serde_json::json!([["last", "n", "new"], ["first", "user.name", "Who"]])
+        );
+    }
+
     /// The columns come back whether or not there are records, and bloom filter columns are left out. Only a `bool` or
     /// `bytes` column comes with its type.
     #[test]

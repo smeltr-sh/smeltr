@@ -79,7 +79,7 @@ impl Fields {
 }
 
 /// One contract, by its id in the bundle.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Schema {
     pub(crate) id: String,
     pub(crate) title: String,
@@ -121,10 +121,8 @@ impl Schema {
             elasticsearch: None,
         });
         Schema {
-            id: String::new(),
-            title: String::new(),
-            description: String::new(),
             fields: fields.collect(),
+            ..Schema::default()
         }
     }
 }

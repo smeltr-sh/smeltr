@@ -8007,7 +8007,8 @@
           "__destination.table",
           "__destination.bloomFilters",
           "__destination.sortOrder",
-          "__destination.tableDescription"
+          "__destination.tableDescription",
+          "__destination.columnDescriptions"
         ],
         "form": [
           {
@@ -8348,7 +8349,8 @@
         "reads": [
           "__destination.table",
           "__destination.sortOrder",
-          "__destination.tableDescription"
+          "__destination.tableDescription",
+          "__destination.columnDescriptions"
         ],
         "form": [
           {

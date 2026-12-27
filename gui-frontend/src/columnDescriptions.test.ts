@@ -46,16 +46,26 @@ test('a new description goes in the last step that describes a field, or in a ne
   ]);
   // A disabled step describes nothing.
   const off = [evalStep('off', { a: 'x' }, true)];
-  describeColumn(off, 'b', 'of b');
-  expect(off).toHaveLength(2);
+  describeColumn(off, 'a', 'of a');
+  expect(assigned(off)).toEqual([[`${target('a')} = "x"`], [`${target('a')} = "of a"`]]);
+});
+
+test('a description that a later step replaces cannot be changed in the menu', () => {
+  const steps: Step[] = [
+    evalStep('own', { a: 'of a' }),
+    { type: 'code', id: 'code', filter: '', disabled: false, body: '' },
+  ];
+  const column_descriptions = [['code', 'a', 'of code']];
+  const found = describedBy(steps, { ok: true, column_descriptions } as unknown as PreviewResult);
+  expect(found.get('a')?.own).toBe(false);
 });
 
 test('a description is changed where it is, and an empty one is taken away with a step left empty', () => {
   const steps = [evalStep('one', { a: 'of a', b: 'of b' }), evalStep('two', { c: 'of c' })];
-  describeColumn(steps, 'a', 'changed', 'one');
+  describeColumn(steps, 'a', 'changed');
   expect(assigned(steps)[0][0]).toBe(`${target('a')} = "changed"`);
-  describeColumn(steps, 'a', '', 'one');
-  describeColumn(steps, 'c', '', 'two');
+  describeColumn(steps, 'a', '');
+  describeColumn(steps, 'c', '');
   describeColumn(steps, 'd', '');
   expect(assigned(steps)).toEqual([[`${target('b')} = "of b"`]]);
 });

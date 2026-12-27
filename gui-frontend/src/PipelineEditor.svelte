@@ -1791,9 +1791,7 @@
           onassign={readOnly ? undefined : assignField}
           describing={{
             descriptions,
-            ondescribe: readOnly
-              ? undefined
-              : (path, text) => describeColumn(steps, path, text, descriptions.get(path)?.step),
+            ondescribe: readOnly ? undefined : (path, text) => describeColumn(steps, path, text),
             onjump: (step) => (jumpToStepId = step),
           }}
           preview={(steps, sample, filter) => fetchPreview(steps, sample, { filter })}
