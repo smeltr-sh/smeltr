@@ -28,8 +28,8 @@ flowchart LR
 `/api/auth/oidc/*` and the ACME challenge,
 `/.well-known/acme-challenge/{token}`, are how a caller gets a credential or
 what it needs to trust one. `/api/docs*` is the user docs. `/api/health` reports
-the leader's version and whether it can read its store. None of these answers
-with anything a stranger may not see.
+the leader's version and whether it can read its store. None of these return
+sensitive data.
 
 The gate also lets through the routes that read, renew and end a session and
 the one that changes a password. Each reads the session itself, so a person
