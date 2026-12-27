@@ -474,6 +474,10 @@
             "prs": [1702]
           },
           {
+            "text": "The Size a worker page in the docs now estimates how many workers you need, and how many cores and how much memory to give each one. Enter how much uncompressed data you get per day, and choose your average record size. The estimate has no extra room, so add some for busy times and for compaction of Iceberg and Delta tables.",
+            "prs": [2055]
+          },
+          {
             "text": "To write a script that calls the leader's API, start with the new API pages in the docs. In the API reference, choose your release to see every request it supports. For each request, the reference shows the access it needs and an example.",
             "prs": [1703, 1760]
           },
@@ -594,6 +598,10 @@
           {
             "text": "Saving a list, such as an area's destinations, is now refused if Smeltr cannot read the file that holds it. The error names the file. Repair or delete the file, then save again. Before, the save replaced the file, and everything in it was lost from the branch without a warning.",
             "prs": [1918]
+          },
+          {
+            "text": "In your code and conditions, `isNull`, `== null`, `!= null` and `??` now always treat an object as null if it has no fields or all its fields are null. `keys` and `entries` now always leave out a field that holds such an object. Before, some of these objects counted as values, such as `{}` in an array or in a field declared as a `variant`.",
+            "prs": [2052]
           },
           {
             "text": "In a Code step, a number, text or an object that you add to an `array<variant>` with `push` or `insert` now keeps its value. Before, a number or an object became null, and text made the whole batch fail.",

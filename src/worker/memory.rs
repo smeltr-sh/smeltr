@@ -947,6 +947,53 @@ mod tests {
         assert_eq!(guide, serde_json::json!(sized));
     }
 
+    /// Where the sizing guide states two least sizes for a source, each is what the worker sets aside for one, rounded
+    /// up to a whole MiB.
+    #[test]
+    fn the_sizing_guide_states_what_a_source_is_set_aside() {
+        let set_aside = |source: serde_json::Value| {
+            let file = serde_json::json!({ "version": 1, "sources": [source] }).to_string();
+            let source = &crate::config_file::load_str(&file).unwrap().topology.sources[0];
+            let fetches = source_part(source).map_or(0, |part| part.bytes);
+            (source_reserve(&source.kind).unwrap() as u64 + fetches).div_ceil(MIB as u64)
+        };
+        let list = |after: &str| {
+            set_aside(serde_json::json!({ "id": "in", "type": "s3List", "bucket": "logs", "afterCommit": after }))
+        };
+        let table = set_aside(serde_json::json!({
+            "id": "in", "type": "delta", "location": "s3://lake/t", "fields": [{ "name": "id", "type": "i64" }]
+        }));
+        let query = |mode: serde_json::Value| {
+            set_aside(serde_json::json!({
+                "id": "in", "type": "postgres", "host": "db.internal", "database": "auth", "user": "reader",
+                "password": { "secret": "pg", "version": 1 }, "query": "SELECT id FROM events", "mode": mode,
+                "fields": [{ "name": "id", "type": "i64" }]
+            }))
+        };
+        let polling = query(serde_json::json!({ "type": "everyPoll" }));
+        let comparing = query(serde_json::json!({ "type": "comparing", "key": ["id"] }));
+        let (deleting, keeping) = (list("delete"), list("keep"));
+
+        let guide: serde_json::Value =
+            serde_json::from_str(include_str!("../../website/src/lib/worker-sizing.json")).unwrap();
+        let states = |id: &str, least: String, more: String| {
+            let mut parts = guide["parts"].as_array().unwrap().iter();
+            let row = parts.find(|part| part["id"] == id).unwrap();
+            assert_eq!(row["least"], least);
+            assert!(row["what"].as_str().unwrap().contains(&more), "{row}");
+        };
+        states(
+            "objectRecord",
+            format!("{deleting} MiB, or {table} MiB for Delta and Iceberg"),
+            format!("add {} MiB", keeping - deleting),
+        );
+        states(
+            "sqlResult",
+            format!("{polling} MiB, or {comparing} MiB with mode “By comparing values”"),
+            format!("{} MiB more is reserved", comparing - polling),
+        );
+    }
+
     /// The weights are the whole split, however many sources and destinations a worker runs and whatever their kinds.
     #[test]
     fn the_split_does_not_follow_the_number_of_sources_or_destinations() {
