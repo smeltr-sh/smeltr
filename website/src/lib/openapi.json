@@ -2521,7 +2521,7 @@
               "properties": {
                 "commits": {
                   "items": {
-                    "$ref": "#/components/schemas/AnswerCommitOut"
+                    "$ref": "#/components/schemas/AnswerCommitSummary"
                   },
                   "type": "array"
                 },
@@ -2545,6 +2545,12 @@
                     {
                       "type": "null"
                     }
+                  ]
+                },
+                "nextBefore": {
+                  "type": [
+                    "string",
+                    "null"
                   ]
                 },
                 "ok": {
@@ -9078,7 +9084,7 @@
         ],
         "type": "object"
       },
-      "AnswerCommitOut": {
+      "AnswerCommitSummary": {
         "properties": {
           "author": {
             "type": "string"
@@ -11003,7 +11009,7 @@
             "type": "integer"
           },
           "message": {
-            "$ref": "#/components/schemas/AnswerNoted"
+            "type": "string"
           },
           "since": {
             "format": "int64",
@@ -11027,7 +11033,7 @@
             ]
           },
           "message": {
-            "$ref": "#/components/schemas/AnswerNoted"
+            "type": "string"
           },
           "since": {
             "format": "int64",
@@ -32705,6 +32711,10 @@
             "$ref": "#/components/responses/GET_api_areas__area__pipelines__id__export",
             "description": "There is no pipeline with this ID in the area. Look it up in `GET /api/areas/{area}/pipelines`.\n\nThe commit in `at` is not on the branch or on main. Leave out `at` to read the newest commit."
           },
+          "409": {
+            "$ref": "#/components/responses/GET_api_areas__area__pipelines__id__export",
+            "description": "The pipeline uses a lookup table whose file is not on the branch or in the commit. `errors` names the file. Upload the file to a work branch with `POST /api/areas/{area}/lookups/upload`, in the area that has the table. Then set the table's `path` to the `path` in the answer, and send all of the area's tables with `PUT /api/areas/{area}/lookups`. Then export the pipeline from that branch."
+          },
           "422": {
             "$ref": "#/components/responses/GET_api_areas__area__pipelines__id__export",
             "description": "The area or `branch` is not a valid name, or `at` is not a full commit ID of 40 characters."
@@ -32895,6 +32905,10 @@
           "404": {
             "$ref": "#/components/responses/GET_api_areas__area__pipelines__id__export_contents",
             "description": "There is no pipeline with this ID in the area. Look it up in `GET /api/areas/{area}/pipelines`.\n\nThe commit in `at` is not on the branch or on main. Leave out `at` to read the newest commit."
+          },
+          "409": {
+            "$ref": "#/components/responses/GET_api_areas__area__pipelines__id__export_contents",
+            "description": "The pipeline uses a lookup table whose file is not on the branch or in the commit. `errors` names the file. Upload the file to a work branch with `POST /api/areas/{area}/lookups/upload`, in the area that has the table. Then set the table's `path` to the `path` in the answer, and send all of the area's tables with `PUT /api/areas/{area}/lookups`. Then export the pipeline from that branch."
           },
           "422": {
             "$ref": "#/components/responses/GET_api_areas__area__pipelines__id__export_contents",
@@ -34703,7 +34717,7 @@
           },
           "422": {
             "$ref": "#/components/responses/GET_api_areas__area__samples__id_",
-            "description": "The area or `branch` is not a valid name, or `at` is not a full commit ID of 40 characters."
+            "description": "The area or `branch` is not a valid name, or `at` is not a full commit ID of 40 characters.\n\nThe ID has no letter from A to Z and no digit, so no sample can have it. Look up the ID in `GET /api/areas/{area}/samples`."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_areas__area__samples__id_"
@@ -37024,7 +37038,7 @@
           },
           "422": {
             "$ref": "#/components/responses/GET_api_areas__area__tests__id_",
-            "description": "The area or `branch` is not a valid name, or `at` is not a full commit ID of 40 characters."
+            "description": "The area or `branch` is not a valid name, or `at` is not a full commit ID of 40 characters.\n\nThe ID has no letter from A to Z and no digit, so no test can have it. Look up the ID in `GET /api/areas/{area}/tests`."
           },
           "default": {
             "$ref": "#/components/responses/GET_api_areas__area__tests__id_"
@@ -39239,7 +39253,11 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_branches__name__deploy",
-            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
+            "description": "The branch is main. Name a work branch. To deploy a commit that is on main, use `POST /api/main/deploy`.\n\nA field is missing or unknown, or the leader does not accept a value. Read `errors`."
+          },
+          "502": {
+            "$ref": "#/components/responses/POST_api_branches__name__deploy",
+            "description": "The Git remote refused the push, or the leader could not reach the remote. `errors` says why. Fix the cause, and then send the request again."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_branches__name__deploy"
@@ -39590,7 +39608,11 @@
           },
           "422": {
             "$ref": "#/components/responses/POST_api_branches__name__overwrite",
-            "description": "A field is missing or unknown, or the leader does not accept a value. Read `errors`."
+            "description": "The branch is main. The leader never replaces main on the remote. Name a work branch.\n\n`hostTip` is not a commit ID. Send the branch's `push.hostTip` from `GET /api/branches`. If the branch has none, leave out `hostTip`.\n\nA field is missing or unknown, or the leader does not accept a value. Read `errors`."
+          },
+          "502": {
+            "$ref": "#/components/responses/POST_api_branches__name__overwrite",
+            "description": "The Git remote refused the push, or the leader could not reach the remote. `errors` says why. Fix the cause, and then send the request again."
           },
           "default": {
             "$ref": "#/components/responses/POST_api_branches__name__overwrite"
@@ -41527,7 +41549,7 @@
     },
     "/api/enrollment-codes": {
       "get": {
-        "description": "The answer never includes the code itself, which is shown only when it is issued.",
+        "description": "The answer never includes the code itself, which is shown only when it is issued. A code that can no longer be used stays in the list until every worker that used it is removed or forgotten.",
         "parameters": [],
         "responses": {
           "200": {
@@ -41681,7 +41703,7 @@
           },
           "409": {
             "$ref": "#/components/responses/POST_api_enrollment-codes",
-            "description": "The leader is rotating its authority, and a code issued now would stop working when the leader switches to the new authority. Wait until `rotation` in `GET /api/settings/tls` is null, or abandon the rotation with `DELETE /api/settings/tls/rotation`.\n\nThe leader's authority has expired. If the leader serves the certificate `leader`, replace the authority with `POST /api/settings/tls/rotation`. If it serves another, choose a certificate from a valid authority with `PUT /api/settings/tls`."
+            "description": "The leader is rotating its authority, and a code issued now would stop working when the leader switches to the new authority. Wait until `rotation` in `GET /api/settings/tls` is null, or abandon the rotation with `DELETE /api/settings/tls/rotation`.\n\nThe leader's authority has expired. If the leader serves the certificate `leader`, replace the authority with `POST /api/settings/tls/rotation`. If it serves another, choose a certificate from a valid authority with `PUT /api/settings/tls`.\n\nThe leader cannot serve the certificate that you chose, and workers cannot verify the one it serves instead. `unserved` in `GET /api/settings/tls` says why. Fix the cause and choose the certificate again with `PUT /api/settings/tls`, or choose another one."
           },
           "413": {
             "$ref": "#/components/responses/POST_api_enrollment-codes",
@@ -42454,14 +42476,25 @@
     },
     "/api/main/history": {
       "get": {
-        "description": "The newest commit is first. `deployed` is the commit that the workers run. `held` is present only if `deployed` is not main's newest commit. `held.head` is then the newest commit, and `held.behind` is how many commits the workers do not run yet. `limit` is 50 by default and 500 at most. Commits that change an area you cannot view are left out.",
+        "description": "The newest commit is first. `deployed` is the commit that the workers run. `held` is present only if `deployed` is not main's newest commit. `held.head` is then the newest commit, and `held.behind` is how many commits the workers do not run yet. `limit` is 50 by default and 500 at most. For older commits, send `nextBefore` as `before`. Stop when the answer has no `nextBefore`. Commits that change an area you cannot view are left out.",
         "parameters": [
+          {
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
           {
             "in": "query",
             "name": "limit",
             "required": false,
             "schema": {
-              "format": "uint32",
+              "format": "uint",
               "minimum": 0,
               "type": [
                 "integer",
@@ -42478,7 +42511,7 @@
                   "properties": {
                     "commits": {
                       "items": {
-                        "$ref": "#/components/schemas/AnswerCommitOut"
+                        "$ref": "#/components/schemas/AnswerCommitSummary"
                       },
                       "type": "array"
                     },
@@ -42502,6 +42535,12 @@
                         {
                           "type": "null"
                         }
+                      ]
+                    },
+                    "nextBefore": {
+                      "type": [
+                        "string",
+                        "null"
                       ]
                     },
                     "ok": {
@@ -42531,6 +42570,10 @@
             "$ref": "#/components/responses/GET_api_main_history",
             "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
+          "404": {
+            "$ref": "#/components/responses/GET_api_main_history",
+            "description": "`before` does not name a page of main's history. Send `nextBefore` from the last answer, or leave `before` out to start again."
+          },
           "default": {
             "$ref": "#/components/responses/GET_api_main_history"
           }
@@ -42546,7 +42589,7 @@
         "summary": "Read main's history and which commit is deployed",
         "x-smeltr-access": "Viewer in at least one area",
         "x-smeltr-body": null,
-        "x-smeltr-query": "limit?: integer"
+        "x-smeltr-query": "before?: string, limit?: integer"
       }
     },
     "/api/map": {

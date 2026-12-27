@@ -3826,7 +3826,7 @@ export function mintEnrollmentCode(
   return apiJson('/api/enrollment-codes', json('POST', request));
 }
 
-/** An enrollment code still outstanding: not spent out, not expired, not withdrawn. */
+/** An enrollment code that can still be used, or that brought in a worker the leader still has. */
 export interface EnrollmentCodeDto {
   id: string;
   groupId: string;
@@ -4719,7 +4719,7 @@ export type MapNode = {
   authorId: string;
   name: string;
   kind: MapNodeKind;
-  /** Absent for a pipeline. */
+  /** Absent for a pipeline, and for a source or destination whose settings do not load. */
   system?: MapSystem;
   /** A source's or destination's `type`, as its config names it. Absent for a pipeline. */
   type?: SourceDto['type'] | DestinationDto['type'];
@@ -4791,15 +4791,15 @@ export type ExceptionEdge = {
   kinds: string[];
 };
 
-/** Why one group has no graph: every problem `src/leader/map.rs` raised for it, as plain strings:
- * there is no second, structured form of the same message. */
+/** What is wrong in one group: why it did not load, or why a worker would refuse some of its sources
+ * and destinations. Plain strings: there is no second, structured form of the same message. */
 export type MapGroupError = {
   group: string;
   errors: string[];
 };
 
 /** The fleet's map, or why it has none at all. `ok` is false only for a problem that kept every
- * group from being read at all; one group failing to compile does not clear `nodes` -- it is named
+ * group from being read at all; one group failing to load does not clear `nodes` -- it is named
  * in `groupErrors` while every other group still draws. */
 export type MapResponse = {
   ok: boolean;
@@ -5586,11 +5586,14 @@ export interface HistoryResult {
   /** Present while a rollback holds the fleet behind `main`'s head. */
   held?: HeldDto;
   commits: CommitDto[];
+  /** What to send as `before` for the commits older than these, while there are any. */
+  nextBefore?: string;
 }
 
-/** `main`'s history, newest first, with what the fleet runs and any hold. */
-export function history(limit?: number): Promise<HistoryResult> {
-  return readJson(`/api/main/history${limit ? `?limit=${limit}` : ''}`);
+/** `main`'s history, newest first, with what the fleet runs and any hold. `before` is the `nextBefore` of the page
+ * before. */
+export function history(limit: number, before?: string): Promise<HistoryResult> {
+  return readJson(`/api/main/history?limit=${limit}${before ? `&before=${before}` : ''}`);
 }
 
 /** Deploy a commit already in `main`'s history. A rollback is this and

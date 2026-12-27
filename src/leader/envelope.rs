@@ -386,6 +386,8 @@ pub enum ErrorKind {
     Invalid,
     /// This caller may not, where another may: 403.
     Forbidden,
+    /// The Git remote refused it, or could not be reached: 502.
+    Remote,
 }
 
 impl ErrorKind {
@@ -396,6 +398,7 @@ impl ErrorKind {
             ErrorKind::NotFound => StatusCode::NOT_FOUND,
             ErrorKind::Invalid => StatusCode::UNPROCESSABLE_ENTITY,
             ErrorKind::Forbidden => StatusCode::FORBIDDEN,
+            ErrorKind::Remote => StatusCode::BAD_GATEWAY,
         }
     }
 }

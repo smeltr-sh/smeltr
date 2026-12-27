@@ -152,7 +152,6 @@ document's systems.
 The API's contract (`api.md`) is ahead of its routes. Not built:
 
 - `/api/worker/enroll` answering the envelope at its status.
-- `GET /api/main/history` taking a cursor. It accepts only `limit`, returning only the newest commits.
 
 ### Control plane
 
@@ -200,6 +199,7 @@ catalog's volume entry both wait on it.
 - **Browser tests reach only what a user story names,** and none reads Kafka or Elasticsearch.
 - **The functions that read an array's elements take an array of scalars** (Language). `includes`, `indexOf`, `lastIndexOf`, `sort` and `join` refuse an array of variants, of arrays or of objects.
 - **A typed source's NaN or infinity reaches the language.** The language's `f64` holds neither, but Avro, Postgres, MySQL and the OTLP and Prometheus receivers write one into an `f64` field as it is (`values::column`, `otlp::columns`), so a field `x` holds it while `x + 0` is null with an exception. A source that reads text refuses it.
+- **A guarded write of null under a key keeps the key's plain value** (Language). `if (g) { o.j.z = n; }`, where `n` is null and the record holds `j: 7`, leaves `o.j` at 7 on the records the `if` takes. The same write outside an `if` or a loop removes `j`.
 
 ### GUI
 

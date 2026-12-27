@@ -29,6 +29,9 @@ pub(crate) const ID_CLASHES: &str = "Another ID differs from this one only in ca
 pub(crate) const SAMPLE_IS_BROKEN: &str = "A file that cannot be read is stored under this ID. Delete it with `DELETE \
                                            /api/areas/{area}/samples/{id}` first, or use another ID.";
 
+const NOT_AN_ID: &str = "The ID has no letter from A to Z and no digit, so no sample can have it. Look up the ID in \
+                         `GET /api/areas/{area}/samples`.";
+
 pub(crate) fn routes() -> Routes<AppState> {
     Routes::new()
         .route(
@@ -53,7 +56,12 @@ pub(crate) fn routes() -> Routes<AppState> {
                      `columns`. A column with a `value` has that value in every row, and \
                      the rows leave it out. A 404 with a commit means that the commit does \
                      not have the sample.",
-                    refusing!(get_sample, 404 => NO_SAMPLE, 404 => NOT_IN_HISTORY, 422 => BAD_NAME_OR_COMMIT),
+                    refusing! { get_sample,
+                        404 => NO_SAMPLE,
+                        404 => NOT_IN_HISTORY,
+                        422 => BAD_NAME_OR_COMMIT,
+                        422 => NOT_AN_ID,
+                    },
                 )
                 .put(
                     "Create or replace a sample on a branch",
@@ -77,8 +85,7 @@ pub(crate) fn routes() -> Routes<AppState> {
                         404 => NO_GROUP,
                         409 => BRANCH_MOVED,
                         422 => BAD_WRITE,
-                        422 => "The ID has no letter from A to Z and no digit, so no sample can have it. Look up the \
-                            ID in `GET /api/areas/{area}/samples`.",
+                        422 => NOT_AN_ID,
                     },
                 ),
         )
@@ -128,6 +135,15 @@ async fn list_samples(
     Ok(Envelope::with(body, status, errors))
 }
 
+/// The sample stored under `id`, or `None` if the bundle holds no such file.
+pub(crate) fn read_sample(
+    files: &mut dyn config_file::FileSet,
+    id: &str,
+) -> Result<Option<config_file::SampleDto>, Refusal> {
+    config_file::sample_path(id).map_err(|e| Refusal::invalid(e.to_string()))?;
+    config_file::read_sample(files, id).map_err(|e| Refusal::internal(e.to_string()))
+}
+
 /// A sample at the branch's tip, or at the commit `at` names.
 async fn get_sample(
     AxPath((area, id)): AxPath<(String, String)>,
@@ -135,8 +151,7 @@ async fn get_sample(
 ) -> Result<Envelope<Sample>, Refusal> {
     let read = blocking(move || {
         let reading = q.open_in(&leader_data_dir(), &area)?;
-        let sample =
-            config_file::read_sample(&mut reading.files(), &id).map_err(|e| Refusal::internal(e.to_string()))?;
+        let sample = read_sample(&mut reading.files(), &id)?;
         Ok::<_, Refusal>((sample, reading.commit))
     })
     .await;

@@ -6,11 +6,13 @@
 //! are close together on it are close in every column. Rows of one cell are sorted by the columns in turn.
 //!
 //! The ranges come from how the table's values are spread. Each file's footer has the spread of its own rows and the
-//! ranges that put them on the curve ([`Footer`]). Compaction adds up the spread of the new files it reads ([`Day`]). Once
-//! a day it adds that to the spread of the table's newest data, which a property of the table's keeps with the table's
-//! ranges ([`Property`]). When the ranges no longer fit that spread, the table gets new ones.
+//! ranges that put them on the curve ([`Footer`]). A worker's compaction adds up the spread of the new files it reads
+//! ([`Day`]). Once a day it adds that to today's spread, unless the two are already alike. A table property keeps the
+//! spreads of the last five days with the table's ranges ([`Property`]). When the ranges no longer fit those spreads, the
+//! table gets new ones.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
@@ -25,8 +27,10 @@ use parquet::file::metadata::{KeyValue, ParquetMetaData};
 use serde::{Deserialize, Serialize};
 
 use super::SortOrder;
+use crate::core::time::DateTime;
 use crate::format::bytes_text::BytesForm;
-use crate::io::objects::{is_object_id, object_id};
+use crate::io::objects::is_hex;
+use crate::ops::civil::MICROS_PER_DAY;
 
 /// The table property that has a table's ranges ([`Property`]).
 pub(crate) const PROPERTY: &str = "smeltr.sortRanges";
@@ -37,8 +41,14 @@ const FOOTER_KEY: &str = "smeltr.sortColumns";
 /// How many bits number a column's ranges.
 const BITS: usize = 5;
 
+/// The characters of the id of a table's ranges, which only has to differ from those of the table's other ranges.
+pub(crate) const RANGES_ID_CHARS: usize = 8;
+
 /// How many ranges a column's values are divided into.
 const RANGES: usize = 1 << BITS;
+
+/// How many days' spreads a table keeps: those of the last days on which files were added ([`Property`]).
+const KEPT: usize = 5;
 
 /// How many values stand for a column's rows when its sketch makes ranges or is added at another weight. Each value
 /// stands for one part in this many of the rows.
@@ -131,21 +141,43 @@ fn in_total_order(value: f64) -> i64 {
     if bits < 0 { bits ^ i64::MAX } else { bits }
 }
 
-/// A sketch stores a point as its JSON.
+/// The byte before a number in a sketch.
+const NUMBER: u8 = 0;
+
+/// The byte before a text in a sketch.
+const TEXT: u8 = 1;
+
+/// A sketch stores a point as a byte that says which kind it is, then as the library stores an integer or a text.
 impl KllValue for Point<'static> {
-    const MIN_SERIALIZED_SIZE: usize = String::MIN_SERIALIZED_SIZE;
+    const MIN_SERIALIZED_SIZE: usize = 1 + String::MIN_SERIALIZED_SIZE;
 
     fn serialized_size(point: &Point) -> usize {
-        String::serialized_size(&json(point))
+        1 + match point {
+            Point::Number(number) => i64::serialized_size(number),
+            Point::Text(text) => String::MIN_SERIALIZED_SIZE + text.len(),
+        }
     }
 
     fn serialize(point: &Point, bytes: &mut SketchBytes) {
-        <String as KllValue>::serialize(&json(point), bytes);
+        match point {
+            Point::Number(number) => {
+                bytes.write_u8(NUMBER);
+                <i64 as KllValue>::serialize(number, bytes);
+            }
+            Point::Text(text) => {
+                bytes.write_u8(TEXT);
+                <String as KllValue>::serialize(&text.to_string(), bytes);
+            }
+        }
     }
 
     fn deserialize(input: &mut SketchSlice<'_>) -> Result<Point<'static>, Error> {
-        let text = <String as KllValue>::deserialize(input)?;
-        serde_json::from_str(&text).map_err(|e| Error::new(ErrorKind::InvalidData, e.to_string()))
+        let invalid = |why: String| Error::new(ErrorKind::InvalidData, why);
+        match input.read_u8().map_err(|e| invalid(e.to_string()))? {
+            NUMBER => <i64 as KllValue>::deserialize(input).map(Point::Number),
+            TEXT => <String as KllValue>::deserialize(input).map(|text| Point::Text(text.into())),
+            kind => Err(invalid(format!("no point is of kind {kind}"))),
+        }
     }
 }
 
@@ -169,7 +201,7 @@ impl Ranges {
     /// possible. The points are in order.
     fn new(order: &str, points: &[Vec<Point<'static>>]) -> Ranges {
         Ranges {
-            id: object_id(),
+            id: BytesForm::Hex.text(&crate::crypto::random_bytes(RANGES_ID_CHARS / 2)),
             order: order.to_string(),
             starts: points.iter().map(|points| starts(points)).collect(),
         }
@@ -178,7 +210,7 @@ impl Ranges {
     /// Whether they put rows on a curve in `order`.
     pub(crate) fn sorts(&self, order: &SortOrder) -> bool {
         *self.order == *order.name
-            && is_object_id(&self.id)
+            && is_hex(&self.id, RANGES_ID_CHARS)
             && self.starts.len() == order.keys.len()
             && self.starts.iter().all(|starts| starts.len() < RANGES)
     }
@@ -352,6 +384,15 @@ impl Spread {
         *self.order == *order.name && self.sketches.len() == order.keys.len()
     }
 
+    /// Whether no column has more than a ninth of its rows elsewhere than `other` has them, so that `other` can stand for
+    /// these rows too.
+    fn is_like(&self, other: &Spread) -> bool {
+        (self.points().iter().zip(&other.points())).all(|(own, other)| {
+            (own.iter().chain(other))
+                .all(|point| range_of(own, point).abs_diff(range_of(other, point)) <= MOST_IN_RANGE)
+        })
+    }
+
     /// How many rows these are.
     fn rows(&self) -> u64 {
         let rows = self.sketches.iter().map(|sketch| sketch.0.total_weight());
@@ -492,26 +533,21 @@ impl Footer {
 /// The files that compaction has read for the first time since the table's property was last written.
 #[derive(Default)]
 pub(crate) struct Day {
-    bytes: u64,
     /// The spread of their rows; None until it reads one.
     spreading: Option<Spreading>,
 }
 
 impl Day {
-    /// Counts a file of `bytes`, whose rows are ordered by `order` and whose footer says `footer`. Returns whether each
-    /// batch of its rows is still to be counted ([`Day::add`]), because its footer does not have their spread.
+    /// Counts a file whose rows are ordered by `order` and whose footer says `footer`. Returns whether each batch of
+    /// its rows is still to be counted ([`Day::add`]), because its footer does not have their spread.
     /// A file whose rewrite fails after this is counted again when it is tried again.
-    pub(crate) fn count(&mut self, order: &SortOrder, footer: Option<Footer>, bytes: u64) -> bool {
+    pub(crate) fn count(&mut self, order: &SortOrder, footer: Option<Footer>) -> bool {
         if footer.as_ref().is_some_and(|footer| footer.counted) {
             return false;
         }
         if (self.spreading.as_ref()).is_none_or(|spreading| spreading.order.name != order.name) {
-            *self = Day {
-                bytes: 0,
-                spreading: Spreading::new(order, None),
-            };
+            self.spreading = Spreading::new(order, None);
         }
-        self.bytes += bytes;
         if let (Some(spreading), Some(Footer { spread, .. })) = (&mut self.spreading, &footer) {
             spreading.spread.merge(spread);
         }
@@ -525,46 +561,42 @@ impl Day {
             .map_or(Ok(()), |spreading| spreading.add(std::slice::from_ref(batch)))
     }
 
-    /// What the property becomes, when it is `stored` and the table's sort order is `order`. None to leave it: until the
-    /// run that is `daily`, unless the table has no ranges yet. The property describes the last `most_bytes` of data.
+    /// The new value of the property, which is now `stored`, for a table sorted by `order`. None leaves it as it is, as
+    /// every run before the `daily` one does unless the table has no ranges yet. All the files that workers add on the
+    /// day of `now` go into one spread. When this worker's files are already like that spread, the value is `stored`.
     pub(crate) fn property(
         &self,
         stored: Option<&str>,
         order: &SortOrder,
         daily: bool,
-        most_bytes: u64,
+        now: DateTime,
     ) -> Option<String> {
         let day = &self.spreading.as_ref()?.spread;
         if !day.is_of(order) {
             return None;
         }
-        let stored = stored.and_then(|stored| Property::read(stored, order));
-        let is_due = match stored {
-            Some(_) => daily,
-            None => day.rows() >= FEWEST_ROWS,
+        let (present, mut newest) = match stored.and_then(|stored| Property::read(stored, order)) {
+            Some(kept) if daily => (Some(kept.ranges), kept.newest),
+            None if day.rows() >= FEWEST_ROWS => (None, BTreeMap::new()),
+            _ => return None,
         };
-        if !is_due {
-            return None;
+        let today = now.as_micros().div_euclid(MICROS_PER_DAY);
+        if newest.get(&today).is_some_and(|spread| day.is_like(spread)) {
+            return stored.map(str::to_string);
         }
-        let mut bytes = self.bytes.min(most_bytes);
-        let mut spread = Spread::new(order)?;
-        spread.merge_as(day, bytes);
-        if let Some(stored) = &stored {
-            let older_bytes = stored.bytes.min(most_bytes - bytes);
-            spread.merge_as(&stored.spread, older_bytes);
-            bytes += older_bytes;
+        newest.entry(today).or_insert(Spread::new(order)?).merge(day);
+        while newest.len() > KEPT {
+            newest.pop_first();
         }
-        let points = spread.points();
+        let points = Spread::sum(order, newest.values().cloned().map(Some))?.points();
         let fits = |ranges: &Ranges| {
             let mut columns = ranges.starts.iter().zip(&points);
             columns.all(|(starts, points)| fullest(starts, points) <= MOST_IN_RANGE)
         };
-        let present = stored.map(|stored| stored.ranges).filter(fits);
-        Some(json(&Property {
-            ranges: present.unwrap_or_else(|| Ranges::new(&order.name, &points)),
-            bytes,
-            spread,
-        }))
+        let ranges = present
+            .filter(fits)
+            .unwrap_or_else(|| Ranges::new(&order.name, &points));
+        Some(json(&Property { ranges, newest }))
     }
 }
 
@@ -572,17 +604,16 @@ impl Day {
 #[derive(Serialize, Deserialize)]
 pub(super) struct Property {
     pub(super) ranges: Ranges,
-    /// How the rows of the table's newest data are spread.
-    spread: Spread,
-    /// The size of that data.
-    bytes: u64,
+    /// How the rows that workers added on each of the table's newest days are spread, keyed by the day, counted from
+    /// the Unix epoch.
+    newest: BTreeMap<i64, Spread>,
 }
 
 impl Property {
     /// What the property `stored` has, when its ranges put rows on a curve in `order`.
     pub(super) fn read(stored: &str, order: &SortOrder) -> Option<Property> {
         let property: Property = serde_json::from_str(stored).ok()?;
-        (property.ranges.sorts(order) && property.spread.is_of(order)).then_some(property)
+        (property.ranges.sorts(order) && property.newest.values().all(|spread| spread.is_of(order))).then_some(property)
     }
 }
 
@@ -609,8 +640,7 @@ pub(crate) mod tests {
         let spread = spread_of(order, rows);
         json(&Property {
             ranges: Ranges::new(&order.name, &spread.points()),
-            bytes: 1,
-            spread,
+            newest: BTreeMap::from([(0, spread)]),
         })
     }
 
@@ -906,6 +936,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_sketch_gives_back_numbers_and_texts_as_it_took_them() {
+        let numbers = [i64::MIN, -1, 0, 1, i64::MAX].map(Point::Number);
+        let texts = ["", "a", "\"\\", "é"].map(|text| Point::Text(text.into()));
+        for points in [&numbers[..], &texts, &numbers[..1], &texts[..1], &[]] {
+            let mut sketch = Sketch::default();
+            points.iter().for_each(|point| sketch.0.update(point.clone()));
+            let read = Sketch::try_from(String::from(sketch.clone())).unwrap();
+            assert_eq!(read.points(), sketch.points());
+            assert_eq!(read.0.total_weight(), points.len() as u64);
+        }
+    }
+
+    /// A file from a build between releases can have its points as JSON. Its sketch is refused, so its rows are counted
+    /// again.
+    #[test]
+    fn a_sketch_of_points_stored_as_json_is_not_read() {
+        for points in [
+            &["0"; 3][..],
+            &["1"],
+            &["4611686018427387904", "-3"],
+            &["\"\"", "\"host\""],
+        ] {
+            let mut sketch = KllSketch::<String>::default();
+            points.iter().for_each(|point| sketch.update(point.to_string()));
+            let stored = BytesForm::Base64.text(&sketch.serialize());
+            assert!(Sketch::try_from(stored).is_err(), "{points:?}");
+        }
+    }
+
+    #[test]
     fn a_property_that_is_not_of_the_tables_order_leaves_a_plain_sort() {
         let rows = batch(vec![longs(0..100), longs(0..100)]);
         let plain = in_turn(&["a", "b"]).on_curve(None, "o");
@@ -917,7 +977,7 @@ pub(crate) mod tests {
         crowded.ranges.starts[1].push(Point::Number(1));
         let crowded = json(&crowded);
         let mut torn: serde_json::Value = serde_json::from_str(&text).unwrap();
-        torn["spread"]["sketches"][0] = "AAAA".into();
+        torn["newest"]["0"]["sketches"][0] = "AAAA".into();
         let torn = torn.to_string();
         for (stored, name) in [
             (None, "o"),
@@ -943,20 +1003,46 @@ pub(crate) mod tests {
     }
 
     /// A day that read one file of `rows`, whose footer does not have their spread.
-    fn day(order: &SortOrder, rows: &RecordBatch, bytes: u64) -> Day {
+    fn day(order: &SortOrder, rows: &RecordBatch) -> Day {
         let mut day = Day::default();
-        assert!(day.count(order, None, bytes));
+        assert!(day.count(order, None));
         day.add(rows).unwrap();
         day
     }
 
-    const MIB: u64 = 1 << 20;
+    /// A day that read 5000 rows of a table sorted by `order`, two columns of numbers. The second has those after `from`.
+    pub(crate) fn day_of_numbers(order: &SortOrder, from: i64) -> Day {
+        day(order, &rows_with(&mut Rng::seeded(1), |v| from + v))
+    }
 
-    /// The property of a table sorted by `order` after a daily run that read one file of `rows`, of `bytes`, when it was
-    /// `stored`. It describes at most 1000 MiB.
-    fn after(stored: Option<&Property>, order: &SortOrder, rows: &RecordBatch, bytes: u64) -> Property {
+    impl Day {
+        pub(crate) fn is_empty(&self) -> bool {
+            self.spreading.is_none()
+        }
+    }
+
+    /// How many rows the property `stored` describes.
+    pub(crate) fn rows_described(stored: &str) -> u64 {
+        let property: Property = serde_json::from_str(stored).unwrap();
+        property.newest.values().map(Spread::rows).sum()
+    }
+
+    /// Noon of the day `day`.
+    fn noon(day: i64) -> DateTime {
+        DateTime::from_micros(day * MICROS_PER_DAY + MICROS_PER_DAY / 2)
+    }
+
+    /// The property of a table sorted by `order` after a daily run that read one file of `rows`, when it was `stored`:
+    /// a day after its last.
+    fn after(stored: Option<&Property>, order: &SortOrder, rows: &RecordBatch) -> Property {
+        let next = stored.map_or(0, |stored| stored.newest.last_key_value().unwrap().0 + 1);
+        after_on(next, stored, order, rows)
+    }
+
+    /// [`after`], on the day `on`.
+    fn after_on(on: i64, stored: Option<&Property>, order: &SortOrder, rows: &RecordBatch) -> Property {
         let stored = stored.map(json);
-        let property = day(order, rows, bytes).property(stored.as_deref(), order, true, 1000 * MIB);
+        let property = day(order, rows).property(stored.as_deref(), order, true, noon(on));
         serde_json::from_str(&property.unwrap()).unwrap()
     }
 
@@ -976,20 +1062,17 @@ pub(crate) mod tests {
                 counted,
             })
         };
-        let counts = |day: &Day| {
-            let rows = |spreading: &Spreading| spreading.spread.rows();
-            (day.bytes, day.spreading.as_ref().map(rows))
-        };
+        let counts = |day: &Day| day.spreading.as_ref().map(|spreading| spreading.spread.rows());
         let mut day = Day::default();
-        assert!(!day.count(&order, footer(true), 10), "compaction wrote it");
-        assert_eq!(counts(&day), (0, None));
-        assert!(!day.count(&order, footer(false), 10));
-        assert_eq!(counts(&day), (10, Some(100)));
-        assert!(day.count(&order, None, 10));
+        assert!(!day.count(&order, footer(true)), "compaction wrote it");
+        assert_eq!(counts(&day), None);
+        assert!(!day.count(&order, footer(false)));
+        assert_eq!(counts(&day), Some(100));
+        assert!(day.count(&order, None));
         day.add(&rows).unwrap();
-        assert_eq!(counts(&day), (20, Some(200)));
-        assert!(day.count(&in_turn(&["b", "a"]).on_curve(None, "p"), None, 5));
-        assert_eq!(counts(&day), (5, Some(0)), "the table's sort order changed");
+        assert_eq!(counts(&day), Some(200));
+        assert!(day.count(&in_turn(&["b", "a"]).on_curve(None, "p"), None));
+        assert_eq!(counts(&day), Some(0), "the table's sort order changed");
     }
 
     #[test]
@@ -998,17 +1081,17 @@ pub(crate) mod tests {
         let rows = rows_with(&mut Rng::seeded(2), |v| v);
         let few = rows.slice(0, FEWEST_ROWS as usize - 1);
         assert!(
-            day(&order, &few, 10).property(None, &order, true, 1000).is_none(),
+            day(&order, &few).property(None, &order, true, noon(0)).is_none(),
             "too few rows"
         );
         assert!(
-            Day::default().property(None, &order, true, 1000).is_none(),
+            Day::default().property(None, &order, true, noon(0)).is_none(),
             "no new file"
         );
-        let read = day(&order, &rows, 10);
-        let first = read.property(None, &order, false, 1000).unwrap();
-        assert!(read.property(Some(&first), &order, false, 1000).is_none());
-        let next = day(&order, &few, 10).property(Some(&first), &order, true, 1000);
+        let read = day(&order, &rows);
+        let first = read.property(None, &order, false, noon(0)).unwrap();
+        assert!(read.property(Some(&first), &order, false, noon(0)).is_none());
+        let next = day(&order, &few).property(Some(&first), &order, true, noon(1));
         assert!(next.is_some_and(|next| next != first));
     }
 
@@ -1016,12 +1099,19 @@ pub(crate) mod tests {
     fn ranges_change_once_one_holds_more_than_a_ninth_of_the_rows_besides_its_commonest_value() {
         let order = in_turn(&["a", "b"]).on_curve(None, "o");
         let rng = &mut Rng::seeded(3);
-        let first = after(None, &order, &rows_with(rng, |v| v), 900 * MIB);
-        // Whether each of several days in turn, of so many MiB and the `values` of the second column, changes the ranges.
+        // A day of five times as many rows.
+        let day = |rng: &mut Rng, much: u64, values: &dyn Fn(i64) -> i64| {
+            let rows = rows_with(rng, values);
+            let picked: arrow_array::UInt64Array = (0..5 * much).map(|at| at * 1000 / much).collect();
+            arrow_select::take::take_record_batch(&rows, &picked).unwrap()
+        };
+        let first = after(None, &order, &day(rng, 900, &|v| v));
+        // Whether each of several days in turn, of so much data and the `values` of the second column, changes the
+        // ranges.
         let mut changes = |days: &[(u64, &dyn Fn(i64) -> i64)]| {
             let mut property: Property = serde_json::from_str(&json(&first)).unwrap();
-            let mut change = |(bytes, values): &(u64, &dyn Fn(i64) -> i64)| {
-                let next = after(Some(&property), &order, &rows_with(rng, values), bytes * MIB);
+            let mut change = |(much, values): &(u64, &dyn Fn(i64) -> i64)| {
+                let next = after(Some(&property), &order, &day(rng, *much, values));
                 let changed = next.ranges.id != property.ranges.id;
                 property = next;
                 changed
@@ -1037,7 +1127,7 @@ pub(crate) mod tests {
         assert_eq!(
             changes(&[(50, &past_the_end), (300, &past_the_end), (1000, &past_the_end)]),
             [false, true, false],
-            "a twentieth of the data, a third of it, and then all of it, on the third of the ranges it has by then"
+            "a twentieth of the data, a quarter of it, and then most of it, on the quarter of the ranges it has by then"
         );
         assert_eq!(
             changes(&[(300, &|_| 7), (1000, &|_| 7)]),
@@ -1048,8 +1138,13 @@ pub(crate) mod tests {
         let mostly_53 = |v| if v % 3 < 2 { 53 } else { v };
         let mostly_53_moved = |v| if v % 3 < 2 { 53 } else { v + 1_000_000 };
         assert_eq!(
-            changes(&[(1000, &mostly_53), (1000, &mostly_53), (1000, &mostly_53_moved)]),
-            [false, false, true],
+            changes(&[
+                (1000, &mostly_53),
+                (1000, &mostly_53),
+                (1000, &mostly_53_moved),
+                (1000, &mostly_53_moved)
+            ]),
+            [false, false, false, true],
             "one value becomes common, stays common, and then the rest move"
         );
     }
@@ -1058,9 +1153,9 @@ pub(crate) mod tests {
     fn a_column_of_one_value_gets_ranges_for_the_others_once_they_come() {
         let order = in_turn(&["a", "b"]).on_curve(None, "o");
         let rng = &mut Rng::seeded(8);
-        let mut property = after(None, &order, &rows_with(rng, |_| 7), 1000 * MIB);
+        let mut property = after(None, &order, &rows_with(rng, |_| 7));
         let mut change = |values: &dyn Fn(i64) -> i64| {
-            let next = after(Some(&property), &order, &rows_with(rng, values), 1000 * MIB);
+            let next = after(Some(&property), &order, &rows_with(rng, values));
             let changed = next.ranges.id != property.ranges.id;
             property = next;
             (changed, property.ranges.starts[1].len() + 1)
@@ -1079,19 +1174,19 @@ pub(crate) mod tests {
     fn a_time_column_keeps_its_newest_values_however_little_a_day_adds() {
         let order = in_turn(&["a", "b"]).on_curve(None, "o");
         let rng = &mut Rng::seeded(6);
-        let mut property = after(None, &order, &rows_with(rng, |v| v), 1000 * MIB);
+        let mut property = after(None, &order, &rows_with(rng, |v| v));
         let first = property.ranges.id.clone();
         let days = 30;
         for day in 1..=days {
             let rows = rows_with(rng, |v| day * 5000 + v).slice(0, 500);
-            property = after(Some(&property), &order, &rows, 10 * MIB);
+            property = after(Some(&property), &order, &rows);
         }
-        let newest = property.spread.points()[1].last().cloned();
+        let newest = property.newest.last_key_value().unwrap().1.points()[1].last().cloned();
         let least = Point::Number(in_total_order((days * 5000) as f64 - 25_000.0));
         assert!(newest > Some(least), "the newest value is of one of the last few days");
         assert_ne!(
             property.ranges.id, first,
-            "the last quarter of the rows were in one range"
+            "most of the last days' rows were in one range"
         );
     }
 
@@ -1110,9 +1205,9 @@ pub(crate) mod tests {
                     };
                     batch(vec![longs(0..5000), longs((0..5000).map(&mut one).collect::<Vec<_>>())])
                 };
-                let mut property = after(None, &order, &rows(), 1000 * MIB);
-                for bytes in [1000, 143, 143] {
-                    let next = after(Some(&property), &order, &rows(), bytes * MIB);
+                let mut property = after(None, &order, &rows());
+                for _ in 0..3 {
+                    let next = after(Some(&property), &order, &rows());
                     assert_eq!(next.ranges.id, property.ranges.id, "{value} in {common}%");
                     property = next;
                 }
@@ -1135,21 +1230,104 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn older_data_loses_weight_once_the_property_describes_as_much_as_it_may() {
+    fn the_property_keeps_one_spread_a_day_for_its_last_five_days() {
         let order = in_turn(&["a", "b"]).on_curve(None, "o");
-        let rng = &mut Rng::seeded(4);
-        let (low, high) = (rows_with(rng, |v| v), rows_with(rng, |v| v + 1_000_000));
-        let share_of_high = |property: &Property| 1.0 - share_below(&property.spread, 1, 500_000);
-        let mut property = after(None, &order, &low, 800 * MIB);
-        for (bytes, described, share) in [(100, 900, 0.11), (500, 1000, 0.56), (5000, 1000, 1.0)] {
-            property = after(Some(&property), &order, &high, bytes * MIB);
-            assert_eq!(property.bytes, described * MIB);
-            assert!(
-                (share_of_high(&property) - share).abs() < 0.05,
-                "{bytes}: {}",
-                share_of_high(&property)
-            );
+        let rows = rows_with(&mut Rng::seeded(4), |v| v);
+        let kept = |property: &Property| {
+            let of = |(day, spread): (&i64, &Spread)| (*day, spread.rows());
+            property.newest.iter().map(of).collect::<Vec<_>>()
+        };
+        let mut property = after_on(10, None, &order, &rows);
+        assert_eq!(kept(&property), [(10, 5000)]);
+        // Several workers have files on one day, and those of the first are like only some of the others'.
+        for (from, all) in [(0, 5000), (0, 5000), (1_000_000, 10_000), (0, 15_000)] {
+            let rows = rows_with(&mut Rng::seeded(4), |v| from + v);
+            property = after_on(10, Some(&property), &order, &rows);
+            assert_eq!(kept(&property), [(10, all)], "{from}");
         }
+        assert_eq!(kept(&property), [(10, 15_000)]);
+        for day in [11, 12, 15, 16] {
+            property = after_on(day, Some(&property), &order, &rows);
+        }
+        let five = [(10, 15_000), (11, 5000), (12, 5000), (15, 5000), (16, 5000)];
+        assert_eq!(kept(&property), five);
+        property = after_on(17, Some(&property), &order, &rows);
+        assert_eq!(kept(&property), [&five[1..], &[(17, 5000)]].concat(), "the oldest goes");
+        // The clocks of two workers are slow, one by a day and one by many.
+        property = after_on(16, Some(&property), &order, &rows);
+        property = after_on(1, Some(&property), &order, &rows);
+        let five = [(11, 5000), (12, 5000), (15, 5000), (16, 5000), (17, 5000)];
+        assert_eq!(kept(&property), five, "the other workers' days stay");
+    }
+
+    #[test]
+    fn rows_are_like_others_until_more_than_a_ninth_of_any_column_is_elsewhere() {
+        let order = in_turn(&["a", "b"]).on_curve(None, "o");
+        // Rows whose first column is all alike, and whose second has `moved` of 5000 values past the others.
+        let moved = |moved: i64| {
+            let values = (0..5000).map(|v| if v < moved { v + 1_000_000 } else { v });
+            spread_of(&order, &batch(vec![longs(0..5000), longs(values.collect::<Vec<_>>())]))
+        };
+        for (elsewhere, like) in [(0, true), (400, true), (700, false), (5000, false)] {
+            assert_eq!(moved(elsewhere).is_like(&moved(0)), like, "{elsewhere}");
+            assert_eq!(moved(0).is_like(&moved(elsewhere)), like, "{elsewhere}");
+        }
+        let all = |value| spread_of(&order, &batch(vec![longs(0..5000), longs(vec![value; 5000])]));
+        assert!(all(7).is_like(&all(7)), "one value has every row");
+        for (own, other) in [(all(7), all(8)), (all(7), moved(0)), (all(4999), moved(0))] {
+            assert!(!own.is_like(&other) && !other.is_like(&own));
+        }
+    }
+
+    #[test]
+    fn workers_with_values_of_their_own_change_no_ranges_once_each_has_added_a_day() {
+        let order = in_turn(&["a", "b"]).on_curve(None, "o");
+        let rng = &mut Rng::seeded(5);
+        let mut property = None;
+        let mut ranges = Vec::new();
+        for day in 0..8 {
+            for worker in 0..16 {
+                let rows = rows_with(rng, |v| worker * 5000 + v);
+                let next = after_on(day, property.as_ref(), &order, &rows);
+                ranges.push(next.ranges.id.clone());
+                property = Some(next);
+            }
+        }
+        let after_the_first_day = ranges[15..].iter().collect::<BTreeSet<_>>();
+        assert_eq!(after_the_first_day.len(), 1);
+    }
+
+    #[test]
+    fn the_property_stays_small_however_many_rows_it_describes() {
+        let order = in_turn(&["a", "b"]).on_curve(None, "o");
+        let rng = &mut Rng::seeded(9);
+        let mut rows = || {
+            let hosts = (0..20_000).map(|_| format!("host-{:06}.example.internal", rng.below(100_000)));
+            batch(vec![
+                Arc::new(StringArray::from_iter_values(hosts.collect::<Vec<_>>())),
+                random(rng, 20_000, 1 << 40),
+            ])
+        };
+        let mut property = after(None, &order, &rows());
+        let one = json(&property).len();
+        for _ in 0..KEPT {
+            property = after(Some(&property), &order, &rows());
+        }
+        let column = |at: usize| -> usize {
+            let sketches = property.newest.values().map(|spread| json(&spread.sketches[at]).len());
+            sketches.sum()
+        };
+        let all = json(&property).len();
+        assert!(
+            all < 190 * 1024 && all < KEPT * one,
+            "{all} bytes, and {one} with one spread"
+        );
+        assert!(
+            column(0) < 150 * 1024 && column(1) < 40 * 1024,
+            "{} and {}",
+            column(0),
+            column(1)
+        );
     }
 
     #[test]

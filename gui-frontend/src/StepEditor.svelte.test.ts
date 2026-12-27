@@ -20,6 +20,79 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+/** `expr`, whose `true` the compiler warns of at bytes 19 to 23. */
+const ALWAYS = '[1].map(v => { if (true) { return v; } return 2; })';
+const alwaysTrue = { message: '`true` is always true', span: { start: 19, end: 23 } };
+/** Each underlined text, with the whole text of its box. */
+const marked = () =>
+  [...target.querySelectorAll('.squiggle')].map((m) => [
+    m.textContent,
+    m.parentElement!.textContent!.trim(),
+  ]);
+
+it('keeps a warning on its own eval row when a row above it is removed', () => {
+  const steps = $state<Step[]>([
+    {
+      type: 'eval',
+      id: 'e-1',
+      filter: '',
+      disabled: false,
+      assignments: [
+        { target: 'a', expr: '1' },
+        { target: 'b', expr: ALWAYS },
+        { target: 'c', expr: ALWAYS + '.length' },
+      ],
+    },
+  ]);
+  const warning = { step: 'e-1', function: null, field: 'expr', assignmentIndex: 1, ...alwaysTrue };
+  editor = mount(StepEditor, {
+    target,
+    props: { steps, index: 0, warningsByStep: new Map([[steps[0], [warning]]]) },
+  });
+  flushSync();
+  expect(marked()).toEqual([['true', ALWAYS]]);
+
+  const remove = () =>
+    target.querySelector<HTMLButtonElement>('button[aria-label="Remove assignment"]')!.click();
+  remove();
+  flushSync();
+  expect(marked()).toEqual([['true', ALWAYS]]);
+  remove();
+  flushSync();
+  expect(marked()).toEqual([]);
+});
+
+it("marks a warning and an error at their place in a parser's filter", () => {
+  const steps = $state<Step[]>([
+    {
+      type: 'parser',
+      id: 'p-1',
+      filter: '_raw != _raw',
+      disabled: false,
+      input: '_raw',
+      into: '$',
+      kind: { type: 'json' },
+      declared: [],
+    },
+  ]);
+  const at = (start: number, end: number, message: string) => {
+    const said = { step: 'p-1', function: null, assignmentIndex: null, field: 'filter' };
+    return new Map([[steps[0], [{ ...said, message, span: { start, end } }]]]);
+  };
+  const warningsByStep = at(0, 12, '`_raw != _raw` is always false');
+  editor = mount(StepEditor, { target, props: { steps, index: 0, warningsByStep } });
+  flushSync();
+  expect(marked()).toEqual([['_raw != _raw', '_raw != _raw']]);
+
+  unmount(editor);
+  editor = mount(StepEditor, {
+    target,
+    props: { steps, index: 0, errorsByStep: at(8, 12, 'no field here') },
+  });
+  flushSync();
+  expect(marked()).toEqual([['_raw', '_raw != _raw']]);
+});
+
 it("edits a grok capture's object fields in the step itself", () => {
   const steps = $state<Step[]>([
     {

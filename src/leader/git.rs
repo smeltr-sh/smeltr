@@ -34,7 +34,7 @@ pub(crate) use packs::*;
 
 /// A git operation that did not do what it was asked. `kind` says whether it failed or the repository's state
 /// refused it, which is what a route answers it at (`envelope::Refusal`).
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct GitError {
     pub(crate) kind: ErrorKind,
     pub(crate) message: String,
@@ -58,6 +58,10 @@ impl GitError {
 
     pub(crate) fn invalid(message: impl Into<String>) -> Self {
         GitError::of(ErrorKind::Invalid, message)
+    }
+
+    pub(crate) fn remote(message: impl Into<String>) -> Self {
+        GitError::of(ErrorKind::Remote, message)
     }
 
     pub(crate) fn of(kind: ErrorKind, message: impl Into<String>) -> Self {
@@ -114,6 +118,11 @@ fn resolve(repo: &gix::Repository, rev: &str) -> Result<gix::ObjectId, GitError>
     repo.rev_parse_single(rev)
         .map(|id| id.detach())
         .map_err(|e| GitError::not_found(format!("{rev:?} not found: {e}")))
+}
+
+/// The commit a rev names. A tree is not one.
+fn commit_at(repo: &gix::Repository, rev: &str) -> Result<gix::ObjectId, GitError> {
+    resolve(repo, &format!("{rev}^{{commit}}"))
 }
 
 /// The tree a rev holds. Readers are handed both kinds: a commit for what a branch is at, and a bare tree for a
@@ -1186,16 +1195,17 @@ pub(crate) fn forget_host(repo_path: &Path) -> Result<(), GitError> {
     Ok(())
 }
 
+/// The commit the ref `name` is at, or `None` when there is no such ref.
+fn tip_of(repo: &gix::Repository, name: &str) -> Option<gix::ObjectId> {
+    let tip = repo.find_reference(name).ok()?.into_fully_peeled_id().ok()?;
+    Some(tip.detach())
+}
+
 /// The commit `branch` points at. `None` when there is no such branch.
 pub fn branch_tip(repo_path: &Path, branch: &str) -> Option<String> {
     check_branch_name(branch).ok()?;
     let repo = open(repo_path).ok()?;
-    let id = repo
-        .find_reference(&format!("refs/heads/{branch}"))
-        .ok()?
-        .into_fully_peeled_id()
-        .ok()?;
-    Some(id.detach().to_string())
+    Some(tip_of(&repo, &format!("refs/heads/{branch}"))?.to_string())
 }
 
 /// `main`'s head: what a deploy moves the fleet to, and what a branch starts from. `None` when the repository has no
