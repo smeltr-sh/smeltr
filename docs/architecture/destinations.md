@@ -149,7 +149,7 @@ columns can skip files:
 ```mermaid
 flowchart LR
   W["workers write files, each<br/>with its rows' spread"] -->|"compaction adds up<br/>the new files"| D["each maintainer's<br/>spread of the day"]
-  D -->|"once a day, by<br/>each maintainer"| P["the table's spreads<br/>and ranges"]
+  D -->|"once a day, from the first worker<br/>and from those that differ"| P["the table's spreads<br/>and ranges"]
   P -->|"every writer<br/>uses the ranges"| W
   W -->|"merges of files<br/>on the same ranges"| C["sorted file clusters"]
   P -.->|"new ranges strand clusters<br/>that are not full"| O["clusters on<br/>earlier ranges"]
@@ -176,8 +176,10 @@ flowchart LR
   worker adds its files only when they are spread differently from it: when, in
   any sort column, more than a ninth of their rows lie at other values.
 - Workers that write similar values change the property once a day. Workers that
-  write different values each change it, so the ranges fit all their
-  values. A day counts for as many rows as were added to it, which can be fewer
+  write different values each change it, so the ranges fit all their values.
+  Values that are always new, such as times, differ between workers whose daily
+  runs are hours apart, because each run adds the files written since the last
+  run. A day counts for as many rows as were added to it, which can be fewer
   than the table got that day. A table that gets little data a day has ranges
   made from little data. When its values keep changing, it gets new ranges
   often.
@@ -219,8 +221,6 @@ A worker keeps its spread of the day in memory. If it stops, its new files of
 that day are not counted. When several workers add to a Delta table's spreads at
 the same moment, each addition is kept. In an Iceberg table, a commit can
 replace what another worker added a moment before, so that worker's day is lost.
-Saving the property changes the table's metadata, so another engine's write to a
-Delta table at that moment can fail and need a retry.
 
 Small files on earlier ranges that are too few to make one file are sorted again
 with the partition's other small files.
