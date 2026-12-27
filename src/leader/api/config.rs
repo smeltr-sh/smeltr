@@ -998,8 +998,9 @@ struct SharedJudged {
     judged: Judged,
 }
 
-/// The bundles judged last, by what they hold. A bundle's problems follow from its files and this build alone, so a
-/// judgment kept is never stale: a save judges only what it changed, and a page reads what the last save judged.
+/// The bundles judged last, by what they hold. A bundle's problems follow from its files, this build and the lookup
+/// files the store holds, so a kept judgment is used only while those lookup files are as they were
+/// (`Judged::stored`): a save judges only what it changed, and a page reads what the last save judged.
 struct Judgments<K, V> {
     kept: HashMap<K, Arc<V>>,
     /// Oldest first, so the oldest is the first to go.

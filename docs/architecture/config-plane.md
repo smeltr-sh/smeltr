@@ -46,7 +46,7 @@ reaches back into the file format. A save edits the files it read and writes
 them back; nothing reconstructs a file from the compiler's structures.
 
 A save judges only the bundles it changes, against what the commit before it
-already held.
+already held. A change in `shared/` changes every group's bundle.
 
 One check reads across worker groups. Kafka sources in two worker groups that
 read one topic in one consumer group, on the same brokers, from different
