@@ -84,12 +84,16 @@
         },
         {
           "name": "entries",
-          "signature": "object.entries()",
-          "summary": "Each key with its value, as `{key, value}`, in the order of `keys`. Every value must be of one type. Other languages call this `items`.",
+          "signature": "object.entries(recursive = false)",
+          "summary": "Each key with its value, as `{key, value}`, in the order of `keys`. Every value must be of one type. If `recursive` is `true`, it lists each value that is not an object or an array, at any depth, with its path as the key. Nulls, empty objects and empty arrays are left out. A key that contains a dot is written as `[\"a.b\"]` in the path. The values are `variant`s, so they can be of different types. `recursive` must be the word `true` or `false`, not a variable. Other languages call this `items`.",
           "examples": [
             {
               "expr": "{\"a\": 1, \"b\": 2}.entries()",
               "result": "[{\"key\":\"a\",\"value\":1},{\"key\":\"b\",\"value\":2}]"
+            },
+            {
+              "expr": "{\"host\": \"web1\", \"peers\": [{\"port\": 443}, {\"port\": 22}]}.entries(true)",
+              "result": "[{\"key\":\"host\",\"value\":\"web1\"},{\"key\":\"peers[0].port\",\"value\":443},{\"key\":\"peers[1].port\",\"value\":22}]"
             }
           ]
         },

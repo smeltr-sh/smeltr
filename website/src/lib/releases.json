@@ -236,6 +236,10 @@
             "prs": [2020]
           },
           {
+            "text": "In a Code step, use `o.entries(true)` to list every value inside the object `o`, however deeply nested. Each value comes with its path, such as `peers[0].addr`. Use it to find values, such as IP addresses, in fields whose names you do not know.",
+            "prs": [2087]
+          },
+          {
             "text": "In the pipeline editor's Fields menu, Export Elasticsearch mapping now uses a field's mapping even when another of the pipeline's schemas lists the field without one. Before, the field got the default mapping for its type.",
             "prs": [2056]
           }
