@@ -9,7 +9,7 @@ use crate::leader::docs;
 use crate::leader::envelope::{Envelope, Refusal};
 
 use crate::leader::api::gate::Auth;
-use crate::leader::api::route_list::{Methods, Routes};
+use crate::leader::api::route_list::{Methods, Routes, refusing};
 
 pub(crate) fn routes() -> Routes<Auth> {
     Routes::new()
@@ -35,7 +35,7 @@ pub(crate) fn routes() -> Routes<Auth> {
                      To read one heading, send its `id` as `section`. `text` is then what is under \
                      that heading, with its subheadings. To read the whole page at once, send \
                      `whole` as true. The answer then has `sections`, and each has its own `text`.",
-                page,
+                refusing(&[404], page),
             ),
         )
 }
