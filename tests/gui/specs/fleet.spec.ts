@@ -4,6 +4,7 @@ import type { Locator, Page } from '@playwright/test';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { FakeS3 } from '../buckets';
 import { test as base, expect, goto, type Api } from '../fleet';
 import { freePort } from '../ports';
 import { FakeElasticsearch, type SinkMode } from '../sinks';
@@ -829,6 +830,74 @@ test('a source blocked by rows no route takes says which, since when, why and wh
   await expect(
     focus(admin, 'own-metrics').getByRole('button', { name: 'About Source blocked' }),
   ).toBeVisible();
+});
+
+test('the unrouted streams of a bucket are its directories, and a route from one takes that one', async ({
+  admin,
+  api,
+  fleet,
+  leader,
+  sink,
+}) => {
+  const es = await sink();
+  const accounts = ['111122223333', '444455556666'];
+  const trails = accounts.map((a) => `AWSLogs/${a}/CloudTrail/us-east-1/2026/10/14/trail.log`);
+  const flows = accounts.map((a) => `AWSLogs/${a}/vpcflowlogs/eu-west-2/2026/10/14/flow.log`);
+  const keys = [...trails, ...flows, 'logs/v2/app/2026/10/14/app.log'];
+  const objects = new Map(keys.map((key) => [key, Buffer.from(`${key}\n`)]));
+  const s3 = await FakeS3.start(new Map([['landing', objects]]));
+  try {
+    const west: Bundle = {
+      destinations: [{ id: 'search', type: 'elasticsearch', url: es.url, defaultIndex: 'logs' }],
+      pipelines: [PASS],
+      sources: [
+        {
+          id: 'landing',
+          type: 's3List',
+          bucket: 'landing',
+          region: 'us-east-1',
+          endpoint: s3.url,
+          afterCommit: 'keep',
+        },
+      ],
+      routes: [
+        {
+          id: 'none',
+          source: 'landing',
+          pipeline: 'pass',
+          condition: '_raw == "none"',
+          deliver: [{ to: ['search'] }],
+        },
+      ],
+      exceptions: { kinds: { Unmatched: 'drop' } },
+    };
+    await deploy(api, 'bucket', ['west'], { west });
+    await fleet.startWorker(leader, api, 'west', 'west-1');
+
+    await goto(admin, leader, '#/map');
+    await band(admin, 'west')
+      .getByRole('link', { name: /landing/ })
+      .click();
+    const panel = focus(admin, 'landing');
+    const streams = panel.getByRole('listitem').filter({ hasText: /^landing\// });
+    await expect(streams).toHaveCount(3, { timeout: 40_000 });
+    for (const stream of ['AWSLogs/*/CloudTrail/', 'AWSLogs/*/vpcflowlogs/', 'logs/*/app/'])
+      await expect(streams.filter({ hasText: `landing/${stream}` })).toBeVisible();
+    await shoot(admin, admin.locator('body'), 'unrouted-bucket-streams');
+
+    await streams
+      .filter({ hasText: 'CloudTrail' })
+      .getByRole('button', { name: '+ Add route' })
+      .click();
+    // The editor may break the condition's line before `&&`.
+    const condition = admin.getByRole('textbox', { name: 'takes rows where' }).last();
+    await expect(condition).toHaveValue(
+      /^__source\.bucket == "landing"\s*&& test\(__source\.key, \/\^AWSLogs.*CloudTrail\\\/\/\)$/,
+    );
+    await shoot(admin, admin.locator('body'), 'unrouted-bucket-route');
+  } finally {
+    await s3.stop();
+  }
 });
 
 test('a capture of a blocked source shows the records that blocked it, and why', async ({

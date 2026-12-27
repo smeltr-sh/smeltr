@@ -373,10 +373,15 @@ unrouted records. Its key is:
 
 - a HEC or S2S sender's sourcetype,
 - an Elasticsearch sender's index,
-- an object's bucket and directory prefix up to its first dated segment,
+- an object's bucket and directories,
 - a table's name,
 - and otherwise the record's topic, which a receiver fills with the sender's
   address.
+
+A date, an account or a sequence number in a directory's name would make one
+stream many, so each directory with a digit in it is written `*`, and `*`
+directories at the end are left out: `AWSLogs/123456789012/CloudTrail/2026/10/`
+is `AWSLogs/*/CloudTrail/`.
 
 A batch that `Unmatched` blocks is keyed too, before it is held: the stream
 that blocked it is the one to set up. It is held until a new config, so its
