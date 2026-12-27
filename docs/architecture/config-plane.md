@@ -201,18 +201,17 @@ the deploy is removed.
 ## Bringing a change current
 
 A change behind `main` is brought current by merging `main` into its branch, so
-it is reviewed and deployed against what is running. Git merges the tree. Git
-merges lines, not objects, so a section file both sides changed keeps git's
-merge only when each object in it holds what each side did to it. Otherwise, or
-when git could not merge it, the file is merged again by object id, so two
-changes to different objects of one section both stand. A pipeline or schema
-file both sides changed is the author's choice: git can put one side's edit
-into the other side's copy of a step or field it changed. An object kept from
-either side keeps the bytes it was saved with.
+it is reviewed and deployed against what is running. Git merges the tree of
+files. Within a file it merges lines, so it can put one side's edit into
+another object, step or field. A section file both sides changed is therefore
+merged by object id, so two changes to different objects of one section both
+stand. An object both sides changed differently is the author's choice, and so
+is a pipeline or schema file both sides changed. An object kept from either
+side keeps the bytes it was saved with.
 
 ```mermaid
 flowchart LR
-  M[git tree merge] --> F{file git could not merge,<br/>section file it merged<br/>without keeping each side,<br/>or pipeline or schema<br/>both sides changed?}
+  M[git tree merge] --> F{section, pipeline or<br/>schema file both sides changed,<br/>or file git could not merge?}
   F -- no --> K[git's result]
   F -- yes --> S{section file both<br/>sides still have?}
   S -- no --> A[author keeps a side]
