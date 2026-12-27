@@ -3168,8 +3168,8 @@ mod tests {
         fake.lock().table.as_ref().unwrap().properties.get("comment").cloned()
     }
 
-    /// With `evolve schema` on, a table with no comment, or an empty one, takes its rows' comment in the commit that gives
-    /// its columns theirs. A comment that is already there stays.
+    /// With `evolve schema` on, a table with no comment, or an empty one, takes its rows' comment in the commit that
+    /// gives its columns theirs. A comment that is already there stays.
     #[test]
     fn a_table_takes_the_comment_of_its_rows() {
         let schemas = [crate::schema::tests::describing(&[("a", "str", "of a")])];

@@ -5342,8 +5342,8 @@ mod tests {
         }
     }
 
-    /// With `evolve schema` on, a table with no description, or an empty one, takes its rows' comment in the commit that
-    /// gives its columns theirs. A description that is already there stays.
+    /// With `evolve schema` on, a table with no description, or an empty one, takes its rows' comment in the commit
+    /// that gives its columns theirs. A description that is already there stays.
     #[test]
     fn a_table_takes_the_comment_of_its_rows() {
         let record = st(&[("a", DataType::Str)]);
