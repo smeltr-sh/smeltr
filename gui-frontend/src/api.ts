@@ -459,8 +459,8 @@ export interface SqlColumn {
   unique: boolean;
 }
 
-/** What the database plans for a poll: through `indexes`, or a scan of all of `relation`. `rows` is what it
- * expects to read. */
+/** What the database plans for a poll: through `indexes`, or a scan of all of `relation`. `indexes` is empty when the
+ * database reads small tables without an index. `rows` is what it expects to read. */
 export type SqlVerdict =
   | { type: 'indexed'; indexes: string[]; rows: number }
   | { type: 'fullScan'; relation: string; rows: number };

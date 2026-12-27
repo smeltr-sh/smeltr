@@ -707,10 +707,6 @@
           {
             "text": "Check the routes that Add route made for sources that read files, such as Amazon S3 and Azure Blob sources. CloudTrail and VPC flow logs in one bucket were both listed as `AWSLogs/`, so such a route took both. The Map now names a stream by all of its directories, with `*` for each one that has a digit in its name, such as `AWSLogs/*/CloudTrail/`. For up to an hour after the upgrade, the Map can still list the old name too. Do not add a route from it.",
             "prs": [2089]
-          },
-          {
-            "text": "In a PostgreSQL or MySQL source's form, Run again now shows its result for a small table that the database reads without an index. Before, the form kept saying that the poll was not checked yet.",
-            "prs": [2116]
           }
         ]
       },
