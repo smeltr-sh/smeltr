@@ -10,12 +10,23 @@ reading, searching, reviewing a diff.
 
 ## Judging a problem
 
-Judge every problem on two scales: how likely it is to occur, and how bad it is when it does.
+Judge every problem by its likelihood and its impact, and say why.
 
-- Fix every problem that is likely to occur.
-- Fix every problem that has an immediate bad impact or is difficult to resolve once it occurs, however rare it is.
-- When a problem almost never occurs and is only mildly inconvenient when it does, do not make the code more complex to
-  avoid it. Look only for a solution that simplifies the code and architecture and so avoids the whole class of bug.
+Likelihood:
+
+- **Likely**: normal use reaches it, restarts, upgrades and outages included.
+- **Unlikely**: it takes an unusual setup or bad timing.
+- **Almost never**: it takes several unrelated failures at once.
+
+Impact is the worst it can lead to, second and third order effects included. Extra memory is usually harmless, but it
+can get a worker killed, which is severe.
+
+- **Severe**: it loses, corrupts or exposes data, stops delivery, or is difficult to resolve. Always fix it.
+- **Moderate**: a feature fails or misleads. Fix it if it is likely or unlikely.
+- **Mild**: it clears by itself, or an admin puts it right in minutes. Fix it only if it is likely.
+
+Fix any other problem only with a change that makes the code and architecture simpler and removes the whole class of
+bug. If there is no such change, leave the problem alone.
 
 ## Scoping a change
 
