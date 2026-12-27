@@ -217,11 +217,13 @@ A failure and what repeats:
 - A failure that begins has a line that ends it: the `cleared` or `recovered`
   line carries how long it held, so a reader of the log alone can see the
   outage whole.
-- A failure that repeats is logged once, with its count, not once per retry;
-  what a loop refuses it reports once with a count.
-- A thing that recurs, such as a failure retried every round, is logged at
-  trace each time, and at debug when it starts and again while it goes on,
-  often enough that its warning lasts while it does.
+- A failure that lasts is logged at warn when it begins, when its message
+  changes, and again while it lasts, often enough that its warning stands as
+  long as it does.
+- What a loop refuses it reports once with a count.
+- A step that recurs without being a failure, such as a request sent as two
+  halves, is logged at debug when it starts and at intervals while it goes on,
+  and at trace otherwise.
 
 What the leader's API logs:
 
