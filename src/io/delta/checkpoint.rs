@@ -1585,15 +1585,16 @@ pub(crate) mod tests {
         commit(&log, 0, &actions);
         let snapshot = load(&log);
         // Three columns for each column of the table. Each one's dictionary uses 72 KiB.
-        let given = |mib: usize| {
+        let given = |compression, mib: usize| {
             let memory = crate::memory_bank::MemoryBank::new(mib << 20).open(0);
-            write(&on(&store, memory.clone()), &snapshot).map(|_| assert_eq!(memory.held(), 0))
+            super::write(&on(&store, memory.clone()), &snapshot, compression).map(|_| assert_eq!(memory.held(), 0))
         };
-
-        let refused = given(20).unwrap_err();
-
-        assert!(refused.contains("this worker"), "{refused}");
-        given(32).unwrap();
+        // Each column's zstd codec uses more memory than its dictionary, so zstd needs a higher limit.
+        for (compression, too_little, enough) in [(Compression::Snappy, 20, 32), (Compression::Zstd(1), 32, 256)] {
+            let refused = given(compression, too_little).unwrap_err();
+            assert!(refused.contains("this worker"), "{refused}");
+            given(compression, enough).unwrap();
+        }
     }
 
     #[test]
