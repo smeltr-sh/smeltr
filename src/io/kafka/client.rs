@@ -1061,6 +1061,7 @@ impl Slot {
     }
 
     /// Finds where its waiting partitions start, and gives them to `consumer`. Waits on the broker, holding no lock.
+    /// Fails if one has no leader, after it has given `consumer` the rest.
     pub(super) fn place_waiting(self: &Arc<Self>, consumer: &BaseConsumer<Routes>) -> Result<(), IoError> {
         // Read before the waiting partitions, so that a revoke of any of them counts.
         let taken_back = self.taken_back.load(Ordering::Acquire);
@@ -1073,8 +1074,14 @@ impl Slot {
         if waiting.count() == 0 {
             return Ok(());
         }
+        let wanted = waiting.count();
         let starts = resolve_starts(consumer, self, waiting, taken_back)?;
-        self.place(consumer, starts)
+        let found = starts.len();
+        self.place(consumer, starts)?;
+        if found < wanted {
+            return Err(IoError::transient("a partition has no leader".to_string()));
+        }
+        Ok(())
     }
 
     /// Gives `consumer` each partition of `starts` that still waits, at its start.
@@ -2045,6 +2052,23 @@ fn take_back(consumer: &BaseConsumer<Routes>, tpl: &TopicPartitionList) -> Resul
     consumer.incremental_unassign(&given)
 }
 
+/// Those of `asked` that have a leader. A lookup that includes a partition without one answers for none of them.
+fn with_leaders(consumer: &BaseConsumer<Routes>, asked: &TopicPartitionList) -> Result<TopicPartitionList, KafkaError> {
+    let mut led = TopicPartitionList::new();
+    let topics: HashSet<String> = asked.elements().iter().map(|e| e.topic().to_string()).collect();
+    for topic in topics {
+        let metadata = consumer.fetch_metadata(Some(&topic), PLACE_TIMEOUT)?;
+        for partition in metadata.topics().iter().flat_map(|t| t.partitions()) {
+            if partition.leader() >= 0
+                && let Some(e) = asked.find_partition(&topic, partition.id())
+            {
+                led.add_partition_offset(&topic, partition.id(), e.offset())?;
+            }
+        }
+    }
+    Ok(led)
+}
+
 /// Where each of `partitions` starts, and the tag its commits carry.
 ///
 /// A partition with a committed offset reads on from it, unless its tag names another `start` than its source's
@@ -2055,8 +2079,11 @@ fn take_back(consumer: &BaseConsumer<Routes>, tpl: &TopicPartitionList) -> Resul
 /// source's tag. A partition with no committed offset moves to its source's `start` the same way, so a client built
 /// again, or a rebalance before its first commit, finds the partition at that `start`.
 ///
-/// One round trip for the committed offsets, and one for every time asked. A move, including a fresh partition's,
-/// adds a watermark query for each partition it moves to earliest or latest, and one synchronous commit.
+/// A partition that is to move and has no leader is left out, for the caller to ask again.
+///
+/// One round trip for the committed offsets. Moving partitions to `start` adds a round trip for each of their topics,
+/// one for each broker that leads any of them, and one synchronous commit. A `start` time past a partition's last
+/// record adds a watermark query for that partition.
 ///
 /// Fails, having moved nothing, if partitions were taken back since `taken_back` was read. Another worker may have read
 /// and committed a partition meanwhile, and moving that partition to the latest record would skip what the other worker
@@ -2071,51 +2098,35 @@ fn resolve_starts(
     let own = Tag::new(slot.start, slot.at);
     let mut starts = Vec::new();
     let mut moves = TopicPartitionList::new();
-    let mut move_times = TopicPartitionList::new();
-    let mut tags: HashMap<(String, i32), String> = HashMap::new();
+    let mut asked = TopicPartitionList::new();
     for e in committed.elements() {
-        let key = (e.topic().to_string(), e.partition());
         if let Offset::Offset(v) = e.offset() {
             match Tag::parse(e.metadata()) {
-                Some(held) if held.start != own.start && own.at > held.at => {}
-                // A newer commit with the same start claims the partition at once, so a rolling deploy's older
-                // commit, with another start, finds it newer than itself and moves nothing.
-                Some(held) if own.at > held.at => {
-                    tags.insert(key.clone(), own.metadata());
-                    moves.add_partition_offset(&key.0, key.1, Offset::Offset(v))?;
+                Some(held) if own.at <= held.at => {
+                    starts.push(((e.topic().to_string(), e.partition()), e.offset(), held.metadata()));
                     continue;
                 }
-                Some(held) => {
-                    starts.push((key, Offset::Offset(v), held.metadata()));
-                    continue;
-                }
-                // Tagged at once, as a move is: a quiet partition would otherwise stay untagged until its next
-                // record, and a `start` changed before then would find nothing to move.
-                None => {
-                    tags.insert(key.clone(), own.metadata());
-                    moves.add_partition_offset(&key.0, key.1, Offset::Offset(v))?;
+                Some(held) if held.start != own.start => {}
+                // Committed again at once, under this source's tag. A rolling deploy's older commit, with another
+                // start, then finds this newer tag and moves nothing. An untagged partition that is quiet would
+                // otherwise stay untagged until its next record, and a `start` changed before then would find nothing
+                // to move.
+                _ => {
+                    moves.add_partition_offset(e.topic(), e.partition(), Offset::Offset(v))?;
                     continue;
                 }
             }
         }
-        tags.insert(key.clone(), own.metadata());
-        match slot.start {
-            StartPosition::Timestamp(ms) => move_times.add_partition_offset(&key.0, key.1, Offset::Offset(ms))?,
-            StartPosition::Earliest | StartPosition::Latest => {
-                let (low, high) = consumer.fetch_watermarks(&key.0, key.1, PLACE_TIMEOUT)?;
-                let v = if slot.start == StartPosition::Earliest {
-                    low
-                } else {
-                    high
-                };
-                moves.add_partition_offset(&key.0, key.1, Offset::Offset(v))?;
-            }
-        }
+        let at = match slot.start {
+            StartPosition::Earliest => Offset::Beginning,
+            StartPosition::Latest => Offset::End,
+            StartPosition::Timestamp(ms) => Offset::Offset(ms),
+        };
+        asked.add_partition_offset(e.topic(), e.partition(), at)?;
     }
-    let tag_of =
-        |tags: &HashMap<(String, i32), String>, key: &(String, i32)| tags.get(key).cloned().unwrap_or_default();
-    if move_times.count() > 0 {
-        for e in consumer.offsets_for_times(move_times, PLACE_TIMEOUT)?.elements() {
+    let asked = with_leaders(consumer, &asked)?;
+    if asked.count() > 0 {
+        for e in consumer.offsets_for_times(asked, PLACE_TIMEOUT)?.elements() {
             let v = match e.offset() {
                 Offset::Offset(v) => v,
                 // Nothing at or after the time yet: the end, as a start at that time would wait there.
@@ -2130,17 +2141,11 @@ fn resolve_starts(
                 "partitions were taken back during the lookup".to_string(),
             ));
         }
-        let mut tagged = TopicPartitionList::new();
-        for e in moves.elements() {
-            let key = (e.topic().to_string(), e.partition());
-            let tag = tag_of(&tags, &key);
-            tagged.add_partition_offset(&key.0, key.1, e.offset())?;
-            if let Some(mut entry) = tagged.find_partition(&key.0, key.1) {
-                entry.set_metadata(tag.clone());
-            }
-            starts.push((key, e.offset(), tag));
+        for mut e in moves.elements() {
+            e.set_metadata(own.metadata());
+            starts.push(((e.topic().to_string(), e.partition()), e.offset(), own.metadata()));
         }
-        consumer.commit(&tagged, CommitMode::Sync)?;
+        consumer.commit(&moves, CommitMode::Sync)?;
     }
     Ok(starts)
 }
