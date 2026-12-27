@@ -886,35 +886,6 @@ pub(crate) struct RuntimeInbox {
     pub(crate) exited: AtomicBool,
 }
 
-/// This executable, for spawning a runtime from.
-///
-/// Resolved once and kept. An upgrade that replaces the file in place leaves `current_exe` answering the original
-/// path with ` (deleted)` appended, which is not a path anything can spawn -- so a supervisor that never resolved
-/// it before the replacement would refuse every deployment for the rest of its life, having already stopped what
-/// was running. Holding the first answer covers a supervisor that started before the replacement; dropping the
-/// suffix covers one that started after, since the replacement is at the name without it.
-fn runtime_binary() -> std::io::Result<std::path::PathBuf> {
-    static RESOLVED: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-    if let Some(held) = RESOLVED.get() {
-        return Ok(held.clone());
-    }
-    let path = without_deleted_suffix(std::env::current_exe()?);
-    Ok(RESOLVED.get_or_init(|| path).clone())
-}
-
-/// `path` with ` (deleted)` dropped from its file name, when that names a file that is there. Anything else is
-/// answered unchanged: a binary genuinely called that is not this one's business to rename.
-fn without_deleted_suffix(path: std::path::PathBuf) -> std::path::PathBuf {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return path;
-    };
-    let Some(real) = name.strip_suffix(" (deleted)") else {
-        return path;
-    };
-    let candidate = path.with_file_name(real);
-    if candidate.exists() { candidate } else { path }
-}
-
 /// mimalloc's delay before it hands freed pages back, in milliseconds.
 #[cfg(windows)]
 const PURGE_DELAY_ENV: &str = "MIMALLOC_PURGE_DELAY";
@@ -928,7 +899,7 @@ impl RuntimeHandle {
         sockets: &crate::io::receiver::Sockets,
         listens: &[crate::io::settings::Listen],
     ) -> std::io::Result<RuntimeHandle> {
-        let mut cmd = std::process::Command::new(runtime_binary()?);
+        let mut cmd = std::process::Command::new(std::env::current_exe()?);
         cmd.env(RUNTIME_ENV, "1");
         // The supervisor serves the metrics endpoint, so its password is the supervisor's alone to hold.
         cmd.env_remove(crate::startup_config::WORKER_METRICS_ENDPOINT_PASSWORD_ENV);
@@ -1571,26 +1542,6 @@ mod tests {
             },
         );
         assert!(refused.is_err(), "a frame past the limit was written anyway");
-    }
-
-    /// An in-place upgrade unlinks the running binary, and Linux then answers its path with a suffix no spawn
-    /// accepts. The replacement is at the name without it.
-    #[test]
-    fn a_replaced_binary_resolves_to_the_file_that_replaced_it() {
-        let dir = std::env::temp_dir().join(format!("smeltr-exe-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let real = dir.join("smeltr");
-        std::fs::write(&real, b"#!/bin/sh\ntrue\n").unwrap();
-
-        let deleted = dir.join("smeltr (deleted)");
-        assert_eq!(without_deleted_suffix(deleted), real, "the replacement was not found");
-
-        // A file that really is called this is left alone, since it is the one that exists.
-        let named = dir.join("held (deleted)");
-        std::fs::write(&named, b"x").unwrap();
-        assert_eq!(without_deleted_suffix(named.clone()), named);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The leader may invite a capture of its whole ceiling, and what it invited has to fit the pipe home.
