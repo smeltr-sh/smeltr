@@ -1,7 +1,7 @@
 # Review: the control plane
 
-The decision record for the control plane: what was chosen, what each
-choice costs, and the order the rest lands in.
+The decision record for the control plane: what was chosen and what each
+choice costs.
 The design document's [Control plane](architecture/control-plane.md),
 [Config plane](architecture/config-plane.md) and [Security](architecture/security.md)
 state the design; this says why it is that shape and what it gave up. What of it is built is
@@ -111,13 +111,6 @@ merge cleanly by construction.
 **Reuses:** one file per pipeline, which was split for exactly this; the
 leader's git repository.
 
-A branch is deleted by whoever created it or by anyone holding `deployer`
-on the objects it touches, warning when it carries someone else's
-commits. There is no upload endpoint and no bundle archive: configuration
-reaches a leader through the GUI, which commits to a branch, or through
-an external git store, which is the same mechanism with somebody else's
-host holding `main`.
-
 **Worse:** every save is a commit, so a branch accumulates history a
 user never chose to write. That is the cost of never losing work, and
 squash-on-merge keeps `main` readable.
@@ -133,16 +126,14 @@ carrying the failure.
 If `main` has moved, the branch is brought current and its tests re-run
 before it can be deployed: merging is deploying, and a stale green
 result would put untested config in front of live data. A conflict
-belongs to the author, who wrote the content, rather than the reviewer,
-who may hold only `deployer` over it — refuse and reopen is honest until
-there is somewhere to resolve one.
+belongs to the author, who wrote the content, rather than the reviewer.
 
 Approval merges to `main` as one commit and deletes the branch. There is
 no separate deploy step: approval moves `main` and the deployed pointer
-together, and the pointer is what workers pick up. An
-author may review and deploy their own change, and the history records
-when author and deployer are the same person, as it records a deploy over
-a failing test. Closing a change keeps the branch, so no work is lost.
+together, and the pointer is what workers pick up. An author may review
+and deploy their own change, and the history records when author and
+deployer are the same person. Closing a change keeps the branch, so no
+work is lost.
 
 A deploy squashes the branch away, so the commit it leaves carries both:
 the author in git's own author field, the deployer in a trailer. A deploy
@@ -151,22 +142,17 @@ audit table.
 
 **Reuses:** git's own history and merge.
 
-**Worse:** a merge UI is real work if refuse-and-reopen turns out not to
-be enough.
-
 ## Validation: capture on workers, preview on the leader
 
 **Architecture:** control plane (live sampling), runtime stages
 (transform).
 
 Workers own sources and destinations. A capture is a worker tapping its own
-ingest and reporting what it caught to the leader, outbound only. The
-invitation rides in the heartbeat response, as the design doc's Control plane
-describes. The leader compiles the branch and runs the *transform* over those
-records in process, with capture destinations, and the GUI shows output
-records, which route matched and where each record would have gone, and
-per-function metrics from the leader's own registry. A reviewer runs the same
-preview on a change.
+ingest and reporting what it caught to the leader, outbound only. The invitation
+rides in the heartbeat response, as the design doc's Control plane describes.
+The leader compiles the branch and runs the *transform* over those records in
+process, and the GUI shows output records, which route matched and where each
+record would have gone. A reviewer runs the same preview on a change.
 
 Two ways to get records. A tap on live ingest works for any source a
 worker is running. A read that does not advance the source is something a
@@ -179,18 +165,17 @@ session". The leader needs no source or destination credential.
 
 **Worse:** sampled production data reaches the control plane and sits in
 leader memory for the session: over TLS, never persisted, bounded by
-count and time, taking editor in the source's area, and said out loud
-in the enterprise story. Leader CPU goes to previews, bounded by sample
-size. A bounded sample can miss a rare record shape.
+count and time, and said out loud in the enterprise story. Leader CPU
+goes to previews, bounded by sample size. A bounded sample can miss a
+rare record shape.
 
 ## Identity and access: roles per area
 
 **Architecture:** control plane.
 
 The leader validates OIDC tokens itself for the enterprise, and runs
-with a local user or no auth at all on a laptop. Either way the access
-decision is the leader's. Nothing in the data plane learns a person
-exists.
+with a local user on a laptop. Either way the access decision is the
+leader's. Nothing in the data plane learns a person exists.
 
 An area is `shared` or one worker group. A person holds viewer, editor
 or deployer in each area they may see, from roles that map the
@@ -247,37 +232,3 @@ leader had moved past is the one case where "the leader's view is what
 workers last said" is false. A per-group "may start from cache" policy
 for an edge site behind a flaky link is the knob, deliberately not added
 until a deployment asks.
-
-## Removed from the control-plane design
-
-- **Auto-balancing, and the reassign endpoint.** Both existed because a
-  hot partition pinned the thread that held it. With transform a pool
-  sized by cores, a hot partition's batches spread across every core
-  whatever reader polled it; the imbalance that remains is between
-  hosts, which is the group protocol's. The endpoint breaks the worker
-  it targets.
-- **The DB-backed version table and its propose→approve→deploy state
-  machine.** Git is the store.
-- **The OPA-style policy engine.** A role's level per area is the only
-  new state.
-- **The separate audit log.** Commits, merges and the deploy log.
-- **The Postgres store.** Until a shared git host exists, a second
-  leader replica has nothing to share.
-
-## What this settles in the runtime
-
-The reader/transform split finishes as **one reader per source and a
-transform pool sized by cores**, not the thread pair PR #31 built.
-Deleting auto-balancing depends on it, and the leader's preview is a
-second consumer of the seam. `thread_limit` means the pool's size and
-nothing else; the reader budget's arithmetic goes with it. The memory
-question was settled separately: flow memory stays implicitly bounded,
-the budget stays a per-record safety net.
-
-## Order
-
-Branches, review and deploy landed, and the GUI is a commit path. Capture
-and preview landed with them. What remains:
-
-1. Roles, then OIDC. Everything else works on a laptop
-   without them.

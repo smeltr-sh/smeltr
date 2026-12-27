@@ -1392,13 +1392,13 @@ fn a_leader_set_in_its_config_file_is_never_reached_through_a_proxy() {
     standalone.finish(outcome);
 }
 
-/// A runtime that ends before it is ready is started again, so a failure that passes costs one more start and the
-/// worker runs the new commit.
+/// A start that fails is tried again, so a failure that passes costs one more start and the worker runs the new
+/// commit.
 #[test]
 #[cfg(unix)]
 fn a_commit_that_fails_to_start_once_is_started_again() {
     use std::os::unix::fs::PermissionsExt;
-    // A copy, so that the file the worker starts its runtimes from can be replaced.
+    // A copy, so that this test can stop the worker from starting a runtime.
     let dir = temp_dir("starts-again-binary");
     std::fs::create_dir_all(&dir).unwrap();
     let binary = dir.join("smeltr");
@@ -1410,16 +1410,23 @@ fn a_commit_that_fails_to_start_once_is_started_again() {
             .ok_or("the worker never reported a running runtime")?;
         let before = standalone.worker().ok_or("no worker")?["commit"].clone();
 
-        // The next runtime puts the real binary back and exits before it is ready; the one after it starts.
-        let once = dir.join("once");
-        std::fs::write(&once, "#!/bin/sh\nmv \"$0.real\" \"$0\"\nexit 1\n").map_err(|e| e.to_string())?;
-        std::fs::set_permissions(&once, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
-        std::fs::rename(&binary, dir.join("smeltr.real")).map_err(|e| e.to_string())?;
-        std::fs::rename(&once, &binary).map_err(|e| e.to_string())?;
+        let mode =
+            |bits| std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(bits)).map_err(|e| e.to_string());
+        mode(0o600)?;
         standalone.deploy(
             &[r#"{"id":"m","type":"metrics","bucketSeconds":1}"#.to_string()],
             "http://127.0.0.1:1",
         )?;
+
+        wait_for("a start to fail", Duration::from_secs(60), || {
+            standalone
+                .console
+                .lock()
+                .contains(" ERROR processes not_started")
+                .then_some(())
+        })
+        .map_err(|late| format!("{late}:\n{}", standalone.console.lock()))?;
+        mode(0o755)?;
 
         wait_for("the worker to run the new commit", Duration::from_secs(60), || {
             standalone.worker().filter(|w| {

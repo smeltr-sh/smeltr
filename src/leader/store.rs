@@ -771,7 +771,7 @@ pub(crate) struct EnrollmentCodeRecord {
     pub(crate) withdrawn_at: Option<i64>,
 }
 
-/// An enrollment code that can still bring a worker in, carrying only what deciding about one needs.
+/// A usable enrollment code: not withdrawn, not expired and not used up. It carries only what deciding about one needs.
 ///
 /// Not an [`EnrollmentCodeRecord`]: that listing also answers with enrollment codes that can no longer be used, while the
 /// leader still has a worker they brought in, and reads each one's workers back in a query of its own. A rotation is
