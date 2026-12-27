@@ -314,8 +314,9 @@ pub fn changed_between(repo_path: &Path, from: &str, to: &str) -> Result<Vec<Fil
     files_between(&repo, old, new)
 }
 
-/// [`changed_between`] with the line diff, or the one of `path`. Both are of the same two commits, so a caller who
-/// checks `files` has checked all that `diff` shows, even when `from` or `to` is a branch that moves meanwhile.
+/// [`changed_between`] with the line diff of every file, or of `path` alone. Both are of the same two commits, so a
+/// caller who checks `files` has checked all that `diff` shows, even when `from` or `to` is a branch that moves
+/// meanwhile.
 pub fn diff_between(repo_path: &Path, from: &str, to: &str, path: Option<&str>) -> Result<Diff, GitError> {
     let repo = open(repo_path)?;
     let (old, new) = (commit_at(&repo, from)?, commit_at(&repo, to)?);

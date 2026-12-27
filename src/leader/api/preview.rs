@@ -6,7 +6,7 @@ use axum::extract::Json;
 use crate::config_file::{self, NoUnknownKeys};
 use crate::leader::api::capture::STILL_RUNNING;
 use crate::leader::api::route_list::{Methods, Routes, refusing};
-use crate::leader::api::samples::NO_SAMPLE;
+use crate::leader::api::samples::{NO_SAMPLE, read_sample};
 use crate::leader::envelope::{ApiError, Envelope, Refusal};
 use crate::leader::preview::{
     self as engine, CaptureFilterCheck, CaptureFilterRequest, Completions, CompletionsRequest, FormatRequest,
@@ -286,10 +286,9 @@ fn sample_to_run(
 ) -> Result<Option<config_file::SampleDto>, Refusal> {
     match (given, id) {
         (Some(given), _) => Ok(Some(given)),
-        (None, Some(id)) => match config_file::read_sample(&mut reading.files(), id) {
-            Ok(Some(sample)) => Ok(Some(sample)),
-            Ok(None) => Err(Refusal::not_found(format!("there is no sample {id:?} on this branch"))),
-            Err(e) => Err(Refusal::internal(e.to_string())),
+        (None, Some(id)) => match read_sample(&mut reading.files(), id)? {
+            Some(sample) => Ok(Some(sample)),
+            None => Err(Refusal::not_found(format!("there is no sample {id:?} on this branch"))),
         },
         (None, None) => Ok(None),
     }

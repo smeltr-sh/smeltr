@@ -357,11 +357,8 @@ fn upload_lookup_files(repo: &Path, commit: &str, branch: &str, remote: &Remote)
                 .find(|p| p.oid == oid)
                 .ok_or_else(|| failed(&"the remote's LFS server asked for a file it was not offered"))?
                 .size;
-            let file = std::fs::File::open(store::path_of(repo, &oid)).map_err(|e| {
-                GitError::failed(format!(
-                    "the leader's store does not hold lookup file sha256 {oid}: {e}"
-                ))
-            })?;
+            let file = std::fs::File::open(store::path_of(repo, &oid))
+                .map_err(|e| GitError::failed(failed(&format!("the leader's store does not hold it: {e}")).message))?;
             check_url(&upload.href, is_plain(&remote.url)).map_err(|e| failed(&e))?;
             let mut request = agent(remote, &upload.href, DOWNLOAD_BUDGET, true)
                 .put(&upload.href)
@@ -1245,6 +1242,7 @@ mod tests {
     use super::*;
     use crate::format::bytes_text::BytesForm;
     use crate::leader::api::remote::{Overwrite, PutRemoteSettings, get_settings, overwrite, post_sync, put_settings};
+    use crate::leader::envelope::ErrorKind;
     use crate::sync::Mutex;
     use axum::Json;
     use axum::extract::State;
@@ -2615,7 +2613,9 @@ mod tests {
         let main = git::main_head(&repo).unwrap();
         let mut remote = host.remote();
         remote.token = Some(Secret::from("wrong".to_string()));
-        let why = push(&repo, &remote, "al/x", Some(&main), None).unwrap_err().message;
+        let refused = push(&repo, &remote, "al/x", Some(&main), None).unwrap_err();
+        assert_eq!(refused.kind, ErrorKind::Remote);
+        let why = refused.message;
         assert!(
             why.ends_with("401 Unauthorized. Check that the token can push to this repository, and check the URL"),
             "{why}"

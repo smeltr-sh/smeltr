@@ -3164,8 +3164,19 @@ fn what_a_request_can_never_name_answers_422() {
         let (status, answer) = leader.get_as(&admin.session, path);
         assert_eq!(status, 422, "{path}: {answer}");
     }
-    let (status, answer) = leader.post_as(&admin, "/api/branches/main/deploy", serde_json::json!({}));
-    assert_eq!(status, 422, "{answer}");
+    let preview = serde_json::json!({ "config": "{\"version\": 1}", "sample": "--" });
+    for (path, body) in [
+        ("/api/areas/shared/preview/routes", preview),
+        ("/api/branches/main/deploy", serde_json::json!({})),
+    ] {
+        let (status, answer) = leader.post_as(&admin, path, body);
+        assert_eq!(status, 422, "{path}: {answer}");
+        let why = answer["errors"][0]["message"].as_str().unwrap();
+        assert!(
+            why.contains("letter or digit") || why.contains("not what it deploys"),
+            "{path}: {why}"
+        );
+    }
 }
 
 /// A commit, a branch or a lookup file that does not exist is the request's mistake, not the leader's: 404, not 500.
