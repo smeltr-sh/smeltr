@@ -18,7 +18,7 @@ use crate::leader::{accounts, acme, acme_dns, blocking, tls};
 use crate::leader::api;
 use crate::leader::api::certificates::Tls;
 use crate::leader::api::gate::Auth;
-use crate::leader::api::route_list::{Methods, Routes};
+use crate::leader::api::route_list::{Methods, Routes, refusing};
 
 /// The one order a leader runs at a time, and the step it is on. An order runs on its own, past the request that
 /// began it: a page reads where it is from the settings it reads anyway.
@@ -92,7 +92,7 @@ pub(crate) fn routes() -> Routes<Acme> {
                      another authority, that starts a rotation, as in `PUT /api/settings/tls`.\n\n\
                      The request is refused with 409 if ACME is off or if an order is already \
                      running.",
-                order,
+                refusing(&[409, 422], order),
             ),
         )
 }
