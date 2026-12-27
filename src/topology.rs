@@ -797,6 +797,14 @@ mod tests {
                 SourceMeta::HTTP_RECEIVER,
                 [record("10.0.0.9", None), record("10.0.0.10", None)],
             ),
+            // A receiver whose sender's address is not known.
+            (
+                SourceMeta::HTTP_RECEIVER,
+                [
+                    crate::io::SourceRecord::with_fields(b"{}", &[]),
+                    record("10.0.0.9", None),
+                ],
+            ),
         ];
         for (meta, records) in cases {
             // As `Streams::saw_unmatched` keys a record its kind files under nothing.

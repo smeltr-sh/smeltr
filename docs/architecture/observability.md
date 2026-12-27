@@ -311,11 +311,11 @@ sender's sourcetype, an Elasticsearch sender's index, an object's bucket and
 directories, and otherwise the record's topic, which a receiver fills with the
 sender's address. A date, an account or a sequence number in a directory's name
 would make one stream many, so each directory with a digit in it is written `*`,
-and `*` directories at the end are left out: `AWSLogs/123456789012/CloudTrail/2026/10/`
-is `AWSLogs/*/CloudTrail/`. A batch that
-`Unmatched` blocks is keyed too, before it is held: the stream that blocked
-it is the one to set up. It is held until a new config, so its records are
-keyed once.
+and `*` directories at the end are left out:
+`AWSLogs/123456789012/CloudTrail/2026/10/` is `AWSLogs/*/CloudTrail/`. A batch
+that `Unmatched` blocks is keyed too, before it is held: the stream that blocked
+it is the one to set up. It is held until a new config, so its records are keyed
+once.
 
 Senders are counted on every batch, since a sender that goes quiet is what they
 are for: each value of each string field a route delivers at the end of the

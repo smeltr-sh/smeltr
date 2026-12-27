@@ -34,7 +34,7 @@ fn under_prefix(prefix: &str) -> String {
         return format!("startsWith(__source.key, {})", spell_quoted(prefix));
     }
     let directories = prefix.split('/').map(|directory| match directory {
-        "*" => r"[^/]*\d[^/]*".to_string(),
+        "*" => r"[^/]*[0-9][^/]*".to_string(),
         name => regex::escape(name),
     });
     format!(
