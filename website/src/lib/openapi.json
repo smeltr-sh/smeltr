@@ -2521,7 +2521,7 @@
               "properties": {
                 "commits": {
                   "items": {
-                    "$ref": "#/components/schemas/AnswerCommitOut"
+                    "$ref": "#/components/schemas/AnswerCommitSummary"
                   },
                   "type": "array"
                 },
@@ -2545,6 +2545,12 @@
                     {
                       "type": "null"
                     }
+                  ]
+                },
+                "nextBefore": {
+                  "type": [
+                    "string",
+                    "null"
                   ]
                 },
                 "ok": {
@@ -9078,7 +9084,7 @@
         ],
         "type": "object"
       },
-      "AnswerCommitOut": {
+      "AnswerCommitSummary": {
         "properties": {
           "author": {
             "type": "string"
@@ -42454,14 +42460,25 @@
     },
     "/api/main/history": {
       "get": {
-        "description": "The newest commit is first. `deployed` is the commit that the workers run. `held` is present only if `deployed` is not main's newest commit. `held.head` is then the newest commit, and `held.behind` is how many commits the workers do not run yet. `limit` is 50 by default and 500 at most. Commits that change an area you cannot view are left out.",
+        "description": "The newest commit is first. `deployed` is the commit that the workers run. `held` is present only if `deployed` is not main's newest commit. `held.head` is then the newest commit, and `held.behind` is how many commits the workers do not run yet. `limit` is 50 by default and 500 at most. For older commits, send `nextBefore` as `before`. Stop when the answer has no `nextBefore`. Commits that change an area you cannot view are left out.",
         "parameters": [
+          {
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
           {
             "in": "query",
             "name": "limit",
             "required": false,
             "schema": {
-              "format": "uint32",
+              "format": "uint",
               "minimum": 0,
               "type": [
                 "integer",
@@ -42478,7 +42495,7 @@
                   "properties": {
                     "commits": {
                       "items": {
-                        "$ref": "#/components/schemas/AnswerCommitOut"
+                        "$ref": "#/components/schemas/AnswerCommitSummary"
                       },
                       "type": "array"
                     },
@@ -42502,6 +42519,12 @@
                         {
                           "type": "null"
                         }
+                      ]
+                    },
+                    "nextBefore": {
+                      "type": [
+                        "string",
+                        "null"
                       ]
                     },
                     "ok": {
@@ -42531,6 +42554,10 @@
             "$ref": "#/components/responses/GET_api_main_history",
             "description": "The account needs a role with more access, or must change its password first. With a key, the key was revoked or has expired, or its account is disabled. `errors` says why."
           },
+          "404": {
+            "$ref": "#/components/responses/GET_api_main_history",
+            "description": "`before` does not name a page of main's history. Send `nextBefore` from the last answer, or leave `before` out to start again."
+          },
           "default": {
             "$ref": "#/components/responses/GET_api_main_history"
           }
@@ -42546,7 +42573,7 @@
         "summary": "Read main's history and which commit is deployed",
         "x-smeltr-access": "Viewer in at least one area",
         "x-smeltr-body": null,
-        "x-smeltr-query": "limit?: integer"
+        "x-smeltr-query": "before?: string, limit?: integer"
       }
     },
     "/api/map": {
