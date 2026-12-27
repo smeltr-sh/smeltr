@@ -933,7 +933,8 @@ test('a change whose tests could not be run says so beside Approve & deploy', as
   await goto(admin, leader, '#/changes/review/untested');
   await expect(admin.getByRole('button', { name: 'Approve & deploy' })).toBeVisible();
   await admin.getByRole('button', { name: 'Tests could not be run' }).click();
-  await expect(admin.getByRole('tab', { name: /^Tests/ })).toHaveAttribute('aria-selected', 'true');
+  const tab = admin.getByRole('tab', { name: 'Tests', exact: true });
+  await expect(tab).toHaveAttribute('aria-selected', 'true');
   await expect(admin.getByText('the leader could not read the branch')).toBeVisible();
 });
 
