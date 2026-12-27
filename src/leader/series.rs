@@ -612,6 +612,12 @@ pub(crate) const STEPS: &[&str] = &[
      UPDATE fact_history SET entry = (SELECT new FROM renamed WHERE old = fact_history.entry)
          WHERE entry IN (SELECT old FROM renamed);
      DROP TABLE renamed;",
+    // 20 -- an object's stream is named by all its directories, those with a digit in them written `*`
+    // (`SourceMeta::stream_key`), where it was named by those before the first digit. A sender counted under a name no
+    // worker files a record under any more would read as one gone quiet, so the senders counted under an object's
+    // directories are forgotten, and learned again.
+    "DELETE FROM sender_fields WHERE field = '__source.key';
+     DELETE FROM sender_values WHERE field = '__source.key';",
 ];
 
 /// Gives each log a build before lines had types wrote, before step 12 or after a rollback to it, its class and
@@ -978,7 +984,7 @@ impl RegistryStore {
     // -- series -----------------------------------------------------------------
 
     /// Add a counter's delta into the fine bucket covering `bucket_ms`. Deltas already: the heartbeat's cursor
-    /// (`heartbeat::peek_for_heartbeat`) subtracts what a subscriber last committed, so two samples landing in one
+    /// (`Metrics::peek_delta`) subtracts what a subscriber last committed, so two samples landing in one
     /// bucket are summed here, not replaced.
     pub fn record_delta(&self, metric: &str, subject_key: &str, bucket_ms: i64, delta: f64) -> Result<(), StoreError> {
         self.record_point(metric, subject_key, bucket_ms, true, delta)
@@ -1569,6 +1575,40 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    /// Step 20 forgets the senders counted under an object's directories, and no other field's.
+    #[test]
+    fn a_store_at_step_19_forgets_the_senders_named_by_an_objects_directories() {
+        let path = temp_path("step-19");
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            super::super::steps::upgrade_sqlite(&mut conn, "registry.db", &STEPS[..19]).unwrap();
+            conn.execute_batch(
+                "INSERT INTO sender_fields (group_id, source, field, day_ms, counted, over) VALUES
+                     ('g', 's', '__source.key', 0, x'01', 0),
+                     ('g', 's', 'host', 0, x'01', 0);
+                 INSERT INTO sender_values (group_id, source, field, value, day_ms, sent) VALUES
+                     ('g', 's', '__source.key', 'landing/AWSLogs/', 0, x'01'),
+                     ('g', 's', 'host', 'fw-01', 0, x'01');",
+            )
+            .unwrap();
+        }
+        let store = RegistryStore::open(&path).unwrap();
+        let fields: Vec<String> = store
+            .sender_fields_since(0)
+            .unwrap()
+            .into_keys()
+            .map(|key| key.2)
+            .collect();
+        assert_eq!(fields, ["host"]);
+        let mut values = Vec::new();
+        store
+            .each_sender_value(0, |_, value, _| values.push(value.to_string()))
+            .unwrap();
+        assert_eq!(values, ["fw-01"]);
+        drop(store);
+        cleanup(&path);
+    }
 
     /// Step 19 keeps an issue's facts under its condition's name, with their starts, ends and reasons. Where the
     /// issue's own name already held a fact for the subject, the one under the old name stays.

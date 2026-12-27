@@ -199,15 +199,14 @@ impl Ledgers {
         Ok(())
     }
 
-    /// Copies, in one transaction, the ledgers `leader.db` kept, for each source assignment it still keeps. Returns how
+    /// Copies, in one transaction, the ledgers `leader.db` kept, for each assignment it still keeps. Returns how
     /// many rows it copied.
     pub(crate) fn copy_from(&self, leader: &Connection) -> Result<usize, StoreError> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         let mut rows = leader.prepare(
             "SELECT l.grp, l.source, l.place, l.item, l.entry
-               FROM source_ledger l JOIN assignments a ON a.grp = l.grp AND a.kind = 'source' AND a.name = l.source
-                                              AND a.place = l.place",
+               FROM source_ledger l JOIN assignments a USING (grp, source, place)",
         )?;
         let mut copied = 0;
         {

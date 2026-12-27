@@ -1,7 +1,8 @@
-//! Compaction of a Delta table. The table's assigned worker takes the live files from its newest checkpoint, and
-//! rewrites each group of a partition's files (`compact::rewrites`) without the rows their deletion vectors delete. A
-//! group becomes one file, or several when one file would pass twice the target file size. A row keeps its row id and
-//! commit version when the table tracks rows: the new file has them in the table's materialized columns.
+//! Compaction of a Delta table. Each worker takes the live files it merges (`io::writers`) from the table's newest
+//! checkpoint, and rewrites each group of a partition's files (`compact::rewrites`) without the rows their deletion
+//! vectors delete. A group becomes one file, or several when one file would pass twice the target file size. A row
+//! keeps its row id and commit version when the table tracks rows: the new file has them in the table's materialized
+//! columns.
 //!
 //! In a table with a sort order (`sort`), files tagged with that order are merged, and any others are sorted, in groups
 //! of their own. A new file is tagged only when its rows came out in order, so a wrong tag on an input costs the new
@@ -17,7 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use arrow_array::{Array, ArrayRef, RecordBatch, StringArray};
 use arrow_schema::{DataType as Arrow, Field, Schema as ArrowSchema};
@@ -27,11 +28,11 @@ use super::{
     Added, DeltaMaintainer, Fit, Next, add_action, add_lines, change, clustering_columns, fits, high_water_mark,
     leaves_out_partitions, options, shredding, size_bytes,
 };
-use crate::core::time::now_millis;
+use crate::core::time::{DateTime, at_millis, now_millis};
 use crate::io::IoError;
 use crate::io::compact::{self, By, Group, Inherited, Rewrite, Rewritten, Run};
 use crate::io::delta::checkpoint;
-use crate::io::delta::log::{Action, Live, Log, Metadata, Protocol, Snapshot, commit_name, each_from, line};
+use crate::io::delta::log::{Action, Live, Log, Metadata, Protocol, Snapshot, each_from, line};
 use crate::io::delta::schema::{StructField, file_field, mapping_mode, reads_changes};
 use crate::io::delta::sort;
 use crate::io::files::{CommitError, Retry};
@@ -100,13 +101,15 @@ impl DeltaMaintainer {
             mut changed,
         } = self.live_files(fit, read_at)?;
         let order = sort::order(&fit.snapshot, &fit.schema, self.config.table.name());
-        let files = (files.into_iter()).map(|(live, add)| {
-            let written = add["modificationTime"].as_i64();
-            (live.partition_values.clone(), live.size, written, (live, add))
-        });
-        let worn = |(_, add): &(Live, Value)| worn(maintenance, add);
+        let written = |add: &Value| add["modificationTime"].as_i64();
+        files.iter().for_each(|(live, _)| self.writers.saw(&live.path));
+        let (writers, now) = (self.writers.clone(), SystemTime::now());
+        let files = (files.into_iter())
+            .map(|(live, add)| (live.partition_values.clone(), live.size, written(&add), (live, add)))
+            .filter(|(_, _, written, (live, _))| writers.merges(&live.path, written.map(at_millis), now));
+        let worn = |(live, add): &(Live, Value)| worn(maintenance, add) && writers.drops_deleted(&live.path);
         let cluster_bytes = compact::cluster_bytes(self.config.changes.sorted_file_cluster_bytes, target);
-        let run = Run::new(target, cluster_bytes, std::mem::take(&mut self.day));
+        let run = Run::new(&writers.own, target, cluster_bytes, std::mem::take(&mut self.day));
         let file_order = |(_, add): &(Live, Value)| sort::file_order(add, &order);
         let groups = run.rewrites(files, maintenance, &order, file_order, worn, |(live, _)| &live.path);
         let rewrite = |fit: &mut Fit, group: &Group<(Live, Value)>| {
@@ -119,36 +122,38 @@ impl DeltaMaintainer {
         // The live files are given back only once every group is rewritten or skipped.
         drop(held);
         self.day = run.day.into_inner();
-        let set = self.set_ranges(fit, &order, maintenance, cluster_bytes);
+        let set = self.set_ranges(fit, &order, maintenance);
         rewritten.and_then(|rewritten| set.map(|()| rewritten))
     }
 
-    /// Brings the table's ranges up to date with the files that maintenance has read (`Day::property`).
-    fn set_ranges(
+    /// Adds the files that maintenance has read to the table's ranges (`Day::property`).
+    pub(super) fn set_ranges(
         &mut self,
         fit: &mut Fit,
         order: &SortOrder,
         maintenance: Maintenance,
-        cluster_bytes: u64,
     ) -> Result<(), String> {
-        let stored = fit.snapshot.metadata.property(curve::PROPERTY);
-        let Some(ranges) = self
-            .day
-            .property(stored, order, maintenance == Maintenance::Daily, cluster_bytes)
-        else {
-            return Ok(());
-        };
+        let mut added = None;
         let set = change(&self.log, &mut fit.snapshot, "the sort ranges", |table| {
             fits(table).map_err(IoError::rejected)?;
-            if table.metadata.property(curve::PROPERTY) == Some(&ranges) {
-                return Ok(Next::Done(()));
+            // As the table has it now, because another worker may have added its new files to the
+            // spreads since.
+            let stored = table.metadata.property(curve::PROPERTY);
+            if added.is_none() || added.as_deref() != stored {
+                let daily = maintenance == Maintenance::Daily;
+                added = self.day.property(stored, order, daily, DateTime::now());
             }
-            let mut metadata = table.metadata.clone();
-            (metadata.configuration).insert(curve::PROPERTY.into(), ranges.clone());
-            Ok(Next::Commit("SET TBLPROPERTIES", Box::new(metadata)))
+            let changed = added.clone().filter(|ranges| Some(ranges.as_str()) != stored);
+            Ok(changed.map_or(Next::Done(()), |ranges| {
+                let mut metadata = table.metadata.clone();
+                (metadata.configuration).insert(curve::PROPERTY.into(), ranges);
+                Next::Commit("SET TBLPROPERTIES", Box::new(metadata))
+            }))
         });
         set.map_err(|e| e.to_string())?;
-        self.day = Day::default();
+        if added.is_some() {
+            self.day = Day::default();
+        }
         Ok(())
     }
 
@@ -310,7 +315,7 @@ impl DeltaMaintainer {
             .iter()
             .map(|l| Action::parse(l))
             .collect::<Result<Vec<_>, String>>()?;
-        if !self.log.create(&commit_name(version), lines.join("\n").into_bytes())? {
+        if !self.log.commit(&fit.snapshot, lines.join("\n"))? {
             return Ok(false);
         }
         fit.snapshot.committed(actions);

@@ -8,6 +8,26 @@ A thread does its own work, in order. Threads already run side by side; agents w
 `target/`, queue on its lock and rebuild smeltr for each other. Use an agent only for work that builds nothing:
 reading, searching, reviewing a diff.
 
+## Judging a problem
+
+Judge every problem by its likelihood and its impact, and say why.
+
+Likelihood:
+
+- **Likely**: normal use reaches it, restarts, upgrades and outages included.
+- **Unlikely**: it takes an unusual setup or bad timing.
+- **Almost never**: it takes several unrelated failures at once.
+
+Impact is the worst it can lead to, second and third order effects included. Extra memory is usually harmless, but it
+can get a worker killed, which is severe.
+
+- **Severe**: it loses, corrupts or exposes data, stops delivery, or is difficult to resolve. Always fix it.
+- **Moderate**: a feature fails or misleads. Fix it if it is likely or unlikely.
+- **Mild**: it clears by itself, or an admin puts it right in minutes. Fix it only if it is likely.
+
+Fix any other problem only with a change that makes the code and architecture simpler and removes the whole class of
+bug. If there is no such change, leave the problem alone.
+
 ## Scoping a change
 
 `docs/smeltr-design.md` tells what must be true. It carries no status. `docs/status.md` tells what is built. `src/` is the truth about what is.

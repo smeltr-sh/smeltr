@@ -15,7 +15,7 @@ use crate::core::column::DataType;
 use crate::core::error::ExceptionKind;
 use crate::core::id::{ById, FunctionId, Id, PatternId, SlotId, Slots};
 use crate::expr::ast::{Catch, Expr, ExprKind, Region, Site, Span, Stmt, Value};
-use crate::expr::inline::typed_null;
+use crate::expr::inline::{PRELUDE_FUNCTIONS, typed_null};
 use crate::expr::ir::{Ir, IrKind, Layer, flatten};
 use crate::expr::parse::parse_block_shaped;
 use crate::format::grok_pattern::Holds;
@@ -30,8 +30,8 @@ use crate::plan::lower;
 use crate::plan::parse_call::{ParseCall, matcher_keys};
 use crate::plan::resolve::{
     Origin, ResourceBuilder, Scope, SlotOrigin, SymbolTable, Unnamed, bind_element, binop_result, blend, coerce_ir,
-    coercible, describe_expr, fits_with, holds_null, is_condition, lay_key, member_ir, object_key, path_under,
-    refuse_variant, resolve, source_ir, split_struct, unclaimed_ir, undeclared_use, variant_use, widen_to,
+    coercible, describe_expr, fits_with, holds_null, is_builtin, is_condition, lay_key, member_ir, object_key,
+    path_under, refuse_variant, resolve, source_ir, split_struct, unclaimed_ir, undeclared_use, variant_use, widen_to,
 };
 use crate::plan::tree::{self, Node, Object, Place};
 
@@ -769,10 +769,9 @@ pub(crate) fn compile_steps(
         &plan.aliases,
     );
     plan.warnings.extend(unread);
-    // A case that runs on into the next has the next one's statements copied into its branch, so a warning about
-    // them comes twice.
+    // A function's code is compiled at each call, which repeats a warning about it.
     let mut seen = HashSet::new();
-    plan.warnings.retain(|w| seen.insert((w.function, w.message.clone())));
+    plan.warnings.retain(|w| seen.insert(w.clone()));
     liveness(&mut plan);
     Ok(plan)
 }
@@ -837,6 +836,41 @@ fn condition_text(e: &Expr) -> String {
         }
         _ => describe_expr(e),
     }
+}
+
+/// Adds to `idle` each statement of `stmts` that only gives a value, at any depth and in an arrow's body too.
+fn idle_statements(stmts: &[Stmt], idle: &mut Vec<Span>) {
+    Stmt::find_map::<()>(stmts, &|_| true, &mut |stmt| {
+        for e in stmt.exprs() {
+            e.find_map::<()>(&mut |e| {
+                if let ExprKind::Arrow(f) = &e.kind {
+                    idle_statements(&f.body, idle);
+                }
+                None
+            });
+        }
+        if let Stmt::Expr(e) = stmt
+            && only_gives_a_value(e)
+        {
+            idle.push(e.span);
+        }
+        None
+    });
+}
+
+/// Whether `e` runs no code that could do more than give a value. A function the author wrote could, called or passed
+/// by name, and so could an arrow whose body does more than return a value.
+fn only_gives_a_value(e: &Expr) -> bool {
+    let does_more = |e: &Expr| match &e.kind {
+        ExprKind::Call { name, args } => {
+            let method = name.rsplit_once('.').map_or(name.as_str(), |(_, method)| method);
+            let is_arrow = |a: &Expr| matches!(a.kind, ExprKind::Arrow(_));
+            !is_builtin(method) || PRELUDE_FUNCTIONS.contains(&method) && !args.iter().any(is_arrow)
+        }
+        ExprKind::Arrow(f) => !matches!(&f.body[..], [Stmt::Return(value)] if only_gives_a_value(value)),
+        _ => false,
+    };
+    e.find_map(&mut |e| does_more(e).then_some(())).is_none()
 }
 
 /// Whether `a` and `b` read the same value on every row: the same fields and literals, put together the same way.
@@ -1346,19 +1380,34 @@ impl Compiler<'_> {
         self.syms.warnings.push(CompileError::new(Some(id), msg));
     }
 
-    /// Names every error recorded since `before` -- usually one, from the assignment currently being compiled -- as
-    /// belonging to the assignment at `index`. `self.expr` and friends push straight onto `self.errors` several
-    /// calls down, with no assignment in view by the time they do; catching it here, where the eval loop still
-    /// has its own position in the list, is simpler than threading it through every path that can raise one.
-    fn attribute_to_assignment(&mut self, before: usize, index: usize) {
-        for e in &mut self.errors[before..] {
+    /// [`warn`](Self::warn), about the part of the step's text at `span`.
+    fn warn_at(&mut self, id: FunctionId, span: Span, msg: impl Into<String>) {
+        self.syms.warnings.push(CompileError::new(Some(id), msg).at(Some(span)));
+    }
+
+    /// How many errors and warnings are recorded so far.
+    fn recorded(&self) -> (usize, usize) {
+        (self.errors.len(), self.syms.warnings.len())
+    }
+
+    /// Names every error and warning recorded since `before` -- usually one, from the assignment currently being
+    /// compiled -- as belonging to the assignment at `index`. `self.expr` and friends record them several calls down,
+    /// with no assignment in view by the time they do; catching it here, where the eval loop still has its own position
+    /// in the list, is simpler than threading it through every path that can raise one.
+    fn attribute_to_assignment(&mut self, before: (usize, usize), index: usize) {
+        for e in self.since(before) {
             e.assignment_index = Some(index as u32);
         }
     }
 
-    /// Gives `field` as the setting of every error recorded since `before` that names none yet.
-    fn in_field(&mut self, before: usize, field: &'static str) {
-        for e in &mut self.errors[before..] {
+    /// The errors and warnings recorded since `before`.
+    fn since(&mut self, before: (usize, usize)) -> impl Iterator<Item = &mut CompileError> {
+        (self.errors[before.0..].iter_mut()).chain(&mut self.syms.warnings[before.1..])
+    }
+
+    /// Gives `field` as the setting of every error and warning recorded since `before` that names none yet.
+    fn in_field(&mut self, before: (usize, usize), field: &'static str) {
+        for e in self.since(before) {
             e.field.get_or_insert(field);
         }
     }
@@ -1999,7 +2048,7 @@ impl Compiler<'_> {
     /// Warns of a condition, written `text`, that holds on every row or on none.
     fn note_constant(&mut self, ir: &Ir, text: &str, id: FunctionId) {
         if let Some(holds) = always(ir) {
-            self.warn(id, format!("`{}` is always {holds}", text.trim()));
+            self.warn_at(id, ir.span, format!("`{}` is always {holds}", text.trim()));
         }
     }
 
@@ -3933,10 +3982,10 @@ impl Compiler<'_> {
         self.scope_marks.push(self.syms.local_count());
         let mut scopes: Vec<Scope> = Vec::new();
         for stmt in stmts {
-            if let Stmt::Let { name, .. } = stmt {
+            if let Stmt::Let { name, name_span, .. } = stmt {
                 let field = crate::expr::inline::user_names(name);
                 if self.syms.node(&field).is_some() {
-                    self.warn(id, format!("the local `{field}` hides the field `{field}`"));
+                    self.warn_at(id, *name_span, format!("the local `{field}` hides the field `{field}`"));
                 }
                 scopes.push(self.syms.open_scope(name));
             }
@@ -4627,14 +4676,16 @@ impl Compiler<'_> {
             });
             match step {
                 Step::If { id, cond, then, else_ } => {
-                    let before = self.errors.len();
+                    let before = self.recorded();
                     let cond_ir = (self.expr(cond, *id)).and_then(|ir| self.condition(ir, "an `if` condition", *id));
+                    if let Some(ir) = &cond_ir {
+                        self.note_constant(ir, cond, *id);
+                    }
                     self.in_field(before, "condition");
                     self.note_unwritten_reads(*id);
                     let Some(cond_ir) = cond_ir else {
                         continue;
                     };
-                    self.note_constant(&cond_ir, cond, *id);
                     let arms = [then, else_];
                     self.construct(Here { guard, id: *id }, |c| {
                         c.branches(
@@ -4651,14 +4702,13 @@ impl Compiler<'_> {
                         continue;
                     }
                     let mut every_row = f.filter.is_none();
-                    let before = self.errors.len();
+                    let before = self.recorded();
                     let filter = (f.filter.as_ref()).map(|src| {
                         (
                             src,
                             self.expr(src, f.id).and_then(|ir| self.condition(ir, "a filter", f.id)),
                         )
                     });
-                    self.in_field(before, "filter");
                     let effective = match filter {
                         None => guard,
                         Some((src, filter)) => match filter {
@@ -4674,9 +4724,10 @@ impl Compiler<'_> {
                             None => guard,
                         },
                     };
+                    self.in_field(before, "filter");
                     // A filter is an `if` around the step, so a name the step first writes is declared ahead of it
                     // from the record's key, and the rows the filter skips keep the key.
-                    let before = self.errors.len();
+                    let before = self.recorded();
                     if every_row {
                         self.function(
                             &f.kind,
@@ -4720,7 +4771,7 @@ impl Compiler<'_> {
             // Each assignment is a one-line code block, and compiles as one.
             FunctionKind::Eval { assignments } => {
                 for (index, (target, src)) in assignments.iter().enumerate() {
-                    let before = self.errors.len();
+                    let before = self.recorded();
                     match parse(src, Some(id)) {
                         Ok(value) => {
                             // The target is a setting of its own, with no place in `expr`, so it is given an empty
@@ -4733,7 +4784,7 @@ impl Compiler<'_> {
                                 typed: false,
                             };
                             self.code(&[assign], here);
-                            for e in self.errors[before..].iter_mut().filter(|e| e.span == Some(at_target)) {
+                            for e in self.since(before).filter(|e| e.span == Some(at_target)) {
                                 (e.field, e.span) = (Some("target"), None);
                             }
                         }
@@ -4750,6 +4801,12 @@ impl Compiler<'_> {
                     Ok((stmts, shape)) => {
                         for ender in shape.unreachable {
                             self.warn(id, format!("nothing after `{ender}` in this block runs"));
+                        }
+                        let mut idle = Vec::new();
+                        idle_statements(&stmts, &mut idle);
+                        for span in idle {
+                            let text = span.slice(body);
+                            self.warn_at(id, span, format!("the result of `{text}` is not used"));
                         }
                         self.code(&stmts, here)
                     }
@@ -5415,6 +5472,57 @@ mod tests {
         assert_eq!(warnings("if (_raw == \"a\") { drop() } x = 1"), Vec::<String>::new());
     }
 
+    /// A statement that only gives a value is a warning, wherever it stands; one that could do more is not.
+    #[test]
+    fn a_result_nothing_uses_is_a_warning() {
+        let given = "a = [1]; x = 1; function set(v) { y = v; return v; }";
+        for statement in [
+            "a.push(2)",
+            "push(a, 2)",
+            "_raw.trim().toLowerCase()",
+            "x == 2",
+            "x + 1 > 2 && x < 3",
+            "(x == 2)",
+            "!(x == 2)",
+            "x == 2 ? 1 : 3",
+            "-x",
+            "a[0]",
+            "x as str",
+            "keys({k: x})",
+            "(x + 1) * 2",
+            "(_raw + _raw).trim()",
+            "a.map(v => v * 2)",
+            "a.filter(v => { return v > 1; })",
+        ] {
+            let want = format!("the result of `{statement}` is not used");
+            for body in [
+                format!("{given} {statement};"),
+                format!("{given} if (_raw == \"a\") {{ {statement} }}"),
+                format!("{given} for (let i of [1, 2]) {{ {statement}; }}"),
+                format!("{given} function f() {{ {statement}; z = 1; }} f();"),
+                format!("{given} let f = v => {{ {statement}; z = v; }}; f(1);"),
+                format!("{given} z = a.map(v => {{ {statement}; return v; }});"),
+            ] {
+                assert_eq!(warnings(&body), [want.as_str()], "{body}");
+            }
+        }
+        for statement in [
+            "set(2)",
+            "a.push(set(2))",
+            "a.map(set)",
+            "a.map(v => set(v))",
+            "a.map(v => { y = v; return v; })",
+            "a = a.push(2)",
+            "drop()",
+        ] {
+            assert_eq!(
+                warnings(&format!("{given} {statement};")),
+                Vec::<String>::new(),
+                "{statement}"
+            );
+        }
+    }
+
     /// A condition that holds on every row, or on none, is a warning; one a row decides is not.
     #[test]
     fn a_condition_always_the_same_is_a_warning() {
@@ -5474,6 +5582,68 @@ mod tests {
             }
         }
         assert!(offered > 0, "no slot was offered");
+    }
+
+    /// A warning about one part of a step's text says which part, and which setting holds it.
+    #[test]
+    fn a_warning_says_where_it_is() {
+        let places = |p: &PipelineConfig, texts: &[&str]| -> Vec<(Option<&'static str>, Option<u32>, String)> {
+            let plan = compile(p, &SourceMeta::KAFKA).unwrap();
+            let placed = plan.warnings.iter().zip(texts);
+            let placed = placed.map(|(w, text)| (w.field, w.assignment_index, w.span.unwrap().slice(text).to_string()));
+            assert_eq!(plan.warnings.len(), texts.len(), "{:?}", plan.warnings);
+            placed.collect()
+        };
+        let at = |field, text: &str| (Some(field), None, text.to_string());
+
+        let body = "f = [1]; f = f.push(2); f.push(2); if (true) { f.push(2); } let f = 3; y = f;";
+        let mut p = code_pipeline(body);
+        let plan = compile(&p, &SourceMeta::KAFKA).unwrap();
+        let mut spans: Vec<_> = (plan.warnings.iter())
+            .map(|w| (w.span.unwrap().start, w.span.unwrap().slice(body), w.field))
+            .collect();
+        spans.sort();
+        let starts = [24, 39, 47, 64];
+        let texts = ["f.push(2)", "true", "f.push(2)", "f"];
+        let want: Vec<_> = (starts.into_iter().zip(texts))
+            .map(|(start, text)| (start, text, Some("body")))
+            .collect();
+        assert_eq!(spans, want);
+
+        let one = |kind, filter: Option<&str>| {
+            let mut f = FunctionConfig::new(FunctionId::new(0), kind);
+            f.filter = filter.map(Into::into);
+            vec![Step::Function(f)]
+        };
+        let drop = |cond: &str| FunctionKind::Drop { cond: cond.into() };
+        p.body = one(drop("_raw == \"a\""), Some(" (_raw != _raw)"));
+        assert_eq!(places(&p, &[" (_raw != _raw)"]), [at("filter", "(_raw != _raw)")]);
+        p.body = one(drop(" false"), None);
+        assert_eq!(places(&p, &[" false"]), [at("condition", "false")]);
+
+        // Two assignments with the same mistake at the same place are two warnings, each on its own row.
+        let src = "[1].map(v => { if (true) { return v; } return 2; })";
+        let assignments = vec![("a".into(), src.into()), ("b".into(), src.into())];
+        p.body = one(FunctionKind::Eval { assignments }, None);
+        let row = |i| (Some("expr"), Some(i), "true".to_string());
+        assert_eq!(places(&p, &[src, src]), [row(0), row(1)]);
+
+        p.body = vec![Step::If {
+            id: FunctionId::new(0),
+            cond: " true".into(),
+            then: Vec::new(),
+            else_: Vec::new(),
+        }];
+        assert_eq!(places(&p, &[" true"]), [at("condition", "true")]);
+    }
+
+    /// A function's code is compiled at each call, and a mistake in it is one warning.
+    #[test]
+    fn a_function_called_twice_warns_once() {
+        assert_eq!(
+            warnings("function f(v) { if (true) { return v; } return 2; } x = f(1); y = f(2);"),
+            ["`true` is always true"]
+        );
     }
 
     /// A local named as a field hides it from the code after it.
@@ -5713,6 +5883,7 @@ mod tests {
         };
         for (body, fault) in [
             ("x = 1;\ny = \"a\" - 2;", "\"a\" - 2"),
+            ("y = (\"a\" - 2);", "(\"a\" - 2)"),
             ("y = 1 + nope(2);", "nope(2)"),
             ("y = [1, 2][\"k\"];", "[1, 2][\"k\"]"),
             ("for (let v of [1]) { y = v - \"x\"; }", "v - \"x\""),

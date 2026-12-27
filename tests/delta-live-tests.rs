@@ -149,6 +149,43 @@ fn commit(s3: &str, root: &str, version: u64) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// A table that keeps no log entry for longer than its newest checkpoint needs loses the entries before the checkpoint
+/// that the worker of a due commit writes, and is still read whole.
+#[test]
+fn live_the_log_before_a_new_checkpoint_is_deleted_once_it_expires() {
+    live::each_s3(
+        "live_the_log_before_a_new_checkpoint_is_deleted_once_it_expires",
+        |s3| {
+            live::bucket(s3, BUCKET);
+            let root = unique("cleaned");
+            let plan = harness::compile_ok(vec![harness::code(0, "n: i64; Object.assign($, json(_raw));")]);
+            let mut d = s3_table(s3, &root, &[], harness::record(&plan));
+            d.prepare(&rows(&plan, &[r#"{"n":0}"#])).expect("the table made");
+            let mut set = commit(s3, &root, 0);
+            set.retain(|action| action.get("metaData").is_some());
+            for (property, value) in [
+                ("checkpointInterval", "3"),
+                ("logRetentionDuration", "interval 0 seconds"),
+            ] {
+                set[0]["metaData"]["configuration"][format!("delta.{property}")] = value.into();
+            }
+            ureq::put(format!("{s3}/{BUCKET}/{root}/_delta_log/{:020}.json", 1))
+                .send(set[0].to_string())
+                .expect("the properties set");
+            for n in 2..=4 {
+                deliver(d.as_mut(), n, rows(&plan, &[&format!(r#"{{"n":{n}}}"#)]));
+            }
+            live::maintain_in(&root, smeltr::io::table::Maintenance::EveryMinute);
+            let log = keys(s3, &format!("{root}/_delta_log/"));
+            let names: Vec<&str> = log.iter().map(|key| key.rsplit('/').next().unwrap()).collect();
+            assert!(names.contains(&"00000000000000000004.checkpoint.parquet"), "{names:?}");
+            assert!(!names.contains(&"00000000000000000003.json"), "{names:?}");
+            deliver(d.as_mut(), 5, rows(&plan, &[r#"{"n":5}"#]));
+            assert!(!commit(s3, &root, 5).is_empty());
+        },
+    );
+}
+
 /// The destination creates a plain table from the route's record, and each commit is the log's next entry, its adds
 /// naming the files in the bucket under the record's own column names. A second destination on the table takes its
 /// turn in the same log.
@@ -737,7 +774,7 @@ fn live_twenty_workers_each_add_a_column_at_once() {
 
         let versions = keys(s3, &format!("{root}/_delta_log/"))
             .into_iter()
-            .filter(|k| k.ends_with(".json"))
+            .filter(|k| k.ends_with(".json") && !k.contains(".compacted."))
             .count() as u64;
         let schema = (0..versions)
             .flat_map(|v| commit(s3, &root, v))

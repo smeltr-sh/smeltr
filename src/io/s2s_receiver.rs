@@ -13,8 +13,8 @@
 //! bytes, broken into events here as an indexer breaks them. An event may take bytes of several forwarder events, so
 //! a forwarder event is acked only once every record holding any of its bytes is delivered: the ids a channel still
 //! holds bytes of are not acked until the event holding them is broken off. A forwarder sends no more until acks free
-//! its window, so a line longer than the window is acked before it ends, and is lost if the receiver stops or crashes
-//! before then.
+//! its window, so a line longer than the window is acked before it ends. The line is lost if the receiver stops
+//! before the line ends, or crashes before the line is delivered.
 //!
 //! Every byte is understood or the connection is closed. What the connection had admitted stays admitted; what the
 //! forwarder sent and no ack covers, it sends again.

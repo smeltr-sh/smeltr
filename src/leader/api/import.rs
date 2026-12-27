@@ -14,15 +14,20 @@ use crate::config_file::{
     self, Credential, FileConfig, FileSet, Keep, Listed, LookupSourceDto, Objects, Part, PartId, SecretRefDto,
     describe, read_sample, read_test,
 };
-use crate::leader::api::route_list::{CONFLICT, INVALID, Methods, NOT_FOUND, Routes, Shaped, Shapes, Types, refusing};
+use crate::leader::api::route_list::{Methods, Routes, Shaped, Shapes, Types, refusing};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::store::Actor;
 use crate::leader::tree::TreeFiles;
 use crate::leader::{AppState, blocking};
 
-use crate::leader::api::config::{Addressed, Touches, Writing, group_of, merged_file};
+use crate::leader::api::config::{
+    Addressed, BAD_WRITE, BRANCH_MOVED, NO_GROUP, Touches, Writing, group_of, merged_file,
+};
 use crate::leader::api::lookups::{Naming, store_lookup_file};
 use crate::leader::api::moves::Go;
+
+const NOT_AN_EXPORT: &str = "The file is not a pipeline export that the leader can read. Download it again with `GET \
+                             /api/areas/{area}/pipelines/{id}/export`.";
 
 pub(crate) fn routes() -> Routes<AppState> {
     // An export includes its lookup files, so an import may be as large as one.
@@ -40,7 +45,12 @@ pub(crate) fn routes() -> Routes<AppState> {
                      and certificate to match with one of this leader's. Decide on each \
                      `taken` object and each credential, then send \
                      `POST /api/areas/{area}/imports`.",
-                    refusing!(preview_import, 404 => NOT_FOUND, 409 => CONFLICT, 422 => INVALID),
+                    refusing! { preview_import,
+                        404 => NO_GROUP,
+                        409 => BRANCH_MOVED,
+                        422 => BAD_WRITE,
+                        422 => NOT_AN_EXPORT,
+                    },
                 )
                 .up_to(largest),
         )
@@ -57,9 +67,15 @@ pub(crate) fn routes() -> Routes<AppState> {
                      `renamed` to import the object under the new ID in `as`. An object listed with \
                      `inShared` can only be kept or renamed. `secrets` and `certificates` map each \
                      name in the zip to a name on this leader. `leftOut` lists objects not to \
-                     import, each with a `part` and an `id`. A request that misses a decision is \
-                     refused with 409.",
-                    refusing!(import, 404 => NOT_FOUND, 409 => CONFLICT, 422 => INVALID),
+                     import, each with a `part` and an `id`.",
+                    refusing! { import,
+                        404 => NO_GROUP,
+                        409 => "A `taken` object or a credential has no decision, or a decision cannot be used. Read \
+                            `errors`, and send the request again with every decision.",
+                        409 => BRANCH_MOVED,
+                        422 => BAD_WRITE,
+                        422 => NOT_AN_EXPORT,
+                    },
                 )
                 .up_to(largest),
         )

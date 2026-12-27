@@ -57,7 +57,8 @@ use crate::io::parquet::{Chunk, Columns};
 use crate::io::parquet_variant::tests::read as read_variant;
 use crate::io::settings::{Compression, DestinationConfig, RecordOf, SecretRef, TableChanges};
 use crate::io::table::tests::{as_described, describing_some, table_as_described};
-use crate::io::table::{uuid_bytes, uuid_text};
+use crate::io::table::{TableKey, uuid_bytes, uuid_text};
+use crate::io::writers::{file_id_at, tests::named_by};
 use crate::io::{Destination, OwnedRecord};
 use crate::plan::config::OtherKeys;
 
@@ -215,7 +216,6 @@ const COVERED: &[&str] = &[
     "orphans removed under the table's own paths",
     "table maintenance off",
     "sorted file cluster size",
-    "table not assigned",
     "table page size",
     "table page row limit",
     "table page version v1",
@@ -289,6 +289,8 @@ const COVERED: &[&str] = &[
     "manifest merging off",
     "name mapping",
     "name mapping took a column",
+    "another worker's files left to it",
+    "a stopped worker's old file compacted",
 ];
 
 /// The types of a column the earlier table has and the record lacks.
@@ -960,13 +962,14 @@ fn delivered(record: &DataType, leaves: &[(String, &str)], rows: &[Option<BTreeM
 }
 
 /// Hands `batches` to `d` as egress would, each delivered before the next when `commit_each`, and waits until every one
-/// is delivered. Returns the rows refused, by batch.
+/// is delivered. Then runs `maintenance` on every table. Returns the rows refused, by batch.
 fn drive(
     d: &mut dyn Destination,
     record: &DataType,
     leaves: &[(String, &str)],
     batches: &[Batch],
     commit_each: bool,
+    maintenance: Maintenance,
 ) -> Result<BTreeMap<u64, Vec<usize>>, String> {
     let mut refused: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     let mut waiting = Vec::new();
@@ -999,8 +1002,8 @@ fn drive(
     }
     d.finish();
     land(d, &mut waiting, &mut refused, true)?;
-    // The worker runs maintenance on the tables assigned to it, beside the other writers' commits.
-    crate::io::table::maintain_now(crate::io::table::Maintenance::Daily, &crate::memory_bank::ample());
+    // The worker runs maintenance on the table, beside the other writers' commits.
+    crate::io::table::maintain_now(maintenance, "", &crate::memory_bank::ample());
     Ok(refused)
 }
 
@@ -1143,16 +1146,22 @@ fn writer(
     store: &Arc<InMemory>,
     runtime: &Arc<tokio::runtime::Runtime>,
 ) -> Result<FileDestination, IoError> {
-    let committer = committer(config, d, secrets, record, store, runtime)?;
-    writing(config, d, record, committer, store, runtime)
+    writer_with(
+        committer(config, d, secrets, record, store, runtime)?,
+        config,
+        d,
+        record,
+        store,
+        runtime,
+    )
 }
 
-/// A writer of `record` to the table that `committer` commits to, its files in `store`.
-fn writing(
+/// The [`writer`] that commits with `committer`.
+fn writer_with(
+    committer: IcebergCommitter,
     config: &IcebergDestinationConfig,
     d: &DestinationConfig,
     record: &DataType,
-    committer: IcebergCommitter,
     store: &Arc<InMemory>,
     runtime: &Arc<tokio::runtime::Runtime>,
 ) -> Result<FileDestination, IoError> {
@@ -1379,7 +1388,8 @@ fn comments_given(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Resu
                 reached.push("comments kept".into());
             }
         }
-        let mut dest = writing(&config, w.d, w.record, committer, &store, w.runtime).map_err(|e| format!("{e:?}"))?;
+        let mut dest =
+            writer_with(committer, &config, w.d, w.record, &store, w.runtime).map_err(|e| format!("{e:?}"))?;
         send_rows(&mut dest, rng, w, opening, &mut taken)?;
         drop(dest);
         let mut fake = fake.lock();
@@ -1498,6 +1508,112 @@ fn order_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Resul
         curves(&w, &fake, &store, taken, reached)?;
     }
     reached.push("sort order changed by another writer".into());
+    Ok(())
+}
+
+/// Two workers write files to a table that has a file from two days ago of a worker that has stopped since. Each then
+/// compacts in turn. It merges its own files, and the caretaker, the lower id of the two, also merges the old file.
+/// Neither touches the other's.
+fn workers_compact_apart(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result<(), String> {
+    let (fake, store) = (Arc::new(Mutex::new(Fake::default())), Arc::new(InMemory::new()));
+    let config = IcebergDestinationConfig {
+        table: IcebergTable {
+            catalog: serve(fake.clone()),
+            ..w.config.table.clone()
+        },
+        file_interval: SHORT_INTERVAL,
+        changes: TableChanges::ALL,
+        partition_by: Vec::new(),
+        sort_order: Vec::new(),
+        ..w.config.clone()
+    };
+    let w = Writing { config: &config, ..*w };
+    let first = rng.below(1000);
+    let id = |worker: usize| WriterId::of_worker(&format!("w-{}", first + worker), &TableKey::default());
+    let open = |worker: usize| {
+        let mut committer =
+            committer(&config, w.d, w.secrets, w.record, &store, w.runtime).map_err(|e| format!("{e:?}"))?;
+        committer.writer = id(worker);
+        Ok::<_, String>(committer)
+    };
+    let mut taken = Vec::new();
+    for batch in 0..4 {
+        let mut dest =
+            writer_with(open(batch % 2)?, &config, w.d, w.record, &store, w.runtime).map_err(|e| format!("{e:?}"))?;
+        send_rows(&mut dest, rng, &w, batch as u64 + 1, &mut taken)?;
+    }
+    // The stopped worker's file has the rows of one of the others, so the table has those twice.
+    let mut stopped = open(2)?;
+    let source = super::tests::live_files(&stopped)[0].file_path.clone();
+    let key = Path::from(stopped.fit.location.key_of(&source)?.as_ref());
+    let bytes = (w.runtime)
+        .block_on(async { store.get(&key).await?.bytes().await })
+        .map_err(|e| format!("{source}: {e}"))?;
+    let rows = file_rows(bytes.to_vec(), w.leaves)?;
+    let partition = Partition {
+        table: None,
+        part: 0,
+        path: Vec::new(),
+        values: Vec::new(),
+    };
+    let path = stopped.file_path(
+        &partition,
+        &file_id_at(SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60)),
+    );
+    let old = stopped.fit.location.at(&path);
+    let file = DataFile {
+        path: path.clone(),
+        partition,
+        size_bytes: bytes.len() as u64,
+        record_count: rows.len() as u64,
+        metadata: None,
+        sketches: Vec::new(),
+        sort_order: None,
+    };
+    (w.runtime)
+        .block_on(store.put(&Path::from(path), bytes.into()))
+        .map_err(|e| e.to_string())?;
+    stopped.commit(&[file]).map_err(|e| format!("{e:?}"))?;
+    for row in &rows {
+        let Some(Val::Long(id)) = row.get("id") else {
+            return Err(format!("a row of {source} has no id"));
+        };
+        taken.push(*id);
+    }
+    taken.sort();
+    let files = |committer: &IcebergCommitter| -> BTreeSet<String> {
+        let live = super::tests::live_files(committer);
+        live.into_iter().map(|file| file.file_path).collect()
+    };
+    let mut before = files(&stopped);
+    for worker in [0, 1] {
+        let mut committer = open(worker)?;
+        super::tests::compaction(&mut committer, Maintenance::Daily)?;
+        let after = files(&committer);
+        let is_caretaker = id(worker) == id(0).min(id(1));
+        let (its, others): (BTreeSet<String>, _) = before
+            .into_iter()
+            .partition(|path| named_by(&id(worker), path) || (is_caretaker && *path == old));
+        let made: Vec<&String> = after.difference(&others).collect();
+        if !others.is_subset(&after) || made.len() != 1 || !named_by(&id(worker), made[0]) || its.contains(made[0]) {
+            return Err(format!(
+                "a worker that compacts {its:?} and leaves {others:?} left the table {after:?}"
+            ));
+        }
+        reached.push("another worker's files left to it".into());
+        if is_caretaker {
+            reached.push("a stopped worker's old file compacted".into());
+        }
+        before = after;
+    }
+    let ids: Vec<i64> = (live_ids(&fake, &store, w.runtime, w.leaves)?.into_iter())
+        .map(|(id, _)| id)
+        .collect();
+    if ids != taken {
+        return Err(format!(
+            "after two workers compacted, the table holds rows {ids:?}, not {taken:?}"
+        ));
+    }
     Ok(())
 }
 
@@ -3558,16 +3674,6 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         "location {}",
         &location[..location.find(':').unwrap_or_default()]
     ));
-    // By the seed: whether the leader gives this worker the table, so this worker maintains it.
-    let assigned = seed % 8 != 5;
-    let key = TableKey {
-        destination: "d".into(),
-        place: Location::parse(location)?.uri(""),
-    };
-    crate::io::table::assign(if assigned { vec![key] } else { Vec::new() });
-    if !assigned {
-        reached.push("table not assigned".into());
-    }
     let mut table = Fake::default();
     table.location = location.to_string();
     let fake = Arc::new(Mutex::new(table));
@@ -4340,10 +4446,15 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     }
 
     let results: Vec<Result<BTreeMap<u64, Vec<usize>>, String>> = std::thread::scope(|scope| {
+        // The daily run rewrites most tables' files, and with them the manifests that commits merged.
+        let maintenance = match seed % 4 {
+            3 => Maintenance::Hourly,
+            _ => Maintenance::Daily,
+        };
         let handles: Vec<_> = (built.into_iter().zip(&plans))
             .map(|(mut d, batches)| {
                 let (record, leaves) = (&record, &leaves);
-                scope.spawn(move || drive(&mut d, record, leaves, batches, commit_each))
+                scope.spawn(move || drive(&mut d, record, leaves, batches, commit_each, maintenance))
             })
             .collect();
         handles
@@ -4391,7 +4502,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             ));
         }
     }
-    if !config.changes.maintain_table || !assigned {
+    if !config.changes.maintain_table {
         let fake = fake.lock();
         let table = fake.table.as_ref().ok_or("no table was made")?;
         // Each snapshot added took the next sequence number.
@@ -4432,6 +4543,10 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     let mut comments = Rng::seeded(seed.rotate_left(11));
     if comments.chance(4) {
         comments_given(&mut comments, &w, reached)?;
+    }
+    if seed % 4 == 1 {
+        // Drawn apart, so the seeds reach what they reached before this existed.
+        workers_compact_apart(&mut Rng::seeded(seed.rotate_left(29)), &w, reached)?;
     }
     if seed.is_multiple_of(4) {
         shredded_compacted(&mut apart, &w, reached)?;

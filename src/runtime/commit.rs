@@ -7,7 +7,8 @@
 //! 2. Transform reports each delivery unit to the reader before handing it to egress. The batch then owes it.
 //! 3. Egress reports each delivery unit acknowledged, on the same channel.
 //! 4. A delivery unit with refused rows goes back to transform, which answers them and then reports that unit
-//!    acknowledged.
+//!    acknowledged. Where its destination is set to block, egress keeps the rows and reports the unit once the
+//!    destination takes them.
 //! 5. Transform reports when it has finished with the batch.
 //! 6. A batch is done once it owes nothing. A done batch is handed to its source, which commits it by its own rules.
 //!

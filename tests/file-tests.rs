@@ -173,8 +173,14 @@ struct Recording {
 
 impl Committer for Recording {
     fn file_path(&self, partition: &Partition, id: &str) -> String {
-        assert_eq!(id.len(), 32, "a 32-character id");
-        assert!(id.bytes().all(|b| b.is_ascii_hexdigit()), "a hex id: {id}");
+        // A Parquet file's id is a UUID, and that of any other format is 32 hex characters.
+        let hex: String = id.split('-').collect();
+        assert_eq!(
+            hex.len(),
+            32,
+            "an id of 32 hex characters, with or without dashes: {id}"
+        );
+        assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()), "a hex id: {id}");
         let mut path = String::from("data");
         for segment in &partition.path {
             path.push('/');
