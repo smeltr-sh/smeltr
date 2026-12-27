@@ -252,4 +252,4 @@ not support. The other writers' commits go ahead as before.
 
 The [control plane](control-plane.md) assigns each table to the worker that
 maintains it. The [runtime stages](runtime-stages.md) give table maintenance a
-memory bank of its own.
+memory account of its own.
